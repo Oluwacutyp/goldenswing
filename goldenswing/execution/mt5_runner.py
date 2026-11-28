@@ -13886,6 +13886,16 @@ class MT5Runner:
                 close=float(tick["mid"]))
             if trig is None:
                 continue  # no confirming shape yet: setup stands
+            # Stale-snapshot guard: an earlier fire in this same
+            # pass may have routed this setup to a terminal stage
+            # (REJECTED via _apply_lifecycle_routing) — the
+            # snapshot list above was taken before that fire, so
+            # re-read the store now and fire only a setup that is
+            # still armed.  A dead setup firing binds nothing
+            # ("no_armed_instances") and inflates the fire count.
+            current = self._setup_store.get(s.setup_id)
+            if current is None or not current.armed:
+                continue
             s.last_fired_bar = str(touch_ts)
             self._setup_store.save()
             fired = {**trig, "fired_ts": pd.Timestamp(tick["time"]),

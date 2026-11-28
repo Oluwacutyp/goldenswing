@@ -32,7 +32,10 @@ from test_mt5_tick_clock import _frames, _runner, _tick
 
 from goldenswing.execution import setup_lifecycle as _setup_lc
 from goldenswing.execution.mt5_runner import _store_setup_as_hierarchy
-from goldenswing.execution.setup_lifecycle import TrackedSetup
+from goldenswing.execution.setup_lifecycle import (
+    STAGE_REJECTED,
+    TrackedSetup,
+)
 from goldenswing.live.hierarchy import live_setup
 
 
@@ -293,3 +296,48 @@ def test_store_setup_no_shot_when_its_clock_did_not_close(tmp_path):
     runner._refresh_bars(_tick("2026-10-14 08:45", 2000.5), {})
     assert fired == []
     assert _armed(runner, "test-h1").stage == _setup_lc.STAGE_ARMED
+
+
+def test_second_setup_rejected_by_first_fire_does_not_fire(tmp_path):
+    """Stale-snapshot guard: an earlier fire in the same phase-3
+    pass can route a later setup in the snapshot to a terminal
+    stage (REJECTED via _apply_lifecycle_routing) — the loop
+    must re-check liveness before firing it, or the dead setup
+    fires anyway and binds nothing ("no_armed_instances")."""
+    runner = _runner(tmp_path, m15_n=20, shift_hours=-2)
+    first = _store_setup(runner, setup_id="test-store-a")
+    second = _store_setup(runner, setup_id="test-store-b")
+    fired = []
+
+    def _capture(pend, tick, stats):
+        # Simulate the routing side effect of the first fire:
+        # the second setup is rejected before its turn.  The
+        # snapshot list is ordered by (created_ts, setup_id),
+        # so the first call is test-store-a's fire.
+        if not fired:
+            runner._transition_setup(
+                second, STAGE_REJECTED,
+                "simulated routing rejection")
+        fired.append(pend)
+
+    runner._run_live_signal = _capture
+    runner.feed = _breaker_feed()
+    runner._refresh_bars(_tick("2026-10-14 08:45", 2000.5), {})
+    assert len(fired) == 1
+    assert first.last_fired_bar is not None
+    assert second.last_fired_bar is None
+
+
+def test_two_armed_setups_both_fire_when_neither_rejected(tmp_path):
+    """The liveness re-check must not over-skip: two setups that
+    stay armed both fire on the same breaker bar."""
+    runner = _runner(tmp_path, m15_n=20, shift_hours=-2)
+    first = _store_setup(runner, setup_id="test-store-a")
+    second = _store_setup(runner, setup_id="test-store-b")
+    fired = []
+    runner._run_live_signal = lambda pend, tick, stats: fired.append(pend)
+    runner.feed = _breaker_feed()
+    runner._refresh_bars(_tick("2026-10-14 08:45", 2000.5), {})
+    assert len(fired) == 2
+    assert first.last_fired_bar is not None
+    assert second.last_fired_bar is not None
