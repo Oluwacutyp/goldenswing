@@ -1314,6 +1314,58 @@ def _safe_atr(frame) -> float:
         return 0.0
 
 
+def _store_setup_as_hierarchy(setup, live_setup) -> dict:
+    """Translate a store TrackedSetup into a hierarchy-shaped dict.
+
+    The trigger machine's confirmation family
+    (:func:`goldenswing.live.hierarchy.check_live_trigger`) and the
+    live verdict (:meth:`MT5Runner._live_verdict`) both read the
+    hierarchy setup shape — ``zone`` / ``direction`` / ``buf`` /
+    ``h4_highs`` / ``h4_lows`` for the trigger, ``bias_h4`` /
+    ``h4_context`` / ``regime`` / ``bias_d1`` / ``size_mult`` /
+    ``range`` for the verdict.  A store setup carries its own
+    geometry (entry zone, invalidation, direction, entry clock);
+    the H4 context comes from the runner's MEASURED live setup —
+    never assumed equal to the setup's direction (the
+    ``_live_verdict`` comment at the bias read) — with the
+    direction as the fallback when there is no live setup at all
+    (the same fallback ``_live_verdict`` itself uses).
+
+    ``buf`` is the stop distance beyond the zone edge on the
+    invalidation side, so ``check_live_trigger``'s stop lands
+    exactly on the setup's invalidation (long: zone bottom -
+    buf == invalidation; short: zone top + buf == invalidation).
+    ``regime`` comes from the setup's own live_context when it
+    carries one, else the live setup's regime.  The setup has no
+    continuation arm — ``arm`` is deliberately absent, so the
+    verdict routes it exactly as a pullback / range setup.
+    """
+    lo = min(float(setup.entry_zone[0]), float(setup.entry_zone[1]))
+    hi = max(float(setup.entry_zone[0]), float(setup.entry_zone[1]))
+    # The invalidation side is the stop side: below the zone for a
+    # long, above it for a short.
+    edge = lo if int(setup.direction) > 0 else hi
+    buf = abs(float(setup.invalidation) - edge)
+    live = live_setup or {}
+    direction = int(setup.direction)
+    regime = ((setup.live_context or {}).get("regime")
+              or live.get("regime", "trend"))
+    return {
+        "direction": direction,
+        "zone": {"top": hi, "bottom": lo},
+        "buf": buf,
+        "bias_h4": int(live.get("bias_h4", direction)),
+        "h4_context": str(live.get("h4_context", "") or ""),
+        "h4_highs": [float(p) for p in (live.get("h4_highs") or [])],
+        "h4_lows": [float(p) for p in (live.get("h4_lows") or [])],
+        "regime": str(regime),
+        "bias_d1": int(live.get("bias_d1", direction)),
+        "size_mult": float(live.get("size_mult", 1.0) or 1.0),
+        "range": live.get("range"),
+        "entry_clock": str(setup.trigger_tf or "H1"),
+    }
+
+
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
 
@@ -8250,6 +8302,14 @@ class MT5Runner:
                     appended_counts.get(pend["entry_clock"], 0)
                 if pend["armed_bars"] >= self.cfg.armed_ttl_bars:
                     self._disarm_stale(stats)
+        # Store setups fire on their OWN triggers (origination):
+        # an armed family setup watches its own entry zone on its
+        # own entry clock — the hierarchy pending is no longer the
+        # sole trigger source.  The Close Rule has already run
+        # above, so an invalidated setup never fires on the same
+        # close.
+        self._evaluate_store_setup_triggers(
+            tick, appended, appended_counts, stats)
         # XD-4: management-clock inheritance — an M5/D1 close
         # runs management for positions on that clock NOW, so
         # the H1-close pass below (gated by new-bar-since-last
@@ -13738,6 +13798,115 @@ class MT5Runner:
             f"@ {trig['entry']:.2f} — "
             f"{','.join(trig['confirm_shapes'])}")
         self._run_live_signal(fired, tick, stats)
+
+    def _evaluate_store_setup_triggers(self, tick: dict,
+                                       appended: list[str],
+                                       appended_counts: dict[str, int],
+                                       stats: dict) -> None:
+        """Fire armed store setups on their OWN triggers.
+
+        The trigger machine arms ``self._pending`` ONLY from the
+        hierarchy live setup — a family setup armed in the store
+        could only bind opportunistically to a hierarchy-driven
+        fire in the same direction inside its validity window.
+        This pass watches each armed store setup's own entry zone
+        on its own entry clock: when a just-closed entry-clock
+        bar touches the zone (wick = touch — price was AT the
+        zone during the bar, the closed-bar form of the tick
+        arm condition) and no just-closed bar of that clock
+        closed beyond the setup's invalidation (the Close Rule,
+        on the setup's own clock — ``_check_close_rule`` does
+        not cover store setups, so it is applied here and the
+        setup is invalidated, not merely skipped), the setup
+        gets the SAME POI confirmation family the hierarchy path
+        uses, and a confirmed touch FIRES through
+        ``_run_live_signal`` — seam, judgment, binding and
+        lifecycle are the production path, unchanged.
+
+        Runs in ``_refresh_bars`` phase 3, immediately after the
+        hierarchy pending's confirm shot — the Close Rule has
+        already run, so an invalidated setup never fires on the
+        same close.  One fire per setup per entry-clock bar
+        (``last_fired_bar``).  The confirmation window starts at
+        the touching bar (``touch_ts``), exactly as the hierarchy
+        path's window starts at its touch.
+        """
+        if self._setup_store is None or self._stack is None:
+            return
+        h1_frame = self._stack.frames.get("H1")
+        h1_open = (self._forming["open_time"]
+                   if self._forming is not None
+                   else (h1_frame.index[-1]
+                         if h1_frame is not None and len(h1_frame)
+                         else pd.Timestamp(tick["time"])))
+        for s in self._setup_store.active(armed_only=True):
+            tf = str(s.trigger_tf or "H1")
+            if tf not in appended:
+                continue
+            frame = self._stack.frames.get(tf)
+            count = appended_counts.get(tf, 0)
+            if frame is None or count <= 0 or len(frame) < count:
+                continue
+            if not s.entry_zone or len(s.entry_zone) != 2:
+                continue
+            lo = min(float(s.entry_zone[0]), float(s.entry_zone[1]))
+            hi = max(float(s.entry_zone[0]), float(s.entry_zone[1]))
+            inv = float(s.invalidation)
+            new_bars = frame.iloc[-count:]
+            # Close Rule on the setup's own clock: any just-closed
+            # bar closing beyond the invalidation kills the setup
+            # now (a wick beyond is a stop-hunt, not an
+            # invalidation — only the close counts).
+            if any((int(s.direction) > 0 and float(c) < inv) or
+                   (int(s.direction) < 0 and float(c) > inv)
+                   for c in new_bars["close"]):
+                self._transition_setup(
+                    s, _setup_lc.STAGE_INVALIDATED,
+                    f"close rule: {tf} close beyond invalidation "
+                    f"{inv:.2f} (store trigger)")
+                continue
+            # Zone touch on the just-closed bars (wick = touch):
+            # the LATEST touching bar is the confirmation
+            # window's touch.
+            touch_ts = None
+            for bar_ts, bar in new_bars.iterrows():
+                if float(bar["low"]) <= hi \
+                        and float(bar["high"]) >= lo:
+                    touch_ts = bar_ts
+            if touch_ts is None:
+                continue
+            if s.last_fired_bar is not None \
+                    and str(s.last_fired_bar) == str(touch_ts):
+                continue
+            translated = _store_setup_as_hierarchy(
+                s, self._live_setup)
+            trig = check_live_trigger(
+                translated, entry_frame=frame,
+                h1_open=h1_open, touch_ts=touch_ts,
+                close=float(tick["mid"]))
+            if trig is None:
+                continue  # no confirming shape yet: setup stands
+            s.last_fired_bar = str(touch_ts)
+            self._setup_store.save()
+            fired = {**trig, "fired_ts": pd.Timestamp(tick["time"]),
+                     "h1_open": h1_open,
+                     "entry_clock": tf,
+                     "setup": translated}
+            stats["triggers"] = stats.get("triggers", 0) + 1
+            self.journal.log_note(
+                f"mt5: store trigger fired {trig['trigger']} "
+                f"{'+' if trig['direction'] > 0 else '-'}1 "
+                f"@ {trig['entry']:.2f} — {s.playbook} setup "
+                f"{s.setup_id} ({tf} POI confirm "
+                f"({','.join(trig['confirm_shapes'])}))")
+            self._emit_trigger_event(
+                "fired", f"store:{s.playbook}",
+                f"store {trig['trigger']} "
+                f"{'+' if trig['direction'] > 0 else '-'}1 "
+                f"@ {trig['entry']:.2f} — {s.playbook} setup "
+                f"{s.setup_id} "
+                f"({','.join(trig['confirm_shapes'])})")
+            self._run_live_signal(fired, tick, stats)
 
     def _run_live_signal(self, pend: dict, tick: dict,
                          stats: dict) -> None:

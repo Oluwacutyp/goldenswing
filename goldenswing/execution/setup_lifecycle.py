@@ -120,6 +120,14 @@ class TrackedSetup:
     formation_ts: str | None = None
     touch_ts: str | None = None
     created_ts: str | None = None
+    #: Origination (family own-trigger path): the entry-clock bar
+    #: ts of this setup's last own-trigger fire.  One fire per
+    #: setup per entry-clock bar — mirrors _breakout_attempt_key
+    #: for the hierarchy path.  Set by
+    #: MT5Runner._evaluate_store_setup_triggers on fire; the
+    #: check skips a setup whose last_fired_bar equals the
+    #: just-closed entry-clock bar.
+    last_fired_bar: str | None = None
     #: WS3 (owner approval 2026-11-04): the parent thesis link,
     #: resolved through the Judgment Core's child registration
     #: (WS1 linkage) at registration time — None when no live
