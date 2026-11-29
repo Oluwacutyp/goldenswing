@@ -106,22 +106,113 @@ def structure_event(df: pd.DataFrame, *, trend: int = 0) -> dict:
             "ref_high": float(ref_high), "ref_low": float(ref_low)}
 
 
-def trend_bias(df: pd.DataFrame, *, swing_n: int = SWING_N) -> dict:
-    """HH/HL vs LH/LL on the last two confirmed swing pairs."""
+# First breaks against the bias: an MSCH / CHoCH / MSB event on the
+# faster clock.  A CHoCH is the first break against the prior trend
+# (confirmation.py: close beyond the last opposing swing by >= 0.1 x
+# ATR, body-dominated, never wick-only); in this detector's taxonomy
+# that break is an MSCH while the older minor level still holds and
+# a CHoCH/MSB once it clears it too.  BOS is a continuation break
+# and never qualifies.
+_FIRST_BREAK_KINDS = ("MSCH", "CHoCH", "MSB")
+
+
+def _latest_first_break(faster: pd.DataFrame, trend: int,
+                        lookback: int = 18) -> dict | None:
+    """Latest first-break event on a faster clock, or None.
+
+    Evaluates ``structure_event`` on each recent closed bar as-of
+    that bar (no future candles leak), with ``trend`` as the prior
+    trend the break is measured against.  MSCH labelling does not
+    read ``trend`` at all; the CHoCH-vs-BOS label does, and a break
+    against the trend is a CHoCH precisely because the trend runs
+    the other way — the label is the definition working, not a
+    circle.  Callers pass the RAW swing bias here and correct once;
+    the corrected bias is never fed back into this scan.
+    """
+    if faster is None or len(faster) < 35:
+        return None
+    start = max(2 * SWING_N + 5, len(faster) - lookback)
+    latest = None
+    for pos in range(start, len(faster)):
+        prefix = faster.iloc[:pos + 1]
+        try:
+            event = structure_event(prefix, trend=trend)
+        except (ValueError, TypeError, IndexError, KeyError):
+            continue
+        if event.get("present") \
+                and event.get("kind") in _FIRST_BREAK_KINDS \
+                and event.get("direction") in (-1, 1):
+            latest = {**event, "event_ts": faster.index[pos]}
+    return latest
+
+
+def trend_bias(df: pd.DataFrame, *, swing_n: int = SWING_N,
+               faster: pd.DataFrame | None = None,
+               faster_lookback: int = 18) -> dict:
+    """HH/HL vs LH/LL on the last two confirmed swing pairs.
+
+    The swing read alone lags by construction (it needs two
+    confirmed swing pairs), so after a turn it keeps pointing the
+    old way while the entry clock has already confirmed the new
+    one.  When ``faster`` (closed bars from a faster clock, e.g.
+    M5 under an M15 bias) is given, the bias never reports a
+    direction a confirmed faster break has already overturned:
+    the latest MSCH / CHoCH / MSB event in the recent faster
+    window whose direction contradicts the swing bias flips the
+    bias to that direction.  The flip happens on the FIRST break
+    — a CHoCH is the first break against the prior trend
+    (confirmation.py) and an MSCH is that same break with the
+    older level still holding; waiting for the MSB (CHoCH + BOS)
+    would arm into the move.  BOS never qualifies: it is a
+    continuation break.  A flat (0) swing bias has no direction
+    to overturn and stays 0.
+
+    The scan is single-pass: events are evaluated with the RAW
+    swing bias as the prior trend, then the bias is corrected
+    once.  The corrected bias is never fed back into the scan,
+    so the correction cannot oscillate.  ``base_bias`` is the
+    swing read; ``overturn`` / ``overturn_kind`` name the flipping
+    break (0 / None when the swing read stands).  ``base_detail``
+    is the swing read's detail, so a caller can name the overturn
+    against the slow clock it read from.  Without ``faster`` the
+    behaviour is exactly the old swing read.
+    """
     if df is None or len(df) < 2 * swing_n + 5:
-        return {"bias": 0, "detail": "not enough bars"}
+        return {"bias": 0, "detail": "not enough bars",
+                "base_bias": 0, "overturn": 0, "overturn_kind": None,
+                "base_detail": "not enough bars"}
     highs, lows = _swings(df, swing_n)
     if len(highs) < 2 or len(lows) < 2:
-        return {"bias": 0, "detail": "fewer than 2 swings per side"}
+        return {"bias": 0, "detail": "fewer than 2 swings per side",
+                "base_bias": 0, "overturn": 0, "overturn_kind": None,
+                "base_detail": "fewer than 2 swings per side"}
     hh = highs[-1][1] > highs[-2][1]
     hl = lows[-1][1] > lows[-2][1]
     lh = highs[-1][1] < highs[-2][1]
     ll = lows[-1][1] < lows[-2][1]
     if hh and hl:
-        return {"bias": 1, "detail": "HH + HL"}
-    if lh and ll:
-        return {"bias": -1, "detail": "LH + LL"}
-    return {"bias": 0, "detail": "mixed swings (range)"}
+        base, detail = 1, "HH + HL"
+    elif lh and ll:
+        base, detail = -1, "LH + LL"
+    else:
+        return {"bias": 0, "detail": "mixed swings (range)",
+                "base_bias": 0, "overturn": 0, "overturn_kind": None,
+                "base_detail": "mixed swings (range)"}
+    if faster is None:
+        return {"bias": base, "detail": detail, "base_bias": base,
+                "overturn": 0, "overturn_kind": None,
+                "base_detail": detail}
+    event = _latest_first_break(faster, base, lookback=faster_lookback)
+    if event is None or int(event["direction"]) != -base:
+        return {"bias": base, "detail": detail, "base_bias": base,
+                "overturn": 0, "overturn_kind": None,
+                "base_detail": detail}
+    direction = int(event["direction"])
+    kind = str(event["kind"])
+    return {"bias": direction,
+            "detail": f"{kind} reversal overrides {detail}",
+            "base_bias": base, "overturn": direction,
+            "overturn_kind": kind, "base_detail": detail}
 
 
 # ---------------------------------------------------------------- order blocks

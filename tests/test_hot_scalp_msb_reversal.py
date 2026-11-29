@@ -5,18 +5,34 @@
 reversal (MSB) at 00:00 UTC 27 Nov and gold ripped to 3666.  The trigger
 armed shorts at the 00:50 scan — the live sell ~3571 — because strategies
 A/C take their direction entirely from the lagging M15 bias and discard
-the contradicting MSB.  The fix arms the sleeve in the MSB direction
-instead, and vetoes a sweep fade against it.
+the contradicting MSB.
+
+ROOT FIX (owner, 2026-11-28: "fix the system so it doesn't go stale"):
+the bias read itself is fixed, not overridden at one call site.
+``trend_bias`` now takes the faster clock (``faster=m5``) and returns the
+MSB direction when a confirmed faster break overturns the swing read, so
+every consumer of the bias sees the current direction.  And the flip
+happens on the FIRST confirmed break against the bias — a CHoCH (close
+beyond the last opposing swing, per confirmation.py: >= 0.1 x ATR,
+body-dominated, never wick-only) — not only on MSB.  In the detector's
+taxonomy that first break is an MSCH (older level still holding) or a
+CHoCH/MSB (older level cleared too); BOS never qualifies, it is a
+continuation break.  The 25 Nov 07:30 MSCH_bull against M15 bias -1 is
+the first-break proof on real bars: the bias reads long at the 07:45
+scan with no MSB anywhere in the window.
 
 The 25 Nov 15:00 breakdown (through 3502.7 to 3426.5) is the control: a
 genuine short structure that must still arm short after the fix.  The
-18:45 Nov 26 scan is the pre-reversal check: no MSB has printed yet, so
-the short fade arms exactly as before.
+18:45 Nov 26 scan is the pre-reversal check: no break has printed yet,
+so the short fade arms exactly as before.
 
 Fixtures are real Dukascopy bars (mid OHLC, volume = tick count), sliced
 as-of-closed at each scan time.  The 26 Nov fixture carries the real
 19:30-22:59 data gap (the 20h-22h tick files were unretrievable when the
 fixture was cut); the scans below do not depend on bars inside the gap.
+The first break COULD have printed inside the gap (the M15 bias was -1
+from 18:30, and no bar survives 19:30-22:59) — the earliest VISIBLE
+first break against the short bias is the 00:00 MSB itself.
 """
 
 from pathlib import Path
@@ -24,6 +40,7 @@ from pathlib import Path
 import pandas as pd
 
 from goldenswing.live.hot_scalp import HotScalpConfig, build_hot_scalp_setups
+from goldenswing.live.patterns import trend_bias
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -35,7 +52,7 @@ def _frame(name):
     return df
 
 
-def _scan(case, now):
+def _frames(case, now):
     """Frames sliced to closed bars as-of ``now`` (open + TF <= now).
 
     The fixture files run to their case's scan time; a scan at an
@@ -48,7 +65,20 @@ def _scan(case, now):
         cutoff = now_ts - pd.Timedelta(minutes=minutes)
         end = int(frame.index.searchsorted(cutoff, side="right"))
         frames[tf] = frame.iloc[:end]
+    return frames
+
+
+def _scan(case, now):
+    frames = _frames(case, now)
     return build_hot_scalp_setups("XAUUSD", frames, now, HotScalpConfig())
+
+
+def _bias(case, now):
+    """The bias read itself at a scan: (raw swing bias, corrected bias)."""
+    frames = _frames(case, now)
+    raw = trend_bias(frames["M15"])
+    corrected = trend_bias(frames["M15"], faster=frames["M5"])
+    return raw, corrected
 
 
 def test_reversal_scan_arms_long_not_short():
@@ -85,3 +115,63 @@ def test_pre_reversal_fade_unchanged():
     directions = {row["direction"] for row in setups}
     assert directions == {-1}, f"expected only shorts, got {directions}: {setups}"
     assert all("MSB reversal overrides" not in row["description"] for row in setups)
+
+
+# ---------------------------------------------------------------- bias read
+# The fix lives IN trend_bias: the bias itself must read the current
+# direction, not the stale swing read.  These tests call the bias read
+# directly — no sleeve, no arming — so they fail while the bias still
+# reports the old direction and pass once it carries the break.
+
+
+def test_bias_itself_reads_long_at_reversal():
+    """00:50 UTC 27 Nov: the M15 swing read is still -1; the bias is +1."""
+    raw, corrected = _bias("hot_scalp_26nov_reversal", "2026-11-27T00:50:00Z")
+    assert int(raw["bias"]) == -1, f"raw swing bias not stale: {raw}"
+    assert int(corrected["bias"]) == 1, f"bias still stale: {corrected}"
+    assert int(corrected["base_bias"]) == -1
+    assert int(corrected["overturn"]) == 1
+    assert corrected["overturn_kind"] == "MSB"
+    assert "MSB reversal overrides" in corrected["detail"]
+
+
+def test_bias_flips_on_first_break_not_only_msb():
+    """07:45 UTC 25 Nov: MSCH_bull at 07:30 against M15 bias -1.
+
+    The first break is an MSCH — the close cleared the last opposing
+    swing while the older minor level still held — and no MSB has
+    printed anywhere in the window.  The bias reads long on the first
+    break; it does not wait for the second.
+    """
+    raw, corrected = _bias("hot_scalp_25nov_breakdown", "2026-11-25T07:45:00Z")
+    assert int(raw["bias"]) == -1, f"raw swing bias not short: {raw}"
+    assert int(corrected["bias"]) == 1, f"bias did not flip on MSCH: {corrected}"
+    assert int(corrected["base_bias"]) == -1
+    assert int(corrected["overturn"]) == 1
+    assert corrected["overturn_kind"] == "MSCH"
+    assert "MSCH reversal overrides" in corrected["detail"]
+
+
+def test_bias_flips_short_on_first_bear_break():
+    """10:35 UTC 26 Nov: MSB (CHoCH_bear) at 10:20 against M15 bias +1.
+
+    The rule is symmetric: a first bear break against a long bias
+    flips it short.  This is not "26 Nov reads long" hardcoded.
+    """
+    raw, corrected = _bias("hot_scalp_26nov_reversal", "2026-11-26T10:35:00Z")
+    assert int(raw["bias"]) == 1, f"raw swing bias not long: {raw}"
+    assert int(corrected["bias"]) == -1, f"bias did not flip short: {corrected}"
+    assert int(corrected["base_bias"]) == 1
+    assert int(corrected["overturn"]) == -1
+    assert corrected["overturn_kind"] == "MSB"
+    assert "MSB reversal overrides" in corrected["detail"]
+
+
+def test_bias_stays_short_without_contradicting_break():
+    """16:00 UTC 25 Nov: no MSCH/CHoCH/MSB against the -1 bias in window."""
+    raw, corrected = _bias("hot_scalp_25nov_breakdown", "2026-11-25T16:00:00Z")
+    assert int(raw["bias"]) == -1
+    assert int(corrected["bias"]) == -1, f"bias flipped with no break: {corrected}"
+    assert int(corrected["base_bias"]) == -1
+    assert int(corrected["overturn"]) == 0
+    assert corrected["overturn_kind"] is None

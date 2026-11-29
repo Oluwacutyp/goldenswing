@@ -217,33 +217,6 @@ def _recent_structure_events(m5: pd.DataFrame, m15_bias: int,
     return sorted(unique.values(), key=lambda x: x["event_ts"])
 
 
-def _reversal_direction(events: list[dict], context_dir: int) -> int:
-    """Direction of a confirmed M5 reversal against the M15 bias, or 0.
-
-    An MSB (market-structure break) is the codebase's confirmed-reversal
-    signal: a CHoCH that also cleared the older minor level.  The M15
-    ``trend_bias`` is lagging by construction (it needs two confirmed
-    swing pairs), so after a turn it keeps pointing the old way while the
-    entry clock has already confirmed the new one.  When the latest MSB
-    in the recent-events window contradicts a non-zero M15 bias, the
-    sleeve arms in the reversal direction instead of the stale bias
-    direction.  A mere BOS/CHoCH/MSCH (a first break) does not qualify:
-    only the confirmed break overrides.  Returns 0 when there is no
-    contradicting MSB (no override).  The MSB's presence in ``events``
-    (the last 18 M5 bars) is its recency test; the strategies' own
-    freshness checks (FVG/event proximity, formation age) bound it
-    further.
-    """
-    if context_dir not in (-1, 1):
-        return 0
-    for event in sorted(events, key=lambda e: e["event_ts"], reverse=True):
-        if event.get("kind") == "MSB" and event.get("direction") in (-1, 1):
-            if int(event["direction"]) == -context_dir:
-                return int(event["direction"])
-            return 0  # latest MSB agrees with the bias: no override
-    return 0
-
-
 def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
                            now: Any,
                            cfg: HotScalpConfig | None = None) -> list[dict]:
@@ -272,26 +245,33 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
     atr = float(atr14(m5) or 0.0)
     if not math.isfinite(atr) or atr <= 0:
         return []
-    context = trend_bias(m15)
+    context = trend_bias(m15, faster=m5)
+    # The bias read itself carries the reversal (26 Nov 2026: the M15
+    # swing read stayed -1 through the evening fade while M5 printed
+    # a confirmed bull reversal at 00:00 and the sleeve armed shorts
+    # into the rip to 3666).  trend_bias(m15, faster=m5) returns the
+    # current direction — a confirmed first break on M5 (MSCH/CHoCH/
+    # MSB) overturns the stale swing read — so there is no override
+    # layer here: the bias IS the arming direction.  The events are
+    # evaluated against the RAW swing bias (base_bias), the trend in
+    # force when the breaks printed, so their CHoCH/MSB labels are
+    # the ones the bias scan itself used.
     context_dir = int(context.get("bias", 0) or 0)
-    events = _recent_structure_events(m5, context_dir)
-    # Confirmed-reversal override (26 Nov 2026: the M15 bias stayed -1
-    # through the evening fade while M5 printed an MSB_bull at 00:00 and
-    # the sleeve armed shorts into the rip to 3666).  The arming
-    # direction follows the confirmed M5 reversal, not the stale bias.
-    reversal_dir = _reversal_direction(events, context_dir)
-    arm_dir = reversal_dir if reversal_dir else context_dir
+    base_dir = int(context.get("base_bias", context_dir) or 0)
+    overturn = int(context.get("overturn", 0) or 0)
+    overturn_kind = context.get("overturn_kind")
+    events = _recent_structure_events(m5, base_dir)
     setups: list[dict] = []
     max_age = pd.Timedelta(minutes=cfg.max_setup_age_minutes)
 
     # Strategy A — continuation into a fresh unfilled M5 imbalance, with a
     # recent same-direction structure event. Structure + FVG are later grouped
     # under the same impulse so they cannot create two votes for one leg.
-    # Arms in the effective direction (arm_dir): the confirmed-reversal
-    # direction when an MSB overrides the stale M15 bias, else the bias.
-    if arm_dir in (-1, 1):
+    # Arms in the bias direction: the confirmed-reversal direction when
+    # a first break overturns the stale M15 swing read, else the bias.
+    if context_dir in (-1, 1):
         try:
-            fvgs = unfilled_fvgs(m5, direction=arm_dir, lookback=100)
+            fvgs = unfilled_fvgs(m5, direction=context_dir, lookback=100)
         except (ValueError, TypeError, IndexError, KeyError):
             fvgs = []
         for fvg in fvgs[:8]:
@@ -299,7 +279,7 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
             if now_ts < fvg_ts or now_ts - fvg_ts > max_age:
                 continue
             candidates = [e for e in events
-                          if e["direction"] == arm_dir
+                          if e["direction"] == context_dir
                           and abs((fvg_ts - e["event_ts"]).total_seconds())
                           <= 6 * 5 * 60]
             if not candidates:
@@ -308,16 +288,17 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
                 (fvg_ts - e["event_ts"]).total_seconds()))
             bottom, top = float(fvg["bottom"]), float(fvg["top"])
             level = float(fvg.get("ce", (top + bottom) / 2.0))
-            stop = bottom - cfg.stop_buffer_atr * atr if arm_dir > 0 \
+            stop = bottom - cfg.stop_buffer_atr * atr if context_dir > 0 \
                 else top + cfg.stop_buffer_atr * atr
-            arm_detail = (f"M5 MSB reversal overrides M15 "
-                          f"{context['detail']}" if reversal_dir
+            arm_detail = (f"M5 {overturn_kind} reversal overrides M15 "
+                          f"{context.get('base_detail', context['detail'])}"
+                          if overturn
                           else f"M15 {context['detail']}")
             setups.append(_setup_payload(
                 symbol=symbol, strategy="pullback_continuation",
-                direction=arm_dir, formation_ts=fvg_ts, now=now_ts,
+                direction=context_dir, formation_ts=fvg_ts, now=now_ts,
                 level=level, zone_low=bottom, zone_high=top, stop=stop,
-                structure_ts=ev["event_ts"], context_direction=arm_dir,
+                structure_ts=ev["event_ts"], context_direction=context_dir,
                 atr_m5=atr,
                 description=(f"{arm_detail}; M5 {ev['kind']} "
                              f"and unfilled FVG {bottom:.5f}-{top:.5f}"),
@@ -331,10 +312,10 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
         pools = []
     for pool in pools[:12]:
         direction = 1 if pool.get("side") == "sell_side" else -1
-        # A confirmed M5 reversal vetoes fading it: a sweep in the
-        # reversal's path is the reversal breaking through the pool,
+        # A confirmed first break vetoes fading it: a sweep in the
+        # break's path is the reversal breaking through the pool,
         # not a liquidity grab to fade.
-        if reversal_dir and direction == -reversal_dir:
+        if overturn and direction == -overturn:
             continue
         level = float(pool.get("level", 0.0) or 0.0)
         if level <= 0:
@@ -374,31 +355,32 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
 
     # Strategy C — broken-level retest, independent of the FVG family. The
     # higher context aligns the setup; tick reaction, not a later candle close,
-    # supplies the actual trigger. Arms in the effective direction (arm_dir):
-    # the confirmed-reversal direction when an MSB overrides the stale bias.
-    if arm_dir in (-1, 1):
+    # supplies the actual trigger. Arms in the bias direction (context_dir):
+    # the confirmed-reversal direction when a first break overturns the
+    # stale M15 swing read.
+    if context_dir in (-1, 1):
         for ev in events[-8:]:
-            if ev["direction"] != arm_dir:
+            if ev["direction"] != context_dir:
                 continue
             formed = ev["event_ts"] + pd.Timedelta(minutes=5)
             if now_ts < formed or now_ts - formed > max_age:
                 continue
-            level = float(ev["ref_high"] if arm_dir > 0
+            level = float(ev["ref_high"] if context_dir > 0
                           else ev["ref_low"])
             band = cfg.trigger_band_atr * atr
             stop = float(ev["invalidation"]) - cfg.stop_buffer_atr * atr \
-                if arm_dir > 0 else \
+                if context_dir > 0 else \
                 float(ev["invalidation"]) + cfg.stop_buffer_atr * atr
             desc = (f"M5 {ev['kind']} of {level:.5f}; "
                     "waiting for a live retest and reclaim")
-            if reversal_dir:
-                desc += "; MSB reversal overrides M15 bias"
+            if overturn_kind:
+                desc += f"; {overturn_kind} reversal overrides M15 bias"
             setups.append(_setup_payload(
                 symbol=symbol, strategy="breakout_retest",
-                direction=arm_dir, formation_ts=formed, now=now_ts,
+                direction=context_dir, formation_ts=formed, now=now_ts,
                 level=level, zone_low=level - band, zone_high=level + band,
                 stop=stop, structure_ts=ev["event_ts"],
-                context_direction=arm_dir, atr_m5=atr,
+                context_direction=context_dir, atr_m5=atr,
                 description=desc, cfg=cfg))
 
     # Same strategy + same structure identity can be found via multiple
@@ -1071,7 +1053,7 @@ class HotScalpResearchEngine:
         direction = int(setup["direction"])
         m1, m5, m15 = frames["M1"], frames["M5"], frames["M15"]
         evidence: list[EvidenceItem] = []
-        ctx = trend_bias(m15)
+        ctx = trend_bias(m15, faster=m5)
         cdir = int(ctx.get("bias", 0) or 0)
         evidence.append(EvidenceItem(
             key=f"context:{_utc(m15.index[-1]).isoformat()}:{direction}",
