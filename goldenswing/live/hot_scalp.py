@@ -621,6 +621,12 @@ class HotScalpResearchEngine:
         # terminated — a re-armed setup with the same stable id
         # must not inherit a stale episode.
         self._spread_deferred: set[str] = set()
+        # Setups currently deferred for no opposing structure
+        # (survey finding 1.5): same episode discipline as the
+        # spread deferral.  A level with no target yet is not
+        # deleted — it waits for a new bar to form a swing beyond
+        # the zone edge, and invalidation / TTL still kill it.
+        self._no_target_deferred: set[str] = set()
 
     def _update_live_m1(self, now: pd.Timestamp, mid: float) -> None:
         minute = now.floor("min")
@@ -764,6 +770,7 @@ class HotScalpResearchEngine:
                             continue
                     if self.store.terminate(sid, "expired", "setup TTL elapsed", now_ts):
                         self._spread_deferred.discard(sid)
+                        self._no_target_deferred.discard(sid)
                         events.append({"event": "setup_expired", "setup_id": sid,
                                        "reason_code": "setup.expired"})
                     continue
@@ -778,6 +785,7 @@ class HotScalpResearchEngine:
                                             "closed M1 candle breached structural invalidation",
                                             now_ts):
                         self._spread_deferred.discard(sid)
+                        self._no_target_deferred.discard(sid)
                         events.append({"event": "setup_invalidated",
                                        "setup_id": sid,
                                        "reason_code": "setup.invalidated_close"})
@@ -920,18 +928,34 @@ class HotScalpResearchEngine:
                     _plan["hierarchy_source"] = _h_source
                     target_plan = _plan
                     if not _prices:
-                        if self.store.terminate(
-                                sid, "blocked",
-                                "no opposing structural target beyond entry",
-                                now_ts):
-                            self._spread_deferred.discard(sid)
+                        # No opposing structure exists YET — not a
+                        # reason to delete the level (survey finding
+                        # 1.5): the setup stays touched and retries
+                        # on later ticks, when a new bar may have
+                        # formed a swing beyond the zone edge.  One
+                        # deferral event per episode; invalidation
+                        # and TTL still kill it.  A candidate with
+                        # no target is NOT promoted here: the
+                        # runner's order-target fallback would
+                        # manufacture a 0.0 target, which the
+                        # earned profit-lock reads as a real TP1
+                        # (instant earn on a long) — so the setup
+                        # waits for structure instead of promoting
+                        # blind.  Genuine targetless promotion
+                        # needs the runner to return an empty
+                        # ladder for a targetless candidate, which
+                        # is outside this sleeve.
+                        if sid not in self._no_target_deferred:
+                            self._no_target_deferred.add(sid)
                             events.append({
                                 "event": "candidate_blocked",
                                 "setup_id": sid,
                                 "reason_code": "geometry.no_target",
                                 "target_plan": _plan,
-                                "legacy_geometry": legacy_geometry})
+                                "legacy_geometry": legacy_geometry,
+                                "deferred": True})
                         continue
+                    self._no_target_deferred.discard(sid)
                     if _plan["planned_objective"] is None:
                         _best = max(_plan["legs"],
                                     key=lambda leg: leg["net_rr"])
@@ -959,6 +983,7 @@ class HotScalpResearchEngine:
                                 "at the attainable entry",
                                 now_ts):
                             self._spread_deferred.discard(sid)
+                            self._no_target_deferred.discard(sid)
                             events.append(_ev)
                         continue
                     targets = _prices
@@ -973,14 +998,19 @@ class HotScalpResearchEngine:
                     targets = _targets_from_structure(m5, direction, mid)
                     target = targets[0] if targets else None
                     if target is None:
-                        if self.store.terminate(sid, "blocked",
-                                                "no opposing structural target beyond entry",
-                                                now_ts):
-                            self._spread_deferred.discard(sid)
+                        # Same deferral as the multi-target path
+                        # (survey finding 1.5): no opposing
+                        # structure yet is not a reason to delete
+                        # the level.  The setup stays touched and
+                        # retries on later ticks.
+                        if sid not in self._no_target_deferred:
+                            self._no_target_deferred.add(sid)
                             events.append({"event": "candidate_blocked",
                                            "setup_id": sid,
-                                           "reason_code": "geometry.no_target"})
+                                           "reason_code": "geometry.no_target",
+                                           "deferred": True})
                         continue
+                    self._no_target_deferred.discard(sid)
                     risk = (mid - stop) if direction > 0 else (stop - mid)
                     reward = (target - mid) if direction > 0 else (mid - target)
                     net_rr = ((reward - spread) / (risk + spread)
@@ -991,6 +1021,7 @@ class HotScalpResearchEngine:
                                                 "at the attainable entry",
                                                 now_ts):
                             self._spread_deferred.discard(sid)
+                            self._no_target_deferred.discard(sid)
                             events.append({"event": "candidate_blocked",
                                            "setup_id": sid,
                                            "reason_code": "geometry.no_positive_net_reward",
