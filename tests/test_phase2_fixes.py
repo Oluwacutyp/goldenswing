@@ -180,12 +180,22 @@ def test_instance_idempotent_across_restart(tmp_path):
     assert n_cand_after == n_cand_before  # nothing re-routed
 
 
-def test_order_path_backstop_refuses_ineligible_stamp(tmp_path):
-    """Defence in depth: a signal stamped ineligible is refused
-    by the SHARED order path itself, whatever produced it."""
+def test_order_path_backstop_stamp_is_evidence_not_refusal(
+        tmp_path):
+    """Survey 4.3 REPLACED test_order_path_backstop_refuses_
+    ineligible_stamp: that test asserted the shared order path
+    refused a signal stamped execution-ineligible.  The stamp
+    is bookkeeping evidence now, never a refusal at the
+    boundary — the order proceeds to the real checks and
+    places, the stamp is journaled, and no ineligible stat is
+    counted (nothing was refused).  The stamp's own
+    enforcement upstream (the QM routes assess before
+    dispatch) is untouched — see the P0-1 replay tests above,
+    which still pin warmup candidates never reaching order
+    submission through the routes."""
     runner = _qm_runner(tmp_path)
     runner._stack = SimpleNamespace(frames={"H1": _flat_h1(30, 95.0)})
-    runner._last_tick = {"mid": 95.0, "bid": 94.9, "ask": 95.1,
+    runner._last_tick = {"mid": 96.0, "bid": 95.9, "ask": 96.1,
                          "spread": 0.2,
                          "time": pd.Timestamp("2026-01-05",
                                                 tz="UTC")}
@@ -197,8 +207,13 @@ def test_order_path_backstop_refuses_ineligible_stamp(tmp_path):
     pb = SimpleNamespace(name="qm_m5")
     stats: dict = {}
     runner._place_live_order(pb, sig, stats)
-    assert runner.executor.orders == []
-    assert stats.get("ineligible::path.warmup_ineligible") == 1
+    assert len(runner.executor.orders) == 1
+    assert not any(k.startswith("ineligible::") for k in stats)
+    text = (tmp_path / "mt5_journal.jsonl").read_text()
+    assert "order proceeding qm_m5 despite " \
+        "execution-ineligible stamp " \
+        "(path.warmup_ineligible)" in text
+    assert "evidence only (survey 4.3)" in text
 
 
 # ------------------------------------------------- P0-2 score truth

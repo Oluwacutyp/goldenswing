@@ -50,8 +50,9 @@ invisible.  The lifecycle now REVISES:
 DEPLOYMENT (owner ruling 2026-11-04): S1 stays shadow-only.
 This S2 lifecycle is DEMO-ACTIVE for its own children: the
 runner's shared order boundary (``_place_live_order``) consults
-``gate_check`` and cuts a child whose parent thesis has closed
-(inside the orphan window) — children of a live thesis and
+``gate_check`` and journals an orphaned child's parent state
+as evidence (survey 4.3: it never cuts — the desk's own path
+decides) — children of a live thesis and
 independent, never-parented flow pass untouched.  The keeper
 still never sizes, never steers independent playbooks, and the
 friction gate / risk safeguards stay outside it, untouched.
@@ -713,8 +714,8 @@ class ThesisKeeper:
         (what was restored, per-thesis status).  An invalidated
         thesis restores as HISTORY — it can never come back as
         the active thesis — and the orphan set restores with
-        it, so the order boundary keeps cutting its children
-        inside the window."""
+        it, so the order boundary keeps journaling its children
+        as evidence inside the window."""
         self._validate_state(state)
         self._seq = int(state["seq"])
         self.active = copy.deepcopy(state["active"])
@@ -827,8 +828,9 @@ class ThesisKeeper:
         """Journal the closed thesis's unfilled children as
         orphaned — they lose their parent here, on the record,
         never by silence.  (Shadow children are never filled by
-        construction; the order boundary is where a mid-flight
-        one is cut — see gate_check.)"""
+        construction; the order boundary journals a mid-flight
+        one's orphan state as evidence — see gate_check,
+        survey 4.3.)"""
         thesis = close_event.get("thesis") or {}
         children = thesis.get("children") or []
         if not children:
@@ -1099,10 +1101,11 @@ class ThesisKeeper:
           aligned by direction while the thesis stands — flows
           through the shared order path as today.
         - ``orphaned``: registered under a thesis that has since
-          closed and still inside the orphan window — the cut.
-          An orphan match outranks mere alignment with a newer
-          thesis: the setup was born under the dead thesis, and
-          a new thesis must ADOPT it through a fresh
+          closed and still inside the orphan window — journaled
+          as evidence at the order boundary (survey 4.3), never
+          a refusal.  An orphan match outranks mere alignment
+          with a newer thesis: the setup was born under the dead
+          thesis, and a new thesis must ADOPT it through a fresh
           registration cycle (rule order below) before it can
           flow as that thesis's child.
         - ``independent``: never parented by a thesis — the

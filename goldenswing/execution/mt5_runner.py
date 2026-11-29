@@ -595,8 +595,9 @@ class MT5RunnerConfig:
     # weakened (journaled revision; the thesis stands).
     judgment_thesis_weaken_drop: float = 0.10
     # THESIS ACTIVATION (owner ruling 2026-11-04): when True, the
-    # _place_live_order boundary cuts child setups whose parent
-    # thesis has closed (invalidated / superseded / expired).
+    # _place_live_order boundary consults the thesis keeper and
+    # journals an orphaned child's parent state as evidence
+    # (survey 4.3: it never cuts — the desk's own path decides).
     # Children of a live thesis and independent flow are
     # untouched; S1 judgment stays shadow-only either way.
     judgment_thesis_active_enabled: bool = True
@@ -5100,8 +5101,7 @@ class MT5Runner:
         """The durable seen-instance set (lazy, fail-open to an
         empty set only when the sidecar does not exist yet; a
         corrupt sidecar is journaled and treated as empty — the
-        order-path eligibility backstop still refuses any
-        candidate that is not affirmatively eligible)."""
+        lifecycle assessment upstream still applies)."""
         if self._seen_instances is not None:
             return self._seen_instances
         seen: dict[str, str] = {}
@@ -17770,42 +17770,43 @@ class MT5Runner:
         one; ``layer_lots`` is the pre-capped layer size from
         ``_try_layer``.
         """
-        # Phase 2 (P0-1) ELIGIBILITY BACKSTOP: a candidate
-        # stamped execution-ineligible at creation (warmup /
-        # catch-up / replay provenance, expired validity window,
-        # unestablishable age — see candidate_lifecycle) is
-        # refused HERE, at the shared order boundary, whatever
-        # caller produced it.  The native routes check before
-        # dispatch; this check makes the refusal structural, so
-        # no future caller can route around the lifecycle rules.
-        # Signals that were never stamped (the trigger path's own
-        # candidates, management layers on held positions) carry
-        # no stamp and are unaffected.
+        # Survey finding 4.3: the execution-eligibility stamp
+        # is EVIDENCE at the shared order boundary, never a
+        # refusal.  A candidate stamped execution-ineligible at
+        # creation (warmup / catch-up / replay provenance,
+        # expired validity window, unestablishable age — see
+        # candidate_lifecycle) still carries its stamp into the
+        # journal, but the order proceeds to the real checks
+        # (market-closed, friction, RiskGuards, margin, order
+        # selection).  A trader does not refuse a trade because
+        # the bookkeeping cannot prove when the signal was born.
+        # The stamp's own enforcement lives upstream (the QM
+        # routes assess before dispatch); the boundary must not
+        # re-refuse on it.  Signals that were never stamped
+        # (the trigger path's own candidates, management layers
+        # on held positions) carry no stamp and are unaffected.
         if getattr(sig, "execution_eligible", True) is False:
             _code = str(getattr(sig, "ineligible_reason_code", None)
                         or "path.warmup_ineligible")
-            stats[f"ineligible::{_code}"] = stats.get(
-                f"ineligible::{_code}", 0) + 1
-            self._record_blocked(
-                f"candidate_ineligible: {_code} — provenance / "
-                "validity forbids execution (candidate_lifecycle)",
-                pb.name)
             self.journal.log_note(
-                f"mt5: order refused {pb.name}: candidate is "
-                f"execution-ineligible ({_code}) — refused at "
-                "the order boundary (Phase 2 backstop)")
-            return
-        # Judgment thesis lifecycle backstop (owner ruling
-        # 2026-11-04): a child setup whose PARENT THESIS has
-        # closed (invalidated / superseded / expired) since the
-        # setup was registered under it is refused HERE, at the
-        # same shared order boundary — the thesis lifecycle is
-        # demo-active for its own children only.  Children of a
-        # LIVE thesis and independent (never-parented) flow pass
-        # untouched; the gate reads keeper state only — it never
-        # sizes, steers or vetoes the desk's own candidates.  If
-        # the gate itself cannot answer, the order is refused
-        # explicitly: thesis state is never guessed.
+                f"mt5: order proceeding {pb.name} despite "
+                f"execution-ineligible stamp ({_code}) — "
+                "stamp is evidence only (survey 4.3), not a "
+                "refusal")
+        # Survey finding 4.3: the judgment thesis lifecycle is
+        # EVIDENCE at the shared order boundary, never a refusal
+        # (owner ruling 2026-11-04 set the lifecycle up; 4.3
+        # removes its cutting power).  A child setup whose
+        # PARENT THESIS has closed (invalidated / superseded /
+        # expired) since the setup was registered under it is
+        # journaled with the parent's state — the desk's own
+        # path decides.  Children of a LIVE thesis and
+        # independent (never-parented) flow pass untouched; the
+        # gate reads keeper state only — it never sizes, steers
+        # or vetoes.  If the gate itself cannot answer, the
+        # order proceeds all the same: a bug or a gap in the
+        # thesis keeper must not kill the trade — the failure
+        # is journaled, never guessed and never a refusal.
         if not is_layer and getattr(
                 self.cfg, "judgment_thesis_active_enabled", True):
             _keeper = self._ensure_thesis_keeper()
@@ -17818,33 +17819,25 @@ class MT5Runner:
                         atr=float(getattr(sig, "atr", 0.0) or 0.0),
                         ts=time.time())
                 except Exception as _exc:  # noqa: BLE001
-                    self._record_blocked(
-                        f"thesis_gate_unavailable: "
-                        f"{type(_exc).__name__}: {_exc}", pb.name)
                     self.journal.log_note(
-                        f"mt5: order refused {pb.name}: thesis "
-                        f"gate unavailable "
+                        f"mt5: order proceeding {pb.name} "
+                        f"despite thesis gate unavailable "
                         f"({type(_exc).__name__}: {_exc}) — "
-                        "refusing rather than guessing thesis "
-                        "state (thesis lifecycle backstop)")
-                    return
-                if _gate.get("verdict") == "orphaned":
+                        "the desk's own path decides "
+                        "(survey 4.3)")
+                    _gate = None
+                if _gate is not None \
+                        and _gate.get("verdict") == "orphaned":
                     _status = str(_gate.get("close_status")
                                   or "closed")
-                    stats[f"thesis_cut::{_status}"] = stats.get(
-                        f"thesis_cut::{_status}", 0) + 1
-                    self._record_blocked(
-                        f"thesis_cut: parent thesis "
-                        f"{_gate.get('thesis_id')} was {_status} "
-                        f"({_gate.get('close_reason')}) — child "
-                        "setup orphaned", pb.name)
                     self.journal.log_note(
-                        f"mt5: order refused {pb.name}: parent "
-                        f"thesis {_gate.get('thesis_id')} was "
-                        f"{_status} — child setup cut at the "
-                        "order boundary (thesis lifecycle "
-                        "backstop)")
-                    return
+                        f"mt5: order proceeding {pb.name} "
+                        f"despite parent thesis "
+                        f"{_gate.get('thesis_id')} being "
+                        f"{_status} "
+                        f"({_gate.get('close_reason')}) — "
+                        "orphan state is evidence only "
+                        "(survey 4.3), not a refusal")
         # Market-closed guard (order placement): never place while
         # the broker is not accepting new orders — covers
         # confirm-fired orders and layers, not just the signal path.
@@ -19627,9 +19620,9 @@ class MT5Runner:
         lc = dict(getattr(sig, "live_context", None) or {})
         # Phase 2: this route only receives candidates the
         # lifecycle assessed as execution-eligible; stamp the
-        # verdict on the signal so the shared order path's
-        # backstop can see it (an explicit False anywhere
-        # upstream refuses the order at the boundary).
+        # verdict on the signal so the shared order path can
+        # see it as evidence (survey 4.3: the stamp never
+        # refuses at the boundary).
         sig.execution_eligible = True
         # Step 17: the candidate's parent identity is its
         # candidate_lifecycle instance; its trigger identity is

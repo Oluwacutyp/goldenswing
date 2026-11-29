@@ -16,9 +16,10 @@ This file pins the fix:
   its plan invalidation price — are evaluated as data;
 - replacement preserves the version chain (supersedes pointer);
 - children adopted under a live thesis are journaled as
-  orphaned when it closes, and the shared order boundary cuts
-  a mid-flight orphan while letting a live child through to a
-  (fake) broker outcome — the full trace, on journal records.
+  orphaned when it closes, and the shared order boundary
+  journals a mid-flight orphan's state as evidence while
+  letting it through to a (fake) broker outcome (survey 4.3)
+  — the full trace, on journal records.
 
 The episode fixture is built from the journal's OWN records:
 the recorded assessment inputs of 2026-11-03 13:00Z / 13:30Z
@@ -518,7 +519,15 @@ def test_trace_duplicate_child_submission_still_prevented(
     assert len(runner._pending_orders) == 1
 
 
-def test_trace_child_cut_mid_flight_by_invalidation(tmp_path):
+def test_trace_orphan_child_places_with_evidence(tmp_path):
+    # Survey 4.3 REPLACED test_trace_child_cut_mid_flight_by_
+    # invalidation: that test asserted the shared order boundary
+    # CUT a mid-flight orphan (no broker submission, a
+    # thesis_cut stat).  The orphan state is bookkeeping
+    # evidence now, never a refusal — the child places and the
+    # parent's closed state is journaled.  The keeper still
+    # journals the invalidation and the orphaning (asserted
+    # above); only the boundary's cutting power is gone.
     runner = _thesis_runner(tmp_path)
     _create_thesis_via_cycle(runner)
     # The thesis's own invalidation price is crossed while the
@@ -536,18 +545,20 @@ def test_trace_child_cut_mid_flight_by_invalidation(tmp_path):
     assert "thesis_orphaned" in kinds
 
     # The mid-flight child now reaches the order boundary —
-    # and is cut there: no broker submission, the cut is on
-    # the journal and the stats, with the parent named.
+    # and places: a market fill, the orphan state on the
+    # journal as evidence, the parent named, no cut stat.
     _set_tick(runner, 3930.786)
     stats: dict = {}
     runner._place_live_order(
         SimpleNamespace(name="fvg_limit"), _child_sig(), stats,
         verdict=_child_verdict(), entry_bar=29)
-    assert runner.executor.sent_kinds == []
-    assert runner.executor.positions() == []
-    assert stats.get("thesis_cut::invalidated") == 1
+    assert runner.executor.sent_kinds == ["market"]
+    assert len(runner.executor.positions()) == 1
+    assert not any(k.startswith("thesis_cut") for k in stats)
     text = (tmp_path / "mt5_journal.jsonl").read_text()
-    assert "child setup cut at the order boundary" in text
+    assert "order proceeding fvg_limit despite parent thesis " \
+        "thesis-1 being invalidated" in text
+    assert "evidence only (survey 4.3)" in text
     assert "thesis-1" in text
 
 
