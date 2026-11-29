@@ -1461,7 +1461,7 @@ class MT5Runner:
                 "setup_lifecycle: persistent setup store "
                 f"unavailable ({_lc_exc}) — scan setups will not "
                 "persist this run")
-        # Hot Scalp is a separate, persistent research sleeve. Setup storage
+        # Hot Scalp is a separate, persistent live sleeve. Setup storage
         # lives beside the journal so two runner processes on this EC2 host
         # share identity and atomic trigger claims. Failure disables this
         # sleeve; it never falls back to in-memory ownership or order dispatch.
@@ -6153,7 +6153,7 @@ class MT5Runner:
             self.report_feed_status(feed.poll_status())
             # M1 is an auxiliary trigger stream for Hot Scalp, NOT a new
             # higher-timeframe hierarchy leg. It is fetched only while the
-            # research sleeve is enabled.
+            # Hot Scalp sleeve is enabled.
             if hasattr(feed, "cfg") and hasattr(feed.cfg, "auxiliary_tfs"):
                 _aux = tuple(getattr(feed.cfg, "auxiliary_tfs", ()) or ())
                 if self._hot_scalp is not None:
@@ -8225,7 +8225,7 @@ class MT5Runner:
                 except Exception as _m1_exc:
                     _error_key = f"{m1_close}:{type(_m1_exc).__name__}:{_m1_exc}"
                     if _error_key != self._hot_scalp_m1_refresh_error_key:
-                        _log.warning("hot_scalp M1 refresh failed; shadow scan will fail closed: %s", _m1_exc)
+                        _log.warning("hot_scalp M1 refresh failed; scan will fail closed: %s", _m1_exc)
                         self._hot_scalp_m1_refresh_error_key = _error_key
         if not closed_tfs:
             return
@@ -12413,7 +12413,7 @@ class MT5Runner:
             events = engine.on_tick(
                 symbol=str(getattr(self.cfg, "symbol", "XAUUSD")),
                 tick=tick, frames=_scalp_frames, now=tick.get("time"))
-        except Exception as exc:  # safety boundary: research cannot break main path
+        except Exception as exc:  # safety boundary: the sleeve cannot break main path
             events = [{"event": "scan_degraded",
                        "reason_code": "hot_scalp.runner_adapter_error",
                        "reason": f"{type(exc).__name__}: {exc}"}]
@@ -12469,8 +12469,7 @@ class MT5Runner:
                     self.journal.log_note(
                         f"hot_scalp {name}: "
                         f"{event.get('reason_code') or event.get('setup', {}).get('strategy', '')} "
-                        f"{event.get('setup_id') or event.get('setup', {}).get('setup_id', '')} "
-                        f"— shadow only")
+                        f"{event.get('setup_id') or event.get('setup', {}).get('setup_id', '')}")
                 except Exception:
                     pass
         return events
@@ -12694,7 +12693,7 @@ class MT5Runner:
 
     def _place_hot_scalp_candidate(self, candidate: dict, tick: dict,
                                      stats: dict) -> bool:
-        """Promote one shadow candidate to the SHARED order path (step 6).
+        """Promote one Hot Scalp candidate to the SHARED order path (step 6).
 
         Gated on ``hot_scalp_live_enabled`` (default ON per owner
         order 2026-10-27; config-file/env can disable it); the flag
@@ -13590,9 +13589,10 @@ class MT5Runner:
         on entry-TF closes.  H1 closes never gate evaluation."""
         if self._stack is None:
             return
-        # Independent Hot Scalp research: it runs on every live tick even while
-        # the main sleeve is holding/paused. Its only output is a journaled
-        # live candidate; it cannot submit orders or alter existing gates.
+        # Hot Scalp runs on every live tick even while the main sleeve is
+        # holding/paused. Its candidates are journaled, and when live
+        # authority is enabled on the host, this tick's candidates also
+        # flow to the flag-gated placement path below (Step 6).
         # Step 6: when (and only when) the operator has enabled live
         # Hot Scalp authority on the host, this tick's candidates
         # also flow to the flag-gated placement path.

@@ -1,9 +1,12 @@
-"""Hot Scalping research sleeve: persistent structure, live tick reaction.
+"""Hot Scalping live sleeve: persistent structure, live tick reaction.
 
-This first implementation is intentionally SHADOW-ONLY. It builds three
+This sleeve trades live by default. It builds three
 playbook families from closed market structure, persists their setups, watches
 live ticks for a reaction at the level, scores independent evidence, and emits
-an auditable candidate. It has no broker/order dependency by design.
+an auditable candidate that the runner's live order path places when live
+authority is on (hot_scalp_live_enabled=True by default; GS_HOT_SCALP_LIVE=0
+or the config flag False disables it). The engine itself has no broker/order
+dependency by design — the runner owns placement.
 
 Families:
   * pullback_continuation: aligned higher context + M5 structure break + fresh
@@ -15,7 +18,8 @@ Families:
 Patterns are source facts, not votes by themselves. A structure break and the
 imbalance created by the same impulse share one correlation group. Missing
 inputs remain neutral. Score weights are research weights, not calibrated
-probabilities, and never authorize an order.
+probabilities; they rank candidates but never by themselves authorize an
+order — authorization sits with the runner's live order path.
 """
 from __future__ import annotations
 
@@ -648,7 +652,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
 
 
 class HotScalpResearchEngine:
-    """Persistent, multi-process-safe *shadow* candidate evaluator."""
+    """Persistent, multi-process-safe candidate evaluator."""
 
     def __init__(self, store: SetupStore, cfg: HotScalpConfig | None = None,
                  *, instance_id: str | None = None):
@@ -1211,7 +1215,7 @@ class HotScalpResearchEngine:
             # candidate that looks eligible for execution.
             return [{"event": "scan_degraded", "reason_code": "setup_store.unavailable",
                      "reason": str(exc), "execution_authority": "none"}]
-        except Exception as exc:  # the tick loop must survive this research sleeve
+        except Exception as exc:  # the tick loop must survive this sleeve
             return [{"event": "scan_degraded", "reason_code": "hot_scalp.scan_error",
                      "reason": f"{type(exc).__name__}: {exc}",
                      "execution_authority": "none"}]
