@@ -418,9 +418,23 @@ def render_assessment(record: dict, *,
         or "not recorded"
     lines.append(f"source: {source}")
     if source in _NON_LIVE_SOURCES:
-        lines.append("⚠️ NOT A LIVE DECISION — source "
-                     f"{source}: startup/replay scan, "
-                     "analytical only, never routed to orders")
+        if rec.get("outcome") == "stamp_proceeding":
+            # Survey 4.3-remainder: the stamp record's candidate
+            # DID proceed to the order path — the blanket
+            # "never routed to orders" claim would be false on
+            # this record (it rides the journal line itself via
+            # _emit_eval's assessment_text).  The record is still
+            # not a live decision — the live decision is the
+            # executor's terminal record — but the routing claim
+            # must say the candidate proceeded.
+            lines.append("⚠️ NOT A LIVE DECISION — source "
+                         f"{source}: startup/replay scan; the stamp "
+                         "is evidence only, the candidate proceeded "
+                         "to the order path (survey 4.3-remainder)")
+        else:
+            lines.append("⚠️ NOT A LIVE DECISION — source "
+                         f"{source}: startup/replay scan, "
+                         "analytical only, never routed to orders")
     if shadow:
         lines.append("⚠️ JUDGMENT RECORD — a verdict on a "
                      "candidate, journaled for grading; this "

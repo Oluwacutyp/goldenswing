@@ -56,7 +56,7 @@ from __future__ import annotations
 
 #: Evaluation outcomes (playbook_eval records).
 OUTCOMES = ("not_eligible", "no_setup", "candidate_emitted",
-            "exception")
+            "exception", "stamp_proceeding")
 
 #: Trigger lifecycle stages (trigger_event records).
 TRIGGER_STAGES = ("armed", "fired", "expired", "invalidated")
@@ -436,6 +436,12 @@ def assessment_block(*, outcome: str,
         verdict = ("expired" if code in (
             "gate.data", "path.warmup_ineligible")
             else "no-setup")
+    elif outcome == "stamp_proceeding":
+        # Survey 4.3-remainder: the route read the candidate's
+        # eligibility stamp and handed it to the executor as
+        # evidence — observed-only from this record's seat, the
+        # action is on the executor's terminal record.
+        verdict = "watch"
     else:  # no_setup / exception / skipped shapes
         verdict = "no-setup"
     # --- plain-language reason --------------------------------

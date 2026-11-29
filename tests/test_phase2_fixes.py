@@ -11,8 +11,10 @@ range playbooks declared H1 against the owner's §G ruling.
 
 Covered here:
 (P0-1) provenance + eligibility + idempotency — historical /
-       warmup / catch-up candidates NEVER reach order
-       submission; one current setup does;
+       warmup / catch-up candidates reach the order path as
+       stamped evidence (survey 4.3-remainder: the stamp is
+       bookkeeping, the real checks decide); one instance is
+       routed once, never re-routed as a fresh burst;
 (P0-2) truthful scores (asymmetry vs sleeve base, separately
        named) + terminal decision semantics that reconcile in
        ONE view (journal summary AND /status counters);
@@ -77,23 +79,46 @@ def _candidate_records(runner, playbook="qm_m5"):
 
 # ------------------------------------------------------ P0-1 replay
 
-def test_replay_multiday_history_zero_orders(tmp_path):
-    """THE burst regression: multiple days of historical M5
-    patterns through a LIVE-mode runner -> ZERO order requests,
-    every candidate journaled as expired with truthful
-    provenance."""
+def test_replay_multiday_history_routes_stamped_touches(tmp_path):
+    """Survey 4.3-remainder REPLACED
+    test_replay_multiday_history_zero_orders: that test asserted
+    multiple days of historical M5 patterns through a LIVE-mode
+    runner produced ZERO order requests.  The stamp is evidence
+    now, never a refusal at the route — both historical touches
+    reach the executor, where the real checks decide.  They do
+    not decide alike: the 110-bar-old touch is refused by
+    judgment (the structure on the current frame reads LONG and
+    the candidate is SHORT — it fights the measured direction),
+    while the 19-bar-old touch passes and places.  The burst
+    regression this test guards is idempotency, not zero
+    orders: one instance is routed once, never re-routed as a
+    fresh burst (see test_instance_idempotent_across_restart)."""
     runner = _wire(_qm_runner(tmp_path), _history_frame())
     out = runner._run_qm_m5(_history_frame(), {})
     assert len(out) == 2  # both historical touches were SEEN
-    assert runner.executor.orders == []  # ...and NONE routed
-    recs = _candidate_records(runner)
-    assert len(recs) == 2
-    for rec in recs:
+    # Exactly one reaches an order: the 19-bar-old touch places;
+    # the 110-bar-old touch is refused downstream by judgment.
+    assert len(runner.executor.orders) == 1
+    assert runner.executor.orders[0]["alert_id"] == "MT5-qm_m5-122"
+    # The stamp is still journaled on the route record — result
+    # "proceeding", code gate.data — for BOTH touches.
+    stamps = [r for r in _evals(runner)
+              if r["outcome"] == "stamp_proceeding"]
+    assert len(stamps) == 2
+    for rec in stamps:
         dec = rec["decision"]
-        assert dec["result"] == "refused"
+        assert dec["result"] == "proceeding"
         assert dec["reason_code"] == "gate.data"
         assert dec["execution_eligible"] is False
-        assert dec["order_result"] == "not_attempted"
+        assert dec["order_result"] == "attempted"
+    recs = _candidate_records(runner)
+    assert len(recs) == 2
+    by_result = {r["decision"]["result"]: r for r in recs}
+    assert by_result["refused"]["decision"]["reason_code"] == \
+        "judgment.abstain"
+    assert by_result["accepted"]["decision"]["order_result"] in (
+        "filled", "placed_pending")
+    for rec in recs:
         prov = rec["candidate"]["provenance"]
         assert prov["touch_age_bars"] > lifecycle.QM_VALIDITY_WINDOW_BARS
         assert prov["execution_eligible"] is False
@@ -112,17 +137,30 @@ def test_replay_control_current_setup_routes(tmp_path):
     assert prov["execution_eligible"] is True
 
 
-def test_warmup_scan_never_routes_even_a_fresh_touch(tmp_path):
-    """Warmup provenance is categorically ineligible — even
-    when the touch is on the frame's last bar (the EC2 warm
-    start was exactly this shape)."""
+def test_warmup_scan_fresh_touch_proceeds_to_order(tmp_path):
+    """Survey 4.3-remainder REPLACED
+    test_warmup_scan_never_routes_even_a_fresh_touch: that test
+    asserted warmup provenance was categorically ineligible —
+    even when the touch is on the frame's last bar (the EC2 warm
+    start was exactly this shape).  The stamp is evidence now:
+    the warmup-discovered touch proceeds to the order path, the
+    boundary's evidence note fires with the real code, and the
+    order places.  The stamp is still journaled — the route
+    record carries it (result "proceeding", code
+    path.warmup_ineligible) — and the strategy layer still
+    never ran on it (analytical verdict "not_evaluated" on the
+    stamp record)."""
     runner = _wire(_qm_runner(tmp_path), _m5_fixture())
     runner._run_qm_m5(_m5_fixture(), {}, source="warmup_scan")
-    assert runner.executor.orders == []
-    rec = _candidate_records(runner)[0]
-    assert rec["decision"]["result"] == "not_executable"
+    assert len(runner.executor.orders) == 1
+    stamps = [r for r in _evals(runner)
+              if r["outcome"] == "stamp_proceeding"]
+    assert len(stamps) == 1
+    rec = stamps[0]
+    assert rec["decision"]["result"] == "proceeding"
     assert rec["decision"]["reason_code"] == "path.warmup_ineligible"
     assert rec["decision"]["execution_eligible"] is False
+    assert rec["decision"]["order_result"] == "attempted"
     assert rec["evaluation_source"] == "warmup_scan"
     assert rec["candidate"]["provenance"]["source"] == "warmup_scan"
     # Two layers: the strategy layer never ran (provenance),
@@ -131,6 +169,11 @@ def test_warmup_scan_never_routes_even_a_fresh_touch(tmp_path):
         "not_evaluated"
     assert rec["decision"]["execution"]["reason_code"] == \
         "path.warmup_ineligible"
+    cand = _candidate_records(runner)[0]
+    assert cand["decision"]["result"] == "accepted"
+    text = (tmp_path / "mt5_journal.jsonl").read_text()
+    assert "order proceeding qm_m5 despite execution-ineligible " \
+        "stamp (path.warmup_ineligible)" in text
 
 
 def test_provenance_five_timestamps_truthful(tmp_path):
@@ -153,12 +196,20 @@ def test_provenance_five_timestamps_truthful(tmp_path):
 
 def test_instance_idempotent_across_restart(tmp_path):
     """Same journal dir, NEW runner process state: the durable
-    seen-instance set means the historical setups are not even
-    re-journaled as candidates, let alone re-routed."""
+    seen-instance set means the historical setups are not
+    re-journaled as candidates on restart, let alone
+    re-routed.  Survey 4.3-remainder changed what the FIRST
+    run does — the stamped touches now reach the executor,
+    where the checks decide (the 19-bar-old touch places, the
+    110-bar-old is refused by judgment) — but the idempotency
+    property this test guards is untouched: one instance is
+    routed once, never re-routed as a fresh burst."""
     frame = _history_frame()
     r1 = _wire(_qm_runner(tmp_path), frame)
     r1._run_qm_m5(frame, {}, source="warmup_scan")
-    assert r1.executor.orders == []
+    # The first run routes the stamped touches: one places.
+    assert len(r1.executor.orders) == 1
+    assert r1.executor.orders[0]["alert_id"] == "MT5-qm_m5-122"
     journal_path = tmp_path / "mt5_journal.jsonl"
     before = [json.loads(line) for line in
               journal_path.read_text().splitlines() if line.strip()]
@@ -188,11 +239,12 @@ def test_order_path_backstop_stamp_is_evidence_not_refusal(
     is bookkeeping evidence now, never a refusal at the
     boundary — the order proceeds to the real checks and
     places, the stamp is journaled, and no ineligible stat is
-    counted (nothing was refused).  The stamp's own
-    enforcement upstream (the QM routes assess before
-    dispatch) is untouched — see the P0-1 replay tests above,
-    which still pin warmup candidates never reaching order
-    submission through the routes."""
+    counted (nothing was refused).  Survey 4.3-remainder
+    removed the stamp's own enforcement upstream too (the QM
+    routes assess and stamp, then dispatch) — see the P0-1
+    replay tests above, which now pin stamped warmup
+    candidates reaching order submission with the checks
+    deciding."""
     runner = _qm_runner(tmp_path)
     runner._stack = SimpleNamespace(frames={"H1": _flat_h1(30, 95.0)})
     runner._last_tick = {"mid": 96.0, "bid": 95.9, "ask": 96.1,
@@ -1062,10 +1114,18 @@ def test_assessment_marks_absent_fields_explicitly(tmp_path):
     assert "evidence" in a["capability_markers"]
 
 
-def test_assessment_verdict_vocabulary_and_expired(tmp_path):
-    """Warmup/expired provenance reads 'expired' in the owner's
-    vocabulary; every record of a full roster run carries an
-    assessment whose verdict is in the vocabulary."""
+def test_assessment_verdict_follows_outcome_not_stamp(tmp_path):
+    """Survey 4.3-remainder REPLACED
+    test_assessment_verdict_vocabulary_and_expired: that test
+    asserted warmup/expired provenance read 'expired' in the
+    owner's vocabulary on the candidate record.  The stamp is
+    evidence now, not a verdict — the route record reads
+    'watch' (observed-only: the stamp was read, the action is
+    on the executor's terminal record), and the candidate
+    record reads the executor's outcome ('signal' when the
+    order places, 'rejected' when a downstream check refuses).
+    Every record still carries an assessment whose verdict is
+    in the vocabulary."""
     runner, _stack = _full_stack_runner(tmp_path)
     runner._run_qm_m5(_history_frame(), source="warmup_scan")
     evals = _evals(runner)
@@ -1073,9 +1133,17 @@ def test_assessment_verdict_vocabulary_and_expired(tmp_path):
     for r in evals:
         assert r["assessment"]["verdict"] in (
             "signal", "watch", "no-setup", "rejected", "expired")
+    stamps = [r for r in evals
+              if r["outcome"] == "stamp_proceeding"]
+    assert stamps and all(
+        r["assessment"]["verdict"] == "watch" for r in stamps)
     cand = _candidate_records(runner)
-    assert cand and all(
-        r["assessment"]["verdict"] == "expired" for r in cand)
+    assert cand
+    for r in cand:
+        if r["decision"]["result"] == "accepted":
+            assert r["assessment"]["verdict"] == "signal"
+        else:
+            assert r["assessment"]["verdict"] == "rejected"
     # And the §G shadow range records never read as a signal or
     # a rejection: shadow evaluation is observation — 'watch'
     # when a candidate is seen, 'no-setup' when none is.

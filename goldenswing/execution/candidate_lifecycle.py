@@ -31,19 +31,27 @@ The contract this module owns:
   window closes).
 
 - SOURCE ELIGIBILITY: candidates produced by warmup scans,
-  restart catch-up, replay or backfill are ANALYTICAL ONLY —
-  categorically execution-ineligible, whatever their age.
-  Only a candidate whose touch is discovered on a live close
-  (``source == "live_close"``) inside its validity window may
-  reach the order path.
+  restart catch-up, replay or backfill are STAMPED
+  execution-ineligible, whatever their age.  The stamp is
+  EVIDENCE at the order path (survey 4.3 + remainder), never
+  a refusal: a stamped candidate proceeds to the executor and
+  the real checks decide.  Only a candidate whose touch is
+  discovered on a live close (``source == "live_close"``)
+  inside its validity window carries no stamp.
 
-- FAIL CLOSED: an age or provenance that cannot be established
-  is ineligible.  "Unknown" is never a free pass.
+- FAIL CLOSED (the stamp, not the route): an age or
+  provenance that cannot be established is stamped
+  ineligible.  "Unknown" is never a free pass — the stamp is
+  the honest record of the doubt, and the order path
+  journals it.
 
 - DEFENCE IN DEPTH: eligibility is stamped on the signal
-  object and re-checked at the top of the shared order path —
-  a candidate refused here is refused again there, so no
-  caller bug can route around this module.
+  object and journaled at the top of the shared order path
+  as evidence — so no caller can route around the
+  provenance record.  What stands between a stale setup
+  and an order is the real checks (stop geometry, data
+  freshness, hard lines, solvency, judgment, friction,
+  RiskGuards, margin, close rule), not the stamp.
 """
 from __future__ import annotations
 
@@ -85,33 +93,41 @@ def instance_key(playbook: str, *, pattern_ts, direction: int,
 def assess_eligibility(*, source: str, touch_age_bars,
                        validity_window_bars: int
                        ) -> tuple[bool, str | None, str]:
-    """May this candidate reach the order path?
+    """Compute the candidate's execution-eligibility verdict
+    (the stamp).
 
-    Returns (eligible, reason_code, reason).  Fail closed on
-    every doubt: unknown source, unknown age, expired window.
+    Returns (eligible, reason_code, reason).  The verdict is
+    EVIDENCE (survey 4.3 + remainder), never a refusal: doubt
+    stamps ineligible — unknown source, unknown age, expired
+    window — and the order path journals the stamp and lets
+    the real checks decide.
     """
     if source != SOURCE_LIVE_CLOSE:
         return (False, CODE_WARMUP_INELIGIBLE,
                 f"candidate source is {source!r}, not a live "
-                "close: warmup / catch-up / replay candidates "
-                "are analytical only and never reach the order "
-                "path")
+                "close: warmup / catch-up / replay provenance "
+                "is stamped execution-ineligible (survey 4.3: "
+                "the stamp is evidence, the order path decides)")
     if touch_age_bars is None:
         return (False, CODE_STALE_CANDIDATE,
                 "candidate age cannot be established (no touch "
-                "bar on record) — fail closed, no order")
+                "bar on record) — stamped ineligible: the age "
+                "is unknown (survey 4.3: evidence, not a "
+                "refusal)")
     if int(touch_age_bars) < 0:
         return (False, CODE_STALE_CANDIDATE,
                 f"candidate touch is {-int(touch_age_bars)} bars "
                 "in the FUTURE of the evaluated bar — provenance "
-                "is corrupt, fail closed, no order")
+                "is corrupt, stamped ineligible (survey 4.3: "
+                "evidence, not a refusal)")
     if int(touch_age_bars) > int(validity_window_bars):
         return (False, CODE_STALE_CANDIDATE,
                 f"candidate expired: touch is {int(touch_age_bars)}"
                 f" bars older than the evaluated bar (validity "
                 f"window {int(validity_window_bars)} bar(s)) — "
                 "the evaluated bar's freshness does not revive "
-                "an old setup")
+                "an old setup; stamped ineligible (survey 4.3: "
+                "evidence, not a refusal)")
     return (True, None,
             f"live-close candidate inside its validity window "
             f"(touch age {int(touch_age_bars)} bar(s))")

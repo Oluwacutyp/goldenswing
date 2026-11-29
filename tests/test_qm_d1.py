@@ -308,8 +308,10 @@ def test_runner_scans_d1_frame_not_h1_path(tmp_path):
     assert "qm_d1" not in names
     # Phase 2: present the frame as of the touch's own close
     # (touch at bar 31 = the last bar).  The full-history frame
-    # is late-discovery provenance — expired, never routed
-    # (candidate_lifecycle; covered in test_phase2_fixes.py).
+    # is late-discovery provenance — expired by the 1-bar
+    # window, but the stamp is evidence now, so the touch IS
+    # routed to the executor (survey 4.3-remainder; covered in
+    # test_phase2_fixes.py).
     df = _df(BEARISH).iloc[:32]
     stats: dict = {}
     first = runner._run_qm_d1(df, stats)

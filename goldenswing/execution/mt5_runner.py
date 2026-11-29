@@ -6279,9 +6279,11 @@ class MT5Runner:
         # evaluated here; later touches on their D1 close by
         # _refresh_bars).  Phase 2: the warm-start scan is
         # source="warmup_scan" — its candidates are journaled
-        # with full provenance and are categorically
-        # execution-ineligible (candidate_lifecycle); they can
-        # never reach the order path.
+        # with full provenance and stamped execution-ineligible
+        # (candidate_lifecycle); the stamp is evidence at the
+        # order path, never a refusal (survey 4.3 + remainder),
+        # so a stamped candidate proceeds to the executor and
+        # the real checks decide.
         self._run_qm_d1(self._stack.frames.get("D1"), stats,
                         source="warmup_scan")
         # M5 QM (funnel §2 native route): same shape — evaluate
@@ -17780,11 +17782,13 @@ class MT5Runner:
         # (market-closed, friction, RiskGuards, margin, order
         # selection).  A trader does not refuse a trade because
         # the bookkeeping cannot prove when the signal was born.
-        # The stamp's own enforcement lives upstream (the QM
-        # routes assess before dispatch); the boundary must not
-        # re-refuse on it.  Signals that were never stamped
-        # (the trigger path's own candidates, management layers
-        # on held positions) carry no stamp and are unaffected.
+        # Survey 4.3-remainder: the stamp's upstream enforcement
+        # is gone too — the QM routes hand stamped candidates to
+        # the executor with the verdict stamped honestly on the
+        # signal, so this note is where the stamp is named.
+        # Signals that were never stamped (the trigger path's own
+        # candidates, management layers on held positions) carry
+        # no stamp and are unaffected.
         if getattr(sig, "execution_eligible", True) is False:
             _code = str(getattr(sig, "ineligible_reason_code", None)
                         or "path.warmup_ineligible")
@@ -19142,11 +19146,13 @@ class MT5Runner:
         candidate_lifecycle) and is execution-eligible ONLY when
         discovered on a live close inside its validity window.
         Warmup scans (``source="warmup_scan"``), restart catch-up
-        and replays journal their candidates as analytical
-        records and NEVER reach the order path; a durable
-        seen-instance set makes routing idempotent across
-        restarts.  This closes the EC2 burst: 32 historical
-        touches re-routed as live orders on one stale bar.
+        and replays stamp their candidates execution-ineligible
+        — the stamp is evidence at the order path, never a
+        refusal (survey 4.3 + remainder): a stamped candidate
+        proceeds to the executor and the real checks decide.  A
+        durable seen-instance set makes routing idempotent
+        across restarts: one instance is routed once, never
+        re-routed as a fresh burst on a later scan.
 
         Before this route existed, qm_m5 sat in the H1 roster and
         the signal loop fed it the H1 frame: its M5 pattern
@@ -19300,30 +19306,34 @@ class MT5Runner:
                     eligible=eligible,
                     eligibility_code=elig_code)
                 if not eligible:
-                    # Analytical record only — NEVER the order
-                    # path.  Warmup/catch-up/replay provenance is
-                    # "not_executable" (ineligible bucket); an
-                    # expired or unageable LIVE candidate is a
-                    # refusal on a data fact (gate.data).
-                    _warm = (elig_code ==
-                             _lifecycle.CODE_WARMUP_INELIGIBLE)
+                    # Survey 4.3-remainder: the stamp is EVIDENCE,
+                    # never a refusal at the route — the candidate
+                    # proceeds to the executor below, where the
+                    # real checks decide.  This record is a routing
+                    # annotation, NOT a candidate record: its
+                    # outcome is "stamp_proceeding", so the census
+                    # counts the candidate once, on the executor's
+                    # terminal record.  The stamp (code + reason)
+                    # rides this record, the journal note, and the
+                    # provenance the executor carries to the
+                    # boundary — where the boundary journals it as
+                    # evidence too (lane 23).
                     self._emit_eval(
                         playbook="qm_m5",
                         evaluation_clock="m5_close",
                         intended_tf="M5", actual_input_tf="M5",
                         last_bar_ts=last_bar_ts,
                         data_freshness_s=freshness_s,
-                        outcome="candidate_emitted",
+                        outcome="stamp_proceeding",
                         reason_code=elig_code, reason=elig_reason,
                         candidate=self._candidate_dict(sig, None,
                                                        prov),
                         decision={
-                            "result": ("not_executable" if _warm
-                                       else "refused"),
+                            "result": "proceeding",
                             "reason_code": elig_code,
                             "reason": elig_reason,
                             "execution_eligible": False,
-                            "order_result": "not_attempted",
+                            "order_result": "attempted",
                             **_verdict_blocks(
                                 analytical="not_evaluated",
                                 analytical_code=None,
@@ -19335,22 +19345,9 @@ class MT5Runner:
                     self.journal.log_note(
                         f"mt5 qm_m5 "
                         f"{'+' if touch['direction'] > 0 else '-'}1 "
-                        f"touch {touch_ts} — NOT routed: "
-                        f"{elig_reason}")
-                    self._mark_instance_seen(
-                        key, elig_code or "ineligible")
-                    seen[key] = elig_code or "ineligible"
-                    # PASS 3 — the book mirrors the ineligible
-                    # candidate too: born and closed on the
-                    # record above (funnel-wide audit).
-                    self._book_mirror_native(
-                        "qm_m5", "qm_m5_native", key=key,
-                        sig=sig, prov=prov, disposition="closed",
-                        detail=f"{elig_code}: {elig_reason}")
-                    self._qm_m5_last_logged = max(
-                        self._qm_m5_last_logged,
-                        int(cand.signal_index))
-                    continue
+                        f"touch {touch_ts} — stamp {elig_code}: "
+                        f"{elig_reason} — proceeding to the order "
+                        "path as evidence (survey 4.3-remainder)")
                 self.journal.log_note(
                     f"mt5 qm_m5 "
                     f"{'+' if touch['direction'] > 0 else '-'}1 "
@@ -19402,7 +19399,15 @@ class MT5Runner:
                     self._mark_instance_seen(key, "path.exception")
                     seen[key] = "path.exception"
                     _outcome_code = "path.exception"
-                if _outcome_code == _FRICTION_CODE:
+                # Survey 4.3-remainder: RULING 6's setup-alive
+                # rule is for LIVE setups.  A stamped candidate's
+                # window has closed — it gets one executor pass,
+                # so a friction refusal CONSUMES it instead of
+                # holding it alive: holding it would re-evaluate
+                # the same stale touch on every close, forever
+                # (the stamp never clears on re-evaluation).
+                _stamped = not eligible
+                if _outcome_code == _FRICTION_CODE and not _stamped:
                     # RULING 6: a friction refusal does NOT
                     # consume the setup — the dedupe cursor holds
                     # BELOW this touch, so the next M5 close
@@ -19423,6 +19428,13 @@ class MT5Runner:
                         self._mark_instance_seen(
                             key, _outcome_code or "terminal")
                         seen[key] = _outcome_code or "terminal"
+                    if _outcome_code == _FRICTION_CODE:
+                        self.journal.log_note(
+                            f"mt5 qm_m5: friction refusal at "
+                            f"{touch['touch_ts']} on a stamped "
+                            f"candidate ({elig_code}) — consumed, "
+                            "not held for re-evaluation (survey "
+                            "4.3-remainder)")
                 # PASS 3 — the disposition mirror: friction
                 # leaves the scenario standing as triggered
                 # (RULING 6 — it re-evaluates next close and the
@@ -19430,7 +19442,7 @@ class MT5Runner:
                 # order-path exception closes it with the
                 # exception named; anything else is classified
                 # from the order-desk counters.
-                if _outcome_code == _FRICTION_CODE:
+                if _outcome_code == _FRICTION_CODE and not _stamped:
                     self._book_mirror_native(
                         "qm_m5", "qm_m5_native", key=key,
                         sig=sig, prov=prov,
@@ -19438,6 +19450,14 @@ class MT5Runner:
                         detail="friction refusal (risk.friction) "
                                "— setup stays alive for "
                                "re-evaluation (RULING 6)")
+                elif _outcome_code == _FRICTION_CODE:
+                    self._book_mirror_native(
+                        "qm_m5", "qm_m5_native", key=key,
+                        sig=sig, prov=prov, disposition="closed",
+                        detail="friction refusal on a stamped "
+                               f"candidate ({elig_code}) — consumed, "
+                               "not held for re-evaluation (survey "
+                               "4.3-remainder)")
                 elif _outcome_code == "path.exception":
                     self._book_mirror_native(
                         "qm_m5", "qm_m5_native", key=key,
@@ -19618,12 +19638,21 @@ class MT5Runner:
         atr_m5 = float(sig.atr or atr14(m5_df))
         alert_id = f"MT5-qm_m5-{sig.index}"
         lc = dict(getattr(sig, "live_context", None) or {})
-        # Phase 2: this route only receives candidates the
-        # lifecycle assessed as execution-eligible; stamp the
-        # verdict on the signal so the shared order path can
-        # see it as evidence (survey 4.3: the stamp never
-        # refuses at the boundary).
-        sig.execution_eligible = True
+        # Phase 2: stamp the lifecycle verdict HONESTLY on the
+        # signal — eligible candidates carry True; a stamped
+        # candidate carries False plus its reason code, so the
+        # shared order path sees the stamp as evidence (survey
+        # 4.3-remainder: the boundary journals it and proceeds).
+        # The old line forced True here ("this route only
+        # receives eligible candidates") — that erased the stamp
+        # before the boundary could read it.
+        _prov_eligible = bool((provenance or {}).get(
+            "execution_eligible", True))
+        sig.execution_eligible = _prov_eligible
+        if not _prov_eligible:
+            sig.ineligible_reason_code = str(
+                (provenance or {}).get("eligibility_code") or
+                "path.warmup_ineligible")
         # Step 17: the candidate's parent identity is its
         # candidate_lifecycle instance; its trigger identity is
         # the touch event itself (instance @ pattern_touch_ts) —
@@ -20287,25 +20316,33 @@ class MT5Runner:
                         _lifecycle.QM_VALIDITY_WINDOW_BARS),
                     eligible=eligible, eligibility_code=elig_code)
                 if not eligible:
-                    _warm = (elig_code ==
-                             _lifecycle.CODE_WARMUP_INELIGIBLE)
+                    # Survey 4.3-remainder: the stamp is EVIDENCE,
+                    # never a refusal at the route — the candidate
+                    # proceeds to the executor below, where the
+                    # real checks decide.  This record is a routing
+                    # annotation, NOT a candidate record: its
+                    # outcome is "stamp_proceeding", so the census
+                    # counts the candidate once, on the executor's
+                    # terminal record.  (The D1 route consumes
+                    # every touch it evaluates — the seen mark
+                    # below is unconditional — so no friction-hold
+                    # loop exists here to bound, unlike qm_m5.)
                     self._emit_eval(
                         playbook="qm_d1",
                         evaluation_clock="d1_close",
                         intended_tf="D1", actual_input_tf="D1",
                         last_bar_ts=touch_ts,
                         data_freshness_s=_freshness_s,
-                        outcome="candidate_emitted",
+                        outcome="stamp_proceeding",
                         reason_code=elig_code, reason=elig_reason,
                         candidate=self._candidate_dict(sig, None,
                                                        prov),
                         decision={
-                            "result": ("not_executable" if _warm
-                                       else "refused"),
+                            "result": "proceeding",
                             "reason_code": elig_code,
                             "reason": elig_reason,
                             "execution_eligible": False,
-                            "order_result": "not_attempted",
+                            "order_result": "attempted",
                             **_verdict_blocks(
                                 analytical="not_evaluated",
                                 eligible=False,
@@ -20316,18 +20353,10 @@ class MT5Runner:
                     self.journal.log_note(
                         f"mt5 qm_d1 "
                         f"{'+' if touch['direction'] > 0 else '-'}1 "
-                        f"touch {touch_ts.date()} — NOT routed: "
-                        f"{elig_reason}")
-                    self._mark_instance_seen(
-                        key, elig_code or "ineligible")
-                    seen[key] = elig_code or "ineligible"
-                    # PASS 3 — the book mirrors the ineligible
-                    # candidate too (funnel-wide audit).
-                    self._book_mirror_native(
-                        "qm_d1", "qm_d1_native", key=key,
-                        sig=sig, prov=prov, disposition="closed",
-                        detail=f"{elig_code}: {elig_reason}")
-                    continue
+                        f"touch {touch_ts.date()} — stamp "
+                        f"{elig_code}: {elig_reason} — proceeding "
+                        "to the order path as evidence (survey "
+                        "4.3-remainder)")
                 self.journal.log_note(
                     f"mt5 qm_d1 "
                     f"{'+' if touch['direction'] > 0 else '-'}1 "
@@ -20453,9 +20482,21 @@ class MT5Runner:
         """One fresh qm_d1 touch through the desk machinery."""
         stats = stats if stats is not None else {}
         engine = self._get_engine()
-        # Phase 2: eligibility stamp for the order-path backstop
-        # (this route only receives eligible candidates).
-        sig.execution_eligible = True
+        # Phase 2: stamp the lifecycle verdict HONESTLY on the
+        # signal — eligible candidates carry True; a stamped
+        # candidate carries False plus its reason code, so the
+        # shared order path sees the stamp as evidence (survey
+        # 4.3-remainder: the boundary journals it and proceeds).
+        # The old line forced True here ("this route only
+        # receives eligible candidates") — that erased the stamp
+        # before the boundary could read it.
+        _prov_eligible = bool((provenance or {}).get(
+            "execution_eligible", True))
+        sig.execution_eligible = _prov_eligible
+        if not _prov_eligible:
+            sig.ineligible_reason_code = str(
+                (provenance or {}).get("eligibility_code") or
+                "path.warmup_ineligible")
         # Step 17: same identity stamping as the qm_m5 route —
         # parent = the candidate_lifecycle instance, trigger =
         # the touch event.
