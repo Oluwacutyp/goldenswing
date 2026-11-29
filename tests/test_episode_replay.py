@@ -175,12 +175,18 @@ def test_hot_scalp_leg_exhibits(tmp_path):
     assert a["legacy"]["net_rr"] == pytest.approx(0.0764, abs=1e-3)
     assert a["legacy"]["verdict"] == "blocked"
     b = ex["B"]
-    # The honest block: one true objective, 1.126 < 1.20.
-    assert b["event"] == "candidate_blocked"
-    assert b["plan_kind"] == "blocked"
-    assert b["legs"] == [{"price": 4022.522, "verdict": "rejected",
+    # Survey finding 1.4: B's one true objective prices at 1.126R
+    # net — below the old 1.20R floor, a real scalp.  The floor no
+    # longer kills the setup; the candidate promotes with the
+    # measured reward carried (the legacy shadow still records the
+    # old block at 0.096R).
+    assert b["event"] == "candidate"
+    assert b["plan_kind"] == "standard"
+    assert b["legs"] == [{"price": 4022.522, "verdict": "selected",
                           "net_rr": pytest.approx(1.1264, abs=1e-3)}]
-    assert b["headline_net_rr"] == pytest.approx(0.0963, abs=1e-3)
+    assert b["legacy"]["verdict"] == "blocked"
+    assert b["legacy"]["net_rr"] == pytest.approx(0.0963, abs=1e-3)
+    assert "headline_net_rr" not in b
     # The window census behind the exhibits (journal facts).
     assert facts["geometry_blocked_by_direction"] == {"1": 78, "-1": 9}
     assert facts["geometry_blocked_total"] == 121

@@ -761,8 +761,15 @@ def _verdicts(result: dict) -> dict:
         geo = legs["hot_scalp"]["geometry_blocked_by_direction"]
         ok_a = bool(a and a.get("event") == "candidate"
                     and a.get("legs") and a["legs"][0]["net_rr"] >= 1.20)
-        ok_b = bool(b and b.get("event") == "candidate_blocked"
-                    and b.get("plan_kind") == "blocked")
+        # Survey finding 1.4: the 1.20R floor no longer kills a
+        # setup.  Exhibit B's one true objective prices at 1.126R
+        # net — below the old floor, a real scalp — so the current
+        # engine promotes it with the measured reward carried, and
+        # the legacy shadow still records the old block.
+        ok_b = bool(b and b.get("event") == "candidate"
+                    and b.get("plan_kind") == "standard"
+                    and b.get("legs") and b["legs"][0]["net_rr"] > 0
+                    and b["legs"][0]["net_rr"] < 1.20)
         out["WS2 Hot Scalp targets"] = {
             "verdict": "DEMONSTRATED" if (ok_a and ok_b) else "PARTIAL",
             "evidence": (
@@ -773,12 +780,13 @@ def _verdicts(result: dict) -> dict:
                 f"engine emits {a.get('event') if a else '?'}, plan "
                 f"{a.get('plan_kind') if a else '?'}, legs "
                 f"{a.get('legs') if a else '?'}; Exhibit B "
-                f"(hs-ade06913): current engine still blocks it "
+                f"(hs-ade06913): current engine promotes it "
                 f"({b.get('event') if b else '?'}), its one true "
                 f"objective pricing "
                 f"{(b.get('legs') or [{}])[0].get('net_rr') if b else '?'} "
-                f"< 1.20 — the floor was not lowered and no target was "
-                f"invented")}
+                f"— below the old 1.20 floor, a real scalp; the "
+                f"measured reward rides the candidate and the "
+                f"system-wide cost gate judges it downstream")}
     if "handoff" in legs:
         finals = legs["handoff"]["finals"]
         named = all(f["terminal"] for f in finals.values())

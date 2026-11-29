@@ -50,6 +50,12 @@ class HotScalpConfig:
     stop_buffer_atr: float = 0.15
     trigger_band_atr: float = 0.08
     max_spread_atr_m1: float = 0.20
+    # Recorded on every plan for reference only.  This value no
+    # longer gates promotion (survey finding 1.4): a leg is
+    # selectable when it still pays NET reward, and the only
+    # reward/cost bar is the system-wide cost gate at the order
+    # boundary (net-tp1-r >= 0.6, confluence.py), which this sleeve
+    # never consults or moves.
     min_net_reward_risk: float = 1.20
     fresh_m1_seconds: float = 120.0
     fresh_m5_seconds: float = 600.0
@@ -508,18 +514,23 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     long, bid for a short — the spread/slippage between the mid
     reference and the fill is paid there, and the exit half-spread
     comes off each leg's reward), against the setup's structural
-    invalidation.  Each leg is judged against the UNCHANGED
-    ``min_net_reward_risk`` floor:
+    invalidation.  There is NO reward floor: a leg is selectable
+    when it still pays NET reward at the attainable entry (gross
+    reward minus the exit half-spread).  Reward is a sizing and
+    target decision, not a pass/fail on the setup's existence
+    (survey finding 1.4) — the only reward/cost bar is the
+    system-wide cost gate at the order boundary (net-tp1-r >= 0.6,
+    confluence.py), which this sleeve never consults or moves.
 
     - ``exhausted``: no gross reward remains at the attainable
       entry (price already travelled to/past the objective);
-    - ``rejected``: reward remains but net geometry is below the
-      floor;
-    - ``selected``: the first leg that clears the floor — the
-      planned objective; later legs that clear it are ``viable``.
+    - ``rejected``: gross reward remains but the spread eats it —
+      no net reward remains, so there is no trade on this leg;
+    - ``selected``: the first leg that still pays net reward — the
+      planned objective; later legs that pay net are ``viable``.
 
     Net R/R is monotonic along the hierarchy (same risk, growing
-    reward), so the first clearing leg is the honest plan: TP1 when
+    reward), so the first paying leg is the honest plan: TP1 when
     TP1 still pays, the continuation objective when it does not.
     No leg's price ever comes from anywhere but the hierarchy the
     setup was created with.
@@ -538,10 +549,10 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
             verdict = "exhausted"
             reason = ("no reward remains at the attainable entry — "
                       "price already reached this objective")
-        elif net_reward <= 0 or net_rr < cfg.min_net_reward_risk:
+        elif net_reward <= 0:
             verdict = "rejected"
-            reason = (f"net geometry {net_rr:.3f}R is below the "
-                      f"unchanged {cfg.min_net_reward_risk:.2f}R floor")
+            reason = ("no net reward remains at the attainable entry — "
+                      "the spread eats the gross reward")
         elif planned_rank is None:
             verdict = "selected"
             planned_rank = rank
@@ -576,6 +587,8 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         "entry_reference_mid": float(entry_mid),
         "risk": risk,
         "spread": float(spread),
+        # Recorded for reference only; it no longer gates anything
+        # (survey finding 1.4).
         "min_net_reward_risk": float(cfg.min_net_reward_risk),
         "legs": legs,
         "planned_objective": (planned["price"] if planned else None),
@@ -868,6 +881,13 @@ class HotScalpResearchEngine:
                             "target": float(_legacy_target),
                             "risk": _l_risk, "reward": _l_reward,
                             "net_rr": _l_net,
+                            # The shadow verdict records what the
+                            # LEGACY planner would have decided under
+                            # its own (retired) 1.20R floor rule — the
+                            # audit trail that reproduces the journal
+                            # block exactly.  It never decides
+                            # anything; the live rule is net reward
+                            # > 0 (survey finding 1.4).
                             "verdict": ("candidate"
                                         if _l_risk > 0 and _l_reward > 0
                                         and _l_net >=
@@ -917,7 +937,7 @@ class HotScalpResearchEngine:
                                     key=lambda leg: leg["net_rr"])
                         _ev = {"event": "candidate_blocked",
                                "setup_id": sid,
-                               "reason_code": "geometry.net_rr_below_min",
+                               "reason_code": "geometry.no_positive_net_reward",
                                "target_plan": _plan,
                                "legacy_geometry": legacy_geometry}
                         # The headline risk/reward/net_rr keep the
@@ -935,7 +955,8 @@ class HotScalpResearchEngine:
                             _ev["net_rr"] = _best["net_rr"]
                         if self.store.terminate(
                                 sid, "blocked",
-                                "net reward/risk below Hot Scalp geometry requirement",
+                                "no objective pays positive net reward "
+                                "at the attainable entry",
                                 now_ts):
                             self._spread_deferred.discard(sid)
                             events.append(_ev)
@@ -964,14 +985,15 @@ class HotScalpResearchEngine:
                     reward = (target - mid) if direction > 0 else (mid - target)
                     net_rr = ((reward - spread) / (risk + spread)
                               if risk > 0 and reward > spread else 0.0)
-                    if risk <= 0 or reward <= 0 or net_rr < self.cfg.min_net_reward_risk:
+                    if risk <= 0 or reward <= 0 or net_rr <= 0:
                         if self.store.terminate(sid, "blocked",
-                                                "net reward/risk below Hot Scalp geometry requirement",
+                                                "no positive net reward "
+                                                "at the attainable entry",
                                                 now_ts):
                             self._spread_deferred.discard(sid)
                             events.append({"event": "candidate_blocked",
                                            "setup_id": sid,
-                                           "reason_code": "geometry.net_rr_below_min",
+                                           "reason_code": "geometry.no_positive_net_reward",
                                            "risk": risk, "reward": reward,
                                            "net_rr": net_rr})
                         continue
