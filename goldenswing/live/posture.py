@@ -98,11 +98,20 @@ def session_posture(now, *, spread_ratio: float | None = None
         et = -1.0
     wide = spread_ratio is not None and spread_ratio >= 2.0
     if 17.0 <= et < 18.0:
+        # Finding 4.1: the note must not claim a spread reading
+        # that was never taken.  spread_ratio None means no
+        # measurement exists (the runner's _spread_ratio starts
+        # None) — the clock alone is never the proof of dead, so
+        # the hour stays tradeable, but "spread normal" is only
+        # said when a real normal spread was measured.
         return SessionPosture(
             "rollover", dead=bool(wide),
             note=("rollover 17:00-18:00 ET"
                   + (" — spread blown (dead)" if wide
-                     else " — spread normal, tradeable")))
+                     else (" — spread normal, tradeable"
+                           if spread_ratio is not None
+                           else " — spread unmeasured, "
+                                "tradeable"))))
     if sess == "asia":
         return SessionPosture(
             "asia",
