@@ -76,6 +76,16 @@ def bias_frame():
 
 def zone_frame():
     flat = [(95, 105, 95, 105)]
+    # Last flat stretch is a doji (close == open, at the bottom of
+    # its range): the neutral filler must not close above the
+    # resistance swing highs (100) at the short entry, or the
+    # corrected bias read (survey finding 2.4) sees a bullish
+    # CHoCH/MSB there and flips D1 +1, and the short never fires.
+    # A close at the top (105) did exactly that -- an artifact of
+    # the filler, not structure this test intends to measure.  The
+    # doji prints no structure event (zero body), so the bias at
+    # the short entry stays -1 and both known trades fire.
+    flat_tail = [(95, 105, 95, 95)]
     support = [(115, 120, 110, 115), (110, 115, 105, 110),
                (105, 110, 100, 105), (110, 115, 105, 110),
                (115, 120, 110, 115), (113, 118, 108, 113),
@@ -86,7 +96,7 @@ def zone_frame():
                   (90, 95, 85, 90), (85, 90, 80, 85), (87, 92, 82, 87),
                   (91, 96, 86, 91), (93, 98, 88, 93), (95, 100, 90, 95),
                   (92, 97, 87, 92), (94, 99, 89, 94)]
-    rows = flat * 28 + support + flat * 15 + resistance + flat * 7
+    rows = flat * 28 + support + flat * 15 + resistance + flat_tail * 7
     assert len(rows) == 72
     return _df(rows)
 

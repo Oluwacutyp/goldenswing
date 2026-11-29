@@ -93,7 +93,8 @@ import pandas as pd
 from ..entry.validator import SHAPE_PRIORITY, confirm_at_poi
 from ..reader.session_timeframes import compose as _compose_session
 from .multitf import (SWING, TimeframeConfig, atr14, detect_bos_msch_choch,
-                      evaluate as _mtf_evaluate, evaluate_bias, find_swings,
+                      evaluate as _mtf_evaluate, evaluate_bias,
+                      evaluate_bias_detail, find_swings,
                       poi_for_direction, zones_by_side)
 from .range import (RangeDef, detect_range, range_setup,
                     resolve_range_touch)
@@ -283,7 +284,8 @@ def _range_verdict(verdict: dict, legs: dict,
     verdict["sweep_confirmed_edges"] = []
     verdict["cooldown_edges"] = []
     verdict["bias_h4"] = int(evaluate_bias(sliced["H4"],
-                                            swing_n=swing_n))
+                                            swing_n=swing_n,
+                                            faster=sliced["H1"]))
     verdict["h4_context"] = "range"
     legs["d1_bias"] = _leg(
         True, "range_regime: D1 flat -> RANGE (trend legs N/A)")
@@ -436,7 +438,15 @@ def evaluate_hierarchy(stack: TimeframeStack | dict,
     legs["data"] = _leg(True, "")
 
     # --- leg 1: D1 bias.
-    bias_d1 = evaluate_bias(sliced["D1"], swing_n=swing_n)
+    # The bias read itself turns on a confirmed first break on H4
+    # (survey finding 2.4): the D1 bias used the same stale
+    # two-swing mechanism as the M15 bias, so after a reversal it
+    # kept the old direction until the new structure confirmed
+    # twice.  The overturn is named in the leg reason when it
+    # happens, so the journal shows what turned the bias.
+    bias_d1_detail = evaluate_bias_detail(
+        sliced["D1"], swing_n=swing_n, faster=sliced["H4"])
+    bias_d1 = bias_d1_detail["bias"]
     verdict["bias_d1"] = int(bias_d1)
     if bias_d1 == 0:
         # D1 flat is RANGE regime, not a shutdown: look for a
@@ -460,7 +470,9 @@ def evaluate_hierarchy(stack: TimeframeStack | dict,
                               asof=asof, h1_close=h1_close,
                               swing_n=swing_n, qm_touch=qm_touch,
                               amd_phase=amd_phase)
-    legs["d1_bias"] = _leg(True, "")
+    legs["d1_bias"] = _leg(
+        True,
+        bias_d1_detail["detail"] if bias_d1_detail["overturn"] else "")
 
     # --- leg 2: H4 context (recorded, never a vote).
     # H4 supplies the POI zone; D1 supplies the direction.  An H4
@@ -472,9 +484,17 @@ def evaluate_hierarchy(stack: TimeframeStack | dict,
     # containment / trigger / score downstream).  The leg stays
     # in LEG_ORDER as the recorded context so verdict shape and
     # /status leg reporting do not change.
-    bias_h4 = evaluate_bias(sliced["H4"], swing_n=swing_n)
+    # H4 rides the same stale mechanism as D1 (survey finding 2.4),
+    # so its bias turns on a confirmed first break on H1 the same
+    # way.  H4 is still recorded, never a vote — the correction only
+    # stops it misstating the pullback context.
+    bias_h4_detail = evaluate_bias_detail(
+        sliced["H4"], swing_n=swing_n, faster=sliced["H1"])
+    bias_h4 = bias_h4_detail["bias"]
     verdict["bias_h4"] = int(bias_h4)
     verdict["h4_context"] = _h4_context(bias_d1, bias_h4)
+    overturn_note = (f" [{bias_h4_detail['detail']}]"
+                     if bias_h4_detail["overturn"] else "")
     if bias_h4 == 0:
         legs["h4_agree"] = _leg(
             True, "h4_flat: no H4 bias — H4 supplies the POI only")
@@ -482,9 +502,9 @@ def evaluate_hierarchy(stack: TimeframeStack | dict,
         legs["h4_agree"] = _leg(
             True, f"h4_pullback: H4 bias {bias_h4:+d} vs D1 "
                    f"{bias_d1:+d} — pullback into the D1-side POI; "
-                   f"direction stays D1")
+                   f"direction stays D1{overturn_note}")
     else:
-        legs["h4_agree"] = _leg(True, "h4_aligned")
+        legs["h4_agree"] = _leg(True, f"h4_aligned{overturn_note}")
 
     # --- legs 3-4: H4 zone + H1 trigger via the shared structural
     # engine (SWING preset, hard veto OFF — always).
@@ -1108,7 +1128,11 @@ def _live_setup_impl(stack: TimeframeStack | dict, *,
     if d1 is None or len(d1) < need or h4 is None or len(h4) < need \
             or h1 is None or len(h1) < need:
         return None, "insufficient_bars"
-    bias_d1 = evaluate_bias(d1, swing_n=swing_n)
+    # The armed setup's biases are the same corrected reads as the
+    # verdict's (survey finding 2.4): D1 turns on an H4 first break,
+    # H4 on an H1 first break — otherwise the setup and the verdict
+    # would disagree about the direction.
+    bias_d1 = evaluate_bias(d1, swing_n=swing_n, faster=h4)
     if bias_d1 == 0:
         # D1 flat is RANGE regime, not a shutdown: arm the range
         # setup when a defined H4/D1 range exists.  Only when NO
@@ -1122,7 +1146,7 @@ def _live_setup_impl(stack: TimeframeStack | dict, *,
             return None, (
                 "d1_flat: D1 bias is flat — no defined range "
                 "(HOLD: no range to trade)")
-        bias_h4 = evaluate_bias(h4, swing_n=swing_n)
+        bias_h4 = evaluate_bias(h4, swing_n=swing_n, faster=h1)
         atr_h1 = atr14(h1)
         buf = float(SWING.breakout_atr * atr_h1) if atr_h1 > 0 else 0.0
         trig_highs, trig_lows = find_swings(
@@ -1135,7 +1159,7 @@ def _live_setup_impl(stack: TimeframeStack | dict, *,
                            h4_highs=[float(p) for _, p in h4_highs],
                            h4_lows=[float(p) for _, p in h4_lows],
                            swing_n=swing_n), "armed_range"
-    bias_h4 = evaluate_bias(h4, swing_n=swing_n)
+    bias_h4 = evaluate_bias(h4, swing_n=swing_n, faster=h1)
     # NO H4-agreement requirement here — that was the 2026-10-16
     # zero-signal root cause.  Requiring H4 bias == D1 bias is
     # democracy (two votes), not hierarchy: during a pullback H4

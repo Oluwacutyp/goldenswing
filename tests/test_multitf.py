@@ -252,3 +252,182 @@ def test_presets_exist_and_scalp_m1_hypothesis_documented():
     assert (SCALP_M1.zone_tf, SCALP_M1.trigger_tf) == ("M5", "M1")
     with pytest.raises(ValueError):
         get_preset("nope")
+
+# ------------------------------------------------- first-break bias (2.4)
+# The swing read alone lags by construction (it needs two confirmed
+# swing pairs), so after a turn it keeps pointing the old way while a
+# faster clock has already confirmed the new one.  The bias read
+# itself must turn on the confirmed first break (owner, 2026-11-28:
+# "fix the system so it doesn't go stale") — the D1 bias used the
+# same stale mechanism as the M15 bias, whose fix (b53df43) is the
+# shape reused here.  The frame constructions below were validated
+# against patterns.trend_bias (the proven M15 fix) before these
+# tests were written: trend_bias(D1, faster=H4) flips on the same
+# frames, so a failure here is the D1 read being stale, not the
+# fixture being wrong.
+import math as _math
+
+
+def _closes_frame(closes, start="2026-01-01"):
+    """OHLC frame from closes: open = prev close, high/low = close ±0.25."""
+    rows, prev = [], closes[0]
+    for c in closes:
+        rows.append((prev, c + 0.25, c - 0.25, c))
+        prev = c
+    return mk_bars(rows, start)
+
+
+def _bull_closes(n=36, start=100.0, slope=0.3, amp=1.5):
+    """Rising zigzag closes (period-7 sine): confirmed bull swings."""
+    return [start + slope * t + amp * _math.sin(2 * _math.pi * t / 7.0)
+            for t in range(n)]
+
+
+def _d1_bull():
+    return _closes_frame(_bull_closes(40))
+
+
+def _d1_flat():
+    """No trend: the sine alone, so the swing read is mixed (0)."""
+    return _closes_frame(
+        [100.0 + 1.5 * _math.sin(2 * _math.pi * t / 7.0)
+         for t in range(40)])
+
+
+def _h4_break_msb():
+    """H4: bull structure, then a break whose last bar closes below
+    the most recent AND the older swing low — a CHoCH that cleared
+    the minor level too (MSB)."""
+    base = _bull_closes(36)
+    return _closes_frame(base + [base[-1] - 0.5, base[-1] - 1.5,
+                                 base[-1] - 3.0, 105.09])
+
+
+def _h4_break_msch():
+    """H4: bull structure, then a break whose last bar clears the
+    most recent swing low (108.19) but NOT the older minor low
+    (106.09) — MSCH only, no MSB anywhere in the window."""
+    base = _bull_closes(36)
+    return _closes_frame(base + [base[-1] - 0.5, base[-1] - 1.5,
+                                 base[-1] - 2.5, 107.0])
+
+
+def _h4_no_break():
+    """H4: bull structure, then a dip that stops above the most
+    recent swing low — no confirmed break."""
+    base = _bull_closes(36)
+    return _closes_frame(base + [base[-1] - 0.5, base[-1] - 1.0,
+                                 base[-1] - 0.3, 108.6])
+
+
+def _h4_wick():
+    """H4: bull structure, then a bar whose LOW sweeps below the
+    swing low but whose close returns above it — a wick, not a
+    break."""
+    base = _bull_closes(36)
+    rows, prev = [], base[0]
+    for c in base:
+        rows.append((prev, c + 0.25, c - 0.25, c))
+        prev = c
+    rows.append((base[-1], base[-1] + 0.2, 104.0, 109.5))
+    return mk_bars(rows)
+
+
+def test_bias_without_faster_is_the_old_swing_read():
+    """Control: without a faster clock the read is exactly the old
+    two-swing read — bull, bear and flat unchanged."""
+    assert evaluate_bias(_d1_bull()) == 1
+    assert evaluate_bias(_h4_break_msb()) == 1
+    assert evaluate_bias(_d1_flat()) == 0
+
+
+def test_bias_turns_on_first_break_not_two_swings():
+    """D1 swing read is still +1 (no two confirmed bearish D1
+    swings exist); the H4 frame already printed a confirmed
+    bearish first break (MSB).  The bias reads the new direction."""
+    d1, h4 = _d1_bull(), _h4_break_msb()
+    assert evaluate_bias(d1) == 1, "raw D1 swing read not stale"
+    assert evaluate_bias(d1, faster=h4) == -1
+
+
+def test_bias_holds_through_msch_pullback():
+    """An MSCH does NOT flip the slow bias.  The H4 frame breaks
+    only the most recent swing low while the older minor low holds
+    — the pullback configuration, not a reversal.  The D1 bias stays
+    +1 through the pullback leg: flipping on every MSCH would turn
+    the bias on the very leg the pullback playbook trades (D1 -1 +
+    H4 +1 into the D1-side POI) and the lecture setup could never
+    arm.  Only a CHoCH / MSB — both levels broken — overturns it.
+    (Control, not failing-first: pristine never flips at all, so it
+    passes there too — the failing-first tests are the CHoCH / MSB
+    flips above.)"""
+    d1, h4 = _d1_bull(), _h4_break_msch()
+    assert evaluate_bias(d1, faster=h4) == 1
+    from goldenswing.live.multitf import evaluate_bias_detail
+    detail = evaluate_bias_detail(d1, faster=h4)
+    assert detail["base_bias"] == 1
+    assert detail["bias"] == 1
+    assert detail["overturn"] == 0
+    assert detail["overturn_kind"] is None
+
+
+def test_bias_detail_names_the_overturn():
+    """The detail names the flipping break, so a caller (and the
+    journal) can say what overturned the swing read."""
+    d1, h4 = _d1_bull(), _h4_break_msb()
+    from goldenswing.live.multitf import evaluate_bias_detail
+    detail = evaluate_bias_detail(d1, faster=h4)
+    assert detail["base_bias"] == 1
+    assert detail["bias"] == -1
+    assert detail["overturn"] == -1
+    assert detail["overturn_kind"] == "MSB"
+    assert "MSB reversal overrides" in detail["detail"]
+
+
+def test_no_break_keeps_the_bias():
+    """A faster frame with no confirmed break leaves the bias alone."""
+    assert evaluate_bias(_d1_bull(), faster=_h4_no_break()) == 1
+
+
+def test_wick_only_is_not_a_break():
+    """A wick past the level with the close back above it is not a
+    confirmed break — the bias does not turn on wicks."""
+    assert evaluate_bias(_d1_bull(), faster=_h4_wick()) == 1
+
+
+def test_flat_bias_stays_flat_despite_a_break():
+    """A flat (mixed-swing) bias has no direction to overturn: a
+    first break does not ESTABLISH a bias from flat, it only
+    overturns an existing one.  Flat stays flat until the swings
+    confirm."""
+    assert evaluate_bias(_d1_flat(), faster=_h4_break_msb()) == 0
+
+
+def test_evaluate_engine_bias_turns():
+    """The structural engine's own bias read turns too: with the H4
+    break the engine's bias is -1, so a bearish trigger is no
+    longer 'trigger_against_bias' by construction — the verdict
+    fix cannot be vetoed one leg later by the engine's stale read."""
+    h1 = _closes_frame(_bull_closes(40))
+    res = evaluate({"D1": _d1_bull(), "H4": _h4_break_msb(), "H1": h1},
+                   SWING)
+    assert res["bias"] == -1
+    res_nb = evaluate({"D1": _d1_bull(), "H4": _h4_no_break(), "H1": h1},
+                      SWING)
+    assert res_nb["bias"] == 1
+
+
+def test_evaluate_scalp_m1_keeps_old_read():
+    """SCALP_M1 has no middle clock (zone_tf == bias_tf == M5), so
+    there is no faster frame to read the break from and the engine
+    keeps the plain swing read.  Control: the guard, not the fix.
+    (The M5 frame needs amp 3.0: with swing_n=5 the period-7
+    zigzag yields no swings at amp 1.5 — the 0.3/bar trend lifts
+    the bar 5 ahead above the peak.)"""
+    base = _bull_closes(36, amp=3.0)
+    m5 = _closes_frame(base + [base[-1] - 0.5, base[-1] - 1.5,
+                               base[-1] - 3.0, 101.53])
+    assert evaluate_bias(m5, swing_n=5) == 1
+    m1 = _closes_frame(_bull_closes(40, amp=3.0))
+    res = evaluate({"M5": m5, "M1": m1}, SCALP_M1)
+    assert res["bias"] == 1

@@ -84,13 +84,23 @@ def _h4_live_backdrop():
 
 def _h4_stale_only():
     """H4 whose ONLY confirmed swing highs sit below the last close
-    (4140): the old selector's band is the whole map."""
+    (4140): the old selector's band is the whole map.
+
+    The rally to 4140 is OLD: the last 18 bars are exactly flat, so
+    no confirmed first break (CHoCH/MSB) prints in the first-break
+    scan window and the corrected D1 bias (survey finding 2.4)
+    holds -1.  A rising tail would break both ancient swing highs
+    (4073.25 / 4080.25) on every bar -- a genuine MSB by the
+    accepted bar -- and the bias would flip +1, so this geometry
+    would no longer be the old, unreversed geometry the (c)/(c2)
+    tests are about.  The flat tail forms no new swings (ties are
+    never swings) and its bars have zero body, so they print no
+    structure event at all."""
     idx = pd.date_range(end="2026-10-14 04:00", periods=44, freq="4h",
                         tz="UTC")
     closes = _skeleton(
         [(0, 4050), (3, 4080), (6, 4045), (9, 4073), (12, 4040),
-         (15, 4066), (18, 4090), (21, 4105), (24, 4112), (27, 4118),
-         (30, 4124), (33, 4129), (36, 4133), (39, 4136), (41, 4138),
+         (15, 4066), (18, 4090), (21, 4105), (24, 4124), (25, 4140),
          (43, 4140)], 44)
     return _frame(closes, idx)
 
@@ -285,6 +295,9 @@ def test_b3_new_break_after_invalidation_is_new_arm():
 
 # ------------------------------------------- (c) old geometry, honest reason
 def test_c_old_geometry_no_arm_honest_reason():
+    # Old geometry: the H4 rally is old (flat last 18 bars -- see
+    # _h4_stale_only), so the corrected D1 bias (survey finding
+    # 2.4) holds -1 and there is genuinely no overhead supply.
     h4 = _h4_stale_only()
     # H1 ref (last swing high) at the live prints' 4155.7: above
     # every H4 band that exists — with the fixed selector there is
@@ -308,6 +321,10 @@ def test_c2_pristine_bug_ref_nesting_in_stale_band():
     # THE bug: H1's last confirmed swing high sits inside the stale
     # band (fractal lag during the rally).  Pristine code ARMED this
     # — a SHORT whose zone is under the market.  Fixed: no arm.
+    # The H4 rally is old (flat last 18 bars -- see
+    # _h4_stale_only), so the corrected D1 bias (survey finding
+    # 2.4) holds -1; the no-arm here is the stale-band nesting,
+    # not a flipped bias.
     h4 = _h4_stale_only()
     stale = zones_by_side(h4, swing_n=3)["resistance"]
     # Segment truncated 3 bars after its last peak (bar 30), so the

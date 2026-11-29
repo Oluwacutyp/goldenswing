@@ -598,3 +598,82 @@ def test_runner_hierarchy_required_blocks_without_stack(tmp_path,
         0.0, 0, stats, {}, 0.5, stack=None, qm_touch=None)
     assert stats["hierarchy_blocked"] >= 1
     assert stats["signals"] == 0
+
+# ------------------------------------------------- first-break bias (2.4)
+# The D1 bias came from the same two-confirmed-swing mechanism as
+# the M15 bias: after a reversal it kept the OLD direction until
+# the new structure confirmed twice.  The bias read itself now
+# turns on the confirmed first break on the faster clock (H4 under
+# D1, H1 under H4) — the b53df43 shape.  Frames are the same
+# constructions as tests/test_multitf.py (validated against
+# patterns.trend_bias there).  Only the bias fields are asserted:
+# the verdicts below block at later legs by construction, which is
+# irrelevant to the bias read.
+from goldenswing.live.multitf import evaluate_bias as _evaluate_bias
+
+
+def _bull_closes(n=36, start=100.0, slope=0.3, amp=1.5):
+    """Rising zigzag closes (period-7 sine): confirmed bull swings."""
+    return [start + slope * t + amp * math.sin(2 * math.pi * t / 7.0)
+            for t in range(n)]
+
+
+def _d1_bull():
+    return _frame(_bull_closes(40))
+
+
+def _h4_break():
+    """H4: bull structure, then a break whose last bar closes below
+    the most recent AND the older swing low (MSB)."""
+    base = _bull_closes(36)
+    return _frame(base + [base[-1] - 0.5, base[-1] - 1.5,
+                          base[-1] - 3.0, 105.09])
+
+
+def _h4_no_break():
+    """H4: bull structure, then a dip that stops above the most
+    recent swing low — no confirmed break."""
+    base = _bull_closes(36)
+    return _frame(base + [base[-1] - 0.5, base[-1] - 1.0,
+                          base[-1] - 0.3, 108.6])
+
+
+def _h1_break():
+    """H1: the same break construction on the H1 frame."""
+    base = _bull_closes(36)
+    return _frame(base + [base[-1] - 0.5, base[-1] - 1.5,
+                          base[-1] - 3.0, 105.09])
+
+
+def test_hierarchy_d1_bias_turns_on_h4_first_break():
+    """D1 swing read is still +1 (no two confirmed bearish D1
+    swings); H4 already printed a confirmed bearish first break.
+    The verdict's D1 bias reads the new direction."""
+    d1 = _d1_bull()
+    assert _evaluate_bias(d1, swing_n=3) == 1, "raw D1 read not stale"
+    stack = TimeframeStack.from_frames(
+        {"D1": d1, "H4": _h4_break(), "H1": zigzag(+1, 40)})
+    v = evaluate_hierarchy(stack, asof=KILLZONE_ASOF, swing_n=3)
+    assert v["bias_d1"] == -1, f"bias still stale: {v['bias_d1']}"
+    assert "MSB" in v["legs"]["d1_bias"]["reason"]
+
+
+def test_hierarchy_h4_bias_turns_on_h1_first_break():
+    """H4 rides the same mechanism: a confirmed bearish first break
+    on H1 turns the verdict's H4 bias, while the D1 bias (no H4
+    break against it) stays +1."""
+    stack = TimeframeStack.from_frames(
+        {"D1": _d1_bull(), "H4": _h4_no_break(), "H1": _h1_break()})
+    v = evaluate_hierarchy(stack, asof=KILLZONE_ASOF, swing_n=3)
+    assert v["bias_d1"] == 1
+    assert v["bias_h4"] == -1, f"H4 bias still stale: {v['bias_h4']}"
+
+
+def test_hierarchy_no_break_keeps_bias():
+    """Control: with no confirmed break on either faster clock, both
+    biases are the plain swing reads."""
+    stack = TimeframeStack.from_frames(
+        {"D1": _d1_bull(), "H4": _h4_no_break(), "H1": zigzag(+1, 40)})
+    v = evaluate_hierarchy(stack, asof=KILLZONE_ASOF, swing_n=3)
+    assert v["bias_d1"] == 1
+    assert v["bias_h4"] == 1

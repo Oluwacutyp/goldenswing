@@ -444,23 +444,188 @@ def detect_bos_msch_choch(bars: pd.DataFrame, swing_high, swing_low, atr,
 
 
 # ------------------------------------------------------------------- bias
-def evaluate_bias(bias_bars: pd.DataFrame, *, swing_n: int = 3) -> int:
-    """HTF bias from the last closed swing structure: +1 bull (higher
-    highs AND higher lows on the last two confirmed swings each side),
-    -1 bear (lower highs AND lower lows), else 0 (flat/mixed — no
-    trade).  Fewer than two swings on either side -> 0."""
+# First breaks against the bias: a CHoCH / MSB event on the faster
+# clock.  A CHoCH is the first break against the prior trend
+# (confirmation.py: close beyond the last opposing swing by >= 0.1 x
+# ATR, body-dominated, never wick-only); an MSB is a CHoCH that also
+# cleared the older minor level (the structure_event upgrade).
+# An MSCH — the close breaks the reference swing only, while the
+# older minor level still holds — is the pullback configuration,
+# NOT a reversal: it never flips this slow bias, or every pullback
+# leg would turn the bias it is pulling back against and the
+# pullback playbook (D1 -1 + H4 +1 into the D1-side POI) could never
+# arm.  The fast M15 bias (patterns._FIRST_BREAK_KINDS) keeps MSCH;
+# this slow read does not.  BOS is a continuation break and never
+# qualifies.
+_FIRST_BREAK_KINDS = ("CHoCH", "MSB")
+
+#: Faster-clock bars scanned for a first break, and the minimum
+#: faster bars the scan needs.  18 is the proven window from the
+#: M15 fix (b53df43): 18 M5 bars under an M15 bias; here 18 H4 bars
+#: under a D1 bias (3 days) and 18 H1 bars under an H4 bias (18
+#: hours) — the same window in faster-clock bars.  35 is the minimum
+#: frame the scan can evaluate as-of each bar.
+_FIRST_BREAK_LOOKBACK = 18
+_FIRST_BREAK_MIN_BARS = 35
+
+
+def _latest_first_break(faster: pd.DataFrame, trend: int, *,
+                        swing_n: int = 3,
+                        lookback: int = _FIRST_BREAK_LOOKBACK
+                        ) -> dict | None:
+    """Latest first-break event on a faster clock, or None.
+
+    Mirrors patterns._latest_first_break (the M15 fix, b53df43) but
+    built on this module's own primitives — patterns imports this
+    module, so the scan cannot call patterns.structure_event without
+    a circular import.  Evaluates the structure event on each recent
+    closed bar as-of that bar (no future candles leak), with
+    ``trend`` as the prior trend the break is measured against.
+    MSCH labelling does not read ``trend`` at all; the CHoCH-vs-BOS
+    label does, and a break against the trend is a CHoCH precisely
+    because the trend runs the other way — the label is the
+    definition working, not a circle.  A CHoCH that also cleared the
+    older minor level is reported as MSB (the structure_event
+    upgrade).  Callers pass the RAW swing bias here and correct
+    once; the corrected bias is never fed back into this scan.
+    """
+    if faster is None or len(faster) < _FIRST_BREAK_MIN_BARS:
+        return None
+    start = max(2 * swing_n + 5, len(faster) - lookback)
+    latest = None
+    for pos in range(start, len(faster)):
+        prefix = faster.iloc[:pos + 1]
+        try:
+            highs, lows = find_swings(prefix["high"], prefix["low"],
+                                      swing_n)
+            if len(highs) < 2 or len(lows) < 2:
+                continue
+            ref_high, ref_low = highs[-1][1], lows[-1][1]
+            min_high, min_low = highs[-2][1], lows[-2][1]
+            atr = atr14(prefix)
+            ev = detect_bos_msch_choch(
+                prefix, ref_high, ref_low, atr, trend=trend,
+                minor_high=min_high, minor_low=min_low,
+                config=preset_for_frame(prefix))
+        except (ValueError, TypeError, IndexError, KeyError):
+            continue
+        if ev is None:
+            continue
+        kind = ev.split("_")[0]
+        direction = 1 if ev.endswith("bull") else -1
+        close = float(prefix["close"].iloc[-1])
+        if kind == "CHoCH":
+            # MSB: the CHoCH also cleared the older minor level
+            # (the structure_event upgrade, same shape).  The
+            # upgrade runs BEFORE the kind filter, so the filter
+            # sees the final kind — an MSB is in the accepted set
+            # explicitly, never smuggled in as a CHoCH.
+            if direction == 1 and min_high is not None \
+                    and close > min_high:
+                kind = "MSB"
+            if direction == -1 and min_low is not None \
+                    and close < min_low:
+                kind = "MSB"
+        if kind not in _FIRST_BREAK_KINDS:
+            continue  # MSCH is the pullback configuration: it never
+            # flips the slow bias.  BOS is a continuation break:
+            # never qualifies.
+        latest = {"present": True, "kind": kind,
+                  "direction": direction, "event_ts": faster.index[pos]}
+    return latest
+
+
+def evaluate_bias_detail(bias_bars: pd.DataFrame, *, swing_n: int = 3,
+                         faster: pd.DataFrame | None = None,
+                         faster_lookback: int = _FIRST_BREAK_LOOKBACK
+                         ) -> dict:
+    """HTF bias read with the overturn named (cf. patterns.trend_bias).
+
+    The swing read alone lags by construction (it needs two confirmed
+    swing pairs), so after a turn it keeps pointing the old way while
+    the entry clock has already confirmed the new one.  When
+    ``faster`` (closed bars from a faster clock, e.g. H4 under a D1
+    bias) is given, the bias never reports a direction a confirmed
+    faster break has already overturned: the latest CHoCH / MSB event
+    in the recent faster window whose direction contradicts the swing
+    bias flips the bias to that direction.  The flip happens on the
+    FIRST break — a CHoCH is the first break against the prior trend
+    (confirmation.py) and an MSB is a CHoCH that also cleared the
+    older minor level; waiting for the MSB would arm into the move.
+    An MSCH — the close breaks only the most recent swing while the
+    older level holds — is the pullback configuration, not a
+    reversal, and never flips this slow bias: the D1 bias is the
+    slow structural anchor, and the fast M15 bias keeps MSCH in its
+    own read (patterns._FIRST_BREAK_KINDS).  BOS never qualifies:
+    it is a continuation break.  A flat (0) swing bias has no
+    direction to overturn and stays 0.
+
+    The scan is single-pass: events are evaluated with the RAW swing
+    bias as the prior trend, then the bias is corrected once.  The
+    corrected bias is never fed back into the scan, so the correction
+    cannot oscillate.  ``base_bias`` is the swing read; ``overturn`` /
+    ``overturn_kind`` name the flipping break (0 / None when the
+    swing read stands).  ``base_detail`` is the swing read's detail,
+    so a caller can name the overturn against the slow clock it read
+    from.  Without ``faster`` the behaviour is exactly the old swing
+    read.
+    """
+    if bias_bars is None:
+        return {"bias": 0, "detail": "no bars",
+                "base_bias": 0, "overturn": 0, "overturn_kind": None,
+                "base_detail": "no bars"}
     highs, lows = find_swings(bias_bars["high"], bias_bars["low"], swing_n)
     if len(highs) < 2 or len(lows) < 2:
-        return 0
+        return {"bias": 0, "detail": "fewer than 2 swings per side",
+                "base_bias": 0, "overturn": 0, "overturn_kind": None,
+                "base_detail": "fewer than 2 swings per side"}
     hh = highs[-1][1] > highs[-2][1]
     hl = lows[-1][1] > lows[-2][1]
     lh = highs[-1][1] < highs[-2][1]
     ll = lows[-1][1] < lows[-2][1]
     if hh and hl:
-        return 1
-    if lh and ll:
-        return -1
-    return 0
+        base, detail = 1, "HH + HL"
+    elif lh and ll:
+        base, detail = -1, "LH + LL"
+    else:
+        return {"bias": 0, "detail": "mixed swings (range)",
+                "base_bias": 0, "overturn": 0, "overturn_kind": None,
+                "base_detail": "mixed swings (range)"}
+    if faster is None:
+        return {"bias": base, "detail": detail, "base_bias": base,
+                "overturn": 0, "overturn_kind": None,
+                "base_detail": detail}
+    event = _latest_first_break(faster, base, swing_n=swing_n,
+                                lookback=faster_lookback)
+    if event is None or int(event["direction"]) != -base:
+        return {"bias": base, "detail": detail, "base_bias": base,
+                "overturn": 0, "overturn_kind": None,
+                "base_detail": detail}
+    direction = int(event["direction"])
+    kind = str(event["kind"])
+    return {"bias": direction,
+            "detail": f"{kind} reversal overrides {detail}",
+            "base_bias": base, "overturn": direction,
+            "overturn_kind": kind, "base_detail": detail}
+
+
+def evaluate_bias(bias_bars: pd.DataFrame, *, swing_n: int = 3,
+                  faster: pd.DataFrame | None = None,
+                  faster_lookback: int = _FIRST_BREAK_LOOKBACK) -> int:
+    """HTF bias from the last closed swing structure: +1 bull (higher
+    highs AND higher lows on the last two confirmed swings each side),
+    -1 bear (lower highs AND lower lows), else 0 (flat/mixed — no
+    trade).  Fewer than two swings on either side -> 0.
+
+    With ``faster`` given, the bias turns on a confirmed first break
+    on the faster clock instead of waiting for two confirmed swing
+    pairs (survey finding 2.4 — the D1 bias was the same stale
+    mechanism as the M15 bias; see :func:`evaluate_bias_detail`).
+    Without ``faster`` the behaviour is exactly the old swing read.
+    """
+    return evaluate_bias_detail(
+        bias_bars, swing_n=swing_n, faster=faster,
+        faster_lookback=faster_lookback)["bias"]
 
 
 # ------------------------------------------------------------- hard veto
@@ -691,7 +856,19 @@ def _evaluate(multitf_bars: dict[str, pd.DataFrame],
     if len(zone_bars) < 2 * preset.swing_n + 5:
         return _no_signal("insufficient_zone_bars")
 
-    bias = evaluate_bias(bias_bars, swing_n=preset.swing_n)
+    # The bias read itself turns on a confirmed first break on the
+    # middle clock (survey finding 2.4): the zone TF is the faster
+    # clock directly under the bias TF in every preset, so the
+    # engine's bias is the corrected read, not the stale swing read
+    # — otherwise a corrected verdict bias would be vetoed here as
+    # trigger_against_bias.  SCALP_M1 has no middle clock (zone_tf
+    # == bias_tf == M5): no faster frame exists and the plain swing
+    # read stands.  The veto read (check_hard_veto) keeps the plain
+    # two-swing read by design: a veto requires confirmed structure
+    # on the veto TF, and a first break there must not veto by itself.
+    faster = zone_bars if preset.zone_tf != preset.bias_tf else None
+    bias = evaluate_bias(bias_bars, swing_n=preset.swing_n,
+                         faster=faster)
     if bias == 0:
         return _no_signal("bias_flat", bias=0)
 
