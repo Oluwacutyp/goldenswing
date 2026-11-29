@@ -67,8 +67,6 @@ class ConfluenceConfig:
                                     # Playbook-gated in trap_bonuses().
     bonus_forecast_single: float = 1.0  # exactly one of 1d/3d top-decile
     forecast_top_pct: float = 10.0      # "top decile" definition
-    forecast_size_mult: float = 1.25    # position-size multiplier on
-                                    # horizon agreement (sizing input only)
     cost_bps: float = 4.0           # broker-cost gate: round-trip cost in
                                     # basis points of entry price (pine
                                     # GOD-CE costBps default)

@@ -226,13 +226,17 @@ def _exness_handler(tmp_path):
     return handler, paper, journal
 
 
-def test_fixed_lots_ignores_risk_pct_and_forecaster_dial(tmp_path):
+def test_fixed_lots_ignores_risk_pct(tmp_path):
+    # Survey 1.7-remainder (lane 27) RENAMED: the old name pinned the
+    # "forecaster dial" the fixed-lots branch ignored — the dial is
+    # gone entirely now, so there is nothing to ignore.  The test's
+    # remaining intent stands: a huge risk_pct must NOT change the
+    # size in fixed-lots mode (0.01 lots).
     handler, paper, journal = _exness_handler(tmp_path)
     alert = build_alert(_signal(), instrument="XAUUSD", mode="exness12")
-    # A 2x forecaster dial and a huge risk_pct must NOT change the size.
+    # A huge risk_pct must NOT change the size.
     handler.register_context(alert.alert_id, phase="manipulation",
-                             playbook="sweep_reversal",
-                             forecast_size_mult=2.0)
+                             playbook="sweep_reversal")
     handler.risk_pct = 0.25
     msg = handler.handle(AlertAction.PAPER, alert)
     assert "0.01 lots" in msg

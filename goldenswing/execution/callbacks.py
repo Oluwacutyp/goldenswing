@@ -51,8 +51,7 @@ class ExecutionCallbackHandler:
         self.risk_pct = float(risk_pct)
         self.magic = int(magic)
         # Fixed-size mode (Exness $12 paper loop): every paper trade
-        # at exactly ``fixed_lots`` (0.01), ignoring risk_pct AND the
-        # forecaster sizing dial. None = the normal risk_pct sizer.
+        # at exactly ``fixed_lots`` (0.01), ignoring risk_pct.
         # PAPER SIMULATION ONLY: _place ignores fixed lots for live
         # (execute) orders (journal-noted) and sizes them with the
         # dynamic rule. The executor underneath still enforces margin
@@ -64,13 +63,11 @@ class ExecutionCallbackHandler:
     def register_context(self, alert_id: str, *, phase: str | None = None,
                          playbook: str | None = None,
                          forecaster_prob: float | None = None,
-                         forecaster_rank: float | None = None,
-                         forecast_size_mult: float = 1.0) -> None:
+                         forecaster_rank: float | None = None) -> None:
         self._context[alert_id] = {
             "phase": phase, "playbook": playbook,
             "forecaster_prob": forecaster_prob,
             "forecaster_rank": forecaster_rank,
-            "forecast_size_mult": float(forecast_size_mult or 1.0),
         }
 
     def _context_for(self, alert) -> dict:
@@ -81,7 +78,6 @@ class ExecutionCallbackHandler:
                         or _KIND_TO_PLAYBOOK.get(alert.kind, "unknown"),
             "forecaster_prob": ctx.get("forecaster_prob"),
             "forecaster_rank": ctx.get("forecaster_rank"),
-            "forecast_size_mult": ctx.get("forecast_size_mult", 1.0),
         }
 
     # ------------------------------------------------------ CallbackHandler
@@ -122,26 +118,25 @@ class ExecutionCallbackHandler:
             # fixed-lots knob is IGNORED (journal-noted), never
             # applied and never a reason to miss the trade. Paper
             # simulation keeps its own models in the branches below.
-            # The forecaster dial stays a scalar (never a veto).
+            # Sizing is the risk rule alone (survey 1.7-remainder):
+            # the 1.25x forecast_size_mult dial is removed — horizon
+            # agreement is evidence, never a sizing multiplier.
             if self.fixed_lots is not None:
                 self.journal.log_note(
                     f"EXECUTE: fixed lots {self.fixed_lots} ignored — "
                     "live orders use dynamic sizing",
                     alert_id=alert.alert_id, instrument=alert.instrument,
                     action="execute")
-            size_mult = ctx.get("forecast_size_mult", 1.0) or 1.0
             result = size_for_risk(
-                float(acct.balance) * float(self.risk_pct)
-                * float(size_mult),
+                float(acct.balance) * float(self.risk_pct),
                 float(risk_distance), self.spec)
             if not result.ok:
                 return self._refuse(alert, label, result.verdict)
             sizing = SizingResult(float(result.lots),
                                   float(result.realized_risk), "")
         elif self.fixed_lots is not None:
-            # Fixed-size mode: no risk_pct math, no forecaster dial.
-            # Floor to the volume step (never round up); the broker
-            # minimum still applies.
+            # Fixed-size mode: no risk_pct math. Floor to the volume
+            # step (never round up); the broker minimum still applies.
             step = self.spec.volume_step if self.spec.volume_step > 0 \
                 else self.spec.volume_min
             lots = int(self.fixed_lots / step + 1e-9) * step
@@ -153,15 +148,11 @@ class ExecutionCallbackHandler:
                     f"broker minimum {self.spec.volume_min}")
             sizing = SizingResult(
                 lots, self.spec.money_for_move(risk_distance, lots), "")
-            size_mult = 1.0
         else:
-            # the forecaster dial as sizing input: horizon agreement
-            # scales risk up modestly; disagreement leaves sizing
-            # untouched (never a veto — a low rank never blocks or
-            # shrinks the trade).
-            size_mult = ctx.get("forecast_size_mult", 1.0) or 1.0
+            # Sizing is the risk rule alone (survey 1.7-remainder):
+            # horizon agreement is evidence, never a multiplier.
             sizing = size_position(balance=acct.balance,
-                                   risk_pct=self.risk_pct * size_mult,
+                                   risk_pct=self.risk_pct,
                                    entry=alert.entry_ref, stop=alert.invalidation,
                                    spec=self.spec)
             if not sizing.ok:
@@ -198,12 +189,10 @@ class ExecutionCallbackHandler:
             forecaster_rank=ctx["forecaster_rank"],
             risk_atr=(risk_distance / alert.atr) if alert.atr > 0 else None)
         icon = "✅" if source == "execute" else "📄"
-        dial = f" (forecaster 1d+3d agree ×{size_mult:.2f})" \
-            if size_mult != 1.0 else ""
         return (f"{icon} {label} {alert.direction_label} {alert.instrument}: "
                 f"{sizing.lots:.2f} lots @ ~{alert.entry_ref:,.1f}, "
                 f"stop {alert.invalidation:,.1f}, "
-                f"risk {sizing.risk_money:,.0f} {acct.currency}{dial} "
+                f"risk {sizing.risk_money:,.0f} {acct.currency} "
                 f"(ticket {result.ticket}).")
 
     def _refuse(self, alert, label: str, reason: str) -> str:

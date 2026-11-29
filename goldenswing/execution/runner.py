@@ -402,7 +402,7 @@ class LiveRunner:
             return None
 
     def _emit_alert(self, df, state, signal, fsets, scorer,
-                    engine=None, auto_dispatch: bool | None = None) -> object | None:
+                    auto_dispatch: bool | None = None) -> object | None:
         """Build and send one alert; auto-dispatch EXECUTE when enabled.
 
         ``auto_dispatch`` overrides ``cfg.auto_execute`` for this alert —
@@ -419,21 +419,14 @@ class LiveRunner:
         prob = rank = None
         if note is not None:
             prob, rank = note.prob_direction, note.rank_pct
-        # horizon agreement -> sizing input (never a veto): the dial
-        size_mult = 1.0
-        table = scorer.table() if scorer is not None \
-            and hasattr(scorer, "table") else None
-        if table is not None:
-            from ..confluence import forecast_agreement
-            n_agree, _ = forecast_agreement(
-                signal.index, signal.direction, table)
-            if n_agree >= 2 and engine is not None:
-                size_mult = engine.cfg.forecast_size_mult
+        # Horizon agreement is evidence only (the +2 score bonus in
+        # the confluence engine) — it never sizes a trade: the sizing
+        # rule is the risk rule alone (survey 1.7-remainder; the
+        # 1.25x forecast_size_mult dial is removed, not re-wired).
         self.handler.register_context(
             alert.alert_id, phase=self._phase_of(state),
             playbook=playbook_of(state, signal.kind),
-            forecaster_prob=prob, forecaster_rank=rank,
-            forecast_size_mult=size_mult)
+            forecaster_prob=prob, forecaster_rank=rank)
         if auto_dispatch if auto_dispatch is not None \
                 else self.cfg.auto_execute:
             self.registry.dispatch(
@@ -518,8 +511,7 @@ class LiveRunner:
                     continue
                 if self.paper.positions():
                     continue  # one position at a time, like live
-                alert = self._emit_alert(df, states[t], sig, None, scorer,
-                                           engine)
+                alert = self._emit_alert(df, states[t], sig, None, scorer)
                 if alert is None:
                     continue
                 n_alerts += 1
@@ -1046,7 +1038,7 @@ class LiveRunner:
                 conf, notes = engine.score_live_signal(pb, sig, ctx)
                 auto = pb.name in exec_set
                 alert = self._emit_alert(df, states[t], sig, None, scorer,
-                                         engine, auto_dispatch=auto)
+                                         auto_dispatch=auto)
                 if alert is None:
                     continue
                 last_sig_bar[pb.name] = sig.index
@@ -1273,7 +1265,7 @@ class LiveRunner:
                             conf, notes = engine.score_live_signal(pb, sig, ctx)
                             last_signal_bar = sig.index
                             alert = self._emit_alert(closed, states[t], sig,
-                                                     None, scorer, engine)
+                                                     None, scorer)
                             if alert is not None:
                                 n_alerts_sent += 1
                                 self.journal.log_note(

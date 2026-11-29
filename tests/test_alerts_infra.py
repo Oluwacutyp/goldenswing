@@ -161,7 +161,12 @@ class _StubPB:
     hunting_ground = type("HG", (), {"bonuses": {}})()
 
 
-def test_handler_applies_forecast_size_mult():
+def test_handler_context_carries_no_sizing_dial():
+    """Survey 1.7-remainder (lane 27) REBUILT: the old test pinned
+    register_context(forecast_size_mult=1.25) -> ctx 1.25.  The dial
+    is gone — horizon agreement never sizes a trade — so the context
+    carries phase/playbook/prob/rank only, and no forecast_size_mult
+    key at all.  The valid remainder (defaults) is unchanged."""
     from goldenswing.alerts.model import build_alert
     from goldenswing.execution.callbacks import ExecutionCallbackHandler
     from goldenswing.execution.paper import PaperExecutor
@@ -184,10 +189,18 @@ def test_handler_applies_forecast_size_mult():
         spec=__import__("goldenswing.execution.risk",
                         fromlist=["gold_spec"]).gold_spec(),
         risk_pct=0.01)
-    h.register_context(alert.alert_id, forecast_size_mult=1.25)
-    assert h._context_for(alert)["forecast_size_mult"] == 1.25
+    h.register_context(alert.alert_id, phase="manipulation",
+                       playbook="sweep_reversal",
+                       forecaster_prob=0.7, forecaster_rank=95.0)
+    ctx = h._context_for(alert)
+    assert ctx["phase"] == "manipulation"
+    assert ctx["playbook"] == "sweep_reversal"
+    assert ctx["forecaster_prob"] == 0.7
+    assert ctx["forecaster_rank"] == 95.0
+    assert "forecast_size_mult" not in ctx
     h.register_context(alert.alert_id)  # default
-    assert h._context_for(alert)["forecast_size_mult"] == 1.0
+    assert h._context_for(alert)["phase"] == "unknown"
+    assert "forecast_size_mult" not in h._context_for(alert)
 
 
 def test_risk_reset_requires_reason_and_journals(tmp_path):
