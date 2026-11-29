@@ -126,8 +126,7 @@ def _runner(tmp_path, frames):
         kill_switch_path=tmp_path / "mt5_KILL",
         execute_playbooks=(),
         # sizing: dynamic risk rule (fixed_lots revoked 2026-10-23)
-        news_pause_enabled=False,
-        golden_swing_confirm_enabled=False)
+        news_pause_enabled=False)
     runner = MT5Runner(cfg, feed=_FakeFeed(), executor=_FakeExecutor())
     runner._stack = TimeframeStack.from_frames(frames)
     return runner

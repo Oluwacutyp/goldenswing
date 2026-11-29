@@ -196,8 +196,7 @@ def test_runner_accepted_signal_carries_reasoning_and_study(tmp_path):
         # REAL wall-clock calendar — this test must not fail on
         # a real news day (e.g. PPI).  The pause itself is covered
         # by test_news_calendar.py.
-        news_pause_enabled=False,
-        golden_swing_confirm_enabled=False)
+        news_pause_enabled=False)
     feed = MT5Feed(MT5FeedConfig(), mt5_module=FakeMT5())
     feed.connect()
     sender = _Sender()
@@ -259,8 +258,7 @@ def test_runner_shadow_signal_gets_no_reasoning(tmp_path):
         # REAL wall-clock calendar — this test must not fail on
         # a real news day (e.g. PPI).  The pause itself is covered
         # by test_news_calendar.py.
-        news_pause_enabled=False,
-        golden_swing_confirm_enabled=False)
+        news_pause_enabled=False)
     feed = MT5Feed(MT5FeedConfig(), mt5_module=FakeMT5())
     feed.connect()
     sender = _Sender()

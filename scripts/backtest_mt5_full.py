@@ -491,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
         kill_switch_path=out / "mt5_KILL",
         tick_interval=0.0, poll_commands=False, tick_log=False,
         charts_dir=out / "mt5_charts", reconcile_every_ticks=1,
-        golden_swing_confirm_enabled=False, news_pause_enabled=False)
+        news_pause_enabled=False)
     # NO playbook picking: cfg.execute_playbooks stays at the
     # engine default — ALL playbooks, ALL gates, exactly as live.
     # Nothing disabled (mean reversion included), nothing tuned.

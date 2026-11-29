@@ -43,7 +43,8 @@ Logging: `log_hold_state` → INFO, `HOLD …`. Never ERROR/WARNING, never
 - `structure disagrees` is a label only; it changes nothing about gating.
 
 Alignment never touches hierarchy legs. It only scales lots on a trade the
-hierarchy already allowed, plus a Golden Swing confirmation tap.
+hierarchy already allowed. The Golden Swing confirmation tap is gone
+(survey 4.2): a Golden Swing order places through the normal order path.
 
 ## 3. DXY — CONFLUENCE NUDGE ONLY, never gates
 

@@ -680,22 +680,13 @@ class MT5RunnerConfig:
     # deliberately NOT /set-editable.
     margin_buffer_pct: float = 5.0
     margin_shield_pct: float = 40.0
-    # Alignment is a SIZING + CONFIRMATION layer, never a hierarchy
-    # gate leg.  Alignment never sizes an order (survey finding
-    # 1.7): the old Golden Swing 1.5x / conflict 0.5x size
-    # multiplier is gone.
-    # Confirmation: a Golden Swing base order WAITS for the owner's
-    # Confirm tap (REJECT cancels; timeout fires or cancels per
-    # golden_swing_confirm_timeout_action).  Layers are NOT gated
-    # (they scale via the layer risk budget).  Config-file / env
-    # only — deliberately NOT /set-editable.
-    golden_swing_confirm_enabled: bool = True
-    golden_swing_confirm_timeout_sec: float = 300.0
-    # Timeout action for an unanswered Golden Swing confirm:
-    # "fire" places the staged order (unattended trading continues),
-    # "cancel" drops it.  Default "fire": a missed tap must not
-    # silently kill the engine's trading while the owner sleeps.
-    golden_swing_confirm_timeout_action: str = "fire"
+    # Alignment is a measurement, never a hierarchy gate leg.
+    # Alignment never sizes an order (survey finding 1.7): the
+    # old Golden Swing 1.5x / conflict 0.5x size multiplier is
+    # gone.  Alignment never stages a Confirm tap either (survey
+    # finding 4.2): the Golden Swing ceremony is removed and a
+    # Golden Swing base order places through the normal order
+    # path.  The margin shield still reads the golden_swing flag.
     # News pause + news-adaptive sizing (owner's-bot floor): no NEW
     # entries inside a high-impact window; size blends down in the
     # 90-min post-news cooldown.  Management is never paused.
@@ -863,12 +854,6 @@ class MT5RunnerConfig:
                 os.environ.get("GS_MT5_POLL_INTERVAL", "30.0")),
             pending_expiry_bars=int(
                 os.environ.get("GS_MT5_PENDING_EXPIRY_BARS", "4")),
-            golden_swing_confirm_enabled=os.environ.get(
-                "GS_GOLDEN_SWING_CONFIRM", "1") != "0",
-            golden_swing_confirm_timeout_sec=float(os.environ.get(
-                "GS_GOLDEN_SWING_CONFIRM_TIMEOUT_SEC", "300")),
-            golden_swing_confirm_timeout_action=os.environ.get(
-                "GS_GOLDEN_SWING_CONFIRM_TIMEOUT_ACTION", "fire"),
             news_pause_enabled=os.environ.get(
                 "GS_NEWS_PAUSE", "1") != "0",
             entry_gates_enabled=os.environ.get(
@@ -922,12 +907,8 @@ class MT5RunnerConfig:
         return cfg
 
     def __post_init__(self) -> None:
-        # A bad timeout action (hand-edited config) must not
-        # silently change order behavior: coerce to "fire".
-        if self.golden_swing_confirm_timeout_action not in ("fire",
-                                                             "cancel"):
-            self.golden_swing_confirm_timeout_action = "fire"
-        # Same for the Friday-close action: unknown -> "hold".
+        # A bad Friday-close action (hand-edited config) must not
+        # silently change order behavior: coerce to "hold".
         if self.friday_close_action not in ("hold", "close"):
             self.friday_close_action = "hold"
         env_hs = os.environ.get("GS_HOT_SCALP_ENABLED")
@@ -1872,8 +1853,8 @@ class MT5Runner:
         # Pending Confirm taps: token -> {"action", "arg"}.
         self._confirm_tokens: dict[str, dict] = {}
         # MacroTrend alignment (D1/W1/MN1): recomputed at warm start
-        # and whenever a D1/W1/MN1 bar closes.  Sizing + Golden
-        # Swing confirmation read this — never a hierarchy leg.
+        # and whenever a D1/W1/MN1 bar closes.  A measurement only
+        # — never a hierarchy leg, never a gate.
         self._alignment: MacroTrendResult = MacroTrendResult()
         # DXY correlation (owner's-bot floor): refreshed on H1
         # closes; confluence context only, never a gate.  A dead
@@ -1892,12 +1873,6 @@ class MT5Runner:
         # state was last refreshed from the feed (monotonic clock;
         # the refresh is cached — symbol_info is a terminal call).
         self._health_market_ts: float = 0.0
-        # Staged Golden Swing orders awaiting a Confirm tap:
-        # order key -> {playbook, sig, verdict, entry_bar}.  The
-        # token in _confirm_tokens (action "place_order") is the
-        # single-use handshake; this dict is the payload.  Both are
-        # popped together on confirm / reject / timeout.
-        self._order_confirms: dict[str, dict] = {}
         # Persisted live config (data/mt5_config.json): when the file
         # exists it wins over the constructed defaults — /set changes
         # survive a restart because the next process loads this file.
@@ -6205,7 +6180,9 @@ class MT5Runner:
             print("MT5 startup: building zones…", flush=True)
             self._refresh_live_setup()
             # MacroTrend alignment from the warm-start frames (D1/W1/MN1
-            # closed bars).  Sizing + Golden Swing confirmation read this.
+            # closed bars).  A measurement: the margin shield and the
+            # reasoning labels read it — never a hierarchy leg, never
+            # a gate.
             self._refresh_alignment()
             self._send_startup_progress(
                 "MT5 engine: zones built "
@@ -6469,10 +6446,6 @@ class MT5Runner:
             # Live evaluation clock: touch arms, family confirms on
             # entry-TF closes.  H1 closes never gate evaluation.
             self._evaluate_live_tick(tick, stats)
-            # Golden Swing confirm timeouts are wall-clock: sweep
-            # every tick (a tap processed after timeout is late —
-            # the token is already gone, "confirmation expired").
-            self._sweep_order_confirms(stats)
             self._poll_telegram_commands(stats)
         return _handle
 
@@ -11792,24 +11765,6 @@ class MT5Runner:
             return str(clock)
         return _compose_session(pd.Timestamp(tick_time))["entry_clock"]
 
-    def _drop_staged_confirm(self, key: str, payload: dict,
-                             stats: dict) -> None:
-        """Drop a staged Golden Swing confirm on Close-Rule
-        invalidation: the confirmed setup died before entry, so
-        the order NEVER places.  Both the payload and its Confirm
-        token die (a tap on the dead token reports expired)."""
-        self._order_confirms.pop(key, None)
-        for token, staged in list(self._confirm_tokens.items()):
-            if staged.get("action") == "place_order" \
-                    and staged.get("arg") == key:
-                self._confirm_tokens.pop(token, None)
-        sig = payload.get("sig")
-        self.journal.log_note(
-            "mt5: Golden Swing order invalidated — setup failed "
-            "the Close Rule before entry, no order placed "
-            f"({getattr(sig, 'direction', '?'):+} "
-            f"invalidation {float(getattr(sig, 'invalidation', 0.0) or 0.0):.2f})")
-
     def _check_close_rule(self, tick: dict, appended: list[str],
                           appended_counts: dict[str, int],
                           stats: dict) -> None:
@@ -11818,10 +11773,9 @@ class MT5Runner:
         invalidation level.  A WICK beyond the level does NOT
         invalidate (the expected stop-hunt); a CLOSE beyond
         invalidates instantly.  Applies to every pre-entry entity:
-        the armed touch, resting pending orders, staged Golden
-        Swing confirms.  Once a position is open the stop loss
-        owns it — never touched here.  This is the ONE
-        invalidation condition: no tick-level, no second
+        the armed touch and resting pending orders.  Once a position
+        is open the stop loss owns it — never touched here.  This
+        is the ONE invalidation condition: no tick-level, no second
         condition.
         """
         if self._stack is None:
@@ -11860,22 +11814,6 @@ class MT5Runner:
                             ticket,
                             f"invalidated: {tf} close {close:.2f} "
                             f"beyond invalidation {inv:.2f}", stats)
-                        break
-            # Staged Golden Swing confirms (confirmed, not yet
-            # placed): close beyond the signal's invalidation —
-            # the order never places.
-            for key, payload in list(self._order_confirms.items()):
-                sig = payload.get("sig")
-                if sig is None:
-                    continue
-                if self._entry_clock_for(payload.get("verdict"),
-                                         tick_time) != tf:
-                    continue
-                inv = float(getattr(sig, "invalidation", 0.0) or 0.0)
-                for close in closes:
-                    if (int(sig.direction) > 0 and close < inv) or \
-                            (int(sig.direction) < 0 and close > inv):
-                        self._drop_staged_confirm(key, payload, stats)
                         break
 
     # --------------------------------------- PullbackWatch (§5)
@@ -16195,9 +16133,9 @@ class MT5Runner:
                 # signal; hard lines only"), and defaulting it
                 # onto the continuation row floored trades the
                 # desk never classified (the P3 regression: the
-                # Golden Swing ceremony, the manipulation hard
-                # line and reasoning attachment all sit downstream
-                # of this check).  The boundary is restored for
+                # order path, the manipulation hard line and
+                # reasoning attachment all sit downstream of this
+                # check).  The boundary is restored for
                 # the undeclared residue only; every declared
                 # open-space trade keeps its Path B floor.
                 if style_key in ("swing", "scalp", "qm_d1") \
@@ -16611,17 +16549,6 @@ class MT5Runner:
                 self._try_layer(pb, sig, stats, verdict=verdict,
                                 entry_bar=t, score=score,
                                 funding=funding, zone_d=zone_d)
-            elif self.cfg.golden_swing_confirm_enabled \
-                    and self._alignment.golden_swing:
-                _branch = "confirm"
-                # Golden Swing base order: the order WAITS for the
-                # owner's Confirm tap (REJECT cancels; timeout
-                # fires/cancels per config).  Nothing is placed
-                # here.  A held position at the cap routes to
-                # _try_layer above; with room, a base order stages
-                # here like a flat one.
-                self._stage_order_confirm(pb, sig, stats,
-                                          verdict=verdict, entry_bar=t)
             else:
                 _branch = "order"
                 # P3: park the decision context for the fill +
@@ -16652,12 +16579,10 @@ class MT5Runner:
             # FUNNEL §1.1: the accepted signal's terminal record —
             # order outcome read from the counters snapshotted
             # before dispatch (filled / pending placed / rejected
-            # inside the order path / staged for confirm / layer
-            # produced no order).  The refusal detail itself is
-            # journaled by the order path, as before.
-            if _branch == "confirm":
-                _ores = "staged_confirm"
-            elif stats.get("executed", 0) > _pre_order[0]:
+            # inside the order path / layer produced no order).
+            # The refusal detail itself is journaled by the order
+            # path, as before.
+            if stats.get("executed", 0) > _pre_order[0]:
                 _ores = "filled"
             elif len(self._pending_orders) > _pre_order[1]:
                 _ores = "placed_pending"
@@ -16684,9 +16609,6 @@ class MT5Runner:
                               "path": path},
                 reason=f"accepted on {path}; order outcome: {_ores}",
                 selected_action=(
-                    "stage the base order for the owner's "
-                    "Confirm tap (Golden Swing ceremony)"
-                    if _branch == "confirm" else
                     "layer onto the held position through the "
                     "funding ladder (_try_layer)"
                     if _branch == "layer" else
@@ -17469,11 +17391,10 @@ class MT5Runner:
     def request_confirm(self, action: str, arg=None) -> str:
         """Stage a mutating action; returns the Confirm token."""
         token = secrets.token_hex(4)
-        # created_at (monotonic) lets the order-confirm sweep expire
-        # place_order tokens; control tokens never expire.
+        # Control tokens never expire: the only consumer is the
+        # owner's Confirm/Cancel tap.
         self._confirm_tokens[token] = {
-            "action": action, "arg": arg,
-            "created_at": time.monotonic()}
+            "action": action, "arg": arg}
         return token
 
     def confirm_pending(self, token: str,
@@ -17496,9 +17417,6 @@ class MT5Runner:
                 return True, self.cancel_all_pending()
             if action == "set":
                 return self.set_live_config(arg or {})
-            if action == "place_order":
-                return self._execute_order_confirm(
-                    arg or "", stats if stats is not None else {})
             return False, f"unknown staged action {action!r} — not acted"
         except Exception as exc:
             return False, (f"{action} FAILED: {type(exc).__name__}: {exc}")
@@ -17507,123 +17425,7 @@ class MT5Runner:
         staged = self._confirm_tokens.pop(token, None)
         if staged is None:
             return "nothing to cancel (confirmation already expired)"
-        if staged.get("action") == "place_order":
-            # A rejected Golden Swing order dies here: drop the
-            # payload so it can never fire later.  Nothing was
-            # placed — the order waited for the tap.
-            self._order_confirms.pop(staged.get("arg") or "", None)
-            self.journal.log_note(
-                "mt5: Golden Swing order REJECTED — no order placed")
-            return "rejected — no order placed"
         return "cancelled — nothing changed"
-
-    # ------------------------------------------- Golden Swing confirm
-    # A Golden Swing base order WAITS for the owner's Confirm tap.
-    # Unlike the owner's bot (order fired first, tap changed
-    # nothing), nothing is placed until Confirm, timeout, or
-    # Reject.  The existing confirm handshake carries it:
-    # request_confirm token + mt5_confirm_keyboard + the same
-    # callback parsing; only the staged action is new.
-    def _stage_order_confirm(self, pb, sig, stats: dict,
-                             verdict: dict | None,
-                             entry_bar: int | None) -> None:
-        """Stage a Golden Swing base order: Telegram Confirm/Reject
-        buttons, order held.  Layers never come here (they route
-        through _try_layer at fire time)."""
-        key = secrets.token_hex(4)
-        self._order_confirms[key] = {
-            "pb": pb, "sig": sig, "verdict": verdict,
-            "entry_bar": entry_bar}
-        token = self.request_confirm("place_order", key)
-        timeout = self.cfg.golden_swing_confirm_timeout_sec
-        action = self.cfg.golden_swing_confirm_timeout_action
-        self.journal.log_note(
-            f"mt5: Golden Swing {pb.name} "
-            f"{'+' if sig.direction > 0 else '-'}1 staged — awaiting "
-            f"Confirm tap (timeout {timeout:.0f}s, then {action})")
-        self._send_alert(
-            f"🎯 GOLDEN SWING {pb.name} "
-            f"{'+' if sig.direction > 0 else '-'}1\n"
-            f"entry~{sig.entry_ref:.1f} stop~{sig.invalidation:.1f} "
-            f"score={sig.score:.0f}\n"
-            f"Tap Confirm to place, Reject to cancel. "
-            f"Timeout {timeout:.0f}s → {action}."
-            + (f"\n\n{build_reasoning(pb.name, sig, verdict, alignment_label=getattr(self._alignment, 'alignment_label', None))}"),
-            reply_markup=mt5_confirm_keyboard(token))
-
-    def _execute_order_confirm(self, key: str,
-                               stats: dict) -> tuple[bool, str]:
-        """Place a staged Golden Swing order (Confirm tap or
-        timeout-fire).  Fire-time revalidation: paused engine
-        refuses; a gone/flipped setup refuses; a held position
-        routes to _try_layer (one-position rule) instead of a
-        second position.  Placement itself re-checks price vs
-        entry (select_order_type) so a stale setup cannot fill
-        at a dead level."""
-        payload = self._order_confirms.pop(key, None)
-        if payload is None:
-            return False, ("confirmation expired — nothing acted. "
-                           "Send the command again.")
-        pb, sig = payload["pb"], payload["sig"]
-        if self.cfg.paused:
-            self.journal.log_note(
-                f"mt5: Golden Swing {pb.name} confirm refused — "
-                "engine paused, no order placed")
-            return False, "engine paused — order not placed"
-        setup = self._live_setup
-        if setup is None or int(setup["direction"]) != int(sig.direction):
-            self.journal.log_note(
-                f"mt5: Golden Swing {pb.name} confirm refused — "
-                "setup gone/flipped, no order placed")
-            return False, "setup gone — order not placed"
-        if self.tick_manager.tickets():
-            held = self.tick_manager.tickets()
-            if len(held) != 1:
-                return False, "position state unclear — order not placed"
-            pos = self.tick_manager.position(held[0])
-            if pos is not None and int(pos.direction) != int(sig.direction):
-                self.journal.log_note(
-                    f"mt5: Golden Swing {pb.name} confirm refused — "
-                    "opposite position held, no order placed")
-                return False, "opposite position held — order not placed"
-            self._try_layer(pb, sig, stats,
-                            verdict=payload.get("verdict"),
-                            entry_bar=payload.get("entry_bar"))
-            return True, "confirmed — evaluated as layer; see journal"
-        self._place_live_order(pb, sig, stats,
-                               verdict=payload.get("verdict"),
-                               entry_bar=payload.get("entry_bar"))
-        return True, "confirmed — order placed"
-
-    def _sweep_order_confirms(self, stats: dict) -> None:
-        """Expire unanswered Golden Swing confirms: timeout -> fire
-        (place, revalidated) or cancel (drop), per config.  Runs
-        every tick from _on_tick — the timeout is wall-clock, not
-        bar-clock, so it must not wait for a bar close."""
-        timeout = float(self.cfg.golden_swing_confirm_timeout_sec)
-        action = self.cfg.golden_swing_confirm_timeout_action
-        now = time.monotonic()
-        for token, staged in list(self._confirm_tokens.items()):
-            if staged.get("action") != "place_order":
-                continue
-            created = staged.get("created_at", now)
-            if now - created < timeout:
-                continue
-            self._confirm_tokens.pop(token, None)
-            key = staged.get("arg") or ""
-            if action == "cancel":
-                self._order_confirms.pop(key, None)
-                self.journal.log_note(
-                    "mt5: Golden Swing order confirm timed out — "
-                    "cancelled per config, no order placed")
-                self._send_alert(
-                    "Golden Swing order timed out — cancelled "
-                    "(no Confirm tap).")
-            else:  # "fire" (also the fallback for a bad config value)
-                ok, text = self._execute_order_confirm(key, stats)
-                self.journal.log_note(
-                    "mt5: Golden Swing order confirm timed out — "
-                    f"auto-fire: {text}")
 
     # ------------------------------------------------- safety wiring
     # RiskGuards, margin + shield, market-closed: the live path
@@ -20378,10 +20180,10 @@ class MT5Runner:
         hard lines -> MACRO_SWING_OPEN floor (Path B) -> posture
         -> journey geometry -> order or layer through
         ``_place_live_order`` with the signal's own D1 stop
-        (beyond the QM head).  The Golden Swing Confirm ceremony
-        is NOT used: it validates against the H1 live setup, which
-        a D1-clock signal cannot satisfy — the order still passes
-        RiskGuards, margin, news and posture.  The playbook's
+        (beyond the QM head).  There is no Confirm ceremony on any
+        order path (survey 4.2 removed the Golden Swing gate) — the
+        order still passes RiskGuards, margin, news and posture.
+        The playbook's
         batch-engine flag is ``live=True`` since the owner directive
         of 2026-10-22 (the batch book executes too; the MT5 demo
         book always did, exactly like qm_m5).  Kill switch:
@@ -23046,7 +22848,8 @@ class MT5Runner:
         deduped-console-printed (see _note_tg_failure), never raised
         into the tick loop.  ``reply_markup`` (inline keyboard) is
         passed through when the sender supports it —
-        used by the Golden Swing Confirm request.  ``html_path`` (the
+        used by the control Confirm requests (pause / resume / trim
+        / cancel pending / /set).  ``html_path`` (the
         per-signal HTML view) goes out as a document after the alert,
         on senders that support it; a document failure is journaled
         the same way and never breaks the alert.
@@ -23439,9 +23242,7 @@ class MT5Runner:
         A poll failure is silent — the tick loop never stops for it —
         EXCEPT a missing transport (no token, no CLI), which is
         logged + printed once per process start.  ``stats`` (this
-        tick's counters) is threaded to Confirm taps so a deferred
-        Golden Swing order's execution counts on the tick that
-        confirmed it.
+        tick's counters) is threaded to Confirm taps.
         """
         if not self.cfg.poll_commands:
             return

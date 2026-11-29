@@ -83,8 +83,7 @@ def _mt5_runner(tmp_path):
         risk_state_path=tmp_path / "mt5_risk.json",
         kill_switch_path=tmp_path / "mt5_KILL",
         execute_playbooks=("fvg_midline",),
-        news_pause_enabled=False,
-        golden_swing_confirm_enabled=False)
+        news_pause_enabled=False)
     feed = MT5Feed(MT5FeedConfig(), mt5_module=FakeMT5())
     feed.connect()
     return MT5Runner(cfg, feed=feed, executor=_Exec(),

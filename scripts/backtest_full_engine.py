@@ -49,11 +49,10 @@ SIMULATION (documented, not hidden):
   today function is pointed at the sim date.  Confirm timeouts use
   time.monotonic (unpatchable) -- see the confirmation handling
   below.  Datetime.now (journal record labels) stays real time.
-- Confirmation: Golden Swing confirmation is DISABLED in this run
-  (golden_swing_confirm_enabled=False).  That is exactly the
-  configured timeout default (timeout action "fire" = auto-fire on
-  timeout) with the 300s delay collapsed to zero -- a missed tap
-  fires the order, per config.  The delay itself is not simulated.
+- Confirmation: the Golden Swing Confirm ceremony was removed
+  (survey 4.2) — a Golden Swing order places immediately through
+  the normal order path, exactly like any other base order.  There
+  is no confirm timeout to simulate.
 - News pause: DISABLED (news_pause_enabled=False).  The news module
   fetches ForexFactory "this week"; applying this week's calendar
   to Apr-Oct bars would be wrong, and no historical calendar source
@@ -872,7 +871,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
         tick_log=False,
         charts_dir=out / "mt5_charts",
         reconcile_every_ticks=1,
-        golden_swing_confirm_enabled=False,  # auto-fire (see docstring)
         news_pause_enabled=False,  # no historical calendar (see docstring)
     )
     if only_playbook is not None:

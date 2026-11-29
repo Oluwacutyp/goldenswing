@@ -539,38 +539,27 @@ def test_runner_close_beyond_level_invalidates_on_bar_close(tmp_path):
     assert stats["invalidated"] == 1  # no second invalidation
 
 
-def test_confirmed_setup_invalidated_before_entry_never_places(tmp_path):
-    # CONFIRMED state (trigger fired, Golden Swing order staged
-    # awaiting the Confirm tap — nothing placed yet) + an entry
-    # bar closing beyond the signal's invalidation -> the staged
-    # order is dropped: it NEVER places.  Both the payload and
-    # its Confirm token die (a tap on the dead token reports
-    # expired).
+def test_close_rule_has_no_staged_confirm_to_drop(tmp_path):
+    # Survey 4.2 REPLACED test_confirmed_setup_invalidated_before_
+    # entry_never_places: that test staged a Golden Swing order
+    # awaiting a Confirm tap and asserted the Close Rule dropped
+    # it before entry.  The ceremony is removed — a confirmed
+    # setup's order places immediately, so there is no staged
+    # confirm for the Close Rule to drop and no "Golden Swing
+    # order invalidated" note.  The Close Rule still invalidates
+    # the armed touch and resting pendings (neighboring tests).
     runner = _runner(tmp_path, m15_n=20, shift_hours=-2)
+    assert not hasattr(runner, "_order_confirms")
+    assert not hasattr(runner, "_drop_staged_confirm")
     stats: dict = {"bars": 0}
-    sig = SimpleNamespace(direction=1, entry_ref=2005.0,
-                          invalidation=1990.0, score=80.0, index=29,
-                          targets=[2040.0], atr=10.0)
-    runner._order_confirms["key1"] = {
-        "pb": SimpleNamespace(name="stub"), "sig": sig,
-        "verdict": {"entry_clock": "M15"}, "entry_bar": 29}
-    runner._confirm_tokens["tok1"] = {
-        "action": "place_order", "arg": "key1", "created_at": 0.0}
-    # Bar closes at 1985.0, below the signal's invalidation (1990).
     bad = _bars(pd.date_range("2026-10-14 08:00", periods=1,
                               freq="15min", tz="UTC"),
                 [2001.0], [1980.0], last_close=1985.0)
     runner.feed = _flat_m15_feed(bad)
     runner._refresh_bars(_tick("2026-10-14 08:15", 2000.3), stats)
-    assert runner._order_confirms == {}
-    assert "tok1" not in runner._confirm_tokens
-    assert runner.executor.orders == []  # nothing ever placed
     journal = _journal_text(tmp_path)
-    assert "invalidated" in journal
-    assert "no order placed" in journal
-    ok, msg = runner.confirm_pending("tok1", {})
-    assert ok is False
-    assert "expired" in msg
+    assert "Golden Swing order invalidated" not in journal
+    assert runner.executor.orders == []  # nothing was ever staged
 
 
 def test_runner_left_zone_disarms_pending(tmp_path):

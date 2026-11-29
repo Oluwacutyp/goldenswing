@@ -1,5 +1,6 @@
 """MacroTrend wiring: feed W1/MN1, alignment refresh, sizing,
-Golden Swing confirm (stage / confirm / reject / timeout), and the
+Golden Swing order placement (survey 4.2 removed the Confirm
+ceremony — a Golden Swing order places immediately), and the
 unchanged hierarchy leg set.  Against fake MT5 + fake executor —
 no real MT5, no real money."""
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from goldenswing.execution.executor import OrderRequest, OrderResult, Position
+from goldenswing.execution.executor import OrderResult, Position
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.execution.risk import gold_spec
 from goldenswing.feed.mt5 import MT5Feed, MT5FeedConfig
@@ -249,139 +250,27 @@ def test_dynamic_lots_are_not_alignment_multiplied(tmp_path):
 
 
 # -------------------------------------------------------------- confirm
-def _stage(runner, sig=None, **kw):
-    sig = sig or _sig()
-    runner._stage_order_confirm(_pb(), sig, {}, verdict={}, entry_bar=5)
-    return sig
-
-
-def test_stage_places_nothing(tmp_path):
-    runner = _ready_runner(tmp_path)
-    _stage(runner)
-    assert runner.executor.orders == []
-    assert len(runner._order_confirms) == 1
-    token, staged = next(iter(runner._confirm_tokens.items()))
-    assert staged["action"] == "place_order"
-    # The Confirm message carries the inline keyboard.
-    texts = runner.senders[0].texts
-    assert texts and texts[-1][1] is not None
-    assert "GOLDEN SWING" in texts[-1][0]
-
-
-def test_confirm_places_order(tmp_path):
-    runner = _ready_runner(tmp_path)
-    _stage(runner)
-    token = next(iter(runner._confirm_tokens))
-    ok, text = runner.confirm_pending(token, {})
-    assert ok is True
-    assert "order placed" in text
-    assert len(runner.executor.orders) == 1
-    assert runner._order_confirms == {}
-    assert runner._confirm_tokens == {}
-
-
-def test_reject_cancels_nothing_placed(tmp_path):
-    runner = _ready_runner(tmp_path)
-    _stage(runner)
-    token = next(iter(runner._confirm_tokens))
-    text = runner.cancel_confirm(token)
-    assert "rejected" in text
-    assert runner.executor.orders == []
-    assert runner._order_confirms == {}
-    assert runner._confirm_tokens == {}
-
-
-def test_confirm_is_single_use(tmp_path):
-    runner = _ready_runner(tmp_path)
-    _stage(runner)
-    token = next(iter(runner._confirm_tokens))
-    assert runner.confirm_pending(token, {})[0] is True
-    ok, text = runner.confirm_pending(token, {})
-    assert ok is False
-    assert "expired" in text
-    assert len(runner.executor.orders) == 1
-
-
-def test_confirm_refused_when_paused(tmp_path):
-    runner = _ready_runner(tmp_path)
-    _stage(runner)
-    token = next(iter(runner._confirm_tokens))
-    runner.cfg.paused = True
-    ok, text = runner.confirm_pending(token, {})
-    assert ok is False
-    assert "paused" in text
-    assert runner.executor.orders == []
-
-
-def test_confirm_refused_when_setup_flipped(tmp_path):
-    runner = _ready_runner(tmp_path)
-    _stage(runner)
-    token = next(iter(runner._confirm_tokens))
-    runner._live_setup = {"direction": -1}
-    ok, text = runner.confirm_pending(token, {})
-    assert ok is False
-    assert "setup gone" in text
-    assert runner.executor.orders == []
-
-
-def test_confirm_with_held_position_routes_to_layer(tmp_path):
-    runner = _ready_runner(tmp_path)
-    # Hold one position in the same direction, at entry (not in
-    # profit) -> _try_layer skips; no second base order is placed.
-    req = OrderRequest(symbol="XAUUSD", direction=1, volume=0.01,
-                       stop_loss=1990.0, entry_ref=2000.0,
-                       targets=[2030.0], atr=10.0, bar_index=5)
-    runner.tick_manager.open(ticket=101, request=req,
-                             fill_price=2000.0, entry_bar=6)
-    _stage(runner)
-    token = next(iter(runner._confirm_tokens))
-    ok, text = runner.confirm_pending(token, {})
-    assert ok is True
-    assert "layer" in text
-    assert runner.executor.orders == []
-
-
-def test_timeout_fires_per_config(tmp_path):
-    runner = _ready_runner(
-        tmp_path, golden_swing_confirm_timeout_sec=0.0,
-        golden_swing_confirm_timeout_action="fire")
-    _stage(runner)
-    runner._sweep_order_confirms({})
-    assert len(runner.executor.orders) == 1
-    assert runner._order_confirms == {}
-
-
-def test_timeout_cancels_per_config(tmp_path):
-    runner = _ready_runner(
-        tmp_path, golden_swing_confirm_timeout_sec=0.0,
-        golden_swing_confirm_timeout_action="cancel")
-    _stage(runner)
-    runner._sweep_order_confirms({})
-    assert runner.executor.orders == []
-    assert runner._order_confirms == {}
-    assert runner._confirm_tokens == {}
-
-
-def test_sweep_ignores_unexpired(tmp_path):
-    runner = _ready_runner(
-        tmp_path, golden_swing_confirm_timeout_sec=3600.0)
-    _stage(runner)
-    runner._sweep_order_confirms({})
-    assert len(runner._order_confirms) == 1
-    assert runner.executor.orders == []
-
-
-def test_sweep_ignores_control_tokens(tmp_path):
-    runner = _ready_runner(
-        tmp_path, golden_swing_confirm_timeout_sec=0.0)
-    token = runner.request_confirm("pause")
-    runner._sweep_order_confirms({})
-    assert token in runner._confirm_tokens  # never expired
+# Survey 4.2 REMOVED the Golden Swing Confirm ceremony: a Golden
+# Swing base order no longer stages for a human tap — it places
+# immediately through the normal order path.  The eleven tests
+# that pinned the staging behavior (stage / confirm / reject /
+# single-use / paused / flipped / held-position layer / timeout
+# fire / timeout cancel / sweep unexpired / sweep control tokens)
+# are deleted here, not rewritten: they asserted the removed gate,
+# and the behavior they pinned no longer exists.  Their coverage
+# lives in tests/test_golden_swing_no_confirm.py (the order places
+# immediately; the staging machinery and the config knobs are
+# gone; the control Confirm handshake still works).
 
 
 # -------------------------------------------------- signal-path gating
 def _run_one(runner, *, golden: bool):
     runner._alignment = _golden() if golden else MacroTrendResult()
+    # The market-open check is pinned (as in
+    # test_dynamic_lots_are_not_alignment_multiplied): the order
+    # path reads the wall clock, so these tests would fail on a
+    # weekend otherwise.
+    runner._market_open = lambda: (True, "open")
     sig = _sig()
     pb = _pb()
     pb.live_signal = lambda states, t, h1: [sig]
@@ -404,26 +293,19 @@ def _run_one(runner, *, golden: bool):
                              stats=stats)
 
 
-def test_signal_path_stages_when_golden(tmp_path):
+def test_signal_path_places_when_golden(tmp_path):
+    # Survey 4.2: a Golden Swing order places immediately — no
+    # staging, no tap, no timeout.  Same normal path as a neutral
+    # order (see test_signal_path_places_when_not_golden).
     runner = _ready_runner(tmp_path, manipulation_filter=False)
     _run_one(runner, golden=True)
-    assert runner.executor.orders == []  # nothing placed yet
-    assert len(runner._order_confirms) == 1
+    assert len(runner.executor.orders) == 1
 
 
 def test_signal_path_places_when_not_golden(tmp_path):
     runner = _ready_runner(tmp_path, manipulation_filter=False)
     _run_one(runner, golden=False)
     assert len(runner.executor.orders) == 1
-    assert runner._order_confirms == {}
-
-
-def test_signal_path_stages_off_when_confirm_disabled(tmp_path):
-    runner = _ready_runner(tmp_path, manipulation_filter=False,
-                           golden_swing_confirm_enabled=False)
-    _run_one(runner, golden=True)
-    assert len(runner.executor.orders) == 1
-    assert runner._order_confirms == {}
 
 
 # ------------------------------------------------- hierarchy leg set
