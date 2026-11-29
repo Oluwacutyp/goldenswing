@@ -27,7 +27,7 @@ named module(s) in this repo: `goldenswing/features/` (incl. `config.py`,
 paper, mt5, runner, watchdog), `goldenswing/alerts/commands.py`,
 `scripts/paper_live.py`, `goldenswing/backtest/` (harness, mtf12,
 real_trader, exness12), `goldenswing/godce/`, `goldenswing/modes/`,
-`goldenswing/golden/detector.py`, `goldenswing/system/regime.py`,
+`goldenswing/golden/detector.py`,
 `SYSTEM.md`, `SPEC.md`, `STRATEGIES_AND_LOGICS.md`, `BACKTEST2.md`.
 Cross-checks against `SYSTEM.md` §5/§10/§12 and `CONFLUENCE.md` are
 flagged where the docs disagree with code defaults.
@@ -107,7 +107,7 @@ Key design rules enforced in code:
 | Detector | `golden/detector.py` | Anchor signal generation + scoring (Phase 2 + Phase 3/4/5 opt-ins) |
 | Playbooks | `playbooks/*.py` (5) | Self-contained entry systems (§2) |
 | Confluence | `confluence.py`, `contextmap.py` | Ranking, bonuses, 3-gate enforcement, hunting grounds |
-| Context / routing | `system/regime.py`, `modes/routing.py`, `modes/config.py` | Regime routing (D1+H1), phase→playbook caps, mode configs |
+| Context / routing | `modes/routing.py`, `modes/config.py` | Phase→playbook caps, mode configs |
 | Bedrock regime | `live/regime.py` | Direction × Structure × Volatility × Phase × Session (§1.4) |
 | Multi-TF engine | `live/multitf.py` | Bias→zone→trigger hierarchy, hard-veto function, session attach |
 | Session map | `reader/session_timeframes.py` | DST-aware session/killzone → entry-clock map, tags-only (§2.6) |
@@ -238,11 +238,14 @@ EMA stack + H1 trend → STRONG_BULL / BULL_LEAN / STRONG_BEAR /
 BEAR_LEAN / CHOP, with a `REGIME_ROUTING` table, `route_signal`, and
 `hierarchical_filter` as the strict post-filter). It had zero callers
 anywhere in the package and no import of the module at all, so it
-gated nothing — removed entirely. `Regime` + `classify_regime` remain
-in the module as a kept spare; the live regime brain is bedrock §1.4.
-NOTE: the survey's "classify_regime is live" line cited mt5_runner
-call sites that resolve to the bedrock classifier
-(`live/regime.py`), not this module's — see the module docstring.
+gated nothing — removed entirely in two steps: lane 16 took the
+router (table, gate, post-filter), and the remainder lane took the
+rest of the module (`Regime` + `classify_regime`, whose only caller
+was the removed gate) and deleted the whole `goldenswing/system/`
+package. The live regime brain is bedrock §1.4. NOTE: the survey's
+"classify_regime is live" line cited mt5_runner call sites that
+resolve to the bedrock classifier (`live/regime.py`), not this
+module's — a name-collision misattribution.
 
 ### 1.8 Forecast (`forecast/`)
 
@@ -1298,8 +1301,10 @@ sleeve-vs-sleeve ranking is ordinal noise with real bonuses on top.
   four sources of "session" truth. Backtest session labels and live
   session labels can disagree.
 - **Two regime routers** (bedrock §1.4 + `system/regime.py` §1.7) +
-  GOD-CE router + phase routing: four routing layers. Their
-  interactions (e.g. bedrock SIT_OUT vs `system/regime` CHOP vs a
+  GOD-CE router + phase routing: four routing layers — except the
+  `system/regime.py` router is now deleted (survey 3.3, remainder
+  lane), so three routing layers remain. Their
+  interactions (e.g. bedrock SIT_OUT vs a
   playbook firing anyway) are not documented as one precedence order
   in any single place this review found. If they disagree, the
   playbook/confluence gates are the binding ones in the paper loop —
