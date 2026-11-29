@@ -11,9 +11,13 @@ fires only when every gate passes in order:
    vetoed, never averaged in).
 3. The trigger bar closes AT the POI: inside the zone band, never
    above it for longs, never below it for shorts.  No chasing.
-4. A structural event (BOS / MSCH / CHoCH) fires on the trigger TF,
-   with a displacement gate on the trigger bar.  No indicator
-   crossovers are ever triggers; ATR is context only.
+4. A structural event (BOS / MSCH / CHoCH) fires on the trigger TF:
+   a close beyond the last opposing swing by >= 0.1x ATR, on a
+   body-dominated bar closing in the break direction.  Bar size is
+   quality on the event (``displacement_quality``), not a
+   precondition for the break existing — a quiet grinding close
+   past a level IS the event.  No indicator crossovers are ever
+   triggers; ATR is context only.
 5. The stop is the adverse structural invalidation plus a buffer.  It
    is never tightened to fit a risk budget.  If the stop is invalid,
    there is no signal.
@@ -127,11 +131,17 @@ class TimeframeConfig:
     zone_tf: str
     trigger_tf: str
     swing_n: int
-    # displacement gate on the trigger bar
+    # displacement quality on the trigger bar (measured, never a
+    # gate on a break's existence — see detect_bos_msch_choch)
     displacement_body_mult: float = 1.5  # body > 1.5x avg body (20 bars)
     atr_mult: float = 0.5                # body > 0.5x ATR14
     body_range_min: float = 0.6          # body / range >= 0.6
     breakout_atr: float = 0.1           # close beyond swing by >= 0.1x ATR
+    # break-bar shape (confirmation.py: BREAK_BODY_WICK_MIN): the
+    # body must dominate the wick, or the close is a wick, not a
+    # break.  A shape filter, not a size filter — a small body with
+    # a smaller wick passes.
+    break_body_wick_min: float = 1.2    # body / wick >= 1.2
     # hard-veto clocks (next higher TF(s) than bias_tf).  None = no veto
     # on that level (e.g. custom configs, or the bias TF is the top).
     veto_tf: str | None = None
@@ -236,6 +246,96 @@ def find_swings(high, low, n: int) -> tuple[list[tuple[int, float]],
 
 
 # ------------------------------------------------------- structure events
+def _last_bar_shape(bars: pd.DataFrame, atr_v: float) -> dict:
+    """Body/shape measures of the last (closed) bar — measurement
+    only, never a gate on its own.
+
+    ``body_wick`` is inf when the bar is all body (no wick);
+    ``body_mult`` is inf when the 20-bar average body is zero and
+    this bar has a body, 0.0 when neither has one.
+    """
+    last = bars.iloc[-1]
+    body = abs(float(last["close"]) - float(last["open"]))
+    rng = float(last["high"]) - float(last["low"])
+    wick = max(rng - body, 0.0)
+    prior = bars.iloc[:-1]
+    bodies = (prior["close"] - prior["open"]).abs()
+    avg_body = float(bodies.tail(20).mean()) if len(bodies) else 0.0
+    if avg_body > 0:
+        body_mult = body / avg_body
+    elif body > 0:
+        body_mult = float("inf")
+    else:
+        body_mult = 0.0
+    return {
+        "body": body,
+        "range": rng,
+        "wick": wick,
+        "body_wick": body / wick if wick > 0 else float("inf"),
+        "avg_body": avg_body,
+        "body_mult": body_mult,
+        "body_atr": body / atr_v if atr_v > 0 else 0.0,
+        "body_range": body / rng if rng > 0 else 0.0,
+    }
+
+
+def displacement_quality(bars: pd.DataFrame, atr,
+                         config: TimeframeConfig | None = None) -> dict:
+    """Displacement measures of the last (closed) bar — QUALITY,
+    not a gate.
+
+    Returns ``{body_mult, body_atr, body_range, body_wick, strong}``.
+    ``strong`` is the OLD displacement gate's verdict on the bar
+    (body > ``displacement_body_mult`` x the 20-bar average body AND
+    body > ``atr_mult`` x ATR14 AND body/range >= ``body_range_min``):
+    it describes how violent the bar was.  A quiet grinding close
+    past a level is a break with ``strong`` False; a violent bar is
+    the same break with ``strong`` True.
+    """
+    cfg = config or TimeframeConfig("D1", "H4", "H1", swing_n=3)
+    atr_v = _as_float(atr, bars)
+    shape = _last_bar_shape(bars, atr_v)
+    strong = (shape["body"] > cfg.displacement_body_mult * shape["avg_body"]
+              and shape["body"] > cfg.atr_mult * atr_v
+              and shape["body_range"] >= cfg.body_range_min)
+    return {"body_mult": shape["body_mult"],
+            "body_atr": shape["body_atr"],
+            "body_range": shape["body_range"],
+            "body_wick": shape["body_wick"],
+            "strong": bool(strong)}
+
+
+def preset_for_frame(frame: pd.DataFrame) -> TimeframeConfig:
+    """Preset for a frame's own clock, from its bar spacing.
+
+    M1 -> SCALP_M1, M5 -> SCALP, M15 -> INTRADAY, H1 and slower ->
+    SWING.  Falls back to the legacy D1/H4/H1 default when the
+    spacing is unmeasurable (no DatetimeIndex, too few bars).  The
+    presets share the same break constants today, so this is about
+    calling the detector on the frame's own clock, not about
+    different numbers — but a caller that passes no config must not
+    silently get a D1/H4/H1 preset for M5 bars.
+    """
+    legacy = TimeframeConfig("D1", "H4", "H1", swing_n=3)
+    try:
+        idx = frame.index
+        if not isinstance(idx, pd.DatetimeIndex) or len(idx) < 2:
+            return legacy
+        diffs = idx.to_series().diff().dropna()
+        if len(diffs) == 0:
+            return legacy
+        minutes = float(diffs.median().total_seconds()) / 60.0
+    except (ValueError, TypeError, AttributeError):
+        return legacy
+    if minutes <= 3.0:
+        return SCALP_M1
+    if minutes <= 10.0:
+        return SCALP
+    if minutes <= 37.5:
+        return INTRADAY
+    return SWING
+
+
 def _level(value) -> float | None:
     """A swing level: scalar -> itself; list of (idx, price) pairs or
     prices -> the LAST entry (most recent)."""
@@ -264,19 +364,27 @@ def detect_bos_msch_choch(bars: pd.DataFrame, swing_high, swing_low, atr,
 
     - BOS (break of structure): the close breaks BOTH the reference
       and the minor level on one side (past the more extreme of the
-      two).  Bull when the prior trend is up/flat, CHoCH when the
-      prior trend is down — and mirrored for bears.  With no minor
-      level supplied, breaking the reference level alone is a BOS/CHoCH.
+      two).  Bull when the prior trend is up, CHoCH when the prior
+      trend is down or FLAT — a break with no prior trend is a first
+      break establishing direction, not a continuation.  Mirrored
+      for bears.  With no minor level supplied, breaking the
+      reference level alone is a BOS/CHoCH.
     - MSCH (minor structure change): the close breaks the reference
       (most recent) swing but NOT the older minor level — the
       pullback configuration, where the recent swing sits inside the
       older one.  Breaking an OLDER level while still inside the
       most recent swing is mid-range chop, not an event: None.
-    - No event when the displacement gate fails: the trigger bar's
-      body must exceed ``displacement_body_mult`` x the 20-bar
-      average body AND ``atr_mult`` x ATR14, with body/range >=
-      ``body_range_min``, and the close must clear the swing by >=
-      ``breakout_atr`` x ATR14.
+    - A break EXISTS on the confirmation criteria
+      (``live/confirmation.py``): the close clears the level by >=
+      ``breakout_atr`` x ATR14, on a body-dominated bar
+      (body/wick >= ``break_body_wick_min``), closing in the break
+      direction.  Wick-only closes are never a break.  Bar SIZE is
+      quality, not existence: the old displacement gate (body >
+      1.5x the 20-bar average body, body > 0.5x ATR14, body/range
+      >= 0.6) no longer decides whether a break exists — it lives
+      in :func:`displacement_quality` as the event's ``strong``
+      flag.  A quiet grinding close above the last lower high IS
+      a CHoCH.
 
     Returns one of ``BOS_bull`` / ``BOS_bear`` / ``MSCH_bull`` /
     ``MSCH_bear`` / ``CHoCH_bull`` / ``CHoCH_bear`` / ``None``.
@@ -285,22 +393,22 @@ def detect_bos_msch_choch(bars: pd.DataFrame, swing_high, swing_low, atr,
         return None
     cfg = config or TimeframeConfig("D1", "H4", "H1", swing_n=3)
     last = bars.iloc[-1]
-    body = abs(float(last["close"]) - float(last["open"]))
     rng = float(last["high"]) - float(last["low"])
     if rng <= 0:
         return None
-    prior = bars.iloc[:-1]
-    bodies = (prior["close"] - prior["open"]).abs()
-    avg_body = float(bodies.tail(20).mean()) if len(bodies) else 0.0
     atr_v = _as_float(atr, bars)
-    if avg_body <= 0 or atr_v <= 0:
+    if atr_v <= 0:
         return None
-    # displacement gate — all four conditions, no partial credit
-    if body <= cfg.displacement_body_mult * avg_body:
+    shape = _last_bar_shape(bars, atr_v)
+    # Break-bar shape (confirmation.py): body-dominated, closing in
+    # the break direction.  A doji (no body) or a wick-dominated
+    # bar is not a break, however far its wick reached.
+    if shape["body_wick"] < cfg.break_body_wick_min:
         return None
-    if body <= cfg.atr_mult * atr_v:
-        return None
-    if body / rng < cfg.body_range_min:
+    close = float(last["close"])
+    open_ = float(last["open"])
+    body_dir = 1 if close > open_ else -1 if close < open_ else 0
+    if body_dir == 0:
         return None
 
     ref_high = _level(swing_high)
@@ -310,25 +418,27 @@ def detect_bos_msch_choch(bars: pd.DataFrame, swing_high, swing_low, atr,
     if ref_high is None or ref_low is None:
         return None
     buf = cfg.breakout_atr * atr_v
-    close = float(last["close"])
 
     # BOS / CHoCH: past the MORE EXTREME of reference + minor.
+    # The label is the break against the prior trend: with the
+    # trend it is a continuation (BOS); against it — or with no
+    # trend at all (flat) — it is a first break (CHoCH).
     top = ref_high if min_high is None else max(ref_high, min_high)
     bottom = ref_low if min_low is None else min(ref_low, min_low)
-    if close > top + buf:
-        return "BOS_bull" if trend >= 0 else "CHoCH_bull"
-    if close < bottom - buf:
-        return "BOS_bear" if trend <= 0 else "CHoCH_bear"
+    if close > top + buf and body_dir > 0:
+        return "BOS_bull" if trend > 0 else "CHoCH_bull"
+    if close < bottom - buf and body_dir < 0:
+        return "BOS_bear" if trend < 0 else "CHoCH_bear"
     # MSCH: past the reference (most recent) swing only, while the
     # older minor level still holds — the pullback configuration.
     if min_high is not None and ref_high < close <= min_high + buf:
         # close cleared ref_high (strictly) but not the older level;
         # the +buf tolerance keeps a close that merely grazes the
         # older level from counting as a break of it.
-        if close > ref_high + buf:
+        if close > ref_high + buf and body_dir > 0:
             return "MSCH_bull"
     if min_low is not None and min_low - buf <= close < ref_low:
-        if close < ref_low - buf:
+        if close < ref_low - buf and body_dir < 0:
             return "MSCH_bear"
     return None
 

@@ -32,7 +32,13 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .multitf import atr14, detect_bos_msch_choch, find_swings
+from .multitf import (
+    atr14,
+    detect_bos_msch_choch,
+    displacement_quality,
+    find_swings,
+    preset_for_frame,
+)
 
 SWING_N = 3
 DISPLACEMENT_MIN_ATR = 1.5
@@ -65,13 +71,24 @@ def _swings(df: pd.DataFrame, n: int = SWING_N):
 
 # ---------------------------------------------------------------- structure
 
-def structure_event(df: pd.DataFrame, *, trend: int = 0) -> dict:
+def structure_event(df: pd.DataFrame, *, trend: int = 0,
+                    config=None) -> dict:
     """Last-bar structure event: CHoCH / BOS / MSCH / MSB / none.
 
-    Wraps ``detect_bos_msch_choch`` (which already enforces the
-    displacement gate) and adds MSB: a CHoCH that also clears the
-    OLDER minor level — a confirmed reversal, not just a first
-    break against the trend.
+    Wraps ``detect_bos_msch_choch`` and adds MSB: a CHoCH that also
+    clears the OLDER minor level — a confirmed reversal, not just a
+    first break against the trend.
+
+    A break exists on the confirmation criteria (confirmation.py):
+    close beyond the last opposing swing by >= 0.1x ATR, on a
+    body-dominated bar closing in the break direction.  Bar size is
+    quality, not existence — the result carries a ``displacement``
+    dict (body ratios + ``strong``, the old displacement gate's
+    verdict) so a caller that needs strength can read it.
+
+    ``config`` is the clock-appropriate preset for this frame.  When
+    omitted it is inferred from the frame's bar spacing (M5 bars get
+    SCALP, not the D1/H4/H1 default).
     """
     if df is None or len(df) < 2 * SWING_N + 5:
         return _absent("not enough bars for structure")
@@ -82,8 +99,10 @@ def structure_event(df: pd.DataFrame, *, trend: int = 0) -> dict:
     min_high = highs[-2][1] if len(highs) >= 2 else None
     min_low = lows[-2][1] if len(lows) >= 2 else None
     atr = _atr(df)
+    cfg = config if config is not None else preset_for_frame(df)
     ev = detect_bos_msch_choch(df, ref_high, ref_low, atr, trend=trend,
-                               minor_high=min_high, minor_low=min_low)
+                               minor_high=min_high, minor_low=min_low,
+                               config=cfg)
     if ev is None:
         return _absent("no BOS/CHoCH/MSCH on last bar")
     close = float(df["close"].iloc[-1])
@@ -103,7 +122,8 @@ def structure_event(df: pd.DataFrame, *, trend: int = 0) -> dict:
             else 60.0, "invalidation": float(inv),
             "detail": f"{kind} {ev} close {close:.1f}",
             "kind": kind, "event": ev, "direction": direction,
-            "ref_high": float(ref_high), "ref_low": float(ref_low)}
+            "ref_high": float(ref_high), "ref_low": float(ref_low),
+            "displacement": displacement_quality(df, atr, config=cfg)}
 
 
 # First breaks against the bias: an MSCH / CHoCH / MSB event on the

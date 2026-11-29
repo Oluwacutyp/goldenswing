@@ -103,17 +103,21 @@ def test_find_swings_causal_last_bar_shift_changes_nothing_earlier():
 
 
 # ------------------------------------------------------- displacement gate
-def test_displacement_gate_rejects_weak_body():
+def test_shape_filter_rejects_wick_only_body():
     rows = [(98, 100, 97, 99)] * 29
     weak = mk_bars(rows + [(100.05, 105, 95, 100.1)])
-    # close clears the swing, but the body is dust -> no event
+    # close clears the swing, but the bar is a wick (body/wick
+    # 0.005) -> not a break.  The size gate is gone; the shape
+    # filter is what still says no.
     assert detect_bos_msch_choch(weak, 99, 90, 2.0) is None
 
 
 def test_displacement_gate_accepts_strong_body():
     rows = [(98, 100, 97, 99)] * 29
     strong = mk_bars(rows + [(99, 103, 97, 103)])
-    assert detect_bos_msch_choch(strong, 99, 90, 2.0) == "BOS_bull"
+    # No prior trend (trend=0): a break is a FIRST break (CHoCH),
+    # not a continuation — BOS needs a trend to continue.
+    assert detect_bos_msch_choch(strong, 99, 90, 2.0) == "CHoCH_bull"
 
 
 def test_msch_breaks_reference_only_not_older_level():

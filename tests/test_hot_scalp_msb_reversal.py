@@ -23,8 +23,11 @@ scan with no MSB anywhere in the window.
 
 The 25 Nov 15:00 breakdown (through 3502.7 to 3426.5) is the control: a
 genuine short structure that must still arm short after the fix.  The
-18:45 Nov 26 scan is the pre-reversal check: no break has printed yet,
-so the short fade arms exactly as before.
+18:45 Nov 26 scan is the pre-reversal check: the short fade the old
+code armed there rode on a phantom event — the 17:45 bar is an UP bar
+misread as a bear break — so the corrected detector sees no event
+there and nothing arms; the genuine 17:25 bear break is visible but
+too old to arm at 18:45.
 
 Fixtures are real Dukascopy bars (mid OHLC, volume = tick count), sliced
 as-of-closed at each scan time.  The 26 Nov fixture carries the real
@@ -40,7 +43,7 @@ from pathlib import Path
 import pandas as pd
 
 from goldenswing.live.hot_scalp import HotScalpConfig, build_hot_scalp_setups
-from goldenswing.live.patterns import trend_bias
+from goldenswing.live.patterns import structure_event, trend_bias
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -108,13 +111,29 @@ def test_genuine_breakdown_still_arms_short():
     assert all("MSB reversal overrides" not in row["description"] for row in setups)
 
 
-def test_pre_reversal_fade_unchanged():
-    """18:45 UTC 26 Nov: no MSB has printed yet, so the short fade arms."""
+def test_pre_reversal_phantom_event_gone():
+    """18:45 UTC 26 Nov: the short fade the old code armed here rode
+    on a PHANTOM event — the 17:45 bar is an UP bar (open 3565.66,
+    close 3567.74) that merely closed below the reference low.  By
+    the system's own rule (confirmation.py: close in the break
+    direction) it is not a bear break, so the corrected detector
+    sees no event there and no fade arms.  The genuine quiet bear
+    break at 17:25 IS visible — it is simply too old (75 min) to
+    arm at 18:45."""
+    frames = _frames("hot_scalp_26nov_reversal", "2026-11-26T18:45:00Z")
+    m5 = frames["M5"]
+    cut = int(m5.index.searchsorted(pd.Timestamp("2026-11-26T17:25:00Z"),
+                                    side="right"))
+    ev25 = structure_event(m5.iloc[:cut], trend=-1)
+    assert ev25["present"] and ev25["direction"] == -1, \
+        f"17:25 quiet bear break invisible: {ev25}"
+    cut = int(m5.index.searchsorted(pd.Timestamp("2026-11-26T17:45:00Z"),
+                                    side="right"))
+    ev45 = structure_event(m5.iloc[:cut], trend=-1)
+    assert not ev45["present"], \
+        f"17:45 up bar still misread as a break: {ev45}"
     setups = _scan("hot_scalp_26nov_reversal", "2026-11-26T18:45:00Z")
-    assert setups, "no setups armed at the pre-reversal scan"
-    directions = {row["direction"] for row in setups}
-    assert directions == {-1}, f"expected only shorts, got {directions}: {setups}"
-    assert all("MSB reversal overrides" not in row["description"] for row in setups)
+    assert setups == [], f"phantom fade still arms: {setups}"
 
 
 # ---------------------------------------------------------------- bias read

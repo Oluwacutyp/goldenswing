@@ -28,7 +28,7 @@ import uuid
 import pandas as pd
 
 from .evidence import (BASE_CATEGORY_WEIGHTS, EvidenceItem, score_evidence)
-from .multitf import atr14, find_swings
+from .multitf import SCALP, atr14, find_swings
 from .patterns import (detect_sweep, liquidity_pools, premium_discount,
                        session_label, structure_event, trend_bias,
                        unfilled_fvgs, volume_confirm)
@@ -205,7 +205,9 @@ def _recent_structure_events(m5: pd.DataFrame, m15_bias: int,
     for pos in range(start, len(m5)):
         prefix = m5.iloc[:pos + 1]
         try:
-            event = structure_event(prefix, trend=m15_bias)
+            # M5 bars get the M5 (SCALP) preset, explicitly — never
+            # the D1/H4/H1 default.
+            event = structure_event(prefix, trend=m15_bias, config=SCALP)
         except (ValueError, TypeError, IndexError, KeyError):
             continue
         if event.get("present") and event.get("direction") in (-1, 1):
