@@ -21,7 +21,181 @@ if str(ROOT) not in sys.path:
 from goldenswing.live.hot_scalp import HotScalpConfig, HotScalpResearchEngine
 from goldenswing.live.setup_store import SetupStore
 
-TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15}
+TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "H1": 60}
+
+
+# ------------------------------------------------------------ live path
+# The real promotion path: _evaluate_live_tick -> _run_hot_scalp ->
+# _place_hot_scalp_candidate -> _judgment_authority (intended_tf="M5",
+# route "hot_scalp_promotion") -> _place_live_order.  The executor and
+# the account are fakes; the market data is real (see the decoder in
+# the lane's verify dir).  Nothing here connects to MT5 or sends orders.
+
+
+class _DemoFeed:
+    """Demo account state for the order path's solvency/margin checks.
+
+    The shared order path fails closed without an account (a
+    candidate the room would refuse is refused at decision), so a
+    tick-only harness must carry one.  Demo login 81800936 is the
+    engine's own demo account (see test_judgment_core.py).
+    """
+
+    def __init__(self, balance: float = 10000.0):
+        self._balance = float(balance)
+
+    def account_state(self) -> dict:
+        from goldenswing.feed.mt5 import TRADE_MODE_DEMO
+
+        return {"balance": self._balance, "equity": self._balance,
+                "margin": 0.0, "free_margin": self._balance,
+                "currency": "USD", "login": 81800936,
+                "leverage": 500, "trade_mode": TRADE_MODE_DEMO}
+
+
+class _RecordingExecutor:
+    """Fake executor that fills every order at the requested price
+    and reports the position back under the runner's magic, so the
+    promotion path's broker reconciliation can pass.  Same shape as
+    tests/test_mt5_runner.py::FakeExecutor."""
+
+    def __init__(self):
+        self.orders: list[dict] = []
+        self._ticket = 9000
+        self._positions: list = []
+
+    def symbol_spec(self, symbol):
+        from goldenswing.execution.risk import gold_spec
+
+        return gold_spec()
+
+    def positions(self, symbol=None):
+        return [p for p in self._positions
+                if symbol is None or p.symbol == symbol]
+
+    def pending_orders(self, symbol=None):
+        return []
+
+    def cancel_pending(self, ticket):
+        from goldenswing.execution.executor import OrderResult
+
+        return OrderResult(True, ticket=ticket)
+
+    def place_order(self, request):
+        from goldenswing.execution.executor import OrderResult, Position
+
+        self._ticket += 1
+        self.orders.append({"ticket": self._ticket,
+                            "symbol": request.symbol,
+                            "direction": request.direction,
+                            "volume": request.volume,
+                            "entry": request.entry_ref,
+                            "sl": request.stop_loss,
+                            "tp": request.take_profit})
+        self._positions.append(Position(
+            ticket=self._ticket, symbol=request.symbol,
+            direction=request.direction, volume=request.volume,
+            entry_price=request.entry_ref, sl=request.stop_loss,
+            tp=request.take_profit, magic=request.magic,
+            alert_id=request.alert_id))
+        return OrderResult(True, ticket=self._ticket,
+                           price=request.entry_ref,
+                           volume=request.volume)
+
+
+def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
+                     frames: dict[str, pd.DataFrame],
+                     store_path: Path, output_path: Path,
+                     workdir: Path,
+                     max_ticks: int | None = None) -> dict:
+    """Drive the REAL Hot Scalp promotion path on real ticks.
+
+    Per tick, the runner's stack carries only closed bars as of that
+    tick (no lookahead — the as-of slices are recomputed once per
+    minute, which is exactly when the closed-bar set can change).
+    Returns a summary; every journal record is appended to the
+    output JSONL.
+    """
+    from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
+    from goldenswing.live.hierarchy import TimeframeStack
+    from goldenswing.live.hot_scalp import HotScalpConfig, HotScalpResearchEngine
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = MT5RunnerConfig(
+        journal_path=workdir / "mt5_journal.jsonl",
+        risk_state_path=workdir / "mt5_risk.json",
+        kill_switch_path=workdir / "mt5_KILL",
+        news_pause_enabled=False)
+    executor = _RecordingExecutor()
+    runner = MT5Runner(cfg, feed=_DemoFeed(), executor=executor)
+    runner._stack = TimeframeStack.from_frames(
+        {tf: frames[tf].iloc[:0] for tf in ("H1", "M5", "M15")})
+    runner._hot_scalp_aux_frames = {"M1": frames["M1"].iloc[:0]}
+    runner._hot_scalp = HotScalpResearchEngine(
+        SetupStore(store_path), HotScalpConfig(enabled=True),
+        instance_id="live-path-replay")
+    stats: dict = {}
+    processed = 0
+    last_minute: pd.Timestamp | None = None
+    for row in ticks.itertuples(index=False):
+        now = pd.Timestamp(row.time)
+        minute = now.floor("min")
+        if minute != last_minute:
+            last_minute = minute
+            asof = {tf: _closed_asof(frames[tf], tf, now)
+                    for tf in ("M1", "M5", "M15", "H1")}
+            runner._stack.frames = {
+                tf: asof[tf] for tf in ("H1", "M5", "M15")}
+            runner._hot_scalp_aux_frames = {"M1": asof["M1"]}
+        tick = {"time": now, "bid": float(row.bid),
+                "ask": float(row.ask),
+                "mid": (float(row.bid) + float(row.ask)) / 2.0,
+                "tick_volume": 1.0}
+        runner._last_tick = dict(tick)
+        runner._evaluate_live_tick(tick, stats)
+        processed += 1
+        if max_ticks and processed >= max_ticks:
+            break
+    records = runner.journal.records()
+    with output_path.open("a", encoding="utf-8") as out:
+        for rec in records:
+            out.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
+    candidates = [r for r in records
+                  if r.get("type") == "hot_scalp_event"
+                  and r.get("event") == "candidate"]
+    chains = [r for r in records if r.get("type") == "candidate_chain"]
+    judged = [c for c in chains if c.get("stage") == "judgment"]
+    filled = [c for c in chains if c.get("stage") == "execution"
+              and c.get("execution_status") == "filled"]
+    return {"symbol": symbol, "ticks_processed": processed,
+            "tick_first": (str(ticks["time"].iloc[0])
+                           if len(ticks) else None),
+            "tick_last": (str(ticks["time"].iloc[-1])
+                          if len(ticks) else None),
+            "candidates": len(candidates),
+            "candidate_directions": {
+                "long": sum(1 for c in candidates
+                            if (c.get("details") or {}).get("direction") == 1),
+                "short": sum(1 for c in candidates
+                             if (c.get("details") or {}).get("direction") == -1)},
+            "candidate_strategies": sorted({
+                str((c.get("details") or {}).get("strategy"))
+                for c in candidates}),
+            "judgment_evaluated": len(judged),
+            "judgment_refused": sum(
+                1 for c in judged
+                if c.get("execution_status") == "refused"),
+            "orders_placed": len(executor.orders),
+            "orders": [{"ticket": o["ticket"],
+                        "direction": o["direction"],
+                        "entry": o["entry"], "sl": o["sl"],
+                        "tp": o["tp"]} for o in executor.orders],
+            "fills_reconciled": len(filled),
+            "execution_authority": "live-path-replay",
+            "output_path": str(output_path),
+            "store_path": str(store_path)}
 
 
 def _time_column(columns) -> str:
@@ -38,7 +212,8 @@ def _read_frame(path: Path, tf: str) -> pd.DataFrame:
         raise FileNotFoundError(path)
     df = pd.read_csv(path)
     tcol = _time_column(df.columns)
-    df.index = pd.to_datetime(df.pop(tcol), utc=True, errors="raise")
+    df.index = pd.to_datetime(df.pop(tcol), utc=True, errors="raise",
+                              format="mixed")
     df.index.name = "time"
     lowered = {str(c).strip().lower(): str(c) for c in df.columns}
     missing = [c for c in ("open", "high", "low", "close") if c not in lowered]
@@ -69,7 +244,8 @@ def _read_ticks(path: Path) -> pd.DataFrame:
     for col in ("bid", "ask"):
         if col not in lower:
             raise ValueError(f"{path}: missing {col} column")
-    df["time"] = pd.to_datetime(df.pop(tcol), utc=True, errors="raise")
+    df["time"] = pd.to_datetime(df.pop(tcol), utc=True, errors="raise",
+                                format="mixed")
     df["bid"] = pd.to_numeric(df[lower["bid"]], errors="raise")
     df["ask"] = pd.to_numeric(df[lower["ask"]], errors="raise")
     df = df.sort_values("time", kind="stable")
@@ -144,11 +320,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--m1", type=Path, required=True)
     parser.add_argument("--m5", type=Path, required=True)
     parser.add_argument("--m15", type=Path, required=True)
+    parser.add_argument("--h1", type=Path,
+                        help="H1 frame (required with --live-path)")
     parser.add_argument("--ticks", type=Path, required=True)
     parser.add_argument("--store", type=Path, required=True,
                         help="SQLite state path; use a fresh file for a clean replay")
     parser.add_argument("--out", type=Path, required=True,
                         help="JSONL event output (appended, not overwritten)")
+    parser.add_argument("--workdir", type=Path,
+                        help="runner workdir (journal/risk/kill paths; "
+                             "required with --live-path)")
+    parser.add_argument("--live-path", action="store_true",
+                        help="drive the REAL promotion path "
+                             "(_evaluate_live_tick -> _run_hot_scalp -> "
+                             "_place_hot_scalp_candidate -> judgment -> "
+                             "_place_live_order) with a recording fake "
+                             "executor, instead of the research engine")
+    parser.add_argument("--tick-start", type=str,
+                        help="only ticks at/after this UTC timestamp")
+    parser.add_argument("--tick-end", type=str,
+                        help="only ticks before this UTC timestamp")
     parser.add_argument("--max-ticks", type=int)
     args = parser.parse_args(argv)
     try:
@@ -156,9 +347,26 @@ def main(argv: list[str] | None = None) -> int:
                   "M5": _read_frame(args.m5, "M5"),
                   "M15": _read_frame(args.m15, "M15")}
         ticks = _read_ticks(args.ticks)
-        result = replay(symbol=args.symbol, ticks=ticks, frames=frames,
-                        store_path=args.store, output_path=args.out,
-                        max_ticks=args.max_ticks)
+        if args.tick_start:
+            start = pd.Timestamp(args.tick_start, tz="UTC")
+            ticks = ticks[ticks["time"] >= start]
+        if args.tick_end:
+            end = pd.Timestamp(args.tick_end, tz="UTC")
+            ticks = ticks[ticks["time"] < end]
+        ticks = ticks.reset_index(drop=True)
+        if args.live_path:
+            if args.h1 is None or args.workdir is None:
+                raise ValueError(
+                    "--live-path needs --h1 and --workdir")
+            frames["H1"] = _read_frame(args.h1, "H1")
+            result = replay_live_path(
+                symbol=args.symbol, ticks=ticks, frames=frames,
+                store_path=args.store, output_path=args.out,
+                workdir=args.workdir, max_ticks=args.max_ticks)
+        else:
+            result = replay(symbol=args.symbol, ticks=ticks, frames=frames,
+                            store_path=args.store, output_path=args.out,
+                            max_ticks=args.max_ticks)
     except (OSError, ValueError, KeyError) as exc:
         print(f"replay refused: {exc}", file=sys.stderr)
         return 2
