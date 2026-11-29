@@ -1,17 +1,16 @@
-"""Regime-aware trading system.
+"""Regime classification (D1 bias + H1 stack + H1 trend).
 
-The complete trader, not a pattern collection:
-1. READ the regime (D1 bias + H1 stack + H1 trend)
-2. ROUTE to the right playbooks (only what works in this regime)
-3. VALIDATE entries with candles (the entry system)
-4. MANAGE risk (existing harness)
-
-A pattern without regime context is a coin flip. The regime tells you
-which patterns to trade, which direction, and when to stand aside.
+Reads the regime: STRONG_BULL / BULL_LEAN / STRONG_BEAR / BEAR_LEAN /
+CHOP. The router that used to live here — the regime table, the
+signal gate, the strict post-filter — was removed (survey finding
+3.3): zero callers anywhere in the package, no import of this module
+at all, so the table (including its CHOP min_score=100.0 "impossible"
+stand-aside) gated nothing. What remains is the classification
+itself, kept as a spare; the live path's regime brain is the bedrock
+classifier in goldenswing/live/regime.py.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from enum import Enum
 
 from ..reader.state import MarketState
@@ -24,53 +23,6 @@ class Regime(Enum):
     STRONG_BEAR = "strong_bear"    # D1 bear + H1 bear stack: shorts, aggressive
     BEAR_LEAN = "bear_lean"        # leaning bear: shorts, selective
     CHOP = "chop"                  # no edge: stand aside
-
-
-@dataclass
-class RegimeConfig:
-    """Which playbooks are enabled per regime, and direction bias."""
-    allowed_directions: set[int]   # {1} longs only, {-1} shorts only, {1,-1} both, {} none
-    allowed_kinds: set[str] | None  # None = all, else whitelist
-    min_score: float               # regime-adjusted threshold
-    aggressive: bool               # position sizing modifier
-
-
-# Regime → config: the routing table.
-# Strong trends: trade with the trend, aggressive.
-# Leans: trade with the lean, selective (higher threshold).
-# Chop: stand aside.
-REGIME_ROUTING: dict[Regime, RegimeConfig] = {
-    Regime.STRONG_BULL: RegimeConfig(
-        allowed_directions={1},
-        allowed_kinds=None,  # all long playbooks
-        min_score=60.0,
-        aggressive=True,
-    ),
-    Regime.BULL_LEAN: RegimeConfig(
-        allowed_directions={1},
-        allowed_kinds={"sweep_reversal", "continuation", "sr_flip"},
-        min_score=65.0,  # more selective
-        aggressive=False,
-    ),
-    Regime.STRONG_BEAR: RegimeConfig(
-        allowed_directions={-1},
-        allowed_kinds=None,  # all short playbooks
-        min_score=60.0,
-        aggressive=True,
-    ),
-    Regime.BEAR_LEAN: RegimeConfig(
-        allowed_directions={-1},
-        allowed_kinds={"sweep_reversal", "continuation", "sr_flip"},
-        min_score=65.0,
-        aggressive=False,
-    ),
-    Regime.CHOP: RegimeConfig(
-        allowed_directions=set(),  # stand aside
-        allowed_kinds=set(),
-        min_score=100.0,  # impossible
-        aggressive=False,
-    ),
-}
 
 
 def classify_regime(s: MarketState) -> Regime:
@@ -104,53 +56,3 @@ def classify_regime(s: MarketState) -> Regime:
         return Regime.BEAR_LEAN
 
     return Regime.CHOP
-
-
-def route_signal(s: MarketState, direction: int, kind: str,
-                 score: float) -> tuple[bool, str]:
-    """Check if a signal is allowed in the current regime.
-
-    Returns (allowed, reason).
-    """
-    regime = classify_regime(s)
-    cfg = REGIME_ROUTING[regime]
-
-    if direction not in cfg.allowed_directions:
-        return False, f"regime {regime.value} blocks direction {direction}"
-    if cfg.allowed_kinds is not None and kind not in cfg.allowed_kinds:
-        return False, f"regime {regime.value} blocks kind {kind}"
-    if score < cfg.min_score:
-        return False, f"score {score:.0f} < regime min {cfg.min_score:.0f}"
-
-    return True, f"regime {regime.value} allows"
-
-
-def hierarchical_filter(signals: list, states: list[MarketState],
-                       min_score: float = 65.0) -> list:
-    """Version 1 strict hierarchy as post-filter (proven +7.6%).
-
-    D1 assigns direction: only signals matching daily_bias pass.
-    H1 stack must align with direction.
-    Score must meet threshold.
-
-    This is the simple, proven implementation. The detector generates
-    signals normally; this enforces the hierarchy on results.
-    """
-    out = []
-    for sig in signals:
-        s = states[sig.index]
-        # D1 boss: assigns direction (0 = sit out)
-        bias = s.daily_bias
-        if bias == 0:
-            continue
-        # Signal must match D1 direction
-        if sig.direction != bias:
-            continue
-        # H1 stack must align
-        if s.ema_stack != bias:
-            continue
-        # Score threshold
-        if sig.score < min_score:
-            continue
-        out.append(sig)
-    return out

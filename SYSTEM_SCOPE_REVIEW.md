@@ -231,17 +231,18 @@ phases where it measured badly (`cap_for(phase, playbook)`). The table
 is DATA, never a hardcoded belief; when no table is attached, behaviour
 is exactly Phases 2–4.
 
-### 1.7 The other regime router (`system/regime.py`)
+### 1.7 The other regime router (`system/regime.py`) — REMOVED (survey 3.3)
 
-A second, simpler router (do not confuse with bedrock §1.4): regime
-from D1 bias + H1 EMA stack + H1 trend → STRONG_BULL / BULL_LEAN /
-STRONG_BEAR / BEAR_LEAN / CHOP. Strong = trade with trend, min score
-60, aggressive; lean = same direction only, kinds limited to
-{sweep_reversal, continuation, sr_flip}, min score 65, not aggressive;
-CHOP = stand aside (allowed directions ∅, min score 100 = impossible).
-`hierarchical_filter` is the strict post-filter (D1 assigns direction,
-H1 stack must align, score ≥ 65 default) — docstring claims "+7.6%"
-proven; this review did not re-verify that figure.
+A second, simpler router used to live here (regime from D1 bias + H1
+EMA stack + H1 trend → STRONG_BULL / BULL_LEAN / STRONG_BEAR /
+BEAR_LEAN / CHOP, with a `REGIME_ROUTING` table, `route_signal`, and
+`hierarchical_filter` as the strict post-filter). It had zero callers
+anywhere in the package and no import of the module at all, so it
+gated nothing — removed entirely. `Regime` + `classify_regime` remain
+in the module as a kept spare; the live regime brain is bedrock §1.4.
+NOTE: the survey's "classify_regime is live" line cited mt5_runner
+call sites that resolve to the bedrock classifier
+(`live/regime.py`), not this module's — see the module docstring.
 
 ### 1.8 Forecast (`forecast/`)
 
