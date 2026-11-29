@@ -101,21 +101,31 @@ def test_structure_flip_rule_zeroes_and_flips_side():
 
 
 def test_structure_geometric_mean_drags_on_dead_defense():
-    # Two defended pivots, BOTH tested and closed through (failed),
-    # a third intact + untested: defense (over tested pivots) = 0
+    # Two defended pivots, BOTH tested and broken (failed), a
+    # third intact + untested: defense (over tested pivots) = 0
     # -> the geometric mean takes structure to 0 even though
     # spacing/frequency are alive.  An arithmetic mean would not.
+    # Survey 4.4-remainder (lane 26) REBUILT this fixture: the
+    # old close-through bars (87.5, 92.5 at spread 3.0) were
+    # WICK-dominated (body/wick 0.92 and 0.67 < 1.2), so under
+    # the corrected `_held` they are probes, not breaks, and the
+    # defense reads 1.0.  The drops are widened so the breaking
+    # bars are body-dominated (1.33 and 1.42) — a real break
+    # still breaks the level, and the test's stated intent (the
+    # geometric mean drags on a dead defense) is unchanged.
     closes = []
     # Decline to pivot 1 (bar 10, close 90, wick low 88.5).
     closes += [100.0, 99.0, 98.0, 97.0, 96.0, 95.0, 94.0, 93.0,
                92.0, 91.0, 90.0]
     # Bounce; bar 13 TESTS pivot 1 (wick within 0.25 ATR); bar 15
-    # CLOSES THROUGH it (87.5 < 88.5 - breach) -> defense fails.
-    closes += [92.0, 94.0, 90.8, 93.0, 87.5]
+    # CLOSES THROUGH it (85.0 < 88.5 - breach) on a body-dominated
+    # bar -> defense fails.
+    closes += [92.0, 94.0, 90.8, 93.0, 85.0]
     # Recovery, decline to pivot 2 (bar 21, close 95, low 93.5).
     closes += [92.0, 96.0, 100.0, 98.0, 96.5, 95.0]
-    # Bar 23 tests pivot 2; bar 25 closes through it -> fails.
-    closes += [97.0, 95.8, 96.5, 92.5]
+    # Bar 23 tests pivot 2; bar 25 closes through it on a
+    # body-dominated bar -> fails.
+    closes += [97.0, 95.8, 96.5, 88.0]
     # Recovery, decline to pivot 3 (bar 31, close 100, low 98.5):
     # intact and never retested.
     closes += [97.0, 101.0, 105.0, 103.0, 101.5, 100.0]

@@ -296,18 +296,48 @@ def _structure(ctx: ScoreContext, max_points: float) -> ComponentResult:
             freq_raw += 0.5 ** (age / 20.0)
     frequency = _clamp01(freq_raw / 3.0)
     # --- defense: pivots tested (a later wick within 0.25 ATR)
-    # and held (no close through).  Latest pivot double-weighted —
-    # it is the one the stop hides behind.  Nothing tested yet:
-    # the held ratio over all pivots is the evidence available.
+    # and held (no break-shaped close through).  Latest pivot
+    # double-weighted — it is the one the stop hides behind.
+    # Nothing tested yet: the held ratio over all pivots is the
+    # evidence available.
     highs = frame["high"].to_numpy(dtype=float)
     lows = frame["low"].to_numpy(dtype=float)
 
     def _held(pos: int, price: float) -> bool:
+        # Survey 4.4-remainder (lane 26): a pivot is held unless
+        # some bar in the segment closes through it AND is shaped
+        # like a break — the detector's own criteria, the same
+        # definition the flip rule above uses (close through by
+        # >= BREAK_MIN_ATR on a body-dominated bar, body/wick >=
+        # BREAK_BODY_WICK_MIN, closing in the break direction).
+        # A wick-dominated close-through is a probe, not a break:
+        # the old read failed the defense on any 0.1-ATR close,
+        # the same contradiction lane 24 fixed for the flip.
         seg = close[pos + 1:]
         if not len(seg):
             return True
-        return bool((seg >= price - breach).all()) \
-            if ctx.direction > 0 else bool((seg <= price + breach).all())
+        bar_open = frame["open"].to_numpy(dtype=float)
+        bar_high = frame["high"].to_numpy(dtype=float)
+        bar_low = frame["low"].to_numpy(dtype=float)
+        for i in range(pos + 1, len(frame)):
+            c = float(close[i])
+            through = (c < price - breach) if ctx.direction > 0 \
+                else (c > price + breach)
+            if not through:
+                continue
+            o = float(bar_open[i])
+            body = abs(c - o)
+            wick = max(float(bar_high[i]) - float(bar_low[i]) - body,
+                       0.0)
+            body_wick = body / wick if wick > 0 else float("inf")
+            if body_wick < BREAK_BODY_WICK_MIN:
+                continue
+            if ctx.direction > 0 and not c < o:
+                continue
+            if ctx.direction < 0 and not c > o:
+                continue
+            return False
+        return True
 
     def _tested(pos: int, price: float) -> bool:
         if ctx.direction > 0:
