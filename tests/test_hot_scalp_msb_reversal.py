@@ -118,8 +118,11 @@ def test_pre_reversal_phantom_event_gone():
     the system's own rule (confirmation.py: close in the break
     direction) it is not a bear break, so the corrected detector
     sees no event there and no fade arms.  The genuine quiet bear
-    break at 17:25 IS visible — it is simply too old (75 min) to
-    arm at 18:45."""
+    break at 17:25 IS visible — and it now arms (survey finding
+    1.6: the 45-minute event age check is gone; a break that
+    printed 80 minutes ago and has not been retested is still a
+    level waiting for its retest).  Nothing traces to the 17:45
+    phantom, and nothing arms long against the bear bias."""
     frames = _frames("hot_scalp_26nov_reversal", "2026-11-26T18:45:00Z")
     m5 = frames["M5"]
     cut = int(m5.index.searchsorted(pd.Timestamp("2026-11-26T17:25:00Z"),
@@ -133,7 +136,15 @@ def test_pre_reversal_phantom_event_gone():
     assert not ev45["present"], \
         f"17:45 up bar still misread as a break: {ev45}"
     setups = _scan("hot_scalp_26nov_reversal", "2026-11-26T18:45:00Z")
-    assert setups == [], f"phantom fade still arms: {setups}"
+    assert setups, "genuine 17:25 break still arms nothing"
+    assert all(s["direction"] == -1 for s in setups), \
+        f"long fade armed against the bear bias: {setups}"
+    assert any(s["strategy"] == "breakout_retest"
+               and s["formation_ts"].startswith("2026-11-26T17:30")
+               for s in setups), f"17:25 break did not arm: {setups}"
+    assert not any(str(s.get("structure_ts", "")).startswith(
+        "2026-11-26T17:45") for s in setups), \
+        f"17:45 phantom armed a setup: {setups}"
 
 
 # ---------------------------------------------------------------- bias read

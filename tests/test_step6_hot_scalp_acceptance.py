@@ -5,8 +5,9 @@ lookahead-free replay (forming-candle test), atomic claim /
 concurrency (two-instance claim test), crash recovery (claim held
 until authoritative broker reconciliation).  Closed here:
 
-- expiry: a setup past its TTL emits setup_expired, never a
-  candidate;
+- staleness: a setup past its nominal horizon emits setup_stale
+  once, never setup_expired — and still candidates when the
+  trigger fires (survey finding 1.6);
 - invalidation: a closed M1 bar breaching the structural stop
   emits setup_invalidated, never a candidate (a transient tick
   wick alone must not kill it);
@@ -89,26 +90,28 @@ def _events(engine, frames, ticks):
     return out
 
 
-def test_setup_expires_and_never_candidates(tmp_path):
+def test_stale_setup_is_noted_and_still_candidates(tmp_path):
     engine = _engine(tmp_path)
     engine.store.arm(_setup(expires_at="2026-10-27T00:50:20+00:00"))
     frames = _frames()
     # First tick alive (mid outside the zone, no touch); second
-    # tick past the TTL must expire the setup, not candidate it.
-    # (The second tick is FAR from the zone on purpose: a price
-    # approaching the zone now earns bounded TTL extensions —
-    # Nov 3 audit build, pinned in test_hot_scalp_zones — so an
-    # expiry assertion needs a price that is not approaching.)
+    # tick past the nominal horizon notes the setup stale — it does
+    # not kill it — and the third tick still candidates it on the
+    # cross (survey finding 1.6: a level lives until price
+    # invalidates it).
     events = _events(engine, frames, [
-        {"time": "2026-10-27T00:50:10Z", "mid": 99.0,
-         "bid": 98.99, "ask": 99.01},
-        {"time": "2026-10-27T00:50:30Z", "mid": 103.0,
-         "bid": 102.99, "ask": 103.01},
+        {"time": "2026-10-27T00:50:10Z", "mid": 99.95,
+         "bid": 99.94, "ask": 99.96},
+        {"time": "2026-10-27T00:50:30Z", "mid": 100.05,
+         "bid": 100.04, "ask": 100.06},
+        {"time": "2026-10-27T00:50:50Z", "mid": 100.30,
+         "bid": 100.29, "ask": 100.31},
     ])
-    assert any(e.get("event") == "setup_expired"
-               and e.get("reason_code") == "setup.expired"
-               for e in events)
-    assert not any(e.get("event") == "candidate" for e in events)
+    stale = [e for e in events if e.get("event") == "setup_stale"]
+    assert len(stale) == 1
+    assert stale[0]["reason_code"] == "setup.stale"
+    assert not any(e.get("event") == "setup_expired" for e in events)
+    assert any(e.get("event") == "candidate" for e in events)
 
 
 def test_closed_m1_breach_invalidates_tick_wick_does_not(tmp_path):

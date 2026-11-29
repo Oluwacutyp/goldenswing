@@ -1,4 +1,4 @@
-"""Zone object, zone-arrival triggers, approach TTL, cost viability
+"""Zone object, zone-arrival triggers, staleness (not TTL), cost viability
 and the unified candidate chain (Nov 3 missed-short audit build).
 
 The audit's requirements, pinned:
@@ -7,8 +7,9 @@ The audit's requirements, pinned:
   expiry) — not two numbers;
 - entries can trigger AT the zone on a qualifying reaction
   (Nina's shape), measured separately from cross/reclaim;
-- a setup whose price is approaching its zone earns bounded TTL
-  extensions instead of expiring just before price arrives;
+- a setup past its nominal horizon is journaled stale once,
+  never killed — a level lives until price invalidates it
+  (survey finding 1.6);
 - cost viability is estimated at arming against the friction
   invariant, without moving the gate;
 - every lifecycle transition lands on ONE candidate chain with
@@ -117,27 +118,37 @@ def test_arrival_disabled_keeps_only_cross_reclaim(tmp_path):
     assert not any(e.get("event") == "candidate" for e in out)
 
 
-def test_approach_extension_saves_a_forming_setup(tmp_path):
+def test_stale_setup_is_noted_not_extended(tmp_path):
+    """A setup past its nominal horizon whose price is approaching
+    the zone is noted stale once and stays live — there is no
+    extension mechanism any more because there is no expiry to
+    extend past (survey finding 1.6)."""
     store, engine = _engine(tmp_path)
     store.arm(_short_setup(expires_at="2026-10-27T00:45:00+00:00"))
     out = _run_ticks(engine, [
         {"time": "2026-10-27T00:50:10Z", "mid": 100.60,
          "bid": 100.59, "ask": 100.61}])
-    extended = [e for e in out if e.get("event") == "setup_extended"]
-    assert len(extended) == 1
-    assert extended[0]["extensions"] == 1
-    rows = store.active()
-    assert rows and rows[0]["payload"]["extensions"] == 1
+    stale = [e for e in out if e.get("event") == "setup_stale"]
+    assert len(stale) == 1
+    assert stale[0]["reason_code"] == "setup.stale"
+    assert not any(e.get("event") == "setup_extended" for e in out)
+    assert not any(e.get("event") == "setup_expired" for e in out)
+    assert store.get("hs-zone-short-1")["status"] == "armed"
 
 
-def test_no_extension_when_price_is_far(tmp_path):
+def test_stale_setup_is_noted_even_when_price_is_far(tmp_path):
+    """Staleness does not depend on proximity: a setup far from its
+    zone is still only noted stale, never expired (survey finding
+    1.6)."""
     store, engine = _engine(tmp_path)
     store.arm(_short_setup(expires_at="2026-10-27T00:45:00+00:00"))
     out = _run_ticks(engine, [
         {"time": "2026-10-27T00:50:10Z", "mid": 103.50,
          "bid": 103.49, "ask": 103.51}])
-    assert any(e.get("event") == "setup_expired" for e in out)
+    assert any(e.get("event") == "setup_stale" for e in out)
+    assert not any(e.get("event") == "setup_expired" for e in out)
     assert not any(e.get("event") == "setup_extended" for e in out)
+    assert store.get("hs-zone-short-1")["status"] == "armed"
 
 
 def test_built_setups_carry_the_zone_object():

@@ -42,6 +42,13 @@ CATEGORY_WEIGHTS = dict(BASE_CATEGORY_WEIGHTS)
 @dataclass(frozen=True)
 class HotScalpConfig:
     enabled: bool = True
+    # Staleness horizon, NOT a kill: a setup older than this is
+    # journaled once as setup_stale and stays live — a level lives
+    # until price invalidates it (survey finding 1.6).  The clock
+    # never terminates a setup; only invalidation, promotion, or a
+    # blocked plan does.  The horizon is also carried on every
+    # setup as expires_at so the runner's staleness read keeps
+    # working.
     max_setup_age_minutes: float = 45.0
     max_active_setups: int = 40
     min_m5_bars: int = 35
@@ -75,8 +82,9 @@ class HotScalpConfig:
     # A setup whose price is approaching its zone (within this many
     # M5 ATRs) earns TTL extensions instead of expiring while the
     # opportunity is still forming — prepared, not chasing.
-    approach_band_atr_m5: float = 1.0
-    approach_extension_max: int = 3
+    # NOTE: the extension mechanism is gone (survey finding 1.6):
+    # a setup is never extended because it never expires.  The
+    # band and the extension count were removed with it.
     # Continuation-target planning (owner approval 2026-11-04,
     # workstream 2 — his PRIORITY item): a setup carries the FULL
     # structural objective hierarchy from creation, and at the touch
@@ -196,7 +204,6 @@ def _setup_payload(*, symbol: str, strategy: str, direction: int,
             },
             "invalidation": float(stop),
             "expires_at": expires,
-            "extensions": 0,
         },
     }
 
@@ -223,6 +230,15 @@ def _recent_structure_events(m5: pd.DataFrame, m15_bias: int,
     # historical prefix only if its implementation permits it; keep one/bar.
     unique = {item["event_ts"].isoformat(): item for item in out}
     return sorted(unique.values(), key=lambda x: x["event_ts"])
+
+
+class _BuiltSetups(list):
+    """The setups a scan built, with the ones the active cap dropped.
+
+    A plain list for every caller (the engine and the tests iterate
+    it); the dropped setups ride the ``.dropped`` attribute so the
+    engine can journal them instead of dropping them silently.
+    """
 
 
 def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
@@ -270,7 +286,6 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
     overturn_kind = context.get("overturn_kind")
     events = _recent_structure_events(m5, base_dir)
     setups: list[dict] = []
-    max_age = pd.Timedelta(minutes=cfg.max_setup_age_minutes)
 
     # Strategy A — continuation into a fresh unfilled M5 imbalance, with a
     # recent same-direction structure event. Structure + FVG are later grouped
@@ -284,12 +299,17 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
             fvgs = []
         for fvg in fvgs[:8]:
             fvg_ts = _utc(fvg.get("ts", m5.index[-1]))
-            if now_ts < fvg_ts or now_ts - fvg_ts > max_age:
+            # An unfilled FVG is fresh by definition — its validity
+            # is the unfilled state, not its age (survey finding
+            # 1.6).  The slice above is the recency bound: the 8
+            # most recent unfilled imbalances (fvg_list is
+            # newest-first), and the confirming event is bounded by
+            # the 18-bar recent-events list.  Only a future-dated
+            # FVG (a data error) is refused.
+            if now_ts < fvg_ts:
                 continue
             candidates = [e for e in events
-                          if e["direction"] == context_dir
-                          and abs((fvg_ts - e["event_ts"]).total_seconds())
-                          <= 6 * 5 * 60]
+                          if e["direction"] == context_dir]
             if not candidates:
                 continue
             ev = min(candidates, key=lambda e: abs(
@@ -338,12 +358,19 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
         if pos < 0 or pos >= len(m5):
             continue
         sweep_ts = _utc(m5.index[pos])
-        # A wick from an old session cannot stay armed indefinitely.
-        if now_ts < sweep_ts or now_ts - sweep_ts > max_age:
+        # No age check: detect_sweep only sees the last 5 bars, so
+        # a detected sweep is at most 25 minutes old by
+        # construction — the 45-minute check could never fire and
+        # only misled readers into thinking sweeps expire.
+        if now_ts < sweep_ts:
             continue
+        # The confirm must FOLLOW the sweep (structural order).
+        # The old <= 6-bar bound is gone: it was vacuous too (a
+        # sweep in the last 5 bars and a confirm in the 18-bar
+        # recent-events list can be at most 4 bars apart), and a
+        # sweep confirmed late is still a sweep.
         confirms = [e for e in events if e["direction"] == direction
-                    and e["event_pos"] >= pos
-                    and e["event_pos"] - pos <= 6]
+                    and e["event_pos"] >= pos]
         if not confirms:
             continue
         ev = confirms[-1]
@@ -367,11 +394,16 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
     # the confirmed-reversal direction when a first break overturns the
     # stale M15 swing read.
     if context_dir in (-1, 1):
-        for ev in events[-8:]:
+        # Every recent event arms (bounded to the 18-bar
+        # recent-events list): a break that printed 50 minutes ago
+        # and has not been retested is still a level waiting for
+        # its retest (survey finding 1.6).  Only a future-dated
+        # event (a data error) is refused.
+        for ev in events:
             if ev["direction"] != context_dir:
                 continue
             formed = ev["event_ts"] + pd.Timedelta(minutes=5)
-            if now_ts < formed or now_ts - formed > max_age:
+            if now_ts < formed:
                 continue
             level = float(ev["ref_high"] if context_dir > 0
                           else ev["ref_low"])
@@ -396,7 +428,21 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
     unique: dict[str, dict] = {}
     for setup in sorted(setups, key=lambda x: (x["formation_ts"], x["setup_id"])):
         unique.setdefault(setup["setup_id"], setup)
-    final = list(unique.values())[-cfg.max_active_setups:]
+    # The active cap is a per-scan triage bound on how many setups
+    # the sleeve watches at once (survey finding 1.6) — it keeps
+    # the NEAREST levels to the last M5 close, not the newest: a
+    # live level is the one price is about to test, and an old
+    # level price has returned to is more live than a fresh one
+    # far away.  Dropped setups are returned on .dropped so the
+    # engine journals them (setup_dropped, reason setup.active_cap)
+    # — a level that re-arms on the next scan if its structure is
+    # still in the frames and price moved toward it.
+    _last_close = float(m5["close"].iloc[-1])
+    _ranked = sorted(unique.values(), key=lambda x: (
+        abs(float(x["level"]) - _last_close), x["formation_ts"],
+        x["setup_id"]))
+    final = _BuiltSetups(_ranked[:cfg.max_active_setups])
+    final.dropped = _ranked[cfg.max_active_setups:]
     if cfg.multi_target_planning_enabled:
         # Continuation-target planning (owner approval 2026-11-04):
         # the FULL structural objective hierarchy is fixed HERE, at
@@ -617,16 +663,28 @@ class HotScalpResearchEngine:
         # finding 1.3): one deferral event per episode, so the
         # journal records the deferral without flooding with one
         # event per tick.  An entry is cleared when the setup
-        # promotes, expires, invalidates, or is otherwise
-        # terminated — a re-armed setup with the same stable id
-        # must not inherit a stale episode.
+        # promotes, invalidates, or is otherwise terminated — a
+        # re-armed setup with the same stable id must not inherit
+        # a stale episode.
         self._spread_deferred: set[str] = set()
         # Setups currently deferred for no opposing structure
         # (survey finding 1.5): same episode discipline as the
         # spread deferral.  A level with no target yet is not
         # deleted — it waits for a new bar to form a swing beyond
-        # the zone edge, and invalidation / TTL still kill it.
+        # the zone edge, and invalidation still kills it.
         self._no_target_deferred: set[str] = set()
+        # Setups already noted as stale (survey finding 1.6): the
+        # staleness note fires once per setup, never per tick, and
+        # never terminates it.  Cleared when the setup terminates
+        # or its claim succeeds — a refused claim returns it to
+        # touched and must not re-note.
+        self._stale_noted: set[str] = set()
+        # Weak-reaction skips already journaled, keyed by setup to
+        # the forming minute they were noted in (survey finding
+        # 1.6): one trigger_skipped event per setup per minute,
+        # never one per tick.  Cleared when the setup terminates
+        # or its claim succeeds.
+        self._weak_reaction_logged: dict[str, str] = {}
 
     def _update_live_m1(self, now: pd.Timestamp, mid: float) -> None:
         minute = now.floor("min")
@@ -674,7 +732,31 @@ class HotScalpResearchEngine:
 
             scan_key = (str(_utc(m5.index[-1])), str(_utc(m15.index[-1])))
             if self._last_setup_scan_key != scan_key:
-                for setup in build_hot_scalp_setups(symbol, frames, now_ts, self.cfg):
+                _built = build_hot_scalp_setups(symbol, frames, now_ts, self.cfg)
+                # The cap drops are journaled, never silent (survey
+                # finding 1.6): each dropped setup gets one
+                # setup_dropped event with its distance from the
+                # last M5 close, so the journal shows what the
+                # triage kept and what it left behind.  A dropped
+                # setup re-arms on the next scan if its structure
+                # is still in the frames and price moved toward it.
+                _last_close = float(m5["close"].iloc[-1])
+                for _dropped in getattr(_built, "dropped", []):
+                    _ev = {"event": "setup_dropped",
+                           "setup_id": _dropped["setup_id"],
+                           "reason_code": "setup.active_cap",
+                           "level": float(_dropped["level"]),
+                           "distance_to_last_close": abs(
+                               float(_dropped["level"]) - _last_close),
+                           "formation_ts": _dropped["formation_ts"]}
+                    if self.store.write_event_once(
+                            event_id=(f"cap_dropped:{_dropped['setup_id']}:"
+                                      f"{_dropped['formation_ts']}"),
+                            setup_id=_dropped["setup_id"],
+                            event_type="setup_dropped",
+                            now=now_ts.isoformat(), payload=_ev):
+                        events.append(_ev)
+                for setup in _built:
                     # Cost viability at ARMING (Nov 3 audit C): with
                     # the spread as it stands now, could the best
                     # fill inside this zone ever pass the friction
@@ -735,45 +817,21 @@ class HotScalpResearchEngine:
                 sid = row["setup_id"]
                 status = row["status"]
                 expires = _utc(setup["expires_at"])
-                if now_ts >= expires:
-                    # Approach extension: a setup whose price is
-                    # approaching its zone has not failed — it is
-                    # still forming.  Expiring it here is how the
-                    # sleeve kept missing session moves (Nov 3
-                    # diagnosis): the zone died minutes before price
-                    # arrived.  Bounded: a fixed number of
-                    # extensions, each one journaled.
-                    _zone = setup.get("zone") or {}
-                    _extensions = int(
-                        setup.get("extensions")
-                        or _zone.get("extensions") or 0)
-                    _zlo = float(setup["zone_low"])
-                    _zhi = float(setup["zone_high"])
-                    _dist = (0.0 if _zlo <= mid <= _zhi else min(
-                        abs(mid - _zlo), abs(mid - _zhi)))
-                    _band = (self.cfg.approach_band_atr_m5
-                             * float(setup.get("atr_m5") or 0.0))
-                    if _extensions < self.cfg.approach_extension_max \
-                            and _band > 0 and _dist <= _band:
-                        _new_expires = now_ts + pd.Timedelta(
-                            minutes=self.cfg.max_setup_age_minutes)
-                        if self.store.extend_expiry(
-                                sid, _new_expires, now_ts):
-                            events.append({
-                                "event": "setup_extended",
-                                "setup_id": sid,
-                                "reason_code": "setup.approach_extension",
-                                "extensions": _extensions + 1,
-                                "distance_to_zone": _dist,
-                                "new_expires_at":
-                                    _new_expires.isoformat()})
-                            continue
-                    if self.store.terminate(sid, "expired", "setup TTL elapsed", now_ts):
-                        self._spread_deferred.discard(sid)
-                        self._no_target_deferred.discard(sid)
-                        events.append({"event": "setup_expired", "setup_id": sid,
-                                       "reason_code": "setup.expired"})
-                    continue
+                if now_ts >= expires and sid not in self._stale_noted:
+                    # Staleness, not death (survey finding 1.6): a
+                    # level lives until price invalidates it, so the
+                    # horizon is a journal note, once per setup, and
+                    # the flow falls through to invalidation, touch,
+                    # and trigger below.  The extension mechanism is
+                    # gone with the kill — there is nothing to extend.
+                    self._stale_noted.add(sid)
+                    events.append({
+                        "event": "setup_stale",
+                        "setup_id": sid,
+                        "reason_code": "setup.stale",
+                        "stale_at": now_ts.isoformat(),
+                        "age_minutes": (now_ts - _utc(
+                            setup["armed_ts"])).total_seconds() / 60.0})
                 # Invalidation is close-confirmed on the fast one-minute chart;
                 # a transient tick wick alone does not destroy the thesis.
                 last_close = float(m1["close"].iloc[-1]) if len(m1) else mid
@@ -786,6 +844,8 @@ class HotScalpResearchEngine:
                                             now_ts):
                         self._spread_deferred.discard(sid)
                         self._no_target_deferred.discard(sid)
+                        self._stale_noted.discard(sid)
+                        self._weak_reaction_logged.pop(sid, None)
                         events.append({"event": "setup_invalidated",
                                        "setup_id": sid,
                                        "reason_code": "setup.invalidated_close"})
@@ -803,14 +863,6 @@ class HotScalpResearchEngine:
                 level = float(setup["level"])
                 crossed = ((direction > 0 and prev_mid <= level < mid) or
                            (direction < 0 and prev_mid >= level > mid))
-                bar_range = max(float(forming.get("high", mid)) -
-                                float(forming.get("low", mid)), 1e-12)
-                if direction > 0:
-                    reaction_strength = (mid - float(forming.get("low", mid))) / bar_range
-                else:
-                    reaction_strength = (float(forming.get("high", mid)) - mid) / bar_range
-                if reaction_strength < 0.55:
-                    continue
                 if crossed:
                     trigger_mode = "cross_reclaim"
                 elif self.cfg.arrival_trigger_enabled \
@@ -823,6 +875,32 @@ class HotScalpResearchEngine:
                     # first was the Nov 3 trigger-shape miss.
                     trigger_mode = "arrival"
                 else:
+                    continue
+                bar_range = max(float(forming.get("high", mid)) -
+                                float(forming.get("low", mid)), 1e-12)
+                if direction > 0:
+                    reaction_strength = (mid - float(forming.get("low", mid))) / bar_range
+                else:
+                    reaction_strength = (float(forming.get("high", mid)) - mid) / bar_range
+                if reaction_strength < 0.55:
+                    # The forming-bar reaction is a genuine quality
+                    # bar — a setup that has not reacted yet waits.
+                    # But the skip is journaled (survey finding
+                    # 1.6): a block that leaves no trace is a lie
+                    # in the journal.  One trigger_skipped event
+                    # per setup per forming minute, never one per
+                    # tick; a stronger reaction later in the same
+                    # minute still candidates.
+                    _minute = str(self._forming_minute)
+                    if self._weak_reaction_logged.get(sid) != _minute:
+                        self._weak_reaction_logged[sid] = _minute
+                        events.append({
+                            "event": "trigger_skipped",
+                            "setup_id": sid,
+                            "reason_code": "trigger.weak_reaction",
+                            "reaction_strength": reaction_strength,
+                            "required": 0.55,
+                            "trigger_mode": trigger_mode})
                     continue
 
                 bid, ask = tick.get("bid"), tick.get("ask")
@@ -984,6 +1062,8 @@ class HotScalpResearchEngine:
                                 now_ts):
                             self._spread_deferred.discard(sid)
                             self._no_target_deferred.discard(sid)
+                            self._stale_noted.discard(sid)
+                            self._weak_reaction_logged.pop(sid, None)
                             events.append(_ev)
                         continue
                     targets = _prices
@@ -1022,6 +1102,8 @@ class HotScalpResearchEngine:
                                                 now_ts):
                             self._spread_deferred.discard(sid)
                             self._no_target_deferred.discard(sid)
+                            self._stale_noted.discard(sid)
+                            self._weak_reaction_logged.pop(sid, None)
                             events.append({"event": "candidate_blocked",
                                            "setup_id": sid,
                                            "reason_code": "geometry.no_positive_net_reward",
@@ -1036,6 +1118,13 @@ class HotScalpResearchEngine:
                                                   now_ts.isoformat())
                 if claim is None:
                     continue  # another process already claimed this setup
+                # A successful claim ends this arming's active life:
+                # a later re-arm of the same stable id is a new
+                # arming and may note stale / log a weak skip again.
+                # A refused claim (above) clears nothing — the setup
+                # returns to touched and must not re-note.
+                self._stale_noted.discard(sid)
+                self._weak_reaction_logged.pop(sid, None)
                 candidate = {
                     "event": "candidate",
                     "setup_id": sid,

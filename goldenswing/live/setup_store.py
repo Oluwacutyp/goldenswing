@@ -170,54 +170,13 @@ class SetupStore:
         except sqlite3.Error as exc:
             raise SetupStoreError(f"could not mark setup touched: {exc}") from exc
 
-    def extend_expiry(self, setup_id: str, new_expires_at: Any,
-                      now: Any) -> bool:
-        """Extend an armed/touched setup's expiry (approach TTL).
-
-        Guarded exactly like mark_touched: only a live setup can be
-        extended, the payload's zone bookkeeping (expires_at +
-        extensions count) moves with the column, and the caller
-        learns whether the extension actually landed."""
-        try:
-            with self._connect() as con:
-                row = con.execute(
-                    "SELECT payload_json FROM hot_scalp_setups "
-                    "WHERE setup_id=? AND status IN ('armed','touched')",
-                    (str(setup_id),)).fetchone()
-                if row is None:
-                    return False
-                payload = json.loads(row["payload_json"])
-                payload["expires_at"] = self._now_text(new_expires_at)
-                # The count lives at payload level (rows armed
-                # before the zone object existed have no zone dict —
-                # they must not become infinitely extendable); the
-                # zone mirrors it when present.
-                zone = payload.get("zone")
-                count = int(payload.get("extensions") or 0)
-                if isinstance(zone, dict):
-                    count = max(count,
-                                int(zone.get("extensions") or 0))
-                count += 1
-                payload["extensions"] = count
-                if isinstance(zone, dict):
-                    zone["expires_at"] = payload["expires_at"]
-                    zone["extensions"] = count
-                cur = con.execute(
-                    """UPDATE hot_scalp_setups
-                       SET expires_at=?, payload_json=?, updated_at=?,
-                           version=version+1
-                       WHERE setup_id=? AND status IN ('armed','touched')""",
-                    (self._now_text(new_expires_at),
-                     json.dumps(payload, sort_keys=True,
-                                separators=(",", ":"), default=str),
-                     self._now_text(now), str(setup_id)))
-            return cur.rowcount == 1
-        except (sqlite3.Error, ValueError) as exc:
-            raise SetupStoreError(
-                f"could not extend setup expiry: {exc}") from exc
-
     def terminate(self, setup_id: str, status: str, reason: str, now: Any) -> bool:
-        allowed = {"expired", "invalidated", "blocked", "order_reconciled"}
+        # A clock kill is not a terminal status (survey finding
+        # 1.6): a level lives until price invalidates it, so there
+        # is no "expired" status any more and the store never sets
+        # it.  The horizon lives on only as the setup's expires_at
+        # staleness marker.
+        allowed = {"invalidated", "blocked", "order_reconciled"}
         if status not in allowed:
             raise ValueError(f"invalid terminal status: {status}")
         try:
@@ -233,7 +192,12 @@ class SetupStore:
             raise SetupStoreError(f"could not terminate setup: {exc}") from exc
 
     def claim_trigger(self, setup_id: str, claimant: str, now: Any) -> dict | None:
-        """Atomically claim a touched setup once; return its fencing token."""
+        """Atomically claim a touched setup once; return its fencing token.
+
+        A claim is judged on STATUS (touched), never on the clock
+        (survey finding 1.6): a level lives until price invalidates
+        it, so a setup past its nominal horizon still claims.
+        """
         try:
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
@@ -243,11 +207,6 @@ class SetupStore:
                     con.execute("ROLLBACK")
                     return None
                 now_text = self._now_text(now)
-                if str(row["expires_at"]) <= now_text:
-                    con.execute("UPDATE hot_scalp_setups SET status='expired', terminal_reason='expired_before_trigger', updated_at=?, version=version+1 WHERE setup_id=? AND status='touched'",
-                                (now_text, str(setup_id)))
-                    con.execute("COMMIT")
-                    return None
                 token = int(row["fencing_token"]) + 1
                 cur = con.execute("""UPDATE hot_scalp_setups
                     SET status='claimed', claimed_by=?, fencing_token=?,
