@@ -280,16 +280,16 @@ def test_cost_gate_spread_override_blocks_and_passes():
     assert ok is False and "risk-too-small" in reason
 
 
-def test_gate_live_signal_cost_gate_leg(tmp_path):
+def test_gate_paper_signal_cost_gate_leg(tmp_path):
     engine = _engine(tmp_path)
     pb = _StubPlaybook()
     ctx = SimpleNamespace()
-    ok, reason = engine.gate_live_signal(
+    ok, reason = engine.gate_paper_signal(
         pb, _cost_sig(invalidation=1999.0), ctx)
     assert ok is False and reason.startswith("cost_gate:")
-    ok, reason = engine.gate_live_signal(pb, _cost_sig(), ctx)
+    ok, reason = engine.gate_paper_signal(pb, _cost_sig(), ctx)
     assert ok is True
-    ok, reason = engine.gate_live_signal(pb, _cost_sig(), ctx,
+    ok, reason = engine.gate_paper_signal(pb, _cost_sig(), ctx,
                                          spread_px=6.0)
     assert ok is False and reason.startswith("cost_gate:")
 

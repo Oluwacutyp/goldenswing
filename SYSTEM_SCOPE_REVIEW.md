@@ -128,7 +128,7 @@ Key design rules enforced in code:
   +1.0, trap-boost +4.0 (playbook-gated). Session / regime / HTF /
   phase bonuses come only from each playbook's *measured* context map
   (`hunting_ground.bonuses`), never from priors.
-- **Gates (live):** `gate_live_signal` — (1) session scope,
+- **Gates (paper path):** `gate_paper_signal` — (1) session scope,
   (2) playbook required-context tripwire, (3) hunting-ground exclusions.
   A gate failure is blocked + journalled, never executed.
 - **Risk modes:** `"enforce"` (live/paper loop — a denied trade is

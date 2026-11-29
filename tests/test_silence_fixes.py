@@ -180,7 +180,9 @@ class _StubPlaybook:
 
 
 class _StubEngine:
-    def gate_live_signal(self, pb, sig, ctx, hierarchy_verdict=None):
+    # Survey finding 3.1: the paper gate, renamed — the LiveRunner
+    # paper loop calls gate_paper_signal, never a live gate.
+    def gate_paper_signal(self, pb, sig, ctx, hierarchy_verdict=None):
         return False, "test gate"
 
 

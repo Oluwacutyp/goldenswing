@@ -312,7 +312,7 @@ def test_trend_playbook_blocked_in_range_regime(tmp_path):
     pb = _StubPB("trend_pb", "trend")
     verdict = {"allowed": True, "blocked_leg": "", "legs": {},
                "direction": -1, "regime": "range"}
-    ok, reason = engine.gate_live_signal(pb, _sig(-1),
+    ok, reason = engine.gate_paper_signal(pb, _sig(-1),
                                          SimpleNamespace(),
                                          hierarchy_verdict=verdict)
     assert ok is False
@@ -324,7 +324,7 @@ def test_range_playbook_blocked_in_trend_regime(tmp_path):
     pb = _StubPB("range_pb", "range")
     verdict = {"allowed": True, "blocked_leg": "", "legs": {},
                "direction": 1, "regime": "trend"}
-    ok, reason = engine.gate_live_signal(pb, _sig(1),
+    ok, reason = engine.gate_paper_signal(pb, _sig(1),
                                          SimpleNamespace(),
                                          hierarchy_verdict=verdict)
     assert ok is False
@@ -338,7 +338,7 @@ def test_range_playbook_passes_regime_in_range(tmp_path):
                "direction": 1, "regime": "range",
                "sweep_confirmed_edges": [],
                "cooldown_edges": []}
-    ok, reason = engine.gate_live_signal(pb, _sig(1),
+    ok, reason = engine.gate_paper_signal(pb, _sig(1),
                                          SimpleNamespace(),
                                          hierarchy_verdict=verdict)
     # Regime passes; later gates (cost) decide — never regime.
@@ -355,7 +355,7 @@ def test_cost_gate_still_blocks_range_signal(tmp_path):
     # Tiny risk (entry 2000, invalidation 1999) fails the cost gate.
     sig = _sig(1)
     sig.invalidation = 1999.0
-    ok, reason = engine.gate_live_signal(pb, sig, SimpleNamespace(),
+    ok, reason = engine.gate_paper_signal(pb, sig, SimpleNamespace(),
                                          hierarchy_verdict=verdict)
     assert ok is False
     assert reason.startswith("cost_gate:")
@@ -366,7 +366,7 @@ def test_trend_playbook_passes_regime_in_breakout_trend(tmp_path):
     pb = _StubPB("trend_pb", "trend")
     verdict = {"allowed": True, "blocked_leg": "", "legs": {},
                "direction": 1, "regime": "breakout_trend"}
-    ok, reason = engine.gate_live_signal(pb, _sig(1),
+    ok, reason = engine.gate_paper_signal(pb, _sig(1),
                                          SimpleNamespace(),
                                          hierarchy_verdict=verdict)
     assert not reason.startswith("regime:")

@@ -622,6 +622,14 @@ class _FloorEngine:
     """Engine double for the floor-routing drive: hard lines pass,
     confluence is a stub number (the floor decides before it)."""
 
+    # Survey finding 3.1: the live path calls the hard-line seam,
+    # never the paper-only gate — this double exposes it.  The
+    # single "hard_line" finding is the verdict the old fallback
+    # produced (one finding, ok=True).
+    def hard_line_findings(self, pb, sig, ctx, spread_px=None):
+        return [{"check": "hard_line", "ok": True, "reason": "",
+                 "group": "hard_lines"}]
+
     def hard_line_check(self, pb, sig, ctx, spread_px=None):
         return True, ""
 

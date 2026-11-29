@@ -78,9 +78,13 @@ class _StubEngine:
     def __init__(self, gate=(True, "")):
         self._gate = gate
 
-    def gate_live_signal(self, pb, sig, ctx, hierarchy_verdict=None,
-                         spread_px=None):
-        return self._gate
+    # Survey finding 3.1: the live path calls the hard-line seam,
+    # never the paper-only gate — this double mirrors its
+    # configurable gate tuple as the single "hard_line" finding the
+    # old fallback produced.
+    def hard_line_findings(self, pb, sig, ctx, spread_px=None):
+        return [{"check": "hard_line", "ok": self._gate[0],
+                 "reason": self._gate[1], "group": "hard_lines"}]
 
     def score_live_signal(self, pb, sig, ctx, hierarchy_verdict=None):
         return float(sig.score) + 5.0, ["stub-bonus"]

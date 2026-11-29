@@ -7,7 +7,7 @@ PHANTOM target by the runner.
 targetless candidate (``float(candidate.get("target_reference") or
 0.0)``).  Nothing on the promotion route catches it: the cost gate
 never runs there (``_place_hot_scalp_candidate`` never calls
-``gate_live_signal``).  And the earned profit-lock IS live for
+``gate_paper_signal``).  And the earned profit-lock IS live for
 hot_scalp — with ``_tp1 = 0.0`` a long earns its lock on the first M5
 close after the fill (``(_m5_close - 0.0) * 1 > 0`` for any real
 close) and exits almost immediately.

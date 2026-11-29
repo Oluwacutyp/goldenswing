@@ -14,7 +14,7 @@ and the native M5 route holds its dedupe cursor back).
 This is a SEPARATE mechanism from:
 - the hard-lines cost gate (``cost_gate`` in the confluence
   engine: cost in bps vs a minimum net TP1 R — a setup-quality
-  check inside gate_live_signal / hard_line_check), and
+  check inside gate_paper_signal / hard_line_check), and
 - RiskPool's friction RESERVE (a sizing reserve inside the risk
   pool — capital allocation, not an entry refusal).
 Different questions, different names, different reason codes:

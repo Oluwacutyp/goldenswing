@@ -385,8 +385,13 @@ def _run_one(runner, *, golden: bool):
     sig = _sig()
     pb = _pb()
     pb.live_signal = lambda states, t, h1: [sig]
+    # Survey finding 3.1: the live path calls the hard-line seam,
+    # never the paper-only gate — this double exposes it.
     engine = SimpleNamespace(
-        gate_live_signal=lambda *a, **k: (True, ""),
+        hard_line_findings=lambda *a, **k: [
+            {"check": "hard_line", "ok": True, "reason": "",
+             "group": "hard_lines"}],
+        hard_line_check=lambda *a, **k: (True, ""),
         score_live_signal=lambda *a, **k: (80.0, []))
     verdict = {"bias_d1": 1, "bias_h4": 1, "trigger": "t",
                "entry_clock": "M15", "amd_phase": None,

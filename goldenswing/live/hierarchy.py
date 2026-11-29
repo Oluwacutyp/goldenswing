@@ -4,7 +4,7 @@ One shared implementation behind BOTH the live loop and the
 multi-timeframe backtest.  There is no second, lookalike hierarchy
 anywhere: ``goldenswing/backtest/mtf_hierarchy.py`` calls
 :func:`evaluate_hierarchy` from this module, and the live loop
-(``execution/runner.py`` via ``confluence.gate_live_signal``) calls
+(``execution/runner.py`` via ``confluence.gate_paper_signal``) calls
 the same function.  Live/backtest parity on the hierarchy path is
 by construction, and covered by a parity test.
 
@@ -731,7 +731,7 @@ def zones_for_direction(zone_bars: pd.DataFrame, direction: int, *,
 # _evaluate.  Levels come from CLOSED bars only; the forming bar
 # never confirms its own swing and never feeds a level.  The live
 # verdict the runner builds from these helpers has the same shape
-# as evaluate_hierarchy's output, so confluence.gate_live_signal
+# as evaluate_hierarchy's output, so confluence.gate_paper_signal
 # needs no special case.
 #
 # TRIGGER, REDESIGNED (2026-10-15).  The old trigger demanded price

@@ -127,8 +127,9 @@ class Playbook(abc.ABC):
     live: bool = False
     #: Regime this playbook may fire in: "trend" (D1 bias != 0),
     #: "range" (D1 flat + defined range), or "both".  Enforced by
-    #: ``confluence.ConfluenceEngine.gate_live_signal`` — a range
-    #: playbook can never fire in a TREND verdict and a trend
+    #: ``confluence.ConfluenceEngine.gate_paper_signal`` (paper
+    #: path) — a range playbook can never fire in a TREND verdict
+    #: and a trend
     #: playbook can never fire in a RANGE verdict.  Default
     #: "trend": every pre-existing playbook is a trend playbook.
     regime_scope: str = "trend"
@@ -136,16 +137,18 @@ class Playbook(abc.ABC):
     #: (``live/range.py`` BoundaryTracker) has CONFIRMED a sweep on
     #: the signal's edge (wick beyond + close inside + M15 BOS
     #: reclaim + FVG).  A wick alone never arms it.  Enforced by
-    #: ``confluence.ConfluenceEngine.gate_live_signal`` against the
-    #: verdict's ``sweep_confirmed_edges``.  Default False; only the
+    #: ``confluence.ConfluenceEngine.gate_paper_signal`` (paper
+    #: path) against the verdict's ``sweep_confirmed_edges``.
+    #: Default False; only the
     #: range edge sweep playbook opts in.
     requires_sweep_confirmation: bool = False
     #: True -> this playbook fires only with a COMPLETE narrative
     #: chain (``live/narrative.py`` ENTRY state at the signal's
     #: direction: HTF zone -> sweep -> displacement -> CHoCH/BOS +
     #: FVG).  A single pattern alone never trades.  Enforced by
-    #: ``confluence.ConfluenceEngine.gate_live_signal`` (gate 0e)
-    #: against the verdict's ``narrative`` state.  Default False;
+    #: ``confluence.ConfluenceEngine.gate_paper_signal`` (gate 0e,
+    #: paper path) against the verdict's ``narrative`` state.
+    #: Default False;
     #: only the narrative playbook opts in.
     requires_narrative_chain: bool = False
     #: minimum base_score for live-book membership (anchor: 60.0).

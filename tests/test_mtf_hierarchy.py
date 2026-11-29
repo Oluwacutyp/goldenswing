@@ -361,7 +361,7 @@ def test_confluence_gate_enforces_hierarchy(tmp_path):
                "legs": {"h4_agree": {"passed": False,
                                      "reason": "h4_against_d1: test"}},
                "direction": 1}
-    ok, reason = engine.gate_live_signal(
+    ok, reason = engine.gate_paper_signal(
         pb, sig, ctx, hierarchy_verdict=blocked)
     assert ok is False
     assert reason.startswith("hierarchy:h4_agree")
@@ -370,11 +370,11 @@ def test_confluence_gate_enforces_hierarchy(tmp_path):
     # reasons, but never with a hierarchy: prefix).
     allowed = {"allowed": True, "blocked_leg": "",
                "legs": {}, "direction": int(sig.direction)}
-    ok, reason = engine.gate_live_signal(
+    ok, reason = engine.gate_paper_signal(
         pb, sig, ctx, hierarchy_verdict=allowed)
     assert not reason.startswith("hierarchy:")
     # No verdict (legacy feed): the hierarchy gate is skipped, not faked.
-    ok2, reason2 = engine.gate_live_signal(pb, sig, ctx)
+    ok2, reason2 = engine.gate_paper_signal(pb, sig, ctx)
     assert not reason2.startswith("hierarchy:")
 
 

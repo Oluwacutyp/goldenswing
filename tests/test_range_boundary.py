@@ -328,7 +328,7 @@ def _verdict(regime, direction=-1, *, sweep=(), cool=()):
 def test_gate_sweep_blocked_without_confirmation():
     pb = _StubPB("range_sweep_reclaim", "range", sweep=True)
     eng, ctx = _engine(pb)
-    ok, reason = eng.gate_live_signal(
+    ok, reason = eng.gate_paper_signal(
         pb, _sig(), ctx, _verdict("range", sweep=[]))
     assert not ok and reason.startswith("sweep_unconfirmed")
 
@@ -336,7 +336,7 @@ def test_gate_sweep_blocked_without_confirmation():
 def test_gate_sweep_passes_with_confirmation():
     pb = _StubPB("range_sweep_reclaim", "range", sweep=True)
     eng, ctx = _engine(pb)
-    ok, reason = eng.gate_live_signal(
+    ok, reason = eng.gate_paper_signal(
         pb, _sig(), ctx, _verdict("range", sweep=["high"]))
     assert ok, reason
 
@@ -344,7 +344,7 @@ def test_gate_sweep_passes_with_confirmation():
 def test_gate_cooldown_blocks_range_edge():
     pb = _StubPB("range_sweep_reclaim", "range", sweep=True)
     eng, ctx = _engine(pb)
-    ok, reason = eng.gate_live_signal(
+    ok, reason = eng.gate_paper_signal(
         pb, _sig(), ctx,
         _verdict("range", sweep=["high"], cool=["high"]))
     assert not ok and reason.startswith("cooldown:")
@@ -353,7 +353,7 @@ def test_gate_cooldown_blocks_range_edge():
 def test_gate_trend_playbook_passes_in_breakout_trend():
     pb = _StubPB("sweep_reversal", "trend")
     eng, ctx = _engine(pb)
-    ok, reason = eng.gate_live_signal(
+    ok, reason = eng.gate_paper_signal(
         pb, _sig(), ctx, _verdict("breakout_trend"))
     assert ok, reason
 
@@ -362,7 +362,7 @@ def test_gate_range_playbook_blocked_in_trend_and_breakout():
     pb = _StubPB("range_sweep_reclaim", "range", sweep=True)
     eng, ctx = _engine(pb)
     for regime in ("trend", "breakout_trend"):
-        ok, reason = eng.gate_live_signal(
+        ok, reason = eng.gate_paper_signal(
             pb, _sig(), ctx, _verdict(regime, sweep=["high"]))
         assert not ok and "regime:" in reason, regime
 
@@ -373,7 +373,7 @@ def test_gate_breakout_playbook_scope_both():
     pb = _StubPB("range_compression_breakout", "both")
     eng, ctx = _engine(pb)
     for regime in ("range", "trend", "breakout_trend"):
-        ok, reason = eng.gate_live_signal(
+        ok, reason = eng.gate_paper_signal(
             pb, _sig(), ctx, _verdict(regime))
         assert ok, (regime, reason)
 

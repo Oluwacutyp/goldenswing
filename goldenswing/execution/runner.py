@@ -1024,7 +1024,7 @@ class LiveRunner:
                         f"(single-TF feed): {pb.name} signal blocked, "
                         "no H1-only fallback")
                     continue
-                ok, reason = engine.gate_live_signal(
+                ok, reason = engine.gate_paper_signal(
                     pb, sig, ctx, hierarchy_verdict=verdict)
                 if not ok:
                     stats["gated"] += 1
@@ -1259,7 +1259,8 @@ class LiveRunner:
                             if sig.index - last_signal_bar \
                                     < self.cfg.min_gap_bars:
                                 continue
-                            ok, reason = engine.gate_live_signal(pb, sig, ctx)
+                            ok, reason = engine.gate_paper_signal(
+                                pb, sig, ctx)
                             if not ok:
                                 self.journal.log_note(
                                     f"context gate blocked {pb.name}: {reason}")

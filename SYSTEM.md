@@ -110,8 +110,8 @@ by confluence, acting like a real trader.
 5. **Playbooks**: for each `pb.live` playbook, `pb.live_signal(states, t)`
    emits a `GoldenSignal` or None. (Currently only `sweep_reversal`
    implements `live_signal`; sleeves are shadow.)
-6. **Confluence**: `engine.gate_live_signal(pb, sig, ctx)` applies the
-   three gates (session → tripwire → hunting ground). If blocked, the
+6. **Confluence** (paper path): `engine.gate_paper_signal(pb, sig, ctx)`
+   applies the three gates (session → tripwire → hunting ground). If blocked, the
    reason is journaled (a firing outside declared context is a SYSTEM BUG).
 7. **Score**: `engine.score_live_signal(pb, sig, ctx)` → confluence score
    + bonus notes.
@@ -249,7 +249,7 @@ Every failure mode, what catches it, what happens.
 
 | Failure | Catch | Behavior |
 |---------|-------|----------|
-| Playbook fires outside declared context | `gate_live_signal` 3-gate check | Blocked + journaled as "SYSTEM BUG CANDIDATE". Never executes. |
+| Playbook fires outside declared context | `gate_paper_signal` 3-gate check (paper path) | Blocked + journaled as "SYSTEM BUG CANDIDATE". Never executes. |
 | Playbook fires outside session scope | `_session_allowed` | Blocked. Session scope is first-class. |
 | Signal score below threshold | `sig.score < min_score` | Skipped silently (normal). |
 | Two playbooks signal same bar | chronological greedy (batch) / first-wins (live) | One position at a time. |

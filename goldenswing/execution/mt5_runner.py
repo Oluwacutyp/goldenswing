@@ -16049,36 +16049,15 @@ class MT5Runner:
             # the cost gate here journals as gate.friction — it is
             # NOT the owner's spread÷stop gate, which journals as
             # risk.friction and lives in _entry_friction_veto.
-            _hl_find = getattr(engine, "hard_line_findings", None)
-            if _hl_find is not None:
-                self._gate_state["evidence"].extend(_hl_find(
+            # Survey finding 3.1: the hard-line seam is the only
+            # route — the paper-only gate is NOT a fallback here.
+            # The real engine always exposes hard_line_findings;
+            # a double without it cannot evaluate the hard lines
+            # and must not fake a verdict through the paper gate.
+            self._gate_state["evidence"].extend(
+                engine.hard_line_findings(
                     pb, sig, ctx,
                     spread_px=(self._last_tick or {}).get("spread")))
-            else:
-                # Pre-rework engine doubles (older test stubs)
-                # expose only hard_line_check / gate_live_signal:
-                # run the same checks and record the verdict as
-                # one finding — still evidence, never a veto.
-                _hl = getattr(engine, "hard_line_check", None)
-                if _hl is not None:
-                    ok, reason = _hl(
-                        pb, sig, ctx,
-                        spread_px=(self._last_tick or {}).get("spread"))
-                else:
-                    try:
-                        ok, reason = engine.gate_live_signal(
-                            pb, sig, ctx, hierarchy_verdict=verdict,
-                            spread_px=(self._last_tick or {}).get(
-                                "spread"),
-                            chain_required=False)
-                    except TypeError:
-                        ok, reason = engine.gate_live_signal(
-                            pb, sig, ctx, hierarchy_verdict=verdict,
-                            spread_px=(self._last_tick or {}).get(
-                                "spread"))
-                self._gate_state["evidence"].append(
-                    {"check": "hard_line", "ok": ok,
-                     "reason": reason, "group": "hard_lines"})
             _failed_hl = [f for f in self._gate_state["evidence"]
                           if not f.get("ok", True)]
             if _failed_hl:
@@ -20101,13 +20080,9 @@ class MT5Runner:
         engine = self._get_engine()
         ectx = EngineContext(df=m5_df, states=[], years=0.0,
                              instrument=self.cfg.symbol)
-        _hl = getattr(engine, "hard_line_check", None)
-        if callable(_hl):
-            ok, reason = _hl(pb, sig, ectx, spread_px)
-        else:
-            ok, reason = engine.gate_live_signal(
-                pb, sig, ectx, hierarchy_verdict=verdict,
-                spread_px=spread_px)
+        # Survey finding 3.1: the hard-line seam is the only
+        # route — the paper-only gate is NOT a fallback here.
+        ok, reason = engine.hard_line_check(pb, sig, ectx, spread_px)
         hard_checks.append({
             "check": "hard_lines",
             "result": "pass" if ok else "VETO",
@@ -20819,13 +20794,9 @@ class MT5Runner:
         tick = self._last_tick or {}
         spread_px = (float(tick["ask"]) - float(tick["bid"])) \
             if tick.get("ask") and tick.get("bid") else 0.0
-        _hl = getattr(engine, "hard_line_check", None)
-        if callable(_hl):
-            ok, reason = _hl(pb, sig, ctx, spread_px)
-        else:
-            ok, reason = engine.gate_live_signal(
-                pb, sig, ctx, hierarchy_verdict=verdict,
-                spread_px=spread_px)
+        # Survey finding 3.1: the hard-line seam is the only
+        # route — the paper-only gate is NOT a fallback here.
+        ok, reason = engine.hard_line_check(pb, sig, ctx, spread_px)
         if not ok:
             stats["hard_blocked"] = stats.get("hard_blocked", 0) + 1
             self._record_blocked(reason, "qm_d1")

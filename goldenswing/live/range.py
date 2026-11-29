@@ -12,8 +12,9 @@ candle"):
   the engine HOLD, with reason ``no defined range``.
 - Range playbooks NEVER fire in TREND regime; trend playbooks NEVER
   fire in RANGE regime.  Regime gating lives in
-  ``confluence.ConfluenceEngine.gate_live_signal`` (one choke point)
-  and is enforced on the ``regime_scope`` each playbook declares.
+  ``confluence.ConfluenceEngine.gate_paper_signal`` (one choke
+  point, paper path) and is enforced on the ``regime_scope`` each
+  playbook declares.
 - Range trades use the SAME gates as trend trades: score >= 60,
   confluence, manipulation filter, cost gate, margin/shield.  Nothing
   is loosened — the playbook set changes, not the bar.  Range trades

@@ -436,16 +436,28 @@ class ConfluenceEngine:
                                confluence=cand.base_score + bonus + mb + tb + fb,
                                bonuses=notes + mnotes + tnotes + fnotes)
 
-    # --------------------------------------------------- live signals
-    def gate_live_signal(self, pb: Playbook, signal,
-                         ctx: EngineContext,
-                         hierarchy_verdict: dict | None = None,
-                         spread_px: float | None = None,
-                         chain_required: bool = True
-                         ) -> tuple[bool, str]:
-        """The context gates for a live (un-simulated) signal — the
-        same gates the batch path applies, in the same order, plus
-        the all-timeframe hierarchy gate (gate 0, first):
+    # ------------------------------------------------- paper signals
+    def gate_paper_signal(self, pb: Playbook, signal,
+                          ctx: EngineContext,
+                          hierarchy_verdict: dict | None = None,
+                          spread_px: float | None = None,
+                          chain_required: bool = True
+                          ) -> tuple[bool, str]:
+        """The context gates for a PAPER (backtest / paper-loop)
+        signal — the same gates the batch path applies, in the same
+        order, plus the all-timeframe hierarchy gate (gate 0, first).
+
+        PAPER ONLY, never live (survey finding 3.1): the live MT5
+        path never calls this gate — its hard lines run through
+        :meth:`hard_line_check` / :meth:`hard_line_findings`,
+        which deliberately exclude gates 0–0e (hierarchy
+        permission, regime/sweep/cooldown scoping and the narrative
+        chain are score inputs and funding events on the live path,
+        never permission).  Only the paper/backtest runner calls
+        this gate, so paper trades are hierarchy/regime/sweep/
+        cooldown/narrative gated while live trades are not — the
+        two paths do not gate alike, and nothing here should be
+        cited as a live gate.
 
         0. hierarchy (when a verdict is supplied): the D1 -> H4 ->
            H1 -> entry-clock chain must permit this signal's
@@ -607,8 +619,8 @@ class ConfluenceEngine:
         regime/sweep/cooldown scoping (0b-0d) and the narrative
         chain (0e) are deliberately NOT here: on the arrival path
         they are score inputs (Macro block, traffic-light scalar)
-        and funding events, never permission.  The full legacy
-        gate above is untouched for the paper runner."""
+        and funding events, never permission.  The full paper gate
+        above is untouched for the paper runner."""
         ok, reason = self._session_allowed(pb, signal.index, ctx)
         if not ok:
             return False, reason
