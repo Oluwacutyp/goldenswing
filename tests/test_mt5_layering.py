@@ -380,3 +380,41 @@ def test_signal_path_allows_retest_after_sweep(tmp_path):
     runner._run_signal_path(h1, len(h1) - 1, [], None, _verdict(), stats)
     assert stats.get("manipulation_blocked", 0) == 0
     assert len(runner.executor.orders) == 1  # retest entry allowed
+
+
+# ------------------------------------------------- survey finding 2.2:
+# the manipulation filter judges the chase on the trade's own
+# entry clock, not H1.
+def test_signal_path_judges_manipulation_on_entry_clock(tmp_path):
+    from test_mt5_manipulation import ASIA15, DRIFT15, OFF15, _df15
+
+    # H1 shows a sweep failure above the Asia high; the M15 frame
+    # shows no failed test.  The playbook fires on M15
+    # (mean_reversion_extension_fade declares trigger_tf M15), so
+    # the chase is judged on M15: NOT blocked.
+    h1 = _df(OFF + ASIA + [
+        (101.0, 103.5, 101.0, 101.5),   # Asia high swept, close back
+        (101.5, 102.0, 101.0, 101.8),
+    ])
+    m15 = _df15(OFF15 + ASIA15 + [DRIFT15, DRIFT15])
+    runner = _signal_path_runner(tmp_path, h1)
+    runner._stack = SimpleNamespace(
+        frames={"H1": h1, "M15": m15})
+    sig = SimpleNamespace(direction=1, score=80.0, entry_ref=103.0,
+                          invalidation=100.0, targets=[105.0], atr=1.0,
+                          index=len(m15) - 1)
+    pb = SimpleNamespace(name="mean_reversion_extension_fade", live=True,
+                         live_signal=lambda states, t, df: [sig])
+    runner._get_playbooks = lambda: [pb]
+    runner._get_engine = lambda: _stub_engine()
+    stats: dict = {"signals": 0}
+    runner._run_signal_path(h1, len(h1) - 1, [], None, _verdict(), stats)
+    # Not manipulation-blocked: the chase was judged on M15,
+    # where there is no failed test.  No order places — but
+    # that is the JUDGMENT's call, not the filter's: the M15
+    # frame's own reaction reads SHORT against this LONG
+    # candidate, so the core abstains (judgment_refused == 1
+    # proves the signal got past the filter to the judgment).
+    assert stats.get("manipulation_blocked", 0) == 0
+    assert stats.get("judgment_refused") == 1
+    assert len(runner.executor.orders) == 0

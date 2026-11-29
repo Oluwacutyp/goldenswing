@@ -11008,12 +11008,32 @@ class MT5Runner:
                     return ("score_drop",
                             f"re-scored {current} vs floor "
                             f"{floor:.0f}")
-            if price is not None and atr > 0:
+        # Manipulation re-evaluated on the pending's OWN entry
+        # clock (survey finding 2.2), not H1 — and outside the
+        # H1 guard above, so a pending whose entry frame exists
+        # still gets the check when H1 is missing.  The
+        # thresholds scale with the entry frame's own ATR
+        # (atr14 on that frame); a missing entry frame means
+        # no chase evidence, never an H1 substitute — the
+        # check is skipped and the pending is kept on this
+        # leg (finding 2.1's rule: no measurement, never a
+        # substitute).
+        entry_tf = getattr(state, "entry_clock", "H1") or "H1"
+        entry_frame = (self._stack.frames.get(entry_tf)
+                       if self._stack is not None else None)
+        if entry_frame is not None and len(entry_frame):
+            try:
+                atr_entry = float(atr14(entry_frame))
+            except Exception:  # noqa: BLE001 - a failed ATR read
+                # is a skipped check (fail-open), never a crash
+                atr_entry = 0.0
+            if atr_entry > 0:
                 blocked, why = chase_blocked(
-                    h1, state.direction, state.level, atr)
+                    entry_frame, state.direction, state.level,
+                    atr_entry, tf=entry_tf)
                 if blocked:
                     return ("score_drop",
-                            f"manipulation filter ON: {why}")
+                            f"manipulation filter ON [{entry_tf}]: {why}")
         return None
 
     # --------------------------------------- P3 bar-close management
@@ -16350,12 +16370,16 @@ class MT5Runner:
             # skipped — the engine waits for the retest /
             # real leg.  Retest entries and reversals pass.
             # Off via /set manipulation_filter off.
+            # Survey finding 2.2: the chase is judged on
+            # the playbook's OWN entry-clock frame (``frame``
+            # / ``eval_clock`` — the detection, the ATR and
+            # the judgment's reaction read all ride it), not
+            # H1.  sig.atr rides that same frame.
             if self.cfg.manipulation_filter:
-                h1_closed = (self._stack.frames.get("H1")
-                             if self._stack is not None else None)
                 blocked, why = chase_blocked(
-                    h1_closed, int(sig.direction),
-                    float(sig.entry_ref), float(sig.atr))
+                    frame, int(sig.direction),
+                    float(sig.entry_ref), float(sig.atr),
+                    tf=eval_clock)
                 if blocked:
                     stats["manipulation_blocked"] = stats.get(
                         "manipulation_blocked", 0) + 1
@@ -16363,8 +16387,8 @@ class MT5Runner:
                     self._record_blocked(
                         f"manipulation: {why}", pb.name)
                     self.journal.log_note(
-                        f"mt5: {pb.name} signal manipulation-blocked: "
-                        f"{why}")
+                        f"mt5: {pb.name} signal manipulation-blocked "
+                        f"[{eval_clock}]: {why}")
                     log_signal(
                         self.journal, signal_id=alert_id,
                         playbook=pb.name,

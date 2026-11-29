@@ -22,20 +22,28 @@ test resolves (real break holds, or the failed test ages out), the
 block lifts on its own.
 
 Pure function of closed bars: no persistent state, nothing to
-desync.  The caller (the MT5 runner's signal path) passes the closed
-H1 frame, the signal's direction / entry level / ATR, and gets
-``(blocked, reason)``.
+desync.  The caller (the MT5 runner's signal path) passes the
+closed frame on the trade's OWN entry clock, the signal's
+direction / entry level / ATR, and gets ``(blocked, reason)`` —
+an H1 sweep failure is not the same fact as an M15 sweep
+failure, so the frame is never H1 by default (survey
+finding 2.2).
 """
 from __future__ import annotations
 
 import numpy as np
 
 from ..reader.session_timeframes import session_of
-from .hierarchy import TF_MINUTES  # noqa: F401  (re-exported for callers)
+from .hierarchy import TF_MINUTES
 from ..playbooks.common import confirmed_swings
 
-#: How far back a level test still counts (H1 bars).  A failed test
-#: older than this is stale — the market has moved on.
+#: How far back a level test still counts, in H1 bars.  What the
+#: number MEANS is 8 hours of market time — a failed test older
+#: than this is stale, the market has moved on — so on another
+#: clock the same window is more bars (see :func:`_lookback_bars`):
+#: 8 H1 bars, 32 M15 bars, 96 M5 bars.  The window is time, not
+#: bars; keeping "8 bars" on every clock would shrink the
+#: protection to 40 minutes on M5.
 LOOKBACK_BARS = 8
 #: A sweep must wick beyond the level by this x ATR to count (dust
 #: wicks are not manipulation).
@@ -131,25 +139,42 @@ def _latest_test(df, level: float, push: int, atr: float,
     return latest[1] if latest is not None else None
 
 
+def _lookback_bars(tf: str) -> int:
+    """Bars covering the lookback window on clock ``tf``.
+
+    The window is 8 hours of market time (``LOOKBACK_BARS`` H1
+    bars): 8 on H1, 32 on M15, 96 on M5, 2 on H4.  A clock slower
+    than the window (D1: 8 hours is a third of a bar) keeps 1
+    bar — the most recent test still counts, older ones age out.
+    An unknown clock reads as H1.
+    """
+    minutes = TF_MINUTES.get(str(tf or "H1"), 60.0) or 60.0
+    return max(1, round(LOOKBACK_BARS * 60.0 / minutes))
+
+
 def chase_blocked(df, direction: int, entry_ref: float,
-                  atr_value: float) -> tuple[bool, str]:
+                  atr_value: float, tf: str = "H1"
+                  ) -> tuple[bool, str]:
     """Is this signal chasing a manipulation push past a failed test?
 
-    ``df`` is the CLOSED H1 frame.  A signal is a chase when its
-    direction matches a level's push direction AND its entry sits
-    beyond that level (past the chase tolerance) while the level's
-    most recent test FAILED.  Retest entries (at the level) and
-    opposite-direction reversals are never blocked.
+    ``df`` is the CLOSED frame on the trade's own entry clock
+    (``tf`` names it; "H1" is the default, for the H1-clocked
+    callers).  A signal is a chase when its direction matches a
+    level's push direction AND its entry sits beyond that level
+    (past the chase tolerance) while the level's most recent test
+    FAILED.  Retest entries (at the level) and opposite-direction
+    reversals are never blocked.
     """
     if df is None or len(df) < 2:
         return False, ""
     atr = float(atr_value) if atr_value and atr_value > 0 else 0.0
     tol = CHASE_TOLERANCE_ATR * atr
+    lookback = _lookback_bars(tf)
     for lv in _key_levels(df):
         level, push, label = lv["level"], lv["push"], lv["label"]
         if direction != push:
             continue  # opposite direction: reversal, always allowed
-        test = _latest_test(df, level, push, atr)
+        test = _latest_test(df, level, push, atr, lookback)
         if test != "sweep_fail":
             continue  # no failed test: nothing to protect against
         if push == 1 and entry_ref > level + tol:

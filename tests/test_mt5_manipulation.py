@@ -116,3 +116,77 @@ def test_stale_sweep_fail_ages_out():
     blocked, _ = chase_blocked(df, direction=1, entry_ref=103.0,
                                atr_value=1.0)
     assert blocked is False
+
+
+# ------------------------------------------------- survey finding 2.2:
+# the chase is judged on the trade's own entry clock, not H1.
+# M15 frames: same winter Monday, 15-minute bars — 28 OFF bars
+# (17:00-23:45), 28 Asia bars (00:00-06:45, range 100-102),
+# then London bars from 07:00.
+OFF15 = [(100.0, 100.5, 99.5, 100.0)] * 28
+ASIA15 = [(101.0, 102.0, 100.0, 101.0)] * 28
+DRIFT15 = (101.5, 102.0, 101.0, 101.5)
+SWEEP15 = (101.0, 103.5, 101.0, 101.5)  # wick above 102, close inside
+
+
+def _df15(rows, start="2026-01-04 17:00"):
+    idx = pd.date_range(start, periods=len(rows), freq="15min", tz="UTC")
+    return pd.DataFrame(
+        {"open": [r[0] for r in rows], "high": [r[1] for r in rows],
+         "low": [r[2] for r in rows], "close": [r[3] for r in rows],
+         "volume": [1000.0] * len(rows)},
+        index=idx,
+    )
+
+
+def test_m15_frame_judges_the_chase_not_h1():
+    # The H1 frame shows a sweep failure above the Asia high — but
+    # the M15 frame shows NO failed test at all.  The chase is
+    # judged on the trade's own clock (M15): not blocked.  The H1
+    # frame alone WOULD block (the control) — an H1 sweep failure
+    # is not the same fact as an M15 sweep failure.
+    h1 = _df(OFF + ASIA + [
+        (101.0, 103.5, 101.0, 101.5),   # sweep wick above 102
+        (101.5, 102.0, 101.0, 101.8),
+    ])
+    blocked, _ = chase_blocked(h1, direction=1, entry_ref=103.0,
+                               atr_value=1.0, tf="H1")
+    assert blocked is True
+    m15 = _df15(OFF15 + ASIA15 + [DRIFT15, DRIFT15])
+    blocked, _ = chase_blocked(m15, direction=1, entry_ref=103.0,
+                               atr_value=1.0, tf="M15")
+    assert blocked is False
+
+
+def test_m15_sweep_fail_blocks_on_m15():
+    # The M15 frame itself shows the sweep failure: the chase
+    # past the level is blocked on M15's own evidence.
+    m15 = _df15(OFF15 + ASIA15 + [SWEEP15, DRIFT15])
+    blocked, reason = chase_blocked(m15, direction=1, entry_ref=103.0,
+                                    atr_value=1.0, tf="M15")
+    assert blocked is True
+    assert "manipulation" in reason
+
+
+def test_lookback_is_eight_hours_on_every_clock():
+    # The lookback is 8 HOURS of market time, not 8 bars: on M15
+    # a sweep failure 10 bars ago is only 2.5 hours old, so it
+    # still blocks; 40 bars ago is 10 hours old, so it has aged
+    # out.  (On H1 the same 8-hour window is 8 bars — the
+    # existing stale test pins that.)
+    recent = _df15(OFF15 + ASIA15 + [SWEEP15] + [DRIFT15] * 10)
+    blocked, _ = chase_blocked(recent, direction=1, entry_ref=103.0,
+                               atr_value=1.0, tf="M15")
+    assert blocked is True
+    stale = _df15(OFF15 + ASIA15 + [SWEEP15] + [DRIFT15] * 40)
+    blocked, _ = chase_blocked(stale, direction=1, entry_ref=103.0,
+                               atr_value=1.0, tf="M15")
+    assert blocked is False
+
+
+def test_missing_frame_is_not_blocked():
+    # No frame, no chase evidence — the check returns
+    # not-blocked, never a substitute frame (finding 2.1's rule).
+    assert chase_blocked(None, 1, 103.0, 1.0, tf="M15") == (False, "")
+    empty = _df15([])
+    assert chase_blocked(empty, 1, 103.0, 1.0, tf="M15") == (False, "")

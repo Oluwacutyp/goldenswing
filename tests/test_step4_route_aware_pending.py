@@ -263,3 +263,39 @@ def test_audit_uses_native_clock_for_native_pending(tmp_path):
         state, _h1_frame(), 4017.5, 1.0)
     assert result is not None and result[0] == "expired"
     assert "M5" in result[1]
+
+
+def test_audit_judges_manipulation_on_entry_clock(tmp_path):
+    # Survey finding 2.2, audit call site: the H1 frame shows a
+    # sweep failure above the Asia high, but the pending fires on
+    # M15 and the M15 frame shows no failed test.  The chase is
+    # judged on M15: the audit keeps the pending (None).  On the
+    # old code the H1 frame blocked it as score_drop.
+    from test_mt5_manipulation import ASIA, ASIA15, DRIFT15, OFF, OFF15, _df, _df15
+
+    h1 = _df(OFF + ASIA + [
+        (101.0, 103.5, 101.0, 101.5),   # Asia high swept, close back
+        (101.5, 102.0, 101.0, 101.8),
+    ])
+    m15 = _df15(OFF15 + ASIA15 + [DRIFT15, DRIFT15])
+    runner = _runner(tmp_path)
+    runner._stack = TimeframeStack.from_frames({"H1": h1, "M15": m15})
+    state = _track(runner, "mean_reversion_extension_fade",
+                   direction=1, level=103.0, invalidation=100.0)
+    assert state.entry_clock == "M15"
+    # Clear every earlier audit check so the manipulation block
+    # is the one under test: not expired on either clock, POI
+    # intact, price within distance and not through, regime holds,
+    # and the stub playbook re-scores at the level above the floor.
+    state.expiry_bar = 10 ** 9
+    state.entry_expiry_bar = 10 ** 9
+    state.zone = {"bottom": 101.0, "top": 104.0, "level": 102.0}
+    runner._live_setup = {"regime": "trend", "direction": 1}
+    sig = SimpleNamespace(direction=1, entry_ref=103.0, atr=1.0,
+                          score=90.0)
+    stub = SimpleNamespace(
+        name="mean_reversion_extension_fade",
+        live_signal=lambda states, t, frame: [sig])
+    runner._playbooks = [stub]
+    result = runner._audit_pending_reason(state, h1, 103.5, 1.0)
+    assert result is None  # kept: no failed test on M15
