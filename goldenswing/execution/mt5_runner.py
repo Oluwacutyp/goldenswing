@@ -17996,33 +17996,23 @@ class MT5Runner:
                     f"({state.regime} {state.event_title})")
                 return
             # S5 post-print REACTION state (P3): for ~30 min after
-            # an EXTREME print the desk trades the REACTION, not
-            # the clock — an entry needs the first post-print
-            # structure (displacement / structure shift in the
-            # funding report).  A fade AT a graded level off the
-            # spike's termination is the sanctioned exception
-            # shape — it still needs its displacement leg, which
-            # the fade's own funding carries when real.
+            # an EXTREME print the desk trades the REACTION — but a
+            # post-news entry does not need a displacement print
+            # first (survey finding 1.8): the level, the stop and
+            # the structure already read are the trade.  The
+            # reaction state is journaled evidence only — it never
+            # refuses an order.  Whether structure has printed is
+            # carried in the note, not used as a condition.
             _reaction = self.news.reaction_state(
                 self._tick_datetime())
             if _reaction is not None:
                 _has_structure = funding is not None and any(
                     e.kind in ("structure_shift", "displacement")
                     for e in funding.events)
-                if not _has_structure:
-                    stats["gate_reaction"] = stats.get(
-                        "gate_reaction", 0) + 1
-                    self.journal.log_note(
-                        f"mt5: order refused {pb.name}: post-print "
-                        f"reaction state ({_reaction.title}) — no "
-                        "first displacement / structure print yet; "
-                        "the desk trades the reaction, it does "
-                        "not front-run it")
-                    return
                 self.journal.log_note(
                     f"mt5: post-print reaction entry {pb.name}: "
-                    f"structure printed after {_reaction.title} "
-                    "(S5)")
+                    f"trading the tape after {_reaction.title} "
+                    f"({'structure printed' if _has_structure else 'no first displacement print yet'}; S5)")
         # Entry gates (base orders only): caps / cooldown /
         # fingerprint dedup.  Layers are management of a held
         # position, never gated.  The fingerprint is recorded only
