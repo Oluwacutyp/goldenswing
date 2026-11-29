@@ -113,6 +113,7 @@ from ..live import posture as _posture_mod
 from ..live.funding import (SMT_PLAYBOOKS as _SMT_PLAYBOOKS,
                             FundingReport, detect_funding_events,
                             smt_funding_event)
+from ..live.confirmation import confirmation_gate_action
 from ..live.health import HealthMonitor
 from ..live.management_profiles import (
     build_management_plan as _build_management_plan,
@@ -1850,6 +1851,7 @@ class MT5Runner:
         self._blocked_total: int = 0
         self._signal_counts: dict[str, int] = {}
         self._manipulation_blocked: int = 0
+        self._confirmation_blocked: int = 0
         # FUNNEL (§1): per-run identity + instrumentation state.
         # run_id stamps every evaluation record so one process
         # run's funnel can be queried end-to-end; the config
@@ -2032,6 +2034,7 @@ class MT5Runner:
                 "last": self._blocked_last,
                 "total": self._blocked_total,
                 "manipulation_blocked": self._manipulation_blocked,
+                "confirmation_blocked": self._confirmation_blocked,
                 "signal_counts": dict(self._signal_counts)}
 
     # ------------------------------------------------ FUNNEL (§1)
@@ -16429,6 +16432,68 @@ class MT5Runner:
                     _emit_sig(result="refused",
                               reason_code="path.manipulation_blocked",
                               reason=why, execution_eligible=True,
+                              order_result="not_attempted")
+                    continue
+            # ---- STATE 4 confirmation machine (survey 3.4) ----
+            # The funding report already ran evaluate_confirmation
+            # on the entry frame (the S12 funding clock: M15
+            # intraday / M5 scalp — the machine's own LTF domain,
+            # the verdict's entry frame, never H1 by default):
+            # its verdict GATES here, beside the manipulation
+            # filter, before the Judgment seam — so all three
+            # dispatches (layer / confirm-stage / order) are
+            # governed.  The machine speaks only for the chain it
+            # evaluated (a sweep + displacement on the entry
+            # frame): an empty verdict means it never evaluated,
+            # and the candidate proceeds; a verdict in the other
+            # direction does not speak to this candidate either.
+            # "confirm" proceeds; wait_*/complex_pullback defers
+            # this fire (the retracement is still awaited — the
+            # setup is re-evaluated on the next fire, its
+            # lifecycle untouched, mirroring the manipulation
+            # refusal above); stale/mitigated/missed/invalid
+            # refuses this fire (the chain is dead — MISSED means
+            # do NOT chase).  The decision mapping lives in
+            # live/confirmation.py (confirmation_gate_action) —
+            # this block only applies it.
+            if funding is not None:
+                _action, _code = confirmation_gate_action(
+                    funding.confirm_decision,
+                    direction=int(sig.direction),
+                    verdict_direction=int(
+                        (verdict or {}).get("direction", 0) or 0))
+                if _action != "proceed":
+                    _dead = _action == "dead"
+                    _why = (
+                        f"confirmation "
+                        f"{funding.confirm_decision}: "
+                        f"{'chain dead — do not chase' if _dead else 'retracement/structure still awaited — deferred this fire'}"
+                        f" (STATE 4 on the entry frame)")
+                    stats["confirmation_blocked"] = stats.get(
+                        "confirmation_blocked", 0) + 1
+                    self._confirmation_blocked += 1
+                    self._record_blocked(
+                        f"confirmation: {_why}", pb.name)
+                    self.journal.log_note(
+                        f"mt5: {pb.name} signal confirmation-"
+                        f"{'dead' if _dead else 'waiting'} "
+                        f"[{eval_clock}]: {_why}")
+                    log_signal(
+                        self.journal, signal_id=alert_id,
+                        playbook=pb.name,
+                        direction=int(sig.direction),
+                        score=float(sig.score),
+                        decision="confirmation_blocked", reason=_why,
+                        confluence=float(conf),
+                        bar_ts=frame.index[t] if t < len(frame) else None,
+                        entry=float(sig.entry_ref),
+                        stop=float(sig.invalidation),
+                        targets=_targets_as_prices(getattr(sig, "targets", None)),
+                        factors=list(notes),
+                        context=self._decision_context())
+                    _emit_sig(result="refused",
+                              reason_code=_code,
+                              reason=_why, execution_eligible=True,
                               order_result="not_attempted")
                     continue
             # ---- Judgment Core authority (promotion, owner

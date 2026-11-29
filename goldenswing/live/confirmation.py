@@ -99,6 +99,48 @@ CHoCH_ADJ = 10.0
 MSB_ADJ = 15.0
 INVERSION_ADJ = 5.0
 
+#: STATE 4 decisions that DEFER the trade (survey 3.4): the
+#: retracement / structure is still awaited — the setup is
+#: re-evaluated on the next fire, its lifecycle untouched.
+CONFIRM_WAIT_DECISIONS = frozenset({
+    "wait_retracement", "wait_structure", "wait_fvg",
+    "complex_pullback",
+})
+
+#: STATE 4 decisions that KILL the chain for this fire
+#: (survey 3.4): the setup is dead — MISSED means do NOT chase.
+CONFIRM_DEAD_DECISIONS = frozenset({
+    "stale", "mitigated", "missed", "invalid",
+})
+
+
+def confirmation_gate_action(confirm_decision, *, direction: int,
+                             verdict_direction: int
+                             ) -> tuple[str, str]:
+    """The STATE 4 verdict as a live order-path action.
+
+    Returns ``("proceed", "")`` when the machine has nothing to
+    say: no verdict (it never evaluated — no sweep + displacement
+    on the entry frame), ``"confirm"`` (STATE 4 -> STATE 5), a
+    verdict in the OTHER direction (the machine evaluated the
+    verdict's direction, never the candidate's opposite one), or
+    a verdict this gate does not know (fail-open — an unknown
+    verdict never refuses a trade by itself).  ``("wait",
+    "path.confirmation_wait")`` when the retracement / structure
+    is still awaited; ``("dead", "path.confirmation_dead")``
+    when the chain is dead.
+    """
+    decision = str(confirm_decision or "")
+    if not decision or decision == "confirm":
+        return "proceed", ""
+    if int(direction) != int(verdict_direction):
+        return "proceed", ""
+    if decision in CONFIRM_DEAD_DECISIONS:
+        return "dead", "path.confirmation_dead"
+    if decision in CONFIRM_WAIT_DECISIONS:
+        return "wait", "path.confirmation_wait"
+    return "proceed", ""
+
 
 @dataclass
 class ConfirmVerdict:
