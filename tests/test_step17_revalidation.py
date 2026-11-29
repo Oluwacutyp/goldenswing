@@ -9,7 +9,11 @@ cooldown ~40s after the parent trade stopped out; price reached
 ~3882.  Under Step 17 that candidate — a NEW trigger under the
 SAME parent setup — is admitted as a revalidation; a re-fire of
 the SAME trigger, an unrelated thesis, and an identity-less
-candidate stay refused, and caps/dedup are never lifted.
+candidate stay refused, and caps are never lifted.  The dedup
+refuses only the same trigger event re-firing — a new trigger
+at the same levels is a re-form, not a duplicate (survey
+finding 1.9: the old fingerprint TTL vetoed Step 17's own
+revalidation in the same-levels case).
 """
 from __future__ import annotations
 
@@ -66,17 +70,44 @@ def test_unrelated_or_identity_less_candidates_stay_refused():
         now[0], "fp-b", setup_key="S1") == (False, "cooldown")
 
 
-def test_dedup_still_refuses_after_a_lift():
+def test_dedup_refuses_the_same_trigger_not_a_reform():
+    # Survey finding 1.9: the old fingerprint dedup refused ANY
+    # re-fire at the same levels, whatever the trigger claimed —
+    # "same levels = the same signal".  That vetoed Step 17's own
+    # revalidation in the same-levels case.  The dedup guards the
+    # TRIGGER EVENT: the same trigger re-firing is a duplicate;
+    # a new trigger at the same levels is a re-form, and the
+    # same-thesis revalidation admits it.
     gate, now = _gate(loss_cooldown_sec=300.0)
-    gate.record_open(now[0], "fp-a")
+    gate.record_open(now[0], "fp-a", trigger_key="S1@T1")
     gate.record_close(now[0], won=False,
                       setup_key="S1", trigger_key="S1@T1")
-    now[0] += 40.0
-    # Same levels re-firing = the same signal, whatever the
-    # trigger claims: fingerprint dedup refuses it.
+    now[0] += 40.0  # the Oct-30 gap: ~40 s after the stop-out
+    # A NEW trigger under the SAME parent setup, same levels:
+    # the revalidation lifts the cooldown and the dedup does not
+    # veto a new event.
     assert gate.check_new_entry(
         now[0], "fp-a", setup_key="S1",
-        trigger_key="S1@T2") == (False, "duplicate")
+        trigger_key="S1@T2") == (True, "revalidated")
+    # The SAME trigger re-presented: the cooldown's same-trigger
+    # suppression still refuses (checked before the dedup).
+    assert gate.check_new_entry(
+        now[0], "fp-a", setup_key="S1",
+        trigger_key="S1@T1") == (False, "cooldown")
+
+
+def test_dedup_alone_refuses_same_trigger_allows_reform():
+    # No close in play, so the dedup itself is observable: the
+    # same trigger is a duplicate, a new trigger at the same
+    # levels is a re-form.
+    gate, now = _gate(loss_cooldown_sec=300.0)
+    gate.record_open(now[0], "fp-a", trigger_key="S1@T1")
+    assert gate.check_new_entry(
+        now[0] + 40, "fp-a",
+        trigger_key="S1@T1") == (False, "duplicate")
+    assert gate.check_new_entry(
+        now[0] + 40, "fp-a",
+        trigger_key="S1@T2")[0] is True
 
 
 def test_caps_are_never_lifted():

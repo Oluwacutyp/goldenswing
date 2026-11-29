@@ -2,7 +2,7 @@
 
 - Trade-count caps (per UTC day / hour),
 - cooldowns after a close (per outcome),
-- fingerprint dedup (the same setup cannot re-fire within TTL).
+- fingerprint dedup (the same trigger event cannot place twice).
 
 State is in-memory per process run: a restart resets the counts,
 the cooldown, and the fingerprint set.  That is the documented
@@ -43,6 +43,11 @@ class EntryGateConfig:
     max_hourly_trades: int = 0  # 0 = unlimited (owner's default)
     loss_cooldown_sec: float = 300.0  # owner's 300s
     win_cooldown_sec: float = 0.0
+    # Retention window for placed-order (setup, trigger) records —
+    # memory hygiene only.  It is NOT a refusal window: a setup
+    # that re-forms under a NEW trigger trades again inside it
+    # (survey finding 1.9 — the old fingerprint TTL refused that
+    # re-form as a "duplicate").
     fingerprint_ttl_sec: float = 3600.0
 
 
@@ -63,7 +68,11 @@ class EntryGate:
         # checked against these.
         self._last_close_setup_key: str = ""
         self._last_close_trigger_key: str = ""
-        self._fingerprints: dict[str, float] = {}
+        # Placed orders, keyed by (setup fingerprint, trigger
+        # event): the dedup guards the EVENT, not the levels.  A
+        # record with an empty trigger is an identity-less
+        # placement — it guards the fingerprint alone.
+        self._fingerprints: dict[tuple[str, str], float] = {}
 
     # ------------------------------------------------------------ check
     def check_new_entry(self, now: float, fingerprint: str, *,
@@ -81,7 +90,11 @@ class EntryGate:
         event (a re-fire of the same trigger keeps the closed
         trade's trigger_key and stays refused).  A lifted check
         returns (True, "revalidated") so the caller can journal
-        the lift; caps and fingerprint dedup are never lifted."""
+        the lift; caps are never lifted.  The fingerprint dedup
+        is per trigger event: it refuses only the same event
+        re-firing — a NEW trigger at the same levels is a re-form
+        (a second trade), never a duplicate, so the dedup never
+        vetoes a revalidation claim (survey finding 1.9)."""
         cfg = self.cfg
         day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
         hour = datetime.fromtimestamp(
@@ -104,20 +117,22 @@ class EntryGate:
                     revalidated = True
                 else:
                     return False, "cooldown"
-        seen = self._fingerprints.get(fingerprint)
+        seen = self._fingerprints.get((fingerprint, trigger_key))
         if seen is not None and now - seen < cfg.fingerprint_ttl_sec:
             return False, "duplicate"
         return True, "revalidated" if revalidated else ""
 
     # ----------------------------------------------------------- record
-    def record_open(self, now: float, fingerprint: str) -> None:
+    def record_open(self, now: float, fingerprint: str, *,
+                    trigger_key: str = "") -> None:
         day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
         hour = datetime.fromtimestamp(
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
         self._prune(now, day, hour)
         self._day_counts[day] = self._day_counts.get(day, 0) + 1
         self._hour_counts[hour] = self._hour_counts.get(hour, 0) + 1
-        self._fingerprints[fingerprint] = now
+        self._fingerprints[(fingerprint,
+                            str(trigger_key or ""))] = now
 
     def record_close(self, now: float, won: bool, *,
                      setup_key: str = "",
@@ -141,16 +156,19 @@ class EntryGate:
             if key != hour:
                 del self._hour_counts[key]
         ttl = self.cfg.fingerprint_ttl_sec
-        for fp, seen in list(self._fingerprints.items()):
+        for key, seen in list(self._fingerprints.items()):
             if now - seen >= ttl:
-                del self._fingerprints[fp]
+                del self._fingerprints[key]
 
 
 # ------------------------------------------------------------- fingerprint
 def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
                        invalidation: float) -> str:
     """Stable identity of a setup: same playbook + direction + levels
-    (cent precision for XAUUSD) is the same signal re-firing."""
+    (cent precision for XAUUSD).  The fingerprint names the SETUP,
+    not the event — the trigger event is the caller's trigger_key,
+    and the dedup keys on the pair: the same levels under a new
+    trigger are a re-form, a second trade (survey finding 1.9)."""
     return (f"{playbook}:{direction:+d}:{entry_ref:.2f}:"
             f"{invalidation:.2f}")
 

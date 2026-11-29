@@ -719,8 +719,9 @@ class MT5RunnerConfig:
     # to the opposing magnet.
     counter_journey_min_room_r: float = 3.0
     # Entry gates (owner's-bot floor): per-day / per-hour trade caps,
-    # cooldown after a close, fingerprint dedup.  In-memory per
-    # process run (a restart resets them — see entry_gates.py).
+    # cooldown after a close, fingerprint dedup (per trigger event).
+    # In-memory per process run (a restart resets them — see
+    # entry_gates.py).
     # Config-file / env only — deliberately NOT /set-editable.
     entry_gates_enabled: bool = True
     max_daily_trades: int = 0   # 0 = unlimited (owner's default)
@@ -18018,14 +18019,28 @@ class MT5Runner:
         # position, never gated.  The fingerprint is recorded only
         # on a successful placement (below).
         fingerprint = ""
+        trigger_key = ""
         if not is_layer and self.cfg.entry_gates_enabled:
             fingerprint = signal_fingerprint(
                 pb.name, int(sig.direction), float(sig.entry_ref),
                 float(sig.invalidation))
+            # Survey finding 1.9: the dedup guards the TRIGGER
+            # EVENT, not the levels.  Stamped routes carry the
+            # trigger identity (Step 17); a native candidate
+            # carries none, so its event identity is its bar
+            # index on its entry clock — a re-evaluation of the
+            # same bar is the same event, a re-form on a later
+            # bar is a new trade.  (The signal-gap guard already
+            # treats sig.index this way.)
+            trigger_key = str(getattr(sig, "trigger_key", "") or "")
+            if not trigger_key:
+                _idx = getattr(sig, "index", None)
+                if _idx is not None:
+                    trigger_key = f"bar:{_idx}"
             ok, gate_reason = self.entry_gate.check_new_entry(
                 time.time(), fingerprint,
                 setup_key=str(getattr(sig, "setup_key", "") or ""),
-                trigger_key=str(getattr(sig, "trigger_key", "") or ""))
+                trigger_key=trigger_key)
             if not ok:
                 stats[f"gate_{gate_reason}"] = stats.get(
                     f"gate_{gate_reason}", 0) + 1
@@ -18339,7 +18354,8 @@ class MT5Runner:
                 ladder_lots=_ladder_lots,
                 funding_events=funding_events, score=score)
             if placed and fingerprint:
-                self.entry_gate.record_open(time.time(), fingerprint)
+                self.entry_gate.record_open(time.time(), fingerprint,
+                                            trigger_key=trigger_key)
                 self._record_open_identity(track_request, sig)
             return
         _t0 = time.monotonic()
@@ -18362,7 +18378,8 @@ class MT5Runner:
                                     funding_events=funding_events)
             return
         if fingerprint:
-            self.entry_gate.record_open(time.time(), fingerprint)
+            self.entry_gate.record_open(time.time(), fingerprint,
+                                        trigger_key=trigger_key)
             self._record_open_identity(track_request, sig)
         _narr_state, _narr_kwargs = self._narrative_fill_plan(sig, fill)
         h1 = self._stack.frames["H1"]

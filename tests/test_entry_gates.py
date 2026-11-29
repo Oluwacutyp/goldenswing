@@ -60,12 +60,42 @@ def test_cooldown_after_win_when_configured():
     assert gate.check_new_entry(now[0] + 600, "a")[0] is True
 
 
-def test_fingerprint_dedup_with_ttl():
+def test_fingerprint_dedup_is_per_trigger_event():
+    # Survey finding 1.9: the old 1-hour fingerprint TTL refused
+    # ANY re-fire at the same levels — a setup that re-formed 20
+    # minutes after a stop-out was a "duplicate", not a second
+    # trade.  The dedup guards the TRIGGER EVENT, not the levels:
+    # the same trigger re-firing is a duplicate; a new trigger
+    # at the same levels is a re-form.
+    gate, now = _gate(fingerprint_ttl_sec=3600)
+    gate.record_open(now[0], "fp", trigger_key="S1@T1")
+    # Same trigger re-fires 100 s later: duplicate.
+    assert gate.check_new_entry(now[0] + 100, "fp",
+                                trigger_key="S1@T1") == (False, "duplicate")
+    # A NEW trigger at the same levels 20 min later: a re-form,
+    # a second trade — not a duplicate.
+    assert gate.check_new_entry(now[0] + 1200, "fp",
+                                trigger_key="S1@T2")[0] is True
+    # A different setup is unaffected.
+    assert gate.check_new_entry(now[0] + 100, "other")[0] is True
+    # The stored record is pruned after the TTL (retention, not
+    # a refusal window): the same trigger after the TTL is an
+    # ordinary pass.
+    assert gate.check_new_entry(now[0] + 3600, "fp",
+                                trigger_key="S1@T1")[0] is True
+
+
+def test_fingerprint_dedup_without_trigger_identity_keeps_ttl_guard():
+    # A placement that carries no trigger identity at all cannot
+    # be told apart from its own re-fire, so the fingerprint-only
+    # guard still applies within the TTL — the conservative side.
+    # A NAMED trigger is identifiable as a new event, so it is
+    # not blocked by an identity-less record.
     gate, now = _gate(fingerprint_ttl_sec=3600)
     gate.record_open(now[0], "fp")
     assert gate.check_new_entry(now[0] + 100, "fp") == (False, "duplicate")
-    assert gate.check_new_entry(now[0] + 100, "other")[0] is True
-    # After TTL the same fingerprint may fire again.
+    assert gate.check_new_entry(now[0] + 100, "fp",
+                                trigger_key="S1@T2")[0] is True
     assert gate.check_new_entry(now[0] + 3600, "fp")[0] is True
 
 
@@ -143,11 +173,18 @@ def test_runner_gate_refuses_duplicate_and_cooldown(tmp_path):
                     "free_margin": 10000.0}
 
     class FakeExecutor:
+        def __init__(self):
+            self._ticket = 9
+
         def symbol_spec(self, symbol):
             return gold_spec()
 
         def place_order(self, req):
-            return SimpleNamespace(ok=True, ticket=9, price=2005.0)
+            # Distinct tickets per placement: the re-form below
+            # is a SECOND position, not a re-fill of the first.
+            ticket = self._ticket
+            self._ticket += 1
+            return SimpleNamespace(ok=True, ticket=ticket, price=2005.0)
 
     cfg = MT5RunnerConfig(
         journal_path=tmp_path / "j.jsonl",
@@ -177,18 +214,32 @@ def test_runner_gate_refuses_duplicate_and_cooldown(tmp_path):
     stats: dict = {}
     runner._place_live_order(pb, sig, stats)
     assert stats.get("executed") == 1
-    # Same setup re-fires within TTL: dedup refuses.
+    # The SAME signal re-fires on the same bar (index 42): the
+    # same trigger event, dedup refuses.  (The test sig carries
+    # no trigger_key — the gate's event identity for a native
+    # candidate is its bar index.)
     stats2: dict = {}
     runner._place_live_order(pb, sig, stats2)
     assert stats2.get("gate_duplicate") == 1
     assert stats2.get("executed", 0) == 0
+    # The same setup re-forms on a LATER bar (index 43): a
+    # second trade, not a duplicate.  Survey finding 1.9 — the
+    # old 1-hour fingerprint TTL refused this as a duplicate.
+    reform = SimpleNamespace(direction=1, entry_ref=2005.0,
+                             invalidation=1990.0, atr=10.0,
+                             targets=[2040.0], score=80.0, index=43,
+                             factors=[])
+    stats_reform: dict = {}
+    runner._place_live_order(pb, reform, stats_reform)
+    assert stats_reform.get("gate_duplicate", 0) == 0
+    assert stats_reform.get("executed") == 1
     # A losing close starts the cooldown: a DIFFERENT setup is
     # refused for 300s.
     runner._record_close(9, 1995.0, "stop",
                          {"reconciled_closed": 0})
     other = SimpleNamespace(direction=1, entry_ref=2010.0,
                             invalidation=1995.0, atr=10.0,
-                            targets=[2040.0], score=80.0, index=43,
+                            targets=[2040.0], score=80.0, index=44,
                             factors=[])
     stats3: dict = {}
     runner._place_live_order(pb, other, stats3)
