@@ -38,6 +38,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
+from .confirmation import BREAK_BODY_WICK_MIN, BREAK_MIN_ATR
 from .dxy import dxy_bonus
 from .multitf import atr14, find_swings
 from .patterns import session_label
@@ -213,25 +214,57 @@ def _structure(ctx: ScoreContext, max_points: float) -> ComponentResult:
         res.flags.append("structure_no_pivots")
         res.subs = {"spacing": 0.0, "frequency": 0.0, "defense": 0.0}
         return res
-    # --- flip rule: a close through the last defended pivot by
-    # >= 0.1 ATR kills the block and flips the evaluated side
-    # (score_asymmetry re-scores the other direction).
+    # --- flip rule (survey 4.4): the flip fires ONLY on a break
+    # the structure system itself can see — a close through the
+    # last defended pivot by >= BREAK_MIN_ATR on a body-dominated
+    # bar (body/wick >= BREAK_BODY_WICK_MIN) closing in the break
+    # direction.  Those are the exact criteria confirmation
+    # (_find_breaks) and the event detector
+    # (multitf.detect_bos_msch_choch) use for a break.  The old
+    # rule flipped the evaluated side on ANY 0.1-ATR close through
+    # the pivot, including wick-dominated bars the detector reads
+    # as no break at all — the two halves of the engine held
+    # contradictory definitions of a turn.
     last_pos, last_price = pivots[-1]
-    breach = 0.1 * ctx.atr
+    breach = BREAK_MIN_ATR * ctx.atr
     after = close[last_pos + 1:]
     if len(after):
-        through = (after < last_price - breach) if ctx.direction > 0 \
-            else (after > last_price + breach)
-        if bool(through.any()):
+        # Qualifying bars only: through the pivot AND shaped like
+        # a break.  The excursion evidence is measured on those
+        # bars — a wick that ran far through the pivot is not the
+        # break's evidence.
+        bar_open = frame["open"].to_numpy(dtype=float)
+        bar_high = frame["high"].to_numpy(dtype=float)
+        bar_low = frame["low"].to_numpy(dtype=float)
+        qualifying = []
+        for i in range(last_pos + 1, len(frame)):
+            c = float(close[i])
+            through = (c < last_price - breach) if ctx.direction > 0 \
+                else (c > last_price + breach)
+            if not through:
+                continue
+            o = float(bar_open[i])
+            body = abs(c - o)
+            wick = max(float(bar_high[i]) - float(bar_low[i]) - body,
+                       0.0)
+            body_wick = body / wick if wick > 0 else float("inf")
+            if body_wick < BREAK_BODY_WICK_MIN:
+                continue
+            if ctx.direction > 0 and not c < o:
+                continue
+            if ctx.direction < 0 and not c > o:
+                continue
+            qualifying.append(c)
+        if qualifying:
             res.flags.append("structure_flip")
             # Step 16: the flip's EVIDENCE rides the result — the
-            # defended pivot and how far closes ran through it —
-            # so a consumer can name what flipped instead of
-            # inheriting a bare verdict.
+            # defended pivot and how far the breaking closes ran
+            # through it — so a consumer can name what flipped
+            # instead of inheriting a bare verdict.
             if ctx.direction > 0:
-                excursion = float(last_price - after.min())
+                excursion = float(last_price - min(qualifying))
             else:
-                excursion = float(after.max() - last_price)
+                excursion = float(max(qualifying) - last_price)
             res.subs = {"spacing": 0.0, "frequency": 0.0,
                         "defense": 0.0, "flip": 1.0,
                         "pivot": float(last_price),
@@ -708,8 +741,10 @@ def score_asymmetry(ctx: ScoreContext, *,
                     weights: dict | None = None,
                     allow_flip: bool = True) -> AsymmetryScore:
     """Score one candidate direction.  The flip rule lives here:
-    if the structure component reports a close through the last
-    defended pivot, the WHOLE score is recomputed for the opposite
+    if the structure component reports a break through the last
+    defended pivot — a close through it by >= 0.1 ATR on a
+    body-dominated bar, the detector's own break criteria (survey
+    4.4) — the WHOLE score is recomputed for the opposite
     direction and returned with ``flipped=True`` (a flipped score
     can never fund the original direction).
 
