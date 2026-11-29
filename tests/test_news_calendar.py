@@ -5,10 +5,7 @@ The calendar never touches the network in tests (injected fetcher
 """
 from datetime import datetime, timezone
 
-import pytest
-
-from goldenswing.live.news import (
-    NewsCalendar, NewsEvent, NEWS_SIZE_MULT)
+from goldenswing.live.news import NewsCalendar, NewsEvent
 
 
 def _utc(y, m, d, h=0, mi=0):
@@ -87,45 +84,47 @@ def test_cache_round_trip_and_ttl(tmp_path):
 def test_pause_window_around_high_impact_event():
     now = _utc(2026, 10, 15, 13, 30)
     cal = _cal([_ff_event("CPI", _utc(2026, 10, 15, 13, 30))], now)
-    # 15 min before: paused (extreme title -> EXTREME_NEWS, 0.4x).
+    # 15 min before: paused (extreme title -> EXTREME_NEWS).
     st = cal.execution_state(_utc(2026, 10, 15, 13, 15))
     assert st.paused is True and st.regime == "EXTREME_NEWS"
-    assert st.size_mult == NEWS_SIZE_MULT["EXTREME_NEWS"]
     assert st.event_title == "CPI"
     # 45 min after: still paused (window end is inclusive).
     assert cal.execution_state(_utc(2026, 10, 15, 14, 15)).paused is True
-    # 46 min after: cooldown, not paused.
+    # 46 min after: no longer paused.  There is no cooldown
+    # derating any more (survey finding 1.7): the pause is a
+    # gate, news never sizes an order.
     st = cal.execution_state(_utc(2026, 10, 15, 14, 16))
     assert st.paused is False and st.regime == "NORMAL"
-    # Non-extreme high-impact title -> HIGH_VOL_NEWS, 0.5x.
+    # Non-extreme high-impact title -> HIGH_VOL_NEWS.
     cal2 = _cal([_ff_event("Retail Sales", _utc(2026, 10, 15, 13, 30))],
                 now)
     st = cal2.execution_state(_utc(2026, 10, 15, 13, 30))
     assert st.regime == "HIGH_VOL_NEWS"
-    assert st.size_mult == NEWS_SIZE_MULT["HIGH_VOL_NEWS"]
 
 
-def test_cooldown_blends_size_back_to_one():
+def test_no_cooldown_after_window():
+    # Survey finding 1.7: the 90-min cooldown blend is gone with
+    # the news size_mult.  The moment the window ends, the state
+    # is plain NORMAL — no lingering derating.
     now = _utc(2026, 10, 15, 13, 30)
     cal = _cal([_ff_event("CPI", _utc(2026, 10, 15, 13, 30))], now)
-    # Window ends 14:15.  45 min into the 90-min cooldown
-    # (15:00): alpha = 0.5 -> mult = 0.5 * 1.0 + 0.5 * 0.4 = 0.7.
+    # Window ends 14:15.  45 min after the end (15:00): open.
     st = cal.execution_state(_utc(2026, 10, 15, 15, 0))
-    assert st.paused is False
-    assert st.size_mult == pytest.approx(0.7)
-    # 90 min after the window end (15:45): fully back to 1.0.
+    assert st.paused is False and st.regime == "NORMAL"
+    assert not hasattr(st, "size_mult")
+    # 90 min after the window end (15:45): still plain NORMAL.
     st = cal.execution_state(_utc(2026, 10, 15, 15, 45))
-    assert st.size_mult == pytest.approx(1.0)
-    # Far from any event: NORMAL, 1.0.
+    assert (st.paused, st.regime) == (False, "NORMAL")
+    # Far from any event: NORMAL.
     st = cal.execution_state(_utc(2026, 10, 16, 9, 0))
-    assert (st.paused, st.size_mult, st.regime) == (False, 1.0, "NORMAL")
+    assert (st.paused, st.regime) == (False, "NORMAL")
 
 
 def test_execution_state_never_raises_on_garbage():
     cal = NewsCalendar(fetcher=lambda u, t: [{"bad": "row"}],
                        clock=lambda: _utc(2026, 10, 15, 12, 0))
     st = cal.execution_state()
-    assert st.paused is False and st.size_mult == 1.0
+    assert st.paused is False and st.regime == "NORMAL"
 
 
 # ------------------------------------------------------- runner wiring

@@ -105,16 +105,14 @@ def _golden():
         d1_ema=1, w1_ema=1, mn1_ema=1,
         d1_structure=1, w1_structure=1, mn1_structure=1,
         alignment_level=1.5, alignment_label="Golden_Swing",
-        golden_swing=True, conflict=False, structure_confirms=True,
-        size_multiplier=1.5)
+        golden_swing=True, conflict=False, structure_confirms=True)
 
 
 def _conflict():
     return MacroTrendResult(
         d1_ema=1, w1_ema=-1, mn1_ema=1,
         alignment_level=1.0, alignment_label="D1_Only",
-        golden_swing=False, conflict=True, structure_confirms=False,
-        size_multiplier=0.5)
+        golden_swing=False, conflict=True, structure_confirms=False)
 
 
 def _ready_runner(tmp_path, **cfg_kw):
@@ -201,46 +199,29 @@ def test_alignment_refresh_only_journals_on_change(tmp_path):
 
 
 # --------------------------------------------------------------- sizing
-def test_alignment_sizing_multiplier(tmp_path):
+def test_alignment_sizing_is_gone(tmp_path):
+    # Survey finding 1.7: alignment never sizes an order.  The
+    # dead _apply_alignment_multiplier / _apply_size_multiplier
+    # helpers and the golden_swing_sizing_enabled knob are gone;
+    # a Golden Swing sizes exactly like a neutral alignment.
     runner = _ready_runner(tmp_path)
-    spec = gold_spec()
-    runner._alignment = _golden()
-    assert runner._apply_alignment_multiplier(0.10, spec, "x") == \
-        pytest.approx(0.15)
-    runner._alignment = _conflict()
-    assert runner._apply_alignment_multiplier(0.10, spec, "x") == \
-        pytest.approx(0.05)
-    runner._alignment = MacroTrendResult()  # neutral 1.0x
-    assert runner._apply_alignment_multiplier(0.10, spec, "x") == \
-        pytest.approx(0.10)
+    assert not hasattr(runner, "_apply_alignment_multiplier")
+    assert not hasattr(runner, "_apply_size_multiplier")
+    assert not hasattr(runner.cfg, "golden_swing_sizing_enabled")
 
 
-def test_alignment_sizing_floors_to_step(tmp_path):
-    runner = _ready_runner(tmp_path)
-    spec = gold_spec()
-    runner._alignment = _golden()
-    # 0.07 x 1.5 = 0.105 -> floor to step 0.01 -> 0.10, never up.
-    assert runner._apply_alignment_multiplier(0.07, spec, "x") == \
-        pytest.approx(0.10)
-
-
-def test_alignment_sizing_disabled_is_noop(tmp_path):
-    runner = _ready_runner(tmp_path,
-                           golden_swing_sizing_enabled=False)
-    runner._alignment = _golden()
-    assert runner._apply_alignment_multiplier(0.10, gold_spec(),
-                                              "x") == pytest.approx(0.10)
-
-
-def test_dynamic_lots_are_alignment_multiplied(tmp_path):
-    # PREMISE CORRECTION (owner ruling 2026-10-23): the original
-    # test pinned "fixed lots are never multiplied" — the
-    # fixed_lots override is REVOKED.  On the sole dynamic path
-    # the alignment multiplier DOES apply to the risk-sized
-    # base lots (floored to the broker step, never up).
+def test_dynamic_lots_are_not_alignment_multiplied(tmp_path):
+    # Survey finding 1.7 (reverses the old premise): on the sole
+    # dynamic path the alignment multiplier does NOT apply to the
+    # risk-sized base lots — a Golden Swing sizes exactly like a
+    # neutral alignment, at the doctrine size.  The market-open
+    # check is pinned (as in test_step17_revalidation): the
+    # order path reads the wall clock, so these tests would fail
+    # on a weekend otherwise.
     plain_dir = tmp_path / "plain"
     plain_dir.mkdir()
     plain = _ready_runner(plain_dir)          # neutral alignment
+    plain._market_open = lambda: (True, "open")
     stats: dict = {"executed": 0}
     plain._place_live_order(_pb(), _sig(), stats)
     assert len(plain.executor.orders) == 1
@@ -249,12 +230,22 @@ def test_dynamic_lots_are_alignment_multiplied(tmp_path):
     golden_dir = tmp_path / "golden"
     golden_dir.mkdir()
     golden = _ready_runner(golden_dir)
-    golden._alignment = _golden()           # Golden Swing 1.5x
+    golden._market_open = lambda: (True, "open")
+    golden._alignment = _golden()           # Golden Swing
     stats2: dict = {"executed": 0}
     golden._place_live_order(_pb(), _sig(), stats2)
     assert len(golden.executor.orders) == 1
-    assert golden.executor.orders[0]["volume"] == \
-        pytest.approx(base * 1.5)
+    assert golden.executor.orders[0]["volume"] == pytest.approx(base)
+
+    conflict_dir = tmp_path / "conflict"
+    conflict_dir.mkdir()
+    conflict = _ready_runner(conflict_dir)
+    conflict._market_open = lambda: (True, "open")
+    conflict._alignment = _conflict()       # D1/W1 conflict
+    stats3: dict = {"executed": 0}
+    conflict._place_live_order(_pb(), _sig(), stats3)
+    assert len(conflict.executor.orders) == 1
+    assert conflict.executor.orders[0]["volume"] == pytest.approx(base)
 
 
 # -------------------------------------------------------------- confirm

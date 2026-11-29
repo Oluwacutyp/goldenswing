@@ -331,13 +331,14 @@ def apply_tier_to_management(plan: dict, tier: str, *,
                              direction: int) -> dict:
     """Combine a confirm-ladder plan (clean/late) with the
     entry zone's risk tier.  The most conservative of the two
-    ladders wins per TP; size = min(confirm, tier); time
-    stop / trail step = min; runner needs both to allow it.
-    Tiering never gates — it only adjusts."""
+    ladders wins per TP; time stop / trail step = min; runner
+    needs both to allow it.  Tiering never gates — it only
+    adjusts TARGETS and management: a TP beyond a real opposing
+    level is unreachable by definition, so the tier pulls the
+    ladder in front of the barrier.  It never sizes an order
+    (the tier size_mult is gone, survey finding 1.7)."""
     spec = tier_spec(tier)
     out = dict(plan)
-    out["size_mult"] = min(float(plan.get("size_mult", 1.0)),
-                           float(spec["size_mult"]))
     r = abs(entry_price - stop)
     if r > 0 and direction in (1, -1):
         for i, key in enumerate(("tp1_r", "tp2_r", "tp3_r")):

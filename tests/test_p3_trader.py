@@ -48,9 +48,9 @@ def _bedrock(structure="clean_trend", direction="up",
         label=lambda: f"{direction}/{structure}/{volatility}")
 
 
-def _session(name="london", dead=False, scalar=1.0):
-    return posture_mod.SessionPosture(
-        name=name, dead=dead, size_scalar=scalar, note="test")
+def _session(name="london", dead=False):
+    return posture_mod.SessionPosture(name=name, dead=dead,
+                                      note="test")
 
 
 def _day(day_type=dc.DAY_TREND, adr_pct=40.0):
@@ -85,12 +85,13 @@ def test_posture_matrix_every_scenario_defined():
                         session=_session(), ladder=ladder)
     assert p.name == "coil" and p.resting_interest_live
     assert "continuation" in p.shelved and "scalp" in p.shelved
-    # Choppy: reduced posture, not a veto.
+    # Choppy: reduced posture, not a veto.  Survey finding 1.7:
+    # the posture no longer carries a size scalar at all.
     p = compose_posture(bedrock=_bedrock(structure="choppy",
                                          direction="flat"),
                         day=_day(dc.DAY_DEVELOPING),
                         session=_session(), ladder=ladder)
-    assert p.name == "choppy_range" and p.size_scalar == 0.5
+    assert p.name == "choppy_range" and not hasattr(p, "size_scalar")
     assert not p.block_entries
     # Spike volatility: stand aside WITH the reason.
     p = compose_posture(bedrock=_bedrock(volatility="spike"),
@@ -296,12 +297,14 @@ def test_session_posture_rollover_needs_spread_proof():
     assert not session_posture(tue, spread_ratio=None).dead
 
 
-def test_session_posture_scalars():
-    # Wednesday 05:00 UTC = 00:00 ET (asia).
+def test_session_posture_names_sessions():
+    # Wednesday 05:00 UTC = 00:00 ET (asia).  Survey finding
+    # 1.7: the session posture names the session — it no longer
+    # carries a size scalar.
     asia = session_posture(datetime(2026, 1, 7, 5, 0,
                                     tzinfo=timezone.utc),
                            spread_ratio=1.0)
-    assert asia.name == "asia" and asia.size_scalar == 0.85
+    assert asia.name == "asia" and not hasattr(asia, "size_scalar")
 
 
 def test_ny_checkpoint_accept_and_reject():

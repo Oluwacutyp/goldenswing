@@ -69,7 +69,6 @@ def family_of(playbook_name: str, regime_scope: str = "") -> str:
 class SessionPosture:
     name: str            # asia | london | ny | ny_pm | lunch |
     #                      rollover | off
-    size_scalar: float = 1.0
     dead: bool = False   # dead window: no NEW base entries
     note: str = ""
 
@@ -100,15 +99,14 @@ def session_posture(now, *, spread_ratio: float | None = None
     wide = spread_ratio is not None and spread_ratio >= 2.0
     if 17.0 <= et < 18.0:
         return SessionPosture(
-            "rollover", size_scalar=0.0, dead=bool(wide),
+            "rollover", dead=bool(wide),
             note=("rollover 17:00-18:00 ET"
                   + (" — spread blown (dead)" if wide
                      else " — spread normal, tradeable")))
     if sess == "asia":
         return SessionPosture(
-            "asia", size_scalar=0.85,
-            note="asia build: range under construction; "
-                 "expansion entries de-rated")
+            "asia",
+            note="asia build: range under construction")
     if sess == "london":
         return SessionPosture("london", note="london expansion")
     if sess == "overlap":
@@ -116,18 +114,18 @@ def session_posture(now, *, spread_ratio: float | None = None
     if sess == "newyork":
         if 12.0 <= et < 13.5:
             return SessionPosture(
-                "lunch", size_scalar=0.6, dead=bool(wide),
+                "lunch", dead=bool(wide),
                 note=("NY lunch"
                       + (" — spread confirms dead" if wide
-                         else " — low energy, de-rated")))
+                         else " — low energy")))
         if et >= 13.5:
             return SessionPosture(
-                "ny_pm", size_scalar=0.85,
+                "ny_pm",
                 note="NY afternoon: targets = session levels / "
                      "prior value, not open space")
         return SessionPosture("ny", note="NY session")
-    return SessionPosture("off", size_scalar=0.7,
-                          note="off hours: thin book, de-rated")
+    return SessionPosture("off",
+                          note="off hours: thin book")
 
 
 # ------------------------------------------------------------ loss ladder
@@ -173,7 +171,6 @@ def loss_ladder(consecutive_losses: int, *,
 class Posture:
     name: str
     reason: str
-    size_scalar: float = 1.0
     layer_ceiling_cap: int | None = None
     block_entries: bool = False       # spike / dead / cooldown
     resting_interest_live: bool = True
@@ -203,7 +200,6 @@ class Posture:
 
     def journal(self) -> dict:
         return {"posture": self.name, "reason": self.reason,
-                "size_scalar": self.size_scalar,
                 "philosophy": self.target_philosophy,
                 "shelved": dict(self.shelved),
                 "session": self.session.name if self.session
@@ -329,18 +325,18 @@ def compose_posture(*, bedrock, day: "dc.DayContext | None",
             shelved={"continuation": "coil: expansion entries "
                                      "shelved until the spring",
                      "scalp": "coil: scalps shelved — no fuel"},
-            layer_ceiling_cap=1, size_scalar=0.75,
+            layer_ceiling_cap=1,
             target_philosophy="range", **base)
     if struct == "choppy":
         return Posture(
             "choppy_range",
-            "bedrock reads choppy overlap: range-edge posture "
-            "at reduced size; continuation and scalp families "
-            "shelved (they bleed in chop)",
+            "bedrock reads choppy overlap: range-edge posture; "
+            "continuation and scalp families shelved (they bleed "
+            "in chop)",
             shelved={"continuation": "choppy: trend entries "
                                      "shelved",
                      "scalp": "choppy: scalps shelved"},
-            size_scalar=0.5, target_philosophy="range", **base)
+            target_philosophy="range", **base)
     if dtype == dc.DAY_TREND or (
             struct == "clean_trend" and dtype != dc.DAY_RANGE):
         return Posture(

@@ -147,7 +147,9 @@ def test_live_setup_range_armed_on_flat():
     assert setup["bias_d1"] == 0
     assert len(setup["edges"]) == 2
     assert live_setup_reason(stack) == "armed_range"
-    assert setup["size_mult"] == 0.5
+    # Survey finding 1.7: a range setup arms on structure, not
+    # at half size — the size_mult key is gone.
+    assert "size_mult" not in setup
 
 
 def test_live_setup_hold_when_no_defined_range():
@@ -388,7 +390,9 @@ def test_evaluate_hierarchy_range_verdict():
     verdict = evaluate_hierarchy(
         {"D1": _flat_d1(), "H4": h4, "H1": h1, "M15": m15, "M5": m5})
     assert verdict["regime"] == "range"
-    assert verdict["size_mult"] == 0.5
+    # Survey finding 1.7: the range verdict carries no size_mult
+    # any more — the regime never sizes an order.
+    assert "size_mult" not in verdict
     assert verdict["range"] is not None
     assert verdict["legs"]["h1_trigger"]["passed"] is True
 

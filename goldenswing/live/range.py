@@ -16,9 +16,9 @@ candle"):
   and is enforced on the ``regime_scope`` each playbook declares.
 - Range trades use the SAME gates as trend trades: score >= 60,
   confluence, manipulation filter, cost gate, margin/shield.  Nothing
-  is loosened — the playbook set changes, not the bar.  Range size is
-  0.5x (choppy regime = smaller), applied at order placement via the
-  verdict's ``size_mult``.
+  is loosened — the playbook set changes, not the bar.  Range trades
+  size at the doctrine size like every other trade (the old range
+  0.5x is gone, survey finding 1.7).
 
 Range edges come from CONFIRMED H4 swings (same ``find_swings`` /
 ``swing_n`` as the trend POI zones), so a range edge is the same
@@ -41,7 +41,6 @@ MAX_OUTSIDE_CLOSES = 2   # H1 closes outside the band (last 60) before
 #                          the range is declared broken / expanding
 LOOKBACK_H1 = 120        # H1 bars scanned for touches (~5 days)
 COMPRESS_ATR_RATIO = 0.75  # recent ATR < this x longer ATR = compressed
-RANGE_SIZE_MULT = 0.5    # range trades are half size (choppy regime)
 
 
 @dataclass(frozen=True)
@@ -466,7 +465,6 @@ def range_setup(range_def: RangeDef, *, bias_h4: int = 0,
     clock resolves the touched edge (``resolve_range_touch``) into
     a per-edge direction/zone before arming the pending.  ``zone``
     is None for the same reason; ``edges`` carries both bands.
-    ``size_mult`` is ``RANGE_SIZE_MULT`` (0.5x).
     """
     atr = float(atr_h1 if atr_h1 is not None else range_def.atr)
     return {
@@ -477,7 +475,7 @@ def range_setup(range_def: RangeDef, *, bias_h4: int = 0,
         "buf": float(buf if buf is not None else 0.5 * atr),
         "h4_highs": list(h4_highs or []),
         "h4_lows": list(h4_lows or []),
-        "swing_n": int(swing_n), "size_mult": RANGE_SIZE_MULT,
+        "swing_n": int(swing_n),
     }
 
 
@@ -617,13 +615,6 @@ class BoundaryTracker:
 
     # ---------------------------------------------------------- queries
     @property
-    def size_mult(self) -> float:
-        """Range 0.5x; breakout 0.5x until the retest holds, then 1.0x."""
-        if self.regime == "range":
-            return RANGE_SIZE_MULT
-        return 1.0 if self.retest_held else 0.5
-
-    @property
     def breakout_pending(self) -> bool:
         return any(
             self.edge[s]["state"] in ("beyond1", "beyond2_no_bos")
@@ -643,7 +634,6 @@ class BoundaryTracker:
             "breakout_direction": self.breakout_direction,
             "breakout_edge": self.breakout_edge,
             "breakout_id": self.breakout_id,
-            "size_mult": self.size_mult,
             "retest_held": self.retest_held,
             "retest_remaining_m15": int(self.retest_remaining),
             "lock_remaining_h1": int(self.lock_remaining),

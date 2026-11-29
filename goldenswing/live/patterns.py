@@ -797,7 +797,6 @@ def news_pause(calendar, now) -> dict:
     try:
         ex = calendar.execution_state(now)
         return {"paused": bool(ex.paused), "regime": ex.regime,
-                "size_mult": float(ex.size_mult),
                 "detail": f"news {ex.regime}, paused={ex.paused}"}
     except Exception as exc:
         return {"paused": False, "detail": f"news check failed: {exc}"}

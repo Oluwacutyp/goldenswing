@@ -35,15 +35,14 @@ from .multitf import evaluate_bias
 EMA_PERIOD = 200
 
 #: Alignment ladder, exactly the owner's: D1-only 1.0x, D1+W1 1.25x,
-#: D1+W1+MN1 (Golden Swing) 1.5x.
+#: Alignment levels: D1 only 1.0x, D1+W1 1.25x,
+#: D1+W1+MN1 (Golden Swing) 1.5x.  These are LADDER levels for
+#: the alignment READ (describe / ceremony / gate legs) — they
+#: never size an order (the size multiplier is gone, survey
+#: finding 1.7).
 ALIGN_D1_ONLY = 1.0
 ALIGN_D1_W1 = 1.25
 ALIGN_GOLDEN_SWING = 1.5
-
-#: Size multipliers: Golden Swing 1.5x, D1/W1 conflict 0.5x, else 1.0x.
-SIZE_GOLDEN_SWING = 1.5
-SIZE_CONFLICT = 0.5
-SIZE_NEUTRAL = 1.0
 
 MACRO_TFS = ("D1", "W1", "MN1")
 
@@ -63,7 +62,6 @@ class MacroTrendResult:
     golden_swing: bool = False
     conflict: bool = False
     structure_confirms: bool = False
-    size_multiplier: float = SIZE_NEUTRAL
 
     def describe(self) -> str:
         """One line for /status + journal, e.g. ``D1 +1 / W1 +1 / MN1 +1
@@ -131,12 +129,6 @@ def compute_macrotrend(frames: dict | None) -> MacroTrendResult:
         level, label, golden = (ALIGN_D1_W1, "D1_W1", False)
     else:
         level, label, golden = (ALIGN_D1_ONLY, "D1_Only", False)
-    if golden:
-        mult = SIZE_GOLDEN_SWING
-    elif conflict:
-        mult = SIZE_CONFLICT
-    else:
-        mult = SIZE_NEUTRAL
     confirms = (d1 != 0 and w1 != 0 and mn1 != 0
                 and d1_s == d1 and w1_s == w1 and mn1_s == mn1)
     return MacroTrendResult(
@@ -144,4 +136,4 @@ def compute_macrotrend(frames: dict | None) -> MacroTrendResult:
         d1_structure=d1_s, w1_structure=w1_s, mn1_structure=mn1_s,
         alignment_level=level, alignment_label=label,
         golden_swing=golden, conflict=conflict,
-        structure_confirms=confirms, size_multiplier=mult)
+        structure_confirms=confirms)

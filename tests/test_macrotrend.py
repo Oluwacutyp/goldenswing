@@ -65,7 +65,10 @@ def test_golden_swing_all_agree():
     assert r.golden_swing is True
     assert r.alignment_level == 1.5
     assert r.alignment_label == "Golden_Swing"
-    assert r.size_multiplier == 1.5
+    # Survey finding 1.7: the alignment ladder level (1.5x) is a
+    # READ, not a size multiplier — the size_multiplier field is
+    # gone.
+    assert not hasattr(r, "size_multiplier")
     assert r.conflict is False
     assert (r.d1_ema, r.w1_ema, r.mn1_ema) == (1, 1, 1)
 
@@ -74,7 +77,6 @@ def test_golden_swing_all_agree_bearish():
     r = compute_macrotrend({"D1": _falling(), "W1": _falling(),
                             "MN1": _falling()})
     assert r.golden_swing is True
-    assert r.size_multiplier == 1.5
     assert (r.d1_ema, r.w1_ema, r.mn1_ema) == (-1, -1, -1)
 
 
@@ -84,15 +86,15 @@ def test_d1_w1_only_ladder():
     assert r.golden_swing is False
     assert r.alignment_level == 1.25
     assert r.alignment_label == "D1_W1"
-    assert r.size_multiplier == 1.0
 
 
-def test_conflict_halves_size():
+def test_conflict_flags_without_sizing():
+    # Survey finding 1.7: a D1/W1 conflict flags, it no longer
+    # halves the size (the old 0.5x is gone).
     r = compute_macrotrend({"D1": _rising(), "W1": _falling(),
                             "MN1": _rising()})
     assert r.conflict is True
     assert r.golden_swing is False
-    assert r.size_multiplier == 0.5
 
 
 def test_missing_frame_is_not_golden():
@@ -101,7 +103,6 @@ def test_missing_frame_is_not_golden():
     assert r.alignment_level == 1.25  # MN1 neutral: D1/W1 rung
     r2 = compute_macrotrend({})
     assert r2.alignment_level == 1.0
-    assert r2.size_multiplier == 1.0
     assert r2.golden_swing is False
 
 

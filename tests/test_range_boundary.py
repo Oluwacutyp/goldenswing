@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from goldenswing.confluence import (
     ConfluenceConfig, ConfluenceEngine)
@@ -128,11 +127,14 @@ def test_single_close_beyond_does_not_switch():
 
 
 def test_successful_breakout_switches_regime_then_retest():
-    """2 closes beyond + M15 BOS -> BREAKOUT_TREND 0.5x; a retest
-    that holds -> 1.0x.  The retest is an ENTRY-CLOCK event
-    (rework 2026-11-27): the M15 bar touches the broken edge band
-    and closes breakout-way.  The H1 bar in the same update is far
-    above the band, so only the M15 bar can hold it."""
+    """2 closes beyond + M15 BOS -> BREAKOUT_TREND; a retest
+    that holds -> retest_held.  The retest is an ENTRY-CLOCK
+    event (rework 2026-11-27): the M15 bar touches the broken
+    edge band and closes breakout-way.  The H1 bar in the same
+    update is far above the band, so only the M15 bar can hold
+    it.  Survey finding 1.7: the breakout no longer sizes at
+    0.5x until the retest holds — the size_mult is gone; the
+    regime and retest state are unchanged."""
     tr = BoundaryTracker(_range())
     events = tr.update(_h1_breakout_bars(), _m15_bos_up())
     assert _events(events, "breakout_confirmed")
@@ -141,7 +143,7 @@ def test_successful_breakout_switches_regime_then_retest():
     assert tr.breakout_edge == "high"
     assert tr.lock_remaining == 4
     assert tr.retest_remaining == 16
-    assert tr.size_mult == pytest.approx(0.5)
+    assert not hasattr(tr, "size_mult")
     # Retest on M15: touches the broken edge band, closes breakout
     # way.  The H1 bar added here is far above the band (no touch),
     # so the M15 bar is the only retest detector.
@@ -154,7 +156,6 @@ def test_successful_breakout_switches_regime_then_retest():
     events2 = tr.update(h1b, m15b)
     assert _events(events2, "retest_held")
     assert tr.retest_held
-    assert tr.size_mult == pytest.approx(1.0)
 
 
 def test_h1_close_alone_does_not_hold_retest():
@@ -173,14 +174,17 @@ def test_h1_close_alone_does_not_hold_retest():
     events2 = tr.update(h1b, _frame(_bars(4, close=4230.0)))
     assert not _events(events2, "retest_held")
     assert not tr.retest_held
-    assert tr.size_mult == pytest.approx(0.5)
+    # Survey finding 1.7: no size_mult any more — the breakout
+    # sizes at the doctrine size whether or not the retest held.
+    assert not hasattr(tr, "size_mult")
 
 
-def test_no_retest_in_16_m15_bars_stays_half_size():
+def test_no_retest_in_16_m15_bars_stays_breakout_trend():
     """Breakout stands on 2nd close + BOS alone when no retest
-    arrives in 16 M15 bars — still 0.5x until a later retest.
-    The window is counted on the entry clock (rework 2026-11-27):
-    16 M15 bars, the same wall time as the old 4 H1 bars."""
+    arrives in 16 M15 bars.  The window is counted on the entry
+    clock (rework 2026-11-27): 16 M15 bars, the same wall time as
+    the old 4 H1 bars.  Survey finding 1.7: the regime stands at
+    the doctrine size — there is no 0.5x any more."""
     tr = BoundaryTracker(_range())
     tr.update(_h1_breakout_bars(), _m15_bos_up())
     assert tr.regime == "breakout_trend"
@@ -195,7 +199,7 @@ def test_no_retest_in_16_m15_bars_stays_half_size():
     assert _events(events, "retest_missed")
     assert tr.regime == "breakout_trend"
     assert not tr.retest_held
-    assert tr.size_mult == pytest.approx(0.5)
+    assert not hasattr(tr, "size_mult")
 
 
 def test_buffer_close_does_not_switch():

@@ -95,8 +95,8 @@ from ..reader.session_timeframes import compose as _compose_session
 from .multitf import (SWING, TimeframeConfig, atr14, detect_bos_msch_choch,
                       evaluate as _mtf_evaluate, evaluate_bias, find_swings,
                       poi_for_direction, zones_by_side)
-from .range import (RANGE_SIZE_MULT, RangeDef, detect_range,
-                    range_setup, resolve_range_touch)
+from .range import (RangeDef, detect_range, range_setup,
+                    resolve_range_touch)
 
 #: The full timeframe stack, slowest -> fastest.
 STACK_TFS: tuple[str, ...] = ("D1", "H4", "H1", "M15", "M30", "M5")
@@ -269,14 +269,13 @@ def _range_verdict(verdict: dict, legs: dict,
     entry-TF structure event confirms toward the range mid on the
     bars composing the trigger H1 bar.  On pass: direction is the
     toward-mid direction of the touched edge, stop sits beyond the
-    edge extreme + buffer, target is the range mid, ``size_mult``
-    is ``RANGE_SIZE_MULT`` (0.5x).  On edge-touch failure the
-    verdict is blocked at ``h1_trigger`` (``range_no_edge_touch``);
-    on confirmation failure it is blocked at ``entry``.
+    edge extreme + buffer, target is the range mid.  On edge-touch
+    failure the verdict is blocked at ``h1_trigger``
+    (``range_no_edge_touch``); on confirmation failure it is
+    blocked at ``entry``.
     """
     verdict["regime"] = "range"
     verdict["range"] = range_def.to_dict()
-    verdict["size_mult"] = RANGE_SIZE_MULT
     # Boundary-gate fields: the closed-bar path has no tracker, so
     # no sweep is ever confirmed here and no edge is ever cooling —
     # the sweep gate honestly blocks sweep signals on this path
@@ -395,9 +394,9 @@ def evaluate_hierarchy(stack: TimeframeStack | dict,
         "bias_d1": 0, "bias_h4": 0, "h4_context": "", "direction": 0,
         # Regime: "trend" (D1 bias != 0), "range" (D1 flat + defined
         # range), "hold" (D1 flat + no defined range).  "range"
-        # carries the RangeDef dict; "size_mult" is 0.5 for range
-        # trades, 1.0 otherwise (applied at order placement).
-        "regime": "trend", "range": None, "size_mult": 1.0,
+        # carries the RangeDef dict.  The regime never sizes an
+        # order (survey finding 1.7).
+        "regime": "trend", "range": None,
         "zone": None, "trigger": None, "entry": None, "stop": None,
         "target": None, "risk": None, "session": None,
         "amd_phase": amd_phase or "unknown",

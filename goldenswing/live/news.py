@@ -46,15 +46,10 @@ FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 #: Pause window around each high-impact event (owner's window).
 NEWS_BEFORE_MIN = 15
 NEWS_AFTER_MIN = 45
-#: Cooldown after a window ends: size blends back to 1.0 over this.
-NEWS_COOLDOWN_MIN = 90
 #: Cache TTL for a successful calendar fetch.
 NEWS_CACHE_TTL_SEC = 86400
 #: Titles that make an event EXTREME (owner's extreme_news_titles).
 EXTREME_TITLES = ("NFP", "CPI", "FOMC", "Rate Decision", "Core CPI")
-#: Size multiplier per news regime (owner's news_regime_params).
-NEWS_SIZE_MULT = {"NORMAL": 1.0, "HIGH_VOL_NEWS": 0.5,
-                  "EXTREME_NEWS": 0.4}
 
 
 @dataclass(frozen=True)
@@ -67,7 +62,6 @@ class NewsEvent:
 @dataclass(frozen=True)
 class NewsExecution:
     paused: bool
-    size_mult: float
     regime: str  # NORMAL | HIGH_VOL_NEWS | EXTREME_NEWS
     event_title: str | None = None
 
@@ -145,38 +139,27 @@ class NewsCalendar:
 
     def execution_state(
             self, now: datetime | None = None) -> NewsExecution:
-        """Pause + size multiplier for a new entry at ``now``."""
+        """Pause state for a new entry at ``now``.
+
+        The pause is a GATE — news never sizes an order (the
+        news size_mult and its cooldown blend are gone, survey
+        finding 1.7).  Inside a high-impact window the answer is
+        paused; outside it, open.
+        """
         now = now or self._clock()
         in_window: NewsEvent | None = None
-        last_end: datetime | None = None
-        last_regime = "NORMAL"
         for ev in self.events(now):
             start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
             end = ev.time + timedelta(minutes=NEWS_AFTER_MIN)
             if start <= now <= end:
                 in_window = ev
                 break
-            if end <= now and (last_end is None or end > last_end):
-                last_end = end
-                last_regime = ("EXTREME_NEWS" if _is_extreme(ev.title)
-                               else "HIGH_VOL_NEWS")
         if in_window is not None:
             regime = ("EXTREME_NEWS" if _is_extreme(in_window.title)
                       else "HIGH_VOL_NEWS")
-            return NewsExecution(paused=True,
-                                 size_mult=NEWS_SIZE_MULT[regime],
-                                 regime=regime,
+            return NewsExecution(paused=True, regime=regime,
                                  event_title=in_window.title)
-        if last_end is not None:
-            mins = (now - last_end).total_seconds() / 60.0
-            if 0 <= mins <= NEWS_COOLDOWN_MIN:
-                alpha = max(0.0, min(1.0, 1.0 - mins / NEWS_COOLDOWN_MIN))
-                mult = (1.0 * (1.0 - alpha)
-                        + NEWS_SIZE_MULT[last_regime] * alpha)
-                return NewsExecution(paused=False, size_mult=mult,
-                                     regime="NORMAL")
-        return NewsExecution(paused=False, size_mult=1.0,
-                             regime="NORMAL")
+        return NewsExecution(paused=False, regime="NORMAL")
 
     # ------------------------------------------------- P3 doctrine (S5)
     #: Minutes after a red print's window closes during which the

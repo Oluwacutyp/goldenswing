@@ -110,7 +110,10 @@ def test_translator_long_uses_bottom_edge_for_buf():
     assert out["h4_lows"] == [1985.0]
     assert out["regime"] == "trend"
     assert out["bias_d1"] == 1
-    assert out["size_mult"] == pytest.approx(1.0)
+    # Survey finding 1.7: the translator carries no size_mult any
+    # more — the regime never sizes an order (the input dict may
+    # still carry one; it is dropped, not passed through).
+    assert "size_mult" not in out
     assert out["entry_clock"] == "M15"
     assert "arm" not in out  # no continuation arm on a store setup
 
@@ -134,7 +137,9 @@ def test_translator_short_uses_top_edge_and_measured_bias():
     assert out["bias_h4"] == 1
     assert out["h4_context"] == "pullback"
     assert out["regime"] == "range"  # the setup's own regime wins
-    assert out["size_mult"] == pytest.approx(0.5)
+    # Survey finding 1.7: the translator carries no size_mult any
+    # more — the input's 0.5x is dropped, not passed through.
+    assert "size_mult" not in out
     assert out["entry_clock"] == "H1"
 
 

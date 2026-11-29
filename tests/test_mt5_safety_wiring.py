@@ -325,8 +325,7 @@ def test_margin_shield_blocks_golden_swing_below_40pct(tmp_path):
     _stack(runner)
     runner._alignment = MacroTrendResult(
         d1_ema=1, w1_ema=1, mn1_ema=1, alignment_level=1.5,
-        alignment_label="Golden_Swing", golden_swing=True,
-        size_multiplier=1.5)
+        alignment_label="Golden_Swing", golden_swing=True)
     _place(runner)
     assert runner.executor.orders == []
     assert runner.blocked_stats()["legs"].get("margin_shield", 0) == 1

@@ -125,8 +125,7 @@ from ..live.management_profiles import (
     tp_ladder as _tp_ladder)
 from ..live.news import preprint_action as _preprint_action
 from ..live.smt import detect_smt as _detect_smt
-from ..live.opposing import risk_tier as _zone_risk_tier, \
-    tier_spec as _tier_spec
+from ..live.opposing import risk_tier as _zone_risk_tier
 from ..live.sizing import RiskPool, size_for_risk
 from ..forecast.mt5 import MT5Forecaster
 from ..live.urgency import urgency_score
@@ -156,7 +155,7 @@ from ..live.hierarchy import (LEG_ORDER, TimeframeStack, TF_MINUTES,
                               resolve_setup_for_touch, zones_by_side)
 from ..live.exit import partial_r, realized_r
 from ..live.multitf import atr14
-from ..live.range import RANGE_SIZE_MULT, BoundaryTracker, RangeDef
+from ..live.range import BoundaryTracker, RangeDef
 from ..live.regime_state import (RegimeState, load_regime_state,
                                  save_regime_state)
 from ..live.zones import (TF_ORDER as _TF_ORDER, ZoneCache,
@@ -677,14 +676,14 @@ class MT5RunnerConfig:
     margin_buffer_pct: float = 5.0
     margin_shield_pct: float = 40.0
     # Alignment is a SIZING + CONFIRMATION layer, never a hierarchy
-    # gate leg.  Sizing: Golden Swing (D1/W1/MN1 agree) multiplies
-    # base-order size by 1.5; D1/W1 conflict multiplies by 0.5.
+    # gate leg.  Alignment never sizes an order (survey finding
+    # 1.7): the old Golden Swing 1.5x / conflict 0.5x size
+    # multiplier is gone.
     # Confirmation: a Golden Swing base order WAITS for the owner's
     # Confirm tap (REJECT cancels; timeout fires or cancels per
     # golden_swing_confirm_timeout_action).  Layers are NOT gated
     # (they scale via the layer risk budget).  Config-file / env
     # only — deliberately NOT /set-editable.
-    golden_swing_sizing_enabled: bool = True
     golden_swing_confirm_enabled: bool = True
     golden_swing_confirm_timeout_sec: float = 300.0
     # Timeout action for an unanswered Golden Swing confirm:
@@ -858,8 +857,6 @@ class MT5RunnerConfig:
                 os.environ.get("GS_MT5_POLL_INTERVAL", "30.0")),
             pending_expiry_bars=int(
                 os.environ.get("GS_MT5_PENDING_EXPIRY_BARS", "4")),
-            golden_swing_sizing_enabled=os.environ.get(
-                "GS_GOLDEN_SWING_SIZING", "1") != "0",
             golden_swing_confirm_enabled=os.environ.get(
                 "GS_GOLDEN_SWING_CONFIRM", "1") != "0",
             golden_swing_confirm_timeout_sec=float(os.environ.get(
@@ -1322,9 +1319,8 @@ def _store_setup_as_hierarchy(setup, live_setup) -> dict:
     live verdict (:meth:`MT5Runner._live_verdict`) both read the
     hierarchy setup shape — ``zone`` / ``direction`` / ``buf`` /
     ``h4_highs`` / ``h4_lows`` for the trigger, ``bias_h4`` /
-    ``h4_context`` / ``regime`` / ``bias_d1`` / ``size_mult`` /
-    ``range`` for the verdict.  A store setup carries its own
-    geometry (entry zone, invalidation, direction, entry clock);
+    ``h4_context`` / ``regime`` / ``bias_d1`` / ``range`` for the
+    verdict.  A store setup carries its own geometry (entry zone,
     the H4 context comes from the runner's MEASURED live setup —
     never assumed equal to the setup's direction (the
     ``_live_verdict`` comment at the bias read) — with the
@@ -1360,7 +1356,6 @@ def _store_setup_as_hierarchy(setup, live_setup) -> dict:
         "h4_lows": [float(p) for p in (live.get("h4_lows") or [])],
         "regime": str(regime),
         "bias_d1": int(live.get("bias_d1", direction)),
-        "size_mult": float(live.get("size_mult", 1.0) or 1.0),
         "range": live.get("range"),
         "entry_clock": str(setup.trigger_tf or "H1"),
     }
@@ -8728,9 +8723,6 @@ class MT5Runner:
             bedrock=self._bedrock, day=self._day_ctx, session=sess,
             ladder=ladder, news_block=news_block,
             checkpoint=self._ny_checkpoint)
-        if not post.block_entries:
-            post.size_scalar = float(post.size_scalar) \
-                * float(sess.size_scalar)
         return post
 
     def _tick_datetime(self):
@@ -9722,7 +9714,6 @@ class MT5Runner:
             "atr_h1": float(rng.atr),
             "buf": float(0.5 * rng.atr),
             "h4_highs": [], "h4_lows": [], "swing_n": 3,
-            "size_mult": float(tracker.size_mult),
         }
 
     def _persist_regime_state(
@@ -10153,11 +10144,10 @@ class MT5Runner:
             edge = setup["zone"]
             snap = self._boundary_snapshot or {}
             lock = snap.get("lock_remaining_h1", 0)
-            size = float(setup.get("size_mult", 0.5) or 0.5)
             retest = "held" if snap.get("retest_held") else "pending"
             line = (f"setup: ARMED BREAKOUT_TREND {direction} · "
                     f"broke {edge['side']} edge {edge['level']:.1f} "
-                    f"(retest {retest}, size {size:.1f}x, "
+                    f"(retest {retest}, "
                     f"lock {lock} more H1 bars)")
             last = self._last_tick or {}
             mid = last.get("mid")
@@ -11967,16 +11957,18 @@ class MT5Runner:
         detail = None
         if self._sizing_mode() == "risk":
             # Same formula as the base-order risk path (equity x
-            # k x C x traffic tier), C held at x1.0 — no honest
-            # confidence field exists at order time; the old
-            # score band is REMOVED (owner ruling 2026-10-24).
+            # k x C), C held at x1.0 — no honest confidence field
+            # exists at order time; the old score band is REMOVED
+            # (owner ruling 2026-10-24).  The traffic tier no
+            # longer sizes the order (survey finding 1.7); the
+            # tier is still journaled as the zone's grade.
             # Below-minimum floors to the broker minimum with
             # min_override flagged (see size_for_risk).
-            _tier, tier_mult, _ceil = self._traffic(zone_d)
+            _tier, _ceil = self._traffic(zone_d)
             _k = float(self.cfg.risk_pct)
             _confidence_mult = 1.0  # unresolved — see base path
             risk_money = float(acct.get("equity", 0.0)) \
-                * _k * _confidence_mult * tier_mult
+                * _k * _confidence_mult
             _stop_dist = abs(entry - stop0)
             result = size_for_risk(
                 risk_money, _stop_dist, spec)
@@ -12001,7 +11993,7 @@ class MT5Runner:
                       "confidence_mult": _confidence_mult,
                       "scalars": {
                           "traffic_tier": _tier,
-                          "traffic_mult": float(tier_mult)},
+                          "traffic_mult": 1.0},
                       "spec": {
                           "symbol": self.cfg.symbol,
                           "tick_size": float(spec.tick_size),
@@ -14181,10 +14173,11 @@ class MT5Runner:
         # Regime rides on the verdict: "trend" (default), "range"
         # (D1 flat + defined range), and the range def itself.
         # Range verdicts carry bias_d1 == 0 (the D1 bias really is
-        # flat) and size_mult 0.5 (choppy regime = half size).
+        # flat).  The regime never sizes an order (survey finding
+        # 1.7): the old size_mult 0.5 (choppy regime = half size)
+        # is gone.
         regime = str(setup.get("regime", "trend"))
         bias_d1 = int(setup.get("bias_d1", direction))
-        size_mult = float(setup.get("size_mult", 1.0) or 1.0)
         state = states[t] if 0 <= t < len(states) else None
         feats = getattr(state, "features", None) \
             if state is not None else None
@@ -14233,7 +14226,6 @@ class MT5Runner:
             "bias_d1": bias_d1, "bias_h4": bias_h4,
             "h4_context": h4_context,
             "regime": regime, "range": setup.get("range"),
-            "size_mult": size_mult,
             # Trade-style marker (hierarchy F2): the arming
             # setup's arm rides the verdict so the per-style
             # floor in _run_one_playbook routes a continuation
@@ -14740,31 +14732,27 @@ class MT5Runner:
             disp_min_atr=float(th["disp_min_atr"]),
             volume_spike_min=float(th["volume_spike_min"]))
 
-    def _traffic(self, zone_d: dict | None) -> tuple[str, float, int]:
-        """Traffic-light scalar (spec §4.4): (tier, size_mult,
-        layer_ceiling) from the armed zone's corrected grade.
-        Trims size/layers/TPs — never vetoes.  No zone grade ->
-        no trim (the scalar prices a barrier; without one there
-        is nothing to price)."""
+    def _traffic(self, zone_d: dict | None) -> tuple[str, int]:
+        """Traffic-light read (spec §4.4): (tier, layer_ceiling)
+        from the armed zone's corrected grade.  The tier caps
+        layers and trims TPs — never vetoes, and never sizes an
+        order (the size_mult is gone, survey finding 1.7).  No
+        zone grade -> YELLOW with an open ceiling."""
         if not zone_d:
-            tier, mult, ceiling = "YELLOW", 1.0, 99
+            tier, ceiling = "YELLOW", 99
         else:
             tier = _zone_risk_tier(zone_d)
-            spec = _tier_spec(tier)
             ceiling = {"GREEN": 3, "YELLOW": 2, "RED": 1}.get(
                 tier, 2)
-            mult = float(spec.get("size_mult", 0.75))
         # S11 loss ladder: >= 2 consecutive losses caps the
-        # traffic light at YELLOW (size + layer ceiling follow
-        # the tier down).  A cap only ever trims — never vetoes.
+        # traffic light at YELLOW (layer ceiling follows the
+        # tier down).  A cap only ever trims — never vetoes.
         ladder = self._posture.ladder if self._posture else None
         if ladder is not None and ladder.traffic_cap == "YELLOW" \
                 and tier == "GREEN":
             tier = "YELLOW"
-            mult = min(mult, float(_tier_spec("YELLOW").get(
-                "size_mult", 0.75)))
             ceiling = min(ceiling, 2)
-        return tier, mult, ceiling
+        return tier, ceiling
 
     def _register_position_ctx(self, ticket: int, *,
                                alert_id: str, entry: float,
@@ -16672,11 +16660,11 @@ class MT5Runner:
                 f"held position (no flip)")
             return
         layers = self.tick_manager.layers(ticket)
-        # Traffic-light scalar trims the layer CEILING (§4.4) —
+        # Traffic-light tier trims the layer CEILING (§4.4) —
         # it never vetoes the position itself.  P3 adds the
         # posture cap (coil: 1) and the S11 loss-ladder delta
         # (>= 2 consecutive losses: ceiling -1) to the same min.
-        _tier, _smult, ceiling = self._traffic(zone_d)
+        _tier, ceiling = self._traffic(zone_d)
         max_layers = min(int(self.cfg.layer_max_layers), ceiling)
         post = self._posture
         if post is not None:
@@ -17244,50 +17232,6 @@ class MT5Runner:
             return "rejected — no order placed"
         return "cancelled — nothing changed"
 
-    def _apply_alignment_multiplier(self, lots: float, spec,
-                                    pb_name: str) -> float:
-        """MacroTrend size multiplier on a base-order size.
-
-        Golden Swing -> 1.5x, D1/W1 conflict -> 0.5x, else 1.0x
-        (no-op).  Re-steps DOWN to the broker volume step (never
-        rounds up), floors at the broker minimum, caps at the
-        maximum.  No-op when sizing is disabled or the multiplier
-        is 1.0 — the common path is untouched.
-        """
-    def _apply_size_multiplier(self, lots: float, spec,
-                               mult: float, note: str) -> float:
-        """Multiply a base-order size, re-stepping DOWN to the broker
-        volume step (never rounds up), floored at the broker minimum,
-        capped at the maximum.  No-op at 1.0x."""
-        if mult == 1.0:
-            return lots
-        step = spec.volume_step if spec.volume_step > 0 \
-            else spec.volume_min
-        scaled = math.floor(lots * mult / step + 1e-9) * step
-        scaled = round(min(max(scaled, spec.volume_min),
-                           spec.volume_max), 10)
-        self.journal.log_note(
-            f"mt5: sizing {note}: {lots:.2f} lots x {mult:g} -> "
-            f"{scaled:.2f} lots")
-        return scaled
-
-    def _apply_alignment_multiplier(self, lots: float, spec,
-                                    pb_name: str) -> float:
-        """MacroTrend size multiplier on a base-order size.
-
-        Golden Swing -> 1.5x, D1/W1 conflict -> 0.5x, else 1.0x
-        (no-op).  No-op when sizing is disabled or the multiplier
-        is 1.0 — the common path is untouched.
-        """
-        if not self.cfg.golden_swing_sizing_enabled:
-            return lots
-        mult = float(self._alignment.size_multiplier)
-        if mult == 1.0:
-            return lots
-        return self._apply_size_multiplier(
-            lots, spec, mult,
-            f"alignment {pb_name} ({self._alignment.alignment_label})")
-
     # ------------------------------------------- Golden Swing confirm
     # A Golden Swing base order WAITS for the owner's Confirm tap.
     # Unlike the owner's bot (order fired first, tap changed
@@ -17316,7 +17260,7 @@ class MT5Runner:
             f"🎯 GOLDEN SWING {pb.name} "
             f"{'+' if sig.direction > 0 else '-'}1\n"
             f"entry~{sig.entry_ref:.1f} stop~{sig.invalidation:.1f} "
-            f"score={sig.score:.0f} size x{self._alignment.size_multiplier:g}\n"
+            f"score={sig.score:.0f}\n"
             f"Tap Confirm to place, Reject to cancel. "
             f"Timeout {timeout:.0f}s → {action}."
             + (f"\n\n{build_reasoning(pb.name, sig, verdict, alignment_label=getattr(self._alignment, 'alignment_label', None))}"),
@@ -17856,7 +17800,8 @@ class MT5Runner:
         # high-impact window.  Layers are management of a held
         # position, never paused.  Confirm-fired orders re-check
         # here (the wait may have crossed into a window).
-        news_mult = 1.0
+        # The pause is a GATE — news never sizes an order (the
+        # news size_mult is gone, survey finding 1.7).
         if not is_layer and self.cfg.news_pause_enabled:
             state = self.news.execution_state()
             if state.paused:
@@ -17865,17 +17810,14 @@ class MT5Runner:
                     f"mt5: order refused {pb.name}: news pause "
                     f"({state.regime} {state.event_title})")
                 return
-            news_mult = state.size_mult
             # S5 post-print REACTION state (P3): for ~30 min after
             # an EXTREME print the desk trades the REACTION, not
             # the clock — an entry needs the first post-print
             # structure (displacement / structure shift in the
-            # funding report).  Once structure prints, the size
-            # blend keys off IT (full mult), not the cooldown
-            # clock.  A fade AT a graded level off the spike's
-            # termination is the sanctioned exception shape — it
-            # still needs its displacement leg, which the fade's
-            # own funding carries when real.
+            # funding report).  A fade AT a graded level off the
+            # spike's termination is the sanctioned exception
+            # shape — it still needs its displacement leg, which
+            # the fade's own funding carries when real.
             _reaction = self.news.reaction_state(
                 self._tick_datetime())
             if _reaction is not None:
@@ -17892,12 +17834,10 @@ class MT5Runner:
                         "the desk trades the reaction, it does "
                         "not front-run it")
                     return
-                news_mult = 1.0
                 self.journal.log_note(
                     f"mt5: post-print reaction entry {pb.name}: "
                     f"structure printed after {_reaction.title} "
-                    "— size blend keys off the structure, not "
-                    "the clock (S5)")
+                    "(S5)")
         # Entry gates (base orders only): caps / cooldown /
         # fingerprint dedup.  Layers are management of a held
         # position, never gated.  The fingerprint is recorded only
@@ -17979,41 +17919,32 @@ class MT5Runner:
             lots = float(layer_lots)
         elif self._sizing_mode() == "risk":
             # ---- A13 risk sizing (Decimal, quantized once) ------
-            # Risk money = equity x k x C x S, where k is the
-            # sizing coefficient (cfg.risk_pct — a proposed
+            # Risk money = equity x k x C x session, where k is
+            # the sizing coefficient (cfg.risk_pct — a proposed
             # coefficient, NOT a refusal gate), C is the
-            # confidence multiplier, and S is the product of the
-            # kept non-gate scalars (traffic tier, verdict
-            # size_mult, news, posture, alignment, session),
-            # each applied to the RISK so lot quantization
-            # happens exactly once, in Decimal.
+            # confidence multiplier, and session is the OWNER's
+            # session multiplier (entry_gates) — the only scalar
+            # on the risk.  The five invented multipliers that
+            # used to stack here (traffic tier, verdict
+            # size_mult, news, posture, alignment) are GONE
+            # (survey finding 1.7): size is by risk, and
+            # session / regime / news are take-or-skip reasons,
+            # never silent deratings on a trade already judged
+            # worth taking.  Lot quantization happens exactly
+            # once, in Decimal.
             # C is held at x1.0: no honest confidence field
             # exists at order time (score.total is a ranking
             # total, not confidence — the old score band is
             # REMOVED, owner ruling 2026-10-24).  The confidence
             # definition is an open design task; until it lands,
             # the formula carries C as a hook, never a fake.
-            _tier, tier_mult, _ceil = self._traffic(zone_d)
-            _size_mult = float(
-                (verdict or {}).get("size_mult", 1.0) or 1.0)
-            _posture_mult = float(self._posture.size_scalar) \
-                if self._posture is not None else 1.0
-            _align_mult = float(self._alignment.size_multiplier) \
-                if self.cfg.golden_swing_sizing_enabled else 1.0
+            _tier, _ceil = self._traffic(zone_d)
             _session_mult = session_multiplier(
                 now_utc, self.cfg.session_multipliers)
             _k = float(self.cfg.risk_pct)
             _confidence_mult = 1.0  # unresolved — see above
             risk_money = float(acct["equity"]) \
-                * _k * _confidence_mult * tier_mult
-            risk_money *= _size_mult
-            risk_money *= float(news_mult)
-            # P3 posture scalar (S1/S3): the scenario's size
-            # expression — trend/rotation/choppy/session posture
-            # priced into the risk, never a gate.
-            risk_money *= _posture_mult
-            risk_money *= _align_mult
-            risk_money *= _session_mult
+                * _k * _confidence_mult * _session_mult
             _stop_dist = abs(float(sig.entry_ref) - stop0)
             result = size_for_risk(
                 risk_money, _stop_dist, spec)
@@ -18062,18 +17993,21 @@ class MT5Runner:
                 # the order was sized UP to the minimum.
                 "min_override": bool(result.min_override),
                 # Formula inputs, each journaled separately so
-                # the record reconstructs the size exactly.
+                # the record reconstructs the size exactly.  The
+                # retired legs (traffic, verdict size_mult, news,
+                # posture, alignment) are pinned at 1.0: they no
+                # longer reach sizing (survey finding 1.7).
                 "sizing_coefficient": _k,
                 "confidence_mult": _confidence_mult,
                 "scalars": {
                     "traffic_tier": _tier,
-                    "traffic_mult": float(tier_mult),
-                    "size_mult": _size_mult,
+                    "traffic_mult": 1.0,
+                    "size_mult": 1.0,
                     "size_mult_regime":
                         (verdict or {}).get("regime", "trend"),
-                    "news_mult": float(news_mult),
-                    "posture_mult": _posture_mult,
-                    "alignment_mult": _align_mult,
+                    "news_mult": 1.0,
+                    "posture_mult": 1.0,
+                    "alignment_mult": 1.0,
                     "session_mult": float(_session_mult)},
                 "spec": {
                     "symbol": self.cfg.symbol,
@@ -19618,7 +19552,6 @@ class MT5Runner:
             "dxy_corr": (self._dxy.state.corr
                          if self._dxy is not None
                          and self._dxy.state is not None else None),
-            "size_mult": float(setup.get("size_mult", 1.0) or 1.0),
         }
         score = self._score_for(
             direction=direction, verdict=verdict, price=entry,
@@ -20445,7 +20378,6 @@ class MT5Runner:
             "dxy_corr": (self._dxy.state.corr
                          if self._dxy is not None
                          and self._dxy.state is not None else None),
-            "size_mult": 1.0,
         }
         score = self._score_for(
             direction=direction, verdict=verdict, price=entry,

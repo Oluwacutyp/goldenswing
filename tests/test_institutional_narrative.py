@@ -1090,14 +1090,18 @@ class TestOpposingZones:
         assert risk_tier(green) == "GREEN"
         assert risk_tier(yellow) == "YELLOW"
         assert risk_tier(red) == "RED"
-        # Tier + confirm ladder: most conservative wins.
+        # Tier + confirm ladder: most conservative wins on the
+        # TARGETS.  Survey finding 1.7: the tier no longer sizes
+        # the plan (the old size_mult min is gone — the plan's
+        # own 1.0x stands); the TP trim stays (genuine barrier
+        # placement: TP2 pulled in front of the opposing level).
         p = plan_management(direction=1, entry_price=4208.0,
                             stop=4198.0)
         from dataclasses import asdict
         combined = apply_tier_to_management(
             asdict(p), "RED", entry_price=4208.0, stop=4198.0,
             direction=1)
-        assert combined["size_mult"] == pytest.approx(0.5)
+        assert combined["size_mult"] == pytest.approx(1.0)
         assert combined["tp2_r"] == pytest.approx(1.5)
 
     def test_tp_never_runs_into_opposing(self):
