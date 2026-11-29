@@ -600,6 +600,14 @@ class HotScalpResearchEngine:
         self._previous_mid: float | None = None
         self._forming_minute: pd.Timestamp | None = None
         self._forming_ohlc: dict[str, float] = {}
+        # Setups currently deferred for a wide spread (survey
+        # finding 1.3): one deferral event per episode, so the
+        # journal records the deferral without flooding with one
+        # event per tick.  An entry is cleared when the setup
+        # promotes, expires, invalidates, or is otherwise
+        # terminated — a re-armed setup with the same stable id
+        # must not inherit a stale episode.
+        self._spread_deferred: set[str] = set()
 
     def _update_live_m1(self, now: pd.Timestamp, mid: float) -> None:
         minute = now.floor("min")
@@ -742,6 +750,7 @@ class HotScalpResearchEngine:
                                     _new_expires.isoformat()})
                             continue
                     if self.store.terminate(sid, "expired", "setup TTL elapsed", now_ts):
+                        self._spread_deferred.discard(sid)
                         events.append({"event": "setup_expired", "setup_id": sid,
                                        "reason_code": "setup.expired"})
                     continue
@@ -755,6 +764,7 @@ class HotScalpResearchEngine:
                     if self.store.terminate(sid, "invalidated",
                                             "closed M1 candle breached structural invalidation",
                                             now_ts):
+                        self._spread_deferred.discard(sid)
                         events.append({"event": "setup_invalidated",
                                        "setup_id": sid,
                                        "reason_code": "setup.invalidated_close"})
@@ -806,14 +816,26 @@ class HotScalpResearchEngine:
                 if not math.isfinite(spread) or spread < 0:
                     continue
                 if spread > self.cfg.max_spread_atr_m1 * atr1:
-                    if self.store.terminate(sid, "blocked",
-                                            "spread exceeds Hot Scalp cost envelope",
-                                            now_ts):
+                    # Spread is a momentary execution condition,
+                    # not a reason to delete the level (survey
+                    # finding 1.3): the setup stays touched and
+                    # retries on later ticks while it is still
+                    # alive and valid.  The owner's friction
+                    # invariant at the order boundary remains the
+                    # only spread refusal — it refuses the ORDER,
+                    # never the setup.  One deferral event per
+                    # episode, carrying the spread that deferred
+                    # it, so the journal stays honest without
+                    # flooding one event per tick.
+                    if sid not in self._spread_deferred:
+                        self._spread_deferred.add(sid)
                         events.append({"event": "candidate_blocked",
                                        "setup_id": sid,
                                        "reason_code": "costs.spread_too_wide",
-                                       "spread": spread, "atr_m1": atr1})
+                                       "spread": spread, "atr_m1": atr1,
+                                       "deferred": True})
                     continue
+                self._spread_deferred.discard(sid)
 
                 target_plan: dict | None = None
                 legacy_geometry: dict | None = None
@@ -882,6 +904,7 @@ class HotScalpResearchEngine:
                                 sid, "blocked",
                                 "no opposing structural target beyond entry",
                                 now_ts):
+                            self._spread_deferred.discard(sid)
                             events.append({
                                 "event": "candidate_blocked",
                                 "setup_id": sid,
@@ -914,6 +937,7 @@ class HotScalpResearchEngine:
                                 sid, "blocked",
                                 "net reward/risk below Hot Scalp geometry requirement",
                                 now_ts):
+                            self._spread_deferred.discard(sid)
                             events.append(_ev)
                         continue
                     targets = _prices
@@ -931,6 +955,7 @@ class HotScalpResearchEngine:
                         if self.store.terminate(sid, "blocked",
                                                 "no opposing structural target beyond entry",
                                                 now_ts):
+                            self._spread_deferred.discard(sid)
                             events.append({"event": "candidate_blocked",
                                            "setup_id": sid,
                                            "reason_code": "geometry.no_target"})
@@ -943,6 +968,7 @@ class HotScalpResearchEngine:
                         if self.store.terminate(sid, "blocked",
                                                 "net reward/risk below Hot Scalp geometry requirement",
                                                 now_ts):
+                            self._spread_deferred.discard(sid)
                             events.append({"event": "candidate_blocked",
                                            "setup_id": sid,
                                            "reason_code": "geometry.net_rr_below_min",
