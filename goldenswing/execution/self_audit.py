@@ -83,10 +83,13 @@ WEAK_MAX_GROUPS = 2
 
 #: The measured reads the code rung's verdict counts
 #: (execution/judgment.py DecisionStructure.reads) — the
-#: evidence vector a new judgment record carries.
+#: evidence vector a new judgment record carries.  (Rebuild
+#: 2026-11-28: the "asymmetry" read was dropped as a vote —
+#: no score threshold exists in any organ, so the score rides
+#: the record as evidence, never a read — and is gone from
+#: this set; a new record that carried it would be stale.)
 KNOWN_READS = frozenset({"displacement", "acceptance",
-                         "follow_through", "htf_bias",
-                         "asymmetry"})
+                         "follow_through", "htf_bias"})
 
 #: The retired formula core's correlation groups — the
 #: evidence vector a PRE-REWORK journal record carries

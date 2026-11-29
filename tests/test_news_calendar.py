@@ -158,7 +158,7 @@ def test_news_pause_blocks_base_order_not_layer(tmp_path):
     # Neutral alignment + a market that will not refuse: stub the
     # guards the order path consults.
     runner._market_open = lambda: (True, "open")
-    runner._check_risk_guards = lambda *a: True
+    runner._check_risk_guards = lambda *a, **k: True
     runner._check_margin = lambda *a: True
     runner._alignment = SimpleNamespace(size_multiplier=1.0,
                                         alignment_label="D1_Only")
@@ -188,7 +188,7 @@ def test_news_pause_blocks_base_order_not_layer(tmp_path):
     runner2 = MT5Runner(cfg2, feed=FakeFeed(), executor=FakeExecutor(),
                         news_calendar=cal)
     runner2._market_open = lambda: (True, "open")
-    runner2._check_risk_guards = lambda *a: True
+    runner2._check_risk_guards = lambda *a, **k: True
     runner2._check_margin = lambda *a: True
     runner2._alignment = SimpleNamespace(size_multiplier=1.0,
                                         alignment_label="D1_Only")

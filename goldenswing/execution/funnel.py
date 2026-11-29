@@ -187,8 +187,13 @@ def decision_bucket(decision: dict | None) -> str:
     Every candidate ever emitted lands in exactly one bucket, so
     a census reconciles by construction:
     ``candidates == ordered + refused + ineligible + no_order
-    + unresolved`` — and a nonzero ``unresolved`` is itself a
-    reported defect, never a silent gap.
+    + unresolved + shelf`` — and a nonzero ``unresolved`` is itself
+    a reported defect, never a silent gap.
+
+    Rebuild 2026-11-28: the SHELF — a registered setup awaiting
+    its trigger (path.setup_registered) or a PullbackWatch park
+    (path.pullback_watch) — is a waiting state, not a rejection:
+    it must never read as 'ineligible' again.
     """
     dec = decision or {}
     ores = dec.get("order_result")
@@ -197,6 +202,10 @@ def decision_bucket(decision: dict | None) -> str:
     if dec.get("result") == "refused" \
             or ores in TERMINAL_ORDER_REFUSALS:
         return "refused"
+    if dec.get("result") in ("registered", "watch") \
+            or dec.get("reason_code") in (
+                "path.setup_registered", "path.pullback_watch"):
+        return "shelf"
     if dec.get("execution_eligible") is False:
         return "ineligible"
     if ores == "layer_no_order":
@@ -671,7 +680,7 @@ def summarize_evaluations(records: list[dict],
             "terminal_by_code": {}, "qualified": 0,
             "reached_execution": 0, "orders": {},
             "terminal": {"ordered": 0, "refused": 0, "ineligible": 0,
-                         "no_order": 0, "unresolved": 0}})
+                         "no_order": 0, "unresolved": 0, "shelf": 0}})
         slot["evaluations"] += 1
         clock = str(r.get("evaluation_clock") or "?")
         slot["by_clock"][clock] = slot["by_clock"].get(clock, 0) + 1
@@ -727,7 +736,7 @@ def summarize_evaluations(records: list[dict],
     totals = {"candidates": 0, "qualified": 0,
               "terminal": {"ordered": 0, "refused": 0,
                            "ineligible": 0, "no_order": 0,
-                           "unresolved": 0},
+                           "unresolved": 0, "shelf": 0},
               "terminal_by_code": {}}
     for slot in by_playbook.values():
         totals["candidates"] += slot["candidates"]

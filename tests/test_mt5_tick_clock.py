@@ -944,6 +944,26 @@ def test_runner_full_live_path_places_order(tmp_path):
          "spread": [30, 30, 30]},
         index=_h1.index[-3:])
     runner._stack.frames["H1"] = pd.concat([_h1.iloc[:-3], _leg])
+    # Rebuild 2026-11-28: the judgment reads the ENTRY-CLOCK bars
+    # (M15 here — shift -2 puts the forming bar in the killzone),
+    # so the M15 frame must carry the long's structure too: the
+    # last closes rise through the 2001.8 entry (displacement up,
+    # acceptance above the entry, follow-through held).  The H1 leg
+    # alone no longer suffices — the M15 closes sat below the entry
+    # (displacement + acceptance SHORT), so the reads split 2-2 and
+    # the take that used to rest on the asymmetry vote became a
+    # tie, which abstains (a tie is a conflict; a take needs at
+    # least 2 measured reads).
+    _m15 = runner._stack.frames["M15"]
+    _m15_leg = pd.DataFrame(
+        {"open": [2001.5, 2002.0, 2003.0],
+         "high": [2002.5, 2003.0, 2004.0],
+         "low": [2001.0, 2001.5, 2002.5],
+         "close": [2002.0, 2002.5, 2003.5],
+         "volume": [100, 100, 100], "real_volume": [0, 0, 0],
+         "spread": [30, 30, 30]},
+        index=_m15.index[-3:])
+    runner._stack.frames["M15"] = pd.concat([_m15.iloc[:-3], _m15_leg])
     stats: dict = {"ticks": 0, "bars": 0, "signals": 0, "executed": 0,
                    "shadow": 0, "gated": 0, "hierarchy_blocked": 0,
                    "tick_actions": 0, "reconciled_closed": 0,

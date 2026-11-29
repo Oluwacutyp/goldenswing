@@ -741,28 +741,48 @@ def test_open_space_path_b_accepted_with_floor_applied(tmp_path):
     assert len(runner.executor.orders) == 1
 
 
-def test_open_space_path_b_combined_rule_binds(tmp_path):
+def test_open_space_path_b_combined_rule_is_evidence_not_a_veto(tmp_path):
     """Total 70 >= the 65 floor is NOT enough: Structure +
-    Efficiency 20 < 35 refuses (Path B's combined rule) — the
-    stretched-pivot continuation the desk will not chase."""
+    Efficiency 20 < 35 — Path B's combined rule.  Rebuild
+    2026-11-28: the floor no longer refuses.  The combined rule
+    rides the record as evidence (the row is still named), the
+    candidate proceeds to judgment — which takes 2-0 on this
+    frame (follow-through held + H1/H4 bias) — and an order
+    places.  What survives from the old pin is the ROUTING:
+    the record names INTRADAY_CONTINUATION."""
     runner = _runner(tmp_path, execute_playbooks=("fvg_midline",))
     h1 = _flat_h1()
     runner._stack = SimpleNamespace(frames={"H1": h1})
     runner._score_for = lambda **kw: _FakeScore(70.0, 10.0, 10.0)
     _drive_one(runner, _StubPB("fvg_midline", _sig()), h1)
     recs = _signal_records(runner)
-    assert recs and recs[-1]["decision"] == "below_floor"
-    assert "INTRADAY_CONTINUATION" in recs[-1]["reason"]
-    assert runner.executor.orders == []
+    assert [r["decision"] for r in recs] == ["accepted"]
+    assert len(runner.executor.orders) == 1
+    evals = [r for r in runner.journal.records()
+             if r.get("outcome") == "candidate_emitted"]
+    assert evals, "no funnel record for the candidate"
+    dec = evals[-1]["decision"]
+    assert dec.get("floor_result", {}).get("path") == \
+        "INTRADAY_CONTINUATION"
+    assert dec.get("reason_code") not in ("floor.total",
+                                           "floor.component")
+    assert any("asymmetry floor" in c
+               and "INTRADAY_CONTINUATION" in c
+               for c in evals[-1]["evidence"]["contradictory"])
 
 
-def test_counter_journey_refused_with_reason(tmp_path):
+def test_counter_journey_is_evidence_not_a_refusal(tmp_path):
+    """Long at 2000: a support 7 away BEHIND (the nearer draw),
+    the magnet 60 ahead.  No nested faster-TF zone at price.
+    Rebuild 2026-11-28: the journey geometry no longer refuses
+    — it rides the record as a contradictory note and the
+    candidate proceeds to judgment, which takes 2-0 on this
+    frame (follow-through held + H1/H4 bias), so an order
+    places.  The journey refusal is still NAMED on the record."""
     runner = _runner(tmp_path, execute_playbooks=("fvg_midline",))
     h1 = _flat_h1()
     runner._stack = SimpleNamespace(frames={"H1": h1})
     runner._score_for = lambda **kw: _FakeScore(70.0, 25.0, 15.0)
-    # Long at 2000: a support 7 away BEHIND (the nearer draw),
-    # the magnet 60 ahead.  No nested faster-TF zone at price.
     runner._zone_dicts = lambda: [
         {"level": 1993.0, "proximal": 1993.0, "tf": "H4",
          "tier": "MAJOR", "status": "active", "side": "support"},
@@ -771,9 +791,14 @@ def test_counter_journey_refused_with_reason(tmp_path):
          "side": "resistance"}]
     _drive_one(runner, _StubPB("fvg_midline", _sig()), h1)
     recs = _signal_records(runner)
-    assert recs and recs[-1]["decision"] == "gated"
-    assert recs[-1]["reason"].startswith("counter_journey")
-    assert runner.executor.orders == []
+    assert [r["decision"] for r in recs] == ["accepted"]
+    assert len(runner.executor.orders) == 1
+    evals = [r for r in runner.journal.records()
+             if r.get("outcome") == "candidate_emitted"]
+    assert evals, "no funnel record for the candidate"
+    assert evals[-1]["decision"].get("reason_code") != "gate.location"
+    assert any("counter_journey" in c
+               for c in evals[-1]["evidence"]["contradictory"])
 
 
 def test_counter_journey_allowed_at_nested_zone_with_room(tmp_path):

@@ -238,12 +238,13 @@ def test_terminal_refusal_promoted_and_reconciles(tmp_path):
                                     ["qm_m5"])
     term = summary["by_playbook"]["qm_m5"]["terminal"]
     assert term == {"ordered": 0, "refused": 1, "ineligible": 0,
-                    "no_order": 0, "unresolved": 0}
+                    "no_order": 0, "unresolved": 0, "shelf": 0}
     # /status census reconciles the same way.
     slot = runner._funnel_counts["qm_m5"]
     assert slot["candidates"] == (
         slot["ordered"] + slot["refused"] + slot["ineligible"]
-        + slot["no_order"] + slot["unresolved"]) == 1
+        + slot["no_order"] + slot["unresolved"]
+        + slot["shelf"]) == 1
     line = runner.funnel_line()
     assert "refused 1" in line and "ineligible 0" in line
 

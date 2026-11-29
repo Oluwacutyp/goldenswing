@@ -102,7 +102,15 @@ def test_trigger_candidate_carries_full_assessment_objects(
     assert dec["analytical_verdict"]["verdict"] == "qualified"
 
 
-def test_trigger_floor_refusal_scenarios_and_evidence(tmp_path):
+def test_trigger_below_floor_candidate_proceeds_with_floor_as_evidence(
+        tmp_path):
+    """Rebuild 2026-11-28: the floor is evidence, never a veto —
+    this candidate (total 70, Path-B structure+efficiency 20 < 35)
+    used to die refused/floor.component.  Now it proceeds to an
+    order, the floor rides the record (floor_result + a
+    contradictory note), and the assessment objects still render
+    in full — the burn-down #1 shape is unchanged, only the
+    terminal outcome moved with the funnel opening."""
     runner, h1 = _trigger_runner(
         tmp_path, _FakeScore(70.0, 10.0, 10.0))
     _drive_one(runner, _StubPB("fvg_midline", _sig()), h1)
@@ -110,10 +118,14 @@ def test_trigger_floor_refusal_scenarios_and_evidence(tmp_path):
             if r["outcome"] == "candidate_emitted"]
     assert recs
     rec = recs[-1]
-    assert rec["decision"]["result"] == "refused"
-    assert rec["reason_code"] in ("floor.total", "floor.component")
+    assert rec["decision"]["result"] == "accepted"
+    assert rec["decision"]["order_result"] == "placed_pending"
+    assert rec["reason_code"] not in ("floor.total", "floor.component")
+    assert rec["decision"]["floor_result"]["total"] == 70.0
+    con = rec["evidence"]["contradictory"]
+    assert any("asymmetry floor" in t for t in con)
     scen = rec["decision"]["competing_scenarios"]
-    assert scen[0]["status"].startswith("not taken — refused")
+    assert scen[0]["status"] == "selected"
     assert rec["assessment"]["evidence_items"]
     assert "Competing scenarios: not produced" not in \
         rec["assessment_text"]

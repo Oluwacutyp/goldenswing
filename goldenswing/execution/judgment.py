@@ -26,8 +26,9 @@ competing on the market's own measured evidence:
 - Competing scenarios: LONG and SHORT.  The evidence
   supports the scenario with more reads behind it.  A tie
   is a conflict; no reads is no evidence.  The support
-  comparison is the competition — not a threshold (no
-  minimum count, no ratio bar).  The 26 Nov case is the
+  comparison is the competition — not a ratio bar.  A take
+  needs at least 2 measured reads (a count floor, not a
+  threshold on any one read).  The 26 Nov case is the
   proof it must be support, not unanimity: the evidence
   supported LONG 3-to-2 and the verdict followed LONG.
 - Evidence evaluation: the decision follows the supported
@@ -202,7 +203,12 @@ class DecisionStructure:
     is +1 (favours LONG), -1 (favours SHORT) or 0 (no read).
     The verdict is the scenarios competing on them: the
     scenario with more reads behind it is the one the
-    evidence supports.  It never re-weighs them."""
+    evidence supports.  It never re-weighs them.  A take
+    needs at least 2 measured reads (a count floor on the
+    reads, not a threshold on any one read).  The Asymmetry
+    score and floor are recorded as evidence only, never a
+    vote; a leg retraced exactly to the entry level is a
+    pullback TO the level ("returned"), not a failure."""
     # Reaction reads from the entry-clock bars (when frames given).
     displacement: str = "absent"  # absent | none | weak | strong
     displacement_direction: int = 0
@@ -210,7 +216,7 @@ class DecisionStructure:
     acceptance: str = "absent"  # absent | forming | rejected | accepted
     acceptance_direction: int = 0
     acceptance_closes: int = 0
-    follow_through: str = "absent"  # absent | held | failed
+    follow_through: str = "absent"  # absent | held | failed | returned
     follow_through_direction: int = 0
     retracement_frac: float | None = None
     # Structure reads (from the funnel's measured evidence).
@@ -314,7 +320,8 @@ def _measure_reaction(frame, *, entry: float, stop: float,
     came back inside: the level held).  Follow-through:
     after the displacement leg's extreme, the retracement
     fraction — held at <= 50% retraced, failed beyond it
-    (the organ's rule)."""
+    (the organ's rule), returned when retraced exactly to
+    the entry (1.0)."""
     out = {"displacement": "none", "displacement_direction": 0,
            "displacement_atr": None, "acceptance": "rejected",
            "acceptance_direction": 0, "acceptance_closes": 0,
@@ -387,9 +394,20 @@ def _measure_reaction(frame, *, entry: float, stop: float,
     if leg > 0:
         retraced = abs(extreme - float(closes[-1])) / leg
         out["retracement_frac"] = round(retraced, 3)
-        out["follow_through_direction"] = move_dir
-        out["follow_through"] = ("held" if retraced <= 0.5
-                                 else "failed")
+        if out["retracement_frac"] == 1.0:
+            # Returned: the leg retraced EXACTLY to the entry
+            # level — a pullback TO the level, not a failure
+            # of it (the last close sits AT the entry).  It
+            # casts no vote either way: direction 0, and the
+            # reads builder appends no follow-through read.
+            out["follow_through"] = "returned"
+            out["follow_through_direction"] = 0
+        elif retraced <= 0.5:
+            out["follow_through"] = "held"
+            out["follow_through_direction"] = move_dir
+        else:
+            out["follow_through"] = "failed"
+            out["follow_through_direction"] = move_dir
     return out
 
 
@@ -554,6 +572,9 @@ def measure_decision_structure(*, candidate: dict,
                           -structure.follow_through_direction,
                           "leg retraced "
                           f"{structure.retracement_frac}"))
+    # "returned" casts no vote (see _measure_reaction): the
+    # leg retraced exactly to the entry level, so there is no
+    # follow-through read either way.
     # HTF bias: one read for the pair (D1 + H4 together —
     # correlated evidence counts once).
     if bias_d1 is not None or bias_h4 is not None:
@@ -564,16 +585,12 @@ def measure_decision_structure(*, candidate: dict,
         elif votes and all(v == -1 for v in votes):
             reads.append(("htf_bias", -1, "D1+H4 against"))
         # Split bias = no read (the timeframes disagree).
-    # Asymmetry: the score's edge over its floor, one read.
-    # The edge favours the candidate's direction when the
-    # score clears its floor, and against it when it does not.
-    if score_total is not None and floor is not None:
-        if score_total > floor:
-            reads.append(("asymmetry", direction or 0,
-                          f"score {score_total} over floor {floor}"))
-        elif score_total < floor:
-            reads.append(("asymmetry", -(direction or 0),
-                          f"score {score_total} under floor {floor}"))
+    # Asymmetry: the score and its floor stay on the record
+    # as evidence (asymmetry_total / asymmetry_floor, and the
+    # floor_result riding the verdict) — they are NEVER a
+    # vote.  No score threshold is invented here: any
+    # threshold picked would be an uncalibrated gate in
+    # disguise, and the score-over-floor read is dropped.
     structure.reads = reads
     return structure
 
@@ -591,8 +608,9 @@ def verdict_from_structure(structure: DecisionStructure,
     2. Competing scenarios: LONG and SHORT.  The evidence
        supports the scenario with more reads behind it.  A
        tie is a conflict; no reads is no evidence.  The
-       support comparison IS the competition — not a
-       threshold (no minimum count, no ratio bar).  The 26
+       support comparison IS the competition — not a ratio
+       bar.  A take needs at least 2 measured reads (a count
+       floor, not a threshold on any one read).  The 26
        Nov case is the proof it must be support, not
        unanimity: the evidence supported LONG 3-to-2 and the
        verdict followed LONG.
@@ -752,6 +770,17 @@ def verdict_from_structure(structure: DecisionStructure,
             f"read confirms it ({reads_text}) — "
             f"displacement / acceptance / follow-"
             f"through have not shown the move")
+    # Minimum evidence: a take needs at least 2 measured
+    # reads.  A single read — however strong — is too thin
+    # to take a trade on.  This sits after the
+    # fights-direction and no-reaction abstains, so those
+    # keep their own reasons.
+    if present < 2:
+        return _block(
+            "abstain", CATEGORY_REGIME,
+            f"too little evidence: {present} read measured "
+            f"({reads_text}) — a take needs at least 2 "
+            f"measured reads")
     # The supported scenario is the candidate's and the
     # reaction has answered: take.
     payoff_text = (f"payoff {expected_r}R to the first "

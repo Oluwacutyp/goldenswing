@@ -556,6 +556,44 @@ class ConfluenceEngine:
             return False, f"cost_gate: {reason}"
         return True, ""
 
+    def hard_line_findings(self, pb: Playbook, signal,
+                           ctx: EngineContext,
+                           spread_px: float | None = None
+                           ) -> list[dict]:
+        """The four hard-line checks as FINDINGS, not a veto.
+
+        Rebuild 2026-11-28: on the arrival path the hard lines
+        (session scope, required-context tripwire, hunting-ground
+        exclusions, broker-cost gate) are evidence, never gates —
+        the score becomes a judgment input and only the owner's
+        risk rules gate.  This runs ALL FOUR checks without
+        short-circuiting (hard_line_check stops at the first
+        failure and returns only a reason string) and returns one
+        finding per check: ``{"check": name, "ok": bool,
+        "reason": str}`` — the caller attaches the failing ones
+        to the candidate's evidence and proceeds.  hard_line_check
+        itself is unchanged (the native routes still gate on it).
+        """
+        findings: list[dict] = []
+        ok, reason = self._session_allowed(pb, signal.index, ctx)
+        findings.append({"check": "session_scope", "ok": ok,
+                         "reason": reason})
+        ok, reason = pb.check_live_signal(signal, ctx)
+        findings.append({
+            "check": "required_context", "ok": ok,
+            "reason": (f"required-context tripwire: {reason}"
+                       if not ok else "")})
+        ok, reason = self._check_hunting_ground_signal(pb, signal, ctx)
+        findings.append({"check": "hunting_ground", "ok": ok,
+                         "reason": reason})
+        ok, reason = cost_gate_ok(
+            signal, getattr(signal, "entry_ref", None),
+            self.cfg, playbook=pb.name, spread_px=spread_px)
+        findings.append({
+            "check": "cost_gate", "ok": ok,
+            "reason": (f"cost_gate: {reason}" if not ok else "")})
+        return findings
+
     def hard_line_check(self, pb: Playbook, signal,
                         ctx: EngineContext,
                         spread_px: float | None = None

@@ -222,10 +222,14 @@ def test_pair_resolves_across_windows_and_rerun_adds_nothing():
 def test_weak_setup_names_the_groups_that_never_voted():
     st = new_state()
     weak = _shadow(reads=("htf_bias",))
+    # Rebuild 2026-11-28: the "asymmetry" read was dropped as a
+    # vote (no score threshold exists in any organ), so the full
+    # vector is the three measured reads + htf_bias — a record
+    # carrying the retired name is ignored by the audit.
     strong = _shadow(
         ts="2026-11-03T01:00:00Z",
-        reads=("displacement", "acceptance", "htf_bias",
-               "asymmetry"))
+        reads=("displacement", "acceptance", "follow_through",
+               "htf_bias"))
     not_an_attempt = _shadow(
         ts="2026-11-03T02:00:00Z", order_result=None,
         gate_reason_code="floor.total",
@@ -237,7 +241,7 @@ def test_weak_setup_names_the_groups_that_never_voted():
     assert cat["found"] == 1
     item = cat["items"][0]
     assert item["engaged_groups"] == ["htf_bias"]
-    assert "asymmetry" in item["absent_groups"]
+    assert "follow_through" in item["absent_groups"]
     assert "displacement" in item["absent_groups"]
     fb = route_feedback(st)["qm_m5"]
     assert fb["attempts"] == 2 and fb["weak_setup_rate"] == 0.5
@@ -396,7 +400,7 @@ def test_none_found_is_a_measured_zero():
     st = new_state()
     quiet = _evaluation(outcome="no_setup", decision=None)
     strong = _shadow(reads=("displacement", "acceptance",
-                             "htf_bias", "asymmetry"))
+                             "follow_through", "htf_bias"))
     rec = audit_cycle(state=st, records=[quiet, strong], bars=[],
                       now=_now("2026-11-03T06:00:00Z"))
     for cat in self_audit.CATEGORIES:

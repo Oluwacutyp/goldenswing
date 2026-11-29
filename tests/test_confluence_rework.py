@@ -419,10 +419,19 @@ def _point3_frames():
     h4_closes = [4250.0 - 3.4 * i for i in range(40)]
     h4 = _frame(h4_closes, freq="4h", spread=4.0)
     # H1: sharp impulsive approach, then lingering inside the band
-    # 4098-4122 (small bodies, closes holding).
+    # 4098-4122 (small bodies, closes holding).  Rebuild
+    # 2026-11-28: the last three closes RISE through the 4114
+    # entry (fvg_midline triggers on H1, so the judgment reads
+    # the H1 bars; the old lingering closes [4113, 4114, 4115]
+    # gave displacement "none" — a single follow-through read,
+    # which the new minimum-evidence bar (a take needs at least
+    # 2 measured reads) abstains on.  The rising leg reads
+    # displacement up, acceptance above the entry, follow-through
+    # held: a genuine take, still inside the band (no close
+    # breaks a swing high).
     h1_closes = [4250.0 - 9.0 * i for i in range(15)]
     h1_closes += [4120.0, 4112.0, 4116.0, 4110.0, 4114.0, 4112.0,
-                  4115.0, 4113.0, 4114.0, 4115.0]
+                  4115.0, 4110.0, 4116.0, 4120.0]
     h1 = _frame(h1_closes, spread=1.2)
     h1["volume"] = 1000.0
     h1.iloc[-1, h1.columns.get_loc("volume")] = 1400.0
@@ -704,29 +713,52 @@ def test_continuation_signal_routes_to_intraday_continuation_floor(
     assert len(runner.executor.orders) == 1
 
 
-def test_continuation_floor_has_teeth_structure_below_18(tmp_path):
+def test_continuation_floor_below_structure_minimum_is_evidence_not_a_veto(tmp_path):
     # (ii) Same arm, total ABOVE the continuation floor (70 >= 65)
-    # but structure 10 < 18: the row's structure minimum declines
-    # it, and the journaled reason names the row actually used.
-    runner, stats, recs = _drive_floor(
+    # but structure 10 < 18.  Rebuild 2026-11-28: the floor no
+    # longer vetoes — the row's structure minimum is weighed
+    # evidence, the candidate proceeds, and the H1 structure
+    # takes it to an order.  What survives from the old pin is
+    # the ROUTING: the record names the row actually used.
+    runner, _stats, recs = _drive_floor(
         tmp_path, verdict_extra={"arm": "continuation"},
         fake=_fake_asym(total=70.0, structure=10.0, efficiency=20.0,
                         pullback=10.0, location=15.0))
-    assert [r["decision"] for r in recs] == ["below_floor"]
-    assert "INTRADAY_CONTINUATION" in recs[0]["reason"]
-    assert stats.get("below_floor") == 1
-    assert runner.executor.orders == []
+    assert [r["decision"] for r in recs] == ["accepted"]
+    assert len(runner.executor.orders) == 1
+    evals = [r for r in runner.journal.records()
+             if r.get("outcome") == "candidate_emitted"]
+    assert evals, "no funnel record for the candidate"
+    dec = evals[-1]["decision"]
+    assert dec.get("floor_result", {}).get("path") == \
+        "INTRADAY_CONTINUATION"
+    assert dec.get("reason_code") not in ("floor.total",
+                                           "floor.component")
+    assert any("INTRADAY_CONTINUATION" in c
+               for c in evals[-1]["evidence"]["contradictory"])
 
 
-def test_zone_arrival_location_below_12_still_declines_zone_path(
+def test_zone_arrival_location_below_12_is_evidence_not_a_decline(
         tmp_path):
     # (iii) The SAME diagnosed score with NO continuation arm is a
     # zone-arrival signal: ZONE_PATH's Location >= 12 condition is
-    # unmoved — it declines, and the reason names ZONE_PATH.
-    runner, stats, recs = _drive_floor(
+    # unmoved — but rebuild 2026-11-28: it is weighed evidence
+    # now, not a decline.  The candidate proceeds, the H1
+    # structure takes it to an order, and the record still names
+    # ZONE_PATH (not INTRADAY_CONTINUATION) as the row used.
+    runner, _stats, recs = _drive_floor(
         tmp_path, verdict_extra={}, fake=_fake_asym(**_DIAGNOSED))
-    assert [r["decision"] for r in recs] == ["below_floor"]
-    assert "ZONE_PATH" in recs[0]["reason"]
-    assert "INTRADAY_CONTINUATION" not in recs[0]["reason"]
-    assert stats.get("below_floor") == 1
-    assert runner.executor.orders == []
+    assert [r["decision"] for r in recs] == ["accepted"]
+    assert len(runner.executor.orders) == 1
+    evals = [r for r in runner.journal.records()
+             if r.get("outcome") == "candidate_emitted"]
+    assert evals, "no funnel record for the candidate"
+    dec = evals[-1]["decision"]
+    assert dec.get("floor_result", {}).get("path") == "ZONE_PATH"
+    assert dec.get("reason_code") not in ("floor.total",
+                                           "floor.component")
+    assert any("ZONE_PATH" in c
+               for c in evals[-1]["evidence"]["contradictory"])
+    assert not any("INTRADAY_CONTINUATION" in c
+                   for c in evals[-1]["evidence"]["contradictory"]
+                   if "asymmetry floor" in c)

@@ -345,8 +345,17 @@ class RiskGuards:
 
     def check_new_trade(self, *, balance: float, open_risk_money: float,
                         new_risk_money: float, open_count: int,
-                        unstopped_positions: int = 0) -> GuardDecision:
-        """May one more trade, risking ``new_risk_money``, open now?"""
+                        unstopped_positions: int = 0,
+                        new_position: bool = True) -> GuardDecision:
+        """May one more trade, risking ``new_risk_money``, open now?
+
+        ``new_position`` is False for a LAYER (management of a held
+        position): a layer adds risk to an existing position, it
+        does not open a new one, so the max_positions leg does not
+        apply to it — the kill switch, balance, halt, unstopped
+        and exposure-cap legs still do.  (Rebuild 2026-11-28: the
+        structural one-position rule is gone; max_positions=3 here
+        is the cap that replaces it.)"""
         if self.kill_switch_active():
             return GuardDecision(
                 False, f"kill switch active ({self.kill_switch_path})")
@@ -360,7 +369,7 @@ class RiskGuards:
             return GuardDecision(
                 False, f"{unstopped_positions} open position(s) have NO stop — "
                        "exposure is unknowable, new risk refused")
-        if open_count >= self.cfg.max_positions:
+        if new_position and open_count >= self.cfg.max_positions:
             return GuardDecision(
                 False, f"max positions reached ({open_count}/{self.cfg.max_positions})")
         # max_total_risk_pct == 0 disables the exposure cap, matching

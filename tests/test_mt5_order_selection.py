@@ -489,17 +489,23 @@ def test_friday_close_boundary_just_past_refuses(tmp_path):
     assert stats.get("gate_friday", 0) == 1
 
 
-def test_no_second_pending_while_one_active(tmp_path):
+def test_second_pending_at_a_different_level_places(tmp_path):
+    """Rebuild 2026-11-28: the structural one-position rule is
+    GONE — a second pending at a different level places (the cap
+    is max_positions=3 in RiskGuards).  The entry is moved outside
+    the thesis-twin tolerance (0.25 x ATR = 2.5 here), so the
+    twin guard — same direction, same level — is not what
+    decides this; it stays the guard for a same-thesis duplicate."""
     runner = _runner(tmp_path)
     stats: dict = {}
     _place(runner, _sig(), _verdict(), stats, price=2030.0)
     assert len(runner._pending_orders) == 1
-    # Different levels -> a different fingerprint (dedup must NOT be
-    # what refuses this); the one-position rule refuses it.
-    _place(runner, _sig(index=30, entry_ref=2006.0, invalidation=1991.0),
+    # Different level (5.0 away, outside the 2.5 twin tolerance) ->
+    # a different setup: it places, not refused.
+    _place(runner, _sig(index=30, entry_ref=2010.0, invalidation=1991.0),
            _verdict(), stats, price=2030.0)
-    assert len(runner._pending_orders) == 1  # one-position rule
-    assert "already holding/pending" in _journal(tmp_path)
+    assert len(runner._pending_orders) == 2  # max_positions=3, not 1
+    assert "already holding/pending" not in _journal(tmp_path)
 
 
 def _tick(when, mid):

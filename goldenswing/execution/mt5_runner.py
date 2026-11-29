@@ -234,7 +234,6 @@ from .playbook_registry import (FLOOR_AUTHORITY as _FLOOR_AUTHORITY,
                                 _management_policy_for,
                                 management_policy_for_horizon as
                                 _management_policy_for_horizon,
-                                native_tf_of as _native_tf,
                                 order_route_for as _order_route_for,
                                 policy_params_for as
                                 _policy_params_for,
@@ -625,7 +624,12 @@ class MT5RunnerConfig:
     # be confused with terminal_path above, which is the MT5 exe.)
     terminal_host: str = "127.0.0.1"
     terminal_port: int = 8899
-    max_positions: int = 1
+    # Owner rule: at most 3 open positions.  The LIVE cap is
+    # RiskGuardsConfig.max_positions (goldenswing/execution/risk.py)
+    # — this field is not read by the runner (kept at 3 so the two
+    # can never disagree again; the old 1 here was dead config
+    # that contradicted the owner's rule).
+    max_positions: int = 3
     reconcile_every_ticks: int = 20
     # Telegram command polling: ON by default — this engine OWNS
     # getUpdates.  Pass poll_commands=False (CLI --no-poll-commands)
@@ -1167,7 +1171,18 @@ def _hot_scalp_order_targets(candidate: dict) -> list[float]:
     the touch, never an exhausted TP1 the plan already priced as
     spent.  Candidates without a plan keep the exact legacy
     selection: the staged tp1/tp2 pair, else the single target
-    reference.
+    reference.  A candidate with NO target at all hands the
+    shared order path an EMPTY ladder, never a 0.0 phantom
+    (rebuild follow-up to survey finding 1.5, shipped 59c9cef:
+    the sleeve defers a targetless setup, and a targetless
+    promotion must not mint a target the setup never had —
+    with the earned profit-lock live for hot_scalp, a 0.0 TP1
+    earns the lock on the first M5 close after the fill).
+    Every downstream step carries an empty ladder (order
+    placement takes no broker TP, the management plan carries
+    no target, the judgment reports no payoff, the profit-lock
+    feed is guarded on ``pos.targets``) — see
+    tests/test_rebuild_hot_scalp_targetless.py.
     """
     planned = candidate.get("planned_targets") or []
     targets = [float(p) for p in planned if p]
@@ -1178,7 +1193,8 @@ def _hot_scalp_order_targets(candidate: dict) -> list[float]:
         targets = [float(staged[k]) for k in ("tp1", "tp2")
                    if staged.get(k)]
     if not targets:
-        targets = [float(candidate.get("target_reference") or 0.0)]
+        ref = candidate.get("target_reference")
+        return [float(ref)] if ref else []
     return targets
 
 
@@ -1197,12 +1213,13 @@ class PendingOrderState:
     Step 4 (2026-10-27) route-aware fields: ``premise`` records
     WHICH setup the pending belongs to — "h1" for pendings under
     the H1 trigger premise (``_live_setup``) and "native" for
-    pendings placed by a native-clock route (qm_m5 / qm_d1), which
-    ``_live_setup`` never arms.  ``entry_clock`` is the playbook's
-    generation clock (registry ``native_tf``, "H1" fallback for
-    adopted / unknown playbooks); ``entry_placed_bar`` and
-    ``entry_expiry_bar`` are the placement / expiry pair counted
-    in ENTRY-CLOCK bars, so a native pending is governed on its
+    pendings placed by a non-H1-trigger route (a native-clock
+    route like qm_m5 / qm_d1, or an M15-trigger store playbook),
+    which ``_live_setup`` never arms.  ``entry_clock`` is the
+    playbook's TRIGGER clock (registry ``trigger_tf``, "H1"
+    fallback for adopted / unknown playbooks); ``entry_placed_bar``
+    and ``entry_expiry_bar`` are the placement / expiry pair
+    counted in ENTRY-CLOCK bars, so a pending is governed on its
     own clock.  For H1 pendings entry_* == placed / expiry by
     construction, so H1 behaviour is unchanged.
     """
@@ -2676,6 +2693,42 @@ class MT5Runner:
                     str(sid), ts=ts, stage=name,
                     detail=f"sleeve setup {name}",
                     situation_id=situation_id)
+            elif name == "setup_stale":
+                # Survey finding 1.6 (shipped 30541b6): the
+                # 45-minute TTL is dead — a setup goes STALE,
+                # journaled once, and stays live until price
+                # invalidates it.  A stale STAGE in the book,
+                # never a close: the scenario keeps its armed
+                # state and gains a history note naming the age.
+                records += book.sync_scenario(
+                    str(sid), ts=ts, stage="setup_stale",
+                    detail=(f"sleeve setup stale after "
+                            f"{float(event.get('age_minutes') or 0.0):.1f} "
+                            f"min — still live, a level lives until "
+                            f"price invalidates it"),
+                    situation_id=situation_id)
+            elif name == "trigger_skipped":
+                # Survey finding 1.6: a weak-reaction skip is
+                # journaled, never silent — a stage note on the
+                # live scenario, same shape as the touched /
+                # extended notes.  The setup waits; nothing
+                # closes, nothing moves.
+                records += book.sync_scenario(
+                    str(sid), ts=ts, stage="trigger_skipped",
+                    detail=(f"sleeve trigger skipped: weak reaction "
+                            f"{float(event.get('reaction_strength') or 0.0):.2f} "
+                            f"< {float(event.get('required') or 0.55):.2f} "
+                            f"({event.get('trigger_mode') or ''}) — "
+                            f"setup waits"),
+                    situation_id=situation_id)
+            elif name == "setup_dropped":
+                # Deliberately NOT mirrored: a cap-dropped setup
+                # never armed, so no scenario exists for it — and
+                # the book never invents one (sync_scenario is a
+                # no-op on an unknown scenario).  The drop rides
+                # the sleeve's own journal record and the chain
+                # stage below.
+                pass
             self._book_journal(records)
         except Exception as exc:  # noqa: BLE001 — mirror only
             self.journal.log_note(
@@ -3273,7 +3326,7 @@ class MT5Runner:
             slot = self._funnel_counts.setdefault(playbook, {
                 "evaluations": 0, "no_setup": 0, "candidates": 0,
                 "refused": 0, "ordered": 0, "ineligible": 0,
-                "no_order": 0, "unresolved": 0,
+                "no_order": 0, "unresolved": 0, "shelf": 0,
                 "ineligible_codes": {}, "qualified": 0})
             slot["evaluations"] += 1
             if outcome == "no_setup":
@@ -3311,6 +3364,11 @@ class MT5Runner:
                     codes[code] = codes.get(code, 0) + 1
                 elif bucket == "no_order":
                     slot["no_order"] += 1
+                elif bucket == "shelf":
+                    # Rebuild 2026-11-28: the shelf — a registered
+                    # setup awaiting its trigger, or a PullbackWatch
+                    # park — is a waiting state, not a rejection.
+                    slot["shelf"] += 1
                 else:
                     slot["unresolved"] += 1
                 # Analytical layer (two-layer verdict law): the
@@ -3369,6 +3427,16 @@ class MT5Runner:
                         "run_id": self._run_id,
                         "playbook": playbook,
                         "intended_tf": intended_tf,
+                        # §8.5(d) (rebuild 2026-11-28): governing
+                        # vs tap — a precomputed verdict is the
+                        # seam's verdict, the one the order rode
+                        # on; a fresh tap at emission is passive
+                        # scoring.  The 132/295 take rate mixed
+                        # them; the split lives on the record.
+                        "verdict_kind": (
+                            "governing"
+                            if precomputed_judgment is not None
+                            else "tap"),
                         "gate_result": decision.get("result"),
                         "gate_order_result":
                             decision.get("order_result"),
@@ -5155,7 +5223,8 @@ class MT5Runner:
             return False
 
     def _emit_trigger_binding(self, *, direction: int, verdict,
-                              h1, t: int, armed_all: list,
+                              frame, t: int, armed_all: list,
+                              clock: str = "H1",
                               candidates: dict, rules: dict
                               ) -> None:
         """One trigger-BINDING journal record per fire that
@@ -5182,7 +5251,7 @@ class MT5Runner:
         alone.  Emitted only where the selection actually runs
         (a live fire's signal path with a setup store);
         observation-only, it changes no decision."""
-        bar_ts = h1.index[t]
+        bar_ts = frame.index[t]
         try:
             fire_entry = float((verdict or {}).get("entry"))
             if not math.isfinite(fire_entry):
@@ -5242,8 +5311,9 @@ class MT5Runner:
                         "is past expiry")
         self._emit_eval(
             playbook="__trigger__", kind="trigger_binding",
-            evaluation_clock="h1_trigger", intended_tf="H1",
-            actual_input_tf="H1", last_bar_ts=bar_ts,
+            evaluation_clock=f"{str(clock).lower()}_trigger",
+            intended_tf=clock, actual_input_tf=clock,
+            last_bar_ts=bar_ts,
             outcome=("candidate_emitted" if candidates
                      else "not_eligible"),
             reason_code=("" if candidates
@@ -5871,11 +5941,12 @@ class MT5Runner:
         two sections can never tell different stories again."""
         totals = {"candidates": 0, "ordered": 0, "refused": 0,
                   "ineligible": 0, "no_order": 0, "unresolved": 0,
+                  "shelf": 0,
                   "qualified": 0, "ineligible_codes": {}}
         for c in self._funnel_counts.values():
             for key in ("candidates", "ordered", "refused",
                         "ineligible", "no_order", "unresolved",
-                        "qualified"):
+                        "shelf", "qualified"):
                 totals[key] += int(c.get(key, 0) or 0)
             for code, n in (c.get("ineligible_codes")
                             or {}).items():
@@ -5908,9 +5979,9 @@ class MT5Runner:
         for name in sorted(self._funnel_counts):
             c = self._funnel_counts[name]
             # Phase 2: ONE reconciling view — candidates must
-            # equal ordered + refused + ineligible + no-order (+
-            # unresolved, printed when nonzero: it is a defect
-            # signal, never silently absorbed).
+            # equal ordered + refused + ineligible + no-order +
+            # shelf (+ unresolved, printed when nonzero: it is a
+            # defect signal, never silently absorbed).
             line = (
                 f"  `{name}`: eval {c['evaluations']} · "
                 f"no-setup {c['no_setup']} · "
@@ -5918,6 +5989,8 @@ class MT5Runner:
                 f"ordered {c['ordered']} · "
                 f"refused {c['refused']} · "
                 f"ineligible {c.get('ineligible', 0)}")
+            if c.get("shelf"):
+                line += f" · shelf {c['shelf']}"
             if c.get("no_order"):
                 line += f" · no-order {c['no_order']}"
             if c.get("unresolved"):
@@ -8305,6 +8378,20 @@ class MT5Runner:
         # close.
         self._evaluate_store_setup_triggers(
             tick, appended, appended_counts, stats)
+        # H1-3/H1-4 (rebuild 2026-11-28): entry-clock pending
+        # guards for every appended non-H1 clock — score decay
+        # first (mirroring the H1 close, which decays before
+        # expiry), then expiry + invalidation.  A non-H1 pending
+        # is governed on its own clock, never by the H1 close.
+        # M5/D1 double-run with the native routes (which call
+        # _check_native_pendings before evaluation) — harmless:
+        # cancelled pendings are already gone from the dict and
+        # survivors re-check idempotently.
+        for _tf in appended:
+            if _tf == "H1":
+                continue
+            self._check_pending_score_decay(stats, clock=_tf)
+            self._check_native_pendings(_tf, stats)
         # XD-4: management-clock inheritance — an M5/D1 close
         # runs management for positions on that clock NOW, so
         # the H1-close pass below (gated by new-bar-since-last
@@ -10471,13 +10558,13 @@ class MT5Runner:
     # check_live_trigger) — only the TRIGGER changed.
 
     def _pending_current_score(self, state, playbooks: dict,
-                                states, t: int, h1
+                                states, t: int, frame
                                 ) -> tuple[float | None, str | None]:
         """Re-score one pending against CURRENT bars.
 
         Re-runs the originating playbook's ``live_signal`` on the
-        current H1 frame: the current score is the score of a
-        same-direction signal whose entry sits at this pending's
+        pending's entry-clock frame: the current score is the score
+        of a same-direction signal whose entry sits at this pending's
         level (within 0.5x its ATR).  Returns ``(score, crash)``:
 
         - ``(score, None)`` — re-evaluation ran; ``score`` is None
@@ -10492,7 +10579,7 @@ class MT5Runner:
             pb = playbooks.get(state.playbook)
             if pb is None:
                 return None, None
-            for sig in pb.live_signal(states, t, h1) or []:
+            for sig in pb.live_signal(states, t, frame) or []:
                 if int(sig.direction) != state.direction:
                     continue
                 atr = float(getattr(sig, "atr", 0.0) or 0.0)
@@ -10507,61 +10594,83 @@ class MT5Runner:
             return None, str(exc)
         return None, None
 
-    def _check_pending_score_decay(self, stats: dict) -> None:
+    def _check_pending_score_decay(self, stats: dict,
+                                   clock: str | None = None) -> None:
         """Score-decay cancellation (owner's-bot PendingOrderTracker):
-        on each H1 close, re-evaluate the originating playbook; a
-        pending whose setup no longer emits a same-direction signal
-        at this level scoring at/above the decay floor accrues a
-        decay bar, and at ``score_decay_bars`` it is cancelled.
+        on each close of a pending's ENTRY clock, re-evaluate the
+        originating playbook ON THAT CLOCK; a pending whose setup
+        no longer emits a same-direction signal at this level
+        scoring at/above the decay floor accrues a decay bar, and
+        at the wall-duration threshold it is cancelled.
+
+        Rebuild 2026-11-28 (H1-4): the decay ran only on H1
+        closes and re-scored on the H1 frame, so it could kill a
+        live M15 order that still scored on M15.  Now
+        ``clock=None`` means the H1 close (the _on_h1_close call,
+        unchanged) and any other clock means that clock's close
+        (called from _refresh_bars after the store triggers).
+        The threshold preserves the WALL duration of
+        ``score_decay_bars`` H1 bars counted in entry-clock bars
+        (ceil): 2 H1 bars, 8 M15 bars, 24 M5 bars, 1 D1 bar.
+
+        The skip keys on the PLAYBOOK, not the premise: a pending
+        whose playbook is not re-scoreable (not in
+        _get_playbooks() — the native routes qm_m5 / qm_d1, whose
+        live_signal is touch-only and cursor-based, so absence of
+        a re-emission proves nothing) or carries no score floor
+        (_decay_exempt) never decays by re-emission.  An M15
+        store pending IS re-scoreable — its playbook is in the
+        registry — so it decays on M15 closes like any other.
 
         A re-evaluation crash never cancels: the pending is left
         alone and the failure is journalled (fail-open — decay is
         an optimisation, not a safety rule; invalidation/expiry/
         bias-flip still guard a truly dead setup).
         """
+        clock = str(clock or "H1")
         if not self.cfg.score_decay_enabled \
                 or not self._pending_orders \
                 or self._stack is None:
             return
-        h1 = self._stack.frames.get("H1")
-        if h1 is None or len(h1) == 0:
+        if not any(state.entry_clock == clock
+                   for state in self._pending_orders.values()):
+            # No pending on this clock — nothing to decay, and no
+            # featurization cost (this runs on every M5 close).
+            return
+        frame = self._stack.frames.get(clock)
+        if frame is None or len(frame) == 0:
             return
         floor = self.cfg.score_decay_floor \
             if self.cfg.score_decay_floor is not None \
             else self.cfg.min_score
         try:
-            states = read_and_featurize(h1, None)
+            states = read_and_featurize(frame, None)
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: score-decay check skipped (featurize failed): "
                 f"{exc}")
             return
-        t = len(h1) - 1
+        t = len(frame) - 1
+        _minutes = {"M5": 5, "M15": 15, "M30": 30, "D1": 1440,
+                    "H1": 60}.get(clock, 60)
+        threshold = max(1, (int(self.cfg.score_decay_bars) * 60
+                            + _minutes - 1) // _minutes)
         playbooks = {pb.name: pb for pb in self._get_playbooks()}
         for ticket, state in list(self._pending_orders.items()):
-            if state.premise == "native":
-                # Step 4: H1-clock decay never applies to a native
-                # pending — the H1 roster cannot re-score it (natives
-                # are not in _get_playbooks), so without this skip
-                # every native pending reads "gone" and dies within
-                # score_decay_bars H1 closes.  Step 2 exempted only
-                # the no-floor route (qm_m5); qm_d1 carries a floor
-                # and still died the same way — this skip covers
-                # ALL native premises.  A native-frame re-emission
-                # decay was investigated and REJECTED: the QM
-                # live_signal is touch-only and cursor-based (it
-                # returns signals touched on bar t, never re-emits
-                # a processed bar), so absence of a re-emission
-                # proves nothing about a resting limit — decay by
-                # re-emission would kill every QM pending within
-                # score_decay_bars native closes.  Native pendings
-                # are guarded by native expiry + invalidation
-                # instead (see _check_native_pendings).
+            if state.entry_clock != clock:
+                continue
+            if state.playbook not in playbooks:
+                # Not re-scoreable: the playbook is not in the
+                # registry (a native route — qm_m5 / qm_d1 — whose
+                # live_signal is touch-only and cursor-based, so
+                # absence of a re-emission proves nothing about a
+                # resting limit).  Guarded by entry-clock expiry +
+                # invalidation instead (see _check_native_pendings).
                 self.journal.log_note(
                     f"mt5: pending ticket {ticket} decay skipped "
-                    f"({state.playbook} native premise — H1 decay "
-                    f"does not apply; native expiry/invalidation "
-                    f"guard it)")
+                    f"({state.playbook} not re-scoreable — no "
+                    "registry playbook; entry-clock expiry/"
+                    "invalidation guard it)")
                 continue
             if _decay_exempt(state.playbook):
                 # Step 2: this route carries NO score floor, so the
@@ -10569,11 +10678,11 @@ class MT5Runner:
                 self.journal.log_note(
                     f"mt5: pending ticket {ticket} decay skipped "
                     f"({state.playbook} carries no score floor — "
-                    f"legacy-floor decay does not apply)")
+                    "legacy-floor decay does not apply)")
                 continue
             try:
                 current, crash = self._pending_current_score(
-                    state, playbooks, states, t, h1)
+                    state, playbooks, states, t, frame)
                 if crash is not None:
                     # Fail-open: a re-evaluation crash never cancels.
                     self.journal.log_note(
@@ -10589,20 +10698,20 @@ class MT5Runner:
                     state.decay_bars = 0
                     continue
                 state.decay_bars += 1
-                if state.decay_bars >= self.cfg.score_decay_bars:
+                if state.decay_bars >= threshold:
                     self._cancel_pending(
                         ticket,
                         f"score_decay: setup re-scored "
                         f"{current if current is not None else 'gone'} "
                         f"vs floor {floor:.0f} for "
-                        f"{state.decay_bars} H1 closes "
+                        f"{state.decay_bars} {clock} closes "
                         f"(placed score {state.placed_score:.0f})",
                         stats)
                 else:
                     self.journal.log_note(
                         f"mt5: pending ticket {ticket} decay "
                         f"{state.decay_bars}/"
-                        f"{self.cfg.score_decay_bars} "
+                        f"{threshold} "
                         f"(re-score "
                         f"{current if current is not None else 'gone'} "
                         f"vs floor {floor:.0f})")
@@ -11435,12 +11544,15 @@ class MT5Runner:
 
     def _check_native_pendings(self, clock: str,
                                stats: dict) -> None:
-        """Native-clock pending guards (step 4), run on native closes.
+        """Entry-clock pending guards (step 4), run on entry-clock
+        closes.
 
         Called from the native routes (``_run_qm_m5`` / ``_run_qm_d1``)
-        before candidate evaluation, so an expired native pending
-        never blocks the one-position rule.  Two guards, both
-        counted on the entry clock:
+        before candidate evaluation, and from ``_refresh_bars`` for
+        every other appended entry clock (M15 store pendings —
+        rebuild 2026-11-28, H1-3), so an expired pending never
+        blocks the order path.  Two guards, both counted on the
+        entry clock:
 
         * expiry — the closed entry-clock index reached
           ``entry_expiry_bar`` (entry-clock bars since placement,
@@ -11454,7 +11566,12 @@ class MT5Runner:
 
         A guard failure never crashes the route: it is journalled
         and the pending is left for the next close.  H1 pendings
-        are untouched here — the H1-close loop governs them.
+        are untouched here — the H1-close loop governs them.  A
+        still-resting M15 store pending past its invalidation is
+        guarded here too (new in the _refresh_bars hook: H1
+        pendings never had this invalidation guard, but the
+        method's own docstring states a still-resting pending
+        past its invalidation is a dead setup).
         """
         if self._stack is None:
             return
@@ -12329,6 +12446,13 @@ class MT5Runner:
         "candidate_blocked": "blocked",
         "setup_invalidated": "invalidated",
         "setup_expired": "expired",
+        # Survey finding 1.6 (shipped 30541b6): the TTL is dead —
+        # a setup goes stale instead of expiring, weak-reaction
+        # skips and cap drops are journaled.  The chain carries
+        # all three so the auditable thread never loses them.
+        "setup_stale": "stale",
+        "setup_dropped": "dropped",
+        "trigger_skipped": "trigger_skipped",
     }
 
     def _hs_chain(self, *, chain_id, parent_id, stage, status,
@@ -12420,6 +12544,24 @@ class MT5Runner:
             fields.update({
                 "target_plan": event.get("target_plan"),
                 "legacy_geometry": event.get("legacy_geometry"),
+            })
+        elif name == "setup_stale":
+            fields.update({
+                "age_minutes": event.get("age_minutes"),
+                "stale_at": event.get("stale_at"),
+            })
+        elif name == "setup_dropped":
+            fields.update({
+                "level": event.get("level"),
+                "distance_to_last_close":
+                    event.get("distance_to_last_close"),
+                "formation_ts": event.get("formation_ts"),
+            })
+        elif name == "trigger_skipped":
+            fields.update({
+                "reaction_strength": event.get("reaction_strength"),
+                "required": event.get("required"),
+                "trigger_mode": event.get("trigger_mode"),
             })
         self._hs_chain(chain_id=chain_id, parent_id=parent_id,
                        stage=stage, status=stage, tick=tick,
@@ -13948,6 +14090,23 @@ class MT5Runner:
         # NOTE (layering): no holding guard here — _run_signal_path
         # branches to layers when holding, new positions when flat.
         h1_closed = self._stack.frames["H1"]
+        # H1-1 (rebuild 2026-11-28): the fire verdict is built
+        # from the FIRE's entry-clock frame, not H1 — an M15
+        # trigger's verdict was read off H1 bars, so its AMD
+        # phase, volume profile and urgency all described the
+        # wrong clock.  Bias_d1/bias_h4/regime ride on the arming
+        # setup, not the frame, so they stay correct.  A missing
+        # entry-clock frame falls back to H1 with a journal note
+        # (the same degraded-data shape _run_signal_path uses).
+        entry_clock = str(pend.get("entry_clock") or "H1")
+        frame = self._stack.frames.get(entry_clock)
+        if frame is None or not len(frame):
+            frame = h1_closed
+            if entry_clock != "H1":
+                self.journal.log_note(
+                    "mt5: live signal — no closed bars on the "
+                    f"fire's entry clock ({entry_clock}); falling "
+                    "back to the H1 frame")
         forming = self._forming or {
             "open": float(tick["mid"]), "high": float(tick["mid"]),
             "low": float(tick["mid"]),
@@ -13965,19 +14124,20 @@ class MT5Runner:
         # XD-6: no closed bars, no signal path — a forming bar
         # alone is not a setup (the old code ran the path on
         # the single forming row).
-        if not len(h1_closed):
+        if not len(frame):
             self.journal.log_note(
-                "mt5: live signal dropped — no closed H1 bars; "
-                "forming bar alone is not generator input (XD-6)")
+                "mt5: live signal dropped — no closed bars on the "
+                f"fire's entry clock ({entry_clock}); forming bar "
+                "alone is not generator input (XD-6)")
             return
         # XD-6: generators read the CLOSED frame only.  The
         # forming row is reaction context, labelled, carried on
         # the verdict — never appended to the generator frame.
-        states = read_and_featurize(h1_closed, None)
-        t = len(h1_closed) - 1
-        years = (h1_closed.index[-1] - h1_closed.index[0]) \
+        states = read_and_featurize(frame, None)
+        t = len(frame) - 1
+        years = (frame.index[-1] - frame.index[0]) \
             .total_seconds() / 86400.0 / 365.25
-        verdict = self._live_verdict(pend, tick, h1_closed, states, t)
+        verdict = self._live_verdict(pend, tick, frame, states, t)
         forming_record = {
             "open": float(forming["open"]),
             "high": float(forming["high"]),
@@ -13990,10 +14150,10 @@ class MT5Runner:
             "forming": True}
         verdict["forming"] = forming_record
         self.journal.log_note(
-            "mt5: XD-6 live signal — generators on closed H1 "
-            f"bars only (last closed {h1_closed.index[-1]}); "
-            f"forming bar {forming['open_time']} labelled "
-            "reaction-only")
+            "mt5: XD-6 live signal — generators on closed "
+            f"{entry_clock} bars only (last closed "
+            f"{frame.index[-1]}); forming bar "
+            f"{forming['open_time']} labelled reaction-only")
         # Setup lifecycle (owner rulings 2026-10-30 §1): the fire
         # gets a guaranteed disposition — after the signal path
         # runs, an execution_evaluated trigger record states what
@@ -14007,12 +14167,11 @@ class MT5Runner:
         _fire_dir = int(verdict.get("direction")
                         or pend.get("direction") or 0)
         try:
-            self._run_signal_path(h1_closed, t, states, years,
+            self._run_signal_path(frame, t, states, years,
                                   verdict, stats,
                                   forming=forming_record,
                                   lifecycle_routing=_routing,
-                                  fire_entry_clock=pend.get(
-                                      "entry_clock"))
+                                  fire_entry_clock=entry_clock)
         except Exception:
             self._emit_trigger_event(
                 "execution_evaluated", "path.exception",
@@ -14149,7 +14308,7 @@ class MT5Runner:
         return out
 
     def _live_verdict(self, pend: dict, tick: dict,
-                      h1_closed: pd.DataFrame, states, t: int) -> dict:
+                      frame: pd.DataFrame, states, t: int) -> dict:
         """Live verdict: same shape as the closed-bar verdict.
 
         Legs 1-4 come from the fired trigger (closed-bar levels +
@@ -14264,13 +14423,13 @@ class MT5Runner:
             "qm": qm_annotation(self._qm_touch, direction,
                                 pend["h1_open"]),
             "veto_enabled": False, "asof": pend["h1_open"].isoformat(),
-            "volume": volume_features(h1_closed),
+            "volume": volume_features(frame),
             # DXY correlation: confluence context, never a gate.
             "dxy_corr": (self._dxy.state.corr
                          if self._dxy.state.available else None),
             # Signal-time urgency (dispatch context, never a gate).
             "urgency": self._urgency_for(
-                mid, tick.get("time"), pend["zone"], h1_closed),
+                mid, tick.get("time"), pend["zone"], frame),
         }
 
     def _urgency_for(self, price, timestamp, zone, frame) -> float | None:
@@ -15019,7 +15178,7 @@ class MT5Runner:
         cache[clock] = entry
         return entry
 
-    def _run_signal_path(self, h1: pd.DataFrame, t: int,
+    def _run_signal_path(self, frame: pd.DataFrame, t: int,
                          states, years: float, verdict: dict,
                          stats: dict,
                          forming: dict | None = None,
@@ -15036,7 +15195,10 @@ class MT5Runner:
         setup-dependent order (market / pending limit / pending
         stop), position tracked by the TickManager from the fill
         tick on.  When holding, a confirming same-direction signal
-        becomes a LAYER (_try_layer), never a second position.
+        becomes a NEW base order when room remains under
+        max_positions=3; at the cap it becomes a LAYER
+        (_try_layer).  (Rebuild 2026-11-28: the structural
+        one-position rule is gone; RiskGuards caps at 3.)
 
         EVALUATION FRAME (rework 2026-11-27): each playbook is
         evaluated on its OWN entry clock — its declared
@@ -15048,22 +15210,31 @@ class MT5Runner:
         that clock, the playbook falls back to the fire's own
         frame (states featurized on that frame, records stamp
         intended_tf separately from the frame used) — a
-        degraded-data fallback, not a default.  ``h1``/``t``/
-        ``states`` remain the fire's own bar (the lifecycle
-        binding and the expiry check are anchored to the H1 bar
-        the touch sits in).
+        degraded-data fallback, not a default.  ``frame``/
+        ``t``/``states`` remain the fire's own bar (the
+        lifecycle binding and the expiry check are anchored
+        to the entry-clock bar the touch sits in — rebuild
+        2026-11-28, H1-2).
 
-        XD-6 contract: ``h1`` is CLOSED bars only.  ``forming``
+        XD-6 contract: ``frame`` is CLOSED bars only.  ``forming``
         is reaction context (the still-open bar, labelled
         ``forming: True`` on the verdict) — this path MUST NOT
         append it to the frame or hand it to any generator or
         scorer.  A caller that needs forming-bar data for
         reaction measurement reads ``verdict["forming"]``.
         """
-        # One position at a time is enforced by branching below:
-        # flat -> new position, holding -> layer only.  There is no
-        # early return here: the signal path must run while holding
-        # so layers can be evaluated.
+        # H1-2 (rebuild 2026-11-28): the fire's entry clock
+        # (M15 for an M15 trigger, H1 when the fire has none)
+        # — the lifecycle binding, the expiry check and the
+        # early-return journal labels all anchor to it, never
+        # to H1 by default.
+        _fire_clock = str(fire_entry_clock or "H1")
+        _fire_clock_label = f"{_fire_clock.lower()}_trigger"
+        # Branching below: flat -> new position, holding with
+        # room -> new base order, holding at the cap -> layer
+        # only.  There is no early return here: the signal
+        # path must run while holding so layers can be
+        # evaluated.
         # Paused (Telegram Pause): evaluate nothing into orders — the
         # confirmed entry is dropped, tick management of the held
         # position continues elsewhere.  The block is counted so
@@ -15076,7 +15247,8 @@ class MT5Runner:
                 "no order")
             self._emit_eval(
                 playbook="__signal_path__",
-                evaluation_clock="h1_trigger", intended_tf="H1",
+                evaluation_clock=_fire_clock_label,
+                intended_tf=_fire_clock,
                 outcome="not_eligible", reason_code="path.paused",
                 reason="engine paused — confirmed entry dropped; "
                        "no playbook was evaluated")
@@ -15093,7 +15265,8 @@ class MT5Runner:
                 "dropped, no order")
             self._emit_eval(
                 playbook="__signal_path__",
-                evaluation_clock="h1_trigger", intended_tf="H1",
+                evaluation_clock=_fire_clock_label,
+                intended_tf=_fire_clock,
                 outcome="not_eligible", reason_code="path.paused",
                 reason=f"regime pause ({self._regime_pause}) — "
                        "no playbook was evaluated")
@@ -15110,17 +15283,19 @@ class MT5Runner:
                 f"dropped, no order ({open_reason})")
             self._emit_eval(
                 playbook="__signal_path__",
-                evaluation_clock="h1_trigger", intended_tf="H1",
+                evaluation_clock=_fire_clock_label,
+                intended_tf=_fire_clock,
                 outcome="not_eligible",
                 reason_code="path.market_closed",
                 reason=f"market closed: {open_reason} — "
                        "no playbook was evaluated")
             return
         # Per-clock evaluation frames, featurized once per fire:
-        # the H1 entry is seeded from the caller's own frame +
-        # states (no re-featurization); every other clock is
-        # built on first use by _eval_clock_frame.
-        _frame_cache: dict = {"H1": (h1, states, t)}
+        # the fire's entry-clock frame is seeded from the
+        # caller's own frame + states (no re-featurization);
+        # every other clock is built on first use by
+        # _eval_clock_frame.
+        _frame_cache: dict = {_fire_clock: (frame, states, t)}
         engine = self._get_engine()
         # Rework decision context, computed ONCE per verdict (not
         # per playbook): the graded zone behind the setup + the
@@ -15183,7 +15358,7 @@ class MT5Runner:
         if lifecycle_routing is not None \
                 and self._setup_store is not None:
             _lc_dir = int((verdict or {}).get("direction", 0) or 0)
-            if _lc_dir in (1, -1) and t < len(h1):
+            if _lc_dir in (1, -1) and t < len(frame):
                 _handoff = self._handoff_enabled()
                 # Binding journal: the full armed snapshot (all
                 # directions) at fire time — the selection below
@@ -15199,7 +15374,7 @@ class MT5Runner:
                     if _s.expiry_ts is not None:
                         try:
                             if pd.Timestamp(_s.expiry_ts) \
-                                    <= h1.index[t]:
+                                    <= frame.index[t]:
                                 continue
                         except Exception:
                             pass
@@ -15218,7 +15393,8 @@ class MT5Runner:
                             "single" if len(_group) == 1
                             else "oldest")
                 self._emit_trigger_binding(
-                    direction=_lc_dir, verdict=verdict, h1=h1,
+                    direction=_lc_dir, verdict=verdict, frame=frame,
+                    clock=_fire_clock,
                     t=t, armed_all=_armed_all,
                     candidates=_lc_candidates, rules=_bind_rules)
         for pb in self._get_playbooks():
@@ -15267,10 +15443,10 @@ class MT5Runner:
                 # forever on a partial stack (18 handoff tests).
                 self.journal.log_note(
                     f"mt5: {pb.name} signal path fell back to "
-                    f"the fire's H1 frame: no closed bars on "
-                    f"{_clock}")
-                _eval = _frame_cache["H1"]
-                _eval_clock = "H1"
+                    f"the fire's {_fire_clock} frame: no closed "
+                    f"bars on {_clock}")
+                _eval = _frame_cache[_fire_clock]
+                _eval_clock = _fire_clock
             _frame, _states, _t = _eval
             _ctx = EngineContext(df=_frame, states=_states,
                                  years=years,
@@ -15332,16 +15508,17 @@ class MT5Runner:
                           injected_parent_setup_id=None):
         """One playbook through the REWORK decision flow (spec §3).
 
-        Per signal: Asymmetry Score (live/asymmetry.py) -> hard
-        lines only (declaration gates via the engine's
-        hard_line_check + the manipulation filter) -> per-style
-        score floor (the flat min_score and the hierarchy/chain
-        permission gates are GONE on this path: the verdict feeds
-        the Macro block + traffic scalar, the chain evaluators
-        feed funding events) -> order / layer.  A14: every
-        evaluated playbook can execute — there is no shadow
-        branch; a signal is authorized, floored, gated by a hard
-        line, parked in PullbackWatch, or the playbook is off.
+        Per signal: Asymmetry Score (live/asymmetry.py) is a
+        JUDGMENT INPUT, never a veto — the score, the hard
+        lines, the posture, the journey geometry and the floor
+        are all weighed as EVIDENCE on the candidate's record.
+        Only the owner's risk rules gate (friction / solvency /
+        margin / RiskGuards — all downstream in the order path,
+        never here).  A below-floor runaway still arms
+        PullbackWatch (§5) as a side effect, and the candidate
+        proceeds.  A14: every evaluated playbook can execute —
+        there is no shadow branch.  (Rebuild 2026-11-28: the
+        funnel opens to his risk rules only.)
 
         ``frame`` is the playbook's OWN entry-clock frame (its
         declared trigger_tf, else the fire's entry clock) and
@@ -15464,6 +15641,23 @@ class MT5Runner:
             self._last_scores[pb.name] = breakdown
             self._last_score = breakdown
 
+            # Rebuild 2026-11-28: the converted gates collect
+            # their findings HERE, on self (reset every signal),
+            # and _build_ev (called at emit time, after the gates
+            # run) threads them into the evidence as contradictory
+            # notes + structured inferred fields.  Nothing below
+            # vetoes on them.  They ride self — not closure
+            # variables — because a closure defined in this loop
+            # that reads loop variables trips B023 once per use
+            # site, and the findings must reach _build_ev without
+            # adding any.  (Same per-signal stash pattern as
+            # self._last_score.)  The floor NOTE is built in the
+            # floor section below (straight loop body, free to
+            # read score/fl/path) and stashed ready-made; an emit
+            # before the floor section sees no note, correctly.
+            self._gate_state = {"evidence": [], "posture_block": None,
+                                "floor_note": None}
+
             def _build_ev():
                 """The candidate's evidence object (burn-down
                 #1): observed geometry + bias/session, the
@@ -15535,6 +15729,24 @@ class MT5Runner:
                         _note(_con, "funding_events",
                               "funding runaway: confirmation "
                               "said price ran from the zone")
+                # Converted gates (rebuild 2026-11-28): every
+                # failed hard-line finding, the posture block
+                # and a below-floor score ride the record as
+                # contradictory evidence — never a veto.
+                for _f in self._gate_state["evidence"]:
+                    if not _f.get("ok", True):
+                        _note(_con, _f.get("group", "hard_lines"),
+                              f"{_f.get('check')}: "
+                              f"{_f.get('reason')} (weighed as "
+                              "evidence, not a veto)")
+                if self._gate_state["posture_block"]:
+                    _note(_con, "posture",
+                          f"posture: "
+                          f"{self._gate_state['posture_block']} "
+                          "(weighed as evidence, not a veto)")
+                if self._gate_state["floor_note"]:
+                    _note(_con, "asymmetry_score",
+                          self._gate_state["floor_note"])
                 _observed = {
                     "entry": _entry, "stop": _stop,
                     "stop_dist": stop_dist,
@@ -15550,6 +15762,9 @@ class MT5Runner:
                     "score_total": float(score.total),
                     "score_components": breakdown,
                     "score_flipped": was_flipped,
+                    "hard_line_findings": list(
+                        self._gate_state["evidence"]),
+                    "posture_block": self._gate_state["posture_block"],
                     "regime": (verdict or {}).get("regime"),
                     "posture": (self._posture.name
                                 if self._posture is not None
@@ -15559,7 +15774,8 @@ class MT5Runner:
                         None),
                     "journey_state": journey.get("state"),
                     "room_r": journey.get("room_r")}
-                _ev = {"route": "h1_trigger",
+                _ev = {"route":
+                       f"{str(eval_clock).lower()}_trigger",
                        "hierarchy": hier_rec,
                        "observed": _observed,
                        "inferred": _inferred,
@@ -15724,6 +15940,19 @@ class MT5Runner:
                 # share, the CON note + opposing scenario +
                 # direction_flip block are on the record, and the
                 # candidate proceeds to the hard lines and floor.)
+                # SURVEY DISAGREEMENT (rebuild 2026-11-28): the
+                # survey called this veto "unreachable" and the
+                # brief said to remove it — but the branch fires
+                # ONLY on a declared premise, and no playbook
+                # declares one, so it refuses NOTHING in the
+                # replay (0 fires) and cannot be part of the
+                # stranglehold.  It is a tested owner-ruling
+                # mechanism (Step 16, pinned by
+                # test_step16_direction_flip), not a quality gate:
+                # a declared premise is the setup's own stated
+                # invalidation condition failing — a fact about
+                # the setup, in the gate.data family, not a score
+                # or posture judgment.  It stays.
                 _fe = flip_ev or {}
                 reason = (
                     f"premise_invalidation[{pb.name}]: "
@@ -15749,78 +15978,69 @@ class MT5Runner:
                 _emit_sig(result="refused",
                           reason_code="direction.flip", reason=reason)
                 continue
-            if zone_d is not None \
-                    and str(zone_d.get("lifecycle") or "") == "used_up":
-                # A2: a used-up zone is abandoned — not traded
-                # even on confirmation.
-                reason = ("zone_used_up: armed zone lifecycle is "
-                          "used_up (touches consume; A2 abandon)")
-                self._record_blocked(reason, pb.name)
-                self.journal.log_note(
-                    f"mt5: {pb.name} signal refused: {reason}")
-                log_signal(
-                    self.journal, signal_id=alert_id, playbook=pb.name,
-                    direction=int(sig.direction), score=float(sig.score),
-                    decision="gated", reason=reason,
-                    bar_ts=frame.index[t] if t < len(frame) else None,
-                    entry=float(sig.entry_ref),
-                    stop=float(sig.invalidation),
-                    targets=_targets_as_prices(getattr(sig, "targets", None)),
-                    factors=list(getattr(sig, "factors", []) or []),
-                    hierarchy=hier_rec, score_breakdown=breakdown,
-                    context=self._decision_context())
-                _emit_sig(result="refused",
-                          reason_code="gate.location", reason=reason)
-                continue
-            # ---- hard lines: declarations + cost ----------------
-            # The real engine exposes hard_line_check (rework).
-            # Pre-rework engine doubles (older test stubs) fall
-            # back to gate_live_signal with the chain requirement
-            # waived — production always takes the first branch.
-            _hl = getattr(engine, "hard_line_check", None)
-            if _hl is not None:
-                ok, reason = _hl(
+            # Rebuild 2026-11-28: the A2 used-up-zone veto is
+            # REMOVED — a used-up zone is weighed evidence (the
+            # CON "zone context" note rides _build_ev) and the
+            # candidate proceeds.
+            # ---- hard lines: declarations + cost (EVIDENCE) ----
+            # Rebuild 2026-11-28: the hard lines (session scope,
+            # required-context tripwire, hunting-ground exclusions,
+            # broker-cost gate) are EVIDENCE, never gates — only
+            # the owner's risk rules gate (friction / solvency /
+            # margin / RiskGuards, all downstream in the order
+            # path).  The findings ride the evidence via
+            # self._gate_state; the candidate proceeds.  NAMING:
+            # the cost gate here journals as gate.friction — it is
+            # NOT the owner's spread÷stop gate, which journals as
+            # risk.friction and lives in _entry_friction_veto.
+            _hl_find = getattr(engine, "hard_line_findings", None)
+            if _hl_find is not None:
+                self._gate_state["evidence"].extend(_hl_find(
                     pb, sig, ctx,
-                    spread_px=(self._last_tick or {}).get("spread"))
+                    spread_px=(self._last_tick or {}).get("spread")))
             else:
-                try:
-                    ok, reason = engine.gate_live_signal(
-                        pb, sig, ctx, hierarchy_verdict=verdict,
-                        spread_px=(self._last_tick or {}).get(
-                            "spread"),
-                        chain_required=False)
-                except TypeError:
-                    ok, reason = engine.gate_live_signal(
-                        pb, sig, ctx, hierarchy_verdict=verdict,
-                        spread_px=(self._last_tick or {}).get(
-                            "spread"))
-            if not ok:
-                stats["gated"] += 1
-                self._record_blocked(reason, pb.name)
+                # Pre-rework engine doubles (older test stubs)
+                # expose only hard_line_check / gate_live_signal:
+                # run the same checks and record the verdict as
+                # one finding — still evidence, never a veto.
+                _hl = getattr(engine, "hard_line_check", None)
+                if _hl is not None:
+                    ok, reason = _hl(
+                        pb, sig, ctx,
+                        spread_px=(self._last_tick or {}).get("spread"))
+                else:
+                    try:
+                        ok, reason = engine.gate_live_signal(
+                            pb, sig, ctx, hierarchy_verdict=verdict,
+                            spread_px=(self._last_tick or {}).get(
+                                "spread"),
+                            chain_required=False)
+                    except TypeError:
+                        ok, reason = engine.gate_live_signal(
+                            pb, sig, ctx, hierarchy_verdict=verdict,
+                            spread_px=(self._last_tick or {}).get(
+                                "spread"))
+                self._gate_state["evidence"].append(
+                    {"check": "hard_line", "ok": ok,
+                     "reason": reason, "group": "hard_lines"})
+            _failed_hl = [f for f in self._gate_state["evidence"]
+                          if not f.get("ok", True)]
+            if _failed_hl:
                 self.journal.log_note(
-                    f"mt5: {pb.name} signal gated: {reason}")
-                log_signal(
-                    self.journal, signal_id=alert_id, playbook=pb.name,
-                    direction=int(sig.direction), score=float(sig.score),
-                    decision="gated", reason=reason,
-                    bar_ts=frame.index[t] if t < len(frame) else None,
-                    entry=float(sig.entry_ref),
-                    stop=float(sig.invalidation),
-                    targets=_targets_as_prices(getattr(sig, "targets", None)),
-                    factors=list(getattr(sig, "factors", []) or []),
-                    hierarchy=hier_rec, score_breakdown=breakdown,
-                    context=self._decision_context())
-                _emit_sig(result="refused",
-                          reason_code=_funnel_classify(reason),
-                          reason=reason)
-                continue
-            # ---- P3 posture gate (S1/S3/S11/S12) ----------------
-            # The composed scenario posture rules BEFORE the floor
-            # (eligibility precedes quality): entry-blocking
-            # postures (spike / dead window / loss cooldown),
-            # family shelvings, per-style churn ceilings, and the
-            # floated clock's stand-aside.  Every refusal is a
-            # JOURNALED posture with its reason — never silent.
+                    "mt5: " + pb.name + " signal hard lines: "
+                    + "; ".join(
+                        f"{f.get('check')}: {f.get('reason')}"
+                        for f in _failed_hl)
+                    + " — weighed as evidence, not a veto")
+            # ---- P3 posture (S1/S3/S11/S12 — EVIDENCE) ---------
+            # Rebuild 2026-11-28: posture is EVIDENCE, never a
+            # gate — entry-blocking postures (spike / dead window
+            # / loss cooldown), family shelvings, per-style churn
+            # ceilings and the floated clock's stand-aside are
+            # recorded on the candidate and it proceeds.  (The
+            # 6-loss halt itself lives in RiskGuards, not
+            # posture; the loss-cooldown here is a posture
+            # reading, not a halt.)
             post = self._posture
             if post is not None:
                 # bedrock.direction speaks "up"/"down"/"flat"
@@ -15855,30 +16075,13 @@ class MT5Runner:
                             and self._last_clock.stand_aside:
                         _block = f"clock float: {self._last_clock.reason}"
                 if _block is not None:
-                    stats["gated"] = stats.get("gated", 0) + 1
-                    self._record_blocked(_block, pb.name)
+                    # Rebuild 2026-11-28: the posture block is
+                    # recorded on the candidate's evidence (see
+                    # _build_ev) and the candidate proceeds.
+                    self._gate_state["posture_block"] = _block
                     self.journal.log_note(
-                        f"mt5: {pb.name} signal posture-gated: "
-                        f"{_block}")
-                    log_signal(
-                        self.journal, signal_id=alert_id,
-                        playbook=pb.name,
-                        direction=int(sig.direction),
-                        score=float(sig.score), decision="gated",
-                        reason=_block,
-                        bar_ts=frame.index[t] if t < len(frame) else None,
-                        entry=float(sig.entry_ref),
-                        stop=float(sig.invalidation),
-                        targets=_targets_as_prices(
-                            getattr(sig, "targets", None)),
-                        factors=list(getattr(sig, "factors", [])
-                                     or []),
-                        hierarchy=hier_rec,
-                        score_breakdown=breakdown,
-                        context=self._decision_context())
-                    _emit_sig(result="refused",
-                              reason_code="regime.scope", reason=_block)
-                    continue
+                        f"mt5: {pb.name} signal posture-blocked: "
+                        f"{_block} — weighed as evidence, not a veto")
             # ---- P3 SMT funding leg (S7) -------------------------
             # A live SMT event backing a REVERSAL playbook at a
             # level joins this signal's funding report (colour
@@ -15986,101 +16189,56 @@ class MT5Runner:
                     + (f", room {journey['room_r']:.1f}R to the "
                        "magnet" if journey.get("room_r")
                        is not None else ""))
-            # Journey geometry refusal (G): with-journey room or
-            # counter-journey rules — journaled with the reason,
-            # binding on layers too (geometry does not care which
-            # leg it is).
+            # Journey geometry (G — EVIDENCE): with-journey room
+            # or counter-journey rules — journaled with the reason
+            # and carried as a contradictory note on the record
+            # (see _build_ev); the candidate proceeds.  (Rebuild
+            # 2026-11-28: the journey refusal is gone.)
             if journey.get("refusal"):
-                stats["gated"] = stats.get("gated", 0) + 1
-                self._record_blocked(journey["refusal"], pb.name)
                 self.journal.log_note(
-                    f"mt5: {pb.name} signal journey-refused: "
-                    f"{journey['refusal']}")
-                log_signal(
-                    self.journal, signal_id=alert_id,
-                    playbook=pb.name, direction=int(sig.direction),
-                    score=float(sig.score), decision="gated",
-                    reason=journey["refusal"],
-                    bar_ts=frame.index[t] if t < len(frame) else None,
-                    entry=float(sig.entry_ref),
-                    stop=float(sig.invalidation),
-                    targets=_targets_as_prices(getattr(sig, "targets", None)),
-                    factors=list(getattr(sig, "factors", []) or []),
-                    hierarchy=hier_rec, score_breakdown=breakdown,
-                    context=self._decision_context())
-                _emit_sig(result="refused",
-                          reason_code="gate.location",
-                          reason=journey["refusal"])
-                continue
+                    f"mt5: {pb.name} signal journey geometry: "
+                    f"{journey['refusal']} — weighed as evidence, "
+                    "not a veto")
             holding = bool(self.tick_manager.tickets())
-            if not floor_ok and not holding:
-                reason = (
-                    f"asymmetry_floor: total {score.total:.0f} < "
-                    f"{fl['floor']:.0f} or component minimum unmet "
-                    f"(location {score.component('location'):.1f} "
-                    f">= {fl.get('min_location', 0.0):.0f} required "
-                    f"on {path})")
-                # §5 PullbackWatch: a runaway (confirmation said
-                # price ran) parks the setup instead of resetting
-                # it — the watch awaits the pullback.
-                if funding is not None and funding.runaway \
-                        and zone_d is not None:
-                    self._enter_pullback_watch(
-                        pb, sig, verdict, zone_d, score, funding)
-                    log_signal(
-                        self.journal, signal_id=alert_id,
-                        playbook=pb.name,
-                        direction=int(sig.direction),
-                        score=float(sig.score), decision="watch",
-                        reason="runaway: price ran from the zone — "
-                               "PullbackWatch armed (§5)",
-                        bar_ts=frame.index[t] if t < len(frame) else None,
-                        entry=float(sig.entry_ref),
-                        stop=float(sig.invalidation),
-                        targets=_targets_as_prices(getattr(sig, "targets", None)),
-                        factors=list(getattr(sig, "factors", [])
-                                     or []),
-                        hierarchy=hier_rec, score_breakdown=breakdown,
-                        trigger_source="arrival_score",
-                        context=self._decision_context())
-                    _emit_sig(
-                        result="watch",
-                        reason_code="path.pullback_watch",
-                        reason="runaway: price ran from the zone — "
-                               "PullbackWatch armed (§5)",
-                        floor_result={
-                            "floor": float(fl["floor"]),
-                            "total": float(score.total), "path": path},
-                        selected_action="park the setup in "
-                                        "PullbackWatch (§5) and "
-                                        "await the pullback — do "
-                                        "not chase the runaway")
-                    continue
-                self._record_blocked(
-                    f"min_score: {reason}", pb.name)
+            # Rebuild 2026-11-28: the floor is EVIDENCE, never a
+            # veto — a below-floor score rides the record (see
+            # _build_ev) and the candidate proceeds to the
+            # judgment seam.  The floor + posture together
+            # refused 46 of 72 fires in the Sep 11–21 replay;
+            # neither is one of the owner's rules.
+            if not floor_ok:
                 stats["below_floor"] = stats.get("below_floor", 0) + 1
-                log_signal(
-                    self.journal, signal_id=alert_id, playbook=pb.name,
-                    direction=int(sig.direction), score=float(sig.score),
-                    decision="below_floor", reason=reason,
-                    bar_ts=frame.index[t] if t < len(frame) else None,
-                    entry=float(sig.entry_ref),
-                    stop=float(sig.invalidation),
-                    targets=_targets_as_prices(getattr(sig, "targets", None)),
-                    factors=list(getattr(sig, "factors", []) or []),
-                    hierarchy=hier_rec, score_breakdown=breakdown,
-                    context=self._decision_context())
-                _emit_sig(
-                    result="refused",
-                    reason_code=("floor.total"
-                                 if float(score.total)
-                                 < float(fl["floor"])
-                                 else "floor.component"),
-                    reason=reason,
-                    floor_result={"floor": float(fl["floor"]),
-                                  "total": float(score.total),
-                                  "path": path})
-                continue
+                self.journal.log_note(
+                    f"mt5: {pb.name} signal below floor "
+                    f"(total {score.total:.0f} < {fl['floor']:.0f} "
+                    f"on {path}) — weighed as evidence, not a veto")
+                # The note text is built HERE (straight loop body)
+                # and stashed ready-made: _build_ev only reads the
+                # stash, so no loop variable is referenced inside
+                # the closure (B023).
+                self._gate_state["floor_note"] = (
+                    f"asymmetry floor: total {score.total:.0f} < "
+                    f"{fl['floor']:.0f} or component minimum "
+                    "unmet (location "
+                    f"{score.component('location'):.1f} >= "
+                    f"{fl.get('min_location', 0.0):.0f} required "
+                    f"on {path}) (weighed as evidence, not a veto)")
+            # §5 PullbackWatch: a runaway (confirmation said
+            # price ran) arms the watch AND the candidate
+            # proceeds — the watch is a side effect of a
+            # below-floor runaway, not a terminal park.  If the
+            # candidate fills, _maintain_pullback_watch clears
+            # the watch; if it is refused downstream (judgment /
+            # risk / order path), the watch awaits the pullback
+            # as before.
+            if not floor_ok and funding is not None \
+                    and funding.runaway and zone_d is not None:
+                self._enter_pullback_watch(
+                    pb, sig, verdict, zone_d, score, funding)
+                self.journal.log_note(
+                    f"mt5: {pb.name} signal below floor with a "
+                    "runaway — PullbackWatch armed (§5) and the "
+                    "candidate proceeds")
             conf, notes = engine.score_live_signal(
                 pb, sig, ctx, hierarchy_verdict=verdict)
             trigger_source = "funding_layer" if (
@@ -16326,9 +16484,16 @@ class MT5Runner:
                           stats.get("invalidated", 0),
                           stats.get("gate_friction", 0),
                           stats.get("sizing_declined", 0))
-            _branch = ("layer" if self.tick_manager.tickets()
-                       else "order")
-            if self.tick_manager.tickets():
+            # Rebuild 2026-11-28: holding no longer routes to
+            # layer-only — a base order places while room remains
+            # under max_positions=3 (RiskGuards enforces the cap
+            # in the order path via _open_slot_count); only at
+            # the cap does a confirming signal layer.
+            _holding = bool(self.tick_manager.tickets())
+            _room = (self._open_slot_count()
+                     < self.guards.cfg.max_positions)
+            if _holding and not _room:
+                _branch = "layer"
                 self._try_layer(pb, sig, stats, verdict=verdict,
                                 entry_bar=t, score=score,
                                 funding=funding, zone_d=zone_d)
@@ -16338,11 +16503,13 @@ class MT5Runner:
                 # Golden Swing base order: the order WAITS for the
                 # owner's Confirm tap (REJECT cancels; timeout
                 # fires/cancels per config).  Nothing is placed
-                # here.  Layers never come here — a held position
-                # routes to _try_layer above.
+                # here.  A held position at the cap routes to
+                # _try_layer above; with room, a base order stages
+                # here like a flat one.
                 self._stage_order_confirm(pb, sig, stats,
                                           verdict=verdict, entry_bar=t)
             else:
+                _branch = "order"
                 # P3: park the decision context for the fill +
                 # price the A8 zone TP ladder for the order.
                 _sig_ctx = {
@@ -16419,8 +16586,8 @@ class MT5Runner:
                     "flip",
                     "abstain and wait for a later bar — "
                     "rejected: the setup qualified on this "
-                    "bar's weighed evidence (score, floor and "
-                    "hard facts all passed)"])
+                    "bar's weighed evidence (score and hard "
+                    "facts weighed, risk rules passed)"])
             # Visible market reading: a live signal/watch verdict
             # announces its rendered assessment (the helper's
             # guards keep refusals, scans and shadow records
@@ -16437,7 +16604,8 @@ class MT5Runner:
             # scenario qualified — it no longer renders as
             # "not produced" on every section.
             _fb_ts = frame.index[t] if t < len(frame) else None
-            _fb_ev = {"route": "h1_trigger",
+            _fb_ev = {"route":
+                      f"{str(eval_clock).lower()}_trigger",
                       "hierarchy": {
                           "bias_d1": (verdict or {}).get(
                               "bias_d1"),
@@ -16636,14 +16804,17 @@ class MT5Runner:
                    verdict: dict | None = None,
                    entry_bar: int | None = None,
                    score=None, funding=None, zone_d=None) -> None:
-        """A signal while holding: layer or skip, never a second
-        position.  REWORK (spec §4): layers are released by the
-        funding ladder — a NEW funding event (structure shift /
-        displacement / CHoCH-MSB / FVG / sweep / absorption) with
-        the stop at breakeven, or the legacy in-profit path — and
-        sized from the RiskPool's headroom in risk mode.  The
-        legacy fallback path sizes by the same dynamic risk rule
-        (owner ruling 2026-10-23: no fixed-lots sizing exists)."""
+        """A signal while holding at the max_positions cap: layer
+        or skip.  (Rebuild 2026-11-28: holding with room under
+        the cap routes to a NEW base order instead — _try_layer
+        runs only when no slot remains.)  REWORK (spec §4):
+        layers are released by the funding ladder — a NEW funding
+        event (structure shift / displacement / CHoCH-MSB / FVG /
+        sweep / absorption) with the stop at breakeven, or the
+        legacy in-profit path — and sized from the RiskPool's
+        headroom in risk mode.  The legacy fallback path sizes by
+        the same dynamic risk rule (owner ruling 2026-10-23: no
+        fixed-lots sizing exists)."""
         tickets = self.tick_manager.tickets()
         if len(tickets) != 1:
             self.journal.log_note(
@@ -17398,8 +17569,19 @@ class MT5Runner:
                     abs(pos.entry_price - pos.risk_price), pos.volume)
         return open_risk, unstopped
 
+    def _open_slot_count(self) -> int:
+        """Open slots against max_positions: held positions PLUS
+        non-layer resting pendings.  A pending is a committed slot
+        (the broker will fill it); a layer pending rides on its
+        parent position and counts no slot of its own.  (Rebuild
+        2026-11-28: the structural one-position rule is gone;
+        this count is what RiskGuards enforces instead.)"""
+        return len(self.tick_manager.tickets()) + sum(
+            1 for s in self._pending_orders.values()
+            if not getattr(s, "is_layer", False))
+
     def _check_risk_guards(self, pb, sig, lots: float, stop0: float,
-                           acct: dict) -> bool:
+                           acct: dict, is_layer: bool = False) -> bool:
         """RiskGuards on the live path: may this order open?"""
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
@@ -17414,8 +17596,9 @@ class MT5Runner:
         decision = self.guards.check_new_trade(
             balance=float(acct.get("balance", 0.0)),
             open_risk_money=open_risk, new_risk_money=new_risk,
-            open_count=len(self.tick_manager.tickets()),
-            unstopped_positions=unstopped)
+            open_count=self._open_slot_count(),
+            unstopped_positions=unstopped,
+            new_position=not is_layer)
         if decision.allowed:
             return True
         self._record_blocked(f"risk_guard: {decision.reason}", pb.name)
@@ -17481,7 +17664,7 @@ class MT5Runner:
                 balance=float(acct.get("balance", 0.0)),
                 open_risk_money=open_risk,
                 new_risk_money=new_risk,
-                open_count=len(self.tick_manager.tickets()),
+                open_count=self._open_slot_count(),
                 unstopped_positions=unstopped)
             if decision.allowed:
                 return True, ""
@@ -17765,9 +17948,11 @@ class MT5Runner:
         # the same level — the second order is refused.  Different
         # levels are different setups: the desk legitimately works
         # an inversion pending and a judas/turtle market entry on
-        # the same frame (pinned by the telegram-control suite),
-        # and the one-PENDING rule in _place_pending_order still
-        # caps resting orders at one.
+        # the same frame (pinned by the telegram-control suite).
+        # Resting orders are capped by max_positions=3 in
+        # RiskGuards (_open_slot_count: positions + non-layer
+        # pendings) — the old one-PENDING rule is gone
+        # (rebuild 2026-11-28).
         if not is_layer and self._pending_orders:
             _tol = 0.25 * float(getattr(sig, "atr", 0.0) or 0.0)
             _twin = None
@@ -18030,7 +18215,8 @@ class MT5Runner:
         # Safety gates (order time, never silent): RiskGuards, then
         # margin + swing margin shield.  Both must pass — a refusal
         # is journalled + counted by leg.
-        if not self._check_risk_guards(pb, sig, lots, stop0, acct):
+        if not self._check_risk_guards(pb, sig, lots, stop0, acct,
+                                       is_layer=is_layer):
             return
         if not self._check_margin(pb, sig, lots, is_layer, acct):
             return
@@ -18323,11 +18509,15 @@ class MT5Runner:
         """Register a broker pending order in engine tracking.
 
         Step 4: premise and entry clock are derived from the
-        playbook name via the registry (``native_tf``), at this
-        single tracking point, so every caller — H1 path, native
+        playbook name via the registry (``trigger_tf`` — the
+        clock the playbook FIRES on, rebuild 2026-11-28; the
+        generation clock ``native_tf`` was the wrong key: an
+        M15-trigger playbook with an H1 generation clock got
+        premise "h1" and died on H1 closes), at this single
+        tracking point, so every caller — H1 path, native
         routes, layers, restart adoption — classifies the pending
         the same way without new arguments threaded through the
-        order path.  A native pending's entry window preserves the
+        order path.  A non-H1 pending's entry window preserves the
         H1 window's WALL duration (``pending_expiry_bars`` H1 bars)
         counted in entry-clock bars (ceil): qm_m5 gets 48 M5 bars
         (4h, same duration as before, finer granularity); qm_d1
@@ -18337,7 +18527,7 @@ class MT5Runner:
         index on the entry clock (len of that clock's frame), the
         same convention as ``_current_h1_bar``.
         """
-        entry_clock = _native_tf(playbook) or "H1"
+        entry_clock = _trigger_tf_of(playbook) or "H1"
         premise = "native" if entry_clock != "H1" else "h1"
         if premise == "native" and self._stack is not None:
             _frame = self._stack.frames.get(entry_clock)
@@ -18345,7 +18535,11 @@ class MT5Runner:
                 else int(placed_bar)
         else:
             entry_placed = int(placed_bar)
-        _minutes = {"M5": 5, "D1": 1440, "H1": 60}.get(entry_clock, 60)
+        # Rebuild 2026-11-28: M15 was missing here and defaulted
+        # to 60 minutes, so an M15 pending got ceil(240/60) = 4
+        # M15 bars = 1h of life, not the 4h wall duration.
+        _minutes = {"M5": 5, "M15": 15, "M30": 30, "D1": 1440,
+                    "H1": 60}.get(entry_clock, 60)
         _count = (int(self.cfg.pending_expiry_bars) * 60
                   + _minutes - 1) // _minutes
         state = PendingOrderState(
@@ -18423,17 +18617,16 @@ class MT5Runner:
                              score=None
                              ) -> bool:
         """Place a pending LIMIT / STOP and start tracking it.
-        Returns True when the broker accepted the order."""
-        # One-position rule: a pending order COUNTS — never a second
-        # pending while one pending is active, and never a base
-        # pending while a position is active.  A pending LAYER is the
-        # exception: it rides on the held position.
-        if (not is_layer and self.tick_manager.tickets()) \
-                or self._pending_orders:
-            self.journal.log_note(
-                f"mt5: pending {kind} NOT placed {pb.name}: already "
-                f"holding/pending")
-            return False
+        Returns True when the broker accepted the order.
+
+        Rebuild 2026-11-28: the structural one-position rule is
+        REMOVED — a second pending, or a base pending while
+        holding, is no longer refused here.  The cap is
+        max_positions=3, enforced in RiskGuards
+        (_check_risk_guards, upstream in _place_live_order, and
+        the decision-stage solvency check) via _open_slot_count
+        (held positions + non-layer pendings).  A layer pending
+        still rides on its parent position."""
         _t0 = time.monotonic()
         res = self.executor.place_order(request)
         self._health.note_order(time.monotonic() - _t0)
@@ -18467,7 +18660,7 @@ class MT5Runner:
             f"{'+' if sig.direction > 0 else '-'}1 "
             f"{request.volume} lots @ {level:.2f} "
             f"(ticket {res.ticket}) SL {request.stop_loss:.2f} "
-            f"expires H1 bar {state.expiry_bar}")
+            f"expires {state.entry_clock} bar {state.entry_expiry_bar}")
         # Pending chart + alert, marked PENDING: the entry line IS
         # the pending level (sig.entry_ref), the fill line comes
         # only when the market reaches it.

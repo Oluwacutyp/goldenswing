@@ -158,7 +158,7 @@ def test_runner_gate_refuses_duplicate_and_cooldown(tmp_path):
         fingerprint_ttl_sec=3600)
     runner = MT5Runner(cfg, feed=FakeFeed(), executor=FakeExecutor())
     runner._market_open = lambda: (True, "open")
-    runner._check_risk_guards = lambda *a: True
+    runner._check_risk_guards = lambda *a, **k: True
     runner._check_margin = lambda *a: True
     runner._alignment = SimpleNamespace(size_multiplier=1.0,
                                         alignment_label="D1_Only")
@@ -233,7 +233,7 @@ def _session_runner(tmp_path, **cfg_kw):
     executor = FakeExecutor()
     runner = MT5Runner(cfg, feed=FakeFeed(), executor=executor)
     runner._market_open = lambda: (True, "open")
-    runner._check_risk_guards = lambda *a: True
+    runner._check_risk_guards = lambda *a, **k: True
     runner._check_margin = lambda *a: True
     runner._alignment = SimpleNamespace(size_multiplier=1.0,
                                         alignment_label="D1_Only")

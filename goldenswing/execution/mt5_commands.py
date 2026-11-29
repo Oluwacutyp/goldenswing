@@ -725,12 +725,15 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
                     _t = _ftot() or {}
                 except Exception:
                     _t = {}
-                if _t.get("ineligible") or _t.get("refused"):
+                if (_t.get("ineligible") or _t.get("refused")
+                        or _t.get("shelf")):
                     lines.append(
                         f"  ➖ order path blocked nothing — "
                         f"candidates ended earlier: "
                         f"{_t.get('ineligible', 0)} ineligible · "
-                        f"{_t.get('refused', 0)} risk-refused "
+                        f"{_t.get('refused', 0)} risk-refused · "
+                        f"{_t.get('shelf', 0)} on the shelf "
+                        "(registered, awaiting a trigger) "
                         f"(reason codes in Decision Funnel below)")
         counts = stats.get("signal_counts") or {}
         lines.append("")
