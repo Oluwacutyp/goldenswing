@@ -180,6 +180,72 @@ def test_26_nov_pullback_sell_reads_buy():
     assert out_buy["direction"] == 1
 
 
+def test_one_close_beyond_is_acceptance_forming_not_rejection():
+    """One close beyond the level is acceptance FORMING, never
+    a vote against the break (survey finding 1.2): the old
+    rule scored a single confirming close as a rejection and
+    voted it against the displacement's direction — 52 of 295
+    judgments in the 10-day window.  Frame: displacement up
+    strong, exactly one of the last two closes beyond the
+    level, follow-through failed, HTF bias split, score on
+    its floor — so the acceptance read alone decides the
+    verdict.  Old: displacement +1, acceptance -1,
+    follow-through -1 -> abstain, fights the direction.
+    Fixed: acceptance +1 (forming) -> take."""
+    frame = _frame([3900.0] * 17 + [3905.0, 3903.0, 3899.0])
+    ev = _evidence(
+        observed={"entry": 3900.0, "stop": 3890.0,
+                  "stop_dist": 10.0, "bias_d1": 1,
+                  "bias_h4": -1, "session_bucket": "overlap"},
+        inferred={"score_total": 55.0, "score_flipped": False,
+                  "regime": "clean_trend", "posture": None,
+                  "journey_state": None, "room_r": 2.0})
+    dec = _decision(floor_result={"floor": 55.0, "total": 55.0,
+                                  "path": "INTRADAY_CONTINUATION"})
+    structure = measure_decision_structure(
+        candidate=_candidate(), evidence=ev, context=_TREND_CTX,
+        frames={"H1": frame}, entry_tf="H1", decision=dec)
+    assert structure.acceptance == "forming"
+    assert structure.acceptance_closes == 1
+    assert structure.acceptance_direction == 1
+    assert ("acceptance", 1) in [(r[0], r[1])
+                                 for r in structure.reads]
+    out = _judge(candidate=_candidate(), evidence=ev, decision=dec,
+                 frames={"H1": frame}, entry_tf="H1")
+    assert out["decision"] == "take"
+    assert out["direction"] == 1
+
+
+def test_zero_closes_beyond_stays_a_rejection():
+    """Boundary guard for the forming fix: with NO close
+    beyond the level the read stays a genuine rejection —
+    the leg displaced and both recent closes came back
+    inside, so the level held and the move failed.  The
+    acceptance read still votes against the displacement's
+    direction here."""
+    frame = _frame([3900.0] * 17 + [3905.0, 3899.0, 3898.0])
+    ev = _evidence(
+        observed={"entry": 3900.0, "stop": 3890.0,
+                  "stop_dist": 10.0, "bias_d1": 1,
+                  "bias_h4": -1, "session_bucket": "overlap"},
+        inferred={"score_total": 55.0, "score_flipped": False,
+                  "regime": "clean_trend", "posture": None,
+                  "journey_state": None, "room_r": 2.0})
+    dec = _decision(floor_result={"floor": 55.0, "total": 55.0,
+                                  "path": "INTRADAY_CONTINUATION"})
+    structure = measure_decision_structure(
+        candidate=_candidate(), evidence=ev, context=_TREND_CTX,
+        frames={"H1": frame}, entry_tf="H1", decision=dec)
+    assert structure.acceptance == "rejected"
+    assert structure.acceptance_closes == 0
+    assert ("acceptance", -1) in [(r[0], r[1])
+                                  for r in structure.reads]
+    out = _judge(candidate=_candidate(), evidence=ev, decision=dec,
+                 frames={"H1": frame}, entry_tf="H1")
+    assert out["decision"] == "abstain"
+    assert "fights the measured direction" in out["reason"]
+
+
 def test_invalid_geometry_abstains():
     out = _judge(candidate=_candidate(stop=3900.0))
     assert out["decision"] == "abstain"

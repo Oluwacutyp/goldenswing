@@ -207,7 +207,7 @@ class DecisionStructure:
     displacement: str = "absent"  # absent | none | weak | strong
     displacement_direction: int = 0
     displacement_atr: float | None = None
-    acceptance: str = "absent"  # absent | rejected | accepted
+    acceptance: str = "absent"  # absent | forming | rejected | accepted
     acceptance_direction: int = 0
     acceptance_closes: int = 0
     follow_through: str = "absent"  # absent | held | failed
@@ -306,10 +306,15 @@ def _measure_reaction(frame, *, entry: float, stop: float,
     weak).  The direction is the move's direction, never
     assumed to be the candidate's.  Acceptance: the last two
     closed bars' closes beyond the entry level in the
-    displacement direction (accepted) vs back inside
-    (rejected).  Follow-through: after the displacement
-    leg's extreme, the retracement fraction — held at <=
-    50% retraced, failed beyond it (the organ's rule)."""
+    displacement direction — two closes is confirmed
+    acceptance, ONE close is acceptance FORMING (a
+    confirming read, never a vote against the break), zero
+    closes with a displacement behind them is a genuine
+    rejection (the leg pushed out and both recent closes
+    came back inside: the level held).  Follow-through:
+    after the displacement leg's extreme, the retracement
+    fraction — held at <= 50% retraced, failed beyond it
+    (the organ's rule)."""
     out = {"displacement": "none", "displacement_direction": 0,
            "displacement_atr": None, "acceptance": "rejected",
            "acceptance_direction": 0, "acceptance_closes": 0,
@@ -365,7 +370,16 @@ def _measure_reaction(frame, *, entry: float, stop: float,
                   if (c - entry) * move_dir > 0] if move_dir else []
         out["acceptance_closes"] = len(beyond)
         out["acceptance_direction"] = move_dir
+        # Two closes beyond is confirmed acceptance; ONE
+        # close is acceptance forming — a confirming read,
+        # never a vote against the break (survey finding
+        # 1.2: the old rule scored a single confirming
+        # close as a rejection).  Zero closes with a
+        # displacement behind them is the genuine
+        # rejection: the leg pushed out and both recent
+        # closes came back inside.
         out["acceptance"] = ("accepted" if len(beyond) == 2
+                             else "forming" if len(beyond) == 1
                              else "rejected")
     # Follow-through: retracement of the leg from its extreme
     # to the last close, as a fraction of the leg.
@@ -514,6 +528,14 @@ def measure_decision_structure(*, candidate: dict,
                       structure.acceptance_direction,
                       f"{structure.acceptance_closes}/2 closes "
                       "beyond the level"))
+    elif structure.acceptance == "forming":
+        # One close beyond: acceptance forming — a
+        # confirming read for the displacement's
+        # direction, never a vote against it.
+        reads.append(("acceptance",
+                      structure.acceptance_direction,
+                      (f"{structure.acceptance_closes}/2 closes "
+                       "beyond the level (acceptance forming)")))
     elif structure.acceptance == "rejected":
         # A rejection votes against the displacement's
         # direction: the level held, the move failed.
