@@ -264,6 +264,85 @@ def test_no_reaction_read_abstains():
     assert "no reaction read confirms" in out["reason"]
 
 
+def test_missing_entry_frame_is_not_measured_on_h1():
+    """Survey finding 2.1: the entry-clock frame is missing
+    and only H1 bars are in hand — the reaction is NOT
+    measured on H1.  The old code fell back to the H1 frame
+    and read displacement / acceptance / follow-through off
+    it, so a missing M15 frame still took the trade on H1
+    evidence.  A missing frame is a missing measurement:
+    the reaction reads stay absent, the chart stays empty,
+    and the verdict abstains on no reaction read — the HTF
+    bias read alone never takes a trade."""
+    up = _frame([3900.0] * 17 + [3901.0, 3903.0, 3905.0])
+    # The entry clock is M15 (passed as entry_tf, the live
+    # path's shape); the frames carry H1 only.
+    structure = measure_decision_structure(
+        candidate=_candidate(intended_tf="M15"), evidence=_evidence(),
+        context=_TREND_CTX, frames={"H1": up}, entry_tf="M15",
+        decision=_decision())
+    assert structure.chart_tf is None
+    assert structure.bars == []
+    assert structure.displacement == "absent"
+    assert structure.acceptance == "absent"
+    assert structure.follow_through == "absent"
+    assert [r[0] for r in structure.reads] == ["htf_bias"]
+    out = _judge(candidate=_candidate(intended_tf="M15"),
+                 frames={"H1": up}, entry_tf="M15")
+    assert out["decision"] == "abstain"
+    assert "no reaction read confirms" in out["reason"]
+    # The same shape driven by the candidate's own
+    # intended_tf (entry_tf unset): still no H1 read.
+    structure2 = measure_decision_structure(
+        candidate=_candidate(intended_tf="M15"), evidence=_evidence(),
+        context=_TREND_CTX, frames={"H1": up}, entry_tf=None,
+        decision=_decision())
+    assert structure2.chart_tf is None
+    assert structure2.displacement == "absent"
+
+
+def test_entry_frame_present_measures_on_it():
+    """Control for the missing-frame fix: when the entry
+    clock's own frame IS in hand, the reaction is measured
+    on it, unchanged — the fix removes only the silent
+    substitution, never the measurement itself."""
+    up = _frame([3900.0] * 17 + [3901.0, 3903.0, 3905.0])
+    structure = measure_decision_structure(
+        candidate=_candidate(intended_tf="M15"), evidence=_evidence(),
+        context=_TREND_CTX, frames={"M15": up}, entry_tf="M15",
+        decision=_decision())
+    assert structure.chart_tf == "M15"
+    assert structure.displacement == "strong"
+    # The chart carries the frame's tail (CHART_BARS = 12),
+    # not the whole frame.
+    assert len(structure.bars) == 12
+    out = _judge(candidate=_candidate(intended_tf="M15"),
+                 frames={"M15": up}, entry_tf="M15")
+    assert out["decision"] == "take"
+    assert out["direction"] == 1
+
+
+def test_no_timeframe_measures_nothing():
+    """The `or \"H1\"` default is part of the same shape:
+    a candidate carrying no timeframe at all has no entry
+    clock to measure on, so the reaction reads stay absent
+    even though H1 bars are in hand — the code must not
+    assume H1."""
+    up = _frame([3900.0] * 17 + [3901.0, 3903.0, 3905.0])
+    structure = measure_decision_structure(
+        candidate=_candidate(), evidence=_evidence(),
+        context=_TREND_CTX, frames={"H1": up}, entry_tf=None,
+        decision=_decision())
+    assert structure.chart_tf is None
+    assert structure.bars == []
+    assert structure.displacement == "absent"
+    assert structure.acceptance == "absent"
+    assert structure.follow_through == "absent"
+    out = _judge(frames={"H1": up}, entry_tf=None)
+    assert out["decision"] == "abstain"
+    assert "no reaction read confirms" in out["reason"]
+
+
 def test_thin_evidence_abstains():
     # Nothing measured at all: no bias, no score, no floor,
     # no regime, no bars — no reads, no direction.

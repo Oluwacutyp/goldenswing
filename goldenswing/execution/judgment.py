@@ -494,17 +494,23 @@ def measure_decision_structure(*, candidate: dict,
         target_level=target_level)
 
     # Reaction reads from the entry-clock bars (live path).
+    # The entry clock is the playbook's own clock (entry_tf,
+    # else the candidate's intended_tf).  When that frame is
+    # not in hand there is NO measurement: the reaction reads
+    # stay absent and the chart stays empty.  The clock is
+    # never substituted with H1 (survey finding 2.1) — a
+    # missing frame is a missing measurement, not a
+    # measurement on another clock — and a candidate with no
+    # timeframe at all has no entry clock to measure on, so
+    # the old `or "H1"` default is gone with the fallback.
     entry_frame = None
     chart_tf = None
     if frames:
-        tf = entry_tf or candidate.get("intended_tf") or "H1"
-        entry_frame = frames.get(tf)
-        if entry_frame is not None:
-            chart_tf = tf
-        else:
-            entry_frame = frames.get("H1")
+        tf = entry_tf or candidate.get("intended_tf")
+        if tf:
+            entry_frame = frames.get(tf)
             if entry_frame is not None:
-                chart_tf = "H1"
+                chart_tf = tf
     # The chart the record carries: the recent entry-clock
     # candles around the level, most recent last — the bars
     # themselves, not just the computed numbers.  No frame =
