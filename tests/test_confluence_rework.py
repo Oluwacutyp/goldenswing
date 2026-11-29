@@ -695,6 +695,20 @@ def _drive_floor(tmp_path, *, verdict_extra, fake):
     return runner, stats, recs
 
 
+def test_absent_bias_in_verdict_journals_absent_not_a_number(tmp_path):
+    """Survey finding 2.3, journal half: a verdict carrying no
+    HTF bias at all (None, never fabricated) flows through
+    _run_one_playbook without raising — the old journal line
+    formatted ``{None:+d}`` and crashed — and the journal says
+    "D1 absent / H4 absent", never a number that was never
+    measured."""
+    _drive_floor(
+        tmp_path, verdict_extra={"bias_d1": None, "bias_h4": None},
+        fake=_fake_asym(**_DIAGNOSED))
+    journal = (tmp_path / "mt5_journal.jsonl").read_text()
+    assert "hierarchy: D1 absent / H4 absent" in journal
+
+
 def test_continuation_signal_routes_to_intraday_continuation_floor(
         tmp_path):
     # (i) Diagnosed shape + arm == "continuation": Location 3.6

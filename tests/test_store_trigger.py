@@ -143,18 +143,42 @@ def test_translator_short_uses_top_edge_and_measured_bias():
     assert out["entry_clock"] == "H1"
 
 
-def test_translator_no_live_setup_falls_back_to_direction():
+def test_translator_no_live_setup_records_no_bias():
+    # Survey finding 2.3: with no live setup at all there is no
+    # measured bias — the translator records ABSENT (None), never
+    # the setup's direction restated as a bias.  The old code
+    # fell back to the direction, and the judgment's htf_bias
+    # read then voted for the candidate out of nothing.
     setup = TrackedSetup(
         setup_id="x", parent_setup_id="", playbook="inversion",
         route="h1_roster", direction=-1,
         entry_zone=[1990.0, 1995.0], entry_ref=1992.0,
         invalidation=1998.0, trigger_tf="M15")
     out = _store_setup_as_hierarchy(setup, None)
-    assert out["bias_h4"] == -1
+    assert out["bias_h4"] is None
     assert out["h4_context"] == ""
     assert out["h4_highs"] == [] and out["h4_lows"] == []
     assert out["regime"] == "trend"
-    assert out["bias_d1"] == -1
+    assert out["bias_d1"] is None
+
+
+def test_translator_flat_bias_is_measured_not_absent():
+    # A measured flat (0) is a value, not an absence: the live
+    # setup's 0 passes through as 0 (the judgment maps it to no
+    # vote on its own — the translator must not turn it into
+    # None, and must never turn it into the direction).
+    setup = TrackedSetup(
+        setup_id="x", parent_setup_id="", playbook="inversion",
+        route="h1_roster", direction=1,
+        entry_zone=[1990.0, 1995.0], entry_ref=1992.0,
+        invalidation=1988.0, trigger_tf="M15")
+    live = {"bias_h4": 0, "h4_context": "flat",
+            "h4_highs": [], "h4_lows": [],
+            "regime": "range", "bias_d1": 0}
+    out = _store_setup_as_hierarchy(setup, live)
+    assert out["bias_h4"] == 0
+    assert out["bias_d1"] == 0
+    assert out["regime"] == "range"
 
 
 # ------------------------------------------------------- the store fire

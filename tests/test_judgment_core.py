@@ -264,6 +264,33 @@ def test_no_reaction_read_abstains():
     assert "no reaction read confirms" in out["reason"]
 
 
+def test_absent_htf_bias_casts_no_vote():
+    """Survey finding 2.3, judgment half: when the observed
+    evidence carries NO HTF bias at all (the live verdict
+    records it absent instead of fabricating the direction),
+    the judgment takes no htf_bias vote — the reads list is
+    empty, not a self-confirming vote for the candidate.
+    Control is test_no_reaction_read_abstains / the
+    missing-frame test, where a real agreeing bias IS the
+    only read."""
+    flat = _frame([3900.0] * 20)
+    no_bias = _evidence(observed={
+        "entry": 3900.0, "stop": 3890.0, "stop_dist": 10.0,
+        "bias_d1": None, "bias_h4": None,
+        "session_bucket": "overlap"})
+    structure = measure_decision_structure(
+        candidate=_candidate(), evidence=no_bias,
+        context=_TREND_CTX, frames={"H1": flat}, entry_tf="H1",
+        decision=_decision())
+    assert structure.bias_d1 is None
+    assert structure.bias_h4 is None
+    assert structure.reads == []
+    out = _judge(frames={"H1": flat}, entry_tf="H1",
+                 evidence=no_bias)
+    assert out["decision"] == "abstain"
+    assert "no measured direction" in out["reason"]
+
+
 def test_missing_entry_frame_is_not_measured_on_h1():
     """Survey finding 2.1: the entry-clock frame is missing
     and only H1 bars are in hand — the reaction is NOT

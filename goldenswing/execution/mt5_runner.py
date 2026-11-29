@@ -1329,6 +1329,18 @@ def _safe_atr(frame) -> float:
         return 0.0
 
 
+def _measured_bias(value) -> int | None:
+    """A bias as measured: +1 / -1 / 0 (flat) pass through; anything
+    else — missing, None, out of range — is absent, never invented
+    (survey finding 2.3: a missing bias is never the candidate's
+    direction, and a fabricated 0 is never a measured flat)."""
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return None
+    return v if v in (1, -1, 0) else None
+
+
 def _store_setup_as_hierarchy(setup, live_setup) -> dict:
     """Translate a store TrackedSetup into a hierarchy-shaped dict.
 
@@ -1341,9 +1353,11 @@ def _store_setup_as_hierarchy(setup, live_setup) -> dict:
     verdict.  A store setup carries its own geometry (entry zone,
     the H4 context comes from the runner's MEASURED live setup —
     never assumed equal to the setup's direction (the
-    ``_live_verdict`` comment at the bias read) — with the
-    direction as the fallback when there is no live setup at all
-    (the same fallback ``_live_verdict`` itself uses).
+    ``_live_verdict`` comment at the bias read) — with NO bias
+    recorded at all when there is no live setup (survey finding
+    2.3: a missing measurement is never the direction; the
+    verdict and the journal say so, and no vote is manufactured
+    downstream).
 
     ``buf`` is the stop distance beyond the zone edge on the
     invalidation side, so ``check_live_trigger``'s stop lands
@@ -1368,12 +1382,12 @@ def _store_setup_as_hierarchy(setup, live_setup) -> dict:
         "direction": direction,
         "zone": {"top": hi, "bottom": lo},
         "buf": buf,
-        "bias_h4": int(live.get("bias_h4", direction)),
+        "bias_h4": _measured_bias(live.get("bias_h4")),
         "h4_context": str(live.get("h4_context", "") or ""),
         "h4_highs": [float(p) for p in (live.get("h4_highs") or [])],
         "h4_lows": [float(p) for p in (live.get("h4_lows") or [])],
         "regime": str(regime),
-        "bias_d1": int(live.get("bias_d1", direction)),
+        "bias_d1": _measured_bias(live.get("bias_d1")),
         "range": live.get("range"),
         "entry_clock": str(setup.trigger_tf or "H1"),
     }
@@ -14345,10 +14359,18 @@ class MT5Runner:
         # ``bias_h4 = direction`` and logged "H4 agrees", which was
         # false on every pullback verdict (H4 +1, direction -1)
         # and hid the 2026-10-16 root cause in the journal.
-        # Missing setup (legacy callers) falls back to the
-        # direction, exactly as before.
+        # The fallback below it kept the same fabrication for the
+        # missing-key case (``setup.get("bias_h4", direction)``):
+        # a setup carrying no bias at all recorded the
+        # candidate's own direction as the "measured" bias, and
+        # the judgment's htf_bias read then voted for the
+        # candidate out of nothing (survey finding 2.3).  A
+        # missing bias is now absent (None) — the verdict says
+        # so in the legs and the journal, and no vote is
+        # manufactured downstream.  A measured flat (0) still
+        # passes through as 0: flat is a value, absence is not.
         setup = pend.get("setup") or {}
-        bias_h4 = int(setup.get("bias_h4", direction))
+        bias_h4 = _measured_bias(setup.get("bias_h4"))
         h4_context = str(setup.get("h4_context", "") or "")
         # Regime rides on the verdict: "trend" (default), "range"
         # (D1 flat + defined range), and the range def itself.
@@ -14357,7 +14379,7 @@ class MT5Runner:
         # 1.7): the old size_mult 0.5 (choppy regime = half size)
         # is gone.
         regime = str(setup.get("regime", "trend"))
-        bias_d1 = int(setup.get("bias_d1", direction))
+        bias_d1 = _measured_bias(setup.get("bias_d1"))
         state = states[t] if 0 <= t < len(states) else None
         feats = getattr(state, "features", None) \
             if state is not None else None
@@ -14381,11 +14403,24 @@ class MT5Runner:
                 "BREAKOUT_TREND (D1 flat, range edge broken — "
                 "trend playbooks armed in breakout direction)")
         else:
-            legs["d1_bias"]["reason"] = \
-                f"D1 bias {direction:+d} (closed bars)"
-        legs["h4_agree"]["reason"] = (
-            f"H4 {h4_context or 'context'} {bias_h4:+d} (closed) — "
-            f"POI supplier, direction stays D1 {direction:+d}")
+            # The D1 bias as measured — absent when the setup
+            # carried none (survey finding 2.3), never the
+            # direction restated as a bias.
+            if bias_d1 is not None:
+                legs["d1_bias"]["reason"] = \
+                    f"D1 bias {bias_d1:+d} (closed bars)"
+            else:
+                legs["d1_bias"]["reason"] = (
+                    "D1 bias absent (no measured bias — the "
+                    "direction is the setup's own, not a D1 read)")
+        if bias_h4 is not None:
+            legs["h4_agree"]["reason"] = (
+                f"H4 {h4_context or 'context'} {bias_h4:+d} (closed) — "
+                f"POI supplier, direction stays D1 {direction:+d}")
+        else:
+            legs["h4_agree"]["reason"] = (
+                f"H4 {h4_context or 'context'} bias absent (closed) — "
+                f"POI supplier, direction stays D1 {direction:+d}")
         if setup.get("arm") == "continuation":
             # The zone here is the broken H1 level's retest band,
             # NOT an H4 POI — the verdict must not claim otherwise.
@@ -16298,6 +16333,16 @@ class MT5Runner:
                     pb.name, sig, verdict,
                     alignment_label=getattr(
                         self._alignment, "alignment_label", None))
+            # The live verdict records an absent bias as None
+            # (survey finding 2.3): the journal prints "absent",
+            # never a formatted number that was never measured
+            # (``{None:+d}`` would raise here instead).
+            _d1_txt = (f"{verdict['bias_d1']:+d}"
+                       if verdict.get("bias_d1") is not None
+                       else "absent")
+            _h4_txt = (f"{verdict['bias_h4']:+d}"
+                       if verdict.get("bias_h4") is not None
+                       else "absent")
             self.journal.log_note(
                 f"mt5 [{tag}] {pb.name} "
                 f"{'+' if sig.direction > 0 else '-'}1 "
@@ -16305,8 +16350,8 @@ class MT5Runner:
                 f"conf={conf:.0f} "
                 f"entry~{sig.entry_ref:.1f} stop~{sig.invalidation:.1f} "
                 f"factors={'+'.join(notes) if notes else '-'} "
-                f"hierarchy: D1 {verdict['bias_d1']:+d} / H4 "
-                f"{verdict['bias_h4']:+d} / {verdict['trigger']} / "
+                f"hierarchy: D1 {_d1_txt} / H4 "
+                f"{_h4_txt} / {verdict['trigger']} / "
                 f"{verdict['entry_clock']} amd:{verdict.get('amd_phase')} "
                 f"qm:{verdict.get('qm', {}).get('status')} "
                 f"vol:{(verdict.get('volume') or {}).get('volume_ratio')}")

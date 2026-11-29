@@ -919,6 +919,81 @@ def test_runner_live_verdict_shape(tmp_path):
     assert verdict["entry_clock"] in ("M15", "M30")
 
 
+def test_live_verdict_no_setup_records_absent_bias(tmp_path):
+    """Survey finding 2.3: a live verdict built with no setup
+    (and so no bias at all) records the biases as ABSENT
+    (None), never the candidate's own direction.  The old
+    code defaulted both to the direction, and the judgment's
+    htf_bias read then voted for the candidate out of
+    nothing — invisible in the journal, which printed the
+    direction as a measured bias."""
+    runner = _runner(tmp_path, m15_n=24)
+    h1_closed = runner._stack.frames["H1"]
+    pend = {"trigger": "BOS_bull", "direction": 1, "entry": 2001.8,
+            "stop": 1991.85, "target": 2021.7,
+            "zone": runner._live_setup["zone"],
+            "entry_clock": "M15", "h1_open": FORMING_OPEN}
+    from goldenswing.features.engine import read_and_featurize
+    states = read_and_featurize(h1_closed, None)
+    verdict = runner._live_verdict(
+        pend, _tick("2026-10-14 10:46", 2001.9), h1_closed, states,
+        len(h1_closed) - 1)
+    assert verdict["bias_d1"] is None
+    assert verdict["bias_h4"] is None
+    assert "absent" in verdict["legs"]["d1_bias"]["reason"]
+    assert "absent" in verdict["legs"]["h4_agree"]["reason"]
+    assert "+1" not in verdict["legs"]["d1_bias"]["reason"]
+
+
+def test_live_verdict_measured_bias_against_direction_passes_through(
+        tmp_path):
+    """Control: a setup that DOES carry a bias passes it through
+    unchanged — including a bias AGAINST the direction (the
+    pullback case the old comment names: H4 +1, direction -1
+    was the 2026-10-16 root cause).  The fix removes only the
+    fabrication, never the measurement."""
+    runner = _runner(tmp_path, m15_n=24)
+    h1_closed = runner._stack.frames["H1"]
+    pend = {"trigger": "BOS_bear", "direction": -1, "entry": 2001.8,
+            "stop": 2011.85, "target": 1981.7,
+            "zone": runner._live_setup["zone"],
+            "entry_clock": "M15", "h1_open": FORMING_OPEN,
+            "setup": {"bias_d1": 1, "bias_h4": 1,
+                      "h4_context": "pullback", "regime": "trend"}}
+    from goldenswing.features.engine import read_and_featurize
+    states = read_and_featurize(h1_closed, None)
+    verdict = runner._live_verdict(
+        pend, _tick("2026-10-14 10:46", 2001.9), h1_closed, states,
+        len(h1_closed) - 1)
+    assert verdict["bias_d1"] == 1
+    assert verdict["bias_h4"] == 1
+    assert verdict["legs"]["d1_bias"]["reason"] == \
+        "D1 bias +1 (closed bars)"
+    assert "+1" in verdict["legs"]["h4_agree"]["reason"]
+
+
+def test_live_verdict_flat_bias_is_measured(tmp_path):
+    """A measured flat (0) is a value, not an absence: a setup
+    carrying bias 0 keeps 0 on the verdict (the judgment maps
+    it to no vote on its own).  Only a MISSING bias is None."""
+    runner = _runner(tmp_path, m15_n=24)
+    h1_closed = runner._stack.frames["H1"]
+    pend = {"trigger": "BOS_bull", "direction": 1, "entry": 2001.8,
+            "stop": 1991.85, "target": 2021.7,
+            "zone": runner._live_setup["zone"],
+            "entry_clock": "M15", "h1_open": FORMING_OPEN,
+            "setup": {"bias_d1": 0, "bias_h4": 0,
+                      "h4_context": "flat", "regime": "range"}}
+    from goldenswing.features.engine import read_and_featurize
+    states = read_and_featurize(h1_closed, None)
+    verdict = runner._live_verdict(
+        pend, _tick("2026-10-14 10:46", 2001.9), h1_closed, states,
+        len(h1_closed) - 1)
+    assert verdict["bias_d1"] == 0
+    assert verdict["bias_h4"] == 0
+    assert "+0" in verdict["legs"]["h4_agree"]["reason"]
+
+
 def test_runner_full_live_path_places_order(tmp_path):
     """Touch (tick) + POI confirm (already-closed composing bars) ->
     the signal path runs and places the order: the whole live
