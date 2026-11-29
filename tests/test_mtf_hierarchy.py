@@ -17,7 +17,7 @@ from goldenswing.confluence import ConfluenceEngine
 from goldenswing.execution.learning import TradeJournal
 from goldenswing.execution.risk import RiskGuards, RiskConfig
 from goldenswing.live.hierarchy import (TimeframeStack, evaluate_hierarchy,
-                                        verdict_permits)
+                                        paper_verdict_permits)
 from goldenswing.live.multitf import atr14, find_swings
 
 
@@ -275,10 +275,10 @@ def test_qm_leg_never_gates():
     assert v3["qm"]["status"] == "qm_stale"
 
 
-def test_verdict_permits_direction():
+def test_paper_verdict_permits_direction():
     v = evaluate_hierarchy(passing_stack(), asof=KILLZONE_ASOF, swing_n=1)
-    assert verdict_permits(v, +1) == (True, "")
-    ok, reason = verdict_permits(v, -1)
+    assert paper_verdict_permits(v, +1) == (True, "")
+    ok, reason = paper_verdict_permits(v, -1)
     assert ok is False and reason.startswith("hierarchy:direction_mismatch")
     blocked = evaluate_hierarchy(passing_stack(), asof=KILLZONE_ASOF,
                                  swing_n=1)
@@ -286,7 +286,7 @@ def test_verdict_permits_direction():
     blocked["blocked_leg"] = "h4_agree"
     blocked["legs"]["h4_agree"] = {"passed": False,
                                    "reason": "h4_against_d1: test"}
-    ok, reason = verdict_permits(blocked, +1)
+    ok, reason = paper_verdict_permits(blocked, +1)
     assert ok is False and reason.startswith("hierarchy:h4_agree")
 
 

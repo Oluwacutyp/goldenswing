@@ -689,8 +689,15 @@ def _qm_leg(qm_touch: dict | None, bias: int, asof) -> dict:
     return out
 
 
-def verdict_permits(verdict: dict, direction: int) -> tuple[bool, str]:
-    """Does a hierarchy verdict permit a signal of ``direction``?
+def paper_verdict_permits(verdict: dict, direction: int) -> tuple[bool, str]:
+    """Does a hierarchy verdict permit a PAPER signal of ``direction``?
+
+    PAPER ONLY, never live (survey finding 3.2): the live MT5 path
+    never calls this check — it is gate 0 of the paper gate
+    (:meth:`goldenswing.confluence.ConfluenceEngine.gate_paper_signal`),
+    its only production caller.  The name used to lack the ``paper_``
+    prefix and present itself as a general permission check; it
+    permits nothing live and never did.
 
     Returns ``(True, "")`` or ``(False, "hierarchy:<leg>:<reason>")``.
     A verdict that allows the opposite direction does NOT permit

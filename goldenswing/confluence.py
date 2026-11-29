@@ -493,8 +493,8 @@ class ConfluenceEngine:
            estimate is used (paper loop).
         """
         if hierarchy_verdict is not None:
-            from .live.hierarchy import verdict_permits
-            ok, reason = verdict_permits(hierarchy_verdict,
+            from .live.hierarchy import paper_verdict_permits
+            ok, reason = paper_verdict_permits(hierarchy_verdict,
                                          signal.direction)
             if not ok:
                 return False, reason
