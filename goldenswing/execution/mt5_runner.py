@@ -4657,7 +4657,9 @@ class MT5Runner:
             changed = False
             remaining = []
             for entry in st["pending"]:
-                resolution = resolve_record(entry, h1, atr_values)
+                resolution = resolve_record(
+                    entry, h1, atr_values,
+                    skip=tuple(entry.get("resolved") or ()))
                 if resolution is None:
                     # Bar unknown to the frame: if the frame has
                     # moved past it, its window fell out of the
@@ -5725,8 +5727,12 @@ class MT5Runner:
                 import datetime as _dt
 
                 from ..forecast.mtf import bundle_accrual
+                # D7: the forecaster's cached bundle, not another
+                # joblib.load of the multi-hundred-MB file on
+                # every manifest render.
+                _bundle, _bnote = self._forecaster._load_bundle()
                 acc = bundle_accrual(self._forecaster.bundle_path,
-                                     h1)
+                                     h1, bundle=_bundle)
                 block["ensemble"] = {
                     "version": (self._forecaster.status_dict()
                                 or {}).get("version"),
@@ -7728,8 +7734,12 @@ class MT5Runner:
                 import datetime as _dt
 
                 from ..forecast.mtf import bundle_accrual
+                # D7: the forecaster's cached bundle, not another
+                # joblib.load of the multi-hundred-MB file on
+                # every /status render.
+                _bundle, _bnote = self._forecaster._load_bundle()
                 acc = bundle_accrual(self._forecaster.bundle_path,
-                                     h1_frame)
+                                     h1_frame, bundle=_bundle)
                 bars = acc["new_bars"] if acc["new_bars"] \
                     is not None else "—"
                 lines.append(
@@ -8122,6 +8132,12 @@ class MT5Runner:
                 self.journal.log_note(f"forecast: {note}")
             text, note, record = self._forecaster.score_and_record(
                 frames)
+            if record is not None:
+                # D7: the D1 scoring already scored this H1 bar —
+                # the H1 cadence below must not score it a second
+                # time (two full MTF builds + two journal records
+                # for one bar).
+                self._forecast_last_scored_h1_bar = h1_frame.index[-1]
             self._forecast_consecutive_failures = 0
             if record is not None:
                 _last = getattr(

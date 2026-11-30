@@ -373,7 +373,8 @@ def test_f2_retraining_event_keeps_the_cycle_running(tmp_path):
     summary = train_trained(frames, trained_path)
     assert summary["train_rows"] >= 500
 
-    runner._stack = SimpleNamespace(frames=_walk_frames(2113))
+    frames2 = _walk_frames(2113)
+    runner._stack = SimpleNamespace(frames=frames2)
     runner._maybe_forecast_alert()
     assert not any("forecast alert failed" in n
                    for n in runner.journal.notes)
@@ -382,6 +383,23 @@ def test_f2_retraining_event_keeps_the_cycle_running(tmp_path):
     forecasts = [r for r in runner.journal.records
                  if r.get("type") == "forecast"]
     assert len(forecasts) > 1, "cycle must keep journaling post-train"
+    # D7 (lane-forecast1): the post-train call journals the new D1
+    # bar; the H1 cadence is the same bar and must not be scored
+    # twice. A genuinely new H1 bar journals the H1 record.
+    h1 = frames2["H1"]
+    last_close = float(h1["close"].iloc[-1])
+    extra = pd.DataFrame(
+        {"open": [last_close], "high": [last_close + 0.4],
+         "low": [last_close - 0.4], "close": [last_close]},
+        index=[h1.index[-1] + pd.Timedelta(hours=1)])
+    frames2["H1"] = pd.concat([h1, extra])
+    runner._maybe_forecast_alert()
+    assert not any("forecast alert failed" in n
+                   for n in runner.journal.notes)
+    assert not any("outlook unavailable" in n
+                   for n in runner.journal.notes)
+    forecasts = [r for r in runner.journal.records
+                 if r.get("type") == "forecast"]
     latest = forecasts[-1]
     assert latest["cadence"] == "H1"
     assert "24" in latest["horizons"]  # ensemble ranks still lead
@@ -409,7 +427,12 @@ def test_runner_real_cycle_journals_both_cadences(tmp_path):
                    for n in runner.journal.notes)
     forecasts = [r for r in runner.journal.records
                  if r.get("type") == "forecast"]
-    assert {r["cadence"] for r in forecasts} == {"D1", "H1"}
+    # D7 (lane-forecast1): the D1 close and the H1 close that
+    # coincides with it are the SAME bar — the D1 scoring already
+    # scored it, so the H1 cadence must not score it a second time.
+    # One call journals ONE record (D1); the H1 record arrives
+    # below, on a genuinely new H1 bar.
+    assert {r["cadence"] for r in forecasts} == {"D1"}
     for r in forecasts:
         assert r["horizons"]["24"]["up"] == pytest.approx(66.0, abs=2.0)
         assert r["alert_fired"] is False
@@ -424,5 +447,5 @@ def test_runner_real_cycle_journals_both_cadences(tmp_path):
                    for n in runner.journal.notes)
     forecasts = [r for r in runner.journal.records
                  if r.get("type") == "forecast"]
-    assert [r["cadence"] for r in forecasts].count("H1") == 2
+    assert [r["cadence"] for r in forecasts].count("H1") == 1
     assert [r["cadence"] for r in forecasts].count("D1") == 1

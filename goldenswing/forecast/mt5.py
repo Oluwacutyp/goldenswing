@@ -193,7 +193,12 @@ class MT5Forecaster:
             return None, (
                 f"too few usable MTF rows for training "
                 f"({usable} < {MIN_USABLE_ROWS_TRAIN})")
-        need, reason = needs_training(self.bundle_path, h1)
+        # D7: the cached bundle, not another joblib.load — the
+        # D1 close used to re-read the multi-hundred-MB file here
+        # on top of the scoring load.
+        bundle, _bundle_note = self._load_bundle()
+        need, reason = needs_training(
+            self.bundle_path, h1, bundle=bundle)
         if not need:
             return None, f"bundle current: {reason}"
         self._training = True
@@ -266,7 +271,11 @@ class MT5Forecaster:
         generation and alerting are separate facts and are recorded
         as such (Nov 3 audit acceptance)."""
         try:
+            import time as _time
+
+            _t0 = _time.perf_counter()
             text, note = self.maybe_alert(frames)
+            _scored_s = _time.perf_counter() - _t0
         except Exception as exc:  # noqa: BLE001 — recorded, then raised
             # A scoring raise must still land on the status surface:
             # /status reads _last_error, and a raise bypassing it is
@@ -279,6 +288,10 @@ class MT5Forecaster:
                 or self._last_evaluation is None:
             return text, note, None
         bar_time, ranks = self._last_evaluation
+        # D7: the scoring cost rides the note, so the journal shows
+        # how long a scoring took instead of the command just
+        # taking years in silence.
+        note = f"{note} (scored in {_scored_s:.2f}s)"
         bundle, _bundle_note = self._load_bundle()
         meta = bundle if isinstance(bundle, dict) else {}
         horizon_ranks = {

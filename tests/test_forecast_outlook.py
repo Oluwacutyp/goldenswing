@@ -144,13 +144,20 @@ def test_probabilities_earned_and_kept_separate():
     probs = outlook["horizons"]["24"]["probabilities"]
     assert probs["state"] == "calibrated"
     assert probs["n"] == 40
-    # endpoint-sign frequencies: deadband ~0.138 → up .8 / dn .2
-    assert probs["up"] == pytest.approx(0.8)
-    assert probs["dn"] == pytest.approx(0.2)
-    assert probs["neutral"] == pytest.approx(0.0)
+    # SHRUNK rates (lane-forecast1, D3): the raw band frequencies
+    # (up .8 / dn .2 / neutral 0, large-up .75 / large-dn .1) are
+    # pulled toward the horizon base rate with 10 pseudo-counts
+    # (prior blended 50/50 with uniform), so no rate prints 0%
+    # or 100% while the evidence is finite.  Here the base rate
+    # IS the band rate (the whole horizon pool is this band), so
+    # up = (32 + 10*(.5*.8 + .5/3))/50 = .7533, dn .2133,
+    # neutral .0333, large-up .725, large-dn .14.
+    assert probs["up"] == pytest.approx(0.7533, abs=1e-3)
+    assert probs["dn"] == pytest.approx(0.2133, abs=1e-3)
+    assert probs["neutral"] == pytest.approx(0.0333, abs=1e-3)
     # large-move frequencies are a DIFFERENT question (barrier race)
-    assert probs["large_up"] == pytest.approx(0.75)
-    assert probs["large_dn"] == pytest.approx(0.1)
+    assert probs["large_up"] == pytest.approx(0.725, abs=1e-3)
+    assert probs["large_dn"] == pytest.approx(0.14, abs=1e-3)
     assert probs["large_up"] != probs["up"]
 
 
@@ -200,7 +207,12 @@ def test_deadband_makes_flat_reads_neutral():
     ho = outlook["horizons"]["24"]
     assert ho["direction"] == "NEUTRAL"
     assert ho["point_price"] == pytest.approx(CLOSE, abs=0.6)
-    assert ho["probabilities"]["neutral"] == pytest.approx(0.0)
+    # SHRUNK (lane-forecast1, D3): the raw neutral rate is 0.0
+    # (every ±1% return clears the 0.15 deadband), but the
+    # shrunk rate keeps 10 pseudo-counts at the uniform-blended
+    # prior, so it reads (0 + 10/6)/50 = .0333, never 0%.
+    assert ho["probabilities"]["neutral"] == pytest.approx(
+        0.0333, abs=1e-3)
 
 
 def test_unscored_horizon_reports_unscored():
@@ -297,7 +309,9 @@ def test_card_leads_with_numbers_ranks_auxiliary():
     assert "new crossing: big-move rank 85 UP @1d" in lines[1]
     assert lines[2].startswith("12h DOWN →")
     assert lines[3].startswith("1d UP →")
-    assert "range" in lines[3] and "P up 80%" in lines[3]
+    # SHRUNK (lane-forecast1, D3): the raw 80% up rate reads 75%
+    # after the 10-pseudo-count pull toward the horizon base rate.
+    assert "range" in lines[3] and "P up 75%" in lines[3]
     assert "horizons split" in card
     assert "1d UP vs 12h DOWN" in card
     aux = [ln for ln in lines if ln.startswith("ranks (auxiliary)")]

@@ -85,6 +85,13 @@ INTERVAL_COVERAGE = 0.80
 MIN_BAND_N = 30
 MIN_PROB_N = 20
 MIN_UNCOND_N = 50
+#: Shrinkage strength for the calibrated probabilities (D3):
+#: PROB_PRIOR_N pseudo-counts pull each band-conditional rate
+#: toward the horizon's unconditional base rate (blended 50/50
+#: with uniform, so the prior can never be degenerate).  A 46/46
+#: one-way band then reads ~94%, never 100% — the number says
+#: how thin the evidence is instead of printing certainty.
+PROB_PRIOR_N = 10
 #: Direction deadband: |expected return| within this fraction of
 #: the estimation sample's return stdev is NEUTRAL, not a call.
 DEADBAND_SIGMA = 0.15
@@ -155,6 +162,20 @@ def _dominant(up: float | None, dn: float | None
     if up is None or dn is None:
         return None, None
     return ("up", up) if up >= dn else ("dn", dn)
+
+
+def _horizon_pool(samples: list, horizon: int) -> list[dict]:
+    """Every resolved sample at this horizon, any band — the
+    unconditional base rate the shrunk probabilities pull toward."""
+    pool: list[dict] = []
+    for s in samples or []:
+        try:
+            if int(s.get("horizon")) != int(horizon):
+                continue
+        except (TypeError, ValueError):
+            continue
+        pool.append(s)
+    return pool
 
 
 def _band_pool(samples: list, horizon: int, dom_dir: str,
@@ -320,7 +341,8 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
             f"(< {MIN_BAND_N}) and unconditional sample below "
             f"{MIN_UNCOND_N}")
         out["probabilities"] = _probabilities(
-            cond_pool, deadband=None)
+            cond_pool, deadband=None,
+            prior_pool=_horizon_pool(samples, horizon))
         return out
 
     ret = est["ret_pct"]
@@ -354,7 +376,8 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
         "deadband_pct": _r(deadband, 3),
         "unavailable_reason": None,
     })
-    out["probabilities"] = _probabilities(cond_pool, deadband)
+    out["probabilities"] = _probabilities(
+        cond_pool, deadband, prior_pool=_horizon_pool(samples, horizon))
 
     # ── scenario + invalidation: the label machinery's barriers ──
     if atr is not None and atr > 0:
@@ -380,11 +403,20 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
 
 
 def _probabilities(cond_pool: list[dict],
-                   deadband: float | None) -> dict:
+                   deadband: float | None,
+                   prior_pool: list[dict] | None = None) -> dict:
     """Calibrated probabilities from the band-conditional resolved
     sample — or the honest uncalibrated state.  Direction
     (endpoint sign vs the deadband) and large-move (barrier-race
-    labels) are computed and reported SEPARATELY."""
+    labels) are computed and reported SEPARATELY.
+
+    D3: the rates are SHRUNK, not raw frequencies.  A raw 46/46
+    one-way band printed as P dn 100% / P up 0% — certainty from
+    46 samples.  Each rate is the posterior mean with
+    PROB_PRIOR_N pseudo-counts at a prior that blends the
+    horizon's unconditional base rate (the full resolved pool at
+    this horizon, any band) 50/50 with uniform, so no rate can
+    print 0% or 100% while the evidence is finite."""
     if len(cond_pool) < MIN_PROB_N:
         return {"state": "uncalibrated",
                 "reason": (f"band sample {len(cond_pool)} "
@@ -397,20 +429,57 @@ def _probabilities(cond_pool: list[dict],
                 "reason": "band sample lacks realized returns"}
     db = deadband if deadband is not None else \
         DEADBAND_SIGMA * float(np.std(ret))
-    up = float(np.mean(ret > db))
-    dn = float(np.mean(ret < -db))
-    neutral = float(np.mean(np.abs(ret) <= db))
+    n = int(len(ret))
+    up_c = int(np.sum(ret > db))
+    dn_c = int(np.sum(ret < -db))
+    neutral_c = n - up_c - dn_c
     y_up = [v for v in (_f(s.get("y_up")) for s in cond_pool)
             if v is not None]
     y_dn = [v for v in (_f(s.get("y_dn")) for s in cond_pool)
             if v is not None]
+    lu_c = int(sum(y_up))
+    ld_c = int(sum(y_dn))
+
+    def _prior(base: float | None, uniform: float) -> float:
+        # No base pool at all: the prior is uniform alone.
+        return uniform if base is None else 0.5 * base + 0.5 * uniform
+
+    prior_rets = np.array(
+        [v for v in (_f(s.get("ret_pct")) for s in (prior_pool or []))
+         if v is not None], dtype=float)
+    if len(prior_rets):
+        base_up = float(np.mean(prior_rets > db))
+        base_dn = float(np.mean(prior_rets < -db))
+        base_fl = float(np.mean(np.abs(prior_rets) <= db))
+    else:
+        base_up = base_dn = base_fl = None
+    prior_y_up = [v for v in
+                  (_f(s.get("y_up")) for s in (prior_pool or []))
+                  if v is not None]
+    prior_y_dn = [v for v in
+                  (_f(s.get("y_dn")) for s in (prior_pool or []))
+                  if v is not None]
+    base_lu = float(np.mean(prior_y_up)) if prior_y_up else None
+    base_ld = float(np.mean(prior_y_dn)) if prior_y_dn else None
+
+    def _shrunk(count: int, total: int, prior: float) -> float:
+        return _r((count + PROB_PRIOR_N * prior)
+                  / (total + PROB_PRIOR_N), 4)
+
     return {
-        "state": "calibrated", "n": int(len(ret)),
-        "up": _r(up, 4), "dn": _r(dn, 4), "neutral": _r(neutral, 4),
-        "large_up": (_r(float(np.mean(y_up)), 4) if len(y_up) >= MIN_PROB_N else None),
-        "large_dn": (_r(float(np.mean(y_dn)), 4) if len(y_dn) >= MIN_PROB_N else None),
-        "basis": (f"empirical frequencies of {len(ret)} resolved "
-                  f"forecasts in the current rank band"),
+        "state": "calibrated", "n": n,
+        "up": _shrunk(up_c, n, _prior(base_up, 1.0 / 3.0)),
+        "dn": _shrunk(dn_c, n, _prior(base_dn, 1.0 / 3.0)),
+        "neutral": _shrunk(neutral_c, n, _prior(base_fl, 1.0 / 3.0)),
+        "large_up": (_shrunk(lu_c, len(y_up), _prior(base_lu, 0.5))
+                     if len(y_up) >= MIN_PROB_N else None),
+        "large_dn": (_shrunk(ld_c, len(y_dn), _prior(base_ld, 0.5))
+                     if len(y_dn) >= MIN_PROB_N else None),
+        "basis": (
+            f"shrunk empirical frequencies of {n} resolved "
+            f"forecasts in the current rank band "
+            f"(prior: {PROB_PRIOR_N} pseudo-counts toward the "
+            f"horizon base rate, blended with uniform)"),
     }
 
 
@@ -485,9 +554,15 @@ def build_outlook(*, ranks: dict, close: float | None,
 # ── rendering (deterministic text; no LLM anywhere) ─────────────
 
 
-def horizon_line(tag: str, ho: dict) -> str:
+def horizon_line(tag: str, ho: dict,
+                 close: float | None = None) -> str:
     """One horizon's outlook in plain trader language, numbers
-    first.  An unavailable horizon says so and why."""
+    first.  An unavailable horizon says so and why.  The line
+    also carries what the output standard requires beyond the
+    numbers: ensemble disagreement (or its honest absence), the
+    scenario + invalidation behind the call, and — when the
+    spot is known — a flag when the whole interval sits on one
+    side of spot (an extreme call, not an ordinary range)."""
     if not ho or ho.get("direction") is None:
         return (f"{tag} outlook unavailable — "
                 f"{ho.get('unavailable_reason') if ho else 'no data'}")
@@ -508,13 +583,92 @@ def horizon_line(tag: str, ho: dict) -> str:
             line += (f" · large-up {probs['large_up']:.0%} / "
                      f"large-dn {probs['large_dn']:.0%}")
         line += f" (n={probs['n']})"
+    # D5: ensemble disagreement — the spread across the models,
+    # or its honest absence when only aggregate ranks exist.
+    dis = _f(ho.get("disagreement"))
+    if dis is not None:
+        line += f" · disagreement {dis:.2f}"
+    else:
+        line += " · disagreement n/a — aggregate ranks only"
+    # D4: an interval entirely below (or above) spot is an
+    # extreme call — flag it on the line, don't let it pass as
+    # an ordinary range.
+    if close is not None and iv.get("low") is not None \
+            and iv.get("high") is not None:
+        if float(iv["high"]) < float(close):
+            line += " ⚠ whole interval below spot"
+        elif float(iv["low"]) > float(close):
+            line += " ⚠ whole interval above spot"
+    # D5: scenario + invalidation — the label machinery's
+    # barriers, the condition that would prove the call wrong.
+    scenario = ho.get("scenario")
+    if scenario:
+        line += f" · {scenario}"
+        inv = _f(ho.get("invalidation"))
+        if inv is not None:
+            line += f" · invalidates at {inv:,.1f}"
     return line
 
 
-def contradiction_line(horizons: dict) -> str | None:
-    """Detection + naming only (narration is F2): when horizons
-    materially disagree — at least one UP and one DOWN call beyond
-    their deadbands — name the two most opposed clocks."""
+def _headline_contradiction(horizons: dict,
+                            headline: tuple | None) -> str | None:
+    """D2: the alert headline against the outlook.  A crossing
+    that fires UP while its own horizon reads DOWN (or nothing)
+    is a contradiction, not a lead — and so is a crossing every
+    other clock opposes.  None when the headline agrees with its
+    own horizon (or there is no headline to check)."""
+    if headline is None:
+        return None
+    try:
+        head_dir = str(headline[0]).lower()
+        h = int(headline[1])
+        rank = float(headline[2])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if head_dir not in ("up", "dn"):
+        return None
+    head_out = "UP" if head_dir == "up" else "DOWN"
+    opp_out = "DOWN" if head_dir == "up" else "UP"
+    tag = tag_for(h)
+    own = (horizons or {}).get(str(h)) or (horizons or {}).get(h) or {}
+    own_dir = own.get("direction") if isinstance(own, dict) else None
+    opp_tags = []
+    other_directional = 0
+    for key, ho in (horizons or {}).items():
+        try:
+            if int(key) == h:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if isinstance(ho, dict) and ho.get("direction") in ("UP", "DOWN"):
+            other_directional += 1
+            if ho.get("direction") == opp_out:
+                opp_tags.append(tag_for(int(key)))
+    head_txt = (f"big-move rank {rank:.0f} {head_out} @{tag}")
+    if own_dir == opp_out:
+        return (f"⚠ headline demoted: {head_txt} fired, but {tag} "
+                f"reads {own_dir} — the crossing is not the lead")
+    if own_dir == head_out:
+        # The headline agrees with its own horizon.  Other clocks
+        # reading the other way is the horizons-split rule's job,
+        # not a headline contradiction.
+        return None
+    if own_dir == "NEUTRAL":
+        tail = (f" and {', '.join(opp_tags)} read {opp_out}"
+                if opp_tags else "")
+        return (f"⚠ headline demoted: {head_txt} fired, but {tag} "
+                f"reads NEUTRAL{tail} — the crossing is not the lead")
+    if own_dir is None and opp_tags \
+            and len(opp_tags) == other_directional:
+        return (f"⚠ headline demoted: {head_txt} fired, but "
+                f"{', '.join(opp_tags)} read {opp_out} — the "
+                f"crossing is not the lead")
+    return None
+
+
+def _horizons_split_line(horizons: dict) -> str | None:
+    """The original split rule: at least one UP and one DOWN call
+    beyond their deadbands — name the two most opposed clocks."""
     ups: list[tuple[str, float]] = []
     dns: list[tuple[str, float]] = []
     for key, ho in (horizons or {}).items():
@@ -531,6 +685,90 @@ def contradiction_line(horizons: dict) -> str | None:
     dn_tag = min(dns, key=lambda p: p[1])[0]
     return (f"⚠ horizons split: {up_tag} UP vs {dn_tag} DOWN — "
             f"the clocks disagree across horizons")
+
+
+def ranks_disagreement_line(horizons: dict,
+                            ranks: dict | None) -> str | None:
+    """D2/D6: the rank read against the outlook.  On a horizon
+    where the dominant rank direction opposes the outlook
+    direction, the ranks and the numbers disagree — and the card
+    must say so, because the ranks line alone reads as a second
+    forecast.  NEUTRAL outlook is not opposition: a rank is a
+    percentile, not a direction, so a flat outlook next to a
+    high rank is a weak read, not a contradiction."""
+    if not ranks:
+        return None
+    opposed: list[tuple[str, str, str]] = []
+    for key in sorted((horizons or {}).keys(), key=lambda k: int(k)):
+        ho = horizons.get(key)
+        if not isinstance(ho, dict) \
+                or ho.get("direction") not in ("UP", "DOWN"):
+            continue
+        pair = (ranks or {}).get(key)
+        if pair is None:
+            try:
+                pair = (ranks or {}).get(int(key))
+            except (TypeError, ValueError):
+                pair = None
+        if not isinstance(pair, dict):
+            continue
+        up, dn = _f(pair.get("up")), _f(pair.get("dn"))
+        if up is None or dn is None or up == dn:
+            continue
+        rank_dir = "UP" if up > dn else "DOWN"
+        if rank_dir != ho["direction"]:
+            opposed.append((tag_for(int(key)), rank_dir,
+                            str(ho["direction"])))
+    if not opposed:
+        return None
+    groups: dict[tuple[str, str], list[str]] = {}
+    for tag, rank_dir, out_dir in opposed:
+        groups.setdefault((rank_dir, out_dir), []).append(tag)
+    if len(groups) == 1:
+        (rank_dir, out_dir), tags = next(iter(groups.items()))
+        return (f"⚠ ranks disagree with the outlook: the rank "
+                f"read is {rank_dir} on {', '.join(tags)} but the "
+                f"outlook reads {out_dir} there — ranks are "
+                f"percentiles, not direction")
+    parts = [f"{tag} ranks {rank_dir} but reads {out_dir}"
+             for tag, rank_dir, out_dir in opposed]
+    return ("⚠ ranks disagree with the outlook: "
+            + "; ".join(parts)
+            + " — ranks are percentiles, not direction")
+
+
+def contradiction_lines(horizons: dict, headline: tuple | None = None,
+                        ranks: dict | None = None) -> list[str]:
+    """Every applicable contradiction line, in priority order:
+    headline-vs-outlook, then the horizons split, then
+    ranks-vs-outlook.  Empty when the outlook is internally
+    consistent."""
+    lines: list[str] = []
+    head = _headline_contradiction(horizons, headline)
+    if head:
+        lines.append(head)
+    split = _horizons_split_line(horizons)
+    if split:
+        lines.append(split)
+    rank_line = ranks_disagreement_line(horizons, ranks)
+    if rank_line:
+        lines.append(rank_line)
+    return lines
+
+
+def contradiction_line(horizons: dict, headline: tuple | None = None,
+                       ranks: dict | None = None) -> str | None:
+    """Detection + naming only (narration is F2): the FIRST
+    material disagreement, in priority order — headline against
+    the outlook, then the horizons split, then the rank read
+    against the outlook.  Called with horizons only (the /status
+    shape) it is exactly the old split rule.  render_card uses
+    contradiction_lines for every applicable line, not just the
+    first."""
+    for line in contradiction_lines(
+            horizons, headline=headline, ranks=ranks):
+        return line
+    return None
 
 
 def contradiction_narration(horizons: dict) -> str | None:
@@ -600,34 +838,87 @@ def _ranks_aux_line(ranks: dict) -> str:
             + " — percentile ranks, not probabilities")
 
 
+def _record_line(outlook: dict) -> str | None:
+    """D5: the record's provenance in one line — created, data
+    cutoff, per-horizon expiry, model + feature versions.  Only
+    the fields the block actually carries are named."""
+    if not outlook:
+        return None
+    parts: list[str] = []
+    if outlook.get("created"):
+        parts.append(f"created {outlook['created']}")
+    if outlook.get("data_cutoff"):
+        parts.append(f"cutoff {outlook['data_cutoff']}")
+    expiry = outlook.get("expiry") or {}
+    exp_parts = []
+    for key in sorted(expiry.keys(), key=lambda k: int(k)):
+        if expiry.get(key):
+            exp_parts.append(f"{tag_for(int(key))} {expiry[key]}")
+    if exp_parts:
+        parts.append("expires " + " · ".join(exp_parts))
+    ver = outlook.get("model_version")
+    feat = outlook.get("feature_set")
+    if ver or feat:
+        parts.append("model " + (str(ver) if ver else "?")
+                     + (f" ({feat})" if feat else ""))
+    if not parts:
+        return None
+    return "record: " + " · ".join(parts)
+
+
 def render_card(*, close: float | None, bar_time: Any,
                 outlook: dict, ranks: dict,
                 headline: tuple | None = None) -> str:
     """The 🔮 forecast card: numbers lead, ranks demoted to one
-    auxiliary line, uncalibrated stated once where it applies."""
+    auxiliary line, uncalibrated stated once where it applies.
+
+    D1: the headline leads ONLY when it agrees with the outlook
+    — a crossing whose own horizon reads the other way (or
+    nothing) is demoted to a flagged line below, never the lead.
+    D4: the horizons are independent distributions, not one
+    path — the card says so.  D5: the record's provenance rides
+    the footer."""
     lines = ["🔮 FORECAST — not a trade signal, not an order"]
     head = f"XAUUSD {close:,.1f} @ {bar_time}" if close is not None \
         else f"XAUUSD @ {bar_time}"
+    horizons = (outlook or {}).get("horizons") or {}
+    head_ok = False
     if headline is not None:
+        try:
+            head_dir = "UP" if str(headline[0]).lower() == "up" \
+                else "DOWN"
+            own = horizons.get(str(headline[1])) \
+                or horizons.get(headline[1]) or {}
+            head_ok = isinstance(own, dict) \
+                and own.get("direction") == head_dir
+        except (TypeError, ValueError, IndexError):
+            head_ok = False
+    if headline is not None and head_ok:
         head += (f" — new crossing: big-move rank {headline[2]:.0f} "
                  f"{str(headline[0]).upper()} "
                  f"@{tag_for(int(headline[1]))}")
     lines.append(head)
-    horizons = (outlook or {}).get("horizons") or {}
     any_uncalibrated = False
     for key in sorted(horizons.keys(), key=lambda k: int(k)):
         ho = horizons[key]
-        lines.append(horizon_line(tag_for(int(key)), ho))
+        lines.append(horizon_line(tag_for(int(key)), ho, close=close))
         probs = ho.get("probabilities") or {}
         if probs.get("state") != "calibrated":
             any_uncalibrated = True
-    split = contradiction_line(horizons)
-    if split:
-        lines.append(split)
-        story = contradiction_narration(horizons)
-        if story:
-            lines.append(story)
+    for line in contradiction_lines(
+            horizons, headline=headline, ranks=ranks):
+        lines.append(line)
+        # Narration only for the horizons-split line — the
+        # headline/ranks lines name their own cause.
+        if line.startswith("⚠ horizons split"):
+            story = contradiction_narration(horizons)
+            if story:
+                lines.append(story)
     lines.append(_ranks_aux_line(ranks))
+    lines.append(
+        "horizons are independent distributions, not one path — "
+        "each clock is its own read; a far clock does not have to "
+        "continue the near clock's move")
     if any_uncalibrated:
         lines.append(
             "probabilities uncalibrated where no P line shows — "
@@ -643,6 +934,9 @@ def render_card(*, close: float | None, bar_time: Any,
             f"horizons (each horizon names its method), empirical "
             f"elsewhere, intervals at {INTERVAL_COVERAGE:.0%} "
             f"nominal coverage")
+    record_line = _record_line(outlook)
+    if record_line:
+        lines.append(record_line)
     return "\n".join(lines)
 
 

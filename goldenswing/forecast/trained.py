@@ -91,7 +91,7 @@ import numpy as np
 import pandas as pd
 
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
-from .mtf import _atr, build_mtf_frame
+from .mtf import _atr, build_mtf_frame, last_mtf_row
 from .outlook import (DEADBAND_SIGMA, INTERVAL_COVERAGE,
                       TRAINED_METHOD)
 
@@ -929,24 +929,31 @@ class TrainedOutlook:
 
     def predict(self, frames: dict, *, close: float | None,
                 atr: float | None,
-                book: ProbabilityBook | None = None
+                book: ProbabilityBook | None = None,
+                X_row: pd.DataFrame | None = None
                 ) -> dict[int, dict]:
         """Per-horizon trained estimates for one scored bar:
         ``{h: {"fields": {...}, "shadow": {...} | None,
         "meta": {...}}}``.  ``fields`` mirrors the F1 horizon
         block's estimation keys exactly (the outlook substitutes
         them whole when the horizon has graduated — never a
-        field-level blend).  Empty when no artifact can answer."""
+        field-level blend).  Empty when no artifact can answer.
+
+        ``X_row`` reuses an already-built last MTF row; omitted,
+        the row comes from the fingerprint cache in mtf (a second
+        scoring of the same frames costs ~10ms, not another
+        ~300ms frame build — D7)."""
         artifact, _note = self.artifact()
         if artifact is None or close is None:
             return {}
         try:
-            X = build_mtf_frame(frames)
+            row = X_row if X_row is not None \
+                else last_mtf_row(frames)
         except Exception:  # noqa: BLE001 — F1 stands
             return {}
-        if len(X) == 0:
+        if len(row) == 0:
             return {}
-        row = X.iloc[[-1]].reindex(
+        row = row.reindex(
             columns=list(artifact["features"])).to_numpy(dtype=float)
         book_view = book.view()["horizons"] if book is not None \
             else {}

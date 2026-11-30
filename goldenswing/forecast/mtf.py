@@ -22,6 +22,7 @@ import datetime
 import os
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -408,21 +409,77 @@ def _scalar(value, *, field: str) -> float:
     return float(arr.reshape(-1)[0])
 
 
-def score_last_row(frames: dict, bundle: dict) -> tuple[dict | None, str]:
+# ── last-row cache (D7) ─────────────────────────────────────────
+# score_last_row and TrainedOutlook.predict both need only the
+# LAST MTF row, but each rebuilt the whole frame (~300ms at live
+# sizes) — twice per scored bar.  The cache holds the last row
+# behind a full-content fingerprint (every frame's columns,
+# index and values), so a hit is exact: any bar appended, any
+# value revised, any column added changes the fingerprint and
+# rebuilds.  One entry only — the frames move forward, never
+# back to an older shape.  Callers must not mutate the returned
+# row (both reindex it, which copies).
+_LAST_ROW_CACHE: dict = {"fingerprint": None, "row": None}
+
+
+def _frames_fingerprint(frames: dict) -> str:
+    """Exact content hash of the stack frames, or "" when the
+    frames cannot be hashed (the caller then builds fresh)."""
+    import hashlib
+
+    try:
+        h = hashlib.sha256()
+        for tf in sorted(frames):
+            frame = frames[tf]
+            if frame is None or len(frame) == 0:
+                continue
+            h.update(str(tf).encode())
+            h.update(str(tuple(frame.columns)).encode())
+            h.update(np.asarray(frame.index.values).tobytes())
+            h.update(np.asarray(
+                frame.to_numpy(dtype=float)).tobytes())
+        return h.hexdigest()
+    except Exception:  # noqa: BLE001 — unhashable frames: no cache
+        return ""
+
+
+def last_mtf_row(frames: dict) -> pd.DataFrame:
+    """The last MTF row for these frames — cached behind the
+    content fingerprint, rebuilt only when the frames changed.
+    An empty frame (no usable rows) is returned empty, not
+    raised: the callers report that state in their own words."""
+    fp = _frames_fingerprint(frames)
+    if fp and _LAST_ROW_CACHE["fingerprint"] == fp \
+            and _LAST_ROW_CACHE["row"] is not None:
+        return _LAST_ROW_CACHE["row"]
+    X = build_mtf_frame(frames)
+    row = X.iloc[[-1]] if len(X) else X
+    if fp:
+        _LAST_ROW_CACHE.update(fingerprint=fp, row=row)
+    return row
+
+
+def score_last_row(frames: dict, bundle: dict,
+                   X_row: pd.DataFrame | None = None
+                   ) -> tuple[dict | None, str]:
     """Score the last H1 row's MTF features against a validated
     bundle. Returns (ForecastRanks-like dict, note) — ranks are
     percentiles against the training distribution. Returns
-    (None, reason) when scoring is impossible."""
+    (None, reason) when scoring is impossible.
+
+    ``X_row`` reuses an already-built last MTF row (the
+    forecaster's cached one); omitted, the row comes from the
+    module's fingerprint cache, so a second scoring of the same
+    frames costs ~10ms, not another ~300ms frame build."""
     from .mt5 import ForecastRanks  # local import: mt5 owns the rank type
 
     try:
-        X = build_mtf_frame(frames)
+        row = X_row if X_row is not None else last_mtf_row(frames)
     except Exception as exc:  # noqa: BLE001 — scoring honesty
         return None, f"cannot build MTF frame: {exc}"
-    if len(X) == 0:
+    if len(row) == 0:
         return None, "no usable MTF rows"
     h1 = frames["H1"].sort_index()
-    row = X.iloc[[-1]]
     keep = list(bundle["features"])
     Xrow = row.reindex(columns=keep)
     ranks: dict[int, dict[str, float]] = {}
@@ -462,12 +519,27 @@ def score_last_row(frames: dict, bundle: dict) -> tuple[dict | None, str]:
     ), "forecast scored"
 
 
-def bundle_accrual(bundle_path: str | Path, h1) -> dict:
+#: Sentinel for "no bundle passed": distinct from an explicitly
+#: passed None (which means "there is no bundle").  Lets callers
+#: that already hold the loaded bundle reuse it instead of paying
+#: another multi-hundred-MB joblib.load on every /status render.
+_UNSET: Any = object()
+
+
+def bundle_accrual(bundle_path: str | Path, h1,
+                   bundle: dict | None | Any = _UNSET) -> dict:
     """The ensemble bundle's retrain accrual as DATA
     (completion-04): new H1 bars accrued against
     ``MIN_NEW_BARS_RETRAIN`` since the bundle's training cutoff.
     ``needs_training`` is this computation's verdict; the status
-    surface and the runtime manifest read the same numbers."""
+    surface and the runtime manifest read the same numbers.
+
+    D7: ``bundle`` reuses an already-loaded bundle (the
+    forecaster's mtime-cached one) — every /status render and
+    every D1 close used to joblib.load the multi-hundred-MB file
+    again.  Omitted, the bundle loads from ``bundle_path`` as
+    before; explicitly None means no bundle (same accrual as a
+    missing file, without touching the path)."""
     import joblib
 
     acc: dict = {
@@ -475,15 +547,20 @@ def bundle_accrual(bundle_path: str | Path, h1) -> dict:
         "trained_through": None, "due": True, "cause": None,
         "reason": ""}
     path = Path(bundle_path)
-    if not path.exists():
+    if bundle is _UNSET:
+        if not path.exists():
+            acc.update(cause="no_bundle",
+                       reason=f"no forecaster bundle at {path}")
+            return acc
+        try:
+            bundle = joblib.load(path)
+        except Exception as exc:  # noqa: BLE001 — bad bundle -> retrain
+            acc.update(cause="unloadable",
+                       reason=f"bundle unloadable ({exc}) — retraining")
+            return acc
+    elif bundle is None:
         acc.update(cause="no_bundle",
                    reason=f"no forecaster bundle at {path}")
-        return acc
-    try:
-        bundle = joblib.load(path)
-    except Exception as exc:  # noqa: BLE001 — bad bundle -> retrain
-        acc.update(cause="unloadable",
-                   reason=f"bundle unloadable ({exc}) — retraining")
         return acc
     valid, reason = _validate_bundle(bundle)
     if not valid:
@@ -513,11 +590,14 @@ def bundle_accrual(bundle_path: str | Path, h1) -> dict:
     return acc
 
 
-def needs_training(bundle_path: str | Path, h1) -> tuple[bool, str]:
+def needs_training(bundle_path: str | Path, h1,
+                   bundle: dict | None | Any = _UNSET
+                   ) -> tuple[bool, str]:
     """Does the engine need to (re)train? No bundle, an unloadable
     bundle, or a bundle failing full validation all mean yes.
     Otherwise yes only when MIN_NEW_BARS_RETRAIN H1 bars arrived
     since trained_through. Never raises on a bad bundle — a bad
-    bundle is a reason to train, not a crash."""
-    acc = bundle_accrual(bundle_path, h1)
+    bundle is a reason to train, not a crash.  ``bundle`` reuses
+    an already-loaded bundle (see bundle_accrual)."""
+    acc = bundle_accrual(bundle_path, h1, bundle=bundle)
     return bool(acc["due"]), str(acc["reason"])

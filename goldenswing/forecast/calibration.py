@@ -130,7 +130,8 @@ def _bar_position(record: dict, h1: pd.DataFrame) -> int | None:
 
 
 def resolve_record(record: dict, h1: pd.DataFrame,
-                   atr_values: np.ndarray) -> dict | None:
+                   atr_values: np.ndarray, *,
+                   skip: tuple = ()) -> dict | None:
     """Resolve a journaled forecast against realized H1 bars.
 
     Returns None when the forecast's bar is not in the frame at
@@ -140,13 +141,22 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     has elapsed, plus ``{"void": [horizons]}`` for horizons whose
     label is unknowable (non-finite ATR at the forecast bar —
     the training pipeline calls those unknown too, never 0).
-    Horizons still inside their window are simply absent."""
+    Horizons still inside their window are simply absent.
+
+    D7: ``skip`` names horizons already resolved (the caller's
+    ``resolved`` list) — their labels are not rebuilt every
+    cycle; the calibration cycle resolves 400 pending entries an
+    hour and was rebuilding every elapsed horizon of every entry
+    on every pass."""
     pos = _bar_position(record, h1)
     if pos is None:
         return None
+    skip_keys = {str(s) for s in skip}
     out: dict[str, Any] = {}
     void: list[int] = []
     for key in (record.get("horizons") or {}):
+        if str(key) in skip_keys:
+            continue  # already resolved: labels not rebuilt
         try:
             horizon = int(key)
             spec_for(horizon)

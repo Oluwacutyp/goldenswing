@@ -93,11 +93,34 @@ def test_forecast_alert_reaches_the_forecaster(tmp_path):
 def test_forecast_records_are_journaled_both_cadences(tmp_path):
     """E1 runtime proof: a scoring lands in the journal as a
     structured forecast record — D1 cadence and the intraday H1
-    cadence — carrying horizons and model provenance."""
+    cadence — carrying horizons and model provenance.
+
+    D7 (lane-forecast1): the D1 close and the H1 close that
+    coincides with it are the SAME bar — the D1 scoring already
+    scored it, so the H1 cadence must not score it a second
+    time.  One call journals ONE record (D1); the H1 record
+    arrives when a genuinely new H1 bar closes."""
     runner = _runner(tmp_path)
     runner._maybe_forecast_alert()
     forecasts = [r for r in runner.journal.records
                  if r.get("type") == "forecast"]
+    assert len(forecasts) == 1
+    assert forecasts[0]["cadence"] == "D1"
+    assert forecasts[0]["model_version"] == "test-v1"
+    assert forecasts[0]["horizons"]["24"]["dn"] == 0.6
+    assert forecasts[0]["alert_fired"] is False
+    # a genuinely new H1 bar (same D1 day) journals the H1 record
+    h1 = runner._stack.frames["H1"]
+    extra = pd.DataFrame(
+        {"open": [3906.6], "high": [3907.0], "low": [3906.2],
+         "close": [3906.6], "volume": [100], "real_volume": [0],
+         "spread": [30]},
+        index=[h1.index[-1] + pd.Timedelta(hours=1)])
+    runner._stack.frames["H1"] = pd.concat([h1, extra])
+    runner._maybe_forecast_alert()
+    forecasts = [r for r in runner.journal.records
+                 if r.get("type") == "forecast"]
+    assert len(forecasts) == 2
     assert {r["cadence"] for r in forecasts} == {"D1", "H1"}
     for r in forecasts:
         assert r["model_version"] == "test-v1"
