@@ -640,6 +640,29 @@ def verdict_from_structure(structure: DecisionStructure,
         supported = -1
     else:
         supported = 0
+    # Tie-break (lane 28): the reads split evenly, but the split
+    # is reaction-for vs context-against — the candle sequence
+    # answered for the candidate and only the HTF bias dissents.
+    # A context read is evidence, never a hard block (owner
+    # ruling 2026-10-23: counter-bias is penalty/evidence,
+    # never a hard block), so the reaction breaks the tie and
+    # the verdict follows it.  A tie between reaction reads, or
+    # a tie where the reaction answers against the candidate,
+    # stays a conflict — the tie rule itself is untouched.
+    # Journal footprint (30d replay, governing): 38 ties are
+    # exactly this shape, all (follow_through, htf_bias) 1-1.
+    tie_broken_by_reaction = False
+    if supported == 0 and present > 0:
+        for_reads = [r for r in structure.reads
+                     if r[1] == direction]
+        against_reads = [r for r in structure.reads
+                         if r[1] == -direction]
+        reaction_for = [r for r in for_reads if r[0] in (
+            "displacement", "acceptance", "follow_through")]
+        if (reaction_for and against_reads and all(
+                r[0] == "htf_bias" for r in against_reads)):
+            supported = direction
+            tie_broken_by_reaction = True
     # The report, never an input: the share of measured
     # reads behind the supported scenario.
     agreeing = long_support if supported == 1 \
@@ -732,11 +755,15 @@ def verdict_from_structure(structure: DecisionStructure,
                    f"structural target") if expected_r is not None \
         else ("no first target measured — the trade rides "
               "its stop and the room")
+    tie_note = (" — tie broken by the reaction read "
+                "(HTF bias dissents as evidence, never a block)") \
+        if tie_broken_by_reaction else ""
     return _block(
         "take", CATEGORY_QUALITY,
         f"structure reads {side}: {reads_text} — the "
         f"candidate agrees with the supported scenario on "
-        f"{len(reaction_for)} reaction read(s); {payoff_text}")
+        f"{len(reaction_for)} reaction read(s); "
+        f"{payoff_text}{tie_note}")
 
 
 def evaluate_judgment(*, candidate: dict, decision: dict | None,
