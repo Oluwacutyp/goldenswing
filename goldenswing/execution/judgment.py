@@ -236,6 +236,16 @@ class DecisionStructure:
     entry_level: float | None = None
     stop_level: float | None = None
     target_level: float | None = None
+    # The Paul reader's per-TF chart reads (TF -> ChartRead
+    # dict), TF agreement and confluence read, when the reader
+    # was run for this candidate.  Recorded as evidence on the
+    # structure; the two aggregate reads (tf_agreement,
+    # confluence) join ``reads`` as measured reads when they
+    # vote (see measure_decision_structure) — the per-TF reads
+    # themselves ride here for the journal, not as votes.
+    chart_reads: dict = field(default_factory=dict)
+    tf_agreement: dict = field(default_factory=dict)
+    confluence: dict = field(default_factory=dict)
     # The recent entry-clock candles (the chart the record
     # carries) and the clock they belong to.  [] / None when
     # there was no frame — the reaction reads are absent
@@ -279,6 +289,12 @@ class DecisionStructure:
             "chart": {"tf": self.chart_tf, "bars": self.bars},
             "reads": [{"name": r[0], "direction": r[1],
                        "note": r[2]} for r in self.reads],
+            "chart_reads": {
+                tf: (read.to_dict() if hasattr(read, "to_dict")
+                     else read)
+                for tf, read in (self.chart_reads or {}).items()},
+            "tf_agreement": self.tf_agreement or {},
+            "confluence": self.confluence or {},
         }
         if self.situation:
             # The situation rides along, never a vote.
@@ -286,129 +302,11 @@ class DecisionStructure:
         return out
 
 
-def _atr_last(frame) -> float | None:
-    """The 14-period ATR at the frame's last bar (volatility is
-    only the buffer — the scale the displacement is measured
-    in, never the read itself)."""
-    try:
-        from ..reader.indicators import atr as _atr_series
-
-        series = _atr_series(frame)
-        value = float(series.iloc[-1])
-        return value if value > 0 else None
-    except Exception:
-        return None
-
-
-def _measure_reaction(frame, *, entry: float, stop: float,
-                      direction: int) -> dict:
-    """Displacement / acceptance / follow-through from the
-    entry-clock bars, at the candidate's level.
-
-    Displacement: the farthest the closes moved from the
-    entry level in EITHER direction over the last
-    DISP_MAX_M15_BARS entry bars, in ATR — the organ's own
-    thresholds (DISP_MIN_ATR strong, DISP_WEAK_MIN_ATR
-    weak).  The direction is the move's direction, never
-    assumed to be the candidate's.  Acceptance: the last two
-    closed bars' closes beyond the entry level in the
-    displacement direction — two closes is confirmed
-    acceptance, ONE close is acceptance FORMING (a
-    confirming read, never a vote against the break), zero
-    closes with a displacement behind them is a genuine
-    rejection (the leg pushed out and both recent closes
-    came back inside: the level held).  Follow-through:
-    after the displacement leg's extreme, the retracement
-    fraction — held at <= 50% retraced, failed beyond it
-    (the organ's rule), returned when retraced exactly to
-    the entry (1.0)."""
-    out = {"displacement": "none", "displacement_direction": 0,
-           "displacement_atr": None, "acceptance": "rejected",
-           "acceptance_direction": 0, "acceptance_closes": 0,
-           "follow_through": "failed",
-           "follow_through_direction": 0,
-           "retracement_frac": None}
-    if frame is None or len(frame) < 2:
-        out.update({"displacement": "absent",
-                    "acceptance": "absent",
-                    "follow_through": "absent"})
-        return out
-    atr = _atr_last(frame)
-    if atr is None:
-        out.update({"displacement": "absent",
-                    "acceptance": "absent",
-                    "follow_through": "absent"})
-        return out
-    closes = frame["close"].to_numpy(dtype=float)
-    window = closes[-DISP_MAX_M15_BARS:]
-    # The leg is measured from the entry level, not from a
-    # sweep — the level is the question, the closes are the
-    # answer.
-    up_move = (float(max(window)) - entry) / atr
-    down_move = (entry - float(min(window))) / atr
-    if up_move >= down_move:
-        move_atr, move_dir = up_move, 1
-        extreme = float(max(window))
-    else:
-        move_atr, move_dir = down_move, -1
-        extreme = float(min(window))
-    out["displacement_atr"] = round(move_atr, 3)
-    out["displacement_direction"] = move_dir
-    if move_atr >= DISP_MIN_ATR:
-        out["displacement"] = "strong"
-    elif move_atr >= DISP_WEAK_MIN_ATR:
-        out["displacement"] = "weak"
-    else:
-        out["displacement"] = "none"
-        out["displacement_direction"] = 0
-    # Acceptance: the last two closed bars — only meaningful
-    # when there IS a displacement to accept or reject.  With
-    # no displacement the closes sitting at the level are the
-    # level itself, not an acceptance of either side: the read
-    # is absent and casts no vote.  (A sub-threshold move must
-    # never vote through the back door of its raw direction.)
-    if out["displacement"] == "none":
-        out["acceptance"] = "absent"
-        out["acceptance_direction"] = 0
-        out["acceptance_closes"] = 0
-    else:
-        last_two = closes[-2:]
-        beyond = [c for c in last_two
-                  if (c - entry) * move_dir > 0] if move_dir else []
-        out["acceptance_closes"] = len(beyond)
-        out["acceptance_direction"] = move_dir
-        # Two closes beyond is confirmed acceptance; ONE
-        # close is acceptance forming — a confirming read,
-        # never a vote against the break (survey finding
-        # 1.2: the old rule scored a single confirming
-        # close as a rejection).  Zero closes with a
-        # displacement behind them is the genuine
-        # rejection: the leg pushed out and both recent
-        # closes came back inside.
-        out["acceptance"] = ("accepted" if len(beyond) == 2
-                             else "forming" if len(beyond) == 1
-                             else "rejected")
-    # Follow-through: retracement of the leg from its extreme
-    # to the last close, as a fraction of the leg.
-    leg = abs(extreme - entry)
-    if leg > 0:
-        retraced = abs(extreme - float(closes[-1])) / leg
-        out["retracement_frac"] = round(retraced, 3)
-        if out["retracement_frac"] == 1.0:
-            # Returned: the leg retraced EXACTLY to the entry
-            # level — a pullback TO the level, not a failure
-            # of it (the last close sits AT the entry).  It
-            # casts no vote either way: direction 0, and the
-            # reads builder appends no follow-through read.
-            out["follow_through"] = "returned"
-            out["follow_through_direction"] = 0
-        elif retraced <= 0.5:
-            out["follow_through"] = "held"
-            out["follow_through_direction"] = move_dir
-        else:
-            out["follow_through"] = "failed"
-            out["follow_through_direction"] = move_dir
-    return out
+# The reaction measure lives in live/displacement.py (the one
+# definition in the repo) — the verdict and the per-TF chart
+# read both call it, so a level is answered the same way on
+# every clock.  Moved verbatim (Paul reader, slice 2).
+from ..live.displacement import measure_reaction as _measure_reaction
 
 
 def measure_decision_structure(*, candidate: dict,
@@ -416,7 +314,8 @@ def measure_decision_structure(*, candidate: dict,
                                context: dict | None,
                                frames: dict | None = None,
                                entry_tf: str | None = None,
-                               decision: dict | None = None
+                               decision: dict | None = None,
+                               reader: dict | None = None
                                ) -> DecisionStructure:
     """Measure the market's own evidence at decision time.
     ``frames`` (TF -> bar frame) is the live path's bars;
@@ -427,7 +326,18 @@ def measure_decision_structure(*, candidate: dict,
     ``decision`` is the gate stack's floor result — its
     Asymmetry floor/total ride the measurement as evidence
     (the floor the funnel itself set), never as a verdict
-    input."""
+    input.  ``reader`` is the Paul reader's measurement for
+    this candidate — {"chart_reads": {TF: ChartRead},
+    "tf_agreement": {...}, "confluence": {...}} — when the
+    reader ran.  Its two aggregate reads join ``reads`` as
+    measured reads when they vote (a strict TF majority, a
+    confluence score >= 2): the take rule stays "at least 2
+    measured reads + the reaction answering" — the reader's
+    aggregates are measured reads like displacement or
+    acceptance, not a redefinition of the rule and not a
+    veto.  The per-TF reads ride the structure for the
+    journal; the verdict's reaction stays the entry-TF one.
+    """
     candidate = candidate or {}
     evidence = evidence or {}
     context = context or {}
@@ -597,6 +507,35 @@ def measure_decision_structure(*, candidate: dict,
     # vote.  No score threshold is invented here: any
     # threshold picked would be an uncalibrated gate in
     # disguise, and the score-over-floor read is dropped.
+    # The Paul reader's aggregates, when the reader ran for
+    # this candidate: two measured reads, joining the count
+    # floor exactly like displacement or acceptance.  A strict
+    # TF majority votes its direction; a confluence score >= 2
+    # votes its direction.  No majority / no confluence vote
+    # is absent, never a vote against.  The per-TF chart reads
+    # ride the structure for the journal (chart_reads /
+    # tf_agreement / confluence) — they are not separate
+    # votes, and the verdict's reaction stays the entry-TF
+    # one measured above.
+    reader = reader or {}
+    chart_reads = reader.get("chart_reads") or {}
+    tf_agreement = reader.get("tf_agreement") or {}
+    confluence = reader.get("confluence") or {}
+    structure.chart_reads = {
+        tf: (read.to_dict() if hasattr(read, "to_dict") else read)
+        for tf, read in chart_reads.items()}
+    structure.tf_agreement = dict(tf_agreement)
+    structure.confluence = dict(confluence)
+    majority = tf_agreement.get("majority")
+    if majority in (1, -1):
+        reads.append(("tf_agreement", int(majority),
+                      str(tf_agreement.get("note") or
+                          "TF majority agrees")))
+    conf_dir = confluence.get("direction")
+    if conf_dir in (1, -1):
+        reads.append(("confluence", int(conf_dir),
+                      str(confluence.get("note") or
+                          "confluence votes")))
     structure.reads = reads
     return structure
 

@@ -95,6 +95,11 @@ def main() -> int:
     ap.add_argument("--tmpdir", default=None,
                     help="replay state dir (default: "
                     "tmp/refusal_split_replay under the repo root)")
+    ap.add_argument("--no-reader", action="store_true",
+                    help="Paul reader off: the control run — lane "
+                    "code, reader disabled (the M30 seed stays, so "
+                    "the seed's own effect is separated from the "
+                    "reader's)")
     args = ap.parse_args()
 
     h1_all = _load("OANDA_XAU_USD_H1_20241001_20261012.csv")
@@ -102,6 +107,11 @@ def main() -> int:
     m5_all = _load("OANDA_XAU_USD_M5_20260401_20261012.csv")
     h4_all = _resample(h1_all, "4h")
     d1_all = _resample(h1_all, "1d")
+    # Paul reader (slice 1): the M30 frame is held in the live
+    # stack, so the replay seeds it — resampled from M15, the
+    # same pattern as H4 from H1.  The reader's M30 read then
+    # measures on real bars, never on an empty frame.
+    m30_all = _resample(m15_all, "30min")
     end = h1_all.index[-1]
     if args.start:
         start = pd.Timestamp(args.start, tz="UTC")
@@ -113,14 +123,15 @@ def main() -> int:
     seed = {}
     for tf, full in (("H1", h1_all), ("H4", h4_all),
                      ("D1", d1_all), ("M15", m15_all),
-                     ("M5", m5_all)):
+                     ("M30", m30_all), ("M5", m5_all)):
         n = int(full.index.searchsorted(start, side="left"))
         seed[tf] = full.iloc[max(0, n - fb):n]
     steps = m15_all.loc[start:end]
     print(f"H1 seed: {len(seed['H1'])} bars ending "
           f"{seed['H1'].index[-1]}; M15 steps: {len(steps)} "
           f"({start} .. {end}); M5 seed: {len(seed['M5'])}; "
-          f"H4: {len(seed['H4'])}; D1: {len(seed['D1'])}",
+          f"H4: {len(seed['H4'])}; D1: {len(seed['D1'])}; "
+          f"M30: {len(seed['M30'])}",
           flush=True)
 
     tmp = (Path(args.tmpdir) if args.tmpdir else
@@ -133,11 +144,18 @@ def main() -> int:
         kill_switch_path=tmp / "mt5_KILL",
         news_pause_enabled=False,
         poll_commands=False,
-        hot_scalp_live_enabled=False)
+        hot_scalp_live_enabled=False,
+        reader_enabled=not args.no_reader)
     feed = _ReplayFeed({"H1": h1_all, "H4": h4_all, "D1": d1_all,
-                        "M15": m15_all, "M5": m5_all})
+                        "M15": m15_all, "M30": m30_all,
+                        "M5": m5_all})
     runner = MT5Runner(cfg, feed=feed, executor=_FakeExecutor())
-    runner._send_alert = lambda *a, **k: None
+    sent_alerts: list = []
+
+    def _capture_alert(text, *a, **k):
+        sent_alerts.append({"text": str(text)})
+
+    runner._send_alert = _capture_alert
     runner._build_chart = lambda *a, **k: (None, None)
     runner._maybe_forecast_alert = lambda: None
     runner._judgment_audit_cycle = lambda: None
@@ -401,6 +419,7 @@ def main() -> int:
                               if v},
         "closes_by_playbook": {k: v for k, v in closes.items()
                                if v},
+        "alerts_sent": len(sent_alerts),
         "fills_total": sum(fills.values()),
         "closes_total": sum(closes.values()),
         "broker_fills": len(lc_filled),
@@ -414,6 +433,13 @@ def main() -> int:
     fout = tmp / "refusal_split_counts.json"
     fout.write_text(json.dumps(out, indent=2))
     print(f"wrote {fout}")
+    # Alert discipline (slice 6): every alert the engine sent,
+    # in order — the prove step cross-checks them against the
+    # journal's takes (one alert per take, naming TAKE; none
+    # for an abstain / refusal).
+    afout = tmp / "alerts.json"
+    afout.write_text(json.dumps(sent_alerts, indent=2))
+    print(f"wrote {afout} ({len(sent_alerts)} alerts)")
     return 0
 
 

@@ -279,6 +279,45 @@ def _last_bar_shape(bars: pd.DataFrame, atr_v: float) -> dict:
     }
 
 
+#: Fib retracement fractions Paul draws, 0 through the 1.2 extension.
+FIB_FRACTIONS: tuple[float, ...] = (
+    0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0, 1.2)
+#: The OTE (optimal trade entry) band inside the retracement.
+OTE_BAND: tuple[float, float] = (0.618, 0.786)
+
+
+def swing_range(frame, swing_n: int = 3) -> tuple | None:
+    """The last swing range: highest of the last two confirmed
+    swing highs to lowest of the last two confirmed swing lows.
+    None when either side has no confirmed swing."""
+    try:
+        highs, lows = find_swings(frame["high"], frame["low"], swing_n)
+    except Exception:  # noqa: BLE001 — no confirmed swings
+        # means no range, never an invented one
+        return None
+    if not highs or not lows:
+        return None
+    return (max(p for _, p in highs[-2:]),
+            min(p for _, p in lows[-2:]))
+
+
+def fib_levels_from_range(high: float, low: float) -> list:
+    """Retracement levels for the swing range high -> low.
+
+    0 sits at the swing high, 1.0 at the swing low, 1.2 extends
+    past the low by 0.2 of the range — Paul's drawn fib, the same
+    levels on every TF.  Returns [(fraction, price)] in fraction
+    order.  A flat range yields [] (no levels to draw).
+    """
+    if high is None or low is None:
+        return []
+    rng = float(high) - float(low)
+    if rng <= 0:
+        return []
+    return [(frac, round(float(high) - frac * rng, 3))
+            for frac in FIB_FRACTIONS]
+
+
 def displacement_quality(bars: pd.DataFrame, atr,
                          config: TimeframeConfig | None = None) -> dict:
     """Displacement measures of the last (closed) bar — QUALITY,

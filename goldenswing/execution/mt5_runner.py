@@ -442,6 +442,12 @@ class MT5RunnerConfig:
     # flag off no keeper exists, so no input exists either and
     # decisions keep their pre-Phase-1 shape.
     situation_enabled: bool = True
+    # PAUL READER (multi-TF chart reader, slice 3): the per-TF
+    # chart read + inter-TF communication + confluence + hold /
+    # move-stop / re-enter + alert discipline.  When off, the
+    # reader never measures and decisions keep their pre-reader
+    # shape — the before/after control for the replay.
+    reader_enabled: bool = True
     # SCENARIO BOOK (MarketSituation Pass 2, shadow): every
     # tracked setup becomes a book scenario (execution/
     # scenario_book.py); the S2 thesis is mirrored into the
@@ -1443,6 +1449,14 @@ class MT5Runner:
                 "setup_lifecycle: persistent setup store "
                 f"unavailable ({_lc_exc}) — scan setups will not "
                 "persist this run")
+        # Paul reader state: the inter-TF reader (built lazily
+        # from the stack frames — see _ensure_reader), the
+        # re-entry book (slice 5), the validity state per setup
+        # id, and the re-entry attempt count per parent idea.
+        self._tf_reader = None
+        self._reentry_book = None
+        self._reader_validity: dict = {}
+        self._reentry_attempts: dict = {}
         # Hot Scalp is a separate, persistent live sleeve. Setup storage
         # lives beside the journal so two runner processes on this EC2 host
         # share identity and atomic trigger claims. Failure disables this
@@ -3638,7 +3652,8 @@ class MT5Runner:
 
     def _judgment_evaluate(self, *, candidate, decision,
                            evidence, intended_tf, eval_now,
-                           route: str | None = None):
+                           route: str | None = None,
+                           reader: dict | None = None):
         """ONE core evaluation of one candidate, in the exact
         shape the journal carries: returns the bundle
         {"judgment": <block, effective mode stamped over the
@@ -3693,7 +3708,8 @@ class MT5Runner:
         structure = measure_decision_structure(
             candidate=candidate, evidence=judgment_evidence,
             context=self._decision_context(), frames=frames,
-            entry_tf=intended_tf, decision=decision)
+            entry_tf=intended_tf, decision=decision,
+            reader=reader)
         # The verdict is the code's, always — no brain is
         # consulted on the decision path, and there is no
         # fallback and no note: the record is the verdict +
@@ -3714,7 +3730,8 @@ class MT5Runner:
 
     def _judgment_authority(self, *, candidate, decision,
                             evidence, intended_tf, eval_now,
-                            route: str | None = None):
+                            route: str | None = None,
+                            reader: dict | None = None):
         """The judgment seam, called by every order route the
         core evaluates (the trigger path — roster AND the
         five families, each under its own route — qm_m5, qm_d1,
@@ -3762,7 +3779,7 @@ class MT5Runner:
             bundle = self._judgment_evaluate(
                 candidate=candidate, decision=decision,
                 evidence=evidence, intended_tf=intended_tf,
-                eval_now=eval_now, route=route)
+                eval_now=eval_now, route=route, reader=reader)
         except Exception as exc:  # noqa: BLE001 - fail closed
             return {"judgment": None, "forecast_evidence": None}, (
                 "judgment core evaluation failed at the order "
@@ -3777,6 +3794,155 @@ class MT5Runner:
             f"[decision=abstain, expected_r="
             f"{judgment.get('expected_r')}, confidence="
             f"{judgment.get('confidence')}, mode=active]")
+
+    def _ensure_reader(self):
+        """The Paul reader, built lazily from the stack frames.
+
+        The reader is built on stack refresh: every call
+        re-points it at the current frames (closed bars only —
+        the forming bar never enters the stack), so a re-read
+        at fire time always measures the latest closes.  None
+        when the reader is off or there is no stack — the
+        callers treat None as "no reader", never as a read.
+        """
+        if not getattr(self.cfg, "reader_enabled", True):
+            return None
+        if self._stack is None:
+            return None
+        try:
+            from ..live.tf_reader import TFReader
+        except Exception:  # noqa: BLE001 — the reader import
+            # is optional; without it there is no reader, never a read
+            return None
+        if self._tf_reader is None:
+            self._tf_reader = TFReader(self._stack.frames)
+        else:
+            self._tf_reader.refresh(self._stack.frames)
+        return self._tf_reader
+
+    def _ensure_reentry_book(self):
+        """The re-entry book, built lazily (slice 5)."""
+        if self._reentry_book is None:
+            try:
+                from ..live.reentry import ReentryBook
+            except Exception:  # noqa: BLE001 — the book import
+                # is optional; without it there is no re-entry
+                return None
+            self._reentry_book = ReentryBook()
+        return self._reentry_book
+
+    def _reader_measure(self, *, playbook, direction, entry, stop,
+                        zone_d, alert_id, birth_tf):
+        """One candidate's reader measurement (slice 3).
+
+        Reads every TF at the candidate's level, votes TF
+        agreement + confluence at the zone, decides the entry
+        source (hunt down vs the setup's own entry), and builds
+        the setup's validity state — the conviction aspect, one
+        living object per setup, journaled and visible.  Returns
+        None when the reader is off (the judgment then reads
+        exactly as before — the before/after control).
+        """
+        reader = self._ensure_reader()
+        if reader is None:
+            return None
+        try:
+            reads = reader.read_all(direction=int(direction),
+                                    level=float(entry),
+                                    stop=float(stop))
+        except Exception as exc:  # noqa: BLE001 — a failed read
+            # degrades to no reader, and the failure is journaled
+            self.journal.log_note(
+                f"mt5 reader [{alert_id}]: read failed "
+                f"({type(exc).__name__}: {exc}) — proceeding "
+                "without the reader")
+            return None
+        zone = dict(zone_d) if zone_d else None
+        if zone is None:
+            # No structural zone: the fib 0.5 flip zone on the
+            # birth TF is the confluence zone when the flip is
+            # measured there — never asserted, never invented.
+            try:
+                from ..live.zones import fib_flip_zone_dict
+                _frame = (self._stack.frames.get(birth_tf)
+                          if self._stack is not None else None)
+                zone = fib_flip_zone_dict(
+                    _frame, direction=int(direction), tf=birth_tf)
+            except Exception:  # noqa: BLE001 — no flip zone
+                # measured means no confluence zone, never an invented one
+                zone = None
+        agreement = reader.tf_agreement(reads, int(direction))
+        confluence = reader.confluence_read(
+            reads, direction=int(direction), zone=zone)
+        entry_source = reader.entry_source_decision(
+            {"setup_id": str(alert_id), "playbook": str(playbook),
+             "birth_tf": str(birth_tf), "direction": int(direction)},
+            reads, confluence)
+        validity = reader.validity_for(
+            {"setup_id": str(alert_id), "playbook": str(playbook),
+             "birth_tf": str(birth_tf)},
+            reads, direction=int(direction), entry=float(entry),
+            stop=float(stop), invalidation=float(stop), zone=zone)
+        self._reader_validity[str(alert_id)] = validity
+        self.journal.log_note(
+            f"mt5 reader [{alert_id}] {playbook} "
+            f"{'+' if int(direction) > 0 else '-'}1: "
+            f"{agreement['note']}; {confluence['note']}; "
+            f"entry: {entry_source['decision']} "
+            f"({entry_source['reason']}); validity: "
+            f"zone_intact={validity.zone_intact} "
+            f"thesis_intact={validity.thesis_intact} "
+            f"stop_belongs_at={validity.stop_belongs_at}")
+        return {"chart_reads": reads, "tf_agreement": agreement,
+                "confluence": confluence,
+                "validity": validity.to_dict(),
+                "entry_source": entry_source}
+
+    def _build_reader_chart_page(self, sig, verdict, *, alert_id,
+                                 playbook, reader_data):
+        """The Paul-shaped reader chart page for a take (slice
+        3.11): bars + fib + trendlines + levels + volume + RSI,
+        as a living interactive page next to the journal
+        (``data/mt5_charts/<alert_id>-reader.html``).  Returns
+        the path, or None on failure — never breaks the signal
+        path (the text alert still goes out)."""
+        if not reader_data:
+            return None
+        try:
+            from ..charts.reader_page import (
+                build_reader_chart_model,
+                build_reader_chart_page,
+            )
+            from ..live.chart_read import READER_TFS
+            _frames = (self._stack.frames
+                       if self._stack is not None else {})
+            _entry_clock = str((verdict or {}).get("entry_clock")
+                               or "H1")
+            _confluence = reader_data.get("confluence") or {}
+            _entry_source = reader_data.get("entry_source") or {}
+            model = build_reader_chart_model(
+                frames=_frames, reads=reader_data.get("chart_reads"),
+                entry_clock=_entry_clock,
+                zone=_confluence.get("zone"),
+                entry=float(sig.entry_ref),
+                stop=float(sig.invalidation),
+                targets=_targets_as_prices(
+                    getattr(sig, "targets", None)),
+                direction=int(sig.direction), playbook=playbook,
+                alert_id=str(alert_id), symbol=self.cfg.symbol,
+                confluence_note=str(_confluence.get("note") or ""),
+                entry_source_note=str(
+                    _entry_source.get("reason") or ""))
+            _ = READER_TFS  # the model covers the reader's TFs
+            return build_reader_chart_page(
+                model,
+                path=self._charts_dir / f"{alert_id}-reader.html")
+        except Exception as exc:  # noqa: BLE001 — the chart
+            # page is best-effort; the text alert already went out
+            self.journal.log_note(
+                f"mt5: reader chart page failed for {alert_id}: "
+                f"{exc}")
+            return None
 
     def _ensure_thesis_keeper(self):
         """The one keeper for this run, built at the first touch
@@ -7453,6 +7619,22 @@ class MT5Runner:
                 setup_key=_ident[0], trigger_key=_ident[1])
         except Exception:
             pass
+        # Paul reader (slice 5) — re-entry after a stop hunt: a
+        # stop-out that lost money is checked for a hunt (wick
+        # beyond the stop, close back inside); a hunted stop with
+        # the confluence zone still intact parks the idea in the
+        # re-entry book (max 2 attempts per idea).  A close
+        # through invalidation is dead, never re-entered.  Never
+        # breaks the close path (the position + its ctx are still
+        # live here — the hookup runs before the ctx pop below).
+        try:
+            self._hookup_reentry(ticket, pos, price, reason,
+                                 total_r, stats)
+        except Exception as _re_exc:  # noqa: BLE001 — the
+            # hookup is best-effort; the close already settled
+            self.journal.log_note(
+                f"mt5 re-entry hookup failed for ticket {ticket}: "
+                f"{_re_exc}")
         # Narrative STATE 7: a narrative trade's close finalizes the
         # chain (journal entry + reset to IDLE).  Fail-open: a
         # finalize failure never breaks the close path.  Partials
@@ -11045,6 +11227,44 @@ class MT5Runner:
         return None
 
     # --------------------------------------- P3 bar-close management
+    def _reader_validity_for(self, ticket, pos, ctx, elapsed):
+        """The position's validity state, re-measured on the
+        current frames (slice 5).  Returns the SetupValidity,
+        or None when the reader is off, the position carries no
+        confluence zone to judge, or the position is past its
+        validity window — None means "no hold, no reader trail",
+        never a fabricated hold.  The validity is the ONE object
+        hold / move-stop / re-enter all read, so the reason for
+        any of those moves is readable in the journal."""
+        if not getattr(self.cfg, "reader_enabled", True):
+            return None
+        zone_d = (ctx or {}).get("zone_d")
+        if not zone_d:
+            return None
+        profile = (ctx or {}).get("profile")
+        window = int(getattr(profile, "validity_window_bars", 0)
+                     or 0) if profile is not None else 0
+        if window > 0 and int(elapsed) > window:
+            return None
+        reader = self._ensure_reader()
+        if reader is None:
+            return None
+        try:
+            d = int(pos.direction)
+            entry = float(pos.entry_price)
+            inv = float((ctx or {}).get("invalidation") or entry)
+            reads = reader.read_all(direction=d, level=entry,
+                                    stop=inv)
+            return reader.validity_for(
+                {"setup_id": str(pos.alert_id),
+                 "playbook": str((ctx or {}).get("playbook") or ""),
+                 "birth_tf": str((zone_d or {}).get("tf") or "H1")},
+                reads, direction=d, entry=entry, stop=inv,
+                invalidation=inv, zone=dict(zone_d))
+        except Exception:  # noqa: BLE001 — a failed validity
+            # read means no hold, never an invented one
+            return None
+
     def _manage_positions_bar_close(self, stats: dict,
                                     clocks: tuple | None = None
                                     ) -> None:
@@ -11259,10 +11479,38 @@ class MT5Runner:
                 if self.tick_manager.position(ticket) is None \
                         or pos.closed:
                     continue
+            # Paul reader hold (slice 5): the validity state says
+            # hold — the zone and the thesis are both intact and
+            # the position is inside its validity window — so the
+            # progress/drift exits are skipped this pass.  The
+            # hold is the reader's, journaled when it engages and
+            # when it releases; it never extends past the
+            # validity window, and the zone/ADR banks below are
+            # unaffected (the hold gates exits, not banking).
+            _reader_validity = self._reader_validity_for(
+                ticket, pos, ctx, elapsed)
+            _reader_hold = bool(
+                _reader_validity is not None
+                and _reader_validity.holds)
+            if _reader_hold and not ctx.get("reader_hold_logged"):
+                ctx["reader_hold_logged"] = True
+                self._log_management(
+                    ticket, pos, "reader_hold",
+                    f"mt5 reader hold: ticket {ticket} validity "
+                    f"holds (zone + thesis intact) — progress/drift "
+                    f"exits skipped this pass")
+            elif not _reader_hold and ctx.get("reader_hold_logged"):
+                ctx["reader_hold_logged"] = False
+                self._log_management(
+                    ticket, pos, "reader_hold_released",
+                    f"mt5 reader hold released: ticket {ticket} "
+                    f"validity no longer holds — progress/drift "
+                    f"exits live again")
             # (3) progress stop (S10): trim once, exit on a
             # second full window of no progress.
-            if _progress_due(profile, elapsed_h1_bars=elapsed,
-                             best_r=float(pos.best_r)):
+            if not _reader_hold and _progress_due(
+                    profile, elapsed_h1_bars=elapsed,
+                    best_r=float(pos.best_r)):
                 if not ctx["progress_trimmed"]:
                     ctx["progress_trimmed"] = True
                     ctx["progress_trim_bar"] = elapsed
@@ -11288,7 +11536,7 @@ class MT5Runner:
             # direction; decay below the entry floor − margin,
             # with price NOT through invalidation, trims once and
             # exits on persistence.
-            if ctx.get("entry_total") is not None:
+            if ctx.get("entry_total") is not None and not _reader_hold:
                 try:
                     now_score = self._score_for(
                         direction=d, verdict=None, price=mid,
@@ -11325,6 +11573,69 @@ class MT5Runner:
                 except Exception as exc:
                     _log.warning("mt5 drift read failed for "
                                  "ticket %s: %s", ticket, exc)
+            # Reader-named trailing (slice 5): the stop trails
+            # under the structure the reader names — the confluence
+            # zone's far edge or the last HL trendline extreme —
+            # via the shared compute_trailing_stop (never against
+            # the trade).  Only for structure-trailing profiles:
+            # an ATR-trailing profile keeps its own method.
+            # Journaled with the structure that named it.
+            if (_reader_validity is not None
+                    and _reader_validity.stop_belongs_at is not None
+                    and str(getattr(
+                        profile, "trail_method", "")) == "structure"
+                    and atr_h1 > 0):
+                _cur_sl = self.tick_manager.effective_stop(
+                    int(ticket))
+                if _cur_sl is not None:
+                    from ..live.management import compute_trailing_stop as _trail_fn
+                    _trail = _trail_fn(
+                        direction=d, current_sl=float(_cur_sl),
+                        structure_level=float(
+                            _reader_validity.stop_belongs_at),
+                        atr=float(atr_h1),
+                        trail_step_atr=float(
+                            (_plan6 or {}).get("trail_step_atr",
+                                               0.5)))
+                    if _trail != float(_cur_sl):
+                        _zone_d = ctx.get("zone_d") or {}
+                        try:
+                            _far = float(_zone_d.get(
+                                "bottom" if d > 0 else "top"))
+                            _src = ("confluence zone edge"
+                                    if abs(float(
+                                        _reader_validity
+                                        .stop_belongs_at) - _far)
+                                    < 0.01
+                                    else "HL trendline")
+                        except (TypeError, ValueError):
+                            _src = "HL trendline"
+                        from .tick_manager import TickAction as _TA
+                        _act = _TA("modify_sl", level=float(_trail),
+                                   reason="reader_trail")
+                        _res = self.executor.modify_sl(
+                            int(ticket), float(_trail))
+                        if _res.ok:
+                            self.tick_manager.apply(int(ticket), _act)
+                            _pool = self._pools.get(int(ticket))
+                            if _pool is not None:
+                                try:
+                                    _pool.move_stop(
+                                        str(pos.alert_id),
+                                        float(_trail))
+                                except Exception as exc:  # noqa: BLE001
+                                    # the pool move is best-effort; the
+                                    # broker stop already moved
+                                    self.journal.log_note(
+                                        f"mt5 reader trail: pool "
+                                        f"move_stop failed for ticket "
+                                        f"{ticket}: {exc}")
+                            self._log_management(
+                                ticket, pos, "reader_trail",
+                                f"mt5 reader trail: ticket {ticket} "
+                                f"stop -> {_trail:.2f} under "
+                                f"{_src} (validity stop_belongs_at "
+                                f"{_reader_validity.stop_belongs_at:.2f})")
             # (5) bank into the opposing zone (A8): price reaches
             # the magnet — take half off at the level the ladder
             # named, once.
@@ -11877,6 +12188,211 @@ class MT5Runner:
             f"— PullbackWatch armed for "
             f"{self.cfg.pullback_watch_bars} H1 bars (asym "
             f"{score.total:.0f}); the setup is parked, not reset")
+
+    def _hookup_reentry(self, ticket, pos, price, reason,
+                        total_r, stats) -> None:
+        """Park a hunted stop-out for re-entry (slice 5).
+
+        Only a stop-out ("stop" / "broker_closed") that LOST
+        money qualifies — a stop-out that made money is not a
+        hunt.  The hunt is measured on the entry-clock frame
+        (wick beyond the stop, close back inside); the zone is
+        judged on its own TF's frame.  A close through
+        invalidation kills the idea outright (the close rule),
+        and the attempt cap (2 per idea) is a wall.
+        """
+        if reason not in ("stop", "broker_closed"):
+            return
+        if float(total_r) >= 0:
+            return
+        if not getattr(self.cfg, "reader_enabled", True):
+            return
+        book = self._ensure_reentry_book()
+        if book is None:
+            return
+        ctx = ((getattr(self, "_position_ctx", None) or {})
+               .get(int(ticket)) or {})
+        zone_d = ctx.get("zone_d")
+        if not zone_d:
+            return
+        parent = str(pos.alert_id)
+        attempts = int((self._reentry_attempts or {}).get(parent, 0))
+        stop = self.tick_manager.effective_stop(int(ticket))
+        if stop is None:
+            stop = float(ctx.get("invalidation")
+                         or pos.entry_price)
+        clock_tf = str(ctx.get("clock_tf")
+                       or ctx.get("management_clock") or "H1")
+        frames = (self._stack.frames
+                  if self._stack is not None else {})
+        from ..live.reentry import detect_stop_hunt, zone_intact
+        entry_frame = frames.get(clock_tf)
+        atr = None
+        try:
+            atr = float(atr14(entry_frame)) \
+                if entry_frame is not None and len(entry_frame) \
+                else None
+        except Exception:  # noqa: BLE001 — no ATR means the hunt
+            # is judged on price alone, never on an invented buffer
+            atr = None
+        hunt = detect_stop_hunt(entry_frame,
+                                direction=int(pos.direction),
+                                stop=float(stop), atr=atr)
+        if not hunt["hunted"]:
+            self.journal.log_note(
+                f"mt5 re-entry: ticket {ticket} stop-out was not "
+                f"a hunt ({hunt['reason']}) — the idea ends")
+            return
+        zone_tf = str((zone_d or {}).get("tf") or "H1")
+        zone_frame = frames.get(zone_tf)
+        try:
+            zone_top = float(zone_d.get("top"))
+            zone_bottom = float(zone_d.get("bottom"))
+        except (TypeError, ValueError):
+            return
+        zone_atr = None
+        try:
+            zone_atr = float(atr14(zone_frame)) \
+                if zone_frame is not None and len(zone_frame) \
+                else None
+        except Exception:  # noqa: BLE001 — no zone ATR means the
+            # intact check runs on price alone
+            zone_atr = None
+        if not zone_intact(zone_frame, direction=int(pos.direction),
+                           zone_top=zone_top,
+                           zone_bottom=zone_bottom, atr=zone_atr):
+            self.journal.log_note(
+                f"mt5 re-entry: ticket {ticket} stop was hunted "
+                f"(wick {hunt['wick']:.2f}) but the {zone_tf} zone "
+                f"is dead — the idea ends, no re-entry")
+            return
+        slot = book.arm(
+            playbook=str(ctx.get("playbook") or ""),
+            direction=int(pos.direction),
+            zone_top=zone_top, zone_bottom=zone_bottom,
+            zone_tf=zone_tf,
+            invalidation=float(ctx.get("invalidation")
+                               or pos.entry_price),
+            entry_level=float(pos.entry_price),
+            bar0=self._current_h1_bar(),
+            parent_alert_id=parent, hunt_wick=hunt["wick"],
+            attempts=attempts,
+            score=float(ctx.get("entry_total") or 0.0),
+            targets=list(getattr(pos, "targets", None) or []),
+            atr=float(atr) if atr else 0.0)
+        if slot is None:
+            self.journal.log_note(
+                f"mt5 re-entry: ticket {ticket} attempt cap "
+                f"reached ({attempts}/2) — the idea ends")
+            return
+        self.journal.log_note(
+            f"mt5 re-entry armed: {slot.playbook} "
+            f"{'+' if slot.direction > 0 else '-'}1 "
+            f"zone {zone_bottom:.1f}-{zone_top:.1f} ({zone_tf}), "
+            f"hunt wick {hunt['wick']:.2f}, attempt "
+            f"{attempts + 1}/2 — re-arms on arrival through the "
+            f"normal trigger + judgment seam")
+
+    def _maintain_reentry_book(self, mid: float) -> None:
+        """Per-tick re-entry upkeep (slice 5): arrival re-arms
+        the idea through the normal trigger machinery; a dead
+        zone or a lapsed budget kills the slot.  A filled
+        position clears every slot — the watches were
+        alternatives to being in."""
+        book = getattr(self, "_reentry_book", None)
+        if book is None or not book.slots:
+            return
+        if self.tick_manager.tickets():
+            book.clear()
+            self.journal.log_note(
+                "mt5 re-entry: cleared — a position is open, the "
+                "watches are moot")
+            return
+        h1 = (self._stack.frames.get("H1")
+              if self._stack is not None else None)
+        try:
+            current_h1 = self._current_h1_bar()
+        except Exception:  # noqa: BLE001 — no H1 bar means the
+            # book maintains against bar 0, never an invented bar
+            current_h1 = 0
+        arrived = book.maintain(mid=float(mid), frame_h1=h1,
+                                current_h1_bar=current_h1)
+        for slot in arrived:
+            try:
+                self._rearm_reentry(slot)
+            except Exception as exc:  # noqa: BLE001 — a failed
+                # re-arm is journaled; the slot stays until expiry
+                self.journal.log_note(
+                    f"mt5 re-entry re-arm failed for "
+                    f"{slot.parent_alert_id}: {exc}")
+
+    def _rearm_reentry(self, slot) -> None:
+        """Re-arm one arrived re-entry slot as a tracked setup
+        in the store — the idea re-enters through the normal
+        trigger + judgment seam (a new candidate with its own
+        verdict), never a bypass around judgment.  The setup's
+        validity window is 24 H1 bars in wall time, on the
+        trigger TF."""
+        if self._setup_store is None:
+            self.journal.log_note(
+                "mt5 re-entry: no setup store — the arrived "
+                f"idea {slot.parent_alert_id} cannot re-arm")
+            return
+        parent = str(slot.parent_alert_id)
+        attempts = int((self._reentry_attempts or {}).get(parent, 0))
+        setup_id = f"{parent}-reentry-{attempts + 1}"
+        trigger_tf = str(slot.zone_tf or "H1")
+        delta = self._SETUP_TF_DELTAS.get(
+            trigger_tf, pd.Timedelta(hours=1))
+        tf_minutes = max(1.0, delta.total_seconds() / 60.0)
+        validity_bars = max(1, round(24 * 60 / tf_minutes))
+        now = self._evaluation_now()
+        expiry = now + delta * validity_bars
+        from ..golden.detector import GoldenSignal
+        sig = GoldenSignal(
+            index=0, timestamp=str(now), direction=int(slot.direction),
+            score=float(slot.score), kind="reentry", factors=[],
+            entry_zone=(float(slot.zone_bottom),
+                        float(slot.zone_top)),
+            entry_ref=float(slot.entry_level),
+            invalidation=float(slot.invalidation),
+            targets=list(slot.targets or []),
+            atr=float(slot.atr), sweep_index=None)
+        setup = _TrackedSetup(
+            setup_id=setup_id, parent_setup_id=parent,
+            playbook=str(slot.playbook),
+            route=_order_route_for(str(slot.playbook))
+            or str(slot.playbook),
+            direction=int(slot.direction), kind="reentry",
+            score=float(slot.score), factors=[],
+            entry_zone=[float(slot.zone_bottom),
+                        float(slot.zone_top)],
+            entry_ref=float(slot.entry_level),
+            invalidation=float(slot.invalidation),
+            targets=list(slot.targets or []),
+            atr=float(slot.atr), sweep_index=None,
+            live_context={},
+            management=management_block_for(str(slot.playbook),
+                                            sig),
+            formation_ts=str(now), touch_ts=str(now),
+            created_ts=str(now),
+            trigger_kind=_setup_lc.trigger_kind_for(trigger_tf),
+            trigger_tf=trigger_tf, validity_bars=validity_bars,
+            expiry_ts=str(expiry), thesis_id=None,
+            thesis_version=None)
+        if self._setup_store.register(setup, ts=str(now)):
+            self._reentry_attempts[parent] = attempts + 1
+            self._transition_setup(
+                setup, _setup_lc.STAGE_ARMED,
+                f"re-entry armed: trigger {setup.trigger_kind} "
+                f"within {validity_bars} {trigger_tf} bars; "
+                f"invalidation {setup.invalidation:.2f}; attempt "
+                f"{attempts + 1}/2 (parent {parent})")
+            self.journal.log_note(
+                f"mt5 re-entry re-armed: {slot.playbook} "
+                f"{'+' if slot.direction > 0 else '-'}1 as "
+                f"{setup_id} — the idea re-enters through the "
+                f"normal trigger + judgment seam")
 
     def _maintain_pullback_watch(self, mid: float) -> None:
         """Per-tick watch upkeep, per slot: pullback arrival
@@ -13641,6 +14157,7 @@ class MT5Runner:
         # arrival).  Both are cheap guards first, no-ops unless
         # their state calls for action.
         self._maintain_pullback_watch(mid)
+        self._maintain_reentry_book(mid)
         self._maybe_place_resting_limit(tick, stats)
         # Stale re-arm block: if a previous touch disarmed as stale,
         # price must have EXITED that zone before any re-arm.  The
@@ -16334,19 +16851,12 @@ class MT5Runner:
             # path (log_signal above records score=float(sig.score)),
             # so passing it explicitly is the journal score, not a
             # placeholder; no broker stop exists pre-order.
-            pngs, _paths = self._build_chart(
-                sig, verdict, alert_id=alert_id, playbook=pb.name,
-                decision_score=float(sig.score))
-            _, view_path = self._build_signal_view(
-                sig, verdict, alert_id=alert_id, playbook=pb.name,
-                decision_score=float(sig.score))
-            self._send_alert(
-                f"MT5 [{tag}] {pb.name} "
-                f"{'+' if sig.direction > 0 else '-'}1 "
-                f"entry~{sig.entry_ref:.1f} stop~{sig.invalidation:.1f} "
-                f"conf={conf:.0f}"
-                + (f"\n\n{reasoning}" if reasoning else ""),
-                chart_pngs=pngs, html_path=view_path)
+            # Slice 6 — alert discipline: NO alert here.  The
+            # signal alert used to fire at this point, for EVERY
+            # evaluated signal passing the execute list — before
+            # judgment, so an abstained signal still texted.
+            # The alert now fires only after the take is
+            # established (below), and its text names the take.
             # Manipulation / liquidity-test filter (entry
             # selection, NOT a veto): a signal chasing past
             # a level whose most recent test failed is
@@ -16452,6 +16962,23 @@ class MT5Runner:
                               reason=_why, execution_eligible=True,
                               order_result="not_attempted")
                     continue
+            # ---- Paul reader (slice 3): the per-TF chart read
+            # at fire time — the verdict re-reads the higher TFs
+            # NOW, instead of reusing the arming-time bias stamp.
+            # The reader's aggregates join the judgment's measured
+            # reads (see execution/judgment.py); the validity
+            # state + entry-source decision ride the journal.
+            # Birth TF: the confluence zone's TF when there is
+            # one (the zone the setup was born from), else the
+            # evaluation clock.
+            _birth_tf = (str((zone_d or {}).get("tf"))
+                         if zone_d and (zone_d or {}).get("tf")
+                         else str(eval_clock))
+            reader_data = self._reader_measure(
+                playbook=pb.name, direction=int(sig.direction),
+                entry=float(sig.entry_ref),
+                stop=float(sig.invalidation), zone_d=zone_d,
+                alert_id=alert_id, birth_tf=_birth_tf)
             # ---- Judgment Core authority (promotion, owner
             # decision 2026-11-05) ------------------------------
             # The candidate has passed this route's own gates and
@@ -16503,7 +17030,8 @@ class MT5Runner:
                            if was_flipped else {})},
                     evidence=_build_ev()[0],
                     intended_tf=eval_clock,
-                    eval_now=self._evaluation_now())
+                    eval_now=self._evaluation_now(),
+                    reader=reader_data)
             if _core_refusal is not None:
                 stats["judgment_refused"] = stats.get(
                     "judgment_refused", 0) + 1
@@ -16545,6 +17073,47 @@ class MT5Runner:
                                     "attempt",
                     precomputed_judgment=_core_bundle)
                 continue
+            # ---- Slice 6 — alert discipline: the alert fires
+            # ONLY now, the take established.  The text names the
+            # take, the reader's confluence + entry-source
+            # decision, and the Paul-shaped reader chart page
+            # (bars + fib + trendlines + levels + volume + RSI).
+            # An abstain / refusal of any kind sends nothing.
+            pngs, _paths = self._build_chart(
+                sig, verdict, alert_id=alert_id, playbook=pb.name,
+                decision_score=float(sig.score))
+            _, view_path = self._build_signal_view(
+                sig, verdict, alert_id=alert_id, playbook=pb.name,
+                decision_score=float(sig.score))
+            reader_page = (self._build_reader_chart_page(
+                sig, verdict, alert_id=alert_id, playbook=pb.name,
+                reader_data=reader_data)
+                if reader_data else None)
+            _reader_lines = ""
+            if reader_data:
+                _reader_lines = (
+                    f"\nreader: "
+                    f"{reader_data['confluence']['note']}; "
+                    f"{reader_data['entry_source']['reason']}")
+                if reader_page is not None:
+                    _reader_lines += (
+                        f"\nchart: {reader_page.name}")
+            self._send_alert(
+                f"MT5 [{tag}] {pb.name} "
+                f"{'+' if sig.direction > 0 else '-'}1 "
+                f"entry~{sig.entry_ref:.1f} stop~{sig.invalidation:.1f} "
+                f"conf={conf:.0f} — TAKE"
+                + (f"\n\n{reasoning}" if reasoning else "")
+                + _reader_lines,
+                chart_pngs=pngs, html_path=view_path)
+            # Slice 6 (chart delivery): the alert text only NAMES
+            # the reader page (``chart: <alert_id>-reader.html``);
+            # a file on the EC2 disk never reaches the owner, who
+            # reads alerts on his phone.  Send the page as a
+            # document on the take, best-effort — a document
+            # failure never breaks the alert or the order path
+            # (the order is placed below).
+            self._send_reader_chart_page(reader_page)
             # FUNNEL §1.1: snapshot the order-path counters so the
             # terminal record can state the order outcome from
             # observed effects (observation-only — reads, never
@@ -22952,6 +23521,44 @@ class MT5Runner:
                             f"alert view send failed: {res.detail}")
             except Exception as exc:
                 self._note_tg_failure(f"alert send failed: {exc}")
+
+    def _send_reader_chart_page(self, reader_page) -> None:
+        """Send the Paul-shaped reader chart page as a document.
+
+        The slice-6 alert text only NAMES the page (``chart:
+        <alert_id>-reader.html``); the owner reads alerts on his
+        phone, so a file sitting on the EC2 disk does not reach
+        him.  The page goes out as a document on the take, on
+        senders that support it — the same ``send_document``
+        pattern ``_send_alert`` uses for ``html_path`` (caption,
+        TypeError fallback without caption, failure journaled
+        via ``_note_tg_failure``).  Best-effort only: a document
+        failure is never raised into the tick loop or the order
+        path.
+        """
+        if reader_page is None:
+            return
+        for sender in self.senders:
+            try:
+                if not hasattr(sender, "send_document"):
+                    continue
+                try:
+                    res = sender.send_document(
+                        reader_page,
+                        caption="Reader chart — Paul-shaped: bars + "
+                                "fib + trendlines + levels + volume "
+                                "+ RSI")
+                except TypeError:
+                    # Legacy sender without caption support.
+                    res = sender.send_document(reader_page)
+                if not getattr(res, "delivered", False):
+                    self._note_tg_failure(
+                        f"reader chart send failed: {res.detail}")
+            except Exception as exc:  # noqa: BLE001 — best-effort
+                # delivery: the document send must never break the
+                # alert or the order path.
+                self._note_tg_failure(
+                    f"reader chart send failed: {exc}")
 
     # ------------------------------------------------- telegram commands
     def _get_command_router(self):

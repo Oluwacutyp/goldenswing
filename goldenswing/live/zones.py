@@ -1721,3 +1721,101 @@ class ZoneCache:
             "last_refresh_ts": snap.refreshed_at,
             "last_outcomes": self.last_outcomes_summary(),
         }
+
+
+def fib_flip_zone_dict(frame, *, direction: int, tf: str,
+                       swing_n: int = 3) -> dict | None:
+    """A fib 0.5 FLIP zone as a zone dict (kind="fib_flip").
+
+    A level that WAS resistance and is now support (or the
+    reverse): the fib 0.5 level of the last swing range, where
+    the frame shows the flip MEASURED — price closed on the far
+    side of the level, then broke through it to the near side,
+    and the last close is still on the near side (the pullback
+    is happening now).  No flip in the frame -> None (the zone
+    does not exist until the flip is measured, never asserted).
+
+    The band is the 0.5 level +/- 0.5 x ATR14, the same band
+    convention as the structural zones.  The dict is zone-dict
+    shaped (top/bottom/tf/side/level/status/touches/atr plus
+    kind + fib_frac + ote_band) so the reader, the confluence
+    read and the journal take it exactly like any other zone;
+    it is never persisted to zones.db (a StructuralZone row is
+    mined from swings; a flip zone is derived from the fib).
+    Freshness treatment is the same as other zones: active,
+    with touches counted since the breakout.
+    """
+    from .multitf import atr14, fib_levels_from_range, swing_range
+
+    if frame is None or len(frame) < 20             or direction not in (1, -1):
+        return None
+    rng = swing_range(frame, swing_n)
+    if rng is None:
+        return None
+    hi, lo = rng
+    levels = dict(fib_levels_from_range(hi, lo))
+    flip_level = levels.get(0.5)
+    if flip_level is None:
+        return None
+    atr = atr14(frame)
+    if atr is None or atr <= 0:
+        return None
+    closes = frame["close"].to_numpy(dtype=float)
+    # The flip, in order: a close on the far side, then a close
+    # through to the near side.  For a LONG flip the level was
+    # resistance (closes below it) and is now support (closes
+    # above it); for a SHORT flip the mirror.
+    broke_idx = None
+    seen_far = False
+    for i, close in enumerate(closes):
+        if direction > 0:
+            if close < flip_level:
+                seen_far = True
+            elif close > flip_level and seen_far:
+                broke_idx = i
+                break
+        else:
+            if close > flip_level:
+                seen_far = True
+            elif close < flip_level and seen_far:
+                broke_idx = i
+                break
+    if broke_idx is None:
+        return None
+    # The last close must still be on the near side — the
+    # pullback is happening now; a close back through means
+    # the flip already failed.
+    last_close = float(closes[-1])
+    if direction > 0 and last_close < flip_level:
+        return None
+    if direction < 0 and last_close > flip_level:
+        return None
+    # Touches since the breakout: bars that dipped into the
+    # band around the level (a test of it).
+    band_top = flip_level + 0.5 * atr
+    band_bottom = flip_level - 0.5 * atr
+    touches = 0
+    for j in range(broke_idx, len(frame)):
+        low_j = float(frame["low"].iloc[j])
+        high_j = float(frame["high"].iloc[j])
+        if low_j <= band_top and high_j >= band_bottom:
+            touches += 1
+    ote = [levels.get(0.618), levels.get(0.786)]
+    side = "support" if direction > 0 else "resistance"
+    return {
+        "kind": "fib_flip",
+        "tf": str(tf),
+        "side": side,
+        "level": float(flip_level),
+        "top": float(band_top),
+        "bottom": float(band_bottom),
+        "proximal": float(band_top if direction > 0 else band_bottom),
+        "distal": float(band_bottom if direction > 0 else band_top),
+        "status": "active",
+        "touches": int(touches),
+        "atr": float(atr),
+        "fib_frac": 0.5,
+        "ote_band": [float(v) for v in ote if v is not None],
+        "swing_high": float(hi),
+        "swing_low": float(lo),
+    }
