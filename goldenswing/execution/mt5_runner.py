@@ -1883,6 +1883,24 @@ class MT5Runner:
         self._tg_poll_window_polls = 0   # polls since last summary line
         self._tg_poll_window_updates = 0
         self._tg_poll_summary_every = 120
+        # Dry-poll alarm (lane-gs-race-selfheal): a second getUpdates
+        # consumer steals the updates, so this engine polls ok:true
+        # with NOTHING for hours while the owner taps — no failure is
+        # ever recorded.  The alarm fires on a sustained dry spell
+        # while FRESH ticks are arriving (market open: silence is
+        # NOT normal then) and says so outbound.  One alarm per dry
+        # episode; any update re-arms it.  The short window applies
+        # once the command channel proved live in this run; the long
+        # window is the backstop when it never did (a thief from
+        # process start).  Overnight / market-closed dry spells never
+        # alarm: no fresh ticks means nobody is tapping either.
+        self._tg_dry_polls = 0           # consecutive 0-update polls
+        self._tg_dry_since_ts = None     # wall s the dry streak began
+        self._tg_dry_alarm_sent = False  # one alarm per dry episode
+        self._tg_last_fresh_tick_ts = None  # wall s of last NEW tick
+        self._tg_dry_alarm_after = 120   # polls (~1h) once channel live
+        self._tg_dry_alarm_after_cold = 240  # polls (~2h) cold backstop
+        self._tg_dry_fresh_tick_within = 900  # fresh tick = market open
         # Live-evaluation heartbeat (lane-gs-pollfix): proves the
         # tick loop still evaluates, and names what blocks new
         # signals.  Restart resets the counters; the journal keeps
@@ -6594,6 +6612,12 @@ class MT5Runner:
             FORMATION_TFS_SESSION, stats, source="warmup_scan")
         pump = TickPump(feed, interval=self.cfg.tick_interval)
         try:
+            # Sole getUpdates owner (lane-gs-race-selfheal): claim
+            # AFTER warm start, BEFORE the pump — if this startup
+            # fails above, the older engine is untouched and still
+            # managing; once claimed, the newest code is the one
+            # poller.  Never raises (see the method).
+            self._claim_getupdates_ownership()
             # on_idle: command polling MUST NOT depend on new ticks.
             # With the market closed the terminal returns the same
             # stale tick forever, TickPump dedupes it, and _on_tick
@@ -6635,6 +6659,11 @@ class MT5Runner:
             stats["ticks"] += 1
             self._tick_count += 1
             self._last_tick = tick
+            # Fresh-tick stamp (lane-gs-race-selfheal): TickPump only
+            # delivers NEW ticks, so this line means the market is
+            # live — the dry-poll alarm's "ticks are alive" proof.
+            # A stale-tick weekend never stamps it.
+            self._tg_last_fresh_tick_ts = time.time()
             # P3 spread state (S3/S4): rolling sample book; the
             # ratio vs the session norm is the dead-window /
             # spike proof — measured, never clock-assumed.
@@ -10852,10 +10881,13 @@ class MT5Runner:
         seen = getattr(self, "_tg_updates_total", 0)
         last_upd = _tg_age_str(getattr(self, "_tg_last_update_ts",
                                        None))
+        dry = getattr(self, "_tg_dry_polls", 0)
+        dry_txt = (f" · DRY {dry} polls — no commands arriving"
+                   if dry else "")
         return (f"command polling: ON — last good poll {last_ok}, "
                 "0 consecutive failures"
                 f" · {polls} polls, {seen} updates seen "
-                f"(last update {last_upd})")
+                f"(last update {last_upd}){dry_txt}")
 
     def eval_line(self) -> str:
         """Live-evaluation heartbeat for /status (lane-gs-pollfix).
@@ -24253,6 +24285,19 @@ class MT5Runner:
             self, "_tg_poll_window_updates", 0) + n_updates
         if n_updates:
             self._tg_last_update_ts = time.time()
+        # Dry-poll tracking (lane-gs-race-selfheal): a 0-update poll
+        # is normal when nobody taps; a SUSTAINED dry spell while
+        # fresh ticks arrive is the theft fingerprint.  Any update
+        # ends the streak and re-arms the alarm.
+        if n_updates:
+            self._tg_dry_polls = 0
+            self._tg_dry_since_ts = None
+            self._tg_dry_alarm_sent = False
+        else:
+            if self._tg_dry_polls == 0:
+                self._tg_dry_since_ts = time.time()
+            self._tg_dry_polls += 1
+            self._check_dry_poll_alarm()
         every = getattr(self, "_tg_poll_summary_every", 120)
         if self._tg_poll_window_polls >= every:
             polls = self._tg_poll_window_polls
@@ -24268,6 +24313,90 @@ class MT5Runner:
                    "tapped and nothing arrived, another process is "
                    "polling this bot (getUpdates race)"
                    if seen == 0 else ""))
+
+    def _check_dry_poll_alarm(self) -> None:
+        """One outbound alarm per dry-poll episode (see __init__).
+
+        Fires only while FRESH ticks are arriving (market open) —
+        a dry spell with no fresh ticks is a quiet night, not a
+        theft.  Short window once the command channel proved live
+        in this run (any update seen); long window as the backstop
+        when it never did.  Sends on the outbound alert path (the
+        forecasts' path) — never the inbound path.  Never raises.
+        """
+        try:
+            if getattr(self, "_tg_dry_alarm_sent", False):
+                return
+            dry = getattr(self, "_tg_dry_polls", 0)
+            live = getattr(self, "_tg_updates_total", 0) > 0
+            after = getattr(self, "_tg_dry_alarm_after", 120) if live \
+                else getattr(self, "_tg_dry_alarm_after_cold", 240)
+            if dry < after:
+                return
+            last_tick = getattr(self, "_tg_last_fresh_tick_ts", None)
+            within = getattr(self, "_tg_dry_fresh_tick_within", 900)
+            if last_tick is None \
+                    or time.time() - last_tick > within:
+                return  # market closed / no fresh ticks: silence normal
+            self._tg_dry_alarm_sent = True
+            since = getattr(self, "_tg_dry_since_ts", None) or time.time()
+            mins = max(1, int((time.time() - since) // 60))
+            last_upd = _tg_age_str(
+                getattr(self, "_tg_last_update_ts", None))
+            self.journal.log_note(
+                "mt5: telegram poll DRY — "
+                f"{dry} polls, 0 updates over ~{mins} min while "
+                "ticks are live (last update "
+                f"{last_upd}); alarming the owner once")
+            self._send_alert(
+                "⚠️ MT5 commands may be stolen — no commands have "
+                f"arrived in {dry} polls (~{mins} min) while the "
+                "market is live.\n"
+                f"Last update seen: {last_upd}.\n"
+                "Most likely another process is polling this bot "
+                "and taking the updates before this engine sees "
+                "them — a duplicate engine process, or the OANDA "
+                "loop with GS_TELEGRAM_POLL unset (it must be 0 "
+                "since the MT5 engine owns getUpdates).\n"
+                "If you tapped and got no reply, that is why.")
+        except Exception as exc:  # noqa: BLE001 - alarm never breaks polling
+            try:
+                self.journal.log_note(
+                    f"mt5: dry-poll alarm failed: {exc}")
+            except Exception:  # noqa: BLE001 - journal is best-effort here
+                print("MT5 engine: WARNING: dry-poll alarm failed: "
+                      f"{exc}", flush=True)
+
+    def _claim_getupdates_ownership(self) -> None:
+        """Startup: exactly one engine polls the bot token.
+
+        Runs after warm start, before the tick pump: if this startup
+        then fails, the older engine is still alive and managing.
+        Terminates OLDER duplicate engine processes (same
+        ``run_mt5.py`` entry point, polling) so the newest code is
+        the one poller.  Never raises, never kills anything that is
+        not this engine — see sole_poller.  The outcome is printed
+        and journaled either way: a second poller must never again
+        be invisible.
+        """
+        if not getattr(self.cfg, "poll_commands", True):
+            return
+        try:
+            from .sole_poller import claim_sole_poller
+            outcome = claim_sole_poller()
+        except Exception as exc:  # noqa: BLE001 - claim never kills startup
+            self.journal.log_note(
+                f"mt5: sole-poller check failed: {exc}")
+            print(f"MT5 startup: WARNING: sole-poller check failed: "
+                  f"{exc}", flush=True)
+            return
+        note = str(outcome.get("note") or "")
+        killed = outcome.get("killed") or []
+        if killed:
+            print(f"MT5 startup: {note}", flush=True)
+        elif outcome.get("still_present"):
+            print(f"MT5 startup: WARNING: {note}", flush=True)
+        self.journal.log_note(f"mt5: {note}")
 
     def _poll_telegram_commands(self, stats: dict | None = None) -> None:
         """Poll getUpdates and answer owner commands (MT5 registry).
@@ -24322,9 +24451,16 @@ class MT5Runner:
         if not self._tg_synced:
             # Drain the backlog: advance past everything seen so far
             # WITHOUT answering (they predate this engine's ownership).
+            # Journaled, not silent: a tap made during the restart
+            # window lands in this drain, and the owner deserves a
+            # trace of why it went unanswered.
             for upd in updates:
                 self._tg_offset = int(upd["update_id"]) + 1
             if updates:
+                self.journal.log_note(
+                    "mt5: telegram sync: drained "
+                    f"{len(updates)} stale update(s) without "
+                    "answering (pre-ownership backlog)")
                 self._tg_api("getUpdates",
                              {"offset": self._tg_offset, "timeout": 0})
             self._tg_synced = True
@@ -24378,6 +24514,16 @@ class MT5Runner:
 
         if not is_owner_callback(upd, router.owner_chat_id,
                                  router.owner_user_id):
+            # Journaled, not silent: a refused tap is a command that
+            # arrived and was not answered — the owner check is the
+            # only gate on this path, so a wrong id reads as a
+            # journal line, never as "no new commands".
+            _q = upd.get("callback_query") or {}
+            _from = (_q.get("from") or {}).get("id")
+            _data = str(_q.get("data") or "")[:40]
+            self.journal.log_note(
+                "mt5: callback tap refused (not owner): sender "
+                f"{_from} data {_data!r}")
             _answer("not authorized")
             return
         parsed = parse_mt5_callback(query.get("data", ""))
