@@ -33,6 +33,64 @@ _DONE = (10009, 10008)          # TRADE_RETCODE_DONE / DONE_PARTIAL->PLACED
 _FILLING_FOK_BIT = 1            # SYMBOL_FILLING_FOK
 _FILLING_IOC_BIT = 2            # SYMBOL_FILLING_IOC
 
+#: MT5 trade-server retcode -> stable order-path reason code
+#: (lane 29: every refusal carries a code).  Values are the
+#: MQL5 ENUM_TRADE_RETCODE table verbatim
+#: (mql5.com/en/docs/constants/errorswarnings/enum_trade_return_codes);
+#: success codes (10008/10009/10010) never reach here — _DONE
+#: handles them.  An unmapped retcode is the generic broker
+#: rejection; no retcode at all — the broker returned nothing —
+#: is order.unknown_broker (the raw last_error rides the
+#: message, so the cause is never silently dropped).
+_RETCODE_TO_REASON = {
+    10004: "order.requote",
+    10006: "order.broker_rejected",
+    10007: "order.request_cancelled",
+    10011: "order.broker_error",
+    10012: "order.timeout",
+    10013: "order.invalid_request",
+    10014: "order.invalid_volume",
+    10015: "order.invalid_price",
+    10016: "order.invalid_stops",
+    10017: "order.trade_disabled",
+    10018: "path.market_closed",
+    10019: "order.no_money",
+    10020: "order.price_changed",
+    10021: "order.price_off",
+    10022: "order.invalid_expiration",
+    10023: "order.order_changed",
+    10024: "order.too_many_requests",
+    10025: "order.no_changes",
+    10026: "order.autotrading_disabled",
+    10027: "order.client_disabled",
+    10028: "order.locked",
+    10029: "order.frozen",
+    10030: "order.invalid_fill",
+    10031: "order.no_connection",
+    10032: "order.only_real",
+    10033: "order.limit_orders",
+    10034: "order.limit_volume",
+    10035: "order.invalid_order",
+    10036: "order.position_closed",
+    10038: "order.invalid_close_volume",
+    10039: "order.close_order_exist",
+    10040: "order.limit_positions",
+    10041: "order.reject_cancel",
+    10042: "order.long_only",
+    10043: "order.short_only",
+    10044: "order.close_only",
+    10045: "order.fifo_close",
+    10046: "order.hedge_prohibited",
+}
+
+
+def broker_reason_code(retcode: int | None) -> str:
+    """Stable reason code for a failed broker send."""
+    if retcode is None:
+        return "order.unknown_broker"
+    return _RETCODE_TO_REASON.get(int(retcode),
+                                  "order.broker_rejected")
+
 #: "At the level" tolerance for order selection, as a fraction of ATR:
 #: price within this of the entry level counts as AT the level.
 _AT_LEVEL_ATR = 0.25
@@ -424,8 +482,10 @@ class MT5Executor(Executor):
             request = dict(base, type_filling=filling)
             res = mt5.order_send(request)
             if res is None:
-                last = OrderResult(False, message=f"order_send returned "
-                                                  f"None: {mt5.last_error()}")
+                last = OrderResult(
+                    False, message=f"order_send returned "
+                                  f"None: {mt5.last_error()}",
+                    reason_code="order.unknown_broker")
                 continue
             if int(res.retcode) in _DONE:
                 return OrderResult(
@@ -439,8 +499,11 @@ class MT5Executor(Executor):
                 False, price=float(getattr(res, "price", 0.0)),
                 message=f"retcode {res.retcode}: "
                         f"{getattr(res, 'comment', '')}",
-                retcode=int(res.retcode))
-        return last or OrderResult(False, message="no filling mode attempted")
+                retcode=int(res.retcode),
+                reason_code=broker_reason_code(int(res.retcode)))
+        return last or OrderResult(
+            False, message="no filling mode attempted",
+            reason_code="order.no_filling_mode")
 
     def place_order(self, request: OrderRequest) -> OrderResult:
         """Open one position — dispatching on ``request.order_kind``.
@@ -458,14 +521,19 @@ class MT5Executor(Executor):
         if kind in ("limit", "stop"):
             return self._place_pending(request, kind)
         if kind != "market":
-            return OrderResult(False, message=f"unknown order_kind {kind!r}")
+            return OrderResult(
+                False, message=f"unknown order_kind {kind!r}",
+                reason_code="order.invalid_request")
         mt5 = self._lib()
         symbol = request.symbol
         if not mt5.symbol_select(symbol, True):
-            return OrderResult(False, message=f"symbol_select({symbol}) failed")
+            return OrderResult(
+                False, message=f"symbol_select({symbol}) failed",
+                reason_code="order.symbol_unavailable")
         tick = mt5.symbol_info_tick(symbol)
         if tick is None:
-            return OrderResult(False, message=f"no tick for {symbol}")
+            return OrderResult(False, message=f"no tick for {symbol}",
+                               reason_code="order.no_tick")
         price = float(tick.ask) if request.direction == 1 else float(tick.bid)
         comment = (f"GS:{request.alert_id}" if request.alert_id
                    else "GS")[:31]
@@ -497,11 +565,14 @@ class MT5Executor(Executor):
         mt5 = self._lib()
         symbol = request.symbol
         if not mt5.symbol_select(symbol, True):
-            return OrderResult(False, message=f"symbol_select({symbol}) failed")
+            return OrderResult(
+                False, message=f"symbol_select({symbol}) failed",
+                reason_code="order.symbol_unavailable")
         price = float(request.order_price) if request.order_price \
             else float(request.entry_ref)
         if price <= 0:
-            return OrderResult(False, message="pending order needs a price")
+            return OrderResult(False, message="pending order needs a price",
+                               reason_code="order.invalid_price")
         # Wrong-sided pending prices are refused, not sent: a BUY_LIMIT
         # must sit BELOW the ask, a BUY_STOP ABOVE it (mirrored for
         # sells).  The selection logic guarantees the side; this is
@@ -513,22 +584,26 @@ class MT5Executor(Executor):
                     and price >= ask:
                 return OrderResult(
                     False, message=f"BUY_LIMIT price {price:.2f} not below "
-                                   f"ask {ask:.2f}")
+                                   f"ask {ask:.2f}",
+                    reason_code="order.wrong_sided_price")
             if request.direction == 1 and kind == "stop" \
                     and price <= ask:
                 return OrderResult(
                     False, message=f"BUY_STOP price {price:.2f} not above "
-                                   f"ask {ask:.2f}")
+                                   f"ask {ask:.2f}",
+                    reason_code="order.wrong_sided_price")
             if request.direction == -1 and kind == "limit" \
                     and price <= bid:
                 return OrderResult(
                     False, message=f"SELL_LIMIT price {price:.2f} not above "
-                                   f"bid {bid:.2f}")
+                                   f"bid {bid:.2f}",
+                    reason_code="order.wrong_sided_price")
             if request.direction == -1 and kind == "stop" \
                     and price >= bid:
                 return OrderResult(
                     False, message=f"SELL_STOP price {price:.2f} not below "
-                                   f"bid {bid:.2f}")
+                                   f"bid {bid:.2f}",
+                    reason_code="order.wrong_sided_price")
         order_type = {
             (1, "limit"): mt5.ORDER_TYPE_BUY_LIMIT,
             (-1, "limit"): mt5.ORDER_TYPE_SELL_LIMIT,
@@ -552,7 +627,8 @@ class MT5Executor(Executor):
         res = mt5.order_send(base)
         if res is None:
             return OrderResult(False, message=f"order_send returned None: "
-                                              f"{mt5.last_error()}")
+                                              f"{mt5.last_error()}",
+                               reason_code="order.unknown_broker")
         if int(res.retcode) in _DONE:
             return OrderResult(
                 True, ticket=int(getattr(res, "order", 0) or 0),
@@ -563,7 +639,8 @@ class MT5Executor(Executor):
             False, price=price,
             message=f"retcode {res.retcode}: "
                     f"{getattr(res, 'comment', '')}",
-            retcode=int(res.retcode))
+            retcode=int(res.retcode),
+            reason_code=broker_reason_code(int(res.retcode)))
 
     def pending_orders(self, symbol: str | None = None) -> list[PendingOrder]:
         """Pending (unfilled) broker orders — ``orders_get`` mapped to

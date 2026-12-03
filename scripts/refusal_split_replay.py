@@ -47,10 +47,17 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from family_binding_probe import (
     ALL_PLAYBOOKS,
     TRIGGER_PATH_SET,
-    _clean_state,
     _FakeExecutor,
     _load,
     _resample,
+)
+from replay_checkpoint import (
+    CheckpointError,
+    journal_line_count,
+    resume_checkpoint,
+    snapshot_bundle,
+    wipe_tmpdir,
+    write_checkpoint,
 )
 from store_trigger_replay import _ReplayFeed
 
@@ -137,7 +144,6 @@ def main() -> int:
     tmp = (Path(args.tmpdir) if args.tmpdir else
            REPO_ROOT / "tmp" / "refusal_split_replay")
     tmp.mkdir(parents=True, exist_ok=True)
-    _clean_state(tmp)
     cfg = MT5RunnerConfig(
         journal_path=tmp / "mt5_journal.jsonl",
         risk_state_path=tmp / "mt5_risk.json",
@@ -149,9 +155,63 @@ def main() -> int:
     feed = _ReplayFeed({"H1": h1_all, "H4": h4_all, "D1": d1_all,
                         "M15": m15_all, "M30": m30_all,
                         "M5": m5_all})
-    runner = MT5Runner(cfg, feed=feed, executor=_FakeExecutor())
-    sent_alerts: list = []
+    # --- checkpoint: resume or fresh ------------------------------
+    # The checkpoint params are the COMPUTED window (not the raw args),
+    # so a resume run with the same --start/--days matches exactly and
+    # a different window is treated as no checkpoint.
+    params = {"start": str(start.date()), "days": args.days,
+              "frame_bars": fb, "no_reader": bool(args.no_reader)}
+    resumed = None
+    try:
+        resumed = resume_checkpoint(
+            tmp, params, cfg=cfg, feed=feed,
+            journal_path=tmp / "mt5_journal.jsonl")
+    except CheckpointError as exc:
+        # A manifest validated but the restore itself failed: wipe
+        # and start fresh rather than die or resume half-built.
+        print(f"[ckpt] resume failed ({exc}); wiping and starting fresh",
+              flush=True)
+        resumed = None
+    if resumed is not None:
+        runner, restored, start_i = resumed
+        slots = restored["slots"]
+        sent_alerts = restored["sent_alerts"]
+        armed = restored["armed"]
+        lc_stats = restored["lc_stats"]
+        lc_filled = restored["lc_filled"]
+        lc_closed = restored["lc_closed"]
+        h1_closes = restored["h1_closes"]
+        stats = restored["stats"]
+    else:
+        # Fresh start: the script owns tmpdir hygiene now (the driver
+        # no longer wipes).  wipe_tmpdir removes EVERYTHING -- the
+        # runner's state files are not a fixed list (_clean_state
+        # misses the tick CSVs and regime_state.json, and a stale
+        # tick CSV from a previous window contaminates a fresh run).
+        wipe_tmpdir(tmp)
+        runner = MT5Runner(cfg, feed=feed, executor=_FakeExecutor())
+        sent_alerts: list = []
+        slots: list[dict] = []
+        armed: dict[str, set] = defaultdict(set)
+        lc_stats: Counter = Counter()
+        lc_filled: list = []
+        lc_closed: list = []
+        h1_closes = 0
+        stats: dict = {"ticks": 0, "bars": 0, "signals": 0,
+                       "executed": 0, "gated": 0,
+                       "hierarchy_blocked": 0, "tick_actions": 0,
+                       "reconciled_closed": 0, "triggers": 0,
+                       "invalidated": 0, "pending": 0,
+                       "pending_filled": 0, "pending_cancelled": 0,
+                       "qm_d1_signals": 0, "qm_m5_signals": 0}
+        start_i = 0
+        runner._stack = TimeframeStack.from_frames(seed)
+        for tf, frame in runner._stack.frames.items():
+            runner._last_processed[tf] = (
+                frame.index[-1] + pd.Timedelta(minutes=TF_MINUTES[tf]))
+        runner._refresh_live_setup()
 
+    # --- script shims (re-installed fresh on a resumed runner) -----
     def _capture_alert(text, *a, **k):
         sent_alerts.append({"text": str(text)})
 
@@ -160,14 +220,8 @@ def main() -> int:
     runner._maybe_forecast_alert = lambda: None
     runner._judgment_audit_cycle = lambda: None
     runner._forecast_calibration_cycle = lambda: None
-    runner._stack = TimeframeStack.from_frames(seed)
-    for tf, frame in runner._stack.frames.items():
-        runner._last_processed[tf] = (
-            frame.index[-1] + pd.Timedelta(minutes=TF_MINUTES[tf]))
-    runner._refresh_live_setup()
 
     # --- observation wrappers (record only; the originals run) ---
-    slots: list[dict] = []
     orig_apply = runner._apply_lifecycle_routing
     orig_live = runner._run_live_signal
 
@@ -208,22 +262,42 @@ def main() -> int:
     runner._apply_lifecycle_routing = _apply_capture
     runner._run_live_signal = _live_capture
 
-    armed: dict[str, set] = defaultdict(set)
-    lc_stats: Counter = Counter()
-    lc_filled: list = []
-    lc_closed: list = []
-    h1_closes = 0
     t0 = time.time()
-    stats: dict = {"ticks": 0, "bars": 0, "signals": 0,
-                   "executed": 0, "gated": 0,
-                   "hierarchy_blocked": 0, "tick_actions": 0,
-                   "reconciled_closed": 0, "triggers": 0,
-                   "invalidated": 0, "pending": 0,
-                   "pending_filled": 0, "pending_cancelled": 0,
-                   "qm_d1_signals": 0, "qm_m5_signals": 0}
     handle = runner._on_tick(stats)
 
-    for i, ts in enumerate(steps.index):
+    def _checkpoint_day(next_index: int, next_day: str) -> None:
+        """Write the day-boundary checkpoint; never kills the run."""
+        try:
+            bundle = snapshot_bundle(
+                runner,
+                {"slots": slots, "sent_alerts": sent_alerts,
+                 "armed": armed, "lc_stats": lc_stats,
+                 "lc_filled": lc_filled, "lc_closed": lc_closed,
+                 "h1_closes": h1_closes, "stats": stats},
+                params=params, next_index=next_index, next_day=next_day,
+                journal_lines=journal_line_count(
+                    tmp / "mt5_journal.jsonl"),
+                feed_now=feed.now,
+            )
+            manifest = write_checkpoint(tmp, bundle)
+            print(f"[ckpt] checkpoint {next_day} committed "
+                  f"(next_index={next_index}, "
+                  f"journal {manifest['journal_lines']} lines)",
+                  flush=True)
+        except Exception as exc:  # noqa: BLE001 -- checkpoint is best-effort
+            print(f"[ckpt] CHECKPOINT FAILED for {next_day}: {exc!r} "
+                  "-- continuing without a checkpoint for this day",
+                  flush=True)
+
+    # The loop starts at start_i (0 fresh, the checkpoint's next_index
+    # on resume).  At each UTC day boundary -- top of the first bar of
+    # the new day, after the previous day fully processed -- checkpoint.
+    current_day = steps.index[start_i].date()
+    for i in range(start_i, len(steps.index)):
+        ts = steps.index[i]
+        if ts.date() != current_day:
+            _checkpoint_day(i, str(ts.date()))
+            current_day = ts.date()
         tick_time = ts + pd.Timedelta(minutes=15)
         bar = m15_all.loc[ts]
         tick = {"mid": float(bar["close"]),

@@ -66,6 +66,9 @@ class OrderResult:
     volume: float = 0.0
     message: str = ""
     retcode: int | None = None     # MT5 trade retcode, when applicable
+    reason_code: str | None = None  # stable order-path code for a
+    # refusal (lane 29: every refusal carries a code — the broker
+    # layer names the cause, the runner only carries it).
 
 
 @dataclass

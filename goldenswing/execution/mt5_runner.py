@@ -1845,6 +1845,12 @@ class MT5Runner:
         self._blocked_leg_counts: dict[str, int] = {}
         self._blocked_last: str = ""
         self._blocked_total: int = 0
+        # Lane 29 — the last broker refusal this run: the counter
+        # delta in stats is what _order_outcome observes, this
+        # detail (code / retcode / message) is what it reports.
+        # Set only by _record_broker_refusal, read only when the
+        # counter moved for the attempt being classified.
+        self._last_broker_refusal: dict | None = None
         self._signal_counts: dict[str, int] = {}
         self._manipulation_blocked: int = 0
         self._confirmation_blocked: int = 0
@@ -2017,6 +2023,23 @@ class MT5Runner:
         self._blocked_total += 1
         self._blocked_last = \
             f"{playbook or '?'}: {reason}"[:200]
+
+    def _record_broker_refusal(self, stats: dict,
+                               res) -> None:
+        """One broker refusal, counted AND detailed (lane 29).
+
+        The counter delta is what :meth:`_order_outcome` observes
+        (observation-only classification); the detail is what it
+        reports.  The code comes from the broker layer
+        (``OrderResult.reason_code``); a result without one is
+        the generic broker rejection, never silent — a refusal
+        with no code is the defect this lane closes."""
+        stats["broker_refused"] = stats.get("broker_refused", 0) + 1
+        self._last_broker_refusal = {
+            "code": getattr(res, "reason_code", None)
+                    or "order.broker_rejected",
+            "retcode": getattr(res, "retcode", None),
+            "message": str(getattr(res, "message", "") or "")}
 
     def blocked_stats(self) -> dict:
         """Snapshot for /status: why no trades."""
@@ -12791,8 +12814,16 @@ class MT5Runner:
             # The route's terminal funnel record (completion-02):
             # the placement's outcome, with the seam's verdict
             # journaled beside it as measured history.
+            # Lane 29: a refused placement carries the broker's
+            # own code (recorded by _place_pending_order), not
+            # the generic "execution.order_path_refused" — the
+            # generic code survives only as the never-should-
+            # happen fallback (placement failed with no broker
+            # refusal recorded).
             _az_code = ("decision.resting_limit" if placed
-                        else "execution.order_path_refused")
+                        else ((self._last_broker_refusal or {}).get(
+                            "code")
+                            or "execution.order_path_refused"))
             _az_reason = (
                 f"resting limit placed at fresh MAJOR "
                 f"{major.get('tf', '?')} proximal edge "
@@ -17118,11 +17149,12 @@ class MT5Runner:
             # terminal record can state the order outcome from
             # observed effects (observation-only — reads, never
             # steers).
-            _pre_order = (stats.get("executed", 0),
-                          len(self._pending_orders),
-                          stats.get("invalidated", 0),
-                          stats.get("gate_friction", 0),
-                          stats.get("sizing_declined", 0))
+            # Lane 29: the snapshot is the shared one
+            # (_order_snapshot) and the refusal code comes from
+            # the shared classifier (_order_outcome) — the inline
+            # two-case version below (friction / sizing only)
+            # left every other order-path refusal unclassified.
+            _pre_order = self._order_snapshot(stats)
             # Rebuild 2026-11-28: holding no longer routes to
             # layer-only — a base order places while room remains
             # under max_positions=3 (RiskGuards enforces the cap
@@ -17169,6 +17201,11 @@ class MT5Runner:
             # inside the order path / layer produced no order).
             # The refusal detail itself is journaled by the order
             # path, as before.
+            # Lane 29: the terminal LABELS stay exactly as they
+            # were (a layer pending still reads placed_pending
+            # here, as the roster route has always labelled it);
+            # only the refusal CODE now comes from the shared
+            # classifier, so no order-path refusal is unclassified.
             if stats.get("executed", 0) > _pre_order[0]:
                 _ores = "filled"
             elif len(self._pending_orders) > _pre_order[1]:
@@ -17179,18 +17216,18 @@ class MT5Runner:
                 _ores = "layer_no_order"
             else:
                 _ores = "refused_in_order_path"
+            _ocode = self._order_outcome(
+                stats, _pre_order,
+                holding=(_branch == "layer"))[1]
             _terminal_record = _emit_sig(
                 result="accepted", execution_eligible=True,
                 order_result=_ores,
                 precomputed_judgment=_core_bundle,
                 reason_code=(
-                    _FRICTION_CODE
-                    if _ores == "refused_in_order_path"
-                    and stats.get("gate_friction", 0) > _pre_order[3]
-                    else ("gate.solvency"
-                          if _ores == "refused_in_order_path"
-                          and stats.get("sizing_declined", 0)
-                          > _pre_order[4] else None)),
+                    _ocode
+                    if _ores in ("refused_in_order_path",
+                                 "layer_no_order")
+                    else None),
                 floor_result={"floor": float(fl["floor"]),
                               "total": float(score.total),
                               "path": path},
@@ -18089,6 +18126,14 @@ class MT5Runner:
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
         except Exception as exc:
+            # Lane 29: a guard that cannot run refused with no
+            # counter (unclassified).  The risk_guard leg carries
+            # it now (gate.solvency via _order_outcome — an
+            # unanswerable solvency question is a solvency
+            # refusal, never a pass).
+            self._record_blocked(
+                f"risk_guard: check failed, no symbol spec ({exc})",
+                pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: risk guard check "
                 f"failed, no symbol spec ({exc})")
@@ -18205,11 +18250,21 @@ class MT5Runner:
                 volume=float(lots), price=float(sig.entry_ref),
                 direction=int(sig.direction))
         except Exception as exc:
+            # Lane 29: as with the guard spec above — a margin
+            # question the terminal cannot answer refuses with
+            # no counter.  The margin leg carries it now
+            # (gate.solvency via _order_outcome).
+            self._record_blocked(
+                f"margin: check failed ({exc}) — no order without "
+                f"a margin number", pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: margin check failed "
                 f"({exc}) — no order without a margin number")
             return False
         if margin_req is None:
+            self._record_blocked(
+                "margin: terminal could not compute margin — no "
+                "order without a margin number", pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: terminal could not "
                 "compute margin — no order without a margin number")
@@ -18432,6 +18487,12 @@ class MT5Runner:
         # confirm-fired orders and layers, not just the signal path.
         open_ok, open_reason = self._market_open()
         if not open_ok:
+            # Lane 29: the guard refused with no counter, so the
+            # outcome classified as an unclassified order-path
+            # refusal.  The market_closed leg carries it now
+            # (path.market_closed via _order_outcome).
+            self._record_blocked(f"market_closed: {open_reason}",
+                                 pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: market closed "
                 f"({open_reason})")
@@ -18709,6 +18770,11 @@ class MT5Runner:
             # evaluate but NEVER places an order. A stale config
             # selecting legacy mode refuses here, loudly, instead of
             # silently restoring retired behavior.
+            # Lane 29: the refusal carried no counter, so the
+            # outcome classified as unclassified.  Counted now
+            # (order.sizing_mode via _order_outcome).
+            stats["sizing_mode_refused"] = stats.get(
+                "sizing_mode_refused", 0) + 1
             self.journal.log_note(
                 f"mt5: order REFUSED {pb.name}: sizing_mode is not "
                 "'risk' — legacy sizing cannot place orders "
@@ -18860,6 +18926,10 @@ class MT5Runner:
         self._health.note_order(time.monotonic() - _t0)
         self._journal_new_breaches()
         if not res.ok:
+            # Lane 29: the broker's reason (retcode + message)
+            # was dropped here — the outcome classified as an
+            # unclassified order-path refusal.  Recorded now.
+            self._record_broker_refusal(stats, res)
             self.journal.log_note(
                 f"mt5: order FAILED {pb.name}: {res.message}")
             return
@@ -19136,6 +19206,9 @@ class MT5Runner:
         self._health.note_order(time.monotonic() - _t0)
         self._journal_new_breaches()
         if not res.ok:
+            # Lane 29: same drop as the market-order site above —
+            # the broker's reason is recorded, not dropped.
+            self._record_broker_refusal(stats, res)
             self.journal.log_note(
                 f"mt5: pending {kind} FAILED {pb.name}: {res.message}")
             return False
@@ -20109,9 +20182,24 @@ class MT5Runner:
         detail; this only classifies the outcome for the funnel
         record — filled / pending placed / order invalidated /
         refused at a named order-path gate (news, friday, entry
-        gates, RiskGuards, margin)."""
+        gates, RiskGuards, margin) or by the broker (retcode),
+        a duplicate working order, a closed market, or the
+        sizing-mode veto.
+
+        Lane 29: every refusal carries a code.  The checks run
+        in the order the order path itself refuses (gates before
+        placement, broker last), so a code names the cause that
+        actually killed THIS attempt — the counter delta ties
+        the refusal to this attempt, never to an earlier one.
+        The broker check sits before the generic gate scan: a
+        cooldown LIFT (gate_revalidated, a pass marker, not a
+        refusal) must never masquerade as the cause when the
+        broker refused after it.  The fall-through is
+        order.unclassified — a code that names the failure to
+        classify, never a silent None: the replay proves it is
+        never reached there (prove.py asserts zero)."""
         (executed0, pending0, invalidated0, gates0, legs0,
-         sizing0) = pre
+         sizing0, broker0, dup0, smode0) = pre
         ineligible0 = gates0.get("__ineligible__", {})
         # Phase 2 backstop refusals classify FIRST: an ineligible
         # candidate refused at the order boundary is a refusal
@@ -20134,6 +20222,31 @@ class MT5Runner:
             return "refused_in_order_path", _FRICTION_CODE
         if stats.get("sizing_declined", 0) > sizing0:
             return "refused_in_order_path", "gate.solvency"
+        # Broker refusal: the broker's own code (retcode-mapped
+        # in execution/mt5.py), recorded by _record_broker_refusal
+        # at the failure site.  Checked before the generic gate
+        # scan — a pass marker (gate_revalidated) must never
+        # outrank the cause that actually killed the attempt.
+        # A layer attempt refused by the broker keeps its
+        # layer_no_order terminal — with the broker's code on it,
+        # not a bare None.
+        if stats.get("broker_refused", 0) > broker0:
+            det = self._last_broker_refusal or {}
+            code = det.get("code") or "order.broker_rejected"
+            return (("layer_no_order" if holding
+                     else "refused_in_order_path"), code)
+        # Duplicate working order: a resting pending already works
+        # this thesis at this level — the second order is refused,
+        # not placed.  (The counter existed; the classifier never
+        # read it.  The roster route's inline classifier read
+        # only friction and sizing — every other gate, leg and
+        # broker failure fell through to None there.)
+        if stats.get("duplicate_working_order", 0) > dup0:
+            return "refused_in_order_path", "order.duplicate_working"
+        # Sizing-mode veto: a non-risk sizing mode evaluates but
+        # never places.
+        if stats.get("sizing_mode_refused", 0) > smode0:
+            return "refused_in_order_path", "order.sizing_mode"
         for key, val in stats.items():
             if key.startswith("gate_") and val > gates0.get(key, 0):
                 code = {"gate_news": "regime.news",
@@ -20144,9 +20257,16 @@ class MT5Runner:
         for leg in ("risk_guard", "margin", "margin_shield"):
             if legs.get(leg, 0) > legs0.get(leg, 0):
                 return "refused_in_order_path", "gate.solvency"
+        # Market-closed guard: the leg carries it (the guard
+        # refused with no counter before lane 29).
+        if legs.get("market_closed", 0) > legs0.get("market_closed", 0):
+            return "refused_in_order_path", "path.market_closed"
         if holding:
             return "layer_no_order", None
-        return "refused_in_order_path", None
+        # Unclassified by construction no longer happens on any
+        # known path — this names the escape, it does not hide
+        # it.  The replay proves it is never reached there.
+        return "refused_in_order_path", "order.unclassified"
 
     def _order_snapshot(self, stats: dict) -> tuple:
         """Counter snapshot for :meth:`_order_outcome`."""
@@ -20158,7 +20278,10 @@ class MT5Runner:
         return (stats.get("executed", 0), len(self._pending_orders),
                 stats.get("invalidated", 0), gates,
                 dict(self._blocked_leg_counts),
-                stats.get("sizing_declined", 0))
+                stats.get("sizing_declined", 0),
+                stats.get("broker_refused", 0),
+                stats.get("duplicate_working_order", 0),
+                stats.get("sizing_mode_refused", 0))
 
     def _execute_qm_m5_candidate(self, pb, sig, m5_df, stats,
                                  *, freshness_s: float,
@@ -21397,11 +21520,10 @@ class MT5Runner:
             "defended_stop": stop,
         }
         # FUNNEL §1.1: order-outcome snapshot (observation-only).
-        _pre_order = (stats.get("executed", 0),
-                      len(self._pending_orders),
-                      stats.get("invalidated", 0),
-                      stats.get("gate_friction", 0),
-                      stats.get("sizing_declined", 0))
+        # Lane 29: the shared snapshot + shared classifier (see
+        # the roster route above) — the inline two-case version
+        # left every other order-path refusal unclassified.
+        _pre_order = self._order_snapshot(stats)
         _holding = bool(self.tick_manager.tickets())
         if _holding:
             self._try_layer(pb, sig, stats, verdict=verdict,
@@ -21422,6 +21544,10 @@ class MT5Runner:
             _ores = "layer_no_order"
         else:
             _ores = "refused_in_order_path"
+        _ocode = self._order_outcome(
+            stats, _pre_order, holding=_holding)[1]
+        _ocode = _ocode if _ores in ("refused_in_order_path",
+                                     "layer_no_order") else None
         _rec = self._emit_eval(
             playbook="qm_d1", evaluation_clock="d1_close",
             intended_tf="D1", actual_input_tf="D1",
@@ -21431,15 +21557,7 @@ class MT5Runner:
             candidate=self._candidate_dict(sig, breakdown,
                                            provenance),
             decision={"result": "accepted",
-                      "reason_code": (
-                          _FRICTION_CODE
-                          if _ores == "refused_in_order_path"
-                          and stats.get("gate_friction", 0)
-                          > _pre_order[3]
-                          else ("gate.solvency"
-                                if _ores == "refused_in_order_path"
-                                and stats.get("sizing_declined", 0)
-                                > _pre_order[4] else None)),
+                      "reason_code": _ocode,
                       "reason": f"order outcome: {_ores}",
                       "floor_result": {
                           "floor": float(fl["floor"]),
@@ -21453,17 +21571,7 @@ class MT5Runner:
                           eligible=_ores in (
                               "filled", "placed_pending",
                               "layer_no_order"),
-                          execution_code=(
-                              _FRICTION_CODE
-                              if _ores == "refused_in_order_path"
-                              and stats.get("gate_friction", 0)
-                              > _pre_order[3]
-                              else ("gate.solvency"
-                                    if _ores
-                                    == "refused_in_order_path"
-                                    and stats.get(
-                                        "sizing_declined", 0)
-                                    > _pre_order[4] else None)),
+                          execution_code=_ocode,
                           outcome=_ores),
                       "execution_eligible": True,
                       "order_result": _ores},
