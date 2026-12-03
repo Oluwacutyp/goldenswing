@@ -1868,6 +1868,21 @@ class MT5Runner:
         self._tg_poll_last_error = ""    # last failure, plain words
         self._tg_poll_alerted = False    # owner paged for this streak
         self._tg_poll_alert_threshold = 3  # failures before paging
+        # Poll-theft visibility (lane-gs-silent-commands): with short
+        # polls (timeout=0) a second getUpdates consumer RACES this
+        # engine instead of 409ing — the loser polls ok:true with an
+        # empty result, no failure is recorded, no page fires, total
+        # silence.  These counters make the theft visible: polls that
+        # return nothing for hours while the owner taps are the
+        # fingerprint of a second consumer.  /status renders them;
+        # the journal gets one summary line every 120 polls (~1h at
+        # the 30s cadence).
+        self._tg_polls_total = 0         # successful polls, this run
+        self._tg_updates_total = 0       # updates seen, this run
+        self._tg_last_update_ts = None   # epoch s of last non-empty poll
+        self._tg_poll_window_polls = 0   # polls since last summary line
+        self._tg_poll_window_updates = 0
+        self._tg_poll_summary_every = 120
         # Live-evaluation heartbeat (lane-gs-pollfix): proves the
         # tick loop still evaluates, and names what blocks new
         # signals.  Restart resets the counters; the journal keeps
@@ -6321,6 +6336,25 @@ class MT5Runner:
                     "mt5: startup with no Telegram sender configured "
                     "(GS_TELEGRAM_BOT_TOKEN / GS_TELEGRAM_CHAT_ID "
                     "unset)")
+        # Command gate, printed once: the ids the owner check runs
+        # against this session.  A tap from the owner in any chat
+        # passes when GS_TELEGRAM_OWNER_ID names his user id; without
+        # it only the configured chat passes.  "unset" here is the
+        # first thing to check when commands go unanswered.  The poll
+        # mode is printed with it: short polls (timeout=0) RACE a
+        # second consumer instead of 409ing — a long poll would make
+        # the theft loud, but it cannot run in the single-threaded
+        # tick pump (it would stall tick delivery for the whole
+        # timeout), so the theft is caught by the poll counts on
+        # /status and the hourly journal summary instead.
+        print(
+            "MT5 startup: command gate — owner chat "
+            f"{os.environ.get('GS_TELEGRAM_CHAT_ID') or 'unset'}, "
+            "owner user "
+            f"{os.environ.get('GS_TELEGRAM_OWNER_ID') or 'unset'}; "
+            "poll mode: short poll (timeout=0) every "
+            f"{self.cfg.poll_interval_seconds:.0f}s",
+            flush=True)
         try:
             ok, msg = feed.connect()
             if not ok:
@@ -10814,8 +10848,14 @@ class MT5Runner:
             return (f"command polling: ON — FAILING: {err} "
                     f"({failures} consecutive failures; last good "
                     f"poll {last_ok})")
+        polls = getattr(self, "_tg_polls_total", 0)
+        seen = getattr(self, "_tg_updates_total", 0)
+        last_upd = _tg_age_str(getattr(self, "_tg_last_update_ts",
+                                       None))
         return (f"command polling: ON — last good poll {last_ok}, "
-                "0 consecutive failures")
+                "0 consecutive failures"
+                f" · {polls} polls, {seen} updates seen "
+                f"(last update {last_upd})")
 
     def eval_line(self) -> str:
         """Live-evaluation heartbeat for /status (lane-gs-pollfix).
@@ -23765,11 +23805,33 @@ class MT5Runner:
 
     # ------------------------------------------------- telegram commands
     def _get_command_router(self):
-        """Owner-only MT5 command router (lazy; MT5 registry)."""
+        """Owner-only MT5 command router (lazy; MT5 registry).
+
+        The gate is sender-keyed when GS_TELEGRAM_OWNER_ID is set
+        (the owner taps in the alert-bot group chat, not his DM — a
+        chat-only gate drops every one of his commands silently);
+        otherwise it falls back to the GS_TELEGRAM_CHAT_ID check.
+        A gated-out command is journaled once (chat/sender/text) so
+        a mis-set id reads as a journal line, never as silence.
+        """
         if self._command_router is None:
             self._command_router = mt5_router(
-                owner_chat_id=os.environ.get("GS_TELEGRAM_CHAT_ID"))
+                owner_chat_id=os.environ.get("GS_TELEGRAM_CHAT_ID"),
+                owner_user_id=os.environ.get("GS_TELEGRAM_OWNER_ID"),
+                on_denied=self._journal_denied_command)
         return self._command_router
+
+    def _journal_denied_command(self, chat_id, sender_id, text):
+        """One journal line for a gated-out command.  The text is
+        truncated: a command can carry a /set value, and values are
+        never written out in full."""
+        try:
+            self.journal.log_note(
+                "mt5: command gated out (not owner): chat="
+                f"{chat_id} sender={sender_id} text={str(text)[:80]}")
+        except Exception:  # noqa: BLE001 — journaling never breaks
+            _log.debug("denied-command journal note failed",
+                       exc_info=True)
 
     def _command_context(self) -> CommandContext:
         """The read-mostly world one MT5 command is allowed to see."""
@@ -24172,6 +24234,41 @@ class MT5Runner:
         self._tg_poll_last_error = ""
         self._tg_poll_alerted = False
 
+    def _count_poll(self, n_updates: int) -> None:
+        """Count one successful poll for theft visibility.
+
+        A second getUpdates consumer never shows up as a failure —
+        the race loser polls ok:true with an empty result.  The only
+        trace is the count: polls that return nothing for hours
+        while the owner taps are the fingerprint.  One journal line
+        every 120 polls (~1h at the 30s cadence); the running totals
+        ride poll_line() on /status.
+        """
+        self._tg_polls_total = getattr(self, "_tg_polls_total", 0) + 1
+        self._tg_updates_total = getattr(
+            self, "_tg_updates_total", 0) + n_updates
+        self._tg_poll_window_polls = getattr(
+            self, "_tg_poll_window_polls", 0) + 1
+        self._tg_poll_window_updates = getattr(
+            self, "_tg_poll_window_updates", 0) + n_updates
+        if n_updates:
+            self._tg_last_update_ts = time.time()
+        every = getattr(self, "_tg_poll_summary_every", 120)
+        if self._tg_poll_window_polls >= every:
+            polls = self._tg_poll_window_polls
+            seen = self._tg_poll_window_updates
+            self._tg_poll_window_polls = 0
+            self._tg_poll_window_updates = 0
+            self.journal.log_note(
+                "mt5: telegram poll summary: "
+                f"{polls} polls, {seen} updates seen "
+                f"({self._tg_polls_total} polls / "
+                f"{self._tg_updates_total} updates this run)"
+                + (" — 0 updates across the window: if the owner "
+                   "tapped and nothing arrived, another process is "
+                   "polling this bot (getUpdates race)"
+                   if seen == 0 else ""))
+
     def _poll_telegram_commands(self, stats: dict | None = None) -> None:
         """Poll getUpdates and answer owner commands (MT5 registry).
 
@@ -24221,6 +24318,7 @@ class MT5Runner:
             return
         self._record_poll_success()
         updates = res.get("result", []) or []
+        self._count_poll(len(updates))
         if not self._tg_synced:
             # Drain the backlog: advance past everything seen so far
             # WITHOUT answering (they predate this engine's ownership).
@@ -24278,7 +24376,8 @@ class MT5Runner:
             except Exception:
                 pass
 
-        if not is_owner_callback(upd, router.owner_chat_id):
+        if not is_owner_callback(upd, router.owner_chat_id,
+                                 router.owner_user_id):
             _answer("not authorized")
             return
         parsed = parse_mt5_callback(query.get("data", ""))

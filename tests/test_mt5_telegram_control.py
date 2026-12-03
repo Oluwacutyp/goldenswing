@@ -685,6 +685,142 @@ def test_non_owner_status_gets_nothing(tmp_path):
     assert res is None
 
 
+# ------------------------------------------------- sender-keyed owner gate
+# The owner taps in the alert-bot GROUP chat, not his DM: chat.id is
+# the group, from.id is his user id.  A chat-only gate drops every
+# one of his commands there, silently (the 2026-12-03 defect: two
+# "Status" taps delivered, zero replies, while a forecast arrived
+# in the same chat).  GS_TELEGRAM_OWNER_ID makes the gate
+# sender-keyed; without it the legacy chat-id check still applies.
+
+ALERT_CHAT = "-1004381594376"
+
+
+def _update_from(text, chat_id, from_id, update_id=1):
+    return {"update_id": update_id,
+            "message": {"message_id": 1,
+                        "chat": {"id": chat_id, "type": "group"},
+                        "from": {"id": from_id},
+                        "text": text}}
+
+
+def test_owner_tap_in_alert_chat_answers_with_owner_user_id(tmp_path):
+    runner = _runner(tmp_path)
+    ctx = CommandContext(journal=runner.journal, mt5_control=runner,
+                         live_positions=[], pending_orders=[])
+    res, _ = mt5_router(OWNER, owner_user_id=OWNER_INT).dispatch(
+        _update_from("\U0001f4ca Status", ALERT_CHAT, OWNER_INT), ctx)
+    assert res is not None and res.text
+
+
+def test_owner_tap_in_alert_chat_dropped_without_owner_user_id(tmp_path):
+    # Legacy fallback, unchanged: chat id configured to his user id,
+    # no owner user id set, tap in the group chat -> still dropped.
+    # (This is the defect shape; the fix is to SET the user id.)
+    runner = _runner(tmp_path)
+    ctx = CommandContext(journal=runner.journal, mt5_control=runner,
+                         live_positions=[], pending_orders=[])
+    res, _ = mt5_router(OWNER).dispatch(
+        _update_from("\U0001f4ca Status", ALERT_CHAT, OWNER_INT), ctx)
+    assert res is None
+
+
+def test_owner_tap_answers_with_user_id_and_no_chat_id(tmp_path):
+    runner = _runner(tmp_path)
+    ctx = CommandContext(journal=runner.journal, mt5_control=runner,
+                         live_positions=[], pending_orders=[])
+    res, _ = mt5_router(None, owner_user_id=OWNER_INT).dispatch(
+        _update_from("/status", ALERT_CHAT, OWNER_INT), ctx)
+    assert res is not None and res.text
+
+
+def test_stranger_in_owner_chat_refused_with_owner_user_id(tmp_path):
+    # With the user id configured, the chat id alone no longer
+    # admits anyone: a stranger tapping in the owner chat is silent.
+    runner = _runner(tmp_path)
+    ctx = CommandContext(journal=runner.journal, mt5_control=runner,
+                         live_positions=[], pending_orders=[])
+    res, _ = mt5_router(OWNER, owner_user_id=OWNER_INT).dispatch(
+        _update_from("/status", OWNER, 99999), ctx)
+    assert res is None
+
+
+def test_gated_out_command_journals_chat_sender_text(tmp_path):
+    denied: list = []
+    router = mt5_router(
+        OWNER, owner_user_id=OWNER_INT,
+        on_denied=lambda c, s, t: denied.append((c, s, t)))
+    ctx = CommandContext(journal=None)
+    res, _ = router.dispatch(
+        _update_from("/status", ALERT_CHAT, 99999), ctx)
+    assert res is None
+    assert denied == [(ALERT_CHAT, "99999", "/status")]
+    # A plain non-command message is not a gated-out command: no line.
+    router.dispatch(_update_from("hello", ALERT_CHAT, 99999), ctx)
+    assert len(denied) == 1
+
+
+def _poll_with_owner_id(runner, api, owner_id, chat_env=OWNER):
+    import os
+    old_chat = os.environ.get("GS_TELEGRAM_CHAT_ID")
+    old_owner = os.environ.get("GS_TELEGRAM_OWNER_ID")
+    os.environ["GS_TELEGRAM_CHAT_ID"] = chat_env
+    os.environ["GS_TELEGRAM_OWNER_ID"] = owner_id
+    try:
+        runner._command_router = None  # router reads env at build
+        runner.senders = [FakeSender()]
+        runner._tg_api = api
+        runner._tg_synced = True
+        runner._tg_offset = 0
+        runner._last_poll = 0.0
+        runner._poll_telegram_commands()
+    finally:
+        if old_chat is None:
+            os.environ.pop("GS_TELEGRAM_CHAT_ID", None)
+        else:
+            os.environ["GS_TELEGRAM_CHAT_ID"] = old_chat
+        if old_owner is None:
+            os.environ.pop("GS_TELEGRAM_OWNER_ID", None)
+        else:
+            os.environ["GS_TELEGRAM_OWNER_ID"] = old_owner
+
+
+def test_poller_answers_owner_tap_in_alert_chat(tmp_path):
+    runner = _runner(tmp_path)
+    api = FakeApi([_update_from("\U0001f4ca Status", ALERT_CHAT,
+                                OWNER_INT)])
+    _poll_with_owner_id(runner, api, OWNER)
+    assert runner.senders[0].texts
+
+
+def test_poller_still_silent_for_stranger_tap(tmp_path):
+    runner = _runner(tmp_path)
+    api = FakeApi([_update_from("/status", ALERT_CHAT, 99999)])
+    _poll_with_owner_id(runner, api, OWNER)
+    assert not runner.senders[0].texts
+
+
+def test_owner_callback_tap_acts_with_owner_user_id(tmp_path):
+    # Live shape: the chat id IS the alert group (forecasts land
+    # there), the user id is his.  Tapper matches the user id, the
+    # message's chat matches the chat id.
+    runner = _runner(tmp_path)
+    api = FakeApi([_callback("mt5:refresh", chat_id=int(ALERT_CHAT),
+                             from_id=OWNER_INT)])
+    _poll_with_owner_id(runner, api, OWNER, chat_env=ALERT_CHAT)
+    assert runner.senders[0].texts
+    assert any(m == "answerCallbackQuery" for m, _ in api.calls)
+
+
+def test_stranger_callback_refused_with_owner_user_id(tmp_path):
+    runner = _runner(tmp_path)
+    api = FakeApi([_callback("mt5:pause", chat_id=int(ALERT_CHAT),
+                             from_id=99999)])
+    _poll_with_owner_id(runner, api, OWNER, chat_env=ALERT_CHAT)
+    assert runner.cfg.paused is False
+    assert not runner.senders[0].texts
+
+
 # ------------------------------------------------------- no secret leakage
 
 def test_no_command_output_leaks_secrets(tmp_path, monkeypatch):

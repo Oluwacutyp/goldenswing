@@ -24,6 +24,7 @@ GS_MT5_PASSWORD / GS_MT5_SERVER, plus the Phase-7 alert env
 """
 from __future__ import annotations
 
+import logging
 import os
 import time
 from dataclasses import dataclass, field
@@ -54,6 +55,8 @@ from .manager import ExitStepper
 from .mt5 import MT5Executor, MT5Unavailable
 from .paper import CloseRecord, PaperExecutor
 from .risk import RiskConfig, RiskGuards, gold_spec
+
+_log = logging.getLogger(__name__)
 
 DATA_DIR = REPO_ROOT / "data"
 
@@ -1421,12 +1424,31 @@ class LiveRunner:
     _tg_offset: int = 0
 
     def _get_command_router(self):
-        """The owner-only command router (lazy; shares the poller)."""
+        """The owner-only command router (lazy; shares the poller).
+
+        Sender-keyed when GS_TELEGRAM_OWNER_ID is set, else the
+        legacy GS_TELEGRAM_CHAT_ID check — same gate as the MT5
+        engine, so the owner's commands count in any chat he uses.
+        A gated-out command is journaled once (chat/sender/text).
+        """
         if self._command_router is None:
             from ..alerts.commands import CommandRouter
             self._command_router = CommandRouter(
-                owner_chat_id=os.environ.get("GS_TELEGRAM_CHAT_ID"))
+                owner_chat_id=os.environ.get("GS_TELEGRAM_CHAT_ID"),
+                owner_user_id=os.environ.get("GS_TELEGRAM_OWNER_ID"),
+                on_denied=self._journal_denied_command)
         return self._command_router
+
+    def _journal_denied_command(self, chat_id, sender_id, text):
+        """One journal line for a gated-out command (text truncated:
+        a command can carry a /set value)."""
+        try:
+            self.journal.log_note(
+                "oanda: command gated out (not owner): chat="
+                f"{chat_id} sender={sender_id} text={str(text)[:80]}")
+        except Exception:  # noqa: BLE001 — journaling never breaks
+            _log.debug("denied-command journal note failed",
+                       exc_info=True)
 
     def _measured_oos_rows(self) -> list:
         if self._measured_oos is None:

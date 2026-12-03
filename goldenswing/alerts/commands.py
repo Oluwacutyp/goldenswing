@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import subprocess
 import sys
 import threading
@@ -47,6 +48,8 @@ from typing import Callable
 
 from .bundle import (BUNDLE_MANIFEST_NAME, bundle_manifest_bytes,
                      bytes_member)
+
+_log = logging.getLogger(__name__)
 
 #: name -> (description, handler).  Populated by @command.
 COMMANDS: dict[str, tuple[str, Callable]] = {}
@@ -240,28 +243,53 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
     return line
 
 
-def _is_owner(update: dict, owner_chat_id: str | int | None) -> bool:
+def _is_owner(update: dict, owner_chat_id: str | int | None,
+              owner_user_id: str | int | None = None) -> bool:
+    """Owner check for a message update.
+
+    Sender-keyed when an owner user id is configured: the owner's
+    commands count in ANY chat he uses (the alert-bot group chat is
+    not his DM — a chat-only check drops every tap he makes there,
+    silently).  When no owner user id is configured, fall back to
+    the legacy chat-id check.  Fail closed either way: unconfigured
+    (no user id AND no chat id) = nobody.
+    """
+    msg = update.get("message") or {}
+    sender = (msg.get("from") or {}).get("id")
+    if owner_user_id not in (None, ""):
+        return str(sender) == str(owner_user_id)
     if owner_chat_id in (None, ""):
         return False                     # fail closed: unconfigured = nobody
-    msg = update.get("message") or {}
     chat = msg.get("chat") or {}
     return str(chat.get("id")) == str(owner_chat_id)
 
 
-def is_owner_callback(update: dict, owner_chat_id: str | int | None) -> bool:
+def is_owner_callback(update: dict, owner_chat_id: str | int | None,
+                      owner_user_id: str | int | None = None) -> bool:
     """Owner check for a ``callback_query`` update: the TAPPER
     (``callback_query.from.id``) must be the owner, and when the
     source message carries a chat it must be the owner chat too.
-    Fail closed, same as :func:`_is_owner`."""
-    if owner_chat_id in (None, ""):
+    Fail closed, same as :func:`_is_owner`.
+
+    The tapper is matched against the owner USER id when one is
+    configured, else the legacy owner chat id (in a DM the two are
+    the same id, so old sessions keep working).  The chat half is
+    unchanged: a tap on a message outside the owner chat never acts.
+    """
+    if owner_user_id not in (None, ""):
+        expected_sender = owner_user_id
+    elif owner_chat_id not in (None, ""):
+        expected_sender = owner_chat_id
+    else:
         return False
     query = update.get("callback_query") or {}
     from_id = (query.get("from") or {}).get("id")
-    if str(from_id) != str(owner_chat_id):
+    if str(from_id) != str(expected_sender):
         return False
     msg = query.get("message") or {}
     chat = msg.get("chat") or {}
-    if chat and str(chat.get("id")) != str(owner_chat_id):
+    if chat and owner_chat_id not in (None, "") \
+            and str(chat.get("id")) != str(owner_chat_id):
         return False
     return True
 
@@ -277,8 +305,16 @@ class CommandRouter:
 
     def __init__(self, owner_chat_id: str | int | None = None,
                  registry: dict | None = None,
-                 aliases: dict | None = None):
+                 aliases: dict | None = None,
+                 owner_user_id: str | int | None = None,
+                 on_denied=None):
         self.owner_chat_id = owner_chat_id
+        self.owner_user_id = owner_user_id
+        # Optional denial hook: called once per gated-out COMMAND
+        # (chat_id, sender_id, text) so a wrong-chat configuration
+        # leaves a trace instead of looking like "no new commands".
+        # Never raised into dispatch; None = old silent behaviour.
+        self.on_denied = on_denied
         self.registry = COMMANDS if registry is None else registry
         # Plain-text aliases for reply-keyboard menu buttons
         # (``"Status"`` -> ``"/status"``): button taps arrive as
@@ -300,7 +336,20 @@ class CommandRouter:
             text = alias
         if not text.startswith("/"):
             return None, None
-        if not _is_owner(update, self.owner_chat_id):
+        if not _is_owner(update, self.owner_chat_id,
+                         self.owner_user_id):
+            # Gated out: never confirm we exist to the sender — but
+            # leave one journal line (via on_denied) so a mis-set
+            # owner chat/user id can never again read as silence.
+            if self.on_denied is not None:
+                try:
+                    chat_id = str((msg.get("chat") or {}).get("id"))
+                    sender_id = str(
+                        (msg.get("from") or {}).get("id"))
+                    self.on_denied(chat_id, sender_id, text)
+                except Exception:  # noqa: BLE001 — denial hook never
+                    _log.debug("denied-command hook failed",
+                               exc_info=True)
             return None, None            # silent: never confirm we exist
         chat_id = str((msg.get("chat") or {}).get("id"))
         parts = text.split()

@@ -61,10 +61,13 @@ def mt5_command(name: str, description: str):
     return deco
 
 
-def mt5_router(owner_chat_id) -> CommandRouter:
+def mt5_router(owner_chat_id, owner_user_id=None, on_denied=None,
+               ) -> CommandRouter:
     """CommandRouter bound to the MT5 registry (owner-gated), with
     the persistent-menu button texts aliased to slash commands."""
     return CommandRouter(owner_chat_id=owner_chat_id,
+                         owner_user_id=owner_user_id,
+                         on_denied=on_denied,
                          registry=MT5_COMMANDS, aliases=MENU_ALIASES)
 
 
