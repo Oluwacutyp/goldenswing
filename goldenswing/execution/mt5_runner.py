@@ -1382,6 +1382,25 @@ def _store_setup_as_hierarchy(setup, live_setup) -> dict:
     }
 
 
+def _tg_age_str(epoch: float | None) -> str:
+    """Human age of an epoch timestamp for /status lines ("12s ago",
+    "3m ago", "2h ago", "never").  Pure, never raises."""
+    if epoch is None:
+        return "never"
+    try:
+        age = time.time() - float(epoch)
+    except (TypeError, ValueError):
+        return "never"
+    age = max(age, 0)
+    if age < 60:
+        return f"{age:.0f}s ago"
+    if age < 3600:
+        return f"{age / 60:.0f}m ago"
+    if age < 86400:
+        return f"{age / 3600:.1f}h ago"
+    return f"{age / 86400:.1f}d ago"
+
+
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
 
@@ -1839,6 +1858,23 @@ class MT5Runner:
         self._tg_synced = False
         self._last_poll = 0.0
         self._command_router = None
+        # Telegram command-poll health (lane-gs-pollfix): a dead
+        # poller used to look exactly like "no new commands" — a
+        # 409 Conflict from a second getUpdates consumer and any
+        # transport failure both vanished into [].  These counters
+        # make the poller diagnosable; /status renders them.
+        self._tg_poll_failures = 0       # consecutive failed polls
+        self._tg_poll_last_ok = None     # epoch s of last good poll
+        self._tg_poll_last_error = ""    # last failure, plain words
+        self._tg_poll_alerted = False    # owner paged for this streak
+        self._tg_poll_alert_threshold = 3  # failures before paging
+        # Live-evaluation heartbeat (lane-gs-pollfix): proves the
+        # tick loop still evaluates, and names what blocks new
+        # signals.  Restart resets the counters; the journal keeps
+        # the record.
+        self._eval_last_ts = None        # epoch s of last eval run
+        self._eval_runs = 0
+        self._eval_candidates = 0        # hot-scalp candidates + triggers
         # Blocked-leg stats (why no trades — surfaced by /status):
         # cheap in-memory counters + journal notes on every block.
         # A restart resets the counters; the journal keeps the notes.
@@ -10758,6 +10794,54 @@ class MT5Runner:
         return (f"freshness (market {market_txt}, bar times UTC "
                 f"convention): " + " · ".join(parts))
 
+    def poll_line(self) -> str:
+        """Command-poller health for /status (lane-gs-pollfix).
+
+        Never raises; getattr defaults keep it working on a
+        partially-constructed runner.  A dead poller used to read
+        as "no new commands" — this line is the answer to "are my
+        commands reaching the engine at all".
+        """
+        if not getattr(self.cfg, "poll_commands", True):
+            return ("command polling: OFF — this engine does not "
+                    "poll getUpdates (another process must answer "
+                    "commands)")
+        failures = getattr(self, "_tg_poll_failures", 0)
+        last_ok = _tg_age_str(getattr(self, "_tg_poll_last_ok", None))
+        if failures:
+            err = getattr(self, "_tg_poll_last_error", "") or \
+                "unknown poll error"
+            return (f"command polling: ON — FAILING: {err} "
+                    f"({failures} consecutive failures; last good "
+                    f"poll {last_ok})")
+        return (f"command polling: ON — last good poll {last_ok}, "
+                "0 consecutive failures")
+
+    def eval_line(self) -> str:
+        """Live-evaluation heartbeat for /status (lane-gs-pollfix).
+
+        Never raises.  Names whether evaluation ran recently, how
+        many ticks/candidates it saw, and what blocks new signals —
+        the answer to "why no signals" when the loop itself is alive.
+        """
+        runs = getattr(self, "_eval_runs", 0)
+        cands = getattr(self, "_eval_candidates", 0)
+        ticks = getattr(self, "_tick_count", 0)
+        ran = _tg_age_str(getattr(self, "_eval_last_ts", None))
+        if getattr(self.cfg, "paused", False):
+            blocked = ("BLOCKED — operator paused (new signals "
+                       "refused)")
+        elif getattr(self, "_regime_pause", None) is not None:
+            reason = getattr(self, "_regime_pause_reason", "") or ""
+            blocked = (f"BLOCKED — regime pause "
+                       f"{self._regime_pause}"
+                       + (f": {reason}" if reason else ""))
+        else:
+            blocked = "live — new signals evaluated"
+        return (f"live evaluation: last run {ran}, {runs} runs, "
+                f"{cands} candidates/triggers seen, {ticks} ticks "
+                f"— {blocked}")
+
     def alignment_line(self) -> str:
         """One-line alignment for /status (see mt5_commands)."""
         return f"macro alignment: {self._alignment.describe()}"
@@ -14092,6 +14176,11 @@ class MT5Runner:
         on entry-TF closes.  H1 closes never gate evaluation."""
         if self._stack is None:
             return
+        # Live-evaluation heartbeat (lane-gs-pollfix): every run
+        # stamps itself so /status can prove the loop still
+        # evaluates — and name what blocks new signals.
+        self._eval_runs += 1
+        self._eval_last_ts = time.time()
         # Hot Scalp runs on every live tick even while the main sleeve is
         # holding/paused. Its candidates are journaled, and when live
         # authority is enabled on the host, this tick's candidates also
@@ -14103,6 +14192,7 @@ class MT5Runner:
         if self.cfg.hot_scalp_live_enabled:
             for _event in _hs_events or []:
                 if _event.get("event") == "candidate":
+                    self._eval_candidates += 1
                     # Safety boundary: a promotion failure must
                     # never break the tick loop (the shared order
                     # path can raise after a fill, e.g. on a
@@ -14282,6 +14372,7 @@ class MT5Runner:
                             self._fired_h1_bar = bar_open
                             stats["triggers"] = \
                                 stats.get("triggers", 0) + 1
+                            self._eval_candidates += 1
                             self.journal.log_note(
                                 f"mt5: trigger fired range_breakout "
                                 f"{'+' if fired['direction'] > 0 else '-'}1 "
@@ -14461,6 +14552,7 @@ class MT5Runner:
                  # verdict must not claim "H4 agrees" — see below).
                  "setup": pend["setup"]}
         stats["triggers"] = stats.get("triggers", 0) + 1
+        self._eval_candidates += 1
         self.journal.log_note(
             f"mt5: trigger fired {trig['trigger']} "
             f"{'+' if trig['direction'] > 0 else '-'}1 "
@@ -14579,6 +14671,7 @@ class MT5Runner:
                      "entry_clock": tf,
                      "setup": translated}
             stats["triggers"] = stats.get("triggers", 0) + 1
+            self._eval_candidates += 1
             self.journal.log_note(
                 f"mt5: store trigger fired {trig['trigger']} "
                 f"{'+' if trig['direction'] > 0 else '-'}1 "
@@ -23529,8 +23622,10 @@ class MT5Runner:
             executing = [p for p in _executing_names
                          if p not in self.cfg.disabled_playbooks]
             state = "PAUSED" if self.cfg.paused else "RUNNING"
-            polling = ("ON" if self.cfg.poll_commands else
-                       "OFF (overlap — OANDA loop owns getUpdates)")
+            polling = ("ON (this engine owns getUpdates)"
+                       if self.cfg.poll_commands else
+                       "OFF (this engine does not poll getUpdates — "
+                       "commands must be answered by another process)")
             text = (
                 "MT5 engine started\n"
                 f"symbol: {self.cfg.symbol}\n"
@@ -23931,10 +24026,14 @@ class MT5Runner:
             pass
 
     def _tg_api(self, method: str, payload: dict) -> dict:
-        """One Bot API call; returns the parsed JSON or {}.
+        """One Bot API call; returns the parsed JSON.
 
         Transport: env token when configured, otherwise the telegram
-        skill's tg-call CLI (vault-backed).  No token, no CLI, no poll.
+        skill's tg-call CLI (vault-backed).  No token, no CLI, no
+        call — returns {} (the caller treats it as unavailable).
+        A transport failure returns an ok:false error dict, NEVER
+        {}: the old {} made a dead poller indistinguishable from
+        "no new commands" (lane-gs-pollfix).
         """
         import json as _json
         import subprocess as _sp
@@ -23964,8 +24063,12 @@ class MT5Runner:
                  "--data", _json.dumps(payload)],
                 capture_output=True, text=True, timeout=40)
             return _json.loads(proc.stdout or "{}")
-        except Exception:
-            return {}
+        except Exception as exc:
+            # Transport failure, surfaced as an error dict — never
+            # {} (see the docstring): a {} would read as success
+            # with no updates to a caller that only checks .get().
+            return {"ok": False, "error_code": "transport",
+                    "description": f"transport failure: {exc}"}
 
     def _telegram_available(self) -> bool:
         """Can we call the Telegram Bot API at all?
@@ -23997,6 +24100,78 @@ class MT5Runner:
                 return True
         return False
 
+    def _tg_poll_error(self, res) -> str | None:
+        """Plain-words poll failure from a getUpdates response, or
+        None when the poll succeeded.
+
+        A 409 Conflict is named for what it is: another process is
+        polling this bot, so Telegram hands OUR updates to it and
+        this engine receives nothing — the prime suspect when
+        commands go dead while sends (forecasts, pings) still work.
+        """
+        if not isinstance(res, dict):
+            return (f"unexpected Bot API response: "
+                    f"{type(res).__name__}")
+        if res.get("ok") is True:
+            return None
+        if "result" in res and res.get("ok") is not False:
+            # Success-shaped payload (a result list, no error) —
+            # Telegram always sends ok:true, but a proxy/fake may
+            # strip it; the result is what the poller reads.
+            return None
+        code = res.get("error_code")
+        desc = res.get("description") or ""
+        if code == 409:
+            return ("Telegram 409 Conflict — another process is "
+                    "polling this bot (getUpdates is owned by "
+                    "another consumer); this engine receives no "
+                    f"commands: {desc}")
+        if code == "transport":
+            return desc or "transport failure calling the Bot API"
+        if not res:
+            return "empty response from the Bot API transport"
+        if code is not None:
+            return f"Bot API error {code}: {desc}"
+        return desc or "unknown Bot API error"
+
+    def _record_poll_failure(self, err: str) -> None:
+        """Journal + print + (at threshold) page the owner for a
+        failed getUpdates poll.  The tick loop never stops for it —
+        but it must never again look like "no new commands"."""
+        self._tg_poll_failures += 1
+        self._tg_poll_last_error = err
+        self.journal.log_note(
+            f"mt5: Telegram poll failed "
+            f"({self._tg_poll_failures} consecutive): {err}")
+        # Console: deduped per 600s (same window as
+        # _note_tg_failure) so a dead poller is visible without
+        # flooding the log every 30s poll.
+        key = (err or "")[:80]
+        now = time.monotonic()
+        last = self._tg_fail_last.get(key)
+        if last is None or now - last >= 600:
+            self._tg_fail_last[key] = now
+            print(f"MT5 engine: WARNING: Telegram command poll "
+                  f"failed: {err}", flush=True)
+        if (self._tg_poll_failures >= self._tg_poll_alert_threshold
+                and not self._tg_poll_alerted):
+            self._tg_poll_alerted = True
+            self._send_alert(
+                "⚠️ MT5 command poller failing — commands are not "
+                "being received.\n"
+                f"{err}\n"
+                f"Consecutive failures: {self._tg_poll_failures}. "
+                "Check for a second process polling this bot "
+                "(Telegram 409) or the bot token / network.")
+
+    def _record_poll_success(self) -> None:
+        """A good poll clears the failure streak (and the page
+        flag, so a later streak pages again)."""
+        self._tg_poll_failures = 0
+        self._tg_poll_last_ok = time.time()
+        self._tg_poll_last_error = ""
+        self._tg_poll_alerted = False
+
     def _poll_telegram_commands(self, stats: dict | None = None) -> None:
         """Poll getUpdates and answer owner commands (MT5 registry).
 
@@ -24004,10 +24179,12 @@ class MT5Runner:
         poller must be OFF at cutover (GS_TELEGRAM_POLL=0) — one
         consumer only.  First poll only syncs the offset (drains the
         backlog without answering stale commands); later polls answer.
-        A poll failure is silent — the tick loop never stops for it —
-        EXCEPT a missing transport (no token, no CLI), which is
-        logged + printed once per process start.  ``stats`` (this
-        tick's counters) is threaded to Confirm taps.
+        A poll failure is LOUD (lane-gs-pollfix): journaled, printed
+        (deduped), and the owner is paged after 3 consecutive
+        failures — it must never again look like "no new commands".
+        A missing transport (no token, no CLI) is still logged +
+        printed once per process start.  ``stats`` (this tick's
+        counters) is threaded to Confirm taps.
         """
         if not self.cfg.poll_commands:
             return
@@ -24032,11 +24209,18 @@ class MT5Runner:
                     "no tg-call CLI)")
             return
         try:
-            updates = self._tg_api(
+            res = self._tg_api(
                 "getUpdates",
-                {"offset": self._tg_offset, "timeout": 0}).get("result", [])
-        except Exception:
+                {"offset": self._tg_offset, "timeout": 0})
+        except Exception as exc:
+            res = {"ok": False, "error_code": "transport",
+                   "description": f"transport failure: {exc}"}
+        err = self._tg_poll_error(res)
+        if err is not None:
+            self._record_poll_failure(err)
             return
+        self._record_poll_success()
+        updates = res.get("result", []) or []
         if not self._tg_synced:
             # Drain the backlog: advance past everything seen so far
             # WITHOUT answering (they predate this engine's ownership).

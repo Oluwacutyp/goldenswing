@@ -503,6 +503,23 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
         if callable(freshness_line):
             lines.append(freshness_line())
     lines.append("")
+    # Command-poll + live-evaluation heartbeat (lane-gs-pollfix).
+    # Guarded — old runners lack them.  This is the answer to
+    # "are my commands reaching the engine" and "why no signals"
+    # when the loop itself is alive: a dead poller used to read
+    # as "no new commands", and a paused evaluation used to read
+    # as "no setups".
+    if ctrl is not None:
+        poll_line = getattr(ctrl, "poll_line", None)
+        if callable(poll_line):
+            lines.append(fmt_section("📬", "Command Poll"))
+            lines.append(poll_line())
+            lines.append("")
+        eval_line = getattr(ctrl, "eval_line", None)
+        if callable(eval_line):
+            lines.append(fmt_section("💓", "Live Evaluation"))
+            lines.append(eval_line())
+            lines.append("")
     # Live setup: armed / not-armed + why.  Guarded — old runners
     # lack it.  This is the answer to "why no trades" when no
     # playbook has been reached yet (blocked legs stay empty

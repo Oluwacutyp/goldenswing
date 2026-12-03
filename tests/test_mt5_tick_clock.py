@@ -1076,3 +1076,39 @@ def test_runner_full_live_path_places_order(tmp_path):
     journal = _journal_text(tmp_path)
     assert "trigger fired bos" in journal
     assert "mt5 pending: STOP" in journal
+
+
+# ------------------------------------------------------- eval heartbeat (lane-gs-pollfix)
+# /status must prove the tick loop still evaluates and name what
+# blocks new signals — the answer to "why no signals" when the
+# loop itself is alive (forecasts send, ticks are fresh).
+
+
+def test_eval_heartbeat_stamps_runs_and_names_blocks(tmp_path):
+    runner = _runner(tmp_path)
+    assert runner._eval_runs == 0
+    assert "never" in runner.eval_line()
+    stats: dict = {}
+    _eval(runner, _tick("2026-10-14 08:05", 2000.3), stats)
+    assert runner._eval_runs == 1
+    assert runner._eval_last_ts is not None
+    line = runner.eval_line()
+    assert "1 runs" in line
+    assert "live — new signals evaluated" in line
+    # Operator pause blocks new signals — and the line says so.
+    runner.cfg.paused = True
+    line = runner.eval_line()
+    assert "BLOCKED" in line
+    assert "operator paused" in line
+    # Regime pause blocks them too — and an invocation while
+    # blocked still stamps the heartbeat (the loop is calling
+    # evaluation; the pause is what stops the signal path).
+    runner.cfg.paused = False
+    runner._regime_pause = "paused_new"
+    runner._regime_pause_reason = "test reason"
+    _eval(runner, _tick("2026-10-14 08:06", 2000.3), stats)
+    assert runner._eval_runs == 2
+    line = runner.eval_line()
+    assert "BLOCKED" in line
+    assert "regime pause paused_new" in line
+    assert "test reason" in line

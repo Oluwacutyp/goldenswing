@@ -870,3 +870,131 @@ def test_reply_menu_and_inline_buttons_coexist(tmp_path):
     runner._reply_command(status_res)
     assert sender.markups[0] == MENU_KEYBOARD
     assert "inline_keyboard" in (sender.markups[1] or {})
+
+
+# ------------------------------------------------------- poller failure (lane-gs-pollfix)
+# A dead getUpdates poller used to look exactly like "no new
+# commands": a 409 Conflict (a second process polling the same
+# bot) and any transport failure both vanished into [].  These
+# tests pin the loud path: journal + console + owner page.
+
+
+class ConflictApi:
+    """Every getUpdates call answers 409 — a second process owns
+    the poll (the owner's live symptom: commands dead while
+    sends still work)."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+
+    def __call__(self, method, payload):
+        self.calls.append((method, payload))
+        if method == "getUpdates":
+            return {"ok": False, "error_code": 409,
+                    "description": "Conflict: terminated by other "
+                    "getUpdates request; make sure that only one "
+                    "bot instance is running"}
+        return {"ok": True, "result": {}}
+
+
+class RaisingApi:
+    """getUpdates raises — transport dead."""
+
+    def __call__(self, method, payload):
+        if method == "getUpdates":
+            raise ConnectionError("boom")
+        return {"ok": True, "result": {}}
+
+
+class EmptyApi:
+    """getUpdates returns {} — no payload at all."""
+
+    def __call__(self, method, payload):
+        return {}
+
+
+def _journal_notes(runner):
+    return [r.get("text", "") for r in runner.journal.records()]
+
+
+def _poll_many(runner, api, n):
+    """Poll n times, keeping each call's sender ( _poll_with
+    replaces runner.senders every call)."""
+    senders = []
+    for _ in range(n):
+        _poll_with(runner, api)
+        senders.append(runner.senders[0])
+    return senders
+
+
+def test_poll_409_conflict_is_loud_counts_and_pages_owner(tmp_path):
+    runner = _runner(tmp_path)
+    api = ConflictApi()
+    senders = _poll_many(runner, api, 3)
+    assert runner._tg_poll_failures == 3
+    assert runner._tg_poll_last_error
+    assert "409" in runner._tg_poll_last_error
+    assert "another process" in runner._tg_poll_last_error
+    notes = _journal_notes(runner)
+    assert any("409" in n and "another process" in n for n in notes)
+    # The owner is paged once, on the 3rd consecutive failure.
+    alert_texts = [t for s in senders for t in s.texts
+                   if "command poller failing" in t]
+    assert len(alert_texts) == 1
+    assert "409" in alert_texts[0]
+    assert runner._tg_poll_alerted is True
+    # A 4th failure does not page again (one page per streak).
+    senders4 = _poll_many(runner, api, 1)
+    assert runner._tg_poll_failures == 4
+    assert not [t for t in senders4[0].texts
+                if "command poller failing" in t]
+
+
+def test_poll_transport_failure_is_loud(tmp_path):
+    runner = _runner(tmp_path)
+    _poll_with(runner, RaisingApi())
+    assert runner._tg_poll_failures == 1
+    assert "transport" in runner._tg_poll_last_error
+    notes = _journal_notes(runner)
+    assert any("transport" in n for n in notes)
+
+
+def test_poll_empty_response_is_a_failure_not_silence(tmp_path):
+    runner = _runner(tmp_path)
+    _poll_with(runner, EmptyApi())
+    assert runner._tg_poll_failures == 1
+    assert "empty response" in runner._tg_poll_last_error
+
+
+def test_poll_success_resets_failure_streak(tmp_path):
+    runner = _runner(tmp_path)
+    _poll_many(runner, ConflictApi(), 2)
+    assert runner._tg_poll_failures == 2
+    _poll_with(runner, FakeApi([]))
+    assert runner._tg_poll_failures == 0
+    assert runner._tg_poll_last_error == ""
+    assert runner._tg_poll_alerted is False
+    assert runner._tg_poll_last_ok is not None
+
+
+def test_poll_line_reports_state(tmp_path):
+    runner = _runner(tmp_path)
+    assert "ON" in runner.poll_line()
+    assert "never" in runner.poll_line()
+    _poll_with(runner, ConflictApi())
+    line = runner.poll_line()
+    assert "FAILING" in line
+    assert "409" in line
+    assert "1 consecutive failure" in line
+    runner.cfg.poll_commands = False
+    assert "OFF" in runner.poll_line()
+
+
+def test_status_renders_poll_and_eval_sections(tmp_path):
+    runner = _runner(tmp_path)
+    ctx = CommandContext(journal=runner.journal, mt5_control=runner)
+    res, _ = mt5_router(OWNER).dispatch(_update("/status"), ctx)
+    assert "Command Poll" in res.text
+    assert "command polling: ON" in res.text
+    assert "Live Evaluation" in res.text
+    assert "live evaluation:" in res.text
