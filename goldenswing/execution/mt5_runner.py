@@ -5463,7 +5463,16 @@ class MT5Runner:
         honest and quiet:
 
         - only signal / watch verdicts (rejected / expired /
-          no-setup stay journal-only);
+          no-setup stay journal-only) — EXCEPT an accepted
+          signal whose order died inside the order path: the
+          owner already saw that signal as a TAKE alert, and
+          the refusal is its outcome, with the gate named on
+          the record.  A refused take that stays journal-only
+          reads as TAKE-then-silence (2026-12-04: a TAKE at
+          3725.5 produced no order and no reason anywhere the
+          owner could see — the reason sat only in the EC2
+          journal).  Every other rejected / expired / no-setup
+          record stays journal-only;
         - only LIVE sources (live_close / trigger_path) —
           warmup, catch-up and replay records never announce
           (the EC2 burst class);
@@ -5485,7 +5494,16 @@ class MT5Runner:
                 return
             assessment = record.get("assessment") or {}
             if assessment.get("verdict") not in ("signal", "watch"):
-                return
+                # A TAKE the owner already saw as an alert, whose
+                # order died inside the order path, renders
+                # verdict "rejected" — and was never announced.
+                # The refusal is the completion of a message he
+                # already received, so announce it with the gate
+                # named on the record; anything else rejected /
+                # expired / no-setup stays journal-only.
+                _dec = record.get("decision") or {}
+                if _dec.get("order_result") != "refused_in_order_path":
+                    return
             text = record.get("assessment_text")
             if not text:
                 text = _render_assessment(
