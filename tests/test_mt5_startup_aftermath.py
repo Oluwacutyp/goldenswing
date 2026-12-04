@@ -281,8 +281,14 @@ def test_runner_wires_idle_polling(tmp_path, monkeypatch):
         def __init__(self, feed, interval=None):
             pass
 
-        def run(self, on_tick, *, max_ticks=None, on_idle=None):
+        # Mirrors TickPump.run's signature: runner.run() passes the
+        # on_error hook (Dec-4 command-path fix — a bad tick must
+        # never kill the pump). A double that drops the parameter
+        # breaks the wiring it stands in for.
+        def run(self, on_tick, *, max_ticks=None, on_idle=None,
+                on_error=None):
             captured["on_idle"] = on_idle
+            captured["on_error"] = on_error
             if on_idle is not None:
                 on_idle()
             return 0
@@ -295,6 +301,8 @@ def test_runner_wires_idle_polling(tmp_path, monkeypatch):
     _run_quiet(runner, monkeypatch, max_ticks=1)
     assert captured.get("on_idle") is not None
     assert polls, "on_idle did not invoke _poll_telegram_commands"
+    assert captured.get("on_error") is not None, \
+        "runner did not wire the tick-error hook to the pump"
 
 
 def test_polling_proceeds_with_token_but_no_senders(

@@ -732,7 +732,7 @@ class TickPump:
             pass
 
     def run(self, on_tick, *, max_ticks: int | None = None,
-            on_idle=None) -> int:
+            on_idle=None, on_error=None) -> int:
         """Pump ticks into ``on_tick(tick)`` until stopped / capped.
 
         Returns the number of ticks delivered.  A tick that is
@@ -747,12 +747,34 @@ class TickPump:
         forever, so a poller that only runs inside ``on_tick``
         never fires and the engine goes deaf to /status.  An
         idle failure never kills the pump.
+
+        ``on_error`` (optional): called with the exception for
+        every tick/feed failure the pump survives.  A bad tick or
+        a failed terminal read must NEVER kill the pump: before
+        this hook, any exception out of ``on_tick`` (or out of
+        ``feed.tick()``) propagated out of ``run()`` and the whole
+        engine stopped with nothing sent to Telegram — a dead
+        engine indistinguishable from a deaf one (2026-12-04 live
+        defect: startup ping landed, then four commands and zero
+        replies).  Now the pump reports the error and keeps going;
+        the caller journals / alerts from ``on_error``.
         """
         last: dict | None = None
         while not self._stopped:
             if max_ticks is not None and self.delivered >= max_ticks:
                 break
-            tick = self.feed.tick()
+            try:
+                tick = self.feed.tick()
+            except Exception as exc:  # noqa: BLE001 - one bad read
+                # never kills the pump; reported via on_error.
+                if on_error is not None:
+                    try:
+                        on_error(exc)
+                    except Exception:  # noqa: BLE001 - reporting
+                        _log.debug("tick-error report failed",
+                                   exc_info=True)
+                time.sleep(self.interval)
+                continue
             if tick is None:
                 self._idle(on_idle)
                 time.sleep(self.interval)
@@ -768,6 +790,16 @@ class TickPump:
                 on_tick(tick)
             except StopIteration:
                 break
+            except Exception as exc:  # noqa: BLE001 - one bad tick
+                # never kills the pump; reported via on_error.
+                if on_error is not None:
+                    try:
+                        on_error(exc)
+                    except Exception:  # noqa: BLE001 - reporting
+                        _log.debug("tick-error report failed",
+                                   exc_info=True)
+                time.sleep(self.interval)
+                continue
             self.delivered += 1
             time.sleep(self.interval)
         return self.delivered

@@ -1401,6 +1401,36 @@ def _tg_age_str(epoch: float | None) -> str:
     return f"{age / 86400:.1f}d ago"
 
 
+_CODE_VERSION_CACHE: str | None = None
+
+
+def _code_version() -> str:
+    """Short git HEAD of this checkout, or "unknown".
+
+    The startup ping names it so the next screenshot settles in one
+    glance whether the box runs the self-heal code (or any given
+    fix): the static __version__ ("0.1.0") is identical on every
+    checkout and proves nothing.  Best-effort, cached, never raises
+    (a missing git binary or a non-checkout install says "unknown").
+    """
+    global _CODE_VERSION_CACHE
+    if _CODE_VERSION_CACHE is not None:
+        return _CODE_VERSION_CACHE
+    head = "unknown"
+    try:
+        import subprocess as _sp
+        root = Path(__file__).resolve().parent.parent.parent
+        res = _sp.run(["git", "rev-parse", "--short", "HEAD"],
+                      cwd=root, capture_output=True, text=True,
+                      timeout=5, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            head = res.stdout.strip()
+    except Exception:  # noqa: BLE001 - best-effort marker
+        _log.debug("code version lookup failed", exc_info=True)
+    _CODE_VERSION_CACHE = head
+    return head
+
+
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
 
@@ -1868,6 +1898,25 @@ class MT5Runner:
         self._tg_poll_last_error = ""    # last failure, plain words
         self._tg_poll_alerted = False    # owner paged for this streak
         self._tg_poll_alert_threshold = 3  # failures before paging
+        # Tick-loop health (lane-gs-command-path): one bad tick used
+        # to kill the whole pump — TickPump.run only caught
+        # StopIteration, runner.run() had no except around pump.run,
+        # and main() has no restart loop, so a raise anywhere in
+        # _handle (or in feed.tick()) stopped the engine with
+        # nothing sent to Telegram.  These counters mirror the poll
+        # streak above: a bad tick is journaled, the owner is paged
+        # after 3 consecutive failures, and a completed tick resets
+        # the streak (see _note_tick_error / _on_tick).
+        self._tick_error_streak = 0      # consecutive failed ticks
+        self._tick_error_alerted = False  # owner paged for this streak
+        self._tick_error_alert_threshold = 3
+        # Gated-out-command notices (lane-gs-command-path): a
+        # refused command used to leave only a journal line, so a
+        # mis-set GS_TELEGRAM_OWNER_ID read as total silence.  The
+        # notice is rate-limited per sender (seconds) so a stranger
+        # spamming taps cannot flood the owner channel.
+        self._denied_notice_last: dict[str, float] = {}
+        self._denied_notice_window_s = 3600.0
         # Poll-theft visibility (lane-gs-silent-commands): with short
         # polls (timeout=0) a second getUpdates consumer RACES this
         # engine instead of 409ing — the loser polls ok:true with an
@@ -6627,7 +6676,27 @@ class MT5Runner:
             # spin; _poll_telegram_commands' own _last_poll gate
             # keeps it to once per poll_interval_seconds.
             pump.run(self._on_tick(stats), max_ticks=max_ticks,
-                     on_idle=lambda: self._poll_telegram_commands(stats))
+                     on_idle=lambda: self._poll_telegram_commands(stats),
+                     on_error=self._note_tick_error)
+        except Exception as exc:  # re-raised below: BLE001 does
+            # not fire on a re-raising handler, so no noqa here
+            # (ruff RUF100 flags an unused one).
+            # The pump died OUTSIDE the tick loop: the owner hears it
+            # in chat, not just the journal — a dead engine used to
+            # look exactly like a deaf one (2026-12-04: startup ping
+            # landed, then silence). Re-raised: the process still
+            # exits, but not quietly.
+            try:
+                self._send_alert(
+                    "⚠️ MT5 engine stopped unexpectedly: "
+                    f"{type(exc).__name__}: {exc}")
+                self.journal.log_note(
+                    "mt5: pump exited unexpectedly: "
+                    f"{type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001 - alert is best-effort
+                _log.debug("unexpected-exit alert failed",
+                           exc_info=True)
+            raise
         finally:
             # Engine stop: cancel every pending order.  A resting
             # limit/stop left on the broker would fill later with no
@@ -6743,7 +6812,31 @@ class MT5Runner:
             # entry-TF closes.  H1 closes never gate evaluation.
             self._evaluate_live_tick(tick, stats)
             self._poll_telegram_commands(stats)
-        return _handle
+
+        def _guarded(tick: dict) -> None:
+            """One bad tick never kills the pump (see _note_tick_error).
+
+            TickPump.run also reports _handle failures via on_error,
+            but the guard lives HERE so _handle never raises however
+            it is called: a raise anywhere in the tick body (manage
+            / reconcile / refresh / evaluate / poll) is journaled,
+            counted, and the pump moves on to the next tick. Only
+            StopIteration (kill switch / engine stop) propagates.
+            A completed tick resets the error streak (re-arming the
+            alert); a failed tick leaves the streak for the guard to
+            count.
+            """
+            try:
+                _handle(tick)
+            except StopIteration:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad tick
+                self._note_tick_error(exc)
+                return
+            self._tick_error_streak = 0
+            self._tick_error_alerted = False
+
+        return _guarded
 
     def _sl_margin(self, bid: float, ask: float) -> float:
         """Minimum distance a proposed SL must keep from the quote.
@@ -23705,7 +23798,12 @@ class MT5Runner:
                 f"equity: {acct.get('equity')}\n"
                 f"playbooks: {', '.join(executing) if executing else '(none)'}\n"
                 f"state: {state}\n"
-                f"command polling: {polling}"
+                f"command polling: {polling}\n"
+                f"owner chat: "
+                f"{os.environ.get('GS_TELEGRAM_CHAT_ID') or 'unset'}\n"
+                f"owner user: "
+                f"{os.environ.get('GS_TELEGRAM_OWNER_ID') or 'unset'}\n"
+                f"code: {_code_version()}"
             )
             self._send_alert(text)
         except Exception as exc:
@@ -23864,6 +23962,35 @@ class MT5Runner:
         except Exception:  # noqa: BLE001 — journaling never breaks
             _log.debug("denied-command journal note failed",
                        exc_info=True)
+        # Visible, not just journaled: a refused command used to
+        # leave only that journal line, so a mis-set
+        # GS_TELEGRAM_OWNER_ID read as total silence (2026-12-04:
+        # four taps, zero replies, no trace in chat).  The owner
+        # channel gets one rate-limited notice (per sender, per
+        # hour) naming the sender and the gate it failed, with the
+        # one-line fix.  The stranger still gets NO direct reply —
+        # dispatch itself stays silent; this notice goes to the
+        # configured chat only, never to the sender.
+        try:
+            now = time.monotonic()
+            key = str(sender_id)
+            last = self._denied_notice_last.get(key)
+            if last is not None and now - last < \
+                    self._denied_notice_window_s:
+                return
+            self._denied_notice_last[key] = now
+            self._send_alert(
+                "⚠️ MT5 command refused — sender "
+                f"{sender_id} in chat {chat_id} sent "
+                f"{str(text)[:40]!r} but is not the configured owner "
+                "(owner chat "
+                f"{os.environ.get('GS_TELEGRAM_CHAT_ID') or 'unset'}, "
+                "owner user "
+                f"{os.environ.get('GS_TELEGRAM_OWNER_ID') or 'unset'}). "
+                "If that sender is you, set GS_TELEGRAM_OWNER_ID to "
+                "your Telegram user id and restart.")
+        except Exception:  # noqa: BLE001 — notice never breaks dispatch
+            _log.debug("denied-command notice failed", exc_info=True)
 
     def _command_context(self) -> CommandContext:
         """The read-mostly world one MT5 command is allowed to see."""
@@ -24266,6 +24393,50 @@ class MT5Runner:
         self._tg_poll_last_error = ""
         self._tg_poll_alerted = False
 
+    def _note_tick_error(self, exc: BaseException) -> None:
+        """One bad tick / feed read the pump survived.
+
+        Called by TickPump's on_error hook and by _handle's own
+        guard: journal + deduped console print + streak count, and
+        (at threshold) page the owner once per streak — the same
+        shape as _record_poll_failure, because a tick loop that
+        fails on every tick is a dead engine wearing a RUNNING
+        state.  Never raises: reporting must never break the pump
+        it reports on.  A completed tick resets the streak (see
+        _on_tick); a page re-arms only after a success.
+        """
+        try:
+            self._tick_error_streak = getattr(
+                self, "_tick_error_streak", 0) + 1
+            self.journal.log_note(
+                "mt5: tick handling failed (loop continues): "
+                f"{exc}")
+        except Exception:  # noqa: BLE001 - reporting never breaks
+            _log.debug("tick-error journal note failed",
+                       exc_info=True)
+        try:
+            key = (str(exc) or "")[:80]
+            now = time.monotonic()
+            last = self._tg_fail_last.get(key)
+            if last is None or now - last >= 600:
+                self._tg_fail_last[key] = now
+                print("MT5 engine: WARNING: tick handling failed "
+                      f"(loop continues): {exc}", flush=True)
+            if (self._tick_error_streak
+                    >= self._tick_error_alert_threshold
+                    and not self._tick_error_alerted):
+                self._tick_error_alerted = True
+                self._send_alert(
+                    "⚠️ MT5 tick loop failing — ticks are erroring "
+                    "and being skipped.\n"
+                    f"{exc}\n"
+                    f"Consecutive failures: "
+                    f"{self._tick_error_streak}. The engine is "
+                    "still running, but ticks are not being handled "
+                    "— commands may go unanswered until this clears.")
+        except Exception:  # noqa: BLE001 - reporting never breaks
+            _log.debug("tick-error alert failed", exc_info=True)
+
     def _count_poll(self, n_updates: int) -> None:
         """Count one successful poll for theft visibility.
 
@@ -24391,15 +24562,42 @@ class MT5Runner:
                   f"{exc}", flush=True)
             return
         note = str(outcome.get("note") or "")
-        killed = outcome.get("killed") or []
-        if killed:
-            print(f"MT5 startup: {note}", flush=True)
-        elif outcome.get("still_present"):
-            print(f"MT5 startup: WARNING: {note}", flush=True)
+        # ALWAYS printed and sent: a clean check used to print
+        # nothing and journal only, so a clean start was
+        # indistinguishable from older code without the self-heal —
+        # the 2026-12-04 screenshot could not prove which code the
+        # box runs.  The note rides the startup progress message to
+        # chat, with the code version, so the next screenshot
+        # settles it in one glance.
+        warn = "WARNING: " if outcome.get("still_present") else ""
         self.journal.log_note(f"mt5: {note}")
+        self._send_startup_progress(
+            f"sole-poller: {warn}{note}\ncode: {_code_version()}")
 
     def _poll_telegram_commands(self, stats: dict | None = None) -> None:
         """Poll getUpdates and answer owner commands (MT5 registry).
+
+        Never raises: a bug in the command path (router/context
+        construction) used to propagate out of the tick handler and
+        kill the pump — a dead engine looking like a deaf one
+        (2026-12-04 live defect). The failure is journaled here and
+        the next tick polls again.
+        """
+        try:
+            self._poll_telegram_commands_inner(stats)
+        except Exception as exc:  # noqa: BLE001 - poller never breaks
+            try:
+                self.journal.log_note(
+                    "mt5: command poll failed (loop continues): "
+                    f"{type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001 - reporting never breaks
+                _log.debug("command-poll journal note failed",
+                           exc_info=True)
+
+    def _poll_telegram_commands_inner(
+            self, stats: dict | None = None) -> None:
+        """One getUpdates poll + owner-command dispatch (see the
+        wrapper for the never-raise contract).
 
         ON by default: this engine OWNS getUpdates.  The OANDA loop's
         poller must be OFF at cutover (GS_TELEGRAM_POLL=0) — one
@@ -24461,8 +24659,14 @@ class MT5Runner:
                     "mt5: telegram sync: drained "
                     f"{len(updates)} stale update(s) without "
                     "answering (pre-ownership backlog)")
-                self._tg_api("getUpdates",
-                             {"offset": self._tg_offset, "timeout": 0})
+            # NOTE: no trailing getUpdates "confirm" call here (and
+            # none after dispatch below, either): getUpdates is
+            # stateless server-side — the offset lives client-side
+            # in self._tg_offset, so the extra call confirmed
+            # nothing.  What it DID do was fetch the next batch and
+            # throw it away: a command arriving in that window was
+            # silently eaten — no reply, no journal, no trace
+            # (2026-12-04: delivered commands, zero replies).
             self._tg_synced = True
             return
         router = self._get_command_router()
@@ -24482,10 +24686,9 @@ class MT5Runner:
                 continue
             if result is not None:
                 self._reply_command(result)
-        if updates:
-            # Confirm the drained offset server-side.
-            self._tg_api("getUpdates",
-                         {"offset": self._tg_offset, "timeout": 0})
+        # No trailing getUpdates "confirm" here either (see the drain
+        # branch above): the offset is client-side state, and the
+        # extra call only ever fetched-and-discarded the next batch.
 
     # -------------------------------------------------- callback_query
     def _handle_callback_query(self, upd: dict,

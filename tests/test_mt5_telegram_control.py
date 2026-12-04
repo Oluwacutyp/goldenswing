@@ -794,10 +794,21 @@ def test_poller_answers_owner_tap_in_alert_chat(tmp_path):
 
 
 def test_poller_still_silent_for_stranger_tap(tmp_path):
+    # DELIBERATELY CHANGED by the Dec-4 command-path fix (was: total
+    # silence). A gated-out tap used to leave only a journal line, so
+    # a mis-set GS_TELEGRAM_OWNER_ID read as total silence. Now the
+    # OWNER channel gets one rate-limited notice naming the sender —
+    # but the stranger still gets NO direct reply: dispatch returns
+    # None (see test_non_owner_command_silently_ignored), nothing is
+    # sent to the sender, and the only sender text is the notice to
+    # the configured chat. The FakeApi records no sendMessage.
     runner = _runner(tmp_path)
     api = FakeApi([_update_from("/status", ALERT_CHAT, 99999)])
     _poll_with_owner_id(runner, api, OWNER)
-    assert not runner.senders[0].texts
+    assert len(runner.senders[0].texts) == 1
+    assert "99999" in runner.senders[0].texts[0]
+    assert "not the configured owner" in runner.senders[0].texts[0]
+    assert not [c for c in api.calls if c[0] == "sendMessage"]
 
 
 def test_owner_callback_tap_acts_with_owner_user_id(tmp_path):
