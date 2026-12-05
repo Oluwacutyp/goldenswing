@@ -297,8 +297,60 @@ def _confirm_result(ctx: CommandContext, action: str, label: str,
         reply_markup=mt5_confirm_keyboard(token))
 
 
-def _position_lines(ctx: CommandContext) -> list[str]:
-    """Open positions with layers (live terminal truth wins)."""
+def _journal_size_text(journal) -> str:
+    """Human journal size for failure lines (stat only — no read)."""
+    try:
+        size = journal.path.stat().st_size
+    except Exception:  # noqa: BLE001 — size is best-effort context
+        return "unknown size"
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size} bytes"
+
+
+def _status_trade_scan(ctx: CommandContext, today: str):
+    """One streaming journal pass for /status.
+
+    Returns ``(todays, opens, note)``: today's closed trades, open
+    positions, and None — or ([], [], <named failure>) when the read
+    fails. A failure names what it was doing and how big the journal
+    is; /status shows that line instead of dying with a bare
+    ``MemoryError:`` and instead of claiming "flat" when the
+    positions are simply unknown.
+    """
+    if ctx.journal is None:
+        return [], [], None
+    try:
+        from ..execution.reporting import trade_book_scan
+
+        todays, opens, _bad = trade_book_scan(ctx.journal, today)
+        return todays, opens, None
+    except MemoryError:
+        return [], [], (
+            "trade journal unreadable: out of memory while scanning "
+            "today's trades + open positions "
+            f"(journal {getattr(ctx.journal, 'path', '?')}, "
+            f"{_journal_size_text(ctx.journal)}) — positions + "
+            "today shown as unknown; the engine keeps running")
+    except Exception as exc:  # noqa: BLE001 — status must not die
+        return [], [], (
+            "trade journal read failed while scanning today's "
+            "trades + open positions "
+            f"({type(exc).__name__}: {exc}; journal "
+            f"{getattr(ctx.journal, 'path', '?')}, "
+            f"{_journal_size_text(ctx.journal)})")
+
+
+def _position_lines(ctx: CommandContext,
+                    opens: list | None = None) -> list[str]:
+    """Open positions with layers (live terminal truth wins).
+
+    ``opens`` is the pre-scanned open list from _status_trade_scan
+    (/status passes its one scan in); None loads the journal here,
+    as before.
+    """
     live = list(getattr(ctx, "live_positions", None) or [])
     lines: list[str] = []
     if live:
@@ -325,7 +377,8 @@ def _position_lines(ctx: CommandContext) -> list[str]:
                 lines.append(f"   🧱 layers ({len(layers)}): {legs}")
         return lines
     from ..execution.reporting import open_positions
-    journal_opens = open_positions(ctx.journal) if ctx.journal else []
+    journal_opens = opens if opens is not None else (
+        open_positions(ctx.journal) if ctx.journal else [])
     if not journal_opens:
         # Designed empty state (design absorption #6): what this
         # screen holds, and what puts something here — never a
@@ -471,7 +524,6 @@ def _mt5_help(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @mt5_command("/status", "MT5 engine health: positions+layers, pendings, blocked-leg stats, today's P&L")
 def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
-    from ..execution.reporting import (iter_paper_trades, open_positions)
     fs = ctx.feed_status or {}
     ctrl = _control(ctx)
     cfg = ctrl.get_live_config() if ctrl is not None else None
@@ -692,30 +744,43 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             f"{fmt_code('on' if cfg.get('manipulation_filter') else 'off')} "
             f"`pending_expiry=`{fmt_code(cfg.get('pending_expiry_bars'))} bars")
         lines.append("")
+    # One streaming journal pass for the whole trade section:
+    # today's closed trades + open positions. The old code loaded
+    # the entire journal three times here (positions, trades,
+    # opens) and died with a bare MemoryError on the 2GB box once
+    # the journal grew; the scan keeps one record at a time.
+    today = _today_utc()
+    todays, opens, scan_note = _status_trade_scan(ctx, today)
     # Live positions from the terminal (MT5 = source of truth) win
     # over journal opens: they include restart-adopted positions that
     # have no signal record.  Journal opens are the fallback.
     lines.append(fmt_section("📈", "Open Positions"))
-    lines += _position_lines(ctx)
+    note_shown = False
+    if scan_note is not None and not getattr(ctx, "live_positions", None):
+        lines.append(scan_note)
+        note_shown = True
+    else:
+        lines += _position_lines(ctx, opens=opens)
     lines.append("")
     lines.append(fmt_section("⏳", "Pending Orders"))
     lines += _pending_lines(ctx)
 
-    trades = iter_paper_trades(ctx.journal) if ctx.journal else []
-    today = _today_utc()
-    todays = [t for t in trades if (t["closed_ts"] or "")[:10] == today]
-    day_r = sum(t["r_net"] for t in todays)
-    day_pnl = sum(t["pnl_money"] for t in todays)
-    lines += ["", fmt_section("📅", "Today (UTC)"),
-              f"today (UTC): {len(todays)} closed, "
-              f"{fmt_r(day_r)} ({fmt_pnl(day_pnl)})"]
-    opens = open_positions(ctx.journal) if ctx.journal else []
-    if opens:
-        last_open = max(opens, key=lambda r: r.get("ts") or "")
-        lines.append(f"last signal: {last_open.get('playbook', '?')} "
-                     f"{last_open.get('ts', '?')}")
+    lines += ["", fmt_section("📅", "Today (UTC)")]
+    if scan_note is not None:
+        if not note_shown:
+            lines.append(scan_note)
+        lines.append("today (UTC): unknown — trade journal unreadable")
     else:
-        lines.append("last signal: none journaled yet")
+        day_r = sum(t["r_net"] for t in todays)
+        day_pnl = sum(t["pnl_money"] for t in todays)
+        lines.append(f"today (UTC): {len(todays)} closed, "
+                     f"{fmt_r(day_r)} ({fmt_pnl(day_pnl)})")
+        if opens:
+            last_open = max(opens, key=lambda r: r.get("ts") or "")
+            lines.append(f"last signal: {last_open.get('playbook', '?')} "
+                         f"{last_open.get('ts', '?')}")
+        else:
+            lines.append("last signal: none journaled yet")
 
     # Why no trades: blocked-leg stats + per-playbook signal counts.
     if ctrl is not None:

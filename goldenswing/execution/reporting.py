@@ -26,51 +26,99 @@ def _to_float(value, default=0.0) -> float:
         return default
 
 
+def _join_open_close(o: dict, r: dict) -> dict:
+    """One closed trade joined to its open record — the shape
+    :func:`iter_paper_trades` has always returned. Shared by the
+    trade helpers so the join lives in exactly one place."""
+    return {
+        "alert_id": r["alert_id"],
+        "ticket": r.get("ticket") or o.get("ticket"),
+        "playbook": o.get("playbook", "?"),
+        "direction": int(o.get("direction") or 0),
+        "score": _to_float(o.get("score")),
+        "entry": _to_float(o.get("entry")),
+        "stop": _to_float(o.get("stop")),
+        "volume": _to_float(o.get("volume")),
+        "risk_money": _to_float(o.get("risk_money")),
+        "exit": _to_float(r.get("exit")),
+        "reason": r.get("reason", "?"),
+        "pnl_money": _to_float(r.get("pnl_money")),
+        "r_net": _to_float(r.get("r_net")),
+        "hold_bars": int(r.get("hold_bars") or 0),
+        "opened_ts": o.get("ts"),
+        "closed_ts": r.get("ts"),
+    }
+
+
 def iter_paper_trades(journal: TradeJournal) -> list[dict]:
     """Closed paper trades, each joined to its open record.
 
     Every record carries: alert_id, ticket, playbook, direction, score,
     entry, stop, volume, risk_money, exit, reason, pnl_money, r_net,
     hold_bars, opened_ts, closed_ts.  Sorted oldest-first.
+
+    One streaming pass over the journal (``iter_records``): the
+    joined list is the only thing retained. The journal is
+    append-only, so an open always precedes its close; a close for
+    an unknown alert is dropped, as before.
     """
-    records = journal.records()
-    opens = {r["alert_id"]: r for r in records
-             if r.get("type") == "open"}
-    trades = []
-    for r in records:
-        if r.get("type") != "close" or r.get("alert_id") not in opens:
-            continue
-        o = opens[r["alert_id"]]
-        trades.append({
-            "alert_id": r["alert_id"],
-            "ticket": r.get("ticket") or o.get("ticket"),
-            "playbook": o.get("playbook", "?"),
-            "direction": int(o.get("direction") or 0),
-            "score": _to_float(o.get("score")),
-            "entry": _to_float(o.get("entry")),
-            "stop": _to_float(o.get("stop")),
-            "volume": _to_float(o.get("volume")),
-            "risk_money": _to_float(o.get("risk_money")),
-            "exit": _to_float(r.get("exit")),
-            "reason": r.get("reason", "?"),
-            "pnl_money": _to_float(r.get("pnl_money")),
-            "r_net": _to_float(r.get("r_net")),
-            "hold_bars": int(r.get("hold_bars") or 0),
-            "opened_ts": o.get("ts"),
-            "closed_ts": r.get("ts"),
-        })
+    opens: dict = {}
+    trades: list[dict] = []
+    for r in journal.iter_records():
+        if r.get("type") == "open":
+            opens[r["alert_id"]] = r
+        elif r.get("type") == "close" and r.get("alert_id") in opens:
+            trades.append(_join_open_close(opens[r["alert_id"]], r))
     trades.sort(key=lambda t: t["closed_ts"] or "")
     return trades
 
 
 def open_positions(journal: TradeJournal) -> list[dict]:
-    """Opens with no matching close — the paper book's live risk."""
-    records = journal.records()
-    opens = {r["alert_id"]: r for r in records
-             if r.get("type") == "open"}
-    closed_ids = {r["alert_id"] for r in records
-                  if r.get("type") == "close" and r.get("alert_id") in opens}
+    """Opens with no matching close — the paper book's live risk.
+
+    One streaming pass over the journal (``iter_records``): only the
+    opens and their close-marks are retained, never the journal.
+    """
+    opens: dict = {}
+    closed_ids: set = set()
+    for r in journal.iter_records():
+        if r.get("type") == "open":
+            opens[r["alert_id"]] = r
+        elif r.get("type") == "close" and r.get("alert_id") in opens:
+            closed_ids.add(r["alert_id"])
     return [opens[a] for a in opens if a not in closed_ids]
+
+
+def trade_book_scan(journal: TradeJournal, today: str
+                    ) -> tuple[list[dict], list[dict], int]:
+    """One streaming pass for /status: today's closed trades + open
+    positions.
+
+    Returns ``(closed_today, opens, bad_lines)``. ``closed_today``
+    are the joined trade dicts (same shape as
+    :func:`iter_paper_trades`) whose ``closed_ts`` falls on
+    ``today`` (a UTC date string); ``opens`` are the open records
+    with no matching close. Memory is O(open trades + today's
+    closes), never O(journal): the scan keeps one record at a time
+    plus the opens it still needs to join. This is the helper
+    ``_mt5_status`` uses so the old three-full-loads shape
+    (positions, trades, opens) cannot recur.
+    """
+    opens: dict = {}
+    closed_ids: set = set()
+    todays: list[dict] = []
+    for r in journal.iter_records():
+        if r.get("type") == "open":
+            opens[r["alert_id"]] = r
+        elif r.get("type") == "close":
+            aid = r.get("alert_id")
+            if aid in opens:
+                closed_ids.add(aid)
+                if (r.get("ts") or "")[:10] == today:
+                    todays.append(_join_open_close(opens[aid], r))
+    todays.sort(key=lambda t: t["closed_ts"] or "")
+    return todays, [opens[a] for a in opens if a not in closed_ids], \
+        getattr(journal, "last_read_bad_lines", 0)
 
 
 def _stats(rows: list[dict]) -> dict:

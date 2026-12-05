@@ -120,6 +120,39 @@ class TradeJournal:
         return self.append({"type": "note", "text": text, **context})
 
     # ------------------------------------------------------------ reading
+    def iter_records(self):
+        """Stream journal records one at a time, without loading the
+        journal into memory.
+
+        Same per-line tolerance as :meth:`records_with_health`:
+        unreadable lines are skipped and counted in
+        :attr:`last_read_bad_lines` (set when the iterator is
+        exhausted or abandoned). A status read on the 2GB box must
+        never hold the whole journal — the trade section reads
+        through this, one record at a time.
+        """
+        if not self.path.exists():
+            self.last_read_bad_lines = 0
+            return
+        bad = 0
+        try:
+            with self.path.open("rb") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        bad += 1
+                        continue
+                    if not isinstance(rec, dict):
+                        bad += 1
+                        continue
+                    yield rec
+        finally:
+            self.last_read_bad_lines = bad
+
     def records_with_health(self) -> tuple[list[dict], int]:
         """Every readable record + the count of unreadable lines.
 
@@ -134,27 +167,8 @@ class TradeJournal:
         never fatal.  The count also lands on
         :attr:`last_read_bad_lines`.
         """
-        if not self.path.exists():
-            self.last_read_bad_lines = 0
-            return [], 0
-        out: list[dict] = []
-        bad = 0
-        with self.path.open("rb") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    bad += 1
-                    continue
-                if not isinstance(rec, dict):
-                    bad += 1
-                    continue
-                out.append(rec)
-        self.last_read_bad_lines = bad
-        return out, bad
+        out = list(self.iter_records())
+        return out, self.last_read_bad_lines
 
     def records(self) -> list[dict]:
         records, _bad = self.records_with_health()
