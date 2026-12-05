@@ -1971,6 +1971,16 @@ class MT5Runner:
         self._tg_dry_alarm_after = 120   # polls (~1h) once channel live
         self._tg_dry_alarm_after_cold = 240  # polls (~2h) cold backstop
         self._tg_dry_fresh_tick_within = 900  # fresh tick = market open
+        # Sole-poller yield (lane-gs-poll-thief): this engine stops
+        # polling the moment a NEWER engine poller is found — at
+        # startup (a newer poller already lives) or on a periodic
+        # re-claim (one appears later).  Yielded is terminal for
+        # the run: the newer engine owns getUpdates now, and this
+        # one never resumes polling.  Re-claim runs off wall time
+        # (enumeration needs no ticks, so it works on weekends too).
+        self._tg_yielded = False        # yielded getUpdates to newer
+        self._tg_last_reclaim_ts = None  # wall s of last re-claim
+        self._tg_reclaim_every_s = 600  # re-claim every 10 minutes
         # Live-evaluation heartbeat (lane-gs-pollfix): proves the
         # tick loop still evaluates, and names what blocks new
         # signals.  Restart resets the counters; the journal keeps
@@ -24681,6 +24691,37 @@ class MT5Runner:
                 print("MT5 engine: WARNING: dry-poll alarm failed: "
                       f"{exc}", flush=True)
 
+    def _oanda_poll_state_line(self) -> str:
+        """The OANDA loop's poll state, in plain words.
+
+        The loop (LiveRunner._poll_telegram) polls getUpdates unless
+        GS_TELEGRAM_POLL=0 in ITS environment — and it reads its own
+        environment, not this engine's, and loads no .env.  So this
+        line reports the value visible HERE and says what it does and
+        does not prove: an unset value here means a loop started
+        without the variable defaults to POLLING.  The fix for a
+        polling loop is GS_TELEGRAM_POLL=0 in the loop's environment
+        plus a restart — never a kill.
+        """
+        val = os.environ.get("GS_TELEGRAM_POLL")
+        if val == "0":
+            return ("OANDA loop poll: OFF — GS_TELEGRAM_POLL=0 in this "
+                    "engine's environment (the loop reads its own "
+                    "environment: if its session sets the same, it "
+                    "does not poll)")
+        if val is None:
+            return ("OANDA loop poll: UNKNOWN — GS_TELEGRAM_POLL is "
+                    "unset in this engine's environment, so a loop "
+                    "started without it DEFAULTS TO POLLING and steals "
+                    "commands; set GS_TELEGRAM_POLL=0 in the loop's "
+                    "environment and restart it")
+        return ("OANDA loop poll: ON — GS_TELEGRAM_POLL="
+                f"{val} in this engine's environment; the loop polls "
+                "getUpdates and steals commands unless its own "
+                "environment sets GS_TELEGRAM_POLL=0 — set it and "
+                "restart the loop")
+
+
     def _claim_getupdates_ownership(self) -> None:
         """Startup: exactly one engine polls the bot token.
 
@@ -24688,10 +24729,13 @@ class MT5Runner:
         then fails, the older engine is still alive and managing.
         Terminates OLDER duplicate engine processes (same
         ``run_mt5.py`` entry point, polling) so the newest code is
-        the one poller.  Never raises, never kills anything that is
-        not this engine — see sole_poller.  The outcome is printed
-        and journaled either way: a second poller must never again
-        be invisible.
+        the one poller — and YIELDS (stops polling, loudly) when a
+        NEWER poller already lives, instead of polling alongside
+        it.  The outcome is printed and journaled either way, with
+        every getUpdates consumer on the box named and the OANDA
+        loop's poll state in plain words: a second poller must
+        never again be invisible.  Never raises, never kills
+        anything that is not this engine — see sole_poller.
         """
         if not getattr(self.cfg, "poll_commands", True):
             return
@@ -24712,10 +24756,82 @@ class MT5Runner:
         # box runs.  The note rides the startup progress message to
         # chat, with the code version, so the next screenshot
         # settles it in one glance.
-        warn = "WARNING: " if outcome.get("still_present") else ""
+        warn = "WARNING: " if (outcome.get("still_present")
+                               or outcome.get("yield_to")) else ""
         self.journal.log_note(f"mt5: {note}")
         self._send_startup_progress(
-            f"sole-poller: {warn}{note}\ncode: {_code_version()}")
+            f"sole-poller: {warn}{note}\n"
+            f"{self._oanda_poll_state_line()}\ncode: {_code_version()}")
+        # A newer poller already lives: yield BEFORE the pump, so
+        # this process never polls alongside it.  The progress
+        # message above already announced it (announce=False).
+        if outcome.get("yield_to"):
+            self._yield_getupdates_to(outcome["yield_to"],
+                                      announce=False)
+
+    def _yield_getupdates_to(self, pids, *, announce=True) -> None:
+        """Stop polling: a newer engine owns getUpdates now.
+
+        Terminal for this run — the poller never resumes.  Loud:
+        journal + console always; an outbound alert as well when
+        the yield happens mid-run (the startup progress message
+        already announced a startup yield).  Never raises.
+        """
+        if getattr(self, "_tg_yielded", False):
+            return
+        self._tg_yielded = True
+        msg = ("MT5 engine yielded getUpdates to newer engine "
+               f"process(es) {sorted(int(p) for p in pids)} — this "
+               "engine no longer answers Telegram commands; the "
+               "newer engine owns them now.")
+        try:
+            self.journal.log_note(f"mt5: {msg}")
+        except Exception:  # noqa: BLE001 - reporting never breaks run
+            _log.debug("yield journal note failed", exc_info=True)
+        print(f"MT5 startup: WARNING: {msg}", flush=True)
+        if announce:
+            try:
+                self._send_alert(f"⚠️ {msg}")
+            except Exception:  # noqa: BLE001 - alert is best-effort
+                _log.debug("yield alert send failed", exc_info=True)
+
+    def _reclaim_getupdates_ownership(self) -> None:
+        """Periodic re-claim: a newer poller may appear after startup.
+
+        The startup kill is once-only — if it failed, or the newer
+        engine started later, the old code polled alongside it
+        forever (and the dry-poll alarm cannot fire on a weekend,
+        when no fresh ticks arrive).  Re-claim re-runs the claim
+        off wall time (enumeration needs no ticks) and yields the
+        moment a newer poller is found.  Never raises; a failed
+        re-claim simply retries at the next interval.
+        """
+        if not getattr(self.cfg, "poll_commands", True):
+            return
+        if getattr(self, "_tg_yielded", False):
+            return
+        try:
+            every = float(getattr(self, "_tg_reclaim_every_s", 600))
+        except (TypeError, ValueError):
+            every = 600.0
+        now = time.time()
+        last = getattr(self, "_tg_last_reclaim_ts", None)
+        if last is not None and now - last < every:
+            return
+        self._tg_last_reclaim_ts = now
+        try:
+            from .sole_poller import claim_sole_poller
+            outcome = claim_sole_poller()
+        except Exception:  # noqa: BLE001 - re-claim never breaks poll
+            return
+        try:
+            self.journal.log_note(
+                "mt5: sole-poller re-claim: "
+                f"{outcome.get('note') or ''}")
+        except Exception:  # noqa: BLE001 - journal is best-effort
+            _log.debug("re-claim journal note failed", exc_info=True)
+        if outcome.get("yield_to"):
+            self._yield_getupdates_to(outcome["yield_to"])
 
     def _resolve_command_line(self, upd: dict, router) -> str | None:
         """The typed command line for one update, as the router
@@ -24746,6 +24862,12 @@ class MT5Runner:
         the next tick polls again.
         """
         try:
+            # Periodic re-claim (lane-gs-poll-thief): a newer poller
+            # may appear after startup, and the dry-poll alarm
+            # cannot fire on a weekend (no fresh ticks) — so the
+            # re-claim, which needs no ticks, is the backstop that
+            # yields this poller.  Never raises into the poll path.
+            self._reclaim_getupdates_ownership()
             self._poll_telegram_commands_inner(stats)
         except Exception as exc:  # noqa: BLE001 - poller never breaks
             try:
@@ -24773,6 +24895,10 @@ class MT5Runner:
         counters) is threaded to Confirm taps.
         """
         if not self.cfg.poll_commands:
+            return
+        if getattr(self, "_tg_yielded", False):
+            # Yielded getUpdates to a newer engine (startup or
+            # re-claim): this engine never polls again this run.
             return
         now = time.monotonic()
         if now - self._last_poll < self.cfg.poll_interval_seconds:

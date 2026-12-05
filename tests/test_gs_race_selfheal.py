@@ -11,6 +11,7 @@ comment.
 import json
 import os
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from goldenswing.execution.sole_poller import claim_sole_poller
@@ -282,3 +283,234 @@ def test_dry_poll_alarm_names_the_thief(tmp_path):
     text = _alarms(runner)[0]
     assert "duplicate engine" in text
     assert "GS_TELEGRAM_POLL" in text
+
+
+# ----------------------------------------------------------- poll-thief lane
+# (GS commands still silent after pull 07acfdab: a second getUpdates
+# consumer eats them.)  A newer duplicate poller survives the old
+# claim (only strictly-older ones die), a dateless duplicate is never
+# killable, and the OANDA loop is never even listed.  These tests
+# fail on the base and pass with the fix.
+
+_PAPER_CMD = ("python.exe C:\\Users\\Administrator\\goldenswing\\"
+              "scripts\\paper_live.py")
+
+
+def _oanda_rows(*, self_pid=2222,
+                self_created="20261203120000.000000+000"):
+    return [
+        _cim_row(1111, "20261203110000.000000+000", _ENGINE_CMD),
+        _cim_row(self_pid, self_created, _ENGINE_CMD),
+        _cim_row(4444, "20261203103000.000000+000", _OANDA_CMD),
+    ]
+
+
+def test_claim_yields_to_newer_duplicate_poller():
+    rows = [
+        _cim_row(2222, "20261203120000.000000+000", _ENGINE_CMD),
+        _cim_row(3333, "20261203123000.000000+000", _ENGINE_CMD),
+    ]
+    fake = FakeRun(rows)
+    out = claim_sole_poller(own_pid=2222, run=fake)
+    # The newer poller is NOT killed (it is the newest code) and
+    # this engine must not poll alongside it: the outcome names it
+    # as the poller to yield to.
+    assert out["killed"] == []
+    assert fake.taskkills == []
+    assert out["yield_to"] == [3333]
+    assert "3333" in out["note"]
+    assert "newer" in out["note"]
+
+
+def test_claim_kills_older_and_yields_to_newer():
+    rows = [
+        _cim_row(1111, "20261203110000.000000+000", _ENGINE_CMD),
+        _cim_row(2222, "20261203120000.000000+000", _ENGINE_CMD),
+        _cim_row(3333, "20261203123000.000000+000", _ENGINE_CMD),
+    ]
+    fake = FakeRun(rows)
+    out = claim_sole_poller(own_pid=2222, run=fake)
+    assert out["killed"] == [1111]
+    assert out["yield_to"] == [3333]
+    assert set(fake.live) == {2222, 3333}
+
+
+def test_claim_kills_dateless_duplicate_with_lower_pid():
+    rows = [
+        _cim_row(1111, None, _ENGINE_CMD),
+        _cim_row(2222, "20261203120000.000000+000", _ENGINE_CMD),
+    ]
+    fake = FakeRun(rows)
+    out = claim_sole_poller(own_pid=2222, run=fake)
+    # A missing CreationDate must not make a duplicate unkillable:
+    # PID order is the age proxy when the date is missing.
+    assert out["killed"] == [1111]
+    assert out["yield_to"] == []
+
+
+def test_claim_yields_to_dateless_duplicate_with_higher_pid():
+    rows = [
+        _cim_row(2222, "20261203120000.000000+000", _ENGINE_CMD),
+        _cim_row(3333, None, _ENGINE_CMD),
+    ]
+    fake = FakeRun(rows)
+    out = claim_sole_poller(own_pid=2222, run=fake)
+    assert out["killed"] == []
+    assert fake.taskkills == []
+    assert out["yield_to"] == [3333]
+    assert "3333" in out["note"]
+
+
+def test_claim_lists_oanda_loop_as_consumer():
+    fake = FakeRun(_oanda_rows())
+    out = claim_sole_poller(own_pid=2222, run=fake)
+    assert out["killed"] == [1111]
+    by_pid = {c["pid"]: c for c in out["consumers"]}
+    assert by_pid[4444]["kind"] == "oanda"
+    # Polling state is NOT visible from the process table — the
+    # startup line must say so, never guess.
+    assert by_pid[4444]["polling"] is None
+    assert by_pid[2222]["kind"] == "engine"
+    assert by_pid[2222]["relation"] == "self"
+    assert "4444" in out["note"] and "OANDA" in out["note"]
+
+
+def test_claim_lists_paper_live_loop_as_consumer():
+    rows = [
+        _cim_row(2222, "20261203120000.000000+000", _ENGINE_CMD),
+        _cim_row(6666, "20261203113000.000000+000", _PAPER_CMD),
+    ]
+    fake = FakeRun(rows)
+    out = claim_sole_poller(own_pid=2222, run=fake)
+    by_pid = {c["pid"]: c for c in out["consumers"]}
+    assert by_pid[6666]["kind"] == "oanda"
+    assert by_pid[6666]["polling"] is None
+    assert 6666 not in fake.taskkills  # named, never killed
+
+
+def test_racing_starters_leave_exactly_one_poller():
+    rows = [
+        _cim_row(1111, "20261203120000.000000+000", _ENGINE_CMD),
+        _cim_row(2222, "20261203120030.000000+000", _ENGINE_CMD),
+    ]
+    fake = FakeRun(rows)
+    # The older starter claims first: it must yield, not poll
+    # alongside the newer one.
+    older = claim_sole_poller(own_pid=1111, run=fake)
+    assert older["yield_to"] == [2222]
+    assert older["killed"] == []
+    # The newer starter claims: it kills the older one.
+    newer = claim_sole_poller(own_pid=2222, run=fake)
+    assert newer["killed"] == [1111]
+    assert newer["yield_to"] == []
+    assert set(fake.live) == {2222}
+
+
+def _claim_outcome(*, yield_to=None, consumers=None, note=""):
+    return {"killed": [], "still_present": [], "checked": 1,
+            "yield_to": list(yield_to or []),
+            "consumers": list(consumers or []),
+            "note": note or "sole-poller check: this is the only "
+                            "engine process"}
+
+
+def test_startup_yields_to_newer_poller_and_stops_polling(
+        tmp_path, monkeypatch):
+    import goldenswing.execution.sole_poller as _sp
+
+    runner = _runner(tmp_path)
+    runner.senders = [FakeSender()]
+    monkeypatch.setattr(
+        _sp, "claim_sole_poller",
+        lambda *a, **k: _claim_outcome(
+            yield_to=[3333],
+            note="sole-poller check: newer duplicate engine process "
+                 "3333 is polling — this engine yields"))
+    runner._claim_getupdates_ownership()
+    assert getattr(runner, "_tg_yielded", False) is True
+    # A /status update waiting after the yield is never polled.
+    api = FakeApi([_update_from("/status", GROUP, OWNER_INT,
+                                update_id=5)])
+    _poll_group(runner, api)
+    assert api.calls == []
+    assert not any("MT5 ENGINE STATUS" in t
+                   for t in runner.senders[0].texts)
+
+
+def test_periodic_reclaim_yields_when_newer_poller_appears(
+        tmp_path, monkeypatch):
+    import goldenswing.execution.sole_poller as _sp
+
+    runner = _runner(tmp_path)
+    runner.senders = [FakeSender()]
+    runner._tg_reclaim_every_s = 0  # reclaim on every poll
+    calls = {"n": 0}
+
+    def _claim(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _claim_outcome()
+        return _claim_outcome(
+            yield_to=[3333],
+            note="sole-poller check: newer duplicate engine process "
+                 "3333 is polling — this engine yields")
+
+    monkeypatch.setattr(_sp, "claim_sole_poller", _claim)
+    api = FakeApi([_update_from("/status", GROUP, OWNER_INT,
+                                update_id=5)])
+    _poll_group(runner, api)
+    assert any("MT5 ENGINE STATUS" in t
+               for t in runner.senders[0].texts)
+    # A newer poller appears: the next poll yields instead of
+    # answering, and says so loudly (outbound alert, not the
+    # inbound path).
+    api2 = FakeApi([_update_from("/status", GROUP, OWNER_INT,
+                                 update_id=6)])
+    runner._tg_api = api2
+    runner._last_poll = 0.0
+    runner._poll_telegram_commands()
+    assert api2.calls == []
+    assert getattr(runner, "_tg_yielded", False) is True
+    assert any("yield" in t.lower() and "3333" in t
+               for t in runner.senders[0].texts)
+
+
+def test_startup_line_names_consumers_and_oanda_poll_state(
+        tmp_path, monkeypatch):
+    import goldenswing.execution.sole_poller as _sp
+
+    consumers = [
+        {"pid": 2222, "kind": "engine", "script": "run_mt5.py",
+         "created": datetime(2026, 12, 5, 0, 12,
+                             tzinfo=timezone.utc),
+         "polling": True, "relation": "self"},
+        {"pid": 4444, "kind": "oanda", "script": "runner.py",
+         "created": datetime(2026, 12, 3, 10, 30,
+                             tzinfo=timezone.utc),
+         "polling": None, "relation": "—"},
+    ]
+    monkeypatch.setattr(
+        _sp, "claim_sole_poller",
+        lambda *a, **k: _claim_outcome(
+            consumers=consumers,
+            note="sole-poller check: this is the only engine "
+                 "process\nconsumers on this box: engine PID 2222 "
+                 "(this process, polling); OANDA loop PID 4444 "
+                 "(runner.py)"))
+    # GS_TELEGRAM_POLL unset: the loop defaults to polling.
+    monkeypatch.delenv("GS_TELEGRAM_POLL", raising=False)
+    runner = _runner(tmp_path)
+    runner.senders = [FakeSender()]
+    runner._claim_getupdates_ownership()
+    text = "\n".join(runner.senders[0].texts)
+    assert "4444" in text and "OANDA" in text
+    assert "2222" in text
+    assert "GS_TELEGRAM_POLL" in text
+    assert "POLLING" in text
+    # GS_TELEGRAM_POLL=0: the loop is off, said plainly.
+    monkeypatch.setenv("GS_TELEGRAM_POLL", "0")
+    runner2 = _runner(tmp_path)
+    runner2.senders = [FakeSender()]
+    runner2._claim_getupdates_ownership()
+    text2 = "\n".join(runner2.senders[0].texts)
+    assert "OFF" in text2
