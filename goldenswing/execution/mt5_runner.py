@@ -1949,6 +1949,7 @@ class MT5Runner:
         # the 30s cadence).
         self._tg_polls_total = 0         # successful polls, this run
         self._tg_updates_total = 0       # updates seen, this run
+        self._tg_first_poll_reported = False  # one-shot health msg sent
         self._tg_last_update_ts = None   # epoch s of last non-empty poll
         self._tg_poll_window_polls = 0   # polls since last summary line
         self._tg_poll_window_updates = 0
@@ -6659,61 +6660,70 @@ class MT5Runner:
                        "invalidated": 0, "pending": 0,
                        "pending_filled": 0, "pending_cancelled": 0,
                        "qm_d1_signals": 0, "qm_m5_signals": 0}
-        # Daily QM (P3 real order path): evaluate the D1 frame
-        # once at warm start (the latest touch, if any, is
-        # evaluated here; later touches on their D1 close by
-        # _refresh_bars).  Phase 2: the warm-start scan is
-        # source="warmup_scan" — its candidates are journaled
-        # with full provenance and stamped execution-ineligible
-        # (candidate_lifecycle); the stamp is evidence at the
-        # order path, never a refusal (survey 4.3 + remainder),
-        # so a stamped candidate proceeds to the executor and
-        # the real checks decide.
-        self._run_qm_d1(self._stack.frames.get("D1"), stats,
-                        source="warmup_scan")
-        # M5 QM (funnel §2 native route): same shape — evaluate
-        # the M5 frame once at warm start (also feeds the
-        # _qm_touch annotation state); later touches on their
-        # M5 close by _refresh_bars.
-        self._run_qm_m5(self._stack.frames.get("M5"), stats,
-                        source="warmup_scan")
-        # Phase 2 (P0-3): the scheduled roster evaluations run
-        # once at warm start too — every playbook's evaluation
-        # (or its honest not_eligible reason) is on record from
-        # the run's first minutes, not only after its clock or
-        # the trigger happens to fire.
-        self._run_roster_close_evals(stats, source="warmup_scan")
-        self._run_range_family("h4_generation", stats,
-                               source="warmup_scan")
-        self._run_range_family("h1_refinement", stats,
-                               source="warmup_scan")
-        # Pass 7a: the volatility-expansion family's warmup
-        # pass — every formation clock once, observation only.
-        self._run_vol_expansion_family(
-            FORMATION_TFS_VOL, stats, source="warmup_scan")
-        # Pass 7b: the trend / momentum family's warmup
-        # pass — every formation clock once (its scans run
-        # on the trigger clocks), observation only.
-        self._run_trend_momentum_family(
-            FORMATION_TFS_TREND, stats, source="warmup_scan")
-        # Pass 7c: the auction / value family's warmup
-        # pass — its formation clock once (its scans run
-        # on the M15 trigger clock), observation only.
-        self._run_auction_value_family(
-            FORMATION_TFS_AUCTION, stats, source="warmup_scan")
-        # Pass 7d: the mean reversion family's warmup
-        # pass — its trigger clocks once (its scans run
-        # on the M15 / M5 trigger clocks), observation
-        # only.
-        self._run_mean_reversion_family(
-            TRIGGER_TFS_REVERSION, stats, source="warmup_scan")
-        # Pass 7e: the session / opening range family's
-        # warmup pass — its formation clock once (its scans
-        # run on the M15 trigger clock), observation only.
-        self._run_session_range_family(
-            FORMATION_TFS_SESSION, stats, source="warmup_scan")
-        pump = TickPump(feed, interval=self.cfg.tick_interval)
+        # The try below covers the post-ping warmup evaluations
+        # AND the claim + pump. A raise anywhere in this stretch
+        # used to propagate out of run() to main() — which has no
+        # try/except and no restart loop — so the process exited
+        # with the ping as its last word (2026-12-05: no
+        # sole-poller message, no alert, total silence). The
+        # warmup methods carry no internal guards of their own,
+        # so the guard lives here.
+        _pump_started = False
         try:
+            # Daily QM (P3 real order path): evaluate the D1 frame
+            # once at warm start (the latest touch, if any, is
+            # evaluated here; later touches on their D1 close by
+            # _refresh_bars).  Phase 2: the warm-start scan is
+            # source="warmup_scan" — its candidates are journaled
+            # with full provenance and stamped execution-ineligible
+            # (candidate_lifecycle); the stamp is evidence at the
+            # order path, never a refusal (survey 4.3 + remainder),
+            # so a stamped candidate proceeds to the executor and
+            # the real checks decide.
+            self._run_qm_d1(self._stack.frames.get("D1"), stats,
+                            source="warmup_scan")
+            # M5 QM (funnel §2 native route): same shape — evaluate
+            # the M5 frame once at warm start (also feeds the
+            # _qm_touch annotation state); later touches on their
+            # M5 close by _refresh_bars.
+            self._run_qm_m5(self._stack.frames.get("M5"), stats,
+                            source="warmup_scan")
+            # Phase 2 (P0-3): the scheduled roster evaluations run
+            # once at warm start too — every playbook's evaluation
+            # (or its honest not_eligible reason) is on record from
+            # the run's first minutes, not only after its clock or
+            # the trigger happens to fire.
+            self._run_roster_close_evals(stats, source="warmup_scan")
+            self._run_range_family("h4_generation", stats,
+                                   source="warmup_scan")
+            self._run_range_family("h1_refinement", stats,
+                                   source="warmup_scan")
+            # Pass 7a: the volatility-expansion family's warmup
+            # pass — every formation clock once, observation only.
+            self._run_vol_expansion_family(
+                FORMATION_TFS_VOL, stats, source="warmup_scan")
+            # Pass 7b: the trend / momentum family's warmup
+            # pass — every formation clock once (its scans run
+            # on the trigger clocks), observation only.
+            self._run_trend_momentum_family(
+                FORMATION_TFS_TREND, stats, source="warmup_scan")
+            # Pass 7c: the auction / value family's warmup
+            # pass — its formation clock once (its scans run
+            # on the M15 trigger clock), observation only.
+            self._run_auction_value_family(
+                FORMATION_TFS_AUCTION, stats, source="warmup_scan")
+            # Pass 7d: the mean reversion family's warmup
+            # pass — its trigger clocks once (its scans run
+            # on the M15 / M5 trigger clocks), observation
+            # only.
+            self._run_mean_reversion_family(
+                TRIGGER_TFS_REVERSION, stats, source="warmup_scan")
+            # Pass 7e: the session / opening range family's
+            # warmup pass — its formation clock once (its scans
+            # run on the M15 trigger clock), observation only.
+            self._run_session_range_family(
+                FORMATION_TFS_SESSION, stats, source="warmup_scan")
+            pump = TickPump(feed, interval=self.cfg.tick_interval)
             # Sole getUpdates owner (lane-gs-race-selfheal): claim
             # AFTER warm start, BEFORE the pump — if this startup
             # fails above, the older engine is untouched and still
@@ -6728,27 +6738,35 @@ class MT5Runner:
             # to /status.  The idle hook runs the poller on every
             # spin; _poll_telegram_commands' own _last_poll gate
             # keeps it to once per poll_interval_seconds.
+            _pump_started = True
             pump.run(self._on_tick(stats), max_ticks=max_ticks,
                      on_idle=lambda: self._poll_telegram_commands(stats),
                      on_error=self._note_tick_error)
         except Exception as exc:  # re-raised below: BLE001 does
             # not fire on a re-raising handler, so no noqa here
             # (ruff RUF100 flags an unused one).
-            # The pump died OUTSIDE the tick loop: the owner hears it
-            # in chat, not just the journal — a dead engine used to
-            # look exactly like a deaf one (2026-12-04: startup ping
-            # landed, then silence). Re-raised: the process still
-            # exits, but not quietly.
-            try:
-                self._send_alert(
-                    "⚠️ MT5 engine stopped unexpectedly: "
+            # The engine died: the owner hears it in chat, not
+            # just the journal — a dead engine used to look
+            # exactly like a deaf one (2026-12-05: startup ping
+            # landed, then silence). Before the pump started it
+            # is a startup failure; after, an unexpected stop.
+            # Re-raised: the process still exits, but not
+            # quietly.
+            if _pump_started:
+                try:
+                    self._send_alert(
+                        "⚠️ MT5 engine stopped unexpectedly: "
+                        f"{type(exc).__name__}: {exc}")
+                    self.journal.log_note(
+                        "mt5: pump exited unexpectedly: "
+                        f"{type(exc).__name__}: {exc}")
+                except Exception:  # noqa: BLE001 - alert is best-effort
+                    _log.debug("unexpected-exit alert failed",
+                               exc_info=True)
+            else:
+                self._send_startup_progress(
+                    f"MT5 engine FAILED to start: "
                     f"{type(exc).__name__}: {exc}")
-                self.journal.log_note(
-                    "mt5: pump exited unexpectedly: "
-                    f"{type(exc).__name__}: {exc}")
-            except Exception:  # noqa: BLE001 - alert is best-effort
-                _log.debug("unexpected-exit alert failed",
-                           exc_info=True)
             raise
         finally:
             # Engine stop: cancel every pending order.  A resting
@@ -23871,7 +23889,15 @@ class MT5Runner:
         same failure prints at most once per 600s (same key window
         as alerts.telegram.ErrorDeduper).  Always journaled.
         """
-        self.journal.log_note(f"mt5: alert send failed: {detail}")
+        # The journal call is guarded: every "never raises" reporting
+        # seam (_send_alert, _send_startup_progress, the pump try's
+        # alert, the poll-failure page) depends on this method never
+        # raising — a broken journal used to turn a reportable
+        # failure into a silent process death. Console still fires.
+        try:
+            self.journal.log_note(f"mt5: alert send failed: {detail}")
+        except Exception:  # noqa: BLE001 - reporting never breaks
+            _log.debug("tg-failure journal note failed", exc_info=True)
         key = (detail or "")[:80]
         now = time.monotonic()
         last = self._tg_fail_last.get(key)
@@ -24546,6 +24572,46 @@ class MT5Runner:
         self._tg_poll_last_error = ""
         self._tg_poll_alerted = False
 
+    def _report_first_poll(self, n_updates: int = 0) -> None:
+        """One-shot poll-health line in a message that DOES arrive.
+
+        The startup ping fires before any poll exists, so it cannot
+        carry poll health — and on a healthy engine NOTHING ever
+        arrived proving the poller runs, fails, or never runs
+        (2026-12-05: ping arrived, commands stayed silent, no
+        poll-health message existed at all). The report fires on the
+        FIRST poll that is dry (0 updates) or failed: a poll that
+        returned updates proves the channel live by answering them
+        (or by the drain), so no health message is owed there — and
+        the exact-text pins on first-poll replies must hold (the
+        drain sends nothing; a command earns exactly its reply).
+        Exactly once per run. Never raises: reporting must never
+        break the poller it reports on.
+        """
+        if getattr(self, "_tg_first_poll_reported", False):
+            return
+        err = getattr(self, "_tg_poll_last_error", "")
+        if not err and n_updates > 0:
+            return
+        self._tg_first_poll_reported = True
+        polls = getattr(self, "_tg_polls_total", 0)
+        seen = getattr(self, "_tg_updates_total", 0)
+        last_ok = _tg_age_str(getattr(self, "_tg_poll_last_ok", None))
+        try:
+            if err:
+                self._send_alert(
+                    "command poller: first poll FAILED — "
+                    f"{err} (polls retry every "
+                    f"{self.cfg.poll_interval_seconds:.0f}s; owner "
+                    "paged after 3 consecutive failures)")
+            else:
+                self._send_alert(
+                    "command poller live: first poll ok "
+                    f"(last ok {last_ok}) — {polls} poll(s), "
+                    f"{seen} update(s) seen this run")
+        except Exception:  # noqa: BLE001 - report is best-effort
+            _log.debug("first-poll report failed", exc_info=True)
+
     def _note_tick_error(self, exc: BaseException) -> None:
         """One bad tick / feed read the pump survived.
 
@@ -24747,6 +24813,17 @@ class MT5Runner:
                 f"mt5: sole-poller check failed: {exc}")
             print(f"MT5 startup: WARNING: sole-poller check failed: "
                   f"{exc}", flush=True)
+            # The failure reaches Telegram too: a silent claim used
+            # to look exactly like a dead engine (2026-12-05: the
+            # ping arrived, the claim message never did, commands
+            # stayed silent). _send_startup_progress never raises.
+            try:
+                self._send_startup_progress(
+                    f"sole-poller: WARNING: sole-poller check failed: "
+                    f"{exc}\ncode: {_code_version()}")
+            except Exception:  # noqa: BLE001 - report is best-effort
+                _log.debug("sole-poller failure report failed",
+                           exc_info=True)
             return
         note = str(outcome.get("note") or "")
         # ALWAYS printed and sent: a clean check used to print
@@ -24759,9 +24836,20 @@ class MT5Runner:
         warn = "WARNING: " if (outcome.get("still_present")
                                or outcome.get("yield_to")) else ""
         self.journal.log_note(f"mt5: {note}")
+        # Each piece is built defensively: a raise while building the
+        # text (OANDA line, code version) used to sink the whole
+        # send, so the claim message never arrived at all.
+        try:
+            oanda_line = self._oanda_poll_state_line()
+        except Exception as exc:  # noqa: BLE001 - fallback line below
+            oanda_line = ("OANDA loop poll: UNKNOWN — could not read "
+                          f"it: {exc}")
+        try:
+            code = _code_version()
+        except Exception:  # noqa: BLE001 - version is a label only
+            code = "unknown"
         self._send_startup_progress(
-            f"sole-poller: {warn}{note}\n"
-            f"{self._oanda_poll_state_line()}\ncode: {_code_version()}")
+            f"sole-poller: {warn}{note}\n{oanda_line}\ncode: {code}")
         # A newer poller already lives: yield BEFORE the pump, so
         # this process never polls alongside it.  The progress
         # message above already announced it (announce=False).
@@ -24930,10 +25018,12 @@ class MT5Runner:
         err = self._tg_poll_error(res)
         if err is not None:
             self._record_poll_failure(err)
+            self._report_first_poll()
             return
         self._record_poll_success()
         updates = res.get("result", []) or []
         self._count_poll(len(updates))
+        self._report_first_poll(len(updates))
         if not self._tg_synced:
             # Drain the backlog: advance past everything seen so far
             # WITHOUT answering (they predate this engine's ownership).
