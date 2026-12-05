@@ -79,6 +79,11 @@ Windows Task Scheduler: create a task that runs
 "run whether user is logged on or not", restart on failure.
 Do NOT run a second copy — one engine, one journal.
 
+The command supervises itself: if the engine process dies (crash,
+hard kill), the supervisor restarts it on its own — no second copy
+needed. Stop it with Ctrl+C in the console or the kill file, NOT
+Task Manager (a taskkilled engine is restarted as a crash).
+
 Stop it: create the kill file (`data\mt5_KILL`) or Ctrl+C in the
 console. The engine stops at the next tick.
 

@@ -1455,6 +1455,14 @@ def _code_version() -> str:
     return head
 
 
+#: Process heartbeat: the watchdog writes one every
+#: _PROCESS_HEARTBEAT_INTERVAL_S seconds; a heartbeat older than
+#: _PROCESS_HEARTBEAT_STALE_S at the next start belongs to a run
+#: that died without a clean stop (hard kill).
+_PROCESS_HEARTBEAT_INTERVAL_S = 5.0
+_PROCESS_HEARTBEAT_STALE_S = 30.0
+
+
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
 
@@ -6489,6 +6497,16 @@ class MT5Runner:
         # StopIteration at once and the engine exits after one
         # restart (2026-12-05 death fix).
         self._stopped = False
+        # One id per run(): the process heartbeat carries it, so a
+        # next start can tell this run's beats from a previous
+        # run's.  A stale clean-stop file never survives into a
+        # new run (the supervisor reads it after the child exits).
+        self._run_id = uuid.uuid4().hex[:12]
+        self._tg_pump_started = False
+        try:
+            self._stopped_path().unlink(missing_ok=True)
+        except OSError:
+            pass
         # Created up here (not after the first try): the
         # command-poller thread starts after the ping and needs the
         # same stats the pump threads through to Confirm taps.
@@ -6760,6 +6778,21 @@ class MT5Runner:
             # names this death (2026-12-05 death fix).
             self._write_death_marker(_startup_exc)
             raise
+        except BaseException as _startup_exc:  # report, then die
+            # KeyboardInterrupt / SystemExit during startup used to
+            # bypass the except above entirely — the process died
+            # with NO message and NO marker (the same hole the pump
+            # half already closes below).  Report it, then
+            # re-raise: a deliberate stop still stops the engine,
+            # but never silently — and the heartbeat is dropped so
+            # the next start never misreads a deliberate stop as a
+            # hard kill.
+            self._send_startup_progress(
+                f"MT5 engine FAILED to start: "
+                f"{type(_startup_exc).__name__}: {_startup_exc}")
+            self._write_death_marker(_startup_exc)
+            self._delete_process_heartbeat()
+            raise
 
         # The try below covers the post-ping warmup evaluations
         # AND the claim + pump. A raise anywhere in this stretch
@@ -6866,6 +6899,7 @@ class MT5Runner:
             # spin; _poll_telegram_commands' own _last_poll gate
             # keeps it to once per poll_interval_seconds.
             _pump_started = True
+            self._tg_pump_started = True
             pump.run(self._on_tick(stats), max_ticks=max_ticks,
                      on_idle=lambda: self._poll_telegram_commands(stats),
                      on_error=self._note_tick_error)
@@ -6904,7 +6938,9 @@ class MT5Runner:
             # except above entirely — the process died with NO
             # message at all.  Report it, then re-raise: a
             # deliberate stop still stops the engine, but never
-            # silently (2026-12-05 death fix).
+            # silently (2026-12-05 death fix).  The heartbeat is
+            # dropped so the next start never misreads a
+            # deliberate stop as a hard kill.
             try:
                 self._send_alert(
                     "⚠️ MT5 engine stopped unexpectedly: "
@@ -6916,6 +6952,7 @@ class MT5Runner:
                 _log.debug("unexpected-exit alert failed",
                            exc_info=True)
             self._write_death_marker(exc)
+            self._delete_process_heartbeat()
             raise
         finally:
             # Engine stop: the poller + watchdog threads exit on
@@ -6959,6 +6996,25 @@ class MT5Runner:
                 f"{stats['pending']} pending, "
                 f"{stats['pending_filled']} pending-filled, "
                 f"{stats['pending_cancelled']} pending-cancelled")
+        # A normal return is a deliberate stop (kill switch /
+        # stop() / max-ticks) — the supervisor must NOT restart
+        # it.  The clean-stop file says so; the heartbeat is
+        # dropped so the next start never misreads it as a hard
+        # kill.  In production (max_ticks=None) the engine runs
+        # forever, so a clean return here is itself unexpected —
+        # but it is a DELIBERATE one, and the supervisor's job is
+        # to restart crashes, never to override a stop.
+        try:
+            import time as _time
+
+            stamp = _time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+            self._stopped_path().write_text(
+                f"{stamp} clean stop: {stats['ticks']} ticks\n",
+                encoding="utf-8")
+        except OSError:
+            pass
+        self._delete_process_heartbeat()
         return {**stats, "journal": str(self.cfg.journal_path)}
 
     def stop(self) -> None:
@@ -24018,19 +24074,138 @@ class MT5Runner:
         report it in chat (one line) and clear it.  A loop-restart
         already names its death via ``_last_death`` — there the
         marker is dropped silently instead, so one death is never
-        reported twice.  Never raises."""
+        reported twice.  Never raises.
+
+        A stale process heartbeat with NO marker means the previous
+        run died WITHOUT Python unwinding (hard kill: native crash,
+        os._exit, external termination — 2026-12-05: the engine
+        exited mid-warmup qm_d1 looking clean, no traceback, no
+        marker).  That death is reported from the heartbeat's last
+        beat (time + phase) instead of guessed at.  A FRESH
+        heartbeat belongs to a live engine (another copy running)
+        and is left alone — never reported, never deleted.
+        """
         marker = self._death_marker_path()
         try:
-            if not marker.exists():
-                return
-            text = marker.read_text(
-                encoding="utf-8", errors="replace").strip()
-            marker.unlink(missing_ok=True)
+            if marker.exists():
+                text = marker.read_text(
+                    encoding="utf-8", errors="replace").strip()
+                marker.unlink(missing_ok=True)
+            else:
+                text = ""
         except Exception:  # noqa: BLE001 - marker is best-effort
             return
         if text:
             self._send_startup_progress(
                 f"MT5 engine: previous run died — {text}")
+            # The named death supersedes the heartbeat: drop a
+            # stale one silently so one death is never reported
+            # twice.
+            try:
+                self._heartbeat_path().unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        try:
+            hb = self._read_process_heartbeat()
+        except Exception:  # noqa: BLE001 - heartbeat is best-effort
+            return
+        if not hb:
+            return
+        try:
+            import time as _time
+
+            last_beat = float(hb.get("last_beat_at") or 0.0)
+            stale_s = _time.time() - last_beat
+        except (TypeError, ValueError):
+            return
+        if stale_s <= _PROCESS_HEARTBEAT_STALE_S:
+            return  # fresh heartbeat: a live engine owns it
+        try:
+            self._heartbeat_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+        beat_at = hb.get("last_beat_iso") or "unknown time"
+        phase = hb.get("phase") or "unknown phase"
+        self._send_startup_progress(
+            "MT5 engine: previous run died without a clean stop "
+            f"(no death marker — killed from outside the engine "
+            f"or crashed hard); last heartbeat {beat_at} "
+            f"({phase})")
+
+    def _heartbeat_path(self) -> Path:
+        """The process-heartbeat file: next to the journal, so a
+        test journal in tmp gets a test heartbeat, never a repo
+        write."""
+        return Path(self.cfg.journal_path).with_name("mt5_HEARTBEAT")
+
+    def _stopped_path(self) -> Path:
+        """The clean-stop file: written on run()'s normal return
+        (kill switch / stop() / max-ticks) so the supervisor can
+        tell a deliberate stop from a crash.  Deleted at run()
+        start, so a stale one never survives into a new run."""
+        return Path(self.cfg.journal_path).with_name("mt5_STOPPED")
+
+    def _write_process_heartbeat(self) -> None:
+        """Leave a process heartbeat for the next starter.
+
+        ``{pid, run_id, code, started_at, last_beat_at,
+        last_beat_iso, phase}`` — the only evidence a hard-killed
+        run was alive, and where it died (phase / warmup step).
+        Atomic tmp + replace, NO fsync: a liveness hint, not
+        durable state; a torn file reads as missing.  Written by
+        the watchdog thread every few seconds.  Never raises.
+        """
+        try:
+            import time as _time
+
+            now = _time.time()
+            step = getattr(self, "_tg_warmup_step", None)
+            if step:
+                phase = f"warmup:{step}"
+            elif getattr(self, "_tg_pump_started", False):
+                phase = "pump"
+            else:
+                phase = "startup"
+            started = getattr(self, "_tg_process_started_ts", now)
+            data = {"pid": os.getpid(),
+                    "run_id": getattr(self, "_run_id", "unknown"),
+                    "code": _code_version(),
+                    "started_at": datetime.fromtimestamp(
+                        started, tz=timezone.utc).isoformat(),
+                    "last_beat_at": now,
+                    "last_beat_iso": datetime.fromtimestamp(
+                        now, tz=timezone.utc).isoformat(),
+                    "phase": phase}
+            path = self._heartbeat_path()
+            tmp = str(path) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data))
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - heartbeat never breaks run
+            _log.debug("process heartbeat write failed", exc_info=True)
+
+    def _read_process_heartbeat(self) -> dict | None:
+        """One process heartbeat (this run's or a previous run's),
+        or None when missing / torn / unparseable."""
+        try:
+            with open(self._heartbeat_path(),
+                      encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:  # noqa: BLE001 - no heartbeat = no evidence
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _delete_process_heartbeat(self) -> None:
+        """Drop this run's heartbeat (clean / deliberate stop).
+
+        A deliberate stop must not look like a hard kill to the
+        next start.  Best-effort; never raises.
+        """
+        try:
+            self._heartbeat_path().unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _send_startup_ping(self, acct: dict) -> None:
         """One Telegram 'engine started' ping per process start.
@@ -25333,7 +25508,13 @@ class MT5Runner:
         """
         if not getattr(self.cfg, "poll_commands", True):
             return
-        if getattr(self, "_tg_poller_thread", None) is not None:
+        # A dead thread is NOT a live one: run()'s finally sets
+        # _stopped, which ends this thread — after an in-process
+        # restart the attribute still holds the dead thread, and
+        # the old early-return left the engine with no poller
+        # thread (only the pump's on_idle fallback).  Restart it.
+        _thread = getattr(self, "_tg_poller_thread", None)
+        if _thread is not None and _thread.is_alive():
             return
         self._tg_claim_pending = True
         # The poll heartbeat is this engine's proof of life for the
@@ -25370,8 +25551,16 @@ class MT5Runner:
         the claim, and the pump does not exist until warmup
         finishes, so without this thread a claim stuck during
         warmup paged nobody. Never raises into startup.
+
+        A dead thread is NOT a live one: run()'s finally sets
+        _stopped, which ends this thread — after an in-process
+        restart the attribute still holds the dead thread, and the
+        old early-return left the engine with no watchdog (no
+        stuck-warmup page, no process heartbeat) on the second
+        run.  Restart a dead thread.
         """
-        if getattr(self, "_tg_watchdog_thread", None) is not None:
+        _thread = getattr(self, "_tg_watchdog_thread", None)
+        if _thread is not None and _thread.is_alive():
             return
         try:
             thread = threading.Thread(
@@ -25395,6 +25584,18 @@ class MT5Runner:
                 self._check_claim_watchdog()
             except Exception:  # noqa: BLE001 - watchdog never breaks
                 _log.debug("claim watchdog check failed",
+                           exc_info=True)
+            # Process heartbeat: proof of life for the next start
+            # (a hard kill leaves the last beat behind).  Throttled
+            # to every few seconds — a liveness hint, not a log.
+            try:
+                _now = time.monotonic()
+                _last = getattr(self, "_tg_hb_last_write", 0.0)
+                if _now - _last >= _PROCESS_HEARTBEAT_INTERVAL_S:
+                    self._tg_hb_last_write = _now
+                    self._write_process_heartbeat()
+            except Exception:  # noqa: BLE001 - heartbeat never breaks
+                _log.debug("process heartbeat write failed",
                            exc_info=True)
             time.sleep(1.0)
 

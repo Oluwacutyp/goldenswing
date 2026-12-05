@@ -29,8 +29,12 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -178,20 +182,29 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
     The death is named for the next run's startup ping
     (``runner._last_death``) and journaled, so the owner hears the
     cause in chat when the engine comes back.  A deliberate stop
-    (KeyboardInterrupt / SystemExit — BaseException, not Exception)
+    (KeyboardInterrupt — BaseException, not Exception)
     is NOT restarted: the owner stopping the engine stays stopped.
-    ``max_restarts`` bounds the loop (test hook; None = unbounded
-    in production).  Returns the clean-stop stats.
+    A SystemExit out of run() IS restarted: nothing in the engine
+    path raises it deliberately, so a code path calling sys.exit()
+    is a bug, not a stop — and the old loop treated it as a clean
+    exit (2026-12-05: the engine exited mid-warmup looking clean,
+    prompt back, no relaunch).  ``max_restarts`` bounds the loop
+    (test hook; None = unbounded in production).  Returns the
+    clean-stop stats.
     """
-    import time as _time
     if sleep_fn is None:
-        sleep_fn = _time.sleep
+        sleep_fn = time.sleep
     backoff = 5.0
     restarts = 0
     while True:
         try:
             return runner.run(max_ticks=max_ticks)
-        except Exception as exc:  # restart, not swallow
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:  # restart, not swallow
+            # SystemExit lands here (KeyboardInterrupt is re-raised
+            # above).  A SystemExit from inside run() is code
+            # calling sys.exit() — a bug, never a deliberate stop.
             death = f"{type(exc).__name__}: {exc}"
             print(f"MT5 engine died: {death} — restarting in "
                   f"{backoff:.0f}s", flush=True)
@@ -208,7 +221,267 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
             backoff = min(backoff * 2, 60.0)
 
 
+# ---------------------------------------------------------------- supervisor
+# The in-process loop above dies WITH the process: a hard kill (native
+# segfault, os._exit, external termination — 2026-12-05: the engine
+# exited mid-warmup qm_d1 looking clean, prompt back, no traceback,
+# no death marker, no relaunch) leaves nothing running to restart
+# it.  The supervisor is the loop OUTSIDE the process: main()
+# supervises by default, spawning the engine as a child and
+# restarting it on any exit except a deliberate/config stop.  The
+# owner keeps running the exact same command.
+_SUPERVISED_ENV = "GS_MT5_SUPERVISED"
+_SUPERVISOR_PID_ENV = "GS_MT5_SUPERVISOR_PID"
+_NO_SUPERVISOR_ENV = "GS_MT5_NO_SUPERVISOR"
+_CHILD_FLAG = "--supervised-child"
+_SUPERVISOR_FLAG = "--supervisor"
+_RAPID_DEATH_WINDOW_S = 120.0
+_RAPID_DEATH_LIMIT = 5
+# Marker text that means "do not restart": a deliberate stop, or a
+# config refusal the next start would hit again.
+_NO_RESTART_MARKERS = ("KeyboardInterrupt", "kill switch",
+                       "refusing to trade a REAL")
+# Windows exit codes for a hard kill (NTSTATUS): the child leaves
+# no marker, so the supervisor names the death from the code.
+_HARD_KILL_CODES = {
+    -1073741819: "access violation (segfault)",
+    -1073740791: "stack buffer overrun",
+    -1073741571: "stack overflow",
+}
+
+
+def _journal_dir(argv) -> Path:
+    """Journal directory for the supervisor's marker reads.
+
+    ``--journal <path>`` wins (file path — the dir is its parent);
+    else the runner default, repo ``data/``.  No env override exists
+    for the journal path (MT5RunnerConfig.from_env sets none).
+    """
+    args = list(argv or [])
+    for i, arg in enumerate(args):
+        if arg == "--journal" and i + 1 < len(args):
+            return Path(args[i + 1]).expanduser().resolve().parent
+        if arg.startswith("--journal="):
+            return Path(arg.split("=", 1)[1]).expanduser().resolve().parent
+    return Path(__file__).resolve().parent.parent / "data"
+
+
+def _read_marker_file(journal_dir: Path, name: str) -> str | None:
+    """One marker file's text, or None (missing / empty / unreadable)."""
+    try:
+        text = (journal_dir / name).read_text(
+            encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def _write_marker_text(journal_dir: Path, text: str) -> None:
+    """Best-effort write of the death marker (same shape as the
+    runner's: ``<UTC stamp> <text>``) — never raises."""
+    try:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        (journal_dir / "mt5_DEATH").write_text(
+            f"{stamp} {text}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _deliberate_stop_reason(marker: str | None) -> str | None:
+    """Marker text for a deliberate/config stop (never restarted),
+    or None when the death is unexpected and must be restarted."""
+    if not marker:
+        return None
+    for needle in _NO_RESTART_MARKERS:
+        if needle in marker:
+            return needle
+    return None
+
+
+def _describe_returncode(returncode) -> str:
+    """Plain-words exit code for a child that left no marker."""
+    if returncode is None:
+        return "exit code unknown (supervisor lost the child)"
+    if returncode == 0:
+        return ("clean exit with no stop requested "
+                "(code 0, no clean-stop file)")
+    if returncode < 0:
+        desc = _HARD_KILL_CODES.get(returncode)
+        if desc:
+            return f"exit code {returncode} ({desc})"
+        if os.name == "nt":
+            return (f"exit code {returncode} "
+                    f"(0x{returncode & 0xFFFFFFFF:08X})")
+        return f"killed by signal {-returncode}"
+    return f"exit code {returncode}"
+
+
+def _wait_interruptible(proc, is_stopped, *, sleep_fn,
+                        poll_interval: float = 0.2):
+    """Wait for the child, returning its exit code — or None when
+    the supervisor was asked to stop (Ctrl+C) while waiting."""
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return rc
+        if is_stopped():
+            return None
+        sleep_fn(poll_interval)
+
+
+def _terminate_proc(proc) -> None:
+    """Best-effort terminate-then-kill of a child process."""
+    try:
+        proc.terminate()
+    except Exception:  # noqa: BLE001 - best-effort
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.2)
+    with contextlib.suppress(Exception):  # best-effort
+        proc.kill()
+
+
+def _supervise(argv, *, spawn=None, sleep_fn=None,
+               max_restarts=None, journal_dir=None) -> int:
+    """Supervise the engine: spawn it as a child, restart it on
+    any unexpected exit.  ``argv`` is the engine's own arguments
+    (supervisor/child flags stripped by the caller).  Returns 0 on
+    a deliberate/clean stop, 1 on give-up or restart-limit.
+
+    A Ctrl+C in this console stops the supervisor AND the child —
+    the owner stopping the engine stays stopped.  A child killed
+    from outside (Task Manager) is restarted: the supervisor
+    cannot tell a deliberate outside kill from a crash, and the
+    engine's job is to stay alive — stop it with Ctrl+C in this
+    console, or the kill file, not Task Manager.
+    """
+    if spawn is None:
+        spawn = subprocess.Popen
+    if sleep_fn is None:
+        sleep_fn = time.sleep
+    if journal_dir is None:
+        journal_dir = _journal_dir(argv)
+    script = str(Path(__file__).resolve())
+    stop_requested = False
+
+    def _on_sigint(signum, frame):  # signal handler
+        nonlocal stop_requested
+        stop_requested = True
+
+    _old_handler = None
+    try:
+        _old_handler = signal.signal(signal.SIGINT, _on_sigint)
+    except (ValueError, OSError, RuntimeError):
+        pass  # not the main thread (tests) — no handler
+    child_argv = [sys.executable, script, _CHILD_FLAG,
+                  *(argv or [])]
+    backoff = 5.0
+    restarts = 0
+    rapid = 0
+    try:
+        while True:
+            if stop_requested:
+                print("MT5 supervisor: stopped by owner — "
+                      "not restarting.", flush=True)
+                return 0
+            env = dict(os.environ)
+            env[_SUPERVISED_ENV] = "1"
+            env[_SUPERVISOR_PID_ENV] = str(os.getpid())
+            print(f"MT5 supervisor: starting engine "
+                  f"(attempt {restarts + 1})…", flush=True)
+            started = time.monotonic()
+            proc = spawn(child_argv, env=env)
+            rc = _wait_interruptible(
+                proc, lambda: stop_requested, sleep_fn=sleep_fn)
+            lifetime = time.monotonic() - started
+            if stop_requested or rc is None:
+                _terminate_proc(proc)
+                print("MT5 supervisor: stopped by owner — "
+                      "not restarting.", flush=True)
+                return 0
+            marker = _read_marker_file(journal_dir, "mt5_DEATH")
+            stopped = _read_marker_file(journal_dir, "mt5_STOPPED")
+            if stopped is not None:
+                print("MT5 supervisor: engine stopped cleanly "
+                      f"({stopped}) — not restarting.", flush=True)
+                return 0
+            reason = _deliberate_stop_reason(marker)
+            if reason is not None:
+                print(f"MT5 supervisor: engine stopped ({reason}) "
+                      "— not restarting.", flush=True)
+                return 0
+            if marker is None:
+                # Hard kill: the child left no marker (a hard kill
+                # writes nothing) — name it from the exit code so
+                # the next start reports it instead of guessing.
+                death = _describe_returncode(rc)
+                _write_marker_text(
+                    journal_dir,
+                    f"hard kill: no death marker left, {death}, "
+                    f"lived {lifetime:.0f}s")
+            else:
+                death = marker
+            if lifetime < _RAPID_DEATH_WINDOW_S:
+                rapid += 1
+            else:
+                rapid = 0
+            if rapid >= _RAPID_DEATH_LIMIT:
+                _write_marker_text(
+                    journal_dir,
+                    f"supervisor gave up after {rapid} rapid deaths "
+                    f"(last: {death}) — fix the crash (see "
+                    "mt5_FAULT.log next to the journal) and "
+                    "restart by hand")
+                print(f"MT5 supervisor: GIVING UP after {rapid} "
+                      f"rapid deaths (last: {death}) — the engine "
+                      "dies within "
+                      f"{_RAPID_DEATH_WINDOW_S:.0f}s of starting. "
+                      "Fix the crash (see mt5_FAULT.log next to "
+                      "the journal) and restart by hand.",
+                      flush=True)
+                return 1
+            restarts += 1
+            if max_restarts is not None and restarts > max_restarts:
+                raise RuntimeError(
+                    f"supervisor: restart limit reached ({death})")
+            print(f"MT5 supervisor: engine died ({death}) — "
+                  f"restarting in {backoff:.0f}s", flush=True)
+            sleep_fn(backoff)
+            backoff = min(backoff * 2, 60.0)
+    finally:
+        if _old_handler is not None:
+            with contextlib.suppress(Exception):  # best-effort restore
+                signal.signal(signal.SIGINT, _old_handler)
+
+
+def _enable_faulthandler(journal_dir: Path) -> None:
+    """Dump a Python traceback to mt5_FAULT.log on a native
+    segfault (faulthandler): the next hard kill then arrives with
+    evidence instead of a mystery.  Best-effort, never raises;
+    the file stays open for the process lifetime (module ref)."""
+    with contextlib.suppress(Exception):  # best-effort, never raises
+        import faulthandler
+
+        fh = open(journal_dir / "mt5_FAULT.log", "a",  # noqa: SIM115
+                  encoding="utf-8")
+        faulthandler.enable(file=fh)
+        globals()["_FAULT_LOG_HANDLE"] = fh
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        # The live path: the owner runs plain
+        # ``python scripts/run_mt5.py`` (argv=None, args in sys.argv).
+        # argparse parses sys.argv for us but never assigns it back
+        # to this local — without this line ``_child_argv`` below
+        # comes out empty and the supervisor spawns the child with
+        # NO engine args (--journal/--symbol/--risk-pct all silently
+        # dropped; supervisor and child agree on the repo data/ dir
+        # only by accident).  Caught by a live-process E2E 2026-12-05.
+        argv = sys.argv[1:]
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--symbol", default=None,
                     help="broker gold symbol (default: XAUUSD with "
@@ -238,7 +511,30 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-tick-log", dest="tick_log",
                     action="store_false", default=True,
                     help="do NOT log per-day tick CSVs")
+    ap.add_argument(_SUPERVISOR_FLAG, action="store_true",
+                    help=argparse.SUPPRESS)
+    ap.add_argument(_CHILD_FLAG, action="store_true",
+                    help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+
+    # Supervisor by default: the plain command the owner already
+    # runs supervises the engine (a hard kill of the child is
+    # restarted from OUTSIDE the dying process).  The child flag
+    # (set by the supervisor) and GS_MT5_NO_SUPERVISOR=1 (tests /
+    # rehearsals) run the engine directly instead.
+    _child_argv = [a for a in (argv or [])
+                   if a not in (_SUPERVISOR_FLAG, _CHILD_FLAG)]
+    if args.supervisor or (not args.supervised_child
+                           and os.environ.get(_SUPERVISED_ENV) != "1"
+                           and os.environ.get(_NO_SUPERVISOR_ENV)
+                           != "1"):
+        return _supervise(_child_argv)
+    if args.journal:
+        _enable_faulthandler(
+            Path(args.journal).expanduser().resolve().parent)
+    else:
+        _enable_faulthandler(
+            Path(__file__).resolve().parent.parent / "data")
 
     dotenv_path = _dotenv_path()
     dotenv_existed = dotenv_path.is_file()

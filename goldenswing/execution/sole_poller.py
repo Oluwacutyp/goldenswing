@@ -55,6 +55,10 @@ Safety rules (never bent):
 - Only a process whose command line names ``run_mt5.py`` is ever a
   kill candidate — the engine's own entry point.  An unrelated
   python process, a backtest, a replay: all survive.
+- The supervisor process (same script, env
+  ``GS_MT5_SUPERVISOR_PID``) is never a candidate — it never
+  polls getUpdates, and killing it would orphan the engine it
+  supervises.
 - Only processes polling (no ``--no-poll-commands`` on their command
   line) are killed, and only when THIS process polls too.  A
   ``--no-poll-commands`` engine is never a thief and never a victim.
@@ -84,6 +88,12 @@ from datetime import datetime, timezone
 
 ENGINE_SCRIPT = "run_mt5.py"
 ENGINE_NO_POLL_FLAG = "--no-poll-commands"
+# Env var the supervisor sets when it spawns the engine child:
+# the supervisor runs the same script but never polls, so it is
+# NOT an engine process — the claim must never list it, yield to
+# it, or kill it (killing it would orphan the child and kill the
+# restart loop).
+_SUPERVISOR_PID_ENV = "GS_MT5_SUPERVISOR_PID"
 # A poll heartbeat is fresh while the holder polled this recently;
 # a newer poller gets this long from its start before it must prove
 # it answers (or before a yielded engine's grace has elapsed).
@@ -325,6 +335,17 @@ def _list_python_processes(run=None) -> tuple[list[EngineProcess], str]:
     return [], f"{ps_err}; wmic fallback returned nothing usable"
 
 
+def _supervisor_pid() -> int | None:
+    """The supervisor's PID (env, set by the supervisor when it
+    spawns the engine child), or None when this process was not
+    spawned by a supervisor."""
+    try:
+        pid = int(os.environ.get(_SUPERVISOR_PID_ENV) or 0)
+    except (TypeError, ValueError):
+        return None
+    return pid or None
+
+
 def _is_engine_process(proc: EngineProcess) -> bool:
     return ENGINE_SCRIPT in (proc.command_line or "")
 
@@ -496,7 +517,13 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
                 "note": f"sole-poller check unavailable: {err} — "
                         "another engine process may still be polling"}
     now = datetime.now(timezone.utc)
-    engines = [p for p in procs if _is_engine_process(p)]
+    # The supervisor (same script, never polls) is not an engine
+    # process: it is never listed, yielded to, or killed — a child
+    # killing its own supervisor would orphan itself and kill the
+    # restart loop (2026-12-05).
+    _sup_pid = _supervisor_pid()
+    engines = [p for p in procs
+               if _is_engine_process(p) and p.pid != _sup_pid]
     others = [p for p in engines if p.pid != own_pid]
     own = [p for p in engines if p.pid == own_pid]
     if own and own[0].created is not None:
