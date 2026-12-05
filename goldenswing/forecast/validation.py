@@ -829,8 +829,17 @@ def _head_to_head(cells: dict[str, dict]) -> dict[str, Any]:
 
 
 def validate(records: list[dict], *,
-             malformed: int = 0) -> dict[str, Any]:
-    """The full battery over a journal's records."""
+             malformed: int = 0,
+             journal_records: int | None = None) -> dict[str, Any]:
+    """The full battery over a journal's records.
+
+    ``journal_records`` is the honest whole-journal size when the
+    caller streamed and filtered (the battery only scores forecast
+    + reconciliation records — see the runner): it rides on the
+    result instead of ``len(records)`` so the status surface keeps
+    reporting the real journal size.  Defaults to ``len(records)``
+    when the caller really did pass the whole journal.
+    """
     rows, coverage = build_scored_rows(records)
     segments, boundary = _split_segments(rows)
     edges = _vol_edges(segments["eval"])
@@ -865,7 +874,8 @@ def validate(records: list[dict], *,
                       for v in verdicts)
                else "insufficient_data")
     return {
-        "journal_records": len(records),
+        "journal_records": (journal_records if journal_records is not None
+                            else len(records)),
         "malformed_lines": malformed,
         "coverage": coverage,
         "holdout_boundary": boundary,

@@ -773,6 +773,11 @@ class TickPump:
                     except Exception:  # noqa: BLE001 - reporting
                         _log.debug("tick-error report failed",
                                    exc_info=True)
+                # A terminal that errors on every read must not
+                # starve the idle hook: command polling lives in
+                # on_idle, so a raising feed used to silence the
+                # poller while the pump looked alive.
+                self._idle(on_idle)
                 time.sleep(self.interval)
                 continue
             if tick is None:

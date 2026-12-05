@@ -57,6 +57,7 @@ import os
 import math
 import secrets
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -1909,6 +1910,40 @@ class MT5Runner:
         self._tg_synced = False
         self._last_poll = 0.0
         self._command_router = None
+        # Command-poller thread (lane-gs-silence-r2): the poller
+        # runs on its own thread from the ping onward — warmup takes
+        # minutes on this box, and a tap during warmup used to wait
+        # unanswered, then get eaten by the first-poll drain. The
+        # thread claims ownership, then polls + dispatches; the
+        # pump's own poll calls are the backup, serialized against
+        # it by the poll lock (non-blocking: the loser skips).
+        # Process start as an INT second: Telegram dates are
+        # second-precision ints, and comparing one against a float
+        # start misjudges a tap from the startup second itself as
+        # stale (int(now) < float(now)). A tap is fresh when its
+        # date-second is the start second or later; only an older
+        # second is pre-ownership backlog.
+        self._tg_process_started_ts = int(time.time())
+        self._tg_poll_lock = threading.Lock()
+        self._tg_claim_lock = threading.Lock()
+        self._tg_claim_done = threading.Event()
+        self._tg_claim_pending = False
+        self._tg_poller_thread = None
+        self._tg_watchdog_thread = None
+        # Warmup watchdog: the main thread records a heartbeat
+        # (step name + start) per warmup pass; the poller thread
+        # pages the owner if a step overstays its bound.
+        self._tg_warmup_step: str | None = None
+        self._tg_warmup_step_since: float | None = None
+        self._tg_warmup_step_paged = False
+        self._tg_warmup_watchdog_s = 300.0
+        # Claim watchdog: the startup claim can be slow (process
+        # enumeration on a loaded box); the pump's on_idle is the
+        # checker — it runs every spin even while the claim is
+        # pending.
+        self._tg_claim_started_ts: float | None = None
+        self._tg_claim_paged = False
+        self._tg_claim_watchdog_s = 300.0
         # Telegram command-poll health (lane-gs-pollfix): a dead
         # poller used to look exactly like "no new commands" — a
         # 409 Conflict from a second getUpdates consumer and any
@@ -5190,15 +5225,35 @@ class MT5Runner:
         it.  Triggered by a completed retrain on the calibration
         cycle; synchronous there — the read + scoring are
         bounded by the forecast records, and the cadence is a
-        retrain, not a tick.  Never raises into the loop."""
+        retrain, not a tick.  Never raises into the loop.
+
+        The read STREAMS (``iter_records``) and keeps only the
+        forecast + reconciliation records the battery scores —
+        the whole journal is never held in memory.  This is the
+        2026-12-05 death fix: the old ``records_with_health()``
+        load ran synchronously on the main thread after a retrain
+        and, on the 2GB box at ~98% memory, the whole-journal
+        spike raised MemoryError; the FAILED send then could not
+        allocate either, so the process died with the ping as its
+        last word.  The honest whole-journal size still rides on
+        the result (``journal_records``), counted while streaming.
+        """
         try:
             if not getattr(
                     self.cfg, "forecast_battery_enabled", True):
                 return
             from ..forecast.validation import (
                 battery_summary, validate)
-            records, bad = self.journal.records_with_health()
-            result = validate(records, malformed=bad)
+            records = []
+            total = 0
+            for rec in self.journal.iter_records():
+                total += 1
+                if rec.get("type") in (
+                        "forecast", "forecast_reconciliation"):
+                    records.append(rec)
+            bad = self.journal.last_read_bad_lines
+            result = validate(records, malformed=bad,
+                              journal_records=total)
             import datetime as _dt
 
             generated = _dt.datetime.now(
@@ -6426,6 +6481,22 @@ class MT5Runner:
         """Run the tick pump until stopped / capped.  Returns stats."""
         feed = self.feed or MT5Feed()
         executor = self.executor or MT5Executor()
+        # A run starts unstopped: the previous run's finally sets
+        # _stopped, and the restart loop reuses this runner object
+        # — without the reset the restarted run's first tick raises
+        # StopIteration at once and the engine exits after one
+        # restart (2026-12-05 death fix).
+        self._stopped = False
+        # Created up here (not after the first try): the
+        # command-poller thread starts after the ping and needs the
+        # same stats the pump threads through to Confirm taps.
+        stats: dict = {"ticks": 0, "bars": 0, "signals": 0,
+                       "executed": 0, "gated": 0,
+                       "hierarchy_blocked": 0, "tick_actions": 0,
+                       "reconciled_closed": 0, "triggers": 0,
+                       "invalidated": 0, "pending": 0,
+                       "pending_filled": 0, "pending_cancelled": 0,
+                       "qm_d1_signals": 0, "qm_m5_signals": 0}
         # Pin the terminal for both halves: the feed's cfg wins,
         # else the runner cfg (CLI --terminal-path / env), else the
         # feed's own MT5_TERMINAL_PATH fallback inside connect().
@@ -6435,6 +6506,21 @@ class MT5Runner:
         self._send_startup_progress(
             "MT5 engine starting…\n"
             f"symbol: {self.cfg.symbol}")
+        # A restart names its cause, and a death the restart loop
+        # did not cover (a manual restart after a crash) is
+        # reported from its marker — one line either way, never
+        # both, and never silent (2026-12-05 death fix).
+        _last_death = getattr(self, "_last_death", None)
+        if _last_death:
+            self._last_death = None
+            self._send_startup_progress(
+                f"MT5 engine restarted after: {_last_death}")
+            try:
+                self._death_marker_path().unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001 - marker is best-effort
+                _log.debug("death-marker clear failed", exc_info=True)
+        else:
+            self._report_previous_death()
         _tg_warnings = _telegram_startup_warnings(self.senders)
         if _tg_warnings:
             # LOUD, not journal-only: with no sender configured (or
@@ -6648,18 +6734,31 @@ class MT5Runner:
                 "ticks (market closed => no new ticks, polling still "
                 "runs)",
                 flush=True)
+            # Command poller on its own thread, from the ping
+            # onward: warmup takes minutes, and a tap during
+            # warmup used to wait unanswered (then get eaten by
+            # the drain). The thread claims + polls while the main
+            # thread warms up; if it cannot start, the pre-pump
+            # claim below runs synchronously (old path).
+            self._start_command_poller(stats)
+            # Watchdog thread, from the ping onward: it checks BOTH
+            # watchdogs every second, independent of the pump and
+            # the poller. The poller thread cannot check the claim
+            # watchdog while IT is stuck inside the claim, and the
+            # pump (whose on_idle is the other checker) does not
+            # exist until warmup finishes — so a claim stuck during
+            # warmup used to page nobody until the pump started,
+            # minutes later. This thread closes that hole.
+            self._start_watchdog_thread()
         except Exception as _startup_exc:
             self._send_startup_progress(
                 f"MT5 engine FAILED to start: {_startup_exc}")
+            # The marker is the OOM-robust death report: if the
+            # send above could not allocate, the next start still
+            # names this death (2026-12-05 death fix).
+            self._write_death_marker(_startup_exc)
             raise
 
-        stats: dict = {"ticks": 0, "bars": 0, "signals": 0,
-                       "executed": 0, "gated": 0,
-                       "hierarchy_blocked": 0, "tick_actions": 0,
-                       "reconciled_closed": 0, "triggers": 0,
-                       "invalidated": 0, "pending": 0,
-                       "pending_filled": 0, "pending_cancelled": 0,
-                       "qm_d1_signals": 0, "qm_m5_signals": 0}
         # The try below covers the post-ping warmup evaluations
         # AND the claim + pump. A raise anywhere in this stretch
         # used to propagate out of run() to main() — which has no
@@ -6680,56 +6779,82 @@ class MT5Runner:
             # order path, never a refusal (survey 4.3 + remainder),
             # so a stamped candidate proceeds to the executor and
             # the real checks decide.
-            self._run_qm_d1(self._stack.frames.get("D1"), stats,
-                            source="warmup_scan")
+            # Warmup evaluations: ten passes, each loud at start
+            # (console) and finish (chat, with its elapsed time) —
+            # a slow start used to look identical to a dead engine.
+            self._send_startup_progress(
+                "MT5 engine: warmup evaluations starting…")
+            self._warmup_step("qm_d1", self._run_qm_d1,
+                              self._stack.frames.get("D1"), stats,
+                              source="warmup_scan")
             # M5 QM (funnel §2 native route): same shape — evaluate
             # the M5 frame once at warm start (also feeds the
             # _qm_touch annotation state); later touches on their
             # M5 close by _refresh_bars.
-            self._run_qm_m5(self._stack.frames.get("M5"), stats,
-                            source="warmup_scan")
+            self._warmup_step("qm_m5", self._run_qm_m5,
+                              self._stack.frames.get("M5"), stats,
+                              source="warmup_scan")
             # Phase 2 (P0-3): the scheduled roster evaluations run
             # once at warm start too — every playbook's evaluation
             # (or its honest not_eligible reason) is on record from
             # the run's first minutes, not only after its clock or
             # the trigger happens to fire.
-            self._run_roster_close_evals(stats, source="warmup_scan")
-            self._run_range_family("h4_generation", stats,
-                                   source="warmup_scan")
-            self._run_range_family("h1_refinement", stats,
-                                   source="warmup_scan")
+            self._warmup_step("roster_close",
+                              self._run_roster_close_evals, stats,
+                              source="warmup_scan")
+            self._warmup_step("range_h4_generation",
+                              self._run_range_family, "h4_generation",
+                              stats, source="warmup_scan")
+            self._warmup_step("range_h1_refinement",
+                              self._run_range_family, "h1_refinement",
+                              stats, source="warmup_scan")
             # Pass 7a: the volatility-expansion family's warmup
             # pass — every formation clock once, observation only.
-            self._run_vol_expansion_family(
-                FORMATION_TFS_VOL, stats, source="warmup_scan")
+            self._warmup_step("vol_expansion",
+                              self._run_vol_expansion_family,
+                              FORMATION_TFS_VOL, stats,
+                              source="warmup_scan")
             # Pass 7b: the trend / momentum family's warmup
             # pass — every formation clock once (its scans run
             # on the trigger clocks), observation only.
-            self._run_trend_momentum_family(
-                FORMATION_TFS_TREND, stats, source="warmup_scan")
+            self._warmup_step("trend_momentum",
+                              self._run_trend_momentum_family,
+                              FORMATION_TFS_TREND, stats,
+                              source="warmup_scan")
             # Pass 7c: the auction / value family's warmup
             # pass — its formation clock once (its scans run
             # on the M15 trigger clock), observation only.
-            self._run_auction_value_family(
-                FORMATION_TFS_AUCTION, stats, source="warmup_scan")
+            self._warmup_step("auction_value",
+                              self._run_auction_value_family,
+                              FORMATION_TFS_AUCTION, stats,
+                              source="warmup_scan")
             # Pass 7d: the mean reversion family's warmup
             # pass — its trigger clocks once (its scans run
             # on the M15 / M5 trigger clocks), observation
             # only.
-            self._run_mean_reversion_family(
-                TRIGGER_TFS_REVERSION, stats, source="warmup_scan")
+            self._warmup_step("mean_reversion",
+                              self._run_mean_reversion_family,
+                              TRIGGER_TFS_REVERSION, stats,
+                              source="warmup_scan")
             # Pass 7e: the session / opening range family's
             # warmup pass — its formation clock once (its scans
             # run on the M15 trigger clock), observation only.
-            self._run_session_range_family(
-                FORMATION_TFS_SESSION, stats, source="warmup_scan")
+            self._warmup_step("session_range",
+                              self._run_session_range_family,
+                              FORMATION_TFS_SESSION, stats,
+                              source="warmup_scan")
             pump = TickPump(feed, interval=self.cfg.tick_interval)
-            # Sole getUpdates owner (lane-gs-race-selfheal): claim
-            # AFTER warm start, BEFORE the pump — if this startup
-            # fails above, the older engine is untouched and still
-            # managing; once claimed, the newest code is the one
-            # poller.  Never raises (see the method).
-            self._claim_getupdates_ownership()
+            # Sole getUpdates owner: the command-poller thread
+            # (started after the ping) already claimed — the claim
+            # is its job, not the main thread's, so a slow claim
+            # can never stall the pump. Only when the thread failed
+            # to start or died does the main thread claim
+            # synchronously here (the old path). Never raises (see
+            # the method); the pump's polls stay gated until the
+            # claim lands.
+            _poller = getattr(self, "_tg_poller_thread", None)
+            if _poller is None or not _poller.is_alive():
+                self._claim_once_guarded()
             # on_idle: command polling MUST NOT depend on new ticks.
             # With the market closed the terminal returns the same
             # stale tick forever, TickPump dedupes it, and _on_tick
@@ -6767,13 +6892,60 @@ class MT5Runner:
                 self._send_startup_progress(
                     f"MT5 engine FAILED to start: "
                     f"{type(exc).__name__}: {exc}")
+            # The marker is the OOM-robust death report (see the
+            # startup except): under OOM the send above cannot
+            # allocate, so the next start names this death.
+            self._write_death_marker(exc)
+            raise
+        except BaseException as exc:  # report, then die
+            # KeyboardInterrupt / SystemExit used to bypass the
+            # except above entirely — the process died with NO
+            # message at all.  Report it, then re-raise: a
+            # deliberate stop still stops the engine, but never
+            # silently (2026-12-05 death fix).
+            try:
+                self._send_alert(
+                    "⚠️ MT5 engine stopped unexpectedly: "
+                    f"{type(exc).__name__}: {exc}")
+                self.journal.log_note(
+                    "mt5: pump exited unexpectedly: "
+                    f"{type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001 - alert is best-effort
+                _log.debug("unexpected-exit alert failed",
+                           exc_info=True)
+            self._write_death_marker(exc)
             raise
         finally:
-            # Engine stop: cancel every pending order.  A resting
+            # Engine stop: the poller + watchdog threads exit on
+            # this flag — set it FIRST, before the cancel/journal
+            # work below, so a stopped engine stops polling
+            # immediately. Without it the threads looped forever
+            # after run() returned (only stop() set the flag), and
+            # a leaked poller kept polling — and reclaiming — into
+            # whatever ran next in the same process (2026-12-05:
+            # a leaked poller from an earlier battery test invoked
+            # the next test's patched claim and tripped its
+            # claim-started event before that test's own engine
+            # had even pinged).
+            self._stopped = True
+            # Cancel every pending order.  A resting
             # limit/stop left on the broker would fill later with no
             # management — a stale pending is never left behind.
+            # Best-effort: a cancel failure (MT5 API down at stop
+            # time) used to raise out of this finally and kill a
+            # CLEAN exit with no message at all (2026-12-05 death
+            # fix) — the failure is journaled, the stop proceeds.
             for ticket in list(self._pending_orders):
-                self._cancel_pending(ticket, "engine_stop", stats)
+                try:
+                    self._cancel_pending(ticket, "engine_stop", stats)
+                except Exception as exc:  # noqa: BLE001 - best-effort
+                    try:
+                        self.journal.log_note(
+                            "mt5: cancel on stop failed for "
+                            f"ticket {ticket}: {exc}")
+                    except Exception:  # noqa: BLE001 - best-effort
+                        _log.debug("stop-cancel note failed",
+                                   exc_info=True)
             self._det_journal("runner_stopped", dict(stats))
             self.journal.log_note(
                 f"mt5 runner: stopped: {stats['ticks']} ticks, "
@@ -10081,14 +10253,20 @@ class MT5Runner:
     def _position_state_trustworthy(self) -> tuple[bool, str]:
         """Is the POSITION state (not the regime state) readable?
 
-        Journal: every line must parse (``records_with_health()``
-        counts the lines a tolerant read has to skip — any damage
-        means the position state built on it is not trusted).
+        Journal: every line must parse (a streaming read counts
+        the lines a tolerant read has to skip — any damage means
+        the position state built on it is not trusted).  The read
+        STREAMS (``iter_records``): the whole journal is never
+        held in memory — the same 2026-12-05 death fix as the
+        forecast battery (a whole-journal load on the 2GB box
+        spikes MemoryError on the main thread).
         MT5: ``executor.positions()`` must return.  Called only on
         the corrupt-regime path.
         """
         try:
-            _records, bad_lines = self.journal.records_with_health()
+            for _rec in self.journal.iter_records():
+                pass
+            bad_lines = self.journal.last_read_bad_lines
         except Exception as exc:
             return False, f"journal corrupt: {exc}"
         if bad_lines:
@@ -23812,6 +23990,46 @@ class MT5Runner:
             self._note_tg_failure(
                 f"startup progress send failed: {exc}")
 
+    def _death_marker_path(self) -> Path:
+        """The death-marker file: next to the journal, so a test
+        journal in tmp gets a test marker, never a repo write."""
+        return Path(self.cfg.journal_path).with_name("mt5_DEATH")
+
+    def _write_death_marker(self, exc: BaseException) -> None:
+        """Record a death durably, with almost no allocation — a
+        file write is the one report that can still land under
+        OOM, where the Telegram send itself cannot allocate.  The
+        next start reports it in chat (see
+        ``_report_previous_death``).  Never raises."""
+        try:
+            import time as _time
+            stamp = _time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+            self._death_marker_path().write_text(
+                f"{stamp} {type(exc).__name__}: {exc}\n",
+                encoding="utf-8")
+        except Exception:  # noqa: BLE001 - marker is best-effort
+            _log.debug("death-marker write failed", exc_info=True)
+
+    def _report_previous_death(self) -> None:
+        """On start: if the previous run died and left a marker,
+        report it in chat (one line) and clear it.  A loop-restart
+        already names its death via ``_last_death`` — there the
+        marker is dropped silently instead, so one death is never
+        reported twice.  Never raises."""
+        marker = self._death_marker_path()
+        try:
+            if not marker.exists():
+                return
+            text = marker.read_text(
+                encoding="utf-8", errors="replace").strip()
+            marker.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 - marker is best-effort
+            return
+        if text:
+            self._send_startup_progress(
+                f"MT5 engine: previous run died — {text}")
+
     def _send_startup_ping(self, acct: dict) -> None:
         """One Telegram 'engine started' ping per process start.
 
@@ -24788,6 +25006,33 @@ class MT5Runner:
                 "restart the loop")
 
 
+    def _claim_once_guarded(self) -> None:
+        """Run the startup claim exactly once, serialized.
+
+        The poller thread claims first; a second caller (the
+        pre-pump fallback) sees the done-event and returns instead
+        of re-enumerating. The heartbeat lets the claim watchdog
+        page if the claim itself overstays its bound. Never raises
+        out of the inner claim (see the method); a raise here
+        would still release the lock via finally.
+        """
+        self._tg_claim_lock.acquire()
+        try:
+            if self._tg_claim_done.is_set():
+                return
+            self._tg_claim_started_ts = time.monotonic()
+            self._tg_claim_paged = False
+            try:
+                self._claim_getupdates_ownership()
+            finally:
+                self._tg_claim_started_ts = None
+                self._tg_claim_done.set()
+            # The startup claim IS the last re-claim: a re-claim
+            # right after it would just repeat the enumeration.
+            self._tg_last_reclaim_ts = time.time()
+        finally:
+            self._tg_claim_lock.release()
+
     def _claim_getupdates_ownership(self) -> None:
         """Startup: exactly one engine polls the bot token.
 
@@ -24921,6 +25166,215 @@ class MT5Runner:
         if outcome.get("yield_to"):
             self._yield_getupdates_to(outcome["yield_to"])
 
+    def _start_command_poller(self, stats: dict | None) -> None:
+        """Start the command-poller thread (after the ping, before
+        warmup). Silent no-op when polling is off or the thread
+        cannot start — the pump's own poll calls are the fallback,
+        and the pre-pump claim then runs synchronously (old path).
+        Never raises into startup.
+        """
+        if not getattr(self.cfg, "poll_commands", True):
+            return
+        if getattr(self, "_tg_poller_thread", None) is not None:
+            return
+        self._tg_claim_pending = True
+        try:
+            thread = threading.Thread(
+                target=self._poll_loop, args=(stats,),
+                name="mt5-command-poller", daemon=True)
+            self._tg_poller_thread = thread
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - fallback is pump
+            self._tg_poller_thread = None
+            self._tg_claim_pending = False
+            try:
+                self.journal.log_note(
+                    "mt5: command-poller thread failed to start: "
+                    f"{exc}")
+            except Exception:  # noqa: BLE001 - reporting never breaks
+                _log.debug("poller thread start note failed",
+                           exc_info=True)
+            print("MT5 startup: WARNING: command-poller thread "
+                  f"failed to start: {exc}", flush=True)
+
+    def _start_watchdog_thread(self) -> None:
+        """Start the watchdog thread (after the ping, before warmup).
+
+        One daemon thread, checking BOTH watchdogs every second
+        until the engine stops: a warmup step overstaying its bound,
+        and a startup claim overstaying its bound. It runs
+        independent of the pump and the poller — the poller thread
+        cannot check the claim watchdog while it is stuck inside
+        the claim, and the pump does not exist until warmup
+        finishes, so without this thread a claim stuck during
+        warmup paged nobody. Never raises into startup.
+        """
+        if getattr(self, "_tg_watchdog_thread", None) is not None:
+            return
+        try:
+            thread = threading.Thread(
+                target=self._watchdog_loop,
+                name="mt5-watchdog", daemon=True)
+            self._tg_watchdog_thread = thread
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - watchdogs are
+            # best-effort; the poller loop + on_idle still check.
+            _log.debug("watchdog thread failed to start: %s", exc)
+
+    def _watchdog_loop(self) -> None:
+        """Both watchdog checks, every second, until stopped."""
+        while not self._stopped:
+            try:
+                self._watchdog_check()
+            except Exception:  # noqa: BLE001 - watchdog never breaks
+                _log.debug("warmup watchdog check failed",
+                           exc_info=True)
+            try:
+                self._check_claim_watchdog()
+            except Exception:  # noqa: BLE001 - watchdog never breaks
+                _log.debug("claim watchdog check failed",
+                           exc_info=True)
+            time.sleep(1.0)
+
+    def _poll_loop(self, stats: dict | None) -> None:
+        """Command polling on its own thread, from the ping onward.
+
+        The claim runs here (not on the main thread): warmup takes
+        minutes on this box, and a tap during warmup used to wait
+        unanswered — then get eaten by the first-poll drain. The
+        thread claims, then polls every poll_interval_seconds
+        until the engine stops or yields; the pump's own poll calls
+        are the backup (serialized by the poll lock). The watchdog
+        check runs here too: this thread keeps looping even while
+        the main thread is stuck in a warmup pass. Never raises.
+        """
+        try:
+            self._claim_once_guarded()
+        except Exception:  # noqa: BLE001 - claim never raises; belt
+            _log.debug("poller claim failed", exc_info=True)
+        while not self._stopped:
+            if getattr(self, "_tg_yielded", False):
+                return
+            try:
+                self._poll_telegram_commands(stats)
+            except Exception:  # noqa: BLE001 - poller never breaks
+                _log.debug("poller loop poll failed", exc_info=True)
+            try:
+                self._watchdog_check()
+            except Exception:  # noqa: BLE001 - watchdog never breaks
+                _log.debug("warmup watchdog check failed",
+                           exc_info=True)
+            time.sleep(1.0)
+
+    def _watchdog_check(self) -> None:
+        """Page the owner if the main thread's warmup step overstays.
+
+        Runs on the poller thread (which keeps looping even while
+        the main thread is stuck in a warmup pass): a step running
+        longer than the bound is named in chat with its elapsed
+        time, once per step. Page, don't kill: commands keep
+        answering on this thread, and the owner decides on a
+        restart. Never raises.
+        """
+        step = getattr(self, "_tg_warmup_step", None)
+        since = getattr(self, "_tg_warmup_step_since", None)
+        if step is None or since is None:
+            return
+        if getattr(self, "_tg_warmup_step_paged", False):
+            return
+        try:
+            bound = float(getattr(self, "_tg_warmup_watchdog_s", 300.0))
+        except (TypeError, ValueError):
+            bound = 300.0
+        elapsed = time.monotonic() - since
+        if elapsed < bound:
+            return
+        self._tg_warmup_step_paged = True
+        msg = (f"⚠️ MT5 engine warmup stuck on {step} for "
+               f"{elapsed:.0f}s (over {bound:.0f}s) — the engine is "
+               "not trading yet; commands still answer. Restart "
+               "the engine if it does not finish.")
+        try:
+            self.journal.log_note(
+                f"mt5: warmup stuck on {step}: {elapsed:.0f}s")
+        except Exception:  # noqa: BLE001 - reporting never breaks
+            _log.debug("warmup watchdog journal note failed",
+                       exc_info=True)
+        print(f"MT5 startup: WARNING: {msg}", flush=True)
+        try:
+            self._send_alert(msg)
+        except Exception:  # noqa: BLE001 - page is best-effort
+            _log.debug("warmup watchdog page failed", exc_info=True)
+
+    def _check_claim_watchdog(self) -> None:
+        """Page the owner if the startup claim itself overstays.
+
+        Runs on the pump's on_idle path (every spin, even while
+        the claim is pending): the poller thread is blocked inside
+        the claim and cannot check itself. Once per claim. Never
+        raises.
+        """
+        if not getattr(self, "_tg_claim_pending", False):
+            return
+        if self._tg_claim_done.is_set():
+            return
+        started = getattr(self, "_tg_claim_started_ts", None)
+        if started is None or getattr(self, "_tg_claim_paged", False):
+            return
+        try:
+            bound = float(getattr(self, "_tg_claim_watchdog_s", 300.0))
+        except (TypeError, ValueError):
+            bound = 300.0
+        elapsed = time.monotonic() - started
+        if elapsed < bound:
+            return
+        self._tg_claim_paged = True
+        msg = (f"⚠️ MT5 engine sole-poller claim stuck for "
+               f"{elapsed:.0f}s (over {bound:.0f}s) — commands are "
+               "not being polled yet; the engine keeps trading and "
+               "will poll the moment the claim lands.")
+        try:
+            self.journal.log_note(
+                f"mt5: sole-poller claim stuck: {elapsed:.0f}s")
+        except Exception:  # noqa: BLE001 - reporting never breaks
+            _log.debug("claim watchdog journal note failed",
+                       exc_info=True)
+        print(f"MT5 startup: WARNING: {msg}", flush=True)
+        try:
+            self._send_alert(msg)
+        except Exception:  # noqa: BLE001 - page is best-effort
+            _log.debug("claim watchdog page failed", exc_info=True)
+
+    def _warmup_step(self, name: str, fn, *args, **kwargs):
+        """One warmup pass, loud at start (console) and finish (chat).
+
+        The main thread records a heartbeat (step name + start
+        time) before the pass; the poller thread pages the owner
+        if the step overstays its bound. One Telegram line per
+        pass on finish, with its elapsed time — the
+        starting/history/zones/playbooks pattern (one line per
+        stage on completion). Never raises into the caller: a
+        progress-send failure must not sink the pass.
+        """
+        self._tg_warmup_step = name
+        self._tg_warmup_step_since = time.monotonic()
+        self._tg_warmup_step_paged = False
+        print(f"MT5 startup: warmup {name}…", flush=True)
+        t0 = time.monotonic()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            elapsed = time.monotonic() - t0
+            self._tg_warmup_step = None
+            self._tg_warmup_step_since = None
+            try:
+                self._send_startup_progress(
+                    f"MT5 engine: warmup {name} done in "
+                    f"{elapsed:.0f}s")
+            except Exception:  # noqa: BLE001 - progress never breaks
+                _log.debug("warmup progress send failed",
+                           exc_info=True)
+
     def _resolve_command_line(self, upd: dict, router) -> str | None:
         """The typed command line for one update, as the router
         resolves it (reply-keyboard alias -> slash command, ``@bot``
@@ -24949,6 +25403,29 @@ class MT5Runner:
         (2026-12-04 live defect). The failure is journaled here and
         the next tick polls again.
         """
+        # Claim watchdog first: the pump's on_idle is the checker
+        # (it runs every spin even while the claim is pending).
+        try:
+            self._check_claim_watchdog()
+        except Exception:  # noqa: BLE001 - watchdog never breaks poll
+            _log.debug("claim watchdog check failed", exc_info=True)
+        # Claim gate: while the poller thread's startup claim is
+        # still running, the pump must not poll alongside the older
+        # engine the claim has not killed yet. The thread polls the
+        # moment its claim lands. Direct-call tests (no thread) are
+        # unaffected: pending is False until _start_command_poller.
+        _claim_done = getattr(self, "_tg_claim_done", None)
+        if getattr(self, "_tg_claim_pending", False) \
+                and _claim_done is not None \
+                and not _claim_done.is_set():
+            return
+        # Poll lock: the thread and the pump are the two pollers in
+        # this process — at most one getUpdates call + dispatch runs
+        # at a time (same offset). Non-blocking: the loser skips
+        # (the holder polls), so a poll never stalls tick delivery.
+        _lock = getattr(self, "_tg_poll_lock", None)
+        if _lock is not None and not _lock.acquire(blocking=False):
+            return
         try:
             # Periodic re-claim (lane-gs-poll-thief): a newer poller
             # may appear after startup, and the dry-poll alarm
@@ -24965,6 +25442,34 @@ class MT5Runner:
             except Exception:  # noqa: BLE001 - reporting never breaks
                 _log.debug("command-poll journal note failed",
                            exc_info=True)
+        finally:
+            if _lock is not None:
+                _lock.release()
+
+    def _tg_update_is_stale(self, upd: dict) -> bool:
+        """True when one getUpdates entry predates this process.
+
+        The entry's date is the message's (or the callback query's
+        message's) Unix time; a missing/unparseable date is stale
+        — the old drain dropped everything, and the existing pins
+        carry dateless updates. A tap sent after this engine
+        started is fresh: a live command, not pre-ownership
+        backlog.
+        """
+        date = None
+        msg = upd.get("message") or {}
+        date = msg.get("date")
+        if date is None:
+            cb = upd.get("callback_query") or {}
+            date = (cb.get("message") or {}).get("date")
+        try:
+            ts = float(date) if date is not None else None
+        except (TypeError, ValueError):
+            ts = None
+        if ts is None:
+            return True
+        started = getattr(self, "_tg_process_started_ts", 0.0) or 0.0
+        return ts < started
 
     def _poll_telegram_commands_inner(
             self, stats: dict | None = None) -> None:
@@ -25025,17 +25530,24 @@ class MT5Runner:
         self._count_poll(len(updates))
         self._report_first_poll(len(updates))
         if not self._tg_synced:
-            # Drain the backlog: advance past everything seen so far
-            # WITHOUT answering (they predate this engine's ownership).
-            # Journaled, not silent: a tap made during the restart
-            # window lands in this drain, and the owner deserves a
-            # trace of why it went unanswered.
-            for upd in updates:
+            # Drain ONLY the pre-ownership backlog: updates that
+            # predate this process (or carry no date — the old
+            # drain dropped everything, and the existing pins carry
+            # dateless updates). A tap sent after this engine
+            # started is a live command, not stale history: it is
+            # answered below instead of eaten (2026-12-05: a Status
+            # tap sent during the restart window was drained, and
+            # the owner heard silence).
+            stale = [u for u in updates
+                     if self._tg_update_is_stale(u)]
+            fresh = [u for u in updates
+                     if not self._tg_update_is_stale(u)]
+            for upd in stale:
                 self._tg_offset = int(upd["update_id"]) + 1
-            if updates:
+            if stale:
                 self.journal.log_note(
                     "mt5: telegram sync: drained "
-                    f"{len(updates)} stale update(s) without "
+                    f"{len(stale)} stale update(s) without "
                     "answering (pre-ownership backlog)")
             # NOTE: no trailing getUpdates "confirm" call here (and
             # none after dispatch below, either): getUpdates is
@@ -25046,7 +25558,9 @@ class MT5Runner:
             # silently eaten — no reply, no journal, no trace
             # (2026-12-04: delivered commands, zero replies).
             self._tg_synced = True
-            return
+            updates = fresh
+            if not updates:
+                return
         router = self._get_command_router()
         ctx = self._command_context()
         for upd in updates:

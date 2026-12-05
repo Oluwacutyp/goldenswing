@@ -168,6 +168,46 @@ def _telegram_outbox_text() -> str:
         "repo-root .env) and restart.")
 
 
+def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
+                      max_restarts=None):
+    """Run the engine until it stops cleanly, restarting it after
+    any crash (2026-12-05 death fix: the engine must not die and
+    STAY dead — a Python-exception death restarts the engine by
+    itself, with a growing backoff).
+
+    The death is named for the next run's startup ping
+    (``runner._last_death``) and journaled, so the owner hears the
+    cause in chat when the engine comes back.  A deliberate stop
+    (KeyboardInterrupt / SystemExit — BaseException, not Exception)
+    is NOT restarted: the owner stopping the engine stays stopped.
+    ``max_restarts`` bounds the loop (test hook; None = unbounded
+    in production).  Returns the clean-stop stats.
+    """
+    import time as _time
+    if sleep_fn is None:
+        sleep_fn = _time.sleep
+    backoff = 5.0
+    restarts = 0
+    while True:
+        try:
+            return runner.run(max_ticks=max_ticks)
+        except Exception as exc:  # restart, not swallow
+            death = f"{type(exc).__name__}: {exc}"
+            print(f"MT5 engine died: {death} — restarting in "
+                  f"{backoff:.0f}s", flush=True)
+            try:
+                runner.journal.log_note(
+                    f"mt5: engine died, restarting: {death}")
+            except Exception:  # noqa: BLE001, S110 - best-effort
+                pass
+            runner._last_death = death
+            restarts += 1
+            if max_restarts is not None and restarts > max_restarts:
+                raise
+            sleep_fn(backoff)
+            backoff = min(backoff * 2, 60.0)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--symbol", default=None,
@@ -251,7 +291,10 @@ def main(argv: list[str] | None = None) -> int:
         # never claim "configured" while staying mute.
         print(_telegram_outbox_text(), flush=True)
     runner = MT5Runner(cfg, feed=MT5Feed(feed_cfg), senders=senders)
-    stats = runner.run(max_ticks=args.max_ticks)
+    # The restart loop (2026-12-05 death fix): a crashed engine
+    # comes back by itself instead of staying dead until the owner
+    # notices and restarts it by hand.
+    stats = _run_with_restart(runner, args.max_ticks)
     print(f"MT5 engine stopped: {stats}")
     return 0
 
