@@ -30,10 +30,16 @@ OWNER = "12345"
 STRANGER = "99999"
 
 
-def _update(text: str, chat_id: str = OWNER, update_id: int = 1) -> dict:
+def _update(text: str, chat_id: str = OWNER, update_id: int = 1,
+            from_id: int = 12345) -> dict:
+    # Real Telegram updates always carry message.from.id; the sender
+    # is what the sender-keyed gate checks (derived from the chat id
+    # when no owner user id is set), so the harness must carry one —
+    # a senderless update through the runner is denied, not answered.
     return {"update_id": update_id,
             "message": {"message_id": 1,
                         "chat": {"id": chat_id, "type": "private"},
+                        "from": {"id": from_id},
                         "text": text}}
 
 
@@ -450,8 +456,12 @@ def test_dispatch_command_answers_owner(tmp_path, monkeypatch):
 
 
 def test_dispatch_command_ignores_stranger(tmp_path, monkeypatch):
+    # The stranger is the SENDER now, not the chat: with the gate
+    # sender-keyed, the owner sending from another chat is admitted,
+    # so the ignored tap must come from a stranger's user id.
     runner, sender = _runner_with_sender(tmp_path, monkeypatch)
-    runner._dispatch_command(_update("/db", chat_id=STRANGER))
+    runner._dispatch_command(_update("/db", chat_id=STRANGER,
+                                     from_id=99999))
     assert sender.texts == [] and sender.documents == []
 
 

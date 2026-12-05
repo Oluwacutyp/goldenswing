@@ -26,10 +26,15 @@ from goldenswing.execution.mt5_commands import mt5_router
 OWNER = "12345"
 
 
-def _update(text: str, chat_id: str = OWNER) -> dict:
+def _update(text: str, chat_id: str = OWNER, from_id: int = 12345) -> dict:
+    # Real Telegram updates always carry message.from.id; the sender
+    # is what the sender-keyed gate checks (derived from the chat id
+    # when no owner user id is set), so the harness must carry one —
+    # a senderless update through the runner is denied, not answered.
     return {"update_id": 1,
             "message": {"message_id": 1,
                         "chat": {"id": chat_id, "type": "private"},
+                        "from": {"id": from_id},
                         "text": text}}
 
 

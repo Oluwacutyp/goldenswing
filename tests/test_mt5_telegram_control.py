@@ -760,6 +760,163 @@ def test_gated_out_command_journals_chat_sender_text(tmp_path):
     assert len(denied) == 1
 
 
+# ------------------------------------------- owner user derived from owner chat
+# The startup line kept printing "owner user unset" while an owner chat
+# was already configured — and the owner chat IS him (a positive id is
+# a 1:1 DM chat with his own account). The gate must derive the owner
+# user from the owner chat when no GS_TELEGRAM_OWNER_ID is set, so his
+# taps in the alert-bot group chat stop being dropped. A negative
+# (group) chat id must NOT derive. (Owner order 2026-12-04.)
+
+def _poll_with_chat_only(runner, api, chat_env=OWNER):
+    # Like _poll_with_owner_id but with NO owner user id set: the
+    # router must derive it from the chat id (or derive nothing).
+    import os
+    old_chat = os.environ.get("GS_TELEGRAM_CHAT_ID")
+    old_owner = os.environ.get("GS_TELEGRAM_OWNER_ID")
+    os.environ["GS_TELEGRAM_CHAT_ID"] = chat_env
+    os.environ.pop("GS_TELEGRAM_OWNER_ID", None)
+    try:
+        runner._command_router = None  # router reads env at build
+        runner.senders = [FakeSender()]
+        runner._tg_api = api
+        runner._tg_synced = True
+        runner._tg_offset = 0
+        runner._last_poll = 0.0
+        runner._poll_telegram_commands()
+    finally:
+        if old_chat is None:
+            os.environ.pop("GS_TELEGRAM_CHAT_ID", None)
+        else:
+            os.environ["GS_TELEGRAM_CHAT_ID"] = old_chat
+        if old_owner is None:
+            os.environ.pop("GS_TELEGRAM_OWNER_ID", None)
+        else:
+            os.environ["GS_TELEGRAM_OWNER_ID"] = old_owner
+
+
+def test_effective_owner_gate():
+    # Deferred import: the helper does not exist on base, and the
+    # failing-first run must fail these tests, not the whole file.
+    from goldenswing.alerts.commands import effective_owner_gate
+    # Explicit user id wins, never derived.
+    assert effective_owner_gate("12345", "99999") == (
+        "12345", "99999", "explicit")
+    # Positive chat id (a DM with the owner) derives the user id.
+    assert effective_owner_gate("12345", None) == (
+        "12345", "12345", "derived")
+    assert effective_owner_gate(12345, "") == ("12345", "12345", "derived")
+    # Negative chat id is a group: nothing derives, stays chat-only.
+    assert effective_owner_gate("-1004381594376", None) == (
+        "-1004381594376", None, "group")
+    # Nothing configured: unset, never a guess.
+    assert effective_owner_gate(None, None) == (None, None, "unset")
+    assert effective_owner_gate("", None) == ("", None, "unset")
+    # Unparseable chat id: unset, never a guess.
+    assert effective_owner_gate("abc", None) == ("abc", None, "unset")
+    assert effective_owner_gate("0", None) == ("0", None, "unset")
+
+
+def test_owner_tap_in_group_answers_with_derived_user_id(tmp_path):
+    # Message path: chat id is his user id, no owner user id set —
+    # on base this tap is dropped (chat-only gate cannot match the
+    # group); fixed, the derived user id admits it.
+    runner = _runner(tmp_path)
+    api = FakeApi([_update_from("\U0001f4ca Status", ALERT_CHAT,
+                                OWNER_INT)])
+    _poll_with_chat_only(runner, api, chat_env=OWNER)
+    texts = runner.senders[0].texts
+    assert any("MT5 ENGINE STATUS" in t for t in texts)
+    assert not any("command refused" in t for t in texts)
+
+
+def test_owner_callback_tap_in_group_acts_with_derived_user_id(tmp_path):
+    # Callback path: same env, a Refresh tap on a message in the
+    # group chat — on base the chat half of the callback gate refuses
+    # it (the message is not in the owner chat); fixed, the derived
+    # user id is enough and the refresh is delivered.
+    runner = _runner(tmp_path)
+    api = FakeApi([_callback("mt5:refresh", chat_id=int(ALERT_CHAT),
+                             from_id=OWNER_INT)])
+    _poll_with_chat_only(runner, api, chat_env=OWNER)
+    assert runner.senders[0].texts
+    assert any(m == "answerCallbackQuery" for m, _ in api.calls)
+
+
+def test_group_chat_id_derives_nothing_gate_stays_chat_only(tmp_path):
+    # Negative chat id: the helper derives nothing and the router
+    # keeps owner_user_id None, so the gate stays chat-only — a
+    # command IN the group chat still answers, a stranger elsewhere
+    # still does not.
+    from goldenswing.alerts.commands import effective_owner_gate
+    assert effective_owner_gate(ALERT_CHAT, None) == (
+        ALERT_CHAT, None, "group")
+    runner = _runner(tmp_path)
+    api = FakeApi([_update_from("/status", ALERT_CHAT, 99999)])
+    _poll_with_chat_only(runner, api, chat_env=ALERT_CHAT)
+    assert runner._get_command_router().owner_user_id is None
+    assert any("MT5 ENGINE STATUS" in t
+               for t in runner.senders[0].texts)
+
+
+def test_denied_notice_names_effective_gate_never_unset_when_derived(
+        tmp_path):
+    # A stranger's tap with a derived gate: the owner-channel notice
+    # must name the effective ids — on base it prints
+    # "owner user unset" even though the chat id already names him.
+    runner = _runner(tmp_path)
+    api = FakeApi([_update_from("/status", ALERT_CHAT, 99999)])
+    _poll_with_chat_only(runner, api, chat_env=OWNER)
+    assert len(runner.senders[0].texts) == 1
+    notice = runner.senders[0].texts[0]
+    assert "99999" in notice
+    assert OWNER in notice
+    assert "unset" not in notice
+
+
+def test_set_but_wrong_owner_id_still_fails_closed(tmp_path):
+    # a66523c7 behaviour preserved: an explicit but WRONG owner user
+    # id fails closed with the notice naming the configured (wrong)
+    # id — derivation never overrides an explicit value.
+    runner = _runner(tmp_path)
+    api = FakeApi([_update_from("/status", ALERT_CHAT, OWNER_INT)])
+    _poll_with_owner_id(runner, api, "77777")
+    assert len(runner.senders[0].texts) == 1
+    notice = runner.senders[0].texts[0]
+    assert "77777" in notice
+    assert str(OWNER_INT) in notice
+    assert not any(m == "sendMessage" for m, _ in api.calls)
+
+
+def test_startup_ping_names_derived_owner_user(tmp_path):
+    # With a positive chat id and no owner user id, the startup ping
+    # must print the EFFECTIVE user id and mark it derived — on base
+    # it prints "owner user: unset".
+    import os
+    old_chat = os.environ.get("GS_TELEGRAM_CHAT_ID")
+    old_owner = os.environ.get("GS_TELEGRAM_OWNER_ID")
+    os.environ["GS_TELEGRAM_CHAT_ID"] = OWNER
+    os.environ.pop("GS_TELEGRAM_OWNER_ID", None)
+    try:
+        runner = _runner(tmp_path)
+        runner.senders = [FakeSender()]
+        runner._send_startup_ping({"trade_mode": 0, "equity": 50.34})
+    finally:
+        if old_chat is None:
+            os.environ.pop("GS_TELEGRAM_CHAT_ID", None)
+        else:
+            os.environ["GS_TELEGRAM_CHAT_ID"] = old_chat
+        if old_owner is None:
+            os.environ.pop("GS_TELEGRAM_OWNER_ID", None)
+        else:
+            os.environ["GS_TELEGRAM_OWNER_ID"] = old_owner
+    assert runner.senders[0].texts
+    ping = runner.senders[0].texts[0]
+    assert OWNER in ping
+    assert "(from owner chat)" in ping
+    assert "unset" not in ping
+
+
 def _poll_with_owner_id(runner, api, owner_id, chat_env=OWNER):
     import os
     old_chat = os.environ.get("GS_TELEGRAM_CHAT_ID")
@@ -983,6 +1140,11 @@ def test_menu_button_via_poller_is_answered(tmp_path):
                     "message": {"message_id": 1,
                                 "chat": {"id": OWNER_INT,
                                          "type": "private"},
+                                # Real Telegram updates always carry
+                                # message.from.id; the sender-keyed
+                                # gate (derived from the chat id)
+                                # denies a senderless update.
+                                "from": {"id": OWNER_INT},
                                 "text": "Status"}}])
     _poll_with(runner, api)
     sender = runner.senders[0]

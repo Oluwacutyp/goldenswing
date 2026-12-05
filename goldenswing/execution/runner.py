@@ -1426,16 +1426,21 @@ class LiveRunner:
     def _get_command_router(self):
         """The owner-only command router (lazy; shares the poller).
 
-        Sender-keyed when GS_TELEGRAM_OWNER_ID is set, else the
-        legacy GS_TELEGRAM_CHAT_ID check — same gate as the MT5
-        engine, so the owner's commands count in any chat he uses.
-        A gated-out command is journaled once (chat/sender/text).
+        Sender-keyed when an owner user id is in force — explicit
+        GS_TELEGRAM_OWNER_ID, or derived from a positive
+        GS_TELEGRAM_CHAT_ID by :func:`effective_owner_gate` — same
+        gate as the MT5 engine, so the owner's commands count in any
+        chat he uses.  A gated-out command is journaled once
+        (chat/sender/text).
         """
         if self._command_router is None:
-            from ..alerts.commands import CommandRouter
+            from ..alerts.commands import CommandRouter, effective_owner_gate
+            _chat, _user, _source = effective_owner_gate(
+                os.environ.get("GS_TELEGRAM_CHAT_ID"),
+                os.environ.get("GS_TELEGRAM_OWNER_ID"))
             self._command_router = CommandRouter(
-                owner_chat_id=os.environ.get("GS_TELEGRAM_CHAT_ID"),
-                owner_user_id=os.environ.get("GS_TELEGRAM_OWNER_ID"),
+                owner_chat_id=_chat,
+                owner_user_id=_user,
                 on_denied=self._journal_denied_command)
         return self._command_router
 

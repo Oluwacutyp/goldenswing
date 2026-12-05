@@ -243,6 +243,38 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
     return line
 
 
+def effective_owner_gate(owner_chat_id: str | int | None = None,
+                         owner_user_id: str | int | None = None
+                         ) -> tuple:
+    """Effective (owner_chat_id, owner_user_id, source) the gate runs on.
+
+    ONE place knows this rule; every router construction site and every
+    place that prints the gate ids uses it, so the gate cannot disagree
+    with itself.  Explicit GS_TELEGRAM_OWNER_ID wins (source
+    ``"explicit"``).  Otherwise, when the configured owner chat id
+    parses as a POSITIVE int it is a 1:1 DM chat with the owner
+    himself, so it names the owner user too (source ``"derived"``).
+    A negative chat id is a group and must NOT derive (source
+    ``"group"``, user id None) — the gate stays chat-only there.
+    Anything else unconfigured or unparseable is ``"unset"`` (user
+    id None); nothing is ever guessed.
+    """
+    if owner_user_id not in (None, ""):
+        return owner_chat_id, str(owner_user_id), "explicit"
+    if owner_chat_id in (None, ""):
+        return owner_chat_id, None, "unset"
+    chat = str(owner_chat_id)
+    try:
+        value = int(chat.strip())
+    except (TypeError, ValueError):
+        return chat, None, "unset"
+    if value > 0:
+        return chat, str(value), "derived"
+    if value < 0:
+        return chat, None, "group"
+    return chat, None, "unset"
+
+
 def _is_owner(update: dict, owner_chat_id: str | int | None,
               owner_user_id: str | int | None = None) -> bool:
     """Owner check for a message update.
@@ -267,29 +299,28 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
 def is_owner_callback(update: dict, owner_chat_id: str | int | None,
                       owner_user_id: str | int | None = None) -> bool:
     """Owner check for a ``callback_query`` update: the TAPPER
-    (``callback_query.from.id``) must be the owner, and when the
-    source message carries a chat it must be the owner chat too.
-    Fail closed, same as :func:`_is_owner`.
+    (``callback_query.from.id``) must be the owner.  Fail closed,
+    same as :func:`_is_owner`.
 
-    The tapper is matched against the owner USER id when one is
-    configured, else the legacy owner chat id (in a DM the two are
-    the same id, so old sessions keep working).  The chat half is
-    unchanged: a tap on a message outside the owner chat never acts.
+    When an owner USER id is configured — explicitly, or derived
+    from a positive owner chat id by :func:`effective_owner_gate` —
+    the tapper match alone decides: the button may sit in any chat
+    he uses (the alert-bot group, not his DM), so no chat half is
+    applied.  Only in legacy chat-only mode (no user id at all)
+    does the old shape apply: the tapper must be the chat id (a DM)
+    and the message must sit in the owner chat.
     """
-    if owner_user_id not in (None, ""):
-        expected_sender = owner_user_id
-    elif owner_chat_id not in (None, ""):
-        expected_sender = owner_chat_id
-    else:
-        return False
     query = update.get("callback_query") or {}
     from_id = (query.get("from") or {}).get("id")
-    if str(from_id) != str(expected_sender):
+    if owner_user_id not in (None, ""):
+        return str(from_id) == str(owner_user_id)
+    if owner_chat_id in (None, ""):
+        return False
+    if str(from_id) != str(owner_chat_id):
         return False
     msg = query.get("message") or {}
     chat = msg.get("chat") or {}
-    if chat and owner_chat_id not in (None, "") \
-            and str(chat.get("id")) != str(owner_chat_id):
+    if chat and str(chat.get("id")) != str(owner_chat_id):
         return False
     return True
 

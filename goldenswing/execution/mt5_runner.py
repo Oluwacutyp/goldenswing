@@ -67,7 +67,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..alerts.commands import CommandContext, is_owner_callback
+from ..alerts.commands import (CommandContext, effective_owner_gate,
+                               is_owner_callback)
 from ..alerts.model import send_failure_detail
 from ..backtest.data import REPO_ROOT
 from ..charts.engine import (build_context_study, build_entry_study,
@@ -1258,6 +1259,26 @@ def _telegram_missing_vars(environ=None) -> list[str]:
     env = os.environ if environ is None else environ
     return [v for v in ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID")
             if not env.get(v)]
+
+
+def _owner_user_display() -> str:
+    """Startup/ping display for the effective owner user id.
+
+    Never prints a bare "unset" while the gate has an effective id:
+    a derived id is marked as such, and a group chat id says so
+    honestly instead of pretending no owner is configured.
+    """
+    _chat, _user, _source = effective_owner_gate(
+        os.environ.get("GS_TELEGRAM_CHAT_ID"),
+        os.environ.get("GS_TELEGRAM_OWNER_ID"))
+    if _source == "derived":
+        return f"{_user} (from owner chat)"
+    if _user is not None:
+        return _user
+    if _source == "group":
+        return ("unset (owner chat is a group — "
+                "set GS_TELEGRAM_OWNER_ID)")
+    return "unset"
 
 
 def _repo_dotenv_path() -> Path:
@@ -6423,8 +6444,12 @@ class MT5Runner:
                     "unset)")
         # Command gate, printed once: the ids the owner check runs
         # against this session.  A tap from the owner in any chat
-        # passes when GS_TELEGRAM_OWNER_ID names his user id; without
-        # it only the configured chat passes.  "unset" here is the
+        # passes when an owner user id is in force — explicit
+        # GS_TELEGRAM_OWNER_ID, or derived from a positive
+        # GS_TELEGRAM_CHAT_ID (a DM chat with him, so it names him).
+        # The printed user id is the EFFECTIVE one, marked derived
+        # when it came from the chat id; a group chat id prints
+        # honestly instead of a bare "unset".  "unset" here is the
         # first thing to check when commands go unanswered.  The poll
         # mode is printed with it: short polls (timeout=0) RACE a
         # second consumer instead of 409ing — a long poll would make
@@ -6436,7 +6461,7 @@ class MT5Runner:
             "MT5 startup: command gate — owner chat "
             f"{os.environ.get('GS_TELEGRAM_CHAT_ID') or 'unset'}, "
             "owner user "
-            f"{os.environ.get('GS_TELEGRAM_OWNER_ID') or 'unset'}; "
+            f"{_owner_user_display()}; "
             "poll mode: short poll (timeout=0) every "
             f"{self.cfg.poll_interval_seconds:.0f}s",
             flush=True)
@@ -23820,7 +23845,7 @@ class MT5Runner:
                 f"owner chat: "
                 f"{os.environ.get('GS_TELEGRAM_CHAT_ID') or 'unset'}\n"
                 f"owner user: "
-                f"{os.environ.get('GS_TELEGRAM_OWNER_ID') or 'unset'}\n"
+                f"{_owner_user_display()}\n"
                 f"code: {_code_version()}"
             )
             self._send_alert(text)
@@ -23955,17 +23980,24 @@ class MT5Runner:
     def _get_command_router(self):
         """Owner-only MT5 command router (lazy; MT5 registry).
 
-        The gate is sender-keyed when GS_TELEGRAM_OWNER_ID is set
-        (the owner taps in the alert-bot group chat, not his DM — a
-        chat-only gate drops every one of his commands silently);
-        otherwise it falls back to the GS_TELEGRAM_CHAT_ID check.
-        A gated-out command is journaled once (chat/sender/text) so
-        a mis-set id reads as a journal line, never as silence.
+        The gate is sender-keyed when an owner user id is in force —
+        explicit GS_TELEGRAM_OWNER_ID, or derived from a positive
+        GS_TELEGRAM_CHAT_ID by :func:`effective_owner_gate` (a
+        positive chat id is a 1:1 DM chat with the owner himself, so
+        it names him).  The owner taps in the alert-bot group chat,
+        not his DM — a chat-only gate drops every one of his commands
+        silently.  A negative (group) chat id derives nothing and the
+        gate stays chat-only.  A gated-out command is journaled once
+        (chat/sender/text) so a mis-set id reads as a journal line,
+        never as silence.
         """
         if self._command_router is None:
+            _chat, _user, _source = effective_owner_gate(
+                os.environ.get("GS_TELEGRAM_CHAT_ID"),
+                os.environ.get("GS_TELEGRAM_OWNER_ID"))
             self._command_router = mt5_router(
-                owner_chat_id=os.environ.get("GS_TELEGRAM_CHAT_ID"),
-                owner_user_id=os.environ.get("GS_TELEGRAM_OWNER_ID"),
+                owner_chat_id=_chat,
+                owner_user_id=_user,
                 on_denied=self._journal_denied_command)
         return self._command_router
 
@@ -23997,14 +24029,21 @@ class MT5Runner:
                     self._denied_notice_window_s:
                 return
             self._denied_notice_last[key] = now
+            _gate_chat, _gate_user, _gate_source = effective_owner_gate(
+                os.environ.get("GS_TELEGRAM_CHAT_ID"),
+                os.environ.get("GS_TELEGRAM_OWNER_ID"))
+            _gate_user_text = (
+                _gate_user + " (from owner chat)"
+                if _gate_source == "derived" else
+                _gate_user if _gate_user is not None else "unset")
             self._send_alert(
                 "⚠️ MT5 command refused — sender "
                 f"{sender_id} in chat {chat_id} sent "
                 f"{str(text)[:40]!r} but is not the configured owner "
                 "(owner chat "
-                f"{os.environ.get('GS_TELEGRAM_CHAT_ID') or 'unset'}, "
+                f"{_gate_chat or 'unset'}, "
                 "owner user "
-                f"{os.environ.get('GS_TELEGRAM_OWNER_ID') or 'unset'}). "
+                f"{_gate_user_text}). "
                 "If that sender is you, set GS_TELEGRAM_OWNER_ID to "
                 "your Telegram user id and restart.")
         except Exception:  # noqa: BLE001 — notice never breaks dispatch
