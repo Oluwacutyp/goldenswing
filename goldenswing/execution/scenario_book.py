@@ -80,6 +80,16 @@ STATE_KIND = "scenario_book_state"
 STATE_VERSION = 1
 STATE_KEYS = ("seq", "scenarios", "closed", "relationships")
 
+#: Cap on the closed list (2026-12-05: the list was append-only,
+#: so every restart's warmup persisted a book that grew without
+#: bound — snapshot() deepcopied the whole book per mutation and
+#: save() fsynced it twice per touch, which is what stuck qm_m5
+#: warmup for 300s+ on the live box).  The journal remains the
+#: full audit; the seen-instance set (10k cap) remains the
+#: primary re-routing guard, so pruning an ancient closed record
+#: cannot re-fire it.  500 covers several restarts of closes.
+CLOSED_CAP = 500
+
 #: Book states (SPEC §4.1).
 SCENARIO_STATES = ("proposed", "forming", "armed", "triggered",
                    "entered", "managing", "closed")
@@ -408,13 +418,21 @@ class ScenarioBook:
     # -- persistence -------------------------------------------
 
     def snapshot(self) -> dict:
+        """The book's state, by reference — NO deepcopy.
+
+        The book mutates on the pump/main thread only, and save()
+        serializes the snapshot immediately, so a copy buys
+        nothing and costs O(book) per mutation (2026-12-05: the
+        deepcopy was 14s of a 35s warmup profile).  restore()
+        keeps its deepcopy — it runs once at startup.
+        """
         return {
             "kind": STATE_KIND,
             "version": STATE_VERSION,
             "seq": self._seq,
-            "scenarios": copy.deepcopy(self.scenarios),
-            "closed": copy.deepcopy(self.closed),
-            "relationships": copy.deepcopy(self.relationships),
+            "scenarios": self.scenarios,
+            "closed": self.closed,
+            "relationships": self.relationships,
         }
 
     @staticmethod
@@ -462,6 +480,11 @@ class ScenarioBook:
         self._seq = int(state["seq"])
         self.scenarios = copy.deepcopy(state["scenarios"])
         self.closed = copy.deepcopy(state["closed"])
+        # A book file written before the cap (or by a run that
+        # closed a storm) restores pruned to the cap — the file
+        # is re-saved on the next persist.
+        if len(self.closed) > CLOSED_CAP:
+            self.closed = self.closed[-CLOSED_CAP:]
         self.relationships = copy.deepcopy(
             state["relationships"])
         return {
@@ -547,6 +570,11 @@ class ScenarioBook:
         self._bump(scenario, ts, "closed",
                    detail or close_reason, stage=stage)
         self.closed.append(scenario)
+        # Append-only was the leak: every closed scenario made
+        # every future persist slower forever.  Keep the most
+        # recent CLOSED_CAP; the journal is the full audit.
+        if len(self.closed) > CLOSED_CAP:
+            del self.closed[:-CLOSED_CAP]
         del self.scenarios[scenario["scenario_id"]]
         return self._transition_record(
             scenario, ts=ts, from_state=from_state, stage=stage,

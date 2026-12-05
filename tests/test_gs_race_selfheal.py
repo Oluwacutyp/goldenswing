@@ -277,19 +277,25 @@ def test_dry_poll_cold_backstop(tmp_path):
 
 
 def test_dry_poll_alarm_names_the_thief(tmp_path):
+    # The alarm names the thief — the duplicate engine — and
+    # nothing else: live is MT5 only (owner 2026-12-05), so no
+    # OANDA loop and no GS_TELEGRAM_POLL advice ride the alarm.
     runner = _dry_runner(tmp_path)
     runner._tg_updates_total = 1
     _dry_poll(runner, 3)
     text = _alarms(runner)[0]
     assert "duplicate engine" in text
-    assert "GS_TELEGRAM_POLL" in text
+    assert "OANDA" not in text
+    assert "GS_TELEGRAM_POLL" not in text
 
 
 # ----------------------------------------------------------- poll-thief lane
 # (GS commands still silent after pull 07acfdab: a second getUpdates
 # consumer eats them.)  A newer duplicate poller survives the old
 # claim (only strictly-older ones die), a dateless duplicate is never
-# killable, and the OANDA loop is never even listed.  These tests
+# killable.  Live is MT5 ONLY (owner 2026-12-05): the paper-test
+# loop is never listed, named or killed — see
+# test_claim_does_not_list_paper_loop_as_consumer.  These tests
 # fail on the base and pass with the fix.
 
 _PAPER_CMD = ("python.exe C:\\Users\\Administrator\\goldenswing\\"
@@ -361,21 +367,25 @@ def test_claim_yields_to_dateless_duplicate_with_higher_pid():
     assert "3333" in out["note"]
 
 
-def test_claim_lists_oanda_loop_as_consumer():
+def test_claim_does_not_list_paper_loop_as_consumer():
+    # Live is MT5 ONLY (owner 2026-12-03, re-ruled 2026-12-05):
+    # the paper-test loop (runner.py) is NOT a consumer of the
+    # MT5 engine's claim — it is not listed, not named, never
+    # killed.  The older duplicate engine is still terminated.
     fake = FakeRun(_oanda_rows())
     out = claim_sole_poller(own_pid=2222, run=fake)
     assert out["killed"] == [1111]
     by_pid = {c["pid"]: c for c in out["consumers"]}
-    assert by_pid[4444]["kind"] == "oanda"
-    # Polling state is NOT visible from the process table — the
-    # startup line must say so, never guess.
-    assert by_pid[4444]["polling"] is None
+    assert 4444 not in by_pid
     assert by_pid[2222]["kind"] == "engine"
     assert by_pid[2222]["relation"] == "self"
-    assert "4444" in out["note"] and "OANDA" in out["note"]
+    assert "OANDA" not in out["note"]
+    assert 4444 not in fake.taskkills
 
 
-def test_claim_lists_paper_live_loop_as_consumer():
+def test_claim_does_not_list_paper_live_loop_as_consumer():
+    # Same for the paper/live LiveRunner siblings: listed
+    # nowhere, killed never.
     rows = [
         _cim_row(2222, "20261203120000.000000+000", _ENGINE_CMD),
         _cim_row(6666, "20261203113000.000000+000", _PAPER_CMD),
@@ -383,9 +393,10 @@ def test_claim_lists_paper_live_loop_as_consumer():
     fake = FakeRun(rows)
     out = claim_sole_poller(own_pid=2222, run=fake)
     by_pid = {c["pid"]: c for c in out["consumers"]}
-    assert by_pid[6666]["kind"] == "oanda"
-    assert by_pid[6666]["polling"] is None
-    assert 6666 not in fake.taskkills  # named, never killed
+    assert 6666 not in by_pid
+    assert 6666 not in fake.taskkills  # not listed, never killed
+    assert "OANDA" not in out["note"]
+    assert "paper_live" not in out["note"]
 
 
 def test_racing_starters_leave_exactly_one_poller():
@@ -475,19 +486,23 @@ def test_periodic_reclaim_yields_when_newer_poller_appears(
                for t in runner.senders[0].texts)
 
 
-def test_startup_line_names_consumers_and_oanda_poll_state(
+def test_startup_line_names_engine_consumers_and_code(
         tmp_path, monkeypatch):
+    # The startup line names the engine consumers and the code
+    # version — and never the paper-test loop: live is MT5 only
+    # (owner 2026-12-05), so no OANDA line and no
+    # GS_TELEGRAM_POLL advice ride the engine's startup ping.
     import goldenswing.execution.sole_poller as _sp
 
     consumers = [
         {"pid": 2222, "kind": "engine", "script": "run_mt5.py",
          "created": datetime(2026, 12, 5, 0, 12,
                              tzinfo=timezone.utc),
-         "polling": True, "relation": "self"},
-        {"pid": 4444, "kind": "oanda", "script": "runner.py",
-         "created": datetime(2026, 12, 3, 10, 30,
+         "started": datetime(2026, 12, 5, 0, 12,
                              tzinfo=timezone.utc),
-         "polling": None, "relation": "—"},
+         "code": "e9f2944a",
+         "last_poll_at": None,
+         "polling": True, "relation": "self"},
     ]
     monkeypatch.setattr(
         _sp, "claim_sole_poller",
@@ -495,22 +510,12 @@ def test_startup_line_names_consumers_and_oanda_poll_state(
             consumers=consumers,
             note="sole-poller check: this is the only engine "
                  "process\nconsumers on this box: engine PID 2222 "
-                 "(this process, polling); OANDA loop PID 4444 "
-                 "(runner.py)"))
-    # GS_TELEGRAM_POLL unset: the loop defaults to polling.
-    monkeypatch.delenv("GS_TELEGRAM_POLL", raising=False)
+                 "(this process, polling, code e9f2944a)"))
     runner = _runner(tmp_path)
     runner.senders = [FakeSender()]
     runner._claim_getupdates_ownership()
     text = "\n".join(runner.senders[0].texts)
-    assert "4444" in text and "OANDA" in text
     assert "2222" in text
-    assert "GS_TELEGRAM_POLL" in text
-    assert "POLLING" in text
-    # GS_TELEGRAM_POLL=0: the loop is off, said plainly.
-    monkeypatch.setenv("GS_TELEGRAM_POLL", "0")
-    runner2 = _runner(tmp_path)
-    runner2.senders = [FakeSender()]
-    runner2._claim_getupdates_ownership()
-    text2 = "\n".join(runner2.senders[0].texts)
-    assert "OFF" in text2
+    assert "e9f2944a" in text
+    assert "OANDA" not in text
+    assert "GS_TELEGRAM_POLL" not in text

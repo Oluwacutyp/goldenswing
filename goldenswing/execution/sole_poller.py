@@ -15,36 +15,55 @@ EC2); stdlib only — PowerShell ``Get-CimInstance Win32_Process``
 first, ``wmic`` as fallback, ``taskkill`` for the kill.  No new
 dependency, no new service.
 
-The claim runs in BOTH directions (lane-gs-poll-thief).  A starter
-that finds a NEWER poller already live does not poll alongside it —
-the outcome names the newer poller and the engine yields (stops
-polling, loudly) instead.  And a live poller re-claims periodically:
-if a newer poller appears after startup (the startup kill failed,
-or the newer engine started later), the older one yields then.
-Exactly one poller holds the stream either way.  A missing
-CreationDate no longer makes a duplicate unkillable: PID order is
-the age proxy when the date is missing (PIDs increase within a boot
-session).  The outcome also lists EVERY getUpdates consumer on the
-box — engine processes AND the OANDA loop (``runner.py`` and the
-other LiveRunner entry points) — with PID, start time and polling
-state, so one startup line settles who eats the taps.
+The claim runs in BOTH directions.  A starter that finds a NEWER
+poller already live does not poll alongside it — the outcome names
+the newer poller and the engine yields (stops polling, loudly)
+instead.  And a live poller re-claims periodically: if a newer
+poller appears after startup (the startup kill failed, or the
+newer engine started later), the older one yields then.  Exactly
+one poller holds the stream either way.
+
+Yielding is PROVISIONAL, never terminal (2026-12-05: the fresh
+e9f2944a engine yielded to a newer duplicate that held the poll
+but never answered, and both engines went silent).  A newer
+poller is yielded to only while it PROVES it answers — a fresh
+poll heartbeat (see below) — or while it is too young to judge.
+A newer poller with no heartbeat past its grace is DEAF: the
+claim terminates it and the fresh engine takes over.  A yielded
+engine keeps watching (the runner's standby re-check) and takes
+over the moment the holder goes deaf.  A polling-but-deaf
+duplicate is worse than no duplicate — it blocks the good engine
+and answers nothing.
+
+Liveness evidence: each engine leaves a poll heartbeat file
+(``mt5_poll_<pid>.json`` in the journal dir — pid, code version,
+start time, last poll time) that the next starter reads.  An
+engine that provides no heartbeat past its grace is presumed
+deaf: old code never writes one, so the newest code always wins
+the poll.  Without a heartbeat dir the claim cannot judge and
+falls back to the old rules (yield to newer, kill older only).
+
+A missing CreationDate no longer makes a duplicate unkillable:
+PID order is the age proxy when the date is missing (PIDs
+increase within a boot session).  The outcome also lists EVERY
+engine process on the box — with PID, code version, start time
+and polling state — so one startup line settles who eats the
+taps.  Live is MT5 ONLY (owner 2026-12-03, re-ruled 2026-12-05):
+no other loop is ever listed, named, or killed here.
 
 Safety rules (never bent):
 - Only a process whose command line names ``run_mt5.py`` is ever a
   kill candidate — the engine's own entry point.  An unrelated
-  python process, the OANDA loop (``runner.py``), a backtest, a
-  replay: all survive.  The OANDA loop is named in the consumer
-  list and its poll state (``GS_TELEGRAM_POLL``) is printed in
-  plain words instead — it is a different loop with its own job,
-  and the fix for a polling loop is ``GS_TELEGRAM_POLL=0`` in its
-  environment plus a restart, never a kill.
+  python process, a backtest, a replay: all survive.
 - Only processes polling (no ``--no-poll-commands`` on their command
   line) are killed, and only when THIS process polls too.  A
   ``--no-poll-commands`` engine is never a thief and never a victim.
 - Only processes created BEFORE this one are killed (CreationDate,
-  PID as tie-break; PID alone when the date is missing).  A
-  simultaneous start still leaves exactly one poller: each process
-  kills only strictly-older ones and yields to strictly-newer ones.
+  PID as tie-break; PID alone when the date is missing) — EXCEPT a
+  newer poller PROVEN deaf (no fresh heartbeat past its grace),
+  which is terminated on takeover.  A simultaneous start still
+  leaves exactly one poller: each process kills only strictly-older
+  ones and yields to strictly-newer ones.
 - Every failure mode fails SAFE: enumeration unavailable, own
   process not listed, unparseable output, kill refused — no kill is
   issued, and the outcome is returned as a note for the journal and
@@ -65,12 +84,13 @@ from datetime import datetime, timezone
 
 ENGINE_SCRIPT = "run_mt5.py"
 ENGINE_NO_POLL_FLAG = "--no-poll-commands"
-# LiveRunner entry points: the OANDA loop and its paper/live
-# siblings all poll getUpdates through LiveRunner._poll_telegram,
-# keyed off GS_TELEGRAM_POLL in their own environment.  Named as
-# consumers, never killed.
-OANDA_SCRIPTS = ("runner.py", "live_runner.py", "paper_live.py",
-                 "paper_live_exness.py", "paper_rehearsal.py")
+# A poll heartbeat is fresh while the holder polled this recently;
+# a newer poller gets this long from its start before it must prove
+# it answers (or before a yielded engine's grace has elapsed).
+HEARTBEAT_MAX_AGE_S = 120.0
+TAKEOVER_GRACE_S = 120.0
+_HEARTBEAT_PREFIX = "mt5_poll_"
+_HEARTBEAT_SUFFIX = ".json"
 
 _PS_LIST = [
     "powershell", "-NoProfile", "-NonInteractive", "-Command",
@@ -95,10 +115,26 @@ class EngineProcess:
 
 
 def _parse_cim_datetime(raw: str | None) -> datetime | None:
-    """WMI CreationDate (``20261203120000.000000+000``) -> aware dt."""
+    """WMI CreationDate (``20261203120000.000000+000``) -> aware dt.
+
+    Two shapes: the WMI string, and PowerShell's ConvertTo-Json
+    DateTime (``/Date(<ms>)/`` — milliseconds since epoch).  The
+    old parser only accepted the first, so every process
+    enumerated via the JSON path came back dateless ("start time
+    unknown") and age order fell back to PID order (2026-12-05:
+    both engines dateless on the live box).
+    """
     if not raw:
         return None
-    m = re.match(r"^(\d{14})", str(raw).strip())
+    text = str(raw).strip()
+    m = re.match(r"^/Date\((-?\d+)([+-]\d{4})?\)/$", text)
+    if m:
+        try:
+            return datetime.fromtimestamp(int(m.group(1)) / 1000,
+                                          tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    m = re.match(r"^(\d{14})", text)
     if not m:
         return None
     try:
@@ -106,6 +142,91 @@ def _parse_cim_datetime(raw: str | None) -> datetime | None:
             tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+def _heartbeat_path(heartbeat_dir, pid: int) -> str:
+    return os.path.join(str(heartbeat_dir),
+                        f"{_HEARTBEAT_PREFIX}{int(pid)}"
+                        f"{_HEARTBEAT_SUFFIX}")
+
+
+def _parse_hb_ts(value) -> datetime | None:
+    """A heartbeat timestamp: ISO string or epoch seconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(value),
+                                          tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _read_heartbeat(heartbeat_dir, pid: int) -> dict | None:
+    """One engine's poll heartbeat, or None.
+
+    ``{pid, code, started_at, last_poll_at, polls}``.  Missing,
+    torn, unparseable, or for another pid = no evidence — never a
+    guess.  The runner writes it (see MT5Runner._write_poll_
+    heartbeat); the claim only reads it.
+    """
+    if not heartbeat_dir:
+        return None
+    try:
+        import json as _json
+
+        with open(_heartbeat_path(heartbeat_dir, pid),
+                  encoding="utf-8") as fh:
+            data = _json.load(fh)
+    except Exception:  # noqa: BLE001 - no heartbeat = no evidence
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        if int(data.get("pid")) != int(pid):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return {"pid": int(pid),
+            "code": str(data.get("code") or "unknown"),
+            "started_at": _parse_hb_ts(data.get("started_at")),
+            "last_poll_at": _parse_hb_ts(data.get("last_poll_at")),
+            "polls": data.get("polls")}
+
+
+def terminate_processes(pids, run=None) -> tuple[list[int], list[int]]:
+    """taskkill each pid, verified gone by re-enumeration.
+
+    Returns (killed, still_present).  Never raises: a refused
+    kill is a still-present entry, never an exception.  Shared by
+    the claim and the standby re-check's stale-update takeover.
+    """
+    run = run or _default_run
+    killed: list[int] = []
+    still: list[int] = []
+    for pid in sorted(int(p) for p in pids):
+        try:
+            res = run([a.replace("{pid}", str(pid))
+                       for a in _TASKKILL])
+            ok = getattr(res, "returncode", 1) == 0
+        except Exception:  # noqa: BLE001 - kill refused = still
+            ok = False
+        if not ok:
+            still.append(pid)
+            continue
+        after, _ = _list_python_processes(run)
+        if any(p.pid == pid for p in after):
+            still.append(pid)
+        else:
+            killed.append(pid)
+    return killed, still
 
 
 def _parse_cim_json(text: str) -> list[EngineProcess]:
@@ -208,17 +329,84 @@ def _is_engine_process(proc: EngineProcess) -> bool:
     return ENGINE_SCRIPT in (proc.command_line or "")
 
 
-def _oanda_script(proc: EngineProcess) -> str | None:
-    """The LiveRunner entry point on this command line, if any."""
-    cmd = proc.command_line or ""
-    for script in OANDA_SCRIPTS:
-        if script in cmd:
-            return script
-    return None
-
-
 def _is_poller(proc: EngineProcess) -> bool:
     return ENGINE_NO_POLL_FLAG not in (proc.command_line or "")
+
+
+def _fmt_created(created: datetime | None) -> str:
+    if created is None:
+        return "start time unknown"
+    return created.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _fmt_age(last_poll_at: datetime | None,
+             now: datetime) -> str:
+    if last_poll_at is None:
+        return "no poll heartbeat"
+    secs = max(0, int((now - last_poll_at).total_seconds()))
+    if secs < 60:
+        return f"last poll {secs}s ago"
+    return f"last poll {secs // 60}m ago"
+
+
+def _consumer_entry(proc: EngineProcess, own_pid: int,
+                    own_created: datetime, killed: set[int],
+                    yield_to: set[int], *, now: datetime,
+                    heartbeats: dict | None = None,
+                    takeover: set[int] | None = None) -> dict:
+    """One inventory row for the startup line.
+
+    ``code`` is the engine's own version from its poll
+    heartbeat ("unknown" when it writes none — old code never
+    does); ``started`` is the heartbeat's start time, else the
+    process CreationDate, else None; ``answering`` is True only
+    while the heartbeat is fresh.
+    """
+    hb = (heartbeats or {}).get(proc.pid)
+    code = hb["code"] if hb else "unknown"
+    started = hb["started_at"] if hb and hb.get("started_at") \
+        else proc.created
+    last_poll_at = hb["last_poll_at"] if hb else None
+    answering = (last_poll_at is not None
+                 and (now - last_poll_at).total_seconds()
+                 <= HEARTBEAT_MAX_AGE_S)
+    if proc.pid == own_pid:
+        relation = "self"
+    else:
+        relation = ("older" if _age_cmp(proc, own_created, own_pid) < 0
+                    else "newer")
+    entry = {"pid": proc.pid, "kind": "engine",
+             "script": ENGINE_SCRIPT,
+             "created": proc.created, "started": started,
+             "code": code, "last_poll_at": last_poll_at,
+             "answering": answering,
+             "polling": _is_poller(proc),
+             "relation": relation}
+    if proc.pid in killed:
+        entry["relation"] = relation + ", terminated"
+    elif takeover and proc.pid in takeover:
+        entry["relation"] = relation + ", terminated on takeover"
+    elif proc.pid in yield_to:
+        entry["relation"] = relation + ", this engine yields to it"
+    return entry
+
+
+def _inventory_lines(consumers: list[dict],
+                     now: datetime) -> list[str]:
+    """The consumer inventory, one plain-words line per consumer."""
+    lines = ["consumers on this box:"]
+    for c in consumers:
+        if c["relation"].startswith("self"):
+            who = "this process"
+        else:
+            who = c["relation"]
+        lines.append(
+            f"  engine PID {c['pid']} ({who}, "
+            f"{'polling' if c['polling'] else 'not polling'}, "
+            f"code {c['code']}, "
+            f"started {_fmt_created(c['started'])}, "
+            f"{_fmt_age(c['last_poll_at'], now)})")
+    return lines
 
 
 def _age_cmp(proc: EngineProcess, own_created: datetime,
@@ -245,105 +433,69 @@ def _is_older(proc: EngineProcess, own_created: datetime,
     return _age_cmp(proc, own_created, own_pid) < 0
 
 
-def _fmt_created(created: datetime | None) -> str:
-    if created is None:
-        return "start time unknown"
-    return created.strftime("%Y-%m-%d %H:%M UTC")
-
-
-def _consumer_entry(proc: EngineProcess, own_pid: int,
-                    own_created: datetime, killed: set[int],
-                    yield_to: set[int]) -> dict:
-    """One inventory row for the startup line.
-
-    ``polling`` is True/False for engine processes (the
-    --no-poll-commands flag decides) and None for the OANDA loop —
-    its poll state comes from ITS environment (GS_TELEGRAM_POLL),
-    which the process table cannot see, so it is never guessed.
-    """
-    script = _oanda_script(proc)
-    if proc.pid == own_pid:
-        kind, relation = "engine", "self"
-        polling: bool | None = _is_poller(proc)
-    elif ENGINE_SCRIPT in (proc.command_line or ""):
-        kind = "engine"
-        polling = _is_poller(proc)
-        relation = ("older" if _age_cmp(proc, own_created, own_pid) < 0
-                    else "newer")
-    else:
-        kind, relation = "oanda", "—"
-        polling = None
-    entry = {"pid": proc.pid, "kind": kind,
-             "script": script or ENGINE_SCRIPT,
-             "created": proc.created, "polling": polling,
-             "relation": relation}
-    if proc.pid in killed:
-        entry["relation"] = relation + ", terminated"
-    elif proc.pid in yield_to:
-        entry["relation"] = relation + ", this engine yields to it"
-    return entry
-
-
-def _inventory_lines(consumers: list[dict]) -> list[str]:
-    """The consumer inventory, one plain-words line per consumer."""
-    lines = ["consumers on this box:"]
-    for c in consumers:
-        if c["kind"] == "engine":
-            if c["relation"].startswith("self"):
-                who = "this process"
-            else:
-                who = c["relation"]
-            lines.append(
-                f"  engine PID {c['pid']} ({who}, "
-                f"{'polling' if c['polling'] else 'not polling'}, "
-                f"started {_fmt_created(c['created'])})")
-        else:
-            lines.append(
-                f"  OANDA loop PID {c['pid']} ({c['script']}, started "
-                f"{_fmt_created(c['created'])}; polling state not "
-                "visible from the process table — see "
-                "GS_TELEGRAM_POLL)")
-    return lines
-
-
 def claim_sole_poller(own_pid: int | None = None, *,
                       poll_commands: bool = True,
-                      run=None) -> dict:
+                      run=None, heartbeat_dir=None,
+                      heartbeat_max_age_s: float = HEARTBEAT_MAX_AGE_S,
+                      grace_elapsed: bool = False) -> dict:
     """Terminate older duplicate engine pollers; return the outcome.
 
     Outcome: ``{"killed": [pid, ...], "still_present": [pid, ...],
-    "checked": n, "yield_to": [pid, ...], "consumers": [...],
+    "checked": n, "yield_to": [pid, ...], "takeover": [pid, ...],
+    "takeover_failed": [pid, ...], "consumers": [...],
     "note": str}``.  ``killed`` holds only PIDs verified gone by
-    re-enumeration.  ``yield_to`` holds live pollers NEWER than this
-    process — the caller must not poll alongside them.  ``consumers``
-    lists every getUpdates consumer on the box (engine processes and
-    the OANDA loop) with pid, kind, script, start time, polling
-    state and relation to this process.  ``note`` is plain-words
-    lines for the journal + startup line.  Never raises.
+    re-enumeration (older duplicates + deaf newer ones taken over).
+    ``takeover`` is the subset of ``killed`` that was a NEWER
+    poller terminated for being deaf; ``takeover_failed`` is a
+    newer poller that stayed alive despite being deaf.
+    ``yield_to`` holds live pollers NEWER than this process that
+    are proven answering (fresh heartbeat) or too young to judge
+    — the caller must not poll alongside them.  ``consumers``
+    lists every engine process on the box with pid, kind, script,
+    code version, start time, last poll age, polling state and
+    relation to this process.  ``note`` is plain-words lines for
+    the journal + startup line.  Never raises.
+
+    ``heartbeat_dir`` is the directory holding the poll heartbeat
+    files (``mt5_poll_<pid>.json``); without it the claim cannot
+    judge whether a newer poller answers and falls back to the
+    old rules (yield to newer, kill older only).  ``grace_elapsed``
+    is True once the caller has waited out the takeover grace
+    since it yielded — only then may a newer poller with an
+    unknown age be judged deaf.
     """
     try:
-        return _claim_sole_poller(own_pid, poll_commands=poll_commands,
-                                  run=run)
+        return _claim_sole_poller(
+            own_pid, poll_commands=poll_commands, run=run,
+            heartbeat_dir=heartbeat_dir,
+            heartbeat_max_age_s=heartbeat_max_age_s,
+            grace_elapsed=grace_elapsed)
     except Exception as exc:  # noqa: BLE001 - claim never kills startup
         return {"killed": [], "still_present": [], "checked": 0,
-                "yield_to": [], "consumers": [],
+                "yield_to": [], "takeover": [],
+                "takeover_failed": [], "consumers": [],
                 "note": f"sole-poller check failed: {exc}"}
 
 
 def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
-                       run=None) -> dict:
+                       run=None, heartbeat_dir=None,
+                       heartbeat_max_age_s: float = HEARTBEAT_MAX_AGE_S,
+                       grace_elapsed: bool = False) -> dict:
     if not poll_commands:
         return {"killed": [], "still_present": [], "checked": 0,
-                "yield_to": [], "consumers": [],
+                "yield_to": [], "takeover": [],
+                "takeover_failed": [], "consumers": [],
                 "note": "sole-poller check skipped (this engine does "
                         "not poll getUpdates)"}
     own_pid = int(own_pid if own_pid is not None else os.getpid())
     procs, err = _list_python_processes(run)
     if err:
         return {"killed": [], "still_present": [], "checked": 0,
-                "yield_to": [], "consumers": [],
+                "yield_to": [], "takeover": [],
+                "takeover_failed": [], "consumers": [],
                 "note": f"sole-poller check unavailable: {err} — "
                         "another engine process may still be polling"}
+    now = datetime.now(timezone.utc)
     engines = [p for p in procs if _is_engine_process(p)]
     others = [p for p in engines if p.pid != own_pid]
     own = [p for p in engines if p.pid == own_pid]
@@ -356,46 +508,88 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
         # normal case, and a freak simultaneous start still leaves
         # exactly one poller.
         own_created = datetime.now(timezone.utc)
-    # Live pollers newer than this process: we do NOT poll
-    # alongside them (the old code only ever killed older ones, so
-    # a newer duplicate survived and split the stream).  The
-    # caller yields to these.
-    yield_to = sorted(p.pid for p in others
-                      if _is_poller(p)
-                      and _age_cmp(p, own_created, own_pid) > 0)
+    # Poll heartbeats: the only evidence a duplicate answers.
+    # No heartbeat dir = no evidence = old rules (never deaf).
+    heartbeats: dict[int, dict | None] = {}
+    if heartbeat_dir is not None:
+        for p in others:
+            heartbeats[p.pid] = _read_heartbeat(heartbeat_dir, p.pid)
+
+    def _heartbeat_fresh(pid: int) -> bool:
+        hb = heartbeats.get(pid)
+        if not hb or hb.get("last_poll_at") is None:
+            return False
+        return ((now - hb["last_poll_at"]).total_seconds()
+                <= heartbeat_max_age_s)
+
+    def _proc_age_s(proc: EngineProcess) -> float | None:
+        if proc.created is None:
+            return None
+        return (now - proc.created).total_seconds()
+
+    def _is_deaf(proc: EngineProcess) -> bool:
+        """A newer poller with no proof it answers, past grace.
+
+        No heartbeat dir means the claim cannot judge — never deaf
+        on no evidence.  A fresh heartbeat means answering.  A
+        poller younger than the grace may still be starting up.
+        A poller of unknown age gets the grace only once the
+        caller says it has elapsed (the standby re-check after a
+        yield); a fresh starter yields provisionally instead.
+        """
+        if heartbeat_dir is None:
+            return False
+        if _heartbeat_fresh(proc.pid):
+            return False
+        age = _proc_age_s(proc)
+        if age is not None and age <= TAKEOVER_GRACE_S:
+            return False
+        return not (age is None and not grace_elapsed)
+
+    # Newer pollers: yield only to the ones proven answering or
+    # too young to judge; a deaf newer poller is taken over
+    # (terminated) instead of yielded to — yielding to a deaf
+    # poller leaves NOBODY answering (2026-12-05: the fresh
+    # engine yielded to 5844, which held the poll but never
+    # answered, and both engines went silent).
+    newer = [p for p in others
+             if _is_poller(p)
+             and _age_cmp(p, own_created, own_pid) > 0]
+    yield_to = sorted(p.pid for p in newer if not _is_deaf(p))
+    deaf_newer = [p for p in newer if _is_deaf(p)]
     killable = [p for p in others
                 if _is_poller(p)
                 and _is_older(p, own_created, own_pid)]
-    run = run or _default_run
-    killed: list[int] = []
-    still: list[int] = []
-    for proc in killable:
-        try:
-            res = run([a.replace("{pid}", str(proc.pid))
-                       for a in _TASKKILL])
-            ok = getattr(res, "returncode", 1) == 0
-        except Exception:  # noqa: BLE001 - kill refused = still present
-            ok = False
-        if not ok:
-            still.append(proc.pid)
-            continue
-        after, _ = _list_python_processes(run)
-        if any(p.pid == proc.pid for p in after):
-            still.append(proc.pid)
-        else:
-            killed.append(proc.pid)
-    # Every getUpdates consumer on the box: this engine's processes
-    # plus the OANDA loop (any LiveRunner entry point).  Unrelated
-    # python processes are not consumers and are not listed.
-    consumer_procs = [p for p in procs
-                      if _is_engine_process(p)
-                      or _oanda_script(p) is not None]
+    killed, still = terminate_processes(
+        [p.pid for p in killable] + [p.pid for p in deaf_newer],
+        run=run)
+    killed_set = set(killed)
+    still_set = set(still)
+    takeover = sorted(p.pid for p in deaf_newer
+                      if p.pid in killed_set)
+    takeover_failed = sorted(p.pid for p in deaf_newer
+                             if p.pid in still_set)
+    # Every engine process on the box is a consumer candidate —
+    # live is MT5 only, no other loop is listed, named or killed.
     consumers = [_consumer_entry(p, own_pid, own_created,
-                                 set(killed), set(yield_to))
-                 for p in sorted(consumer_procs,
+                                 killed_set, set(yield_to),
+                                 now=now, heartbeats=heartbeats,
+                                 takeover=set(takeover))
+                 for p in sorted(engines,
                                  key=lambda p: (p.pid != own_pid,
                                                 p.pid))]
-    if killed and not still:
+    if takeover:
+        note = ("sole-poller check: took over from deaf duplicate "
+                f"engine process(es) {takeover} (no poll heartbeat "
+                "— it held the poll but never answered) — "
+                "terminated; this engine is now the only "
+                "getUpdates poller")
+    elif takeover_failed:
+        note = ("sole-poller check: deaf duplicate engine "
+                f"process(es) {takeover_failed} hold the poll but "
+                "never answer, and could not be terminated — "
+                "commands may still be stolen")
+    elif killed and not still:
         note = ("sole-poller check: terminated older duplicate "
                 f"engine process(es) {killed} — this engine is now "
                 "the only getUpdates poller")
@@ -408,8 +602,13 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
                 f"duplicate engine process(es) {still} — commands "
                 "may still be stolen")
     elif yield_to:
+        holders = ", ".join(
+            f"{c['pid']} (code {c['code']}, "
+            f"started {_fmt_created(c['started'])}, "
+            f"{_fmt_age(c['last_poll_at'], now)})"
+            for c in consumers if c["pid"] in set(yield_to))
         note = ("sole-poller check: newer duplicate engine "
-                f"process(es) {yield_to} already polling — this "
+                f"process(es) {holders} already polling — this "
                 "engine yields and will not answer commands")
     elif others:
         note = ("sole-poller check: no older duplicate engine "
@@ -420,7 +619,9 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
         note = ("sole-poller check: this is the only engine "
                 "process")
     if consumers:
-        note = note + "\n" + "\n".join(_inventory_lines(consumers))
+        note = note + "\n" + "\n".join(_inventory_lines(consumers,
+                                                        now))
     return {"killed": killed, "still_present": still,
             "checked": len(engines), "yield_to": yield_to,
+            "takeover": takeover, "takeover_failed": takeover_failed,
             "consumers": consumers, "note": note}

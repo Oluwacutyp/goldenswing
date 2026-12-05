@@ -84,24 +84,27 @@ def test_claim_raise_still_sends_telegram_message(tmp_path, monkeypatch):
                for t in _texts(sender)), sender.texts
 
 
-def test_oanda_line_raise_still_sends_claim_message(tmp_path, monkeypatch):
-    """If _oanda_poll_state_line() raises while the claim text is
-    built, the claim message must still arrive (with a fallback
-    line), not die inside the claim. On base the claim raises and
-    no claim message arrives."""
+def test_code_version_raise_still_sends_claim_message(tmp_path, monkeypatch):
+    """If _code_version() raises while the claim text is built,
+    the claim message must still arrive (code "unknown"), not
+    die inside the claim. (Was the OANDA-line seam; the engine
+    no longer has one — live is MT5 only, owner 2026-12-05.)"""
+    import goldenswing.execution.mt5_runner as _mr
+
     runner = _control_runner(tmp_path)
     sender = FakeSender()
     runner.senders = [sender]
     monkeypatch.setattr(
-        MT5Runner, "_oanda_poll_state_line",
-        lambda self: (_ for _ in ()).throw(RuntimeError("env boom")))
+        _mr, "_code_version",
+        lambda: (_ for _ in ()).throw(RuntimeError("git boom")))
     # The real claim on Linux reports "Windows-only" — that is the
-    # note; the point is the message ARRIVES despite the OANDA line.
+    # note; the point is the message ARRIVES despite the raise.
     runner._claim_getupdates_ownership()
     assert any(t.startswith("sole-poller:") for t in _texts(sender)), \
         sender.texts
-    assert any("OANDA loop poll: UNKNOWN" in t for t in _texts(sender)), \
+    assert any("code: unknown" in t for t in _texts(sender)), \
         sender.texts
+    assert all("OANDA" not in t for t in _texts(sender)), sender.texts
 
 
 # ------------------------------------------------------- F3: the seam
