@@ -24165,40 +24165,79 @@ class MT5Runner:
         return out
 
     def _edit_command_result(self, chat_id, message_id, result,
-                             fallback_markup=None) -> None:
+                             command=None, page=0,
+                             fallback_markup=None) -> str | None:
         """Edit a message with a command result, markup-aware.
 
         A result that renders to ONE HTML part edits in place with
         its keyboard (``fallback_markup`` when the result carries
         none — the call sites' long-standing default), exactly as
-        before.  A result too long for one message cannot be edited
-        (Telegram edits are single-message too), so it falls back
-        to fresh split messages via :meth:`_reply_command` with the
-        same effective keyboard — the owner gets the whole report
-        instead of a silently failed edit.
+        before.  A longer result becomes a LIVE PAGE view (owner
+        order 2026-12-04 — no more 7–9-message dumps): page 0 is
+        the compact hub with one button per section, later pages
+        are the sections, and an over-long section paginates inside
+        the same message.  Taps carry the command
+        (``mt5:page:<command>:<page>``) and re-render it fresh, so
+        no page state is kept here.  When no command is known (or
+        the page view cannot be built) it falls back to fresh split
+        messages via :meth:`_reply_command` with the same effective
+        keyboard — the owner gets the whole report instead of a
+        silently failed edit.  Returns the shown page's title when
+        a live page was edited, else None.
         """
         from dataclasses import replace as _dc_replace
 
         from ..alerts.markup import render_messages
+        from .live_pages import build_live_pages
         markup = getattr(result, "reply_markup", None) or fallback_markup
         parts = render_messages(result.text or "")
-        if len(parts) != 1:
-            if markup is not getattr(result, "reply_markup", None):
-                try:
-                    result = _dc_replace(result, reply_markup=markup)
-                except Exception:
-                    pass
-            self._reply_command(result)
-            return
-        payload: dict = {
-            "chat_id": chat_id, "message_id": message_id,
-            "text": parts[0], "parse_mode": "HTML",
-        }
-        if markup:
-            payload["reply_markup"] = json.dumps(markup)
-        self._tg_api("editMessageText", payload)
+        if len(parts) == 1:
+            payload: dict = {
+                "chat_id": chat_id, "message_id": message_id,
+                "text": parts[0], "parse_mode": "HTML",
+            }
+            if markup:
+                payload["reply_markup"] = json.dumps(markup)
+            self._tg_api("editMessageText", payload)
+            return None
+        if command:
+            try:
+                pages = build_live_pages(result.text or "",
+                                         command=command,
+                                         base_markup=markup)
+            except Exception as exc:  # noqa: BLE001 — any page-build
+                # failure falls back to the split send, never breaks
+                # the command path
+                self.journal.log_note(
+                    f"mt5: live pages failed: {exc}")
+                pages = None
+            if pages:
+                # A page past the end (stale tap after the content
+                # shifted) lands on the hub, never on an arbitrary
+                # last section.
+                page = page if 0 <= page < len(pages) else 0
+                view = pages[page]
+                payload = {
+                    "chat_id": chat_id, "message_id": message_id,
+                    "text": view.html, "parse_mode": "HTML",
+                }
+                if view.reply_markup:
+                    payload["reply_markup"] = json.dumps(
+                        view.reply_markup)
+                self._tg_api("editMessageText", payload)
+                return view.title
+        if markup is not getattr(result, "reply_markup", None):
+            try:
+                result = _dc_replace(result, reply_markup=markup)
+            except Exception:
+                pass
+        # Straight to the split send (no command): the page view
+        # already failed for this exact result, retrying it here
+        # would only repeat the failure.
+        self._reply_command(result)
+        return None
 
-    def _reply_command(self, result) -> None:
+    def _reply_command(self, result, command=None) -> None:
         """Send one command result back (photo, document or text).
 
         Never silent on failure: a send that REPORTS non-delivery
@@ -24209,7 +24248,12 @@ class MT5Runner:
         carrying BOTH text and a document sends the text first (an
         explanation riding with a fallback file, the oversize-/db
         shape), then the document.  A photo result sends the photo
-        with its caption (the /desk shape).
+        with its caption (the /desk shape).  ``command`` is the
+        typed command line (``/status``, ``/assess all``) — a
+        multi-part text with a known command goes out as ONE
+        live-page hub message instead of the split dump (owner
+        order 2026-12-04); without it (background delivery) the
+        sender's lossless split still applies.
         """
         if result is None:
             return
@@ -24220,13 +24264,15 @@ class MT5Runner:
                     failure = self._reply_result_photo(sender, result)
                 elif result.text is not None \
                         and result.document is not None:
-                    failure = self._reply_result_text(sender, result)
+                    failure = self._reply_result_text(
+                        sender, result, command=command)
                     detail = self._reply_result_document(sender, result)
                     failure = failure or detail
                 elif result.document is not None:
                     failure = self._reply_result_document(sender, result)
                 elif result.text is not None:
-                    failure = self._reply_result_text(sender, result)
+                    failure = self._reply_result_text(
+                        sender, result, command=command)
             except Exception as exc:
                 failure = f"command reply failed: {exc}"
             if failure:
@@ -24258,8 +24304,32 @@ class MT5Runner:
         detail = send_failure_detail(res)
         return f"photo not delivered: {detail}" if detail else None
 
-    def _reply_result_text(self, sender, result) -> str | None:
-        """Send result.text via one sender; failure detail or None."""
+    def _reply_result_text(self, sender, result,
+                           command=None) -> str | None:
+        """Send result.text via one sender; failure detail or None.
+
+        A text that renders to several Telegram messages goes out
+        as ONE live-page hub message (with section buttons) when
+        the command is known — the split dump is gone (owner order
+        2026-12-04).  Without a known command (background delivery
+        via ``deliver=``) the sender's lossless split still applies.
+        """
+        if command:
+            from ..alerts.markup import render_messages
+            from .live_pages import build_live_pages
+            if len(render_messages(result.text or "")) > 1:
+                try:
+                    pages = build_live_pages(
+                        result.text or "", command=command,
+                        base_markup=result.reply_markup)
+                except Exception as exc:  # noqa: BLE001 — any
+                    # page-build failure falls back to the split
+                    # send, never breaks the command path
+                    self.journal.log_note(
+                        f"mt5: live pages failed: {exc}")
+                    pages = None
+                if pages:
+                    return self._send_live_page(sender, pages[0])
         if hasattr(sender, "send_text"):
             try:
                 res = sender.send_text(
@@ -24270,6 +24340,22 @@ class MT5Runner:
                 res = sender.send_text(result.text, silent=True)
         else:
             res = sender.send(result.text)
+        detail = send_failure_detail(res)
+        return f"message not delivered: {detail}" if detail else None
+
+    def _send_live_page(self, sender, page) -> str | None:
+        """Send one live page (already exactly one rendered part)
+        via one sender; failure detail or None."""
+        if hasattr(sender, "send_text"):
+            try:
+                res = sender.send_text(
+                    page.html, silent=True,
+                    reply_markup=page.reply_markup)
+            except TypeError:
+                # Legacy sender without reply_markup support.
+                res = sender.send_text(page.html, silent=True)
+        else:
+            res = sender.send(page.html)
         detail = send_failure_detail(res)
         return f"message not delivered: {detail}" if detail else None
 
@@ -24631,6 +24717,25 @@ class MT5Runner:
         self._send_startup_progress(
             f"sole-poller: {warn}{note}\ncode: {_code_version()}")
 
+    def _resolve_command_line(self, upd: dict, router) -> str | None:
+        """The typed command line for one update, as the router
+        resolves it (reply-keyboard alias -> slash command, ``@bot``
+        stripped, name lowercased) — the command a live-page tap
+        re-renders.  None when the update is not a command."""
+        msg = upd.get("message") or {}
+        text = (msg.get("text") or "").strip()
+        if not text.startswith("/"):
+            alias = router.aliases.get(text.lower())
+            if alias is None:
+                return None
+            text = alias
+        if not text.startswith("/"):
+            return None
+        parts = text.split()
+        name = parts[0].split("@")[0].lower()
+        rest = " ".join(parts[1:])
+        return name + (" " + rest if rest else "")
+
     def _poll_telegram_commands(self, stats: dict | None = None) -> None:
         """Poll getUpdates and answer owner commands (MT5 registry).
 
@@ -24742,7 +24847,9 @@ class MT5Runner:
                     f"mt5: command dispatch failed: {exc}")
                 continue
             if result is not None:
-                self._reply_command(result)
+                self._reply_command(
+                    result,
+                    command=self._resolve_command_line(upd, router))
         # No trailing getUpdates "confirm" here either (see the drain
         # branch above): the offset is client-side state, and the
         # extra call only ever fetched-and-discarded the next batch.
@@ -24835,6 +24942,7 @@ class MT5Runner:
                 if message_id is not None:
                     self._edit_command_result(
                         chat_id, message_id, result,
+                        command="/status",
                         fallback_markup=mt5_control_keyboard())
                 _answer("refreshed")
                 return
@@ -24844,6 +24952,7 @@ class MT5Runner:
                 if message_id is not None:
                     self._edit_command_result(
                         chat_id, message_id, result,
+                        command="/config",
                         fallback_markup=mt5_control_keyboard())
                 _answer("config")
                 return
@@ -24862,11 +24971,15 @@ class MT5Runner:
                         self._command_context(), []),
                 }[action]
                 result = _nav()
+                _nav_cmd = {"assess_all": "/assess all",
+                            "health": "/health",
+                            "forecast_train": "/forecast_train"}[action]
                 if result.document is not None:
-                    self._reply_command(result)
+                    self._reply_command(result, command=_nav_cmd)
                 elif message_id is not None:
                     self._edit_command_result(
                         chat_id, message_id, result,
+                        command=_nav_cmd,
                         fallback_markup=mt5_nav_keyboard())
                 _answer(action.replace("_", " "))
                 return
@@ -24893,12 +25006,50 @@ class MT5Runner:
                     return
                 result = entry[1](self._command_context(), parts[1:])
                 if result.document is not None:
-                    self._reply_command(result)
+                    self._reply_command(result, command=cmd_text)
                 elif message_id is not None:
                     self._edit_command_result(
                         chat_id, message_id, result,
+                        command=cmd_text,
                         fallback_markup=mt5_back_keyboard())
                 _answer(parts[0].replace("_", " "))
+                return
+            if action == "page":
+                # Live-page tap (mt5:page:<command>:<n>): re-render
+                # the named command fresh and edit the requested
+                # page in place.  No page state is kept — a tap
+                # works after a restart and always shows fresh
+                # data.  An unknown command answers honestly with
+                # no edit; a page past the end clamps to the hub.
+                cmd_text, _, page_s = (arg or "").rpartition(":")
+                try:
+                    page = int(page_s)
+                except (TypeError, ValueError):
+                    page = 0
+                cmd_text = (cmd_text or "").strip()
+                if not cmd_text.startswith("/"):
+                    _answer("unknown button")
+                    return
+                parts = cmd_text[1:].split()
+                if not parts:
+                    _answer("unknown button")
+                    return
+                from .mt5_commands import MT5_COMMANDS as _MT5_REG
+                entry = _MT5_REG.get("/" + parts[0])
+                if entry is None:
+                    _answer("unknown button")
+                    return
+                result = entry[1](self._command_context(), parts[1:])
+                if result.document is not None:
+                    self._reply_command(result, command=cmd_text)
+                elif message_id is not None:
+                    title = self._edit_command_result(
+                        chat_id, message_id, result,
+                        command=cmd_text, page=page,
+                        fallback_markup=mt5_back_keyboard())
+                    _answer(title or "refreshed")
+                    return
+                _answer("refreshed")
                 return
             _answer("unknown button")
         except Exception as exc:

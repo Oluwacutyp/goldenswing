@@ -8,11 +8,13 @@ Text formatting is untouched by construction: the conversion only
 deletes the trailing Next line and attaches a keyboard; bodies,
 section headers, code spans, emoji, and progress bars survive
 byte-identical, and the send/edit path is the same one the nav
-buttons already used.  (Markup standard, 2026-11-09: a result too
-long for one Telegram message — the full /status above all — can
-no longer be edited in place; it is delivered as fresh split
-messages with the same keyboard, and the pins below assert that
-shape for refresh.)
+buttons already used.  (Live edit, 2026-12-04 — owner order,
+supersedes the 2026-11-09 markup standard: a result too long for
+one Telegram message — the full /status above all — is now a
+live-page view edited in place, a compact hub with one button per
+section and over-long sections paginated in the same message.
+Nothing is ever dumped as fresh split messages for a known command;
+the pins below assert the hub shape for refresh.)
 
 Scope boundary, pinned: the legacy OANDA/paper command set in
 ``alerts.commands`` keeps its text CTAs (dead paper path — the
@@ -462,16 +464,19 @@ def test_refresh_and_config_keep_merged_keyboards(tmp_path, monkeypatch):
     api = FakeApi([])
     runner._tg_api = api
     runner._handle_callback_query(_callback("mt5:refresh"), {})
-    # Markup standard (2026-11-09): the full status is too long to
-    # edit into the tapped message, so refresh delivers it as fresh
-    # split messages — its merged next-action keyboard rides the
-    # send, intact.
-    assert not _edits(api)
-    assert sender.texts and "MT5 ENGINE STATUS" in sender.texts[0]
-    markup = json.dumps(sender.markups[-1])
+    # Live edit (owner order 2026-12-04 — no more 7–9-message dumps):
+    # refresh edits the tapped message in place with the hub (compact
+    # summary + section buttons); its merged next-action keyboard
+    # rides the edit, intact — nothing is dumped through the sender.
+    edits = _edits(api)
+    assert len(edits) == 1
+    assert "MT5 ENGINE STATUS" in edits[0]["text"]
+    assert sender.texts == []
+    markup = json.dumps(json.loads(edits[0]["reply_markup"]))
     assert "mt5:cmd:/trades" in markup
     assert "mt5:cmd:/playbooks" in markup
     assert "mt5:cmd:/health" in markup
+    assert "mt5:page:/status:" in markup
     api.calls.clear()
     runner._handle_callback_query(_callback("mt5:config"), {})
     edits = _edits(api)

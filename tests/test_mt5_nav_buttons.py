@@ -32,6 +32,12 @@ class _Journal:
     def records(self):
         return list(self._records)
 
+    def iter_records(self):
+        # Streaming twin of records() (memory-lane refactor: reporting
+        # now reads via iter_records); a fake that lacks it breaks every
+        # caller that streams the journal.
+        yield from self._records
+
 
 def _record(text, name="sweep_reversal"):
     return {"type": "evaluation", "kind": "playbook_eval",

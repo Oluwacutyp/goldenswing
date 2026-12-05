@@ -19,6 +19,7 @@ import pandas as pd
 import pytest
 
 from goldenswing.alerts.commands import CommandContext
+from goldenswing.alerts.markup import render_messages
 from goldenswing.execution.executor import OrderResult
 from goldenswing.execution.mt5_commands import (
     mt5_control_keyboard, mt5_control_with_next, mt5_router,
@@ -622,20 +623,23 @@ def test_cancel_pending_button_cancels_only_on_confirm(tmp_path):
 
 
 def test_refresh_button_delivers_fresh_status(tmp_path):
-    # Markup standard (2026-11-09): the full status renders to
-    # several Telegram messages — too long to edit into the tapped
-    # message — so refresh delivers it as fresh (split, lossless)
-    # messages through the send path instead of a doomed
-    # over-limit edit that Telegram would reject wholesale.
+    # Live edit (owner order 2026-12-04 — no more 7–9-message dumps):
+    # the full status renders to several Telegram messages, so
+    # refresh edits the tapped message in place with the live-page
+    # hub (compact summary + one button per section) instead of
+    # dumping fresh split messages through the send path.
     runner = _runner(tmp_path)
     runner.senders = [FakeSender()]
     api = FakeApi([_callback("mt5:refresh")])
     _poll_with(runner, api)
     sender = runner.senders[0]
-    assert sender.texts and "MT5 ENGINE STATUS" in sender.texts[0]
-    assert len(sender.texts[0]) > 4096     # the FULL status, uncut
-    assert sender.markups[-1]              # keyboard rides the reply
-    assert not [p for m, p in api.calls if m == "editMessageText"]
+    assert sender.texts == []  # nothing dumped
+    edits = [p for m, p in api.calls if m == "editMessageText"]
+    assert len(edits) == 1
+    assert "MT5 ENGINE STATUS" in edits[0]["text"]
+    assert len(render_messages(edits[0]["text"])) == 1
+    assert "mt5:page:/status:" in json.dumps(
+        json.loads(edits[0]["reply_markup"]))
     assert any(m == "answerCallbackQuery" for m, _ in api.calls)
 
 
@@ -649,9 +653,10 @@ def test_poller_routes_callback_query_updates(tmp_path, monkeypatch):
     runner._tg_offset = 0
     runner._last_poll = 0.0
     runner._poll_telegram_commands()
-    # The refresh result is delivered (via the split-send path —
-    # it is too long to edit in place; see the markup standard).
-    assert runner.senders[0].texts
+    # The refresh result is delivered as a live-page hub edit in
+    # place (owner order 2026-12-04) — no split-send dump.
+    assert not runner.senders[0].texts
+    assert [p for m, p in api.calls if m == "editMessageText"]
     assert any(m == "answerCallbackQuery" for m, _ in api.calls)
 
 
@@ -839,7 +844,11 @@ def test_owner_callback_tap_in_group_acts_with_derived_user_id(tmp_path):
     api = FakeApi([_callback("mt5:refresh", chat_id=int(ALERT_CHAT),
                              from_id=OWNER_INT)])
     _poll_with_chat_only(runner, api, chat_env=OWNER)
-    assert runner.senders[0].texts
+    # The refresh IS delivered — as an in-place edit, not fresh texts:
+    # the live-edit ship re-renders the hub into the tapped message
+    # instead of dumping split messages (the old texts assertion).
+    edits = [p for m, p in api.calls if m == "editMessageText"]
+    assert edits and "MT5 ENGINE STATUS" in edits[0]["text"]
     assert any(m == "answerCallbackQuery" for m, _ in api.calls)
 
 
@@ -971,12 +980,17 @@ def test_poller_still_silent_for_stranger_tap(tmp_path):
 def test_owner_callback_tap_acts_with_owner_user_id(tmp_path):
     # Live shape: the chat id IS the alert group (forecasts land
     # there), the user id is his.  Tapper matches the user id, the
-    # message's chat matches the chat id.
+    # message's chat matches the chat id.  Live edit (owner order
+    # 2026-12-04): refresh edits the tapped message in place with
+    # the hub — nothing is dumped through the sender anymore.
     runner = _runner(tmp_path)
     api = FakeApi([_callback("mt5:refresh", chat_id=int(ALERT_CHAT),
                              from_id=OWNER_INT)])
     _poll_with_owner_id(runner, api, OWNER, chat_env=ALERT_CHAT)
-    assert runner.senders[0].texts
+    assert not runner.senders[0].texts
+    edits = [p for m, p in api.calls if m == "editMessageText"]
+    assert len(edits) == 1
+    assert "MT5 ENGINE STATUS" in edits[0]["text"]
     assert any(m == "answerCallbackQuery" for m, _ in api.calls)
 
 

@@ -1,0 +1,264 @@
+"""Live pages for long Telegram command results (owner order 2026-12-04).
+
+A result too long for one Telegram message used to fall back to
+fresh split messages — /status dumped 7–9 messages into the chat.
+A live-page view keeps it to ONE message that edits in place: page 0
+is a compact hub (title + one key line per picked section + one
+button per section), later pages are the sections themselves, and a
+section longer than one message paginates into several pages of the
+same message.  Taps carry the command (``mt5:page:<command>:<page>``)
+and re-render the command fresh — no page state is kept anywhere, so
+a tap works after a restart and always shows fresh data.
+
+Splitting reuses :func:`goldenswing.alerts.markup._is_header` — the
+same predicate :func:`render_messages` packs sections by — so page
+boundaries align with the renderer's own sectioning.
+:func:`build_live_pages` returns ``None`` when it cannot build page
+callbacks (unknown command, or a callback that would exceed
+Telegram's 64-byte cap): the caller then falls back to the old
+split-send shape, never silence.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..alerts.markup import _is_header, render_messages
+
+_CALLBACK_PREFIX = "mt5:page:"
+_CALLBACK_LIMIT = 64           # Telegram callback_data hard limit
+_BUTTON_LABEL_LIMIT = 30       # section buttons stay tappable
+
+#: Hub picks per command (base name -> section-title substrings, in
+#: order): the key lines the owner reads first on the hub.  Commands
+#: without an entry get the first line of every section instead.
+HUB_PICKS = {
+    "/status": ("Feed", "Engine", "Open Positions",
+                "Today (UTC)", "why no trades"),
+}
+
+
+@dataclass
+class LivePage:
+    """One message of a live-page view: rendered HTML + keyboard."""
+
+    html: str
+    title: str                    # nav title (section title / "hub")
+    reply_markup: dict | None = None
+
+
+@dataclass
+class _Section:
+    title: str                    # header line, e.g. "📡 Feed"
+    body: str                     # lines after the header, joined
+
+
+def split_sections(text: str) -> list[_Section]:
+    """Split plain text on section headers (the renderer's predicate).
+
+    Section 0 is the document title (its header + any lines before
+    the next header); a text with no headers is one section with an
+    empty title.  Mirrors :func:`render_messages` grouping: a header
+    line starts a new section only when the current one is non-empty.
+    """
+    groups: list[list[str]] = []
+    current: list[str] = []
+    for line in (text or "").split("\n"):
+        if _is_header(line) and current:
+            groups.append(current)
+            current = []
+        current.append(line)
+    if current:
+        groups.append(current)
+    out: list[_Section] = []
+    for group in groups:
+        if group and _is_header(group[0]):
+            out.append(_Section(group[0], "\n".join(group[1:])))
+        else:
+            out.append(_Section("", "\n".join(group)))
+    return out
+
+
+def _first_line(body: str) -> str:
+    for line in body.split("\n"):
+        if line.strip():
+            return line
+    return ""
+
+
+def _fit_one_part(lines: list[str]) -> str | None:
+    """Join lines to one rendered part, dropping the longest
+    droppable line until it fits (or None when even the bare frame
+    cannot fit — the caller falls back to the split send).  The
+    first (title) and last (footer) lines are never dropped."""
+    while True:
+        text = "\n".join(lines)
+        if len(render_messages(text)) == 1:
+            return text
+        droppable = [i for i in range(1, len(lines) - 1)
+                     if lines[i].strip()]
+        if not droppable:
+            return None
+        longest = max(droppable, key=lambda i: len(lines[i]))
+        lines = [ln for j, ln in enumerate(lines) if j != longest]
+
+
+def _page_callback(command: str, page: int) -> str | None:
+    data = f"{_CALLBACK_PREFIX}{command}:{page}"
+    if len(data.encode("utf-8")) > _CALLBACK_LIMIT:
+        return None
+    return data
+
+
+def _section_rows(command: str, sections: list[_Section],
+                  first_page: dict[int, int]) -> list | None:
+    """One button per section (2 per row); None when any callback
+    would exceed the cap."""
+    rows: list = []
+    row: list = []
+    for idx, sec in enumerate(sections[1:], start=1):
+        label = sec.title
+        if len(label) > _BUTTON_LABEL_LIMIT:
+            label = label[:_BUTTON_LABEL_LIMIT - 1] + "…"
+        data = _page_callback(command, first_page[idx])
+        if data is None:
+            return None
+        row.append({"text": label, "callback_data": data})
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return rows
+
+
+def _has_refresh(rows: list) -> bool:
+    return any(b.get("callback_data") == "mt5:refresh"
+               for row in rows for b in row)
+
+
+def _nav_buttons(command: str, page: int, last: int) -> list | None:
+    """Prev / Hub / Next row for a section page (page 0 is the hub,
+    so it has no nav row); None when a callback would exceed the
+    cap.  Page 1 shows Hub instead of Prev (both go to page 0)."""
+    if page == 0:
+        return []
+    row: list = []
+    if page > 1:
+        data = _page_callback(command, page - 1)
+        if data is None:
+            return None
+        row.append({"text": "‹ Prev", "callback_data": data})
+    data = _page_callback(command, 0)
+    if data is None:
+        return None
+    row.append({"text": "« Hub", "callback_data": data})
+    if page < last:
+        data = _page_callback(command, page + 1)
+        if data is None:
+            return None
+        row.append({"text": "Next ›", "callback_data": data})
+    return [row]
+
+
+def build_live_pages(text: str, *, command: str,
+                     base_markup: dict | None = None,
+                     ) -> list[LivePage] | None:
+    """Build the live-page view for one command result.
+
+    ``command`` is the full typed command line (``/status``,
+    ``/assess all``) — page taps re-render it.  ``base_markup`` is
+    the result's effective keyboard; its rows ride on every page.
+    Returns ``None`` when no page view can be built (see the module
+    docstring) — the caller falls back to the split send.
+    """
+    command = (command or "").strip()
+    if not command or not (text or "").strip():
+        return None
+    base_rows = [list(row) for row in
+                 (base_markup or {}).get("inline_keyboard", [])]
+    sections = split_sections(text)
+    title = sections[0].title or _first_line(sections[0].body)
+
+    if len(sections) < 2:
+        # Headerless text: no hub, no section buttons — paginate the
+        # raw rendered parts with Prev/Next only.
+        parts = render_messages(text)
+        pages: list[LivePage] = []
+        for i, part in enumerate(parts):
+            rows = [list(r) for r in base_rows]
+            row: list = []
+            if i > 0:
+                data = _page_callback(command, i - 1)
+                if data is None:
+                    return None
+                row.append({"text": "‹ Prev", "callback_data": data})
+            if i < len(parts) - 1:
+                data = _page_callback(command, i + 1)
+                if data is None:
+                    return None
+                row.append({"text": "Next ›", "callback_data": data})
+            if row:
+                rows.append(row)
+            pages.append(LivePage(
+                html=part, title=title or "page",
+                reply_markup={"inline_keyboard": rows} if rows else None))
+        return pages
+
+    # Flat section pages: hub is page 0, section pages are 1..last.
+    html_pages: list[tuple[str, str]] = []  # (html, nav title)
+    first_page: dict[int, int] = {}
+    for idx, sec in enumerate(sections[1:], start=1):
+        first_page[idx] = len(html_pages) + 1  # +1 for the hub
+        sec_text = sec.title
+        if sec.body.strip():
+            sec_text += "\n" + sec.body
+        for part in render_messages(sec_text):
+            html_pages.append((part, sec.title))
+    last = len(html_pages)
+
+    picks = HUB_PICKS.get(command.split()[0].lower())
+    if picks:
+        picked: list[str] = []
+        for pick in picks:
+            for sec in sections[1:]:
+                if pick.lower() in sec.title.lower():
+                    first = _first_line(sec.body)
+                    if first:
+                        picked.append(first)
+                    break
+    else:
+        picked = [ln for ln in
+                  (_first_line(sec.body) for sec in sections[1:])
+                  if ln]
+    hub_html = _fit_one_part(
+        [title, ""] + picked + [
+            "",
+            (f"📑 {len(sections) - 1} sections — tap one to read it "
+             "in place."),
+        ])
+    if hub_html is None:
+        return None
+    section_rows = _section_rows(command, sections, first_page)
+    if section_rows is None:
+        return None
+
+    pages = []
+    hub_rows = [list(r) for r in base_rows]
+    hub_rows += section_rows
+    if not _has_refresh(hub_rows):
+        data = _page_callback(command, 0)
+        if data is None:
+            return None
+        hub_rows.append([{"text": "🔄 Refresh", "callback_data": data}])
+    pages.append(LivePage(html=hub_html, title=title or "hub",
+                          reply_markup={"inline_keyboard": hub_rows}))
+    for n, (html, sec_title) in enumerate(html_pages, start=1):
+        rows = [list(r) for r in base_rows]
+        nav = _nav_buttons(command, n, last)
+        if nav is None:
+            return None
+        rows += nav
+        pages.append(LivePage(
+            html=html, title=sec_title or title or "page",
+            reply_markup={"inline_keyboard": rows} if rows else None))
+    return pages
