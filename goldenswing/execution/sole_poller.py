@@ -80,11 +80,13 @@ process table on any host.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
 ENGINE_SCRIPT = "run_mt5.py"
 ENGINE_NO_POLL_FLAG = "--no-poll-commands"
@@ -94,6 +96,14 @@ ENGINE_NO_POLL_FLAG = "--no-poll-commands"
 # it, or kill it (killing it would orphan the child and kill the
 # restart loop).
 _SUPERVISOR_PID_ENV = "GS_MT5_SUPERVISOR_PID"
+#: The supervisor PID file (next to the journal, i.e. in the
+#: heartbeat dir): the supervisor writes its pid here at startup so
+#: the claim can exclude it even when the env var is lost (2026-12-05
+#: round 4: env-only exclusion let a claim taskkill the supervisor
+#: itself — exit code 1, no cleanup, no attempt 3, prompt back).
+#: A stale file (pid not a live run_mt5.py process) is ignored: the
+#: exclusion only ever applies to pids in the enumerated table.
+_SUPERVISOR_PID_FILE = "mt5_SUPERVISOR"
 # A poll heartbeat is fresh while the holder polled this recently;
 # a newer poller gets this long from its start before it must prove
 # it answers (or before a yielded engine's grace has elapsed).
@@ -335,15 +345,40 @@ def _list_python_processes(run=None) -> tuple[list[EngineProcess], str]:
     return [], f"{ps_err}; wmic fallback returned nothing usable"
 
 
-def _supervisor_pid() -> int | None:
+def _read_supervisor_pid_file(heartbeat_dir) -> int | None:
+    """The supervisor's pid from its PID file (``mt5_SUPERVISOR``,
+    JSON ``{"pid", "run_id", "started_at"}`` next to the journal),
+    or None when the file is missing / torn / names no positive
+    int.  Never raises."""
+    if not heartbeat_dir:
+        return None
+    try:
+        data = json.loads(
+            (Path(heartbeat_dir) / _SUPERVISOR_PID_FILE).read_text(
+                encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - a torn file reads as missing
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        return None
+    return pid or None
+
+
+def _supervisor_pid(heartbeat_dir=None) -> int | None:
     """The supervisor's PID (env, set by the supervisor when it
-    spawns the engine child), or None when this process was not
-    spawned by a supervisor."""
+    spawns the engine child; else the supervisor PID file in the
+    heartbeat dir), or None when this process was not spawned by a
+    supervisor and no PID file names one."""
     try:
         pid = int(os.environ.get(_SUPERVISOR_PID_ENV) or 0)
     except (TypeError, ValueError):
         return None
-    return pid or None
+    if pid:
+        return pid
+    return _read_supervisor_pid_file(heartbeat_dir)
 
 
 def _is_engine_process(proc: EngineProcess) -> bool:
@@ -520,8 +555,10 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
     # The supervisor (same script, never polls) is not an engine
     # process: it is never listed, yielded to, or killed — a child
     # killing its own supervisor would orphan itself and kill the
-    # restart loop (2026-12-05).
-    _sup_pid = _supervisor_pid()
+    # restart loop (2026-12-05).  The pid comes from the env first,
+    # the supervisor PID file second (round 4: env-only exclusion
+    # let a claim taskkill the supervisor when the var was lost).
+    _sup_pid = _supervisor_pid(heartbeat_dir)
     engines = [p for p in procs
                if _is_engine_process(p) and p.pid != _sup_pid]
     others = [p for p in engines if p.pid != own_pid]

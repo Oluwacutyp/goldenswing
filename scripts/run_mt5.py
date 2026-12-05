@@ -30,16 +30,20 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import signal
 import subprocess
 import sys
 import time
+import urllib.request
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
+from goldenswing.execution.sole_poller import _SUPERVISOR_PID_FILE
 from goldenswing.feed.mt5 import MT5Feed, MT5FeedConfig
 
 
@@ -287,6 +291,100 @@ def _write_marker_text(journal_dir: Path, text: str) -> None:
         pass
 
 
+def _write_supervisor_pid_file(journal_dir: Path,
+                               run_id: str) -> dict | None:
+    """Write the supervisor PID file (``mt5_SUPERVISOR`` next to the
+    journal): the claim's fallback when the env var is lost (round 4:
+    env-only exclusion let a claim taskkill the supervisor itself).
+    Atomic tmp + replace; best-effort, never raises."""
+    data = {"pid": os.getpid(), "run_id": run_id,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                        time.gmtime())}
+    try:
+        tmp = journal_dir / (_SUPERVISOR_PID_FILE + ".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(journal_dir / _SUPERVISOR_PID_FILE)
+    except OSError:
+        return None
+    return data
+
+
+def _remove_supervisor_pid_file(journal_dir: Path) -> None:
+    """Best-effort removal of the supervisor PID file (clean exit /
+    give-up).  A killed supervisor leaves a stale file behind; the
+    claim ignores it (pid not a live run_mt5.py process)."""
+    with contextlib.suppress(OSError):
+        (journal_dir / _SUPERVISOR_PID_FILE).unlink(missing_ok=True)
+
+
+def _supervisor_log(journal_dir: Path, text: str) -> None:
+    """Append one lifecycle line to ``mt5_SUPERVISOR.log`` (the trail
+    a vanished supervisor leaves on the box).  Best-effort."""
+    try:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with open(journal_dir / "mt5_SUPERVISOR.log", "a",
+                  encoding="utf-8") as fh:
+            fh.write(f"{stamp} {text}\n")
+    except OSError:
+        pass
+
+
+def _read_heartbeat_phase(journal_dir: Path) -> str | None:
+    """The last process heartbeat's phase (e.g. ``warmup:qm_d1``),
+    or None.  Best-effort — a torn file reads as missing."""
+    try:
+        data = json.loads(
+            (journal_dir / "mt5_HEARTBEAT").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - best-effort
+        return None
+    if not isinstance(data, dict):
+        return None
+    phase = data.get("phase")
+    return str(phase) if phase else None
+
+
+def _send_supervisor_alert(text: str) -> None:
+    """Best-effort Telegram alert from the supervisor (give-up): the
+    owner sees it in chat, not just the console.  No token or chat
+    configured = silent no-op.  Never raises."""
+    token = os.environ.get("GS_TELEGRAM_BOT_TOKEN")
+    chat = os.environ.get("GS_TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=json.dumps({"chat_id": chat,
+                             "text": text}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
+    except Exception:  # noqa: BLE001, S110 - alert is best-effort
+        pass
+
+
+def _supervisor_give_up(journal_dir: Path, death: str,
+                        rapid: int) -> int:
+    """Loud give-up: marker + console + chat + self-log.  The
+    supervisor must never give up silently (round 4: the 13:19
+    screenshot showed the prompt back with no give-up message).
+    Returns 1."""
+    text = (f"supervisor gave up after {rapid} rapid deaths "
+            f"(last: {death}) — fix the crash (see mt5_FAULT.log "
+            "next to the journal) and restart by hand")
+    _write_marker_text(journal_dir, text)
+    _supervisor_log(journal_dir, f"GIVING UP: {text}")
+    print(f"MT5 supervisor: GIVING UP after {rapid} rapid deaths "
+          f"(last: {death}) — the engine dies within "
+          f"{_RAPID_DEATH_WINDOW_S:.0f}s of starting. Fix the crash "
+          "(see mt5_FAULT.log next to the journal) and restart "
+          "by hand.", flush=True)
+    _send_supervisor_alert(f"MT5 supervisor: GIVING UP after {rapid} "
+                            f"rapid deaths (last: {death})")
+    return 1
+
+
 def _deliberate_stop_reason(marker: str | None) -> str | None:
     """Marker text for a deliberate/config stop (never restarted),
     or None when the death is unexpected and must be restarted."""
@@ -381,6 +479,16 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     backoff = 5.0
     restarts = 0
     rapid = 0
+    run_id = uuid.uuid4().hex[:12]
+    # The PID file is the claim's fallback when the env var is lost
+    # (round 4); the self-log is the trail a vanished supervisor
+    # leaves on the box.  Both are removed on a clean exit / give-up
+    # (see the finally); a killed supervisor leaves a stale PID file
+    # the claim ignores.
+    _write_supervisor_pid_file(journal_dir, run_id)
+    _supervisor_log(journal_dir,
+                    f"supervisor started (pid {os.getpid()}, "
+                    f"run {run_id})")
     try:
         while True:
             if stop_requested:
@@ -392,10 +500,41 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             env[_SUPERVISOR_PID_ENV] = str(os.getpid())
             print(f"MT5 supervisor: starting engine "
                   f"(attempt {restarts + 1})…", flush=True)
+            _supervisor_log(journal_dir,
+                            f"starting engine (attempt {restarts + 1})")
             started = time.monotonic()
-            proc = spawn(child_argv, env=env)
-            rc = _wait_interruptible(
-                proc, lambda: stop_requested, sleep_fn=sleep_fn)
+            try:
+                proc = spawn(child_argv, env=env)
+                rc = _wait_interruptible(
+                    proc, lambda: stop_requested, sleep_fn=sleep_fn)
+            except Exception as exc:  # noqa: BLE001 - supervisor
+                # A spawn / wait failure must never kill the
+                # supervisor silently (round 4): name it loudly,
+                # count it as a rapid death, and keep supervising
+                # — or give up loudly after the limit.
+                death = (f"supervisor error: "
+                         f"{type(exc).__name__}: {exc}")
+                print(f"MT5 supervisor: {death} — retrying",
+                      flush=True)
+                _supervisor_log(journal_dir, death)
+                _write_marker_text(journal_dir, death)
+                lifetime = time.monotonic() - started
+                if lifetime < _RAPID_DEATH_WINDOW_S:
+                    rapid += 1
+                else:
+                    rapid = 0
+                if rapid >= _RAPID_DEATH_LIMIT:
+                    return _supervisor_give_up(journal_dir, death,
+                                               rapid)
+                restarts += 1
+                if max_restarts is not None and restarts > max_restarts:
+                    raise RuntimeError(
+                        f"supervisor: restart limit reached ({death})")
+                print(f"MT5 supervisor: engine died ({death}) — "
+                      f"restarting in {backoff:.0f}s", flush=True)
+                sleep_fn(backoff)
+                backoff = min(backoff * 2, 60.0)
+                continue
             lifetime = time.monotonic() - started
             if stop_requested or rc is None:
                 _terminate_proc(proc)
@@ -417,32 +556,26 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 # Hard kill: the child left no marker (a hard kill
                 # writes nothing) — name it from the exit code so
                 # the next start reports it instead of guessing.
+                # The last heartbeat phase rides along when one is
+                # present, so the next start names WHERE it died
+                # (round 4: warmup:qm_d1).
                 death = _describe_returncode(rc)
+                phase = _read_heartbeat_phase(journal_dir)
                 _write_marker_text(
                     journal_dir,
                     f"hard kill: no death marker left, {death}, "
-                    f"lived {lifetime:.0f}s")
+                    f"lived {lifetime:.0f}s"
+                    + (f" (last heartbeat: {phase})"
+                       if phase else ""))
             else:
                 death = marker
+            _supervisor_log(journal_dir, f"engine died ({death})")
             if lifetime < _RAPID_DEATH_WINDOW_S:
                 rapid += 1
             else:
                 rapid = 0
             if rapid >= _RAPID_DEATH_LIMIT:
-                _write_marker_text(
-                    journal_dir,
-                    f"supervisor gave up after {rapid} rapid deaths "
-                    f"(last: {death}) — fix the crash (see "
-                    "mt5_FAULT.log next to the journal) and "
-                    "restart by hand")
-                print(f"MT5 supervisor: GIVING UP after {rapid} "
-                      f"rapid deaths (last: {death}) — the engine "
-                      "dies within "
-                      f"{_RAPID_DEATH_WINDOW_S:.0f}s of starting. "
-                      "Fix the crash (see mt5_FAULT.log next to "
-                      "the journal) and restart by hand.",
-                      flush=True)
-                return 1
+                return _supervisor_give_up(journal_dir, death, rapid)
             restarts += 1
             if max_restarts is not None and restarts > max_restarts:
                 raise RuntimeError(
@@ -452,6 +585,7 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             sleep_fn(backoff)
             backoff = min(backoff * 2, 60.0)
     finally:
+        _remove_supervisor_pid_file(journal_dir)
         if _old_handler is not None:
             with contextlib.suppress(Exception):  # best-effort restore
                 signal.signal(signal.SIGINT, _old_handler)

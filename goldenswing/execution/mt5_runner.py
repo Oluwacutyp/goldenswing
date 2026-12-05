@@ -5503,6 +5503,64 @@ class MT5Runner:
             return None
 
     # --------------------------------- candidate instances (P0-1)
+    #: Disposition a touch carries while its order leg is running.
+    #: The attempt is PERSISTED before the order path runs, so a hard
+    #: death inside it (native crash / os._exit / external kill — no
+    #: Python unwinding, so the terminal mark after the execute never
+    #: lands) still leaves the touch disposed: the next restart skips
+    #: it instead of re-evaluating the same killing touch and dying
+    #: at the same step (2026-12-05 round 4: qm_d1 killed the engine
+    #: on three consecutive starts).  Overwritten with the real
+    #: terminal disposition when the execute returns.
+    _DISPATCH_ATTEMPTED = "dispatch_attempted"
+
+    def _persist_seen_instances(self, seen: dict[str, str]) -> None:
+        """Write the seen set to disk (atomic tmp + replace).
+        Best-effort durability; never raises."""
+        try:
+            self._seen_instances_path.parent.mkdir(
+                parents=True, exist_ok=True)
+            tmp = self._seen_instances_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(seen), encoding="utf-8")
+            tmp.replace(self._seen_instances_path)
+        except Exception:
+            pass  # best-effort durability; the in-memory set and
+            # the cursors still dedupe within this process.
+
+    def _mark_instance_seen(self, key: str, disposition: str) -> None:
+        """Record one setup instance's terminal disposition and
+        persist it (bounded: the oldest entries fall off past
+        10,000 — a setup older than 10,000 routed instances is
+        far outside any validity window anyway).
+
+        A key already carrying a real disposition is never
+        overwritten; a key carrying only the ``dispatch_attempted``
+        sentinel (the order leg died hard before it could report)
+        IS overwritten with the real disposition when the execute
+        returns — the sentinel is a placeholder, never an outcome.
+        """
+        seen = self._load_seen_instances()
+        if key in seen and seen[key] != self._DISPATCH_ATTEMPTED:
+            return
+        seen[key] = disposition
+        while len(seen) > 10000:
+            seen.pop(next(iter(seen)))
+        self._persist_seen_instances(seen)
+
+    def _unmark_instance_seen(self, key: str) -> None:
+        """Remove one instance from the seen set (in-memory + file):
+        the qm_m5 friction refusal leaves a setup alive for the next
+        close, so a pre-marked attempt must come back out.  No-op
+        when the key is absent.  Never raises."""
+        try:
+            seen = self._load_seen_instances()
+            if key not in seen:
+                return
+            del seen[key]
+            self._persist_seen_instances(seen)
+        except Exception:  # noqa: BLE001, S110 - best-effort
+            pass
+
     def _load_seen_instances(self) -> dict[str, str]:
         """The durable seen-instance set (lazy, fail-open to an
         empty set only when the sidecar does not exist yet; a
@@ -5529,27 +5587,6 @@ class MT5Runner:
                 pass
         self._seen_instances = seen
         return seen
-
-    def _mark_instance_seen(self, key: str, disposition: str) -> None:
-        """Record one setup instance's terminal disposition and
-        persist it (bounded: the oldest entries fall off past
-        10,000 — a setup older than 10,000 routed instances is
-        far outside any validity window anyway)."""
-        seen = self._load_seen_instances()
-        if key in seen:
-            return
-        seen[key] = disposition
-        while len(seen) > 10000:
-            seen.pop(next(iter(seen)))
-        try:
-            self._seen_instances_path.parent.mkdir(
-                parents=True, exist_ok=True)
-            tmp = self._seen_instances_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(seen), encoding="utf-8")
-            tmp.replace(self._seen_instances_path)
-        except Exception:
-            pass  # best-effort durability; the in-memory set and
-            # the cursors still dedupe within this process.
 
     def _announce_assessment(self, record: dict | None) -> None:
         """Send one LIVE terminal evaluation's rendered market
@@ -20591,6 +20628,13 @@ class MT5Runner:
                 self._book_mirror_native(
                     "qm_m5", "qm_m5_native", key=key, sig=sig,
                     prov=prov, disposition="proposed")
+                # ROUND 4 — same pre-mark as qm_d1: the attempt is
+                # persisted before the order leg runs, so a hard
+                # death inside it leaves the touch disposed and the
+                # next restart skips it instead of dying at the same
+                # touch again.  (The friction stays-alive path
+                # below unmarks it, so RULING 6 is preserved.)
+                self._mark_instance_seen(key, self._DISPATCH_ATTEMPTED)
                 _pre = self._order_snapshot(stats)
                 try:
                     _holding = bool(self.tick_manager.tickets())
@@ -20635,7 +20679,11 @@ class MT5Runner:
                     # consume the setup — the dedupe cursor holds
                     # BELOW this touch, so the next M5 close
                     # re-evaluates it (the arm-stays-alive pattern,
-                    # applied to the native route's cursor).
+                    # applied to the native route's cursor).  The
+                    # round-4 pre-mark comes back out with it, or
+                    # the touch would be consumed after all.
+                    self._unmark_instance_seen(key)
+                    seen.pop(key, None)
                     self.journal.log_note(
                         f"mt5 qm_m5: friction refusal at "
                         f"{touch['touch_ts']} — setup stays alive, "
@@ -20646,11 +20694,14 @@ class MT5Runner:
                         int(cand.signal_index))
                     # Terminal disposition: this instance can
                     # never be routed again, in this process or
-                    # any later one (durable seen set).
-                    if key not in seen:
-                        self._mark_instance_seen(
-                            key, _outcome_code or "terminal")
-                        seen[key] = _outcome_code or "terminal"
+                    # any later one (durable seen set).  The mark
+                    # is unconditional now: _mark_instance_seen
+                    # overwrites the round-4 attempt sentinel with
+                    # the real disposition and never overwrites a
+                    # real one.
+                    self._mark_instance_seen(
+                        key, _outcome_code or "terminal")
+                    seen[key] = _outcome_code or "terminal"
                     if _outcome_code == _FRICTION_CODE:
                         self.journal.log_note(
                             f"mt5 qm_m5: friction refusal at "
@@ -21648,6 +21699,19 @@ class MT5Runner:
                 self._book_mirror_native(
                     "qm_d1", "qm_d1_native", key=key, sig=sig,
                     prov=prov, disposition="proposed")
+                # ROUND 4 — mark the touch as dispatch-attempted
+                # BEFORE the order leg runs, and persist it.  A hard
+                # death inside the execute (native crash / os._exit
+                # / external kill — no Python unwinding, so the
+                # try/except below never runs and the terminal mark
+                # after it never lands) left the touch unmarked, so
+                # every restart re-evaluated the SAME touch and died
+                # at the same step (2026-12-05: qm_d1 killed the
+                # engine on three consecutive starts).  The attempt
+                # mark makes the next restart skip the touch and get
+                # past warmup; the terminal mark after the execute
+                # overwrites the sentinel on a clean run.
+                self._mark_instance_seen(key, self._DISPATCH_ATTEMPTED)
                 _pre = (self._order_snapshot(stats)
                         if isinstance(stats, dict) else None)
                 try:
@@ -24096,11 +24160,20 @@ class MT5Runner:
         except Exception:  # noqa: BLE001 - marker is best-effort
             return
         if text:
-            self._send_startup_progress(
-                f"MT5 engine: previous run died — {text}")
             # The named death supersedes the heartbeat: drop a
             # stale one silently so one death is never reported
-            # twice.
+            # twice — but its PHASE rides along first, so the next
+            # start names WHERE the engine died (round 4: the
+            # supervisor's hard-kill marker alone never said
+            # warmup:qm_d1).
+            try:
+                hb = self._read_process_heartbeat()
+                phase = hb.get("phase") if hb else None
+            except Exception:  # noqa: BLE001 - heartbeat best-effort
+                phase = None
+            self._send_startup_progress(
+                f"MT5 engine: previous run died — {text}"
+                + (f" (last heartbeat: {phase})" if phase else ""))
             try:
                 self._heartbeat_path().unlink(missing_ok=True)
             except OSError:
