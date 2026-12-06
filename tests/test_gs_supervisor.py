@@ -586,10 +586,18 @@ def test_main_with_no_argv_forwards_engine_args(monkeypatch):
         ["run_mt5.py", "--journal", "/tmp/x/mt5_journal.jsonl",
          "--symbol", "XAUUSD"])
     assert mod.main() == 1
-    assert seen["argv"] == [
-        sys.executable,
-        seen["argv"][1],
-        "--mt5-supervisor",
+    # (2026-12-06 19:39 UTC fix: the execv argv now also carries
+    # --supervisor-token <12 hex> between the flag and the engine
+    # args — the exact-equality pin below is updated for the new
+    # intended shape, not weakened: the engine args must still
+    # arrive in order, and the token must be present and hex.)
+    assert seen["argv"][:2] == [sys.executable, seen["argv"][1]]
+    assert seen["argv"][2] == "--mt5-supervisor"
+    assert seen["argv"][3] == "--supervisor-token"
+    token = seen["argv"][4]
+    assert len(token) == 12
+    int(token, 16)  # hex
+    assert seen["argv"][5:] == [
         "--journal", "/tmp/x/mt5_journal.jsonl",
         "--symbol", "XAUUSD"]
     assert seen["argv"][1].endswith("run_mt5.py")

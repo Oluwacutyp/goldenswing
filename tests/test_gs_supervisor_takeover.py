@@ -50,6 +50,7 @@ self-enumeration) and pass on both sides.
 import json
 import os
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from tests.test_gs_race_selfheal import (
     _ENGINE_CMD,
@@ -63,6 +64,7 @@ from tests.test_gs_supervisor import (
 )
 from tests.test_gs_supervisor_field_clear import (
     _CHILD_CMD,
+    _OLD,
     _SUP_CMD,
     _DynamicRun,
     _journal_records,
@@ -472,3 +474,335 @@ def test_takeover_second_check_catches_late_stale_supervisor(tmp_path):
     takes = _takeover_records(tmp_path)
     assert len(takes) == 1
     assert takes[0]["other_pid"] == 4444
+
+
+# ------------------------------------------------------- 2026-12-06 19:39 UTC
+# incident: the takeover build yielded to a 2s-old phantom while
+# the genuinely stale supervisor (8h old) was missing from the
+# CIM table. The start never converged to one running engine.
+#
+# Two failure modes, pinned here:
+# (a) PARTIAL TABLE — CIM misses a supervisor wmic sees. The
+#     check decided on the partial table and never found the
+#     stale one.
+# (b) HANDOVER PHANTOM — a supervisor-shaped row 2s old, born
+#     with this very start (Windows os.execv handover). Pid-only
+#     self-exclusion cannot see it; only a start token can.
+#
+# The fix: the supervisor carries a unique start token in its
+# command line (--supervisor-token <hex>, minted at execv);
+# enumeration is the UNION of CIM + wmic, retried until the
+# self row is in the table; the decision considers ALL other
+# supervisors (take over every stale one, oldest first) and a
+# dateless row can no longer veto a stale takeover.
+
+
+_TOKEN = "a1b2c3d4e5f6"
+_SUP_CMD_TOK = _SUP_CMD + " --supervisor-token " + _TOKEN
+
+
+class _CimWmicRun:
+    """Fake run with SEPARATE CIM and wmic views of the process
+    table: CIM can miss rows wmic sees (the live 19:39 UTC shape
+    — CIM missed the 8h-old stale supervisor). powershell returns
+    the CIM view as JSON; wmic returns the wmic view as CSV;
+    taskkill removes the pid from both views (refused for 9999).
+    ``wmic_lags_kill`` keeps a taskkilled pid in the wmic view
+    (WMI lag) so kill verification can be tested."""
+
+    def __init__(self, cim_rows, wmic_rows, *, wmic_lags_kill=False):
+        self.cim_live = {r["ProcessId"]: dict(r) for r in cim_rows}
+        self.wmic_live = {r["ProcessId"]: dict(r) for r in wmic_rows}
+        self._wmic_lags_kill = wmic_lags_kill
+        self.taskkills: list[int] = []
+
+    def __call__(self, argv):
+        if argv[0] == "powershell":
+            rows = [dict(r) for r in self.cim_live.values()]
+            return SimpleNamespace(returncode=0,
+                                   stdout=json.dumps(rows))
+        if argv[0] == "wmic":
+            lines = ["Node,CommandLine,CreationDate,ProcessId"]
+            for r in self.wmic_live.values():
+                lines.append(
+                    f"EC2AMAZ-TEST,{r['CommandLine']},"
+                    f"{r['CreationDate']},{r['ProcessId']}")
+            return SimpleNamespace(
+                returncode=0, stdout="\n".join(lines) + "\n")
+        if argv[0] == "taskkill":
+            pid = int(argv[2])
+            self.taskkills.append(pid)
+            if pid == 9999:
+                return SimpleNamespace(returncode=1, stdout="")
+            self.cim_live.pop(pid, None)
+            if not self._wmic_lags_kill:
+                self.wmic_live.pop(pid, None)
+            return SimpleNamespace(returncode=0, stdout="")
+        return SimpleNamespace(returncode=0, stdout="")
+
+
+def _supervise_with_token(mod, tmp_path, spawn, run, token, **kw):
+    """_supervise as the supervisor fate runs it: argv carries
+    --supervisor-token <token> (main() puts it there at execv).
+    The literal flag (not mod.SUPERVISOR_TOKEN_FLAG) so the
+    failing-first run reaches the DECISION on the base instead
+    of AttributeErroring in the helper."""
+    return mod._supervise(
+        ["--supervisor-token", token],
+        spawn=spawn, sleep_fn=lambda s: None,
+        journal_dir=tmp_path, proc_run=run, **kw)
+
+
+def test_handover_phantom_with_own_token_does_not_block_start(
+        tmp_path):
+    """[FF] THE PHANTOM SHAPE: a supervisor-shaped row 2s old,
+    carrying THIS start's token (the Windows execv handover —
+    one start briefly shows two supervisor-flagged rows under
+    different pids), must never count as "another supervisor":
+    the start spawns, the phantom is never killed, never yielded
+    to. On the base the phantom is older than self by 2s, so the
+    60s window yields (exit 2) and no engine ever runs."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK),
+            _cim_row(4596, _wmi_ts(now - timedelta(seconds=2)),
+                     _SUP_CMD_TOK)]
+    fake = FakeRun(rows)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_token(mod, tmp_path, spawn, fake, _TOKEN,
+                               max_attempts=1)
+    assert rc == 1  # max_attempts bound — it SPAWNED
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == []
+    assert _already_running_records(tmp_path) == []
+    assert _takeover_records(tmp_path) == []
+    # The token never leaks to the engine child.
+    assert "--supervisor-token" not in spawn.calls[0][0]
+    assert _TOKEN not in spawn.calls[0][0]
+
+
+def test_partial_table_missing_stale_supervisor_still_converges(
+        tmp_path):
+    """[FF] THE LIVE 19:39 UTC SHAPE: CIM shows self + the 2s-old
+    phantom but MISSES the 8h-old stale supervisor (and its
+    engine); wmic sees all four. The start must still converge:
+    the stale supervisor is taken over, its engine cleared, the
+    engine spawns — the phantom is ignored (own token). On the
+    base the enumeration is CIM-only, so the stale supervisor is
+    invisible and the start yields to the phantom (exit 2)."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(hours=8)
+    cim = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK),
+           _cim_row(4596, _wmi_ts(now - timedelta(seconds=2)),
+                    _SUP_CMD_TOK)]
+    wmic = cim + [_cim_row(3624, _wmi_ts(old), _SUP_CMD),
+                  _cim_row(1111, _wmi_ts(old), _CHILD_CMD)]
+    run = _CimWmicRun(cim, wmic)
+    spawn = _FakeSpawn([1])
+    alerts: list = []
+    rc = _supervise_with_token(mod, tmp_path, spawn, run, _TOKEN,
+                               max_attempts=1,
+                               alert_fn=alerts.append)
+    assert rc == 1  # max_attempts bound — it SPAWNED
+    assert len(spawn.calls) == 1
+    assert run.taskkills == [3624, 1111]
+    assert 4596 not in run.taskkills
+    assert 3624 not in run.wmic_live
+    takes = _takeover_records(tmp_path)
+    assert len(takes) == 1
+    assert takes[0]["other_pid"] == 3624
+    assert takes[0]["terminated"] == [3624]
+    assert _already_running_records(tmp_path) == []
+    assert len(alerts) == 1
+    assert "3624" in alerts[0]
+
+
+def test_dateless_row_does_not_veto_stale_takeover(tmp_path):
+    """[FF] A dateless other supervisor (no CreationDate) must
+    not veto the takeover of a genuinely stale dated one. The
+    old code picked the OLDEST other supervisor by (created or
+    datetime.min, pid) — a dateless row sorts FIRST — and yielded
+    to it, so the stale supervisor survived forever. The stale
+    one is taken over here; the dateless one is never killed,
+    and the start then yields to IT (the pinned dateless rule —
+    never take over blind — still stands)."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(hours=8)
+    rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK),
+            _cim_row(4444, None, _SUP_CMD),
+            _cim_row(5555, _wmi_ts(old), _SUP_CMD)]
+    fake = FakeRun(rows)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_token(mod, tmp_path, spawn, fake, _TOKEN,
+                               max_attempts=5)
+    takes = _takeover_records(tmp_path)
+    assert len(takes) == 1
+    assert takes[0]["other_pid"] == 5555
+    assert takes[0]["terminated"] == [5555]
+    assert 4444 in fake.live  # dateless row never killed
+    assert 4444 not in fake.taskkills
+    # Then it yields to the dateless row (pinned rule), exit 2.
+    assert rc == 2
+    assert spawn.calls == []
+
+
+def test_three_stale_supervisors_all_taken_over(tmp_path):
+    """[FF] THREE stale supervisors (10h, 5h and 2h old) plus
+    their engines: the start takes over ALL THREE (oldest first,
+    re-enumerating after each kill), clears all three engines,
+    and spawns — at spawn time NO stale supervisor remains. On
+    the base only two are taken over (startup check + the single
+    re-check); the third survives and the start spawns a
+    competing engine next to it."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK),
+            _cim_row(4444, _wmi_ts(now - timedelta(hours=10)),
+                     _SUP_CMD),
+            _cim_row(5555, _wmi_ts(now - timedelta(hours=5)),
+                     _SUP_CMD),
+            _cim_row(6666, _wmi_ts(now - timedelta(hours=2)),
+                     _SUP_CMD),
+            _cim_row(1111, _wmi_ts(now - timedelta(hours=10)),
+                     _CHILD_CMD),
+            _cim_row(2222, _wmi_ts(now - timedelta(hours=5)),
+                     _CHILD_CMD),
+            _cim_row(3333, _wmi_ts(now - timedelta(hours=2)),
+                     _CHILD_CMD)]
+    fake = FakeRun(rows)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_token(mod, tmp_path, spawn, fake, _TOKEN,
+                               max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    takes = _takeover_records(tmp_path)
+    assert [t["other_pid"] for t in takes] == [4444, 5555, 6666]
+    assert fake.taskkills == [4444, 5555, 6666, 1111, 2222, 3333]
+    assert 4444 not in fake.live
+    assert 5555 not in fake.live
+    assert 6666 not in fake.live
+
+
+def test_self_row_missing_retries_enumeration(tmp_path):
+    """[FF] When the first enumeration MISSES the supervisor's
+    own row (the enumeration raced its own start — a partial
+    table by construction), the check re-enumerates instead of
+    deciding on the partial table: the DECIDING enumeration
+    record shows self_row_in_table True with source
+    "process-table", not "fallback-now". On the base the single
+    enumeration decides on the partial table and journals False."""
+    mod = _load_run_mt5()
+    first = [_cim_row(1111, _OLD, _ENGINE_CMD)]
+    later = [_cim_row(os.getpid(), _wmi_ts(datetime.now(timezone.utc)),
+                      _SUP_CMD_TOK),
+             _cim_row(1111, _OLD, _ENGINE_CMD)]
+    run = _DynamicRun(first, later, switch_after=1)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_token(mod, tmp_path, spawn, run, _TOKEN,
+                               max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    recs = _enumeration_records(tmp_path)
+    assert recs
+    assert recs[0]["self_row_in_table"] is True
+    assert recs[0]["own_started_source"] == "process-table"
+
+
+def test_list_processes_merges_cim_and_wmic(tmp_path):
+    """[FF] _list_python_processes returns the UNION of the CIM
+    and wmic tables: a row wmic sees but CIM misses is still in
+    the result. On the base it is CIM-only (wmic is only a
+    fallback when CIM fails outright), so the row is missing."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    cim = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK)]
+    wmic = cim + [_cim_row(3624,
+                           _wmi_ts(now - timedelta(hours=8)),
+                           _SUP_CMD)]
+    run = _CimWmicRun(cim, wmic)
+    rows, err = mod._list_python_processes(run)
+    assert err == ""
+    assert {r.pid for r in rows} == {os.getpid(), 3624}
+
+
+def test_supervisor_execv_argv_carries_token(tmp_path):
+    """[FF] main()'s execv argv carries the supervisor flag AND
+    a fresh --supervisor-token <12 hex> AND forwards the engine
+    args in order. The token is what lets a later start tell its
+    own handover apart from a genuinely different supervisor."""
+    mod = _load_run_mt5()
+    argv = mod._supervisor_execv_argv(["--max-ticks", "5"])
+    assert mod.SUPERVISOR_FLAG in argv
+    assert mod.SUPERVISOR_TOKEN_FLAG in argv
+    i = argv.index(mod.SUPERVISOR_TOKEN_FLAG)
+    token = argv[i + 1]
+    assert len(token) == 12
+    int(token, 16)  # hex
+    assert argv[-2:] == ["--max-ticks", "5"]
+    # Two calls mint different tokens.
+    assert (mod._supervisor_execv_argv([])[i + 1]
+            != token)
+
+
+def test_supervisor_token_stripped_from_engine_child(tmp_path):
+    """[FF] The engine child never sees the supervisor token:
+    _supervise strips --supervisor-token <hex> from the argv it
+    forwards, so the child's command line stays the plain engine
+    shape (and a token can never leak into an engine row the
+    field-clear would misread). On the base the token rides
+    through to the child."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK)]
+    fake = FakeRun(rows)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_token(mod, tmp_path, spawn, fake, _TOKEN,
+                               max_attempts=1)
+    assert rc == 1
+    child_argv = spawn.calls[0][0]
+    assert mod.ENGINE_CHILD_FLAG in child_argv
+    assert mod.SUPERVISOR_TOKEN_FLAG not in child_argv
+    assert _TOKEN not in child_argv
+
+
+def test_takeover_guard_refuses_own_token_family(tmp_path):
+    """[FF] The takeover guard refuses a row carrying THIS
+    start's token even under a different pid (the handover
+    phantom): it must never be a kill candidate. Direct unit
+    test on the guard — the end-to-end shape is covered by
+    test_handover_phantom_with_own_token_does_not_block_start."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    phantom = mod._ProcRow(
+        pid=4596,
+        command_line=_SUP_CMD_TOK,
+        created=now - timedelta(seconds=2))
+    fake = FakeRun([])
+    journal_file = tmp_path / "mt5_journal.jsonl"
+    alerts: list = []
+    ok = mod._takeover_supervisor(
+        phantom, fake, tmp_path, journal_file, alerts.append,
+        os.getpid(), 2.0, own_token=_TOKEN)
+    assert ok is False
+    assert fake.taskkills == []
+
+
+def test_kill_verification_cross_checks_wmic(tmp_path):
+    """[FF] A kill is only 'verified gone' when NEITHER source
+    shows the pid: taskkill returns 0 but wmic still shows the
+    pid (WMI lag / a partial CIM table) -> still_present, never
+    a false 'killed'. On the base the verification is CIM-only,
+    so the pid reads as killed."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    cim = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK),
+           _cim_row(4444, _wmi_ts(now - timedelta(hours=8)),
+                    _SUP_CMD)]
+    wmic = list(cim)
+    run = _CimWmicRun(cim, wmic, wmic_lags_kill=True)
+    killed, still = mod._terminate_pids([4444], run)
+    assert killed == []
+    assert still == [4444]
+    assert run.taskkills == [4444]

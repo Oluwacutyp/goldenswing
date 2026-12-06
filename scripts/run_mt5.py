@@ -54,6 +54,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # tests/test_gs_supervisor.py::test_supervisor_flag_agrees_between_entry_and_claim.
 SUPERVISOR_FLAG = "--mt5-supervisor"
 ENGINE_CHILD_FLAG = "--engine-child"
+# Supervisor start token (2026-12-06 19:39 UTC incident): main()
+# mints a fresh token per start and the supervisor carries it on
+# its command line as `--supervisor-token <12 hex>`. A supervisor
+# row carrying THIS start's token is this start's own process
+# family (the Windows os.execv handover briefly shows two
+# supervisor-flagged rows under different pids); pid-equality
+# alone cannot see the second one, the token can. A row with a
+# DIFFERENT token is a genuinely different start; a row with NO
+# token is an older build (pre-token) — also a different start,
+# never self-family.
+SUPERVISOR_TOKEN_FLAG = "--supervisor-token"
+# Enumeration retry: a table without our own row raced our own
+# start and is partial by construction — re-enumerate this many
+# times (0.5s apart) before deciding on it.
+_SUPERVISOR_ENUM_ATTEMPTS = 3
+_SUPERVISOR_ENUM_RETRY_DELAY = 0.5
+# Takeover bound: after this many takeovers in one check
+# something is respawning supervisors — stop taking over and
+# yield LOUD instead of spinning.
+_MAX_TAKEOVERS_PER_CHECK = 5
 # Supervisor pid file name (same literal in sole_poller.py).
 _SUPERVISOR_PID_FILE = "mt5_SUPERVISOR"
 _SUPERVISOR_PID_ENV = "GS_MT5_SUPERVISOR_PID"
@@ -626,6 +646,32 @@ def _default_proc_run(argv: list[str]):
                           timeout=30, check=False)
 
 
+def _merge_proc_rows(primary, secondary):
+    """Union of two process tables by pid: primary wins on
+    conflicts; a row only in secondary still counts. A row a
+    source MISSES is not a row that does not exist — the 19:39
+    UTC incident's CIM table missed an 8h-old supervisor wmic
+    saw, so the union is the table every decision runs on."""
+    by_pid = {r.pid: r for r in primary}
+    for r in secondary:
+        if r.pid not in by_pid:
+            by_pid[r.pid] = r
+    return sorted(by_pid.values(), key=lambda r: r.pid)
+
+
+def _list_wmic_processes(run):
+    """wmic CSV rows only, or ([], reason). Best-effort: a dead
+    wmic is an empty table, never an exception."""
+    try:
+        res = run(_WMIC_LIST)
+        procs = _parse_wmic_csv_rows(getattr(res, "stdout", "") or "")
+        if procs or getattr(res, "returncode", 1) == 0:
+            return procs, ""
+    except Exception as exc:  # noqa: BLE001 - report, never raise
+        return [], f"wmic enumeration failed: {exc}"
+    return [], "wmic enumeration returned nothing usable"
+
+
 def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
     """All python.exe/pythonw.exe processes, or ([], reason).
 
@@ -633,28 +679,46 @@ def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
     real decision logic runs against a canned process table on any
     host; a production call on a non-Windows host reports the
     check unavailable instead of pretending to enumerate.
-    PowerShell CIM JSON first, wmic CSV fallback — the same
-    approach as sole_poller.py."""
+    PowerShell CIM JSON AND wmic CSV, merged: a successful CIM
+    call can still return a PARTIAL table (the 19:39 UTC incident
+    — returncode 0, stale supervisor missing), so wmic is
+    consulted every time, not only when CIM fails outright. Each
+    source is best-effort; a row either source sees is in the
+    table."""
     run = run or _default_proc_run
     if os.name != "nt" and run is _default_proc_run:
         return [], "process table is Windows-only (not Windows)"
+    rows: list[_ProcRow] = []
+    errors: list[str] = []
     try:
         res = run(_PS_LIST)
-        procs = _parse_cim_json_rows(getattr(res, "stdout", "") or "")
-        if procs or getattr(res, "returncode", 1) == 0:
-            return procs, ""
+        cim = _parse_cim_json_rows(getattr(res, "stdout", "") or "")
+        if cim or getattr(res, "returncode", 1) == 0:
+            rows = cim
+        else:
+            errors.append(
+                "powershell enumeration returned nothing usable")
     except Exception as exc:  # noqa: BLE001 - fall through to wmic
-        ps_err = f"powershell enumeration failed: {exc}"
-    else:
-        ps_err = "powershell enumeration returned nothing usable"
-    try:
-        res = run(_WMIC_LIST)
-        procs = _parse_wmic_csv_rows(getattr(res, "stdout", "") or "")
-        if procs or getattr(res, "returncode", 1) == 0:
-            return procs, ""
-    except Exception as exc:  # noqa: BLE001 - report, never raise
-        return [], f"{ps_err}; wmic fallback failed: {exc}"
-    return [], f"{ps_err}; wmic fallback returned nothing usable"
+        errors.append(f"powershell enumeration failed: {exc}")
+    wmic_rows, wmic_err = _list_wmic_processes(run)
+    rows = _merge_proc_rows(rows, wmic_rows)
+    if rows:
+        return rows, ""
+    if wmic_err:
+        errors.append(wmic_err)
+    if errors:
+        return [], "; ".join(errors)
+    return [], ("powershell enumeration returned nothing usable; "
+                "wmic fallback returned nothing usable")
+
+
+def _pid_still_present(pid, run) -> bool:
+    """True when the pid is in the CIM table OR the wmic table —
+    a kill is only 'verified gone' when NEITHER source shows it.
+    One source can miss a live process (the 19:39 UTC partial
+    table), so a CIM-only absence is not proof of death."""
+    rows, _ = _list_python_processes(run)
+    return any(r.pid == pid for r in rows)
 
 
 def _terminate_pids(pids, run) -> tuple[list[int], list[int]]:
@@ -673,8 +737,7 @@ def _terminate_pids(pids, run) -> tuple[list[int], list[int]]:
         if not ok:
             still.append(pid)
             continue
-        after, _ = _list_python_processes(run)
-        if any(p.pid == pid for p in after):
+        if _pid_still_present(pid, run):
             still.append(pid)
         else:
             killed.append(pid)
@@ -790,6 +853,95 @@ def _is_self_row(row: _ProcRow, own_pid: int) -> bool:
     return row.pid == own_pid
 
 
+def _supervisor_token_of(cmdline: str) -> str | None:
+    """The --supervisor-token value in a cmdline, or None.
+
+    Both forms: ``--supervisor-token <hex>`` and
+    ``--supervisor-token=<hex>``. A supervisor row without the
+    flag is an older build (pre-token) — it has no token, never
+    a match."""
+    parts = (cmdline or "").split()
+    for i, part in enumerate(parts):
+        if part == SUPERVISOR_TOKEN_FLAG and i + 1 < len(parts):
+            return parts[i + 1]
+        if part.startswith(SUPERVISOR_TOKEN_FLAG + "="):
+            return part.split("=", 1)[1]
+    return None
+
+
+def _is_self_family_row(row: _ProcRow, own_pid: int,
+                        own_token: str | None) -> bool:
+    """This row IS this supervisor's own start: same kernel pid,
+    or the same start token on its command line. The token covers
+    the Windows execv handover — os.execv spawns a NEW pid while
+    the old one exits, so one start can briefly show two
+    supervisor-flagged rows under different pids; pid-equality
+    alone cannot see the second one, the token can. A row with a
+    DIFFERENT token is a genuinely different start; a row with NO
+    token is an older build (pre-token) — also a different start,
+    never self-family."""
+    if row.pid == own_pid:
+        return True
+    if own_token is None:
+        return False
+    return _supervisor_token_of(row.command_line) == own_token
+
+
+def _extract_supervisor_token(argv):
+    """(token, stripped_argv): the --supervisor-token value in
+    this supervisor's argv (first occurrence wins), and argv
+    with EVERY token flag (+ its value) removed — the engine
+    child never sees the token, so its command line stays the
+    plain engine shape. No flag present -> (None, argv)."""
+    token = None
+    stripped: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == SUPERVISOR_TOKEN_FLAG:
+            # Two-token form: the value follows unless it looks
+            # like another flag (a bare flag carries no value).
+            if (token is None and i + 1 < len(argv)
+                    and not argv[i + 1].startswith("-")):
+                token = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
+        if arg.startswith(SUPERVISOR_TOKEN_FLAG + "="):
+            if token is None:
+                token = arg.split("=", 1)[1]
+            i += 1
+            continue
+        stripped.append(arg)
+        i += 1
+    return token, stripped
+
+
+def _enumerate_with_self(run, own_pid: int, *, sleep_fn=None,
+                         attempts=_SUPERVISOR_ENUM_ATTEMPTS
+                         ) -> tuple[list[_ProcRow], str, bool]:
+    """Enumerate until the supervisor's own row is in the table
+    (or attempts run out). A table without our own row raced our
+    own start — it is partial by construction (it missed a
+    process that certainly exists), so it must never decide
+    anything: re-enumerate instead. Returns (rows, err,
+    self_found); err is "" whenever rows came back from any
+    source. Never raises."""
+    if sleep_fn is None:
+        sleep_fn = time.sleep
+    last_rows: list[_ProcRow] = []
+    last_err = ""
+    for attempt in range(attempts):
+        rows, err = _list_python_processes(run)
+        last_rows, last_err = rows, err
+        if any(r.pid == own_pid for r in rows):
+            return rows, "", True
+        if attempt + 1 < attempts:
+            sleep_fn(_SUPERVISOR_ENUM_RETRY_DELAY)
+    return last_rows, last_err, False
+
+
 def _own_created_from_rows(rows, own_pid: int):
     """(own_created, source): the supervisor's own start time
     from its process-table row when present and dated, else
@@ -807,7 +959,8 @@ def _journal_field_enumeration(rows, own_pid: int,
                                own_started_source: str,
                                journal_dir: Path,
                                journal_file: Path,
-                               label: str) -> None:
+                               label: str,
+                               own_token: str | None = None) -> None:
     """The FULL enumeration, log + journal, on every field check:
     every run_mt5.py process (pid, cmdline, CreationDate + its
     source), the supervisor's OWN pid, and the source of its own
@@ -838,6 +991,7 @@ def _journal_field_enumeration(rows, own_pid: int,
         "type": "supervisor_field_enumeration",
         "label": label,
         "own_pid": own_pid,
+        "own_token": own_token,
         "own_started": own_created.isoformat(),
         "own_started_source": own_started_source,
         "self_row_in_table": any(_is_self_row(r, own_pid)
@@ -854,20 +1008,35 @@ def _journal_field_enumeration(rows, own_pid: int,
             for r in sorted(field, key=lambda r: r.pid)]})
 
 
-def _find_other_supervisor(rows, own_pid: int) -> _ProcRow | None:
-    """The oldest OTHER supervisor process — any age — or None.
-    Self is excluded by pid and can NEVER count as 'another':
-    the exclusion lives in _is_self_row, shared with the
-    field-clear filter and the takeover guard, so one predicate
-    owns it everywhere."""
+def _find_other_supervisors(rows, own_pid: int,
+                            own_token: str | None = None
+                            ) -> list[_ProcRow]:
+    """ALL other supervisor processes, oldest first. Self-family
+    is excluded by pid AND by start token (the Windows execv
+    handover can show our own start under a second pid) — a row
+    carrying our token can never count as 'another', whatever its
+    pid. Rows with a different token, or no token (older builds),
+    are genuinely different starts."""
     sups = [r for r in rows
             if _is_supervisor_row(r)
-            and not _is_self_row(r, own_pid)]
-    if not sups:
-        return None
-    return min(sups, key=lambda r: (
+            and not _is_self_family_row(r, own_pid, own_token)]
+    return sorted(sups, key=lambda r: (
         r.created or datetime.min.replace(tzinfo=timezone.utc),
         r.pid))
+
+
+def _find_other_supervisor(rows, own_pid: int,
+                           own_token: str | None = None
+                           ) -> _ProcRow | None:
+    """The oldest OTHER supervisor process — any age — or None.
+    Self-family is excluded by pid and by start token, so the
+    exclusion lives in _is_self_family_row, shared with the
+    field-clear filter and the takeover guard, so one predicate
+    owns it everywhere."""
+    sups = _find_other_supervisors(rows, own_pid, own_token)
+    if not sups:
+        return None
+    return sups[0]
 
 
 def _other_supervisor_age_seconds(row: _ProcRow,
@@ -936,16 +1105,17 @@ def _report_other_supervisor(row: _ProcRow, journal_dir: Path,
 def _takeover_supervisor(row: _ProcRow, run, journal_dir: Path,
                          journal_file: Path, alert_fn,
                          own_pid: int,
-                         age_seconds: float | None) -> bool:
+                         age_seconds: float | None,
+                         own_token: str | None = None) -> bool:
     """Terminate a STALE other supervisor (age verified > 60s by
     the caller). Its engine child is left to the field-clear
     that follows — killing the supervisor FIRST means it cannot
     respawn one. Returns True when the supervisor is verified
     gone. Never raises; never touches own pid (the guard logs
     LOUD if it ever trips — it must never happen)."""
-    if _is_self_row(row, own_pid):
-        text = (f"MT5 supervisor: REFUSING to take over own pid "
-                f"{row.pid} — this must never happen")
+    if _is_self_family_row(row, own_pid, own_token):
+        text = (f"MT5 supervisor: REFUSING to take over own "
+                f"start (pid {row.pid}) — this must never happen")
         print(text, flush=True)
         _append_supervisor_log(journal_dir, text)
         return False
@@ -994,42 +1164,82 @@ def _resolve_other_supervisor(rows, own_pid: int,
                               own_created: datetime, now: datetime,
                               run, journal_dir: Path,
                               journal_file: Path,
-                              alert_fn) -> int | None:
-    """One other supervisor, resolved: take over a stale one and
-    return None to proceed; yield to a young / dateless one and
-    return _SUPERVISOR_ALREADY_RUNNING; no other supervisor and
-    return None. A refused takeover also returns
-    _SUPERVISOR_ALREADY_RUNNING — proceeding would spawn the
-    competing engine the rule exists to prevent. Never raises."""
-    other = _find_other_supervisor(rows, own_pid)
-    if other is None:
-        return None
-    age = _other_supervisor_age_seconds(other, now)
-    decision = _decide_other_supervisor(other, own_created,
-                                        own_pid, now)
-    if decision == "proceed":
-        return None
-    if decision == "takeover":
-        if _takeover_supervisor(other, run, journal_dir,
-                                journal_file, alert_fn, own_pid,
-                                age):
+                              alert_fn,
+                              own_token: str | None = None,
+                              sleep_fn=None) -> int | None:
+    """ALL other supervisors, resolved: take over every stale one
+    (oldest first, re-enumerating after each kill so a second
+    stale supervisor cannot hide behind the first — the old code
+    decided on the single OLDEST row, so one dateless row sorted
+    first and vetoed every stale takeover behind it); yield to a
+    young / dateless one only when NO stale one remains. Returns
+    None to proceed, _SUPERVISOR_ALREADY_RUNNING to yield. A
+    refused takeover also returns _SUPERVISOR_ALREADY_RUNNING —
+    proceeding would spawn the competing engine the rule exists
+    to prevent. A takeover loop that keeps finding stale
+    supervisors (something respawning them) stops after
+    _MAX_TAKEOVERS_PER_CHECK and yields LOUD instead of spinning.
+    Never raises."""
+    takeovers = 0
+    current_rows = rows
+    current_now = now
+    while True:
+        others = _find_other_supervisors(current_rows, own_pid,
+                                         own_token)
+        if not others:
             return None
+        stale: list[tuple[_ProcRow, float]] = []
+        for row in others:
+            age = _other_supervisor_age_seconds(row, current_now)
+            if age is not None \
+                    and age > _SUPERVISOR_TAKEOVER_STALE_SECONDS:
+                stale.append((row, age))
+        if stale:
+            victim, age = stale[0]  # oldest stale first
+            if takeovers >= _MAX_TAKEOVERS_PER_CHECK:
+                text = (f"MT5 supervisor: TAKEOVER LIMIT — "
+                        f"{_MAX_TAKEOVERS_PER_CHECK} stale "
+                        f"supervisors taken over and another "
+                        f"({victim.pid}) is still present — "
+                        f"something is respawning them; NOT "
+                        f"spawning a competing engine")
+                print(text, flush=True)
+                _append_supervisor_log(journal_dir, text)
+                with contextlib.suppress(Exception):  # never raises
+                    alert_fn(text)
+                return _SUPERVISOR_ALREADY_RUNNING
+            if _takeover_supervisor(victim, run, journal_dir,
+                                    journal_file, alert_fn, own_pid,
+                                    age, own_token=own_token):
+                takeovers += 1
+                current_rows, _err, _found = _enumerate_with_self(
+                    run, own_pid, sleep_fn=sleep_fn)
+                current_now = datetime.now(timezone.utc)
+                continue
+            return _SUPERVISOR_ALREADY_RUNNING
+        first = others[0]  # oldest genuine young / dateless other
+        age = _other_supervisor_age_seconds(first, current_now)
+        decision = _decide_other_supervisor(first, own_created,
+                                            own_pid, current_now)
+        if decision == "proceed":
+            return None
+        _report_other_supervisor(first, journal_dir, journal_file,
+                                 alert_fn, age)
         return _SUPERVISOR_ALREADY_RUNNING
-    _report_other_supervisor(other, journal_dir, journal_file,
-                             alert_fn, age)
-    return _SUPERVISOR_ALREADY_RUNNING
 
 
 def _clear_stale_engines(rows, run, journal_dir: Path,
                          journal_file: Path,
-                         own_pid: int) -> tuple[list[int], list[int]]:
+                         own_pid: int,
+                         own_token: str | None = None
+                         ) -> tuple[list[int], list[int]]:
     """Terminate stale run_mt5.py ENGINE processes (supervisor rows
     and this supervisor's own pid are never candidates). A kill
     that fails is LOUD (log + journal) but never blocks the spawn.
     Returns (killed, still_present)."""
     stale = [r for r in rows
              if _is_engine_row(r) and not _is_supervisor_row(r)
-             and not _is_self_row(r, own_pid)]
+             and not _is_self_family_row(r, own_pid, own_token)]
     if not stale:
         _append_supervisor_log(
             journal_dir, "field-clear: no stale engine processes")
@@ -1066,47 +1276,72 @@ def _clear_stale_engines(rows, run, journal_dir: Path,
 
 
 def _startup_field_check(journal_dir: Path, journal_file: Path,
-                         run, alert_fn) -> int | None:
+                         run, alert_fn, own_token: str | None = None,
+                         sleep_fn=None) -> int | None:
     """The supervisor-startup field check: converge to one
-    supervisor (take over a stale one, yield to a simultaneous
+    supervisor (take over every stale one, yield to a simultaneous
     one), then clear stale engines. Returns the exit code when
     the supervisor must NOT proceed, else None. Never raises:
     an unreadable process table is a log line, never a refusal
-    to run."""
-    rows, err = _list_python_processes(run)
-    if err:
+    to run. A table that lacks our own row is partial by
+    construction — it is re-enumerated until the row appears
+    (bounded); if it never appears the check says so LOUD and
+    still decides on the merged table (the re-check after the
+    clear gets a second chance at any competitor)."""
+    own_pid = os.getpid()
+    rows, err, self_found = _enumerate_with_self(
+        run, own_pid, sleep_fn=sleep_fn)
+    if err and not rows:
         note = (f"MT5 supervisor: process table unavailable "
                 f"({err}) — field-clear skipped")
         print(note, flush=True)
         _append_supervisor_log(journal_dir, note)
         return None
-    own_pid = os.getpid()
+    if not self_found:
+        note = (f"MT5 supervisor: process table is PARTIAL — "
+                f"own pid {own_pid} never appeared after "
+                f"{_SUPERVISOR_ENUM_ATTEMPTS} enumerations — "
+                f"deciding on the merged table; the re-check "
+                f"after the field-clear gets a second chance")
+        print(note, flush=True)
+        _append_supervisor_log(journal_dir, note)
     own_created, own_started_source = _own_created_from_rows(
         rows, own_pid)
     _journal_field_enumeration(rows, own_pid, own_created,
                                own_started_source, journal_dir,
-                               journal_file, "startup")
+                               journal_file, "startup",
+                               own_token=own_token)
     exit_code = _resolve_other_supervisor(
         rows, own_pid, own_created, datetime.now(timezone.utc),
-        run, journal_dir, journal_file, alert_fn)
+        run, journal_dir, journal_file, alert_fn,
+        own_token=own_token, sleep_fn=sleep_fn)
     if exit_code is not None:
         return exit_code
     _clear_stale_engines(rows, run, journal_dir, journal_file,
-                         own_pid)
+                         own_pid, own_token=own_token)
     # Second check after the clear: a supervisor that started in
     # the check-then-spawn window is caught here, before the loop.
-    rows2, err2 = _list_python_processes(run)
+    rows2, err2, self_found2 = _enumerate_with_self(
+        run, own_pid, sleep_fn=sleep_fn)
     if not err2:
+        if not self_found2:
+            note = (f"MT5 supervisor: re-check table is PARTIAL "
+                    f"— own pid {own_pid} never appeared — "
+                    f"deciding on the merged table")
+            print(note, flush=True)
+            _append_supervisor_log(journal_dir, note)
         own_created2, own_started_source2 = \
             _own_created_from_rows(rows2, own_pid)
         _journal_field_enumeration(rows2, own_pid, own_created2,
                                    own_started_source2,
                                    journal_dir, journal_file,
-                                   "re-check")
+                                   "re-check",
+                                   own_token=own_token)
         exit_code2 = _resolve_other_supervisor(
             rows2, own_pid, own_created2,
             datetime.now(timezone.utc), run,
-            journal_dir, journal_file, alert_fn)
+            journal_dir, journal_file, alert_fn,
+            own_token=own_token, sleep_fn=sleep_fn)
         if exit_code2 is not None:
             return exit_code2
     return None
@@ -1122,9 +1357,14 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     already running and is young (a simultaneous start) or a
     takeover of a stale one was refused — a stale (>60s)
     supervisor is taken over instead (see
-    _decide_other_supervisor).  ``proc_run`` is the
+    _decide_other_supervisor), every stale one in turn, so a
+    restart converges to one supervisor, named loudly (2026-12-06
+    takeover + 19:39 UTC fix).  ``proc_run`` is the
     subprocess-shaped process-table runner (test hook; None =
-    the production enumerator)."""
+    the production enumerator).  The supervisor's argv carries
+    ``--supervisor-token <hex>`` (minted by main() at execv);
+    it is this start's identity in the process table and is
+    stripped from the argv forwarded to engine children."""
     if spawn is None:
         spawn = _default_spawn
     if sleep_fn is None:
@@ -1141,12 +1381,15 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     started_iso = datetime.now(timezone.utc).isoformat()
     pid_file = journal_dir / _SUPERVISOR_PID_FILE
     _write_supervisor_pid_file(pid_file, run_id, started_iso)
+    own_token, engine_argv = _extract_supervisor_token(argv)
+    argv = engine_argv
     attempt = 0
     rapid = 0
     backoff = 2.0
     try:
         field_exit = _startup_field_check(
-            journal_dir, journal_file, proc_run, alert_fn)
+            journal_dir, journal_file, proc_run, alert_fn,
+            own_token=own_token, sleep_fn=sleep_fn)
         if field_exit is not None:
             return field_exit
         while True:
@@ -1341,21 +1584,39 @@ def _run_engine(argv: list[str]) -> int:
     return 0
 
 
+def _supervisor_execv_argv(argv, token=None):
+    """The execv argv for the supervisor fate: [python, script,
+    --mt5-supervisor, --supervisor-token <hex>, *engine args].
+    A fresh token is minted per call (uuid4, 12 hex) unless one
+    is passed — the token is this start's identity in the
+    process table (see SUPERVISOR_TOKEN_FLAG): a supervisor row
+    carrying it is this start's own handover, never 'another
+    supervisor'."""
+    if token is None:
+        token = uuid.uuid4().hex[:12]
+    return [sys.executable, os.path.abspath(__file__),
+            SUPERVISOR_FLAG, SUPERVISOR_TOKEN_FLAG, token, *argv]
+
+
 def main(argv: list[str] | None = None) -> int:
     """Three fates, by flag (2026-12-05 22:47 MST redesign):
     - plain ``python scripts/run_mt5.py`` (no flag): re-exec
       into the fate-separated supervisor with
       --mt5-supervisor, forwarding every engine arg.  The
       supervisor's command line carries the flag from birth so
-      it can NEVER match the engine pattern.
+      it can NEVER match the engine pattern, plus a fresh
+      --supervisor-token per start so a later start can tell
+      its own execv handover apart from a genuinely different
+      supervisor (2026-12-06 19:39 UTC fix).
     - --mt5-supervisor: run the restart loop; the remaining
       args are the child's engine argv (the flag is stripped).
       The loop returns 2 (never spawning) when another
       supervisor is already running and is young (a
       simultaneous start) or a takeover of a stale one was
       refused — a stale (>60s) supervisor is taken over
-      instead, so a restart converges to one supervisor, named
-      loudly (2026-12-06 takeover).
+      instead, every stale one in turn, so a restart converges
+      to one supervisor, named loudly (2026-12-06 takeover +
+      19:39 UTC fix).
     - --engine-child: run the engine directly.
     The owner runs the same command as always."""
     if argv is None:
@@ -1367,9 +1628,7 @@ def main(argv: list[str] | None = None) -> int:
         engine_argv = [a for a in argv if a != ENGINE_CHILD_FLAG]
         return _run_engine(engine_argv)
     try:
-        os.execv(sys.executable,
-                 [sys.executable, os.path.abspath(__file__),
-                  SUPERVISOR_FLAG, *argv])
+        os.execv(sys.executable, _supervisor_execv_argv(argv))
     except OSError as exc:
         print(f"MT5 startup: FATAL: could not re-exec into the "
               f"supervisor: {exc} — refusing to run the engine "
