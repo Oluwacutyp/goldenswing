@@ -194,10 +194,11 @@ from ..playbooks.base import EngineContext
 from .entry_gates import (
     DEFAULT_SESSION_MULTIPLIERS, EntryGate, EntryGateConfig,
     is_friday_close, session_multiplier, signal_fingerprint)
-from .executor import OrderRequest, PendingOrder
+from .executor import OrderRequest, OrderResult, PendingOrder
 from ..engine.runtime import DeterministicRuntime
 from .learning import TradeJournal
 from .mt5 import MT5Executor, build_ladder, select_order_type
+from .mt5_isolated import NativeCallKilled, isolated_pair
 from .funnel import (assessment_block as _assessment_block,
                      classify_reason as _funnel_classify,
                      decision_bucket as _decision_bucket,
@@ -1696,23 +1697,6 @@ class MT5Runner:
         self._qm_m5_last_logged: int = -1
         self._qm_m5_last_touch: dict | None = None
         self._qm_m5_disabled_noted: bool = False
-        # Phase 2 (P0-1): the durable seen-instance set for the
-        # native routes — instance key -> terminal disposition.
-        # The in-memory cursors above reset on restart, which is
-        # exactly how the EC2 warm start re-routed nine days of
-        # historical touches; this set is loaded from (and saved
-        # to) a JSON sidecar beside the journal so a setup
-        # instance can never be routed twice across restarts,
-        # rescans or repeated evaluations.  Friction refusals are
-        # NOT recorded (RULING 6: the setup stays alive).
-        self._seen_instances: dict[str, str] | None = None
-        self._seen_persist_error: str | None = None
-        # Tickets whose cancel-attempt skip was already printed to
-        # the console once this process (the journal still names
-        # every skip — the console stays readable).
-        self._cancel_skip_reported: set[int] = set()
-        self._seen_instances_path = (
-            self.cfg.journal_path.parent / "candidate_instances.json")
         # Live evaluation clock (zone-touch arm, family confirm):
         # the forming H1 bar tracked from ticks, the cached trigger
         # levels from closed bars, and the pending (armed touch,
@@ -5508,241 +5492,6 @@ class MT5Runner:
         except Exception:
             return None
 
-    # --------------------------------- candidate instances (P0-1)
-    #: Disposition a touch carries while its order leg is running.
-    #: The attempt is PERSISTED before the order path runs, so a hard
-    #: death inside it (native crash / os._exit / external kill — no
-    #: Python unwinding, so the terminal mark after the execute never
-    #: lands) still leaves the touch disposed: the next restart skips
-    #: it instead of re-evaluating the same killing touch and dying
-    #: at the same step (2026-12-05 round 4: qm_d1 killed the engine
-    #: on three consecutive starts).  Overwritten with the real
-    #: terminal disposition when the execute returns.
-    _DISPATCH_ATTEMPTED = "dispatch_attempted"
-    #: An evaluation's entry mark while the evaluation is running:
-    #: ``eval_started:<last-bar-ts>``.  A restart finding this value
-    #: for the SAME last bar knows the previous attempt died inside
-    #: the evaluation (pending guards, book mirror, order leg) and
-    #: skips the whole evaluation instead of re-entering the killing
-    #: step (round 5: the per-touch mark never lands when the death
-    #: is before the first touch).  Overwritten with
-    #: ``eval_done:<last-bar-ts>`` on clean completion.  Eval values
-    #: are always overwritable — one key per route, never a
-    #: per-instance disposition.
-    _EVAL_STARTED_PREFIX = "eval_started:"
-    _EVAL_DONE_PREFIX = "eval_done:"
-    #: A pending-cancel attempt mark: ``pending:cancel:<ticket>`` =
-    #: ``cancel_attempted``.  Written (verified) BEFORE the native
-    #: cancel runs, so a hard death inside the cancel leaves the
-    #: ticket disposed: the next restart skips the native cancel
-    #: instead of re-entering it.  Removed on clean resolution.
-    _CANCEL_ATTEMPTED = "cancel_attempted"
-
-    @staticmethod
-    def _is_overwritable_disposition(value: str) -> bool:
-        """A seen value the next mark may overwrite: the
-        dispatch-attempt sentinel, or any eval value (per-evaluation,
-        never a per-instance outcome).  Every other value is a real
-        disposition and is never overwritten."""
-        return value == MT5Runner._DISPATCH_ATTEMPTED or \
-            value.startswith(
-                (MT5Runner._EVAL_STARTED_PREFIX,
-                 MT5Runner._EVAL_DONE_PREFIX))
-
-    def _persist_seen_instances(self, seen: dict[str, str]) -> bool:
-        """Write the seen set to disk (atomic tmp + replace) and
-        VERIFY it by re-reading the file: True only when the bytes
-        on disk parse to exactly what was written.
-
-        Round 5: the old best-effort swallow (``except Exception:
-        pass``) made a failed persist invisible — the whole R4
-        mechanism silently did not exist (disk quota on this box)
-        and every restart re-died at the same touch with zero
-        evidence.  A failed persist is a genuine blocker now: the
-        caller reports it loudly and refuses the unprotected step.
-        Never raises.  The failure reason is kept on
-        ``_seen_persist_error`` for the loud report."""
-        try:
-            self._seen_instances_path.parent.mkdir(
-                parents=True, exist_ok=True)
-            tmp = self._seen_instances_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(seen), encoding="utf-8")
-            tmp.replace(self._seen_instances_path)
-            back = json.loads(
-                self._seen_instances_path.read_text(
-                    encoding="utf-8"))
-            if back == seen:
-                self._seen_persist_error = None
-                return True
-            self._seen_persist_error = (
-                "re-read mismatch: sidecar content differs from "
-                "what was written")
-            return False
-        except Exception as exc:  # noqa: BLE001 - report, never raise
-            self._seen_persist_error = (
-                f"{type(exc).__name__}: {exc}")
-            return False
-
-    def _report_seen_persist_failure(self, key: str,
-                                     disposition: str) -> None:
-        """LOUD report for a failed seen persist: journal + console
-        + death marker.  Never raises — every leg is guarded, so the
-        report itself can never sink the route it protects."""
-        detail = (f"SEEN PERSIST FAILED for key {key!r} "
-                  f"({disposition}) at "
-                  f"{self._seen_instances_path}: "
-                  f"{self._seen_persist_error or 'unknown error'} "
-                  f"— the durable seen set is untrusted; a hard "
-                  f"death inside the order leg will re-die at the "
-                  f"same touch")
-        try:
-            self.journal.log_note(f"mt5: {detail}")
-        except Exception:  # noqa: BLE001 - reporting never breaks
-            _log.debug("seen-persist journal note failed",
-                       exc_info=True)
-        try:
-            print(f"MT5: {detail}", flush=True)
-        except Exception:  # noqa: BLE001, S110 - console never breaks
-            pass
-        try:
-            self._write_death_marker(RuntimeError(detail))
-        except Exception:  # noqa: BLE001 - marker never breaks
-            _log.debug("seen-persist death-marker write failed",
-                       exc_info=True)
-
-    def _mark_instance_seen(self, key: str, disposition: str) -> bool:
-        """Record one setup instance's terminal disposition and
-        persist it (bounded: the oldest entries fall off past
-        10,000 — a setup older than 10,000 routed instances is
-        far outside any validity window anyway).
-
-        Returns True only when the mark is VERIFIED on disk
-        (round 5).  A key already carrying a real disposition is
-        never overwritten; a key carrying only the
-        ``dispatch_attempted`` sentinel (the order leg died hard
-        before it could report) IS overwritten with the real
-        disposition when the execute returns — the sentinel is a
-        placeholder, never an outcome.  Eval values are always
-        overwritable (per-evaluation, never an outcome).
-
-        On persist failure the cache mutation is rolled back (the
-        cache never claims what disk lacks) and the failure is
-        reported LOUDLY (journal + console + death marker) — a
-        mark that cannot be proven on disk is a genuine blocker,
-        never a silent skip.  Never raises.
-        """
-        seen = self._load_seen_instances()
-        if key in seen and not self._is_overwritable_disposition(
-                seen[key]):
-            return True
-        _missing = object()
-        prev = seen.get(key, _missing)
-        seen[key] = disposition
-        while len(seen) > 10000:
-            seen.pop(next(iter(seen)))
-        if self._persist_seen_instances(seen):
-            return True
-        if prev is _missing:
-            seen.pop(key, None)
-        else:
-            seen[key] = prev
-        self._report_seen_persist_failure(key, disposition)
-        return False
-
-    def _eval_key(self, playbook: str, frame) -> str:
-        """The one eval key for a native route (``eval:qm_d1`` /
-        ``eval:qm_m5``): its VALUE carries the evaluation's last
-        bar (``eval_started:<ts>`` / ``eval_done:<ts>``), so one
-        key per route covers every evaluation with no sidecar
-        churn (the M5 route closes every 5 minutes)."""
-        return f"eval:{playbook}"
-
-    def _eval_mark(self, playbook: str, frame,
-                   started: bool) -> bool:
-        """Mark one evaluation's entry (started) or clean completion
-        (done), verified on disk.  The value names the frame's last
-        bar, so a restart can tell THIS evaluation from the next
-        bar's.  Returns the verified result."""
-        key = self._eval_key(playbook, frame)
-        last_ts = frame.index[-1] if frame is not None \
-            and len(frame) else None
-        value = (self._EVAL_STARTED_PREFIX if started
-                 else self._EVAL_DONE_PREFIX) + str(last_ts)
-        return self._mark_instance_seen(key, value)
-
-    def _eval_was_interrupted(self, playbook: str, frame) -> bool:
-        """True when a previous attempt at THIS evaluation (same
-        last bar) died inside it: its ``eval_started:`` mark was
-        never overwritten with ``eval_done:``."""
-        key = self._eval_key(playbook, frame)
-        last_ts = frame.index[-1] if frame is not None \
-            and len(frame) else None
-        return self._load_seen_instances().get(key) == \
-            self._EVAL_STARTED_PREFIX + str(last_ts)
-
-    def _eval_has_touch_mark(self, playbook: str) -> bool:
-        """True when a touch of THIS route is already marked in the
-        seen set (``dispatch_attempted`` or a terminal disposition).
-        Touch keys are ``f"{playbook}:{pattern_ts}:..."``; the eval
-        sentinel lives under ``eval:{playbook}`` and never matches
-        the prefix.  A touch mark means the previous attempt died
-        INSIDE the touch loop — the per-touch skip already handles
-        the killer, so the evaluation is safe to re-run for the
-        other touches instead of being skipped whole."""
-        prefix = f"{playbook}:"
-        return any(k.startswith(prefix)
-                   for k in self._load_seen_instances())
-
-    def _unmark_instance_seen(self, key: str) -> bool:
-        """Remove one instance from the seen set (in-memory + file):
-        the qm_m5 friction refusal leaves a setup alive for the next
-        close, so a pre-marked attempt must come back out.  No-op
-        when the key is absent.  Returns True when the removal is
-        verified on disk (or the key was already absent); on persist
-        failure the cache is rolled back and the failure is reported
-        loudly.  Never raises."""
-        try:
-            seen = self._load_seen_instances()
-            if key not in seen:
-                return True
-            prev = seen[key]
-            del seen[key]
-            if self._persist_seen_instances(seen):
-                return True
-            seen[key] = prev
-            self._report_seen_persist_failure(
-                key, f"unmark (was {prev})")
-            return False
-        except Exception:  # noqa: BLE001 - best-effort
-            return False
-
-    def _load_seen_instances(self) -> dict[str, str]:
-        """The durable seen-instance set (lazy, fail-open to an
-        empty set only when the sidecar does not exist yet; a
-        corrupt sidecar is journaled and treated as empty — the
-        lifecycle assessment upstream still applies)."""
-        if self._seen_instances is not None:
-            return self._seen_instances
-        seen: dict[str, str] = {}
-        try:
-            if self._seen_instances_path.exists():
-                raw = json.loads(
-                    self._seen_instances_path.read_text(
-                        encoding="utf-8"))
-                if isinstance(raw, dict):
-                    seen = {str(k): str(v)
-                            for k, v in raw.items()}
-        except Exception as exc:
-            try:
-                self.journal.log_note(
-                    f"mt5: candidate instance store unreadable "
-                    f"({exc}) — starting empty; eligibility "
-                    "backstops still apply")
-            except Exception:
-                pass
-        self._seen_instances = seen
-        return seen
-
     def _announce_assessment(self, record: dict | None) -> None:
         """Send one LIVE terminal evaluation's rendered market
         assessment to the owner (visible market-reading
@@ -6681,8 +6430,19 @@ class MT5Runner:
     # --------------------------------------------------------------- loop
     def run(self, *, max_ticks: int | None = None) -> dict:
         """Run the tick pump until stopped / capped.  Returns stats."""
-        feed = self.feed or MT5Feed()
-        executor = self.executor or MT5Executor()
+        feed = self.feed
+        executor = self.executor
+        if feed is None or executor is None:
+            # The defaults are the isolated pair: one worker, one
+            # MT5 connection.  The injection seam is unchanged —
+            # tests inject FakeMT5-backed objects as today; an
+            # injected half keeps its own worker, the pair is
+            # shared only when both default.
+            _pair_feed, _pair_exec = self._isolated_defaults()
+            if feed is None:
+                feed = _pair_feed
+            if executor is None:
+                executor = _pair_exec
         # A run starts unstopped: the previous run's finally sets
         # _stopped, and the restart loop reuses this runner object
         # — without the reset the restarted run's first tick raises
@@ -18888,6 +18648,12 @@ class MT5Runner:
         """RiskGuards on the live path: may this order open?"""
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
+        except NativeCallKilled:
+            # A native hard-kill is not a guard failure: it
+            # propagates (named already by the proxy) so the
+            # caller can skip / report it by name instead of
+            # refusing the order as a solvency failure.
+            raise
         except Exception as exc:
             # Lane 29: a guard that cannot run refused with no
             # counter (unclassified).  The risk_guard leg carries
@@ -18985,6 +18751,12 @@ class MT5Runner:
                 f"new risk {new_risk:.2f}, open risk "
                 f"{open_risk:.2f}, balance "
                 f"{float(acct.get('balance', 0.0)):.2f}]")
+        except NativeCallKilled:
+            # A native hard-kill is not a solvency failure: it
+            # propagates (named already by the proxy) so the
+            # caller can skip / report it by name instead of
+            # refusing the candidate as unanswerable solvency.
+            raise
         except Exception as exc:
             return False, (
                 f"decision-stage solvency check could not run "
@@ -19690,7 +19462,17 @@ class MT5Runner:
                 self._record_open_identity(track_request, sig)
             return
         _t0 = time.monotonic()
-        res = executor.place_order(request)
+        try:
+            res = executor.place_order(request)
+        except NativeCallKilled as exc:
+            # Afresh: a hard death inside place_order is a NAMED
+            # funnel refusal (reason_code native.killed), not a
+            # raise — the worker is already respawned lazily, the
+            # kill is named by the proxy, and the engine continues.
+            res = OrderResult(
+                False,
+                message=f"native call killed the worker: {exc}",
+                reason_code="native.killed")
         self._health.note_order(time.monotonic() - _t0)
         self._journal_new_breaches()
         if not res.ok:
@@ -19971,7 +19753,15 @@ class MT5Runner:
         (held positions + non-layer pendings).  A layer pending
         still rides on its parent position."""
         _t0 = time.monotonic()
-        res = self.executor.place_order(request)
+        try:
+            res = self.executor.place_order(request)
+        except NativeCallKilled as exc:
+            # Afresh: same named refusal as the market-order site
+            # above (reason_code native.killed).
+            res = OrderResult(
+                False,
+                message=f"native call killed the worker: {exc}",
+                reason_code="native.killed")
         self._health.note_order(time.monotonic() - _t0)
         self._journal_new_breaches()
         if not res.ok:
@@ -20042,48 +19832,25 @@ class MT5Runner:
         check and the cancel, in which case the fill is recorded
         instead (a position with the same alert_id proves it).
 
-        Round 5: the native cancel is PRE-MARKED
-        (``pending:cancel:<ticket>`` = ``cancel_attempted``,
-        verified on disk) BEFORE ``executor.cancel_pending``
-        runs.  A hard death inside the native call leaves the
-        ticket disposed: the next restart SKIPS the native cancel
-        instead of re-entering it — the pending rests, loudly
-        named, instead of killing the engine at the same step on
-        every start.  A mark that cannot be verified BLOCKS the
-        native cancel.  On clean resolution (cancel ok, or fill
-        recorded) the mark is removed again."""
+        Afresh: the native cancel runs through the isolated
+        executor — a hard death inside it raises NativeCallKilled
+        (named by the proxy: journal + console + mt5_NATIVE_KILL
+        marker) and the pending is left for the next close, exactly
+        like any other failed cancel.  No pre-mark: the killer is
+        named, not survived blind."""
         state = self._pending_orders.get(ticket)
         if state is None:
             return False
-        _ckey = f"pending:cancel:{ticket}"
-        if _ckey in self._load_seen_instances():
+        try:
+            res = self.executor.cancel_pending(ticket)
+        except NativeCallKilled as exc:
             self.journal.log_note(
-                f"mt5: pending cancel SKIPPED for ticket {ticket} "
-                f"— a previous cancel attempt was marked and the "
-                f"engine died before it could report; the pending "
-                f"rests, cancel it by hand on the broker "
-                f"({reason})")
-            if ticket not in self._cancel_skip_reported:
-                self._cancel_skip_reported.add(ticket)
-                try:
-                    print(f"MT5: pending cancel SKIPPED for ticket "
-                          f"{ticket} — a previous cancel attempt "
-                          f"killed the engine; the pending rests",
-                          flush=True)
-                except Exception:  # noqa: BLE001, S110 - console never
-                    pass
+                f"mt5: pending cancel for ticket {ticket} "
+                f"({reason}) — native call killed the worker "
+                f"({exc}); pending left for the next close")
             return False
-        if not self._mark_instance_seen(_ckey,
-                                        self._CANCEL_ATTEMPTED):
-            self.journal.log_note(
-                f"mt5: pending cancel BLOCKED for ticket {ticket} "
-                f"— the cancel mark could not be verified on disk; "
-                f"refusing the native cancel unprotected ({reason})")
-            return False
-        res = self.executor.cancel_pending(ticket)
         if res.ok:
             del self._pending_orders[ticket]
-            self._unmark_instance_seen(_ckey)
             stats["pending_cancelled"] = stats.get(
                 "pending_cancelled", 0) + 1
             self.journal.log_note(
@@ -20125,9 +19892,6 @@ class MT5Runner:
                          if p.ticket not in self.tick_manager.tickets()]
             self._record_pending_fill(
                 state, untracked[0] if untracked else matched[0], stats)
-            # The pending resolved as a fill: the cancel mark is
-            # done, remove it (round 5).
-            self._unmark_instance_seen(_ckey)
             return True
         self.journal.log_note(
             f"mt5 pending cancel FAILED ticket {ticket} ({reason}): "
@@ -20668,72 +20432,6 @@ class MT5Runner:
                     reason="M5 frame unavailable or shorter than "
                            "30 bars — not evaluated")
                 return []
-            # ROUND 5 — the evaluation is marked at ENTRY, before
-            # the pending guards: a hard death anywhere in this
-            # evaluation (native cancel, book mirror, order leg)
-            # leaves the entry mark behind, and the next restart
-            # skips the whole evaluation instead of dying at the
-            # same step.  A previous attempt that died inside THIS
-            # evaluation (same last bar) skips it outright — UNLESS
-            # a touch of this route is already marked, which means
-            # the death was inside the touch loop: the per-touch
-            # skip already handles the killer, so the eval re-runs
-            # for the other touches instead of throwing them away
-            # (R4-11: 16 of 17 touches still evaluate).  A mark
-            # that cannot be verified BLOCKS it — the engine stays
-            # alive and loud instead of entering the native legs
-            # unprotected.
-            if self._eval_was_interrupted("qm_m5", m5_df):
-                if self._eval_has_touch_mark("qm_m5"):
-                    self.journal.log_note(
-                        "mt5: qm_m5 eval re-run — a previous "
-                        "attempt died inside this evaluation but "
-                        "a touch is already marked, so the death "
-                        "was in the touch loop; the per-touch skip "
-                        "handles the killer")
-                else:
-                    self.journal.log_note(
-                        "mt5: qm_m5 eval skipped — a previous attempt "
-                        "died inside this evaluation "
-                        "(eval_started for this last bar); the killing "
-                        "step is named in the death marker")
-                    try:
-                        print("MT5: qm_m5 eval skipped — previous "
-                              "attempt died inside this evaluation",
-                              flush=True)
-                    except Exception:  # noqa: BLE001, S110 - console never
-                        pass
-                    self._emit_eval(
-                        playbook="qm_m5", evaluation_clock="m5_close",
-                        intended_tf="M5", last_bar_ts=m5_df.index[-1],
-                        outcome="not_eligible",
-                        reason_code="path.eval_skipped",
-                        reason="previous attempt died inside this "
-                               "evaluation (eval_started for this last "
-                               "bar) — skipped so the restart gets past "
-                               "warmup",
-                        source=source)
-                    return []
-            if not self._eval_mark("qm_m5", m5_df, started=True):
-                self.journal.log_note(
-                    "mt5: qm_m5 evaluation BLOCKED — the eval mark "
-                    "could not be verified on disk; refusing the "
-                    "order leg unprotected")
-                try:
-                    print("MT5: qm_m5 evaluation BLOCKED — the "
-                          "eval mark could not be verified on disk",
-                          flush=True)
-                except Exception:  # noqa: BLE001, S110 - console never
-                    pass
-                self._emit_eval(
-                    playbook="qm_m5", evaluation_clock="m5_close",
-                    intended_tf="M5", last_bar_ts=m5_df.index[-1],
-                    outcome="not_eligible",
-                    reason_code="path.eval_mark_failed",
-                    reason="eval mark could not be verified on "
-                           "disk — evaluation blocked",
-                    source=source)
-                return []
             # Step 4: native-clock pending guards run first, on
             # every M5 close, before new candidates are evaluated.
             self._check_native_pendings("M5", stats)
@@ -20758,7 +20456,6 @@ class MT5Runner:
             ctx = EngineContext(df=m5_df, states=[], years=0.0,
                                 instrument=self.cfg.symbol)
             out: list[dict] = []
-            seen = self._load_seen_instances()
             last_index = len(m5_df) - 1
             for cand in pb.candidates(ctx):
                 # The annotation state follows the LATEST touch,
@@ -20795,12 +20492,13 @@ class MT5Runner:
                          "r_net": float(cand.outcome.r_net),
                          "exit_reason": cand.outcome.exit_reason}
                 out.append(touch)
-                # ---- Phase 2 lifecycle: provenance + eligibility
-                # + idempotency.  The instance key is time-based
-                # (touch timestamp), so it is stable across frame
-                # rebuilds and restarts; the durable seen set is
-                # what makes "the same setup can never be routed
-                # twice" true across processes, not just scans.
+                # ---- Phase 2 lifecycle: provenance + eligibility.
+                # The instance key is time-based (touch timestamp),
+                # so it is stable across frame rebuilds and restarts;
+                # dedupe within a run is the in-memory cursor
+                # (_qm_m5_last_logged) — the durable seen set is
+                # gone with R4/R5 (afresh: a native hard-kill is
+                # named by the proxy, not survived by marking).
                 touch_ts = touch["touch_ts"]
                 touch_age = last_index - int(cand.signal_index)
                 _p0 = lc.get("p0_index")
@@ -20814,15 +20512,6 @@ class MT5Runner:
                     direction=int(cand.direction),
                     level=(float(level) if level is not None
                            else float(sig.entry_ref)))
-                if key in seen:
-                    # Already terminally disposed in an earlier
-                    # run/scan: consume silently (its record
-                    # exists in that run's journal) and advance
-                    # the cursor past it.
-                    self._qm_m5_last_logged = max(
-                        self._qm_m5_last_logged,
-                        int(cand.signal_index))
-                    continue
                 eligible, elig_code, elig_reason = \
                     _lifecycle.assess_eligibility(
                         source=source, touch_age_bars=touch_age,
@@ -20901,37 +20590,11 @@ class MT5Runner:
                 self._book_mirror_native(
                     "qm_m5", "qm_m5_native", key=key, sig=sig,
                     prov=prov, disposition="proposed")
-                # ROUND 4 — same pre-mark as qm_d1: the attempt is
-                # persisted before the order leg runs, so a hard
-                # death inside it leaves the touch disposed and the
-                # next restart skips it instead of dying at the same
-                # touch again.  (The friction stays-alive path
-                # below unmarks it, so RULING 6 is preserved.)
-                # ROUND 5 — a pre-mark that cannot be verified
-                # BLOCKS the touch: the order leg never runs
-                # unprotected (the mark failure is already loud
-                # inside the mark; the touch stays unlogged and is
-                # re-evaluated on the next close).
-                if not self._mark_instance_seen(
-                        key, self._DISPATCH_ATTEMPTED):
-                    self.journal.log_note(
-                        f"mt5: qm_m5 touch {touch['touch_ts']} "
-                        f"BLOCKED — the dispatch mark could not be "
-                        f"verified on disk; order leg refused")
-                    self._emit_eval(
-                        playbook="qm_m5", evaluation_clock="m5_close",
-                        intended_tf="M5", actual_input_tf="M5",
-                        last_bar_ts=last_bar_ts,
-                        data_freshness_s=freshness_s,
-                        outcome="exception",
-                        reason_code="path.mark_failed",
-                        reason="dispatch mark could not be verified "
-                               "on disk — touch blocked, order leg "
-                               "refused",
-                        candidate=self._candidate_dict(sig, None,
-                                                       prov),
-                        source=source)
-                    continue
+                # Afresh: no pre-mark.  A hard death inside the
+                # order leg raises NativeCallKilled (named by the
+                # proxy) and propagates to _warmup_step / the tick
+                # handler — the touch is NOT consumed by a mark,
+                # and the in-memory cursor below is the only dedupe.
                 _pre = self._order_snapshot(stats)
                 try:
                     _holding = bool(self.tick_manager.tickets())
@@ -20944,6 +20607,13 @@ class MT5Runner:
                         freshness_s=freshness_s,
                         last_bar_ts=last_bar_ts,
                         provenance=prov)
+                except NativeCallKilled:
+                    # A native hard-kill is not an order-path
+                    # exception: it propagates (named already by
+                    # the proxy) so _warmup_step can skip this
+                    # evaluation by name instead of recording a
+                    # path.exception for a call that never returned.
+                    raise
                 except Exception as exc:
                     self.journal.log_note(
                         f"mt5: qm_m5 order path failed for the "
@@ -20960,14 +20630,6 @@ class MT5Runner:
                         candidate=self._candidate_dict(sig, None,
                                                        prov),
                         source=source)
-                    # ROUND 5 — the cache assignment below runs
-                    # only on a VERIFIED mark: the mark itself
-                    # already set the value in place, and a failed
-                    # persist must never re-pollute the cache
-                    # through the back door.
-                    if self._mark_instance_seen(
-                            key, "path.exception"):
-                        seen[key] = "path.exception"
                     _outcome_code = "path.exception"
                 # Survey 4.3-remainder: RULING 6's setup-alive
                 # rule is for LIVE setups.  A stamped candidate's
@@ -20982,15 +20644,7 @@ class MT5Runner:
                     # consume the setup — the dedupe cursor holds
                     # BELOW this touch, so the next M5 close
                     # re-evaluates it (the arm-stays-alive pattern,
-                    # applied to the native route's cursor).  The
-                    # round-4 pre-mark comes back out with it, or
-                    # the touch would be consumed after all.
-                    # ROUND 5 — the pop runs only on a VERIFIED
-                    # unmark (the unmark itself already removed it
-                    # in place); a failed persist keeps the cache
-                    # consistent with disk.
-                    if self._unmark_instance_seen(key):
-                        seen.pop(key, None)
+                    # applied to the native route's cursor).
                     self.journal.log_note(
                         f"mt5 qm_m5: friction refusal at "
                         f"{touch['touch_ts']} — setup stays alive, "
@@ -20999,18 +20653,6 @@ class MT5Runner:
                     self._qm_m5_last_logged = max(
                         self._qm_m5_last_logged,
                         int(cand.signal_index))
-                    # Terminal disposition: this instance can
-                    # never be routed again, in this process or
-                    # any later one (durable seen set).  The mark
-                    # is unconditional now: _mark_instance_seen
-                    # overwrites the round-4 attempt sentinel with
-                    # the real disposition and never overwrites a
-                    # real one.  ROUND 5 — the cache assignment
-                    # runs only on a VERIFIED mark (the mark itself
-                    # already set the value in place).
-                    if self._mark_instance_seen(
-                            key, _outcome_code or "terminal"):
-                        seen[key] = _outcome_code or "terminal"
                     if _outcome_code == _FRICTION_CODE:
                         self.journal.log_note(
                             f"mt5 qm_m5: friction refusal at "
@@ -21094,13 +20736,15 @@ class MT5Runner:
                     reason="evaluated on the M5 frame at M5 "
                            "close — no fresh QM touch",
                     source=source)
-            # ROUND 5 — clean completion overwrites the entry mark
-            # with eval_done: a later restart with the same last
-            # bar re-evaluates instead of skipping.  A failed
-            # persist here is already loud inside the mark; the
-            # evaluation itself ran clean, so the return stands.
-            self._eval_mark("qm_m5", m5_df, started=False)
             return out
+        except NativeCallKilled:
+            # A native hard-kill inside this evaluation is not a
+            # scan failure: it propagates (named already by the
+            # proxy) so the caller — _warmup_step at warm start,
+            # the tick handler on a live close — can skip / report
+            # it by name instead of journaling a generic scan
+            # failure for a call that never returned.
+            raise
         except Exception as exc:
             self.journal.log_note(f"mt5: QM M5 scan failed: {exc}")
             return []
@@ -21871,72 +21515,6 @@ class MT5Runner:
                     reason="D1 frame unavailable or shorter than "
                            "30 bars — not evaluated")
                 return []
-            # ROUND 5 — the evaluation is marked at ENTRY, before
-            # the pending guards: a hard death anywhere in this
-            # evaluation (native cancel, book mirror, order leg)
-            # leaves the entry mark behind, and the next restart
-            # skips the whole evaluation instead of dying at the
-            # same step.  A previous attempt that died inside THIS
-            # evaluation (same last bar) skips it outright — UNLESS
-            # a touch of this route is already marked, which means
-            # the death was inside the touch loop: the per-touch
-            # skip already handles the killer, so the eval re-runs
-            # for the other touches instead of throwing them away
-            # (R4-11: 16 of 17 touches still evaluate).  A mark
-            # that cannot be verified BLOCKS it — the engine stays
-            # alive and loud instead of entering the native legs
-            # unprotected.
-            if self._eval_was_interrupted("qm_d1", d1_df):
-                if self._eval_has_touch_mark("qm_d1"):
-                    self.journal.log_note(
-                        "mt5: qm_d1 eval re-run — a previous "
-                        "attempt died inside this evaluation but "
-                        "a touch is already marked, so the death "
-                        "was in the touch loop; the per-touch skip "
-                        "handles the killer")
-                else:
-                    self.journal.log_note(
-                        "mt5: qm_d1 eval skipped — a previous attempt "
-                        "died inside this evaluation "
-                        "(eval_started for this last bar); the killing "
-                        "step is named in the death marker")
-                    try:
-                        print("MT5: qm_d1 eval skipped — previous "
-                              "attempt died inside this evaluation",
-                              flush=True)
-                    except Exception:  # noqa: BLE001, S110 - console never
-                        pass
-                    self._emit_eval(
-                        playbook="qm_d1", evaluation_clock="d1_close",
-                        intended_tf="D1", last_bar_ts=d1_df.index[-1],
-                        outcome="not_eligible",
-                        reason_code="path.eval_skipped",
-                        reason="previous attempt died inside this "
-                               "evaluation (eval_started for this last "
-                               "bar) — skipped so the restart gets past "
-                               "warmup",
-                        source=source)
-                    return []
-            if not self._eval_mark("qm_d1", d1_df, started=True):
-                self.journal.log_note(
-                    "mt5: qm_d1 evaluation BLOCKED — the eval mark "
-                    "could not be verified on disk; refusing the "
-                    "order leg unprotected")
-                try:
-                    print("MT5: qm_d1 evaluation BLOCKED — the "
-                          "eval mark could not be verified on disk",
-                          flush=True)
-                except Exception:  # noqa: BLE001, S110 - console never
-                    pass
-                self._emit_eval(
-                    playbook="qm_d1", evaluation_clock="d1_close",
-                    intended_tf="D1", last_bar_ts=d1_df.index[-1],
-                    outcome="not_eligible",
-                    reason_code="path.eval_mark_failed",
-                    reason="eval mark could not be verified on "
-                           "disk — evaluation blocked",
-                    source=source)
-                return []
             # Step 4: native-clock pending guards run first, on
             # every D1 close, before new candidates are evaluated.
             self._check_native_pendings("D1", stats)
@@ -21944,7 +21522,6 @@ class MT5Runner:
             ctx = EngineContext(df=d1_df, states=[], years=0.0,
                                 instrument=self.cfg.symbol)
             out: list[dict] = []
-            seen = self._load_seen_instances()
             last_index = len(d1_df) - 1
             # Freshness against the tick clock, same basis as the
             # M5 route (recorded truthfully; the D1 route has no
@@ -21987,9 +21564,12 @@ class MT5Runner:
                          "exit_reason": cand.outcome.exit_reason}
                 out.append(touch)
                 # Phase 2 lifecycle (P0-1): provenance +
-                # eligibility + idempotency, same contract as
-                # the M5 route — warmup/catch-up/replay D1
-                # candidates are analytical only.
+                # eligibility, same contract as the M5 route —
+                # warmup/catch-up/replay D1 candidates are
+                # analytical only.  Dedupe within a run is the
+                # in-memory cursor (_qm_d1_last_logged, advanced
+                # at the top of the loop) — the durable seen set
+                # is gone with R4/R5.
                 touch_ts = touch["touch_ts"]
                 touch_age = last_index - int(cand.signal_index)
                 _p0 = lc.get("p0_index")
@@ -22003,9 +21583,6 @@ class MT5Runner:
                     direction=int(cand.direction),
                     level=(float(_level) if _level is not None
                            else float(sig.entry_ref)))
-                if key in seen:
-                    continue  # terminally disposed in an earlier
-                    # run — its record lives in that journal.
                 eligible, elig_code, elig_reason = \
                     _lifecycle.assess_eligibility(
                         source=source, touch_age_bars=touch_age,
@@ -22029,9 +21606,10 @@ class MT5Runner:
                     # outcome is "stamp_proceeding", so the census
                     # counts the candidate once, on the executor's
                     # terminal record.  (The D1 route consumes
-                    # every touch it evaluates — the seen mark
-                    # below is unconditional — so no friction-hold
-                    # loop exists here to bound, unlike qm_m5.)
+                    # every touch it evaluates — the in-memory
+                    # cursor advances at the top of the loop — so
+                    # no friction-hold loop exists here to bound,
+                    # unlike qm_m5.)
                     self._emit_eval(
                         playbook="qm_d1",
                         evaluation_clock="d1_close",
@@ -22080,45 +21658,10 @@ class MT5Runner:
                 self._book_mirror_native(
                     "qm_d1", "qm_d1_native", key=key, sig=sig,
                     prov=prov, disposition="proposed")
-                # ROUND 4 — mark the touch as dispatch-attempted
-                # BEFORE the order leg runs, and persist it.  A hard
-                # death inside the execute (native crash / os._exit
-                # / external kill — no Python unwinding, so the
-                # try/except below never runs and the terminal mark
-                # after it never lands) left the touch unmarked, so
-                # every restart re-evaluated the SAME touch and died
-                # at the same step (2026-12-05: qm_d1 killed the
-                # engine on three consecutive starts).  The attempt
-                # mark makes the next restart skip the touch and get
-                # past warmup; the terminal mark after the execute
-                # overwrites the sentinel on a clean run.
-                # ROUND 5 — a pre-mark that cannot be verified
-                # BLOCKS the touch: the order leg never runs
-                # unprotected (the mark failure is already loud
-                # inside the mark; the touch is re-evaluated on the
-                # next restart, when the in-memory cursor resets).
-                if not self._mark_instance_seen(
-                        key, self._DISPATCH_ATTEMPTED):
-                    self.journal.log_note(
-                        f"mt5: qm_d1 touch "
-                        f"{touch['touch_ts'].date()} BLOCKED — the "
-                        f"dispatch mark could not be verified on "
-                        f"disk; order leg refused")
-                    self._emit_eval(
-                        playbook="qm_d1",
-                        evaluation_clock="d1_close",
-                        intended_tf="D1", actual_input_tf="D1",
-                        last_bar_ts=touch_ts,
-                        data_freshness_s=_freshness_s,
-                        outcome="exception",
-                        reason_code="path.mark_failed",
-                        reason="dispatch mark could not be verified "
-                               "on disk — touch blocked, order leg "
-                               "refused",
-                        candidate=self._candidate_dict(sig, None,
-                                                       prov),
-                        source=source)
-                    continue
+                # Afresh: no pre-mark.  A hard death inside the
+                # order leg raises NativeCallKilled (named by the
+                # proxy) and propagates to _warmup_step / the tick
+                # handler — the touch is NOT consumed by a mark.
                 _pre = (self._order_snapshot(stats)
                         if isinstance(stats, dict) else None)
                 try:
@@ -22129,6 +21672,12 @@ class MT5Runner:
                 try:
                     self._execute_qm_d1_candidate(
                         pb, sig, d1_df, ctx, stats, provenance=prov)
+                except NativeCallKilled:
+                    # A native hard-kill is not an order-path
+                    # exception: it propagates (named already by
+                    # the proxy) so _warmup_step can skip this
+                    # evaluation by name.
+                    raise
                 except Exception as exc:
                     _d1_failed = True
                     self.journal.log_note(
@@ -22149,17 +21698,11 @@ class MT5Runner:
                         candidate=self._candidate_dict(sig, None,
                                                        prov),
                         source=source)
-                # ROUND 5 — the cache assignment runs only on a
-                # VERIFIED mark (the mark itself already set the
-                # value in place); a failed persist must never
-                # re-pollute the cache through the back door.
-                if self._mark_instance_seen(key, "terminal"):
-                    seen[key] = "terminal"
                 # PASS 3 — the disposition mirror.  The D1 route
-                # consumes every touch it evaluates (the seen
-                # mark above is unconditional): an accepted
-                # order stands as triggered, everything else
-                # closes with the route's own accounting named.
+                # consumes every touch it evaluates (the in-memory
+                # cursor advances at the top of the loop): an
+                # accepted order stands as triggered, everything
+                # else closes with the route's own accounting named.
                 if _d1_failed:
                     self._book_mirror_native(
                         "qm_d1", "qm_d1_native", key=key,
@@ -22218,13 +21761,15 @@ class MT5Runner:
                     reason="evaluated on the D1 frame at D1 "
                            "close — no fresh QM touch",
                     source=source)
-            # ROUND 5 — clean completion overwrites the entry mark
-            # with eval_done: a later restart with the same last
-            # bar re-evaluates instead of skipping.  A failed
-            # persist here is already loud inside the mark; the
-            # evaluation itself ran clean, so the return stands.
-            self._eval_mark("qm_d1", d1_df, started=False)
             return out
+        except NativeCallKilled:
+            # A native hard-kill inside this evaluation is not a
+            # scan failure: it propagates (named already by the
+            # proxy) so the caller — _warmup_step at warm start,
+            # the tick handler on a live close — can skip / report
+            # it by name instead of journaling a generic scan
+            # failure for a call that never returned.
+            raise
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: QM D1 scan failed: {exc}")
@@ -22465,9 +22010,10 @@ class MT5Runner:
                 why = f"posture_block: {post.name} — {post.reason}"
             else:
                 shed = post.shelved_reason(
-                    "zone", direction,
-                    self._bedrock.direction
-                    if self._bedrock is not None else 0)
+                    "zone", direction=direction,
+                    trend_direction=(
+                        self._bedrock.direction
+                        if self._bedrock is not None else 0))
                 if shed:
                     why = (f"posture_shelved: {shed} "
                            f"({post.name})")
@@ -24530,6 +24076,41 @@ class MT5Runner:
             self._note_tg_failure(
                 f"startup progress send failed: {exc}")
 
+    def _isolated_defaults(self):
+        """The run() defaults: one (feed, executor) sharing ONE
+        worker (one MT5 connection).  The feed cfg comes from the
+        runner cfg + env, exactly as scripts/run_mt5.py builds it
+        for the direct feed.  The kill report is wired: the proxy
+        prints the console line and writes the mt5_NATIVE_KILL
+        marker; this callback adds the journal leg."""
+        from ..feed.mt5 import MT5FeedConfig
+
+        login = os.environ.get("GS_MT5_LOGIN")
+        feed_cfg = MT5FeedConfig(
+            symbol=self.cfg.symbol,
+            login=int(login) if login else None,
+            password=os.environ.get("GS_MT5_PASSWORD"),
+            server=os.environ.get("GS_MT5_SERVER"),
+            terminal_path=self.cfg.terminal_path,
+            tick_interval=self.cfg.tick_interval)
+        return isolated_pair(
+            feed_cfg, magic=self.cfg.magic,
+            marker_path=Path(self.cfg.journal_path).parent
+            / "mt5_NATIVE_KILL",
+            on_native_kill=self._report_native_kill)
+
+    def _report_native_kill(self, exc: NativeCallKilled) -> None:
+        """Journal leg of a named native kill (the proxy already
+        printed the console line and wrote the mt5_NATIVE_KILL
+        marker next to the journal).  Never raises — reporting
+        must never break the caller that survived the kill."""
+        try:
+            self.journal.log_note(
+                f"mt5: native call killed the worker — {exc}")
+        except Exception:  # noqa: BLE001 - reporting never breaks
+            _log.debug("native-kill journal note failed",
+                       exc_info=True)
+
     def _death_marker_path(self) -> Path:
         """The death-marker file: next to the journal, so a test
         journal in tmp gets a test marker, never a repo write."""
@@ -26288,6 +25869,21 @@ class MT5Runner:
         starting/history/zones/playbooks pattern (one line per
         stage on completion). Never raises into the caller: a
         progress-send failure must not sink the pass.
+
+        Afresh: ONLY a NativeCallKilled is skipped here.  A native
+        call that hard-killed the worker mid-eval is SKIPPED BY
+        NAME — the killed call is already named by the proxy
+        (journal + console + marker); this step journals + prints
+        the skip and CONTINUES to the next pass.  Any other
+        Exception PROPAGATES out of run(), so the startup-failure
+        path announces "FAILED to start" in chat (pinned by
+        tests/test_gs_silence_trace.py::
+        test_warmup_raise_after_ping_sends_failed_to_start — a
+        warmup code bug must never be swallowed into a silent
+        skip; the engine starts degraded only when the killer is
+        named, never when the code itself broke).
+        KeyboardInterrupt / SystemExit still propagate — the owner
+        stopping the engine stays stopped.
         """
         self._tg_warmup_step = name
         self._tg_warmup_step_since = time.monotonic()
@@ -26295,11 +25891,30 @@ class MT5Runner:
         print(f"MT5 startup: warmup {name}…", flush=True)
         t0 = time.monotonic()
         try:
-            return fn(*args, **kwargs)
-        finally:
+            result = fn(*args, **kwargs)
+        except NativeCallKilled as exc:
             elapsed = time.monotonic() - t0
-            self._tg_warmup_step = None
-            self._tg_warmup_step_since = None
+            detail = (f"warmup {name} skipped — native call "
+                      f"{exc.method}({exc.args!r}) killed the "
+                      f"worker (pid {exc.pid}), named")
+            try:
+                self.journal.log_note(f"mt5: {detail}")
+            except Exception:  # noqa: BLE001 - reporting never breaks
+                _log.debug("warmup skip journal note failed",
+                           exc_info=True)
+            try:
+                print(f"MT5 startup: {detail}", flush=True)
+            except Exception:  # noqa: BLE001, S110 - console never breaks
+                pass
+            try:
+                self._send_startup_progress(
+                    f"MT5 engine: {detail} ({elapsed:.0f}s)")
+            except Exception:  # noqa: BLE001 - progress never breaks
+                _log.debug("warmup skip progress send failed",
+                           exc_info=True)
+            return None
+        else:
+            elapsed = time.monotonic() - t0
             try:
                 self._send_startup_progress(
                     f"MT5 engine: warmup {name} done in "
@@ -26307,6 +25922,10 @@ class MT5Runner:
             except Exception:  # noqa: BLE001 - progress never breaks
                 _log.debug("warmup progress send failed",
                            exc_info=True)
+            return result
+        finally:
+            self._tg_warmup_step = None
+            self._tg_warmup_step_since = None
 
     def _resolve_command_line(self, upd: dict, router) -> str | None:
         """The typed command line for one update, as the router

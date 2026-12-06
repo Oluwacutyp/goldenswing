@@ -55,10 +55,15 @@ Safety rules (never bent):
 - Only a process whose command line names ``run_mt5.py`` is ever a
   kill candidate — the engine's own entry point.  An unrelated
   python process, a backtest, a replay: all survive.
-- The supervisor process (same script, env
-  ``GS_MT5_SUPERVISOR_PID``) is never a candidate — it never
+- The supervisor process is never a candidate — it never
   polls getUpdates, and killing it would orphan the engine it
-  supervises.
+  supervises.  Excluded by pid (env ``GS_MT5_SUPERVISOR_PID``
+  or the ``mt5_SUPERVISOR`` pid file) AND by command line
+  (``--mt5-supervisor`` — the flag it re-execs itself with;
+  2026-12-05 22:47 MST: the R3 supervisor carried no flag and
+  ran as plain ``python scripts/run_mt5.py``, matching the
+  engine pattern exactly, so the flag leg is what keeps the
+  claim from ever matching it).
 - Only processes polling (no ``--no-poll-commands`` on their command
   line) are killed, and only when THIS process polls too.  A
   ``--no-poll-commands`` engine is never a thief and never a victim.
@@ -90,6 +95,17 @@ from pathlib import Path
 
 ENGINE_SCRIPT = "run_mt5.py"
 ENGINE_NO_POLL_FLAG = "--no-poll-commands"
+# The fate-separated supervisor's distinguishing flags
+# (2026-12-05 22:47 MST redesign): the supervisor re-execs
+# scripts/run_mt5.py with --mt5-supervisor and spawns engine
+# children with --engine-child.  These are LITERALS here (and
+# literals in run_mt5.py too — neither file imports the other
+# for them, because run_mt5.py's top level is stdlib-only so
+# the supervisor process never imports engine code); their
+# agreement is pinned by
+# tests/test_gs_supervisor.py::test_supervisor_flag_agrees_between_entry_and_claim.
+SUPERVISOR_FLAG = "--mt5-supervisor"
+ENGINE_CHILD_FLAG = "--engine-child"
 # Env var the supervisor sets when it spawns the engine child:
 # the supervisor runs the same script but never polls, so it is
 # NOT an engine process — the claim must never list it, yield to
@@ -385,6 +401,19 @@ def _is_engine_process(proc: EngineProcess) -> bool:
     return ENGINE_SCRIPT in (proc.command_line or "")
 
 
+def _is_supervisor(proc: EngineProcess) -> bool:
+    """Row from the process table is the fate-separated
+    supervisor (2026-12-05 22:47 MST redesign): its command
+    line carries --mt5-supervisor (the flag it re-execs itself
+    with) and can NEVER be an engine run.  The supervisor is
+    excluded from the claim by pid AND by this flag — the flag
+    leg holds even when the supervisor pid file / env var is
+    lost.  (The R3 supervisor carried no flag: it ran as plain
+    ``python scripts/run_mt5.py`` and matched the engine
+    pattern exactly.)"""
+    return SUPERVISOR_FLAG in (proc.command_line or "").split()
+
+
 def _is_poller(proc: EngineProcess) -> bool:
     return ENGINE_NO_POLL_FLAG not in (proc.command_line or "")
 
@@ -560,7 +589,8 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
     # let a claim taskkill the supervisor when the var was lost).
     _sup_pid = _supervisor_pid(heartbeat_dir)
     engines = [p for p in procs
-               if _is_engine_process(p) and p.pid != _sup_pid]
+               if _is_engine_process(p) and not _is_supervisor(p)
+               and p.pid != _sup_pid]
     others = [p for p in engines if p.pid != own_pid]
     own = [p for p in engines if p.pid == own_pid]
     if own and own[0].created is not None:

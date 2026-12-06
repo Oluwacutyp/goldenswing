@@ -1,0 +1,577 @@
+"""Isolated MT5 feed + executor: proxies over the stdio JSON-lines
+worker (:mod:`goldenswing.execution.mt5_worker`).
+
+One worker owns ALL MetaTrader5 imports — the parent never imports
+the package.  One :class:`_WorkerClient` is shared by one
+:class:`IsolatedMT5Feed` + one :class:`IsolatedMT5Executor` (one
+worker process = one MT5 connection: ``initialize`` is
+process-global, so the feed and the executor MUST share it; use
+:func:`isolated_pair` to build both).
+
+Duck-type compatible with :class:`goldenswing.feed.mt5.MT5Feed` /
+:class:`goldenswing.execution.mt5.MT5Executor`: same method names
+and signatures the runner uses, same return shapes (DataFrames,
+dataclasses, tuples) — the JSON boundary is invisible to callers.
+
+A native hard-kill (the worker dying mid-call: segfault,
+``os._exit``, external termination) raises
+:class:`NativeCallKilled` carrying the exact method + args + worker
+pid.  The kill is named at detection time — journal (via the
+runner-wired ``on_native_kill`` callback), console, and an
+``mt5_NATIVE_KILL`` marker next to the journal — then the worker is
+respawned lazily on the next call and the engine continues.
+
+Timeouts are per method, with reasons: a history fetch is long
+(warm_start_all 300s), place_order is bounded (120s — a broker
+send that hangs that long is dead), a tick is short (10s — a tick
+read that hangs is a dead terminal), everything else 60s, hello /
+connect 180s (the feed's connect retries with backoff).
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+from ..feed.mt5 import MT5FeedConfig
+from .executor import AccountState, OrderRequest, OrderResult, PendingOrder, Position
+from .risk import SymbolSpec
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+#: Method -> seconds to wait for the worker's reply (see module doc).
+_TIMEOUTS: dict[str, float] = {
+    "hello": 180.0,
+    "feed.connect": 180.0,
+    "executor.connect": 180.0,
+    "feed.warm_start_all": 300.0,
+    "feed.fetch_new_all": 120.0,
+    "executor.place_order": 120.0,
+    "feed.tick": 10.0,
+}
+_DEFAULT_TIMEOUT = 60.0
+
+
+class NativeCallKilled(RuntimeError):
+    """A native call hard-killed the worker mid-call.
+
+    Carries the exact method + args + worker pid so the parent can
+    NAME the killer (journal + console + marker) instead of dying
+    blind.  ``reason`` is EOF (the worker died with no reply) or
+    a timeout."""
+
+    def __init__(self, method: str, args, pid: int | None,
+                 reason: str) -> None:
+        self.method = method
+        self.args = args
+        self.pid = pid
+        self.reason = reason
+        super().__init__(
+            f"native call {method}({args!r}) killed the worker "
+            f"(pid {pid}): {reason}")
+
+
+class _WorkerClient:
+    """One worker subprocess + its JSON-lines protocol.
+
+    Thread-safe: calls are serialised (one in-flight request —
+    the pipe is strictly request/reply), so the runner's main
+    thread and its command-poller thread can both call through
+    the same client.  A reader thread owns the blocking stdout
+    read; :meth:`call` waits on its queue with the per-method
+    timeout (a plain ``select`` on the pipe is not portable to
+    Windows, where this engine lives).
+    """
+
+    def __init__(self, *, worker_mt5_module: str | None = None,
+                 worker_mt5_kwargs: dict | None = None,
+                 executor_kwargs: dict | None = None,
+                 on_native_kill=None, marker_path=None) -> None:
+        # Linux test seam (env): the worker imports this module
+        # (e.g. "mt5_fakes:FakeMT5") instead of real MetaTrader5.
+        self._mt5_module = worker_mt5_module or os.environ.get(
+            "GS_MT5_WORKER_MT5_MODULE")
+        kw = worker_mt5_kwargs
+        if kw is None:
+            raw = os.environ.get("GS_MT5_WORKER_MT5_KWARGS")
+            kw = json.loads(raw) if raw else None
+        self._mt5_kwargs = kw
+        self._executor_kwargs = dict(executor_kwargs or {})
+        self.on_native_kill = on_native_kill
+        self.marker_path = marker_path
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._reader: threading.Thread | None = None
+        self._lines: queue.Queue | None = None
+        self._next_id = 0
+        self._feed_cfg: dict | None = None
+        self.hello_result: dict | None = None
+
+    # ------------------------------------------------------------- spawn
+    def _spawn(self) -> None:
+        env = dict(os.environ)
+        py_path = os.pathsep.join(
+            [str(REPO_ROOT), str(REPO_ROOT / "tests"),
+             env.get("PYTHONPATH", "")])
+        env["PYTHONPATH"] = py_path
+        proc = subprocess.Popen(
+            [sys.executable, "-m",
+             "goldenswing.execution.mt5_worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=None, cwd=str(REPO_ROOT), env=env)
+        lines: queue.Queue = queue.Queue()
+        self._proc = proc
+        self._lines = lines
+
+        def _read() -> None:
+            try:
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        lines.put(None)
+                        return
+                    lines.put(line)
+            except Exception:  # noqa: BLE001 - reader never raises
+                lines.put(None)
+
+        reader = threading.Thread(target=_read, daemon=True,
+                                  name="mt5-worker-reader")
+        reader.start()
+        self._reader = reader
+        hello = self._request(
+            "hello",
+            {"feed": self._feed_cfg or {},
+             "executor": self._executor_kwargs,
+             "mt5_module": self._mt5_module,
+             "mt5_kwargs": self._mt5_kwargs},
+            timeout=_TIMEOUTS["hello"])
+        self.hello_result = hello
+
+    def _ensure_worker(self) -> None:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = None
+            self._spawn()
+
+    # ------------------------------------------------------------- calls
+    def _request(self, method: str, args: dict,
+                 timeout: float) -> object:
+        """One request -> its reply's result (raises
+        NativeCallKilled on EOF/timeout; RuntimeError on a worker
+        Python error reply).  Caller holds the lock; the worker
+        must already be spawned."""
+        assert self._proc is not None and self._proc.stdin is not None
+        assert self._lines is not None
+        pid = self._proc.pid
+        self._next_id += 1
+        req_id = self._next_id
+        req: dict = {"id": req_id, "method": method, "args": args}
+        if self._feed_cfg is not None and method.startswith("feed."):
+            req["feed_cfg"] = self._feed_cfg
+        try:
+            self._proc.stdin.write(
+                (json.dumps(req) + "\n").encode("utf-8"))
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self._handle_death(method, args, pid,
+                               f"worker pipe broke on write: {exc}")
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._handle_death(
+                    method, args, pid,
+                    f"no reply within {timeout:.0f}s (timeout)")
+            try:
+                line = self._lines.get(timeout=remaining)
+            except queue.Empty:
+                self._handle_death(
+                    method, args, pid,
+                    f"no reply within {timeout:.0f}s (timeout)")
+            if line is None:
+                self._handle_death(
+                    method, args, pid,
+                    "worker died (EOF) — no reply")
+            try:
+                reply = json.loads(line)
+            except Exception:  # noqa: BLE001, S112 - a stray line
+                # is not our reply; keep waiting for it.
+                continue
+            if reply.get("id") != req_id:
+                continue
+            if reply.get("symbol"):
+                self._last_symbol = reply["symbol"]
+            if not reply.get("ok"):
+                raise RuntimeError(
+                    f"worker error in {method}: "
+                    f"{reply.get('error')}")
+            return reply.get("result")
+
+    def call(self, method: str, args: dict | None = None,
+             timeout: float | None = None,
+             feed_cfg: dict | None = None) -> object:
+        """Send one call, wait with the per-method timeout.
+
+        ``feed_cfg`` (feed.* calls) rides the request envelope so
+        the worker's feed config tracks the parent's (the runner
+        mutates ``feed.cfg`` after connect).  EOF/timeout kills
+        the worker and raises :class:`NativeCallKilled`; the
+        worker respawns lazily on the next call."""
+        if feed_cfg is not None:
+            self._feed_cfg = feed_cfg
+        if timeout is None:
+            timeout = _TIMEOUTS.get(method, _DEFAULT_TIMEOUT)
+        with self._lock:
+            self._ensure_worker()
+            return self._request(method, args or {}, timeout)
+
+    # -------------------------------------------------------------- death
+    def _handle_death(self, method: str, args, pid: int | None,
+                      reason: str) -> None:
+        """Kill the (dying) worker, name the killed call three
+        ways, and raise.  Never returns; never raises anything
+        but NativeCallKilled."""
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001, S110 - already dying
+                pass
+        exc = NativeCallKilled(method, args, pid, reason)
+        self._report_kill(exc)
+        raise exc
+
+    def _report_kill(self, exc: NativeCallKilled) -> None:
+        """Name the killed call: console + marker file + the
+        runner-wired callback (journal).  Best-effort throughout
+        — reporting must never raise into the caller."""
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        text = (f"mt5_NATIVE_KILL {exc.method}({exc.args!r}) "
+                f"pid={exc.pid}: {exc.reason}")
+        try:
+            print(f"MT5: native call killed the worker — {text} "
+                  "— worker respawns on the next call", flush=True)
+        except Exception:  # noqa: BLE001, S110 - console never breaks
+            pass
+        if self.marker_path is not None:
+            try:
+                Path(self.marker_path).write_text(
+                    f"{stamp} {text}\n", encoding="utf-8")
+            except Exception:  # noqa: BLE001, S110 - marker best-effort
+                pass
+        if self.on_native_kill is not None:
+            try:
+                self.on_native_kill(exc)
+            except Exception:  # noqa: BLE001, S110 - callback never breaks
+                pass
+
+    def stop(self) -> None:
+        """Terminate the worker (best-effort; tests + shutdown)."""
+        with self._lock:
+            proc, self._proc = self._proc, None
+            if proc is None:
+                return
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001 - best-effort
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+    @property
+    def last_symbol(self) -> str | None:
+        return getattr(self, "_last_symbol", None)
+
+
+# ------------------------------------------------------------ wire types
+def _frame_from_wire(data) -> pd.DataFrame:
+    if isinstance(data, dict) and data.get("__dataframe__"):
+        idx = pd.DatetimeIndex(
+            [pd.Timestamp(v) if v is not None else pd.NaT
+             for v in data.get("index") or []])
+        return pd.DataFrame(data.get("rows") or [],
+                            columns=data.get("columns") or [],
+                            index=idx)
+    return pd.DataFrame(data)
+
+
+def _frames_from_wire(data) -> dict:
+    return {k: _frame_from_wire(v)
+            for k, v in (data or {}).items()}
+
+
+def _tick_from_wire(data):
+    if data is None:
+        return None
+    tick = dict(data)
+    if tick.get("time") is not None:
+        tick["time"] = datetime.fromisoformat(tick["time"])
+    return tick
+
+
+def _as_tuple(result, length: int = 2) -> tuple:
+    if isinstance(result, (list, tuple)):
+        return tuple(result)
+    return (result,) * length
+
+
+# ------------------------------------------------------------------- feed
+class IsolatedMT5Feed:
+    """MT5Feed over the worker — same methods, same return shapes."""
+
+    def __init__(self, cfg: MT5FeedConfig | None = None, *,
+                 client: _WorkerClient | None = None,
+                 worker_mt5_module: str | None = None,
+                 worker_mt5_kwargs: dict | None = None,
+                 on_native_kill=None, marker_path=None) -> None:
+        self.cfg = cfg or MT5FeedConfig()
+        self.client = client or _WorkerClient(
+            worker_mt5_module=worker_mt5_module,
+            worker_mt5_kwargs=worker_mt5_kwargs,
+            on_native_kill=on_native_kill,
+            marker_path=marker_path)
+        self._connected = False
+
+    # ------------------------------------------------------------ helpers
+    def _feed_cfg(self) -> dict:
+        return asdict(self.cfg)
+
+    def _sync_symbol(self) -> None:
+        sym = self.client.last_symbol
+        if sym:
+            self.cfg.symbol = sym
+
+    def _call(self, method: str, args: dict | None = None,
+              timeout: float | None = None):
+        result = self.client.call(method, args, timeout=timeout,
+                                  feed_cfg=self._feed_cfg())
+        self._sync_symbol()
+        return result
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    # -------------------------------------------------------------- feed
+    def available(self) -> bool:
+        try:
+            return bool(self._call("feed.available"))
+        except Exception:  # noqa: BLE001 - availability never raises
+            return False
+
+    def connect(self) -> tuple[bool, str]:
+        """The worker connects on hello (and re-connects after a
+        respawn); connect() re-dispatches the real connect under
+        the current cfg so the result is never stale."""
+        result = self._call("feed.connect")
+        ok, msg = _as_tuple(result)
+        self._connected = bool(ok)
+        return bool(ok), str(msg)
+
+    def shutdown(self) -> None:
+        try:
+            self._call("feed.shutdown")
+        except Exception:  # noqa: BLE001, S110 - best-effort
+            pass
+        self._connected = False
+
+    def bars_for(self, symbol: str, tf: str, count: int, *,
+                 warn_short: bool = True) -> pd.DataFrame:
+        return _frame_from_wire(self._call(
+            "feed.bars_for",
+            {"symbol": symbol, "tf": tf, "count": int(count),
+             "warn_short": bool(warn_short)}))
+
+    def bars(self, tf: str, count: int, *,
+             warn_short: bool = True) -> pd.DataFrame:
+        return _frame_from_wire(self._call(
+            "feed.bars",
+            {"tf": tf, "count": int(count),
+             "warn_short": bool(warn_short)}))
+
+    def warm_start_all(self) -> dict[str, pd.DataFrame]:
+        return _frames_from_wire(self._call("feed.warm_start_all"))
+
+    def fetch_new_all(self, since_by_tf: dict | None = None, *,
+                      tfs=None) -> dict[str, pd.DataFrame]:
+        since = {k: (v.isoformat() if hasattr(v, "isoformat")
+                     else str(v))
+                 for k, v in (since_by_tf or {}).items()}
+        return _frames_from_wire(self._call(
+            "feed.fetch_new_all",
+            {"since_by_tf": since,
+             "tfs": list(tfs) if tfs is not None else None}))
+
+    def poll_status(self) -> dict:
+        return dict(self._call("feed.poll_status") or {})
+
+    def tick(self) -> dict | None:
+        return _tick_from_wire(self._call("feed.tick"))
+
+    def ticks_range(self, start, end) -> pd.DataFrame:
+        return _frame_from_wire(self._call(
+            "feed.ticks_range",
+            {"start": start.isoformat(), "end": end.isoformat()}))
+
+    def market_open(self) -> tuple[bool, str]:
+        ok, msg = _as_tuple(self._call("feed.market_open"))
+        return bool(ok), str(msg or "")
+
+    def order_margin(self, *, volume: float, price: float,
+                     direction: int) -> float | None:
+        result = self._call(
+            "feed.order_margin",
+            {"volume": float(volume), "price": float(price),
+             "direction": int(direction)})
+        return None if result is None else float(result)
+
+    def account_state(self) -> dict:
+        return dict(self._call("feed.account_state") or {})
+
+    def open_positions(self, symbol: str | None = None) -> list[dict]:
+        return list(self._call("feed.open_positions",
+                               {"symbol": symbol}) or [])
+
+
+# --------------------------------------------------------------- executor
+class IsolatedMT5Executor:
+    """MT5Executor over the worker — same methods, same return shapes."""
+
+    def __init__(self, *, deviation: int = 20, magic: int = 260101,
+                 client: _WorkerClient | None = None,
+                 worker_mt5_module: str | None = None,
+                 worker_mt5_kwargs: dict | None = None,
+                 on_native_kill=None, marker_path=None) -> None:
+        self.deviation = int(deviation)
+        self.magic = int(magic)
+        self.client = client or _WorkerClient(
+            worker_mt5_module=worker_mt5_module,
+            worker_mt5_kwargs=worker_mt5_kwargs,
+            executor_kwargs={"deviation": self.deviation,
+                             "magic": self.magic},
+            on_native_kill=on_native_kill,
+            marker_path=marker_path)
+        if client is not None and not self.client._executor_kwargs:
+            # A shared client (see isolated_pair) carries the
+            # executor kwargs for hello — set before first spawn.
+            self.client._executor_kwargs = {
+                "deviation": self.deviation, "magic": self.magic}
+
+    def _call(self, method: str, args: dict | None = None,
+              timeout: float | None = None):
+        return self.client.call(method, args, timeout=timeout)
+
+    def connect(self, *, path: str | None = None,
+                login: int | None = None, password: str | None = None,
+                server: str | None = None) -> tuple[bool, str]:
+        """Re-dispatch the real connect (the worker also connected
+        on hello).  The connect args ride the call — the terminal
+        pin / credentials are per-call, as with the real executor."""
+        result = self._call("executor.connect", {
+            "path": path, "login": login, "password": password,
+            "server": server})
+        ok, msg = _as_tuple(result)
+        return bool(ok), str(msg)
+
+    def shutdown(self) -> None:
+        try:
+            self._call("executor.shutdown")
+        except Exception:  # noqa: BLE001, S110 - best-effort
+            pass
+
+    def ping(self) -> tuple[bool, str]:
+        ok, msg = _as_tuple(self._call("executor.ping"))
+        return bool(ok), str(msg or "")
+
+    def copy_rates_h1(self, symbol: str,
+                      count: int = 1500) -> pd.DataFrame:
+        return _frame_from_wire(self._call(
+            "executor.copy_rates_h1",
+            {"symbol": symbol, "count": int(count)}))
+
+    def symbol_spec(self, symbol: str) -> SymbolSpec:
+        return SymbolSpec(**self._call("executor.symbol_spec",
+                                       {"symbol": symbol}))
+
+    def account_state(self) -> AccountState:
+        return AccountState(**self._call("executor.account_state"))
+
+    def positions(self, symbol: str | None = None) -> list[Position]:
+        return [Position(**d) for d in
+                (self._call("executor.positions",
+                           {"symbol": symbol}) or [])]
+
+    def place_order(self, request: OrderRequest) -> OrderResult:
+        return OrderResult(**self._call(
+            "executor.place_order", {"request": asdict(request)}))
+
+    def pending_orders(self, symbol: str | None = None
+                       ) -> list[PendingOrder]:
+        return [PendingOrder(**d) for d in
+                (self._call("executor.pending_orders",
+                           {"symbol": symbol}) or [])]
+
+    def cancel_pending(self, ticket: int) -> OrderResult:
+        return OrderResult(**self._call(
+            "executor.cancel_pending", {"ticket": int(ticket)}))
+
+    def modify_sl(self, ticket: int, sl: float,
+                  tp: float | None = None) -> OrderResult:
+        return OrderResult(**self._call(
+            "executor.modify_sl",
+            {"ticket": int(ticket), "sl": float(sl), "tp": tp}))
+
+    def sl_constraints(self, symbol: str) -> dict | None:
+        result = self._call("executor.sl_constraints",
+                            {"symbol": symbol})
+        return None if result is None else dict(result)
+
+    def close_position(self, ticket: int,
+                       volume: float | None = None) -> OrderResult:
+        return OrderResult(**self._call(
+            "executor.close_position",
+            {"ticket": int(ticket), "volume": volume}))
+
+    def close_all(self, symbol: str | None = None
+                  ) -> list[OrderResult]:
+        return [OrderResult(**d) for d in
+                (self._call("executor.close_all",
+                           {"symbol": symbol}) or [])]
+
+    def closing_deal(self, ticket: int) -> dict | None:
+        result = self._call("executor.closing_deal",
+                            {"ticket": int(ticket)})
+        return None if result is None else dict(result)
+
+
+# -------------------------------------------------------------------- pair
+def isolated_pair(feed_cfg: MT5FeedConfig | None = None, *,
+                  deviation: int = 20, magic: int = 260101,
+                  worker_mt5_module: str | None = None,
+                  worker_mt5_kwargs: dict | None = None,
+                  on_native_kill=None, marker_path=None):
+    """One (feed, executor) sharing ONE worker (one MT5 connection).
+
+    The client carries the feed cfg (via the feed proxy's envelope),
+    the executor kwargs, the fake-module seam, and the kill
+    reporting (callback + marker path) for both halves."""
+    client = _WorkerClient(
+        worker_mt5_module=worker_mt5_module,
+        worker_mt5_kwargs=worker_mt5_kwargs,
+        executor_kwargs={"deviation": int(deviation),
+                         "magic": int(magic)},
+        on_native_kill=on_native_kill, marker_path=marker_path)
+    feed = IsolatedMT5Feed(feed_cfg, client=client)
+    executor = IsolatedMT5Executor(deviation=deviation, magic=magic,
+                                   client=client)
+    return feed, executor
