@@ -37,6 +37,16 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
+
+# ROUND 5 fix (2026-12-05): the driver subprocess used to hardcode
+# the R4 lane-tree path (/home/hatch/workspace/gs-engine-death-r4-tree),
+# which was deleted when R4 shipped — the three driver tests then
+# failed on EVERY checkout (ModuleNotFoundError at import, exit 1,
+# which the hardkill test even mistook for the designed death).
+# The repo root is resolved from this file instead, so the driver
+# always runs against the tree the tests run in.
+REPO_ROOT = str(Path(__file__).resolve().parents[1])
 
 from goldenswing.execution.sole_poller import (
     _supervisor_pid,
@@ -290,7 +300,7 @@ import os
 import sys
 from pathlib import Path
 
-TREE = "/home/hatch/workspace/gs-engine-death-r4-tree"
+TREE = "@@TREE@@"  # replaced with REPO_ROOT by _run_driver
 sys.path.insert(0, TREE)
 sys.path.insert(0, TREE + "/tests")
 
@@ -403,12 +413,11 @@ if __name__ == "__main__":
 
 def _run_driver(tmp_path, mode, out_name):
     driver = tmp_path / "driver_qm_d1.py"
-    driver.write_text(_DRIVER, encoding="utf-8")
+    driver.write_text(
+        _DRIVER.replace("@@TREE@@", REPO_ROOT), encoding="utf-8")
     out = tmp_path / out_name
     env = dict(os.environ)
-    env["PYTHONPATH"] = ("/home/hatch/workspace/"
-                         "gs-engine-death-r4-tree:/home/hatch/"
-                         "workspace/gs-engine-death-r4-tree/tests")
+    env["PYTHONPATH"] = REPO_ROOT + ":" + REPO_ROOT + "/tests"
     env.pop("PYTHONNOUSERSITE", None)
     proc = subprocess.run(
         [sys.executable, str(driver), str(out), mode],
@@ -452,10 +461,16 @@ def test_qm_d1_restart_skips_killing_touch(tmp_path):
     result = json.loads(
         (out2 / "result.json").read_text(encoding="utf-8"))
     assert result["calls"] == baseline["calls"] - 1, result
+    # ROUND 5: the seen set now also carries the eval sentinel
+    # (``eval:qm_d1`` -> ``eval_done:<last-bar>``), which is not a
+    # touch disposition — scope the disposition assertions to
+    # touch keys.
+    touches = {k: v for k, v in result["seen"].items()
+               if not k.startswith("eval:")}
     assert any(v == "dispatch_attempted"
-               for v in result["seen"].values()), result["seen"]
+               for v in touches.values()), result["seen"]
     assert all(v in ("terminal", "dispatch_attempted")
-               for v in result["seen"].values()), result["seen"]
+               for v in touches.values()), result["seen"]
 
 
 def test_qm_d1_clean_run_marks_terminal(tmp_path):
@@ -468,7 +483,13 @@ def test_qm_d1_clean_run_marks_terminal(tmp_path):
         (out / "result.json").read_text(encoding="utf-8"))
     assert result["calls"] > 0
     assert result["seen"], result
-    assert all(v == "terminal" for v in result["seen"].values()), \
+    # ROUND 5: the seen set now also carries the eval sentinel
+    # (``eval:qm_d1`` -> ``eval_done:<last-bar>``), which is not a
+    # touch disposition — scope to touch keys.
+    touches = {k: v for k, v in result["seen"].items()
+               if not k.startswith("eval:")}
+    assert touches, result["seen"]
+    assert all(v == "terminal" for v in touches.values()), \
         result["seen"]
 
 
