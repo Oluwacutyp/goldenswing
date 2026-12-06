@@ -1697,6 +1697,12 @@ class MT5Runner:
         self._qm_m5_last_logged: int = -1
         self._qm_m5_last_touch: dict | None = None
         self._qm_m5_disabled_noted: bool = False
+        # Journal-derived restart idempotency (afresh: no sidecar,
+        # no marks) — the set of instance keys this engine has
+        # already routed, derived from the journal's own
+        # candidate_emitted records.  None until first built
+        # (lazy, cached — see _routed_instances_get).
+        self._routed_instances: set | None = None
         # Live evaluation clock (zone-touch arm, family confirm):
         # the forming H1 bar tracked from ticks, the cached trigger
         # levels from closed bars, and the pending (armed touch,
@@ -20365,6 +20371,82 @@ class MT5Runner:
     # against the tick clock, never assumed.
     _QM_M5_STALE_AFTER_S = 900.0
 
+    def _routed_instances_get(self) -> set:
+        """Already-routed instance keys, derived from the journal.
+
+        Afresh: no sidecar, no marks.  The durable record of what
+        this engine already routed is the journal's own
+        candidate_emitted records — each carries its instance key
+        in candidate.provenance (candidate_lifecycle.instance_key:
+        playbook + touch timestamp + direction + level, stable
+        across frame rebuilds, restarts and replays).  Built
+        lazily on first eval and cached for the process: the
+        in-run cursor is the within-run mechanism, this set is
+        the across-restart one.  Streamed (iter_records), never
+        loaded whole — a read on the 2GB box must never hold the
+        whole journal.
+
+        Consuming rule (the codebase's own rule, stated at the
+        judgment seam): every non-friction refusal is consuming;
+        RULING 6 keeps only risk.friction alive.  A record does
+        NOT consume its instance when its reason is risk.friction
+        AND the candidate was execution-eligible (a live setup
+        refused on friction stays alive for re-evaluation,
+        exactly as the in-run cursor holds below it).  A friction
+        refusal on a stamped candidate DOES consume — the stamp
+        never clears on re-evaluation.  Records without an
+        instance key (trigger / resting-limit / hot-scalp /
+        roster records carry no provenance) never match.
+        """
+        if self._routed_instances is not None:
+            return self._routed_instances
+        routed: set = set()
+        try:
+            for rec in self.journal.iter_records():
+                if rec.get("type") != "evaluation":
+                    continue
+                if rec.get("outcome") != "candidate_emitted":
+                    continue
+                cand = rec.get("candidate")
+                if not isinstance(cand, dict):
+                    continue
+                prov = cand.get("provenance")
+                if not isinstance(prov, dict):
+                    continue
+                key = prov.get("instance_key")
+                if not isinstance(key, str) or not key:
+                    continue
+                dec = rec.get("decision")
+                if not isinstance(dec, dict):
+                    dec = {}
+                if dec.get("reason_code") == _FRICTION_CODE \
+                        and prov.get("execution_eligible") is True:
+                    continue  # RULING 6: live friction stays alive
+                routed.add(key)
+        except OSError as exc:
+            # Loud, never silent: an unreadable journal means the
+            # set is empty and instances WILL re-route — say so in
+            # the journal itself and on the console, so a restart
+            # never silently re-places.
+            self.journal.log_note(
+                "mt5: routed-instances load failed "
+                f"({type(exc).__name__}: {exc}) — starting with "
+                "an empty already-routed set; instances may "
+                "re-route")
+            print("MT5 startup: routed-instances load failed "
+                  f"({exc}) — empty already-routed set", flush=True)
+        if self.journal.last_read_bad_lines:
+            # A torn line after a crash mid-append can BE a
+            # candidate_emitted record — its instance is not in
+            # the set and may re-route.  Say so, don't hide it.
+            self.journal.log_note(
+                "mt5: routed-instances load skipped "
+                f"{self.journal.last_read_bad_lines} unreadable "
+                "journal line(s) — a torn candidate record "
+                "re-routes on restart")
+        self._routed_instances = routed
+        return routed
+
     def _run_qm_m5(self, m5_df, stats: dict | None = None, *,
                    source: str = _lifecycle.SOURCE_LIVE_CLOSE
                    ) -> list[dict]:
@@ -20482,6 +20564,37 @@ class MT5Runner:
                 sig.execution_intent = execution_intent_for(
                     "qm_m5", sig)
                 lc = dict(getattr(sig, "live_context", None) or {})
+                # ---- Phase 2 lifecycle: the instance key is
+                # time-based (touch timestamp), so it is stable
+                # across frame rebuilds and restarts.  It is
+                # computed HERE, before the touch is counted as a
+                # fresh signal, so the journal-derived restart
+                # guard below can skip an already-routed instance
+                # before it re-enters the route at all.
+                level = lc.get("qm_level")
+                key = _lifecycle.instance_key(
+                    "qm_m5", pattern_ts=m5_df.index[cand.signal_index],
+                    direction=int(cand.direction),
+                    level=(float(level) if level is not None
+                           else float(sig.entry_ref)))
+                if key in self._routed_instances_get():
+                    # Journal-derived restart idempotency (afresh:
+                    # no sidecar, no marks): this instance was
+                    # already routed on an earlier run — its
+                    # candidate_emitted record is in the journal.
+                    # Skip it as already-routed: no stamp, no
+                    # candidate record, no executor call.  The
+                    # cursor advances past it — a durably-routed
+                    # touch is consumed within this run too.
+                    self.journal.log_note(
+                        f"mt5 qm_m5 touch "
+                        f"{m5_df.index[cand.signal_index]} — "
+                        f"already routed (instance {key}); "
+                        "skipping, never re-routed")
+                    self._qm_m5_last_logged = max(
+                        self._qm_m5_last_logged,
+                        int(cand.signal_index))
+                    continue
                 touch = {"direction": int(cand.direction),
                          "touch_ts": m5_df.index[cand.signal_index],
                          "touch_index": int(cand.signal_index),
@@ -20493,12 +20606,11 @@ class MT5Runner:
                          "exit_reason": cand.outcome.exit_reason}
                 out.append(touch)
                 # ---- Phase 2 lifecycle: provenance + eligibility.
-                # The instance key is time-based (touch timestamp),
-                # so it is stable across frame rebuilds and restarts;
-                # dedupe within a run is the in-memory cursor
+                # Dedupe within a run is the in-memory cursor
                 # (_qm_m5_last_logged) — the durable seen set is
-                # gone with R4/R5 (afresh: a native hard-kill is
-                # named by the proxy, not survived by marking).
+                # the journal-derived one above (afresh: a native
+                # hard-kill is named by the proxy, not survived
+                # by marking).
                 touch_ts = touch["touch_ts"]
                 touch_age = last_index - int(cand.signal_index)
                 _p0 = lc.get("p0_index")
@@ -20506,12 +20618,6 @@ class MT5Runner:
                     m5_df.index[int(_p0)]
                     if _p0 is not None
                     and 0 <= int(_p0) < len(m5_df) else None)
-                level = lc.get("qm_level")
-                key = _lifecycle.instance_key(
-                    "qm_m5", pattern_ts=touch_ts,
-                    direction=int(cand.direction),
-                    level=(float(level) if level is not None
-                           else float(sig.entry_ref)))
                 eligible, elig_code, elig_reason = \
                     _lifecycle.assess_eligibility(
                         source=source, touch_age_bars=touch_age,
@@ -21553,6 +21659,35 @@ class MT5Runner:
                 sig.execution_intent = execution_intent_for(
                     "qm_d1", sig)
                 lc = dict(getattr(sig, "live_context", None) or {})
+                # ---- Phase 2 lifecycle: the instance key is
+                # time-based (touch timestamp), so it is stable
+                # across frame rebuilds and restarts.  It is
+                # computed HERE, before the touch is counted as a
+                # fresh signal, so the journal-derived restart
+                # guard below can skip an already-routed instance
+                # before it re-enters the route at all.  (The
+                # in-memory cursor already advanced at the top of
+                # the loop — the D1 route consumes every touch it
+                # evaluates — so a skip needs no cursor work.)
+                _level = lc.get("qm_level")
+                key = _lifecycle.instance_key(
+                    "qm_d1", pattern_ts=d1_df.index[cand.signal_index],
+                    direction=int(cand.direction),
+                    level=(float(_level) if _level is not None
+                           else float(sig.entry_ref)))
+                if key in self._routed_instances_get():
+                    # Journal-derived restart idempotency (afresh:
+                    # no sidecar, no marks): this instance was
+                    # already routed on an earlier run — its
+                    # candidate_emitted record is in the journal.
+                    # Skip it as already-routed: no stamp, no
+                    # candidate record, no executor call.
+                    self.journal.log_note(
+                        f"mt5 qm_d1 touch "
+                        f"{d1_df.index[cand.signal_index].date()} — "
+                        f"already routed (instance {key}); "
+                        "skipping, never re-routed")
+                    continue
                 touch = {"direction": int(cand.direction),
                          "touch_ts": d1_df.index[cand.signal_index],
                          "touch_index": int(cand.signal_index),
@@ -21569,7 +21704,7 @@ class MT5Runner:
                 # analytical only.  Dedupe within a run is the
                 # in-memory cursor (_qm_d1_last_logged, advanced
                 # at the top of the loop) — the durable seen set
-                # is gone with R4/R5.
+                # is the journal-derived one above.
                 touch_ts = touch["touch_ts"]
                 touch_age = last_index - int(cand.signal_index)
                 _p0 = lc.get("p0_index")
@@ -21577,12 +21712,6 @@ class MT5Runner:
                     d1_df.index[int(_p0)]
                     if _p0 is not None
                     and 0 <= int(_p0) < len(d1_df) else None)
-                _level = lc.get("qm_level")
-                key = _lifecycle.instance_key(
-                    "qm_d1", pattern_ts=touch_ts,
-                    direction=int(cand.direction),
-                    level=(float(_level) if _level is not None
-                           else float(sig.entry_ref)))
                 eligible, elig_code, elig_reason = \
                     _lifecycle.assess_eligibility(
                         source=source, touch_age_bars=touch_age,

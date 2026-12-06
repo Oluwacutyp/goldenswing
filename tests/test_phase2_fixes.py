@@ -217,8 +217,12 @@ def test_instance_idempotent_across_restart(tmp_path):
         1 for r in before if r.get("type") == "evaluation"
         and r.get("outcome") == "candidate_emitted")
     assert n_cand_before == 2
-    # Sidecar persisted beside the journal.
-    assert (tmp_path / "candidate_instances.json").exists()
+    # No sidecar by design (afresh rebuild): the durable
+    # already-routed set is derived from the journal's own
+    # candidate_emitted records at startup — there is no
+    # candidate_instances.json to persist, and none must come
+    # back.  The behavioral assertions below are the property.
+    assert not (tmp_path / "candidate_instances.json").exists()
     r2 = _wire(_qm_runner(tmp_path), frame)
     r2._run_qm_m5(frame, {}, source="warmup_scan")
     r2._run_qm_m5(frame, {}, source="live_close")
@@ -229,6 +233,66 @@ def test_instance_idempotent_across_restart(tmp_path):
         1 for r in after if r.get("type") == "evaluation"
         and r.get("outcome") == "candidate_emitted")
     assert n_cand_after == n_cand_before  # nothing re-routed
+
+
+def test_live_friction_refusal_stays_alive_across_restart(tmp_path):
+    """RULING 6 across restarts: a LIVE candidate refused on
+    friction is NOT consumed — its instance never enters the
+    journal-derived already-routed set, so a fresh runner on the
+    same journal re-evaluates it (and refuses it again while the
+    spread is still wide).  The contrast with
+    test_instance_idempotent_across_restart is the point: only
+    risk.friction on a live candidate stays alive; every other
+    candidate_emitted record consumes its instance."""
+    frame = _m5_fixture()
+    r1 = _wire(_qm_runner(tmp_path), frame)
+    r1._last_tick = _fresh_tick(frame, spread=10.0)
+    r1._run_qm_m5(frame, {})
+    assert r1.executor.orders == []
+    recs1 = _candidate_records(r1)
+    assert len(recs1) == 1
+    assert recs1[0]["decision"]["reason_code"] == "risk.friction"
+    assert recs1[0]["candidate"]["provenance"][
+        "execution_eligible"] is True
+    journal_path = tmp_path / "mt5_journal.jsonl"
+    # Fresh runner, same journal dir, same wide spread.
+    r2 = _wire(_qm_runner(tmp_path), frame)
+    r2._last_tick = _fresh_tick(frame, spread=10.0)
+    r2._run_qm_m5(frame, {})
+    assert r2.executor.orders == []
+    after = [json.loads(line) for line in
+             journal_path.read_text().splitlines() if line.strip()]
+    n_cand_after = sum(
+        1 for r in after if r.get("type") == "evaluation"
+        and r.get("outcome") == "candidate_emitted")
+    assert n_cand_after == 2  # re-evaluated, refused again — alive
+
+
+def test_new_bar_signal_is_a_new_instance_and_routes(tmp_path):
+    """A NEW bar's signal for the same playbook is a DIFFERENT
+    instance and must still route: the instance key is the touch
+    timestamp, so the same pattern one day later is a new key,
+    not a re-route of the old one.  A fresh runner on the journal
+    that already holds the first instance routes the second one
+    and journals a second candidate_emitted with a different
+    instance key."""
+    frame = _m5_fixture()
+    r1 = _wire(_qm_runner(tmp_path), frame)
+    r1._run_qm_m5(frame, {})
+    assert len(r1.executor.orders) == 1
+    key1 = _candidate_records(r1)[0]["candidate"][
+        "provenance"]["instance_key"]
+    # The same pattern, one day later: same level, same
+    # direction — a different touch, so a different instance.
+    frame2 = frame.copy()
+    frame2.index = frame.index + pd.Timedelta(days=1)
+    r2 = _wire(_qm_runner(tmp_path), frame2)
+    r2._run_qm_m5(frame2, {})
+    assert len(r2.executor.orders) == 1
+    recs = _candidate_records(r2)
+    assert len(recs) == 2
+    key2 = recs[1]["candidate"]["provenance"]["instance_key"]
+    assert key2 != key1
 
 
 def test_order_path_backstop_stamp_is_evidence_not_refusal(
