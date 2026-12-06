@@ -16,6 +16,8 @@ H4 support 2000.0, H1 ref_low 1998.5 nesting in the zone, and the
 M15 breaker bar (10:30) confirms the entry.
 """
 from types import SimpleNamespace
+from unittest.mock import patch
+import time
 
 import pandas as pd
 import pytest
@@ -1112,3 +1114,101 @@ def test_eval_heartbeat_stamps_runs_and_names_blocks(tmp_path):
     assert "BLOCKED" in line
     assert "regime pause paused_new" in line
     assert "test reason" in line
+
+
+# ------------------------------------------------- replay-clock gates
+# Prove 4 (2026-12-05): the replay diverged on all three chunks with
+# IDENTICAL judgments — every first divergence was an entry-gate
+# cooldown refusal whose 300s window was measured on the WALL clock
+# (c1 Sep 11 13:00: baseline 418s elapsed -> accepted, ported 162s
+# -> refused; c2 Sep 22 02:00: 290s vs 3512s; c3 Oct 6 13:00: 319s
+# vs 278s).  A replay processes ~15 market-minutes in ~5 wall
+# seconds, so a wall-clock cooldown spans ~15 market hours and the
+# gate's answer depends on how fast the box ran the replay — not on
+# the market, and not on the Go port (whose strict cross-check never
+# fired).  The decision clocks must read the tick clock.
+
+
+def _order_sig():
+    return SimpleNamespace(
+        score=80.0, direction=1, index=30,
+        entry_ref=2001.8, invalidation=1991.85, targets=[2021.7],
+        atr=1.47, factors=[], kind="fvg_limit")
+
+
+class _StubPlaybook:
+    name = "stub"
+    live = True
+    session_scope = "any"
+    hunting_ground = SimpleNamespace(excluded=[], bonuses={})
+
+    def live_signal(self, states, t, h1):
+        return []
+
+    def check_live_signal(self, signal, ctx):
+        return True, ""
+
+
+def _order_feed(runner):
+    runner.feed = SimpleNamespace(
+        account_state=lambda: {"equity": 10000.0, "balance": 10000.0,
+                               "free_margin": 10000.0},
+        order_margin=lambda *, volume, price, direction:
+            float(volume) * 100.0 * float(price) / 500.0)
+
+
+def _order_stats():
+    return {"ticks": 0, "bars": 0, "signals": 0, "executed": 0,
+            "shadow": 0, "gated": 0, "hierarchy_blocked": 0,
+            "tick_actions": 0, "reconciled_closed": 0,
+            "triggers": 0, "invalidated": 0}
+
+
+def test_entry_gate_cooldown_reads_tick_clock(tmp_path):
+    """The 300s loss cooldown is measured on the tick clock: 60
+    market-seconds after a loss close the gate still refuses, even
+    when the wall clock is far ahead — and 360 market-seconds after
+    it the gate accepts, stamping the fingerprint on tick time."""
+    runner = _runner(tmp_path, m15_n=23, shift_hours=-2)
+    _order_feed(runner)
+    t0 = pd.Timestamp("2026-10-14 08:05", tz="UTC")
+    # A loss closed at T0 on the tick clock: cooldown until T0+300s.
+    runner.entry_gate.record_close(t0.timestamp(), won=False)
+    stats = _order_stats()
+    real_time = time.time
+    with patch("time.time",
+               side_effect=lambda: real_time() + 100000.0):
+        runner._last_tick = _tick("2026-10-14 08:06", 2000.3)
+        runner._place_live_order(_StubPlaybook(), _order_sig(), stats)
+        assert stats.get("gate_cooldown", 0) == 1
+        assert len(runner.executor.orders) == 0
+        assert "entry gate cooldown" in _journal_text(tmp_path)
+        runner._last_tick = _tick("2026-10-14 08:11", 2000.3)
+        runner._place_live_order(_StubPlaybook(), _order_sig(), stats)
+        assert len(runner.executor.orders) == 1
+        assert list(runner.entry_gate._fingerprints.values()) == [
+            pd.Timestamp("2026-10-14 08:11", tz="UTC").timestamp()]
+
+
+def test_loss_close_feeds_entry_gate_tick_clock(tmp_path):
+    """The cooldown starts at the close — on the tick clock: a loss
+    closed at market time T0 arms the gate at T0, even when the wall
+    clock is far ahead."""
+    runner = _runner(tmp_path)
+    _order_feed(runner)
+    t0 = pd.Timestamp("2026-10-14 08:05", tz="UTC")
+    runner._last_tick = _tick("2026-10-14 08:05", 2000.3)
+    pos = SimpleNamespace(direction=1, entry_price=2000.0,
+                          risk_price=10.0, volume=0.02,
+                          alert_id="bogus-1", partial_done=False,
+                          banked_pnl=0.0, banked_legs=[],
+                          orig_volume=0.02, management_horizon="",
+                          management_policy_id="")
+    runner.tick_manager = SimpleNamespace(
+        position=lambda ticket: pos, remove=lambda ticket: None)
+    real_time = time.time
+    with patch("time.time",
+               side_effect=lambda: real_time() + 100000.0):
+        runner._record_close(9001, 1990.0, "timeout", _order_stats())
+    assert runner.entry_gate._last_close_at == t0.timestamp()
+    assert runner.entry_gate._last_close_won is False

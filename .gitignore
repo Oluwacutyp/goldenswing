@@ -18,3 +18,7 @@ data/risk_state.json.tmp
 data/alert_outbox/
 data/KILL
 .oanda_token
+
+# Go rung build artifacts (built by `go build`, never committed).
+goldenswing/execution/judgment_go/gsjudgment
+goldenswing/execution/judgment_go/gsjudgment.exe

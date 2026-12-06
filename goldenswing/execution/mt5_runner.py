@@ -3897,10 +3897,7 @@ class MT5Runner:
         decided, never the decision — and the live order path
         never consults it.  There is no brain fallback, no
         brain note: the record is the verdict + its evidence."""
-        from .judgment import (
-            measure_decision_structure,
-            verdict_from_structure,
-        )
+        from .judgment_go import evaluate_judgment_rung
         feed_block, judgment_evidence = self._forecast_feed_for(
             candidate=candidate, evidence=evidence,
             intended_tf=intended_tf, eval_now=eval_now)
@@ -3928,17 +3925,17 @@ class MT5Runner:
             frames = self._stack.frames if self._stack else {}
         except Exception:  # noqa: BLE001 - no stack, no bars
             frames = {}
-        structure = measure_decision_structure(
-            candidate=candidate, evidence=judgment_evidence,
-            context=self._decision_context(), frames=frames,
-            entry_tf=intended_tf, decision=decision,
-            reader=reader)
         # The verdict is the code's, always — no brain is
-        # consulted on the decision path, and there is no
-        # fallback and no note: the record is the verdict +
-        # its evidence.
-        judgment = verdict_from_structure(
-            structure, candidate)
+        # consulted on the decision path. The Go rung decides
+        # first (the same code, in Go); the Python rung is the
+        # fallback when the Go rung is unavailable, and the
+        # strict prove mode raises on any difference between
+        # the two instead of falling back silently.
+        judgment = evaluate_judgment_rung(
+            candidate=candidate, decision=decision,
+            evidence=judgment_evidence,
+            context=self._decision_context(), frames=frames,
+            entry_tf=intended_tf, reader=reader)
         judgment["mode"] = self._judgment_mode()
         if route is not None:
             # Completion-02: a route-stamped verdict — the
@@ -4246,9 +4243,9 @@ class MT5Runner:
         keeper, journal its events as ``judgment_thesis`` records.
         Lazily initialised so runner construction order is
         untouched.  Shadow-only: events are journal paper, never
-        order authority."""
-        import time as _time
-
+        order authority.  (No wall clock here: the keeper update
+        below reads the evaluation clock.)
+        """
         keeper = self._ensure_thesis_keeper()
         if keeper is None:
             return
@@ -4289,8 +4286,12 @@ class MT5Runner:
             _price = float(_mid) if _mid else None
         except (TypeError, ValueError):
             _price = None
+        # CLOCK: the keeper's ages / heartbeat / expiry run on the
+        # evaluation clock, like the entry gate — a wall clock here
+        # makes thesis expiry depend on replay speed (prove 4).
         events = keeper.update(
-            assessment, ts=_time.time(), candidate=candidate,
+            assessment, ts=self._evaluation_now().timestamp(),
+            candidate=candidate,
             playbook=playbook, price=_price)
         # PASS 2 — the freshest assessor read, kept for the
         # scenario book's H1-close scoring cycle.
@@ -8318,11 +8319,17 @@ class MT5Runner:
         # PNL-PARTIAL: the cooldown keys on the TRADE's total R,
         # not the remainder leg's — a trade that banked a win then
         # stopped the remainder at a smaller loss is a WIN.
+        # CLOCK: the cooldown starts on the evaluation clock (the
+        # tick clock, wall fallback) — a wall-clock start would make
+        # the gate's answer depend on how fast the box ran the
+        # replay, not on the market (prove 4, 2026-12-05: the same
+        # candidate was accepted in one run and refused in the
+        # other on the 300s window alone).
         try:
             _ident = self._open_identity.pop(
                 str(getattr(pos, "alert_id", "") or ""), ("", ""))
             self.entry_gate.record_close(
-                time.time(), total_r > 0,
+                self._evaluation_now().timestamp(), total_r > 0,
                 setup_key=_ident[0], trigger_key=_ident[1])
         except Exception:
             pass
@@ -19217,7 +19224,7 @@ class MT5Runner:
                         direction=int(sig.direction),
                         entry=float(sig.entry_ref),
                         atr=float(getattr(sig, "atr", 0.0) or 0.0),
-                        ts=time.time())
+                        ts=self._evaluation_now().timestamp())
                 except Exception as _exc:  # noqa: BLE001
                     self.journal.log_note(
                         f"mt5: order proceeding {pb.name} "
@@ -19351,8 +19358,12 @@ class MT5Runner:
                 _idx = getattr(sig, "index", None)
                 if _idx is not None:
                     trigger_key = f"bar:{_idx}"
+            # CLOCK: the gate reads the evaluation clock (the tick
+            # clock, wall fallback) — the same basis the Friday
+            # close below already uses.  A wall clock here makes a
+            # replay's gates a function of box speed (prove 4).
             ok, gate_reason = self.entry_gate.check_new_entry(
-                time.time(), fingerprint,
+                self._evaluation_now().timestamp(), fingerprint,
                 setup_key=str(getattr(sig, "setup_key", "") or ""),
                 trigger_key=trigger_key)
             if not ok:
@@ -19673,8 +19684,9 @@ class MT5Runner:
                 ladder_lots=_ladder_lots,
                 funding_events=funding_events, score=score)
             if placed and fingerprint:
-                self.entry_gate.record_open(time.time(), fingerprint,
-                                            trigger_key=trigger_key)
+                self.entry_gate.record_open(
+                    self._evaluation_now().timestamp(), fingerprint,
+                    trigger_key=trigger_key)
                 self._record_open_identity(track_request, sig)
             return
         _t0 = time.monotonic()
@@ -19701,8 +19713,9 @@ class MT5Runner:
                                     funding_events=funding_events)
             return
         if fingerprint:
-            self.entry_gate.record_open(time.time(), fingerprint,
-                                        trigger_key=trigger_key)
+            self.entry_gate.record_open(
+                self._evaluation_now().timestamp(), fingerprint,
+                trigger_key=trigger_key)
             self._record_open_identity(track_request, sig)
         _narr_state, _narr_kwargs = self._narrative_fill_plan(sig, fill)
         h1 = self._stack.frames["H1"]
@@ -22951,7 +22964,8 @@ class MT5Runner:
                         self.cfg, "judgment_thesis_enabled",
                         True)):
                     _adopt_ev = _keeper.adopt_child(
-                        candidate_dict, name, ts=time.time())
+                        candidate_dict, name,
+                        ts=self._evaluation_now().timestamp())
                     if _adopt_ev is not None:
                         self._journal_thesis_events(
                             [_adopt_ev], _eval_now)

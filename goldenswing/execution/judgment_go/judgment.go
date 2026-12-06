@@ -1,0 +1,1266 @@
+// The GoldenSwing judgment core, ported from
+// goldenswing/execution/judgment.py + live/displacement.py
+// (measure_reaction) + reader/indicators.py (Wilder ATR).
+//
+// This is a transliteration, not a reimplementation: same
+// inputs, same branches, same reason strings, same rounding —
+// the Python rung is the reference and this rung must reproduce
+// its verdicts exactly. Where Python semantics differ from
+// Go's (round(), str(float), dict ordering), the pyjson.go
+// helpers bridge them; where they agree (float64 arithmetic,
+// NaN comparisons being false), the code shape is kept
+// identical so the same edge cases fall out the same way.
+//
+// Boundary: the caller sends plain data only. The entry-clock
+// frame arrives as bar arrays (full frame — the ATR reads the
+// whole frame, the chart carries the last 12); pandas never
+// crosses. Opaque evidence (chart_reads, tf_agreement,
+// confluence, situation) rides through verbatim as RawMessage.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// ------------------------------------------------------------ inputs
+
+// CATEGORY_* — the funnel's reason categories
+// (goldenswing/execution/funnel.py): ints, not strings.
+const (
+	catInvalidGeometry = 3
+	catQuality         = 4
+	catDirection       = 5
+	catRegime          = 6
+)
+
+// Displacement thresholds (live/displacement.py).
+const (
+	dispMinATR     = 1.5
+	dispWeakMinATR = 1.0
+	dispMaxBars    = 3
+	chartBarsN     = 12
+)
+
+// Bar is one entry-clock candle, full precision (the chart
+// rounds to 2 decimals; the reaction reads the raw closes).
+// T is the timestamp ISO string, or the position int when the
+// frame index has no timestamp (RangeIndex in tests).
+type Bar struct {
+	T any      `json:"t"`
+	O *float64 `json:"o"`
+	H *float64 `json:"h"`
+	L *float64 `json:"l"`
+	C *float64 `json:"c"`
+}
+
+// Request is one judgment evaluation. Bars nil = no frame at
+// all; Bars empty (non-nil) = an empty frame. ChartTF nil = no
+// entry clock was selected. Structure, when present, is a
+// pre-measured structure (Python's DecisionStructure.to_dict()
+// shape) — the verdict is computed from it directly, skipping
+// measurement; this is how the tie-break fixtures (which build
+// structures by hand) run through the Go rung.
+type Request struct {
+	Candidate map[string]any  `json:"candidate"`
+	Evidence  map[string]any  `json:"evidence"`
+	Context   map[string]any  `json:"context"`
+	Decision  map[string]any  `json:"decision"`
+	Reader    map[string]any  `json:"reader"`
+	EntryTF   *string         `json:"entry_tf"`
+	ChartTF   *string         `json:"chart_tf"`
+	Bars      []Bar           `json:"bars"`
+	Structure json.RawMessage `json:"structure"`
+
+	// The verbatim bytes of the reader and evidence objects,
+	// set by run from a second decode — the decoded maps
+	// above lose key order, and the echo must keep it (see
+	// rawSub).
+	readerRaw   json.RawMessage
+	evidenceRaw json.RawMessage
+}
+
+// ------------------------------------------------------------ Python value helpers
+
+// fnum converts a JSON value the way Python float() would for
+// the values this path sees: numbers, numeric strings, bools.
+// Nil / objects / unparseable strings fail (ok=false).
+func fnum(v any) (float64, bool) {
+	switch t := v.(type) {
+	case nil:
+		return 0, false
+	case bool:
+		if t {
+			return 1, true
+		}
+		return 0, true
+	case json.Number:
+		f, err := t.Float64()
+		return f, err == nil
+	case float64:
+		return t, true
+	case int:
+		return float64(t), true
+	case int64:
+		return float64(t), true
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+// optFloat mirrors judgment._f(value, default=None): None (or an
+// unconvertible value) -> nil; otherwise the float.
+func optFloat(v any) *float64 {
+	f, ok := fnum(v)
+	if !ok {
+		return nil
+	}
+	return &f
+}
+
+// get returns m[k] or nil when m is nil / the key is absent.
+func get(m map[string]any, k string) any {
+	if m == nil {
+		return nil
+	}
+	return m[k]
+}
+
+// getMap returns m[k] as a dict, or nil.
+func getMap(m map[string]any, k string) map[string]any {
+	v := get(m, k)
+	if d, ok := v.(map[string]any); ok {
+		return d
+	}
+	return nil
+}
+
+// pyInt mirrors int(v or 0) for direction-like fields: float
+// truncates toward zero, numeric strings parse, nil -> 0.
+func pyInt(v any) (int, error) {
+	if v == nil {
+		return 0, nil
+	}
+	if s, ok := v.(string); ok {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, errors.New("int() of empty string")
+		}
+		i, err := strconv.Atoi(s)
+		if err != nil {
+			// Python int("1.0") raises too; a float-valued
+			// string is not an int here either.
+			return 0, fmt.Errorf("invalid literal for int(): %q", s)
+		}
+		return i, nil
+	}
+	f, ok := fnum(v)
+	if !ok {
+		return 0, fmt.Errorf("int() of %T", v)
+	}
+	return int(f), nil // truncates toward zero, like int(float)
+}
+
+// rawSub returns the verbatim JSON bytes of one key of a raw
+// object — the echo keeps the sender's key order. A decoded
+// map re-encoded with json.Marshal sorts its keys, which
+// rewrites the journal bytes for any dict whose keys are not
+// already alphabetical (the proof: a confluence sent as
+// direction/score/note came back direction/note/score). A
+// JSON null reads as absent, like the Python “or {}“.
+func rawSub(raw json.RawMessage, key string) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	v := m[key]
+	if len(v) == 0 || string(v) == "null" {
+		return nil
+	}
+	return v
+}
+
+// ------------------------------------------------------------ regime label
+
+func parseRegimeLabel(label any) map[string]*string {
+	out := map[string]*string{
+		"direction": nil, "structure": nil, "volatility": nil,
+		"phase": nil, "session": nil,
+	}
+	if label == nil {
+		return out
+	}
+	s, ok := label.(string)
+	if !ok || s == "" {
+		return out
+	}
+	keys := []string{"direction", "structure", "volatility",
+		"phase", "session"}
+	parts := strings.Split(s, "/")
+	for i, k := range keys {
+		if i >= len(parts) {
+			break
+		}
+		if parts[i] != "" {
+			v := parts[i]
+			out[k] = &v
+		}
+	}
+	return out
+}
+
+func strVal(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func structureClass(regime map[string]*string, inferred map[string]any) string {
+	structure := strVal(regime["structure"])
+	if structure == "" {
+		if inferred != nil {
+			if s, ok := inferred["regime"].(string); ok {
+				structure = s
+			}
+		}
+	}
+	structure = strings.ToLower(structure)
+	switch structure {
+	case "clean_trend", "breakout", "trend":
+		return "trend"
+	case "range", "compression", "choppy", "reversal":
+		return structure
+	default:
+		return "unknown"
+	}
+}
+
+// ------------------------------------------------------------ the reaction measure
+
+// trueRange + Wilder ATR(14) via causal EWM, mirroring
+// reader/indicators.py: tr.ewm(alpha=1/14, adjust=False,
+// min_periods=1). pandas skips NaN observations (keeps the
+// previous value); the first bar's TR is high-low.
+func atrLast(bars []Bar) *float64 {
+	if len(bars) < 2 {
+		return nil
+	}
+	n := len(bars)
+	tr := make([]float64, n)
+	for i, b := range bars {
+		if b.O == nil || b.H == nil || b.L == nil || b.C == nil {
+			tr[i] = math.NaN()
+			continue
+		}
+		hl := *b.H - *b.L
+		if i == 0 {
+			tr[i] = hl
+			continue
+		}
+		pc := bars[i-1].C
+		if pc == nil {
+			tr[i] = hl
+			continue
+		}
+		a := math.Abs(*b.H - *pc)
+		c := math.Abs(*b.L - *pc)
+		tr[i] = math.Max(hl, math.Max(a, c))
+	}
+	// EWM adjust=False, alpha = 1/14, min_periods=1.
+	const alpha = 1.0 / 14.0
+	var acc float64
+	haveAcc := false
+	var last float64
+	haveLast := false
+	for _, v := range tr {
+		if math.IsNaN(v) {
+			// pandas skips NaN: the value stays what it was.
+			continue
+		}
+		if !haveAcc {
+			acc = v
+			haveAcc = true
+		} else {
+			acc = alpha*v + (1.0-alpha)*acc
+		}
+		last = acc
+		haveLast = true
+	}
+	if !haveLast || last <= 0 {
+		return nil
+	}
+	return &last
+}
+
+// reaction is measure_reaction's output (live/displacement.py),
+// transliterated: same comparisons in the same order, so NaN
+// edges fall out the same way they do in Python (a NaN
+// comparison is false in both languages).
+type reaction struct {
+	displacement          string
+	displacementDirection int
+	displacementATR       *float64
+	acceptance            string
+	acceptanceDirection   int
+	acceptanceCloses      int
+	followThrough         string
+	followThroughDir      int
+	retracementFrac       *float64
+}
+
+func measureReaction(bars []Bar, entry, stop float64, direction int) reaction {
+	out := reaction{
+		displacement: "none", displacementDirection: 0,
+		acceptance: "rejected", acceptanceDirection: 0,
+		acceptanceCloses: 0, followThrough: "failed",
+		followThroughDir: 0,
+	}
+	_ = stop // the level's stop is the geometry's, not the read's
+	if bars == nil || len(bars) < 2 {
+		out.displacement = "absent"
+		out.acceptance = "absent"
+		out.followThrough = "absent"
+		return out
+	}
+	atr := atrLast(bars)
+	if atr == nil {
+		out.displacement = "absent"
+		out.acceptance = "absent"
+		out.followThrough = "absent"
+		return out
+	}
+	closes := make([]float64, len(bars))
+	for i, b := range bars {
+		if b.C == nil {
+			closes[i] = math.NaN()
+		} else {
+			closes[i] = *b.C
+		}
+	}
+	window := closes
+	if len(window) > dispMaxBars {
+		window = window[len(window)-dispMaxBars:]
+	}
+	upMove := (maxF(window) - entry) / *atr
+	downMove := (entry - minF(window)) / *atr
+	var moveATR float64
+	var moveDir int
+	var extreme float64
+	if upMove >= downMove {
+		moveATR, moveDir = upMove, 1
+		extreme = maxF(window)
+	} else {
+		moveATR, moveDir = downMove, -1
+		extreme = minF(window)
+	}
+	r3 := pyRound(moveATR, 3)
+	out.displacementATR = &r3
+	out.displacementDirection = moveDir
+	if moveATR >= dispMinATR {
+		out.displacement = "strong"
+	} else if moveATR >= dispWeakMinATR {
+		out.displacement = "weak"
+	} else {
+		out.displacement = "none"
+		out.displacementDirection = 0
+	}
+	if out.displacement == "none" {
+		out.acceptance = "absent"
+		out.acceptanceDirection = 0
+		out.acceptanceCloses = 0
+	} else {
+		lastTwo := closes[len(closes)-2:]
+		beyond := 0
+		if moveDir != 0 {
+			for _, c := range lastTwo {
+				if (c-entry)*float64(moveDir) > 0 {
+					beyond++
+				}
+			}
+		}
+		out.acceptanceCloses = beyond
+		out.acceptanceDirection = moveDir
+		switch {
+		case beyond == 2:
+			out.acceptance = "accepted"
+		case beyond == 1:
+			out.acceptance = "forming"
+		default:
+			out.acceptance = "rejected"
+		}
+	}
+	leg := math.Abs(extreme - entry)
+	if leg > 0 {
+		retraced := math.Abs(extreme-closes[len(closes)-1]) / leg
+		r := pyRound(retraced, 3)
+		out.retracementFrac = &r
+		if r == 1.0 {
+			out.followThrough = "returned"
+			out.followThroughDir = 0
+		} else if retraced <= 0.5 {
+			out.followThrough = "held"
+			out.followThroughDir = moveDir
+		} else {
+			out.followThrough = "failed"
+			out.followThroughDir = moveDir
+		}
+	}
+	return out
+}
+
+func maxF(xs []float64) float64 {
+	m := xs[0]
+	for _, x := range xs[1:] {
+		// math.Max propagates NaN the way numpy's max does
+		// for the all-finite frames this path sees; a NaN
+		// close makes the move NaN, matching Python.
+		if x > m || math.IsNaN(x) {
+			m = x
+		}
+	}
+	return m
+}
+
+func minF(xs []float64) float64 {
+	m := xs[0]
+	for _, x := range xs[1:] {
+		if x < m || math.IsNaN(x) {
+			m = x
+		}
+	}
+	return m
+}
+
+// ------------------------------------------------------------ the measurement
+
+type read struct {
+	name      string
+	direction int
+	note      string
+}
+
+type chartBar struct {
+	t any
+	o float64
+	h float64
+	l float64
+	c float64
+}
+
+type structure struct {
+	displacement          string
+	displacementDirection int
+	displacementATR       *float64
+	acceptance            string
+	acceptanceDirection   int
+	acceptanceCloses      int
+	followThrough         string
+	followThroughDir      int
+	retracementFrac       *float64
+	phase                 string
+	biasD1                *int
+	biasH4                *int
+	asymmetryTotal        *float64
+	asymmetryFloor        *float64
+	asymmetryFlipped      bool
+	roomR                 *float64
+	session               *string
+	adrPct                *float64
+	situation             json.RawMessage // nil when absent
+	entryLevel            *float64
+	stopLevel             *float64
+	targetLevel           *float64
+	chartReads            json.RawMessage
+	tfAgreement           json.RawMessage
+	confluence            json.RawMessage
+	bars                  []chartBar
+	chartTF               *string
+	reads                 []read
+}
+
+func (s *structure) readsFor(direction int) []read {
+	var out []read
+	for _, r := range s.reads {
+		if r.direction == direction {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// chartBars mirrors judgment._chart_bars: the last 12 bars,
+// most recent last, rounded to 2 decimals; t is the ISO
+// timestamp or the position within the tail. A frame that
+// cannot be read as candles is no chart: nil bars -> [] (the
+// Python top-of-function return), and a nil OHLC anywhere in
+// the tail -> [] (the Python try/except path — float(None)
+// raises, so the whole chart is absent, never partial).
+func chartBars(bars []Bar) []chartBar {
+	out := []chartBar{}
+	if bars == nil {
+		return out
+	}
+	tail := bars
+	if len(tail) > chartBarsN {
+		tail = tail[len(tail)-chartBarsN:]
+	}
+	for _, b := range tail {
+		if b.O == nil || b.H == nil || b.L == nil || b.C == nil {
+			return []chartBar{}
+		}
+	}
+	for _, b := range tail {
+		out = append(out, chartBar{
+			t: b.T,
+			o: pyRound(*b.O, 2),
+			h: pyRound(*b.H, 2),
+			l: pyRound(*b.L, 2),
+			c: pyRound(*b.C, 2),
+		})
+	}
+	return out
+}
+
+func measureDecisionStructure(req *Request) (*structure, error) {
+	candidate := req.Candidate
+	evidence := req.Evidence
+	context := req.Context
+	observed := getMap(evidence, "observed")
+	inferred := getMap(evidence, "inferred")
+	direction, err := pyInt(get(candidate, "direction"))
+	if err != nil {
+		return nil, err
+	}
+	entry := optFloat(get(candidate, "entry"))
+	stop := optFloat(get(candidate, "stop"))
+
+	regime := parseRegimeLabel(get(context, "regime"))
+	phase := structureClass(regime, inferred)
+	situation := getMap(evidence, "situation")
+	if phase == "unknown" {
+		if intended := getMap(situation, "intended"); intended != nil {
+			if sp, ok := intended["structure_phase"].(string); ok && sp != "" {
+				phase = structureClass(map[string]*string{"structure": &sp}, nil)
+			}
+		}
+	}
+
+	var stopDist *float64
+	if entry != nil && stop != nil {
+		d := math.Abs(*entry - *stop)
+		stopDist = &d
+	} else {
+		stopDist = optFloat(get(observed, "stop_dist"))
+	}
+	targets, _ := get(candidate, "targets").([]any)
+	var targetLevel *float64
+	for _, raw := range targets {
+		t := optFloat(raw)
+		if t != nil && stopDist != nil && *stopDist != 0 {
+			targetLevel = t
+			break
+		}
+	}
+	if targetLevel == nil {
+		targetLevel = optFloat(get(inferred, "room_r"))
+	}
+
+	scoreTotal := optFloat(get(inferred, "score_total"))
+	if scoreTotal == nil {
+		scoreTotal = optFloat(get(candidate, "asymmetry_score"))
+	}
+	floor := optFloat(get(inferred, "floor"))
+	if floor == nil {
+		floorResult := getMap(req.Decision, "floor_result")
+		floor = optFloat(get(floorResult, "floor"))
+		if scoreTotal == nil {
+			scoreTotal = optFloat(get(floorResult, "total"))
+		}
+	}
+	biasD1 := biasOf(get(observed, "bias_d1"))
+	biasH4 := biasOf(get(observed, "bias_h4"))
+
+	session := strOrNil(get(observed, "session_bucket"))
+	if session == nil {
+		session = strOrNil(get(context, "session"))
+	}
+
+	st := &structure{
+		phase:            phase,
+		biasD1:           biasD1,
+		biasH4:           biasH4,
+		asymmetryTotal:   scoreTotal,
+		asymmetryFloor:   floor,
+		asymmetryFlipped: boolOf(get(inferred, "score_flipped")),
+		roomR:            optFloat(get(inferred, "room_r")),
+		session:          session,
+		adrPct:           optFloat(get(context, "adr_pct")),
+		entryLevel:       entry,
+		stopLevel:        stop,
+		targetLevel:      targetLevel,
+	}
+	if situation != nil && len(situation) > 0 {
+		st.situation = rawSub(req.evidenceRaw, "situation")
+	}
+
+	// Reaction reads from the entry-clock bars. chart_tf is
+	// set only when the frame exists (the Python measurement
+	// sets it inside `if entry_frame is not None`) — a
+	// selected clock with no frame behind it is no chart.
+	st.chartTF = req.ChartTF
+	if req.Bars == nil {
+		st.chartTF = nil
+	}
+	st.bars = chartBars(req.Bars)
+	if entry != nil && stop != nil && stopDist != nil && *stopDist != 0 {
+		r := measureReaction(req.Bars, *entry, *stop, direction)
+		st.displacement = r.displacement
+		st.displacementDirection = r.displacementDirection
+		st.displacementATR = r.displacementATR
+		st.acceptance = r.acceptance
+		st.acceptanceDirection = r.acceptanceDirection
+		st.acceptanceCloses = r.acceptanceCloses
+		st.followThrough = r.followThrough
+		st.followThroughDir = r.followThroughDir
+		st.retracementFrac = r.retracementFrac
+	} else {
+		st.displacement = "absent"
+		st.acceptance = "absent"
+		st.followThrough = "absent"
+	}
+
+	// The reads.
+	var reads []read
+	if st.displacement == "weak" || st.displacement == "strong" {
+		reads = append(reads, read{"displacement",
+			st.displacementDirection,
+			st.displacement + " " + pyStr(fOr(st.displacementATR, 0)) + " ATR"})
+	}
+	switch st.acceptance {
+	case "accepted":
+		reads = append(reads, read{"acceptance",
+			st.acceptanceDirection,
+			intStr(st.acceptanceCloses) + "/2 closes beyond the level"})
+	case "forming":
+		reads = append(reads, read{"acceptance",
+			st.acceptanceDirection,
+			intStr(st.acceptanceCloses) + "/2 closes beyond the level (acceptance forming)"})
+	case "rejected":
+		if st.displacementDirection != 0 {
+			reads = append(reads, read{"acceptance",
+				-st.displacementDirection,
+				"closes rejected back inside the level"})
+		}
+	}
+	switch st.followThrough {
+	case "held":
+		reads = append(reads, read{"follow_through",
+			st.followThroughDir,
+			"leg held (retraced " + pyStr(fOr(st.retracementFrac, 0)) + ")"})
+	case "failed":
+		if st.followThroughDir != 0 {
+			reads = append(reads, read{"follow_through",
+				-st.followThroughDir,
+				"leg retraced " + pyStr(fOr(st.retracementFrac, 0))})
+		}
+	}
+	if biasD1 != nil || biasH4 != nil {
+		var votes []int
+		if biasD1 != nil {
+			votes = append(votes, *biasD1)
+		}
+		if biasH4 != nil {
+			votes = append(votes, *biasH4)
+		}
+		allOne := true
+		allNeg := true
+		for _, v := range votes {
+			if v != 1 {
+				allOne = false
+			}
+			if v != -1 {
+				allNeg = false
+			}
+		}
+		if len(votes) > 0 && allOne {
+			reads = append(reads, read{"htf_bias", 1, "D1+H4 with"})
+		} else if len(votes) > 0 && allNeg {
+			reads = append(reads, read{"htf_bias", -1, "D1+H4 against"})
+		}
+	}
+	reader := req.Reader
+	st.chartReads = rawSub(req.readerRaw, "chart_reads")
+	st.tfAgreement = rawSub(req.readerRaw, "tf_agreement")
+	st.confluence = rawSub(req.readerRaw, "confluence")
+	tfAg := getMap(reader, "tf_agreement")
+	conf := getMap(reader, "confluence")
+	if maj, err := pyInt(get(tfAg, "majority")); err == nil && (maj == 1 || maj == -1) {
+		note := strOr(get(tfAg, "note"), "TF majority agrees")
+		reads = append(reads, read{"tf_agreement", maj, note})
+	}
+	if cd, err := pyInt(get(conf, "direction")); err == nil && (cd == 1 || cd == -1) {
+		note := strOr(get(conf, "note"), "confluence votes")
+		reads = append(reads, read{"confluence", cd, note})
+	}
+	st.reads = reads
+	return st, nil
+}
+
+func biasOf(v any) *int {
+	f, ok := fnum(v)
+	if !ok {
+		return nil
+	}
+	if f == 1 || f == -1 {
+		i := int(f)
+		return &i
+	}
+	return nil
+}
+
+func boolOf(v any) bool {
+	b, ok := v.(bool)
+	return ok && b
+}
+
+func strOrNil(v any) *string {
+	s, ok := v.(string)
+	if !ok || s == "" {
+		// Python: observed.get("session_bucket") or
+		// context.get("session") — an empty string is falsy
+		// and falls through; a non-string is kept as-is by
+		// `or`, but the record only ever carries strings.
+		// Non-string values are not a session.
+		return nil
+	}
+	return &s
+}
+
+func fOr(p *float64, def float64) float64 {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+// strOr mirrors str(v or def): a truthy value rendered the way
+// Python str() renders it (strings as-is, numbers via repr,
+// bools as True/False); a falsy value falls to the default.
+func strOr(v any, def string) string {
+	if !truthy(v) {
+		return def
+	}
+	switch t := v.(type) {
+	case string:
+		return t
+	case bool:
+		if t {
+			return "True"
+		}
+		return "False"
+	case json.Number:
+		if f, err := t.Float64(); err == nil {
+			return pyStr(f)
+		}
+		return t.String()
+	case float64:
+		return pyStr(t)
+	case int:
+		return strconv.Itoa(t)
+	case int64:
+		return strconv.FormatInt(t, 10)
+	default:
+		return def
+	}
+}
+
+// truthy mirrors Python truthiness for the values this path
+// sees: nil/"" / 0 / false / empty list or dict are falsy.
+func truthy(v any) bool {
+	switch t := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return t
+	case string:
+		return t != ""
+	case json.Number:
+		f, err := t.Float64()
+		return err == nil && f != 0
+	case float64:
+		return t != 0
+	case int:
+		return t != 0
+	case int64:
+		return t != 0
+	case []any:
+		return len(t) > 0
+	case map[string]any:
+		return len(t) > 0
+	default:
+		return true
+	}
+}
+
+func intStr(i int) string { return strconv.Itoa(i) }
+
+// ------------------------------------------------------------ the verdict
+
+type verdict struct {
+	decision       string
+	direction      int
+	expectedR      *float64
+	confidence     float64
+	marketState    oj
+	structure      *structure
+	reason         string
+	reasonCategory int
+	floorResult    oj // nil when the decision carries none
+}
+
+func verdictFromStructure(st *structure, candidate map[string]any, decision map[string]any) (*verdict, error) {
+	direction, err := pyInt(get(candidate, "direction"))
+	if err != nil {
+		return nil, err
+	}
+	// The entry and stop come from the CANDIDATE, exactly
+	// like the Python verdict_from_structure — the
+	// structure's own entry_level/stop_level are a record
+	// of the same levels, never the source (a structure
+	// built without them, like the tie-break fixtures, has
+	// them absent — the candidate is what is being judged).
+	entry := optFloat(get(candidate, "entry"))
+	stop := optFloat(get(candidate, "stop"))
+	var stopDist *float64
+	if entry != nil && stop != nil {
+		d := math.Abs(*entry - *stop)
+		stopDist = &d
+	}
+
+	marketState := oj{
+		{"structure", st.phase},
+		{"bias_d1", intOrNil(st.biasD1)},
+		{"bias_h4", intOrNil(st.biasH4)},
+		{"displacement", st.displacement},
+		{"displacement_direction", st.displacementDirection},
+		{"displacement_atr", fOrNil(st.displacementATR)},
+		{"acceptance", st.acceptance},
+		{"follow_through", st.followThrough},
+		{"retracement_frac", fOrNil(st.retracementFrac)},
+		{"session", strOrNilVal(st.session)},
+		{"adr_pct", fOrNil(st.adrPct)},
+		{"asymmetry_total", fOrNil(st.asymmetryTotal)},
+		{"asymmetry_floor", fOrNil(st.asymmetryFloor)},
+		{"asymmetry_flipped", st.asymmetryFlipped},
+		{"room_r", fOrNil(st.roomR)},
+	}
+	if st.situation != nil {
+		marketState = append(marketState, ojPair{"situation", st.situation})
+	}
+
+	block := func(decision string, category int, reason string, supported int, expectedR *float64, confidence float64) *verdict {
+		return &verdict{
+			decision: decision, direction: supported,
+			expectedR: expectedR, confidence: confidence,
+			marketState: marketState, structure: st,
+			reason: reason, reasonCategory: category,
+		}
+	}
+
+	// 1. Trade-existence.
+	if direction != 1 && direction != -1 || entry == nil || stop == nil || stopDist == nil || *stopDist == 0 {
+		return block("abstain", catInvalidGeometry,
+			"invalid geometry: direction/entry/stop missing or stop distance is zero — there is no trade to judge",
+			0, nil, 0.0), nil
+	}
+
+	// 2. The scenarios compete on the evidence.
+	longSupport := len(st.readsFor(1))
+	shortSupport := len(st.readsFor(-1))
+	present := len(st.reads)
+	supported := 0
+	switch {
+	case longSupport > shortSupport:
+		supported = 1
+	case shortSupport > longSupport:
+		supported = -1
+	}
+	tieBroken := false
+	if supported == 0 && present > 0 {
+		var forReads, againstReads []read
+		for _, r := range st.reads {
+			if r.direction == direction {
+				forReads = append(forReads, r)
+			} else if r.direction == -direction {
+				againstReads = append(againstReads, r)
+			}
+		}
+		var reactionFor []read
+		for _, r := range forReads {
+			if r.name == "displacement" || r.name == "acceptance" || r.name == "follow_through" {
+				reactionFor = append(reactionFor, r)
+			}
+		}
+		allBias := len(againstReads) > 0
+		for _, r := range againstReads {
+			if r.name != "htf_bias" {
+				allBias = false
+			}
+		}
+		if len(reactionFor) > 0 && allBias {
+			supported = direction
+			tieBroken = true
+		}
+	}
+	agreeing := 0
+	if supported == 1 {
+		agreeing = longSupport
+	} else if supported == -1 {
+		agreeing = shortSupport
+	}
+	confidence := 0.0
+	if present > 0 {
+		confidence = pyRound(float64(agreeing)/float64(present), 4)
+	}
+
+	var expectedR *float64
+	if st.targetLevel != nil && stopDist != nil && *stopDist != 0 {
+		r := pyRound(math.Abs(*st.targetLevel-*entry) / *stopDist, 4)
+		expectedR = &r
+	} else if st.roomR != nil {
+		r := pyRound(*st.roomR, 4)
+		expectedR = &r
+	}
+
+	var reactionFor []read
+	for _, r := range st.reads {
+		if (r.name == "displacement" || r.name == "acceptance" || r.name == "follow_through") && r.direction == direction {
+			reactionFor = append(reactionFor, r)
+		}
+	}
+	side := "LONG"
+	if direction == -1 {
+		side = "SHORT"
+	}
+	supportedSide := "none"
+	if supported == 1 {
+		supportedSide = "LONG"
+	} else if supported == -1 {
+		supportedSide = "SHORT"
+	}
+	readsText := readsTextOf(st.reads)
+
+	if supported == 0 && present == 0 {
+		return block("abstain", catRegime,
+			"no measured direction ("+readsText+") — no reads measured; the evidence supports neither side and there is no trade to take",
+			supported, expectedR, confidence), nil
+	}
+	if supported == 0 {
+		return block("abstain", catRegime,
+			"no measured direction ("+readsText+") — the reads split evenly; the evidence conflicts and supports both scenarios",
+			supported, expectedR, confidence), nil
+	}
+	if supported != direction {
+		return block("abstain", catDirection,
+			"structure reads "+supportedSide+" ("+readsText+") — the candidate is "+side+" and fights the measured direction",
+			supported, expectedR, confidence), nil
+	}
+	if len(reactionFor) == 0 {
+		return block("abstain", catQuality,
+			"structure reads "+side+" but no reaction read confirms it ("+readsText+") — displacement / acceptance / follow-through have not shown the move",
+			supported, expectedR, confidence), nil
+	}
+	if present < 2 {
+		return block("abstain", catRegime,
+			"too little evidence: "+intStr(present)+" read measured ("+readsText+") — a take needs at least 2 measured reads",
+			supported, expectedR, confidence), nil
+	}
+	payoffText := ""
+	if expectedR != nil {
+		payoffText = "payoff " + pyStr(*expectedR) + "R to the first structural target"
+	} else {
+		payoffText = "no first target measured — the trade rides its stop and the room"
+	}
+	tieNote := ""
+	if tieBroken {
+		tieNote = " — tie broken by the reaction read (HTF bias dissents as evidence, never a block)"
+	}
+	return block("take", catQuality,
+		"structure reads "+side+": "+readsText+" — the candidate agrees with the supported scenario on "+intStr(len(reactionFor))+" reaction read(s); "+payoffText+tieNote,
+		supported, expectedR, confidence), nil
+}
+
+func readsTextOf(reads []read) string {
+	if len(reads) == 0 {
+		return "no reads measured"
+	}
+	parts := make([]string, 0, len(reads))
+	for _, r := range reads {
+		dir := "—"
+		if r.direction == 1 {
+			dir = "LONG"
+		} else if r.direction == -1 {
+			dir = "SHORT"
+		}
+		parts = append(parts, r.name+" "+dir+" ("+r.note+")")
+	}
+	return strings.Join(parts, "; ")
+}
+
+func intOrNil(p *int) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func fOrNil(p *float64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func strOrNilVal(p *string) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// ------------------------------------------------------------ the verdict, ordered JSON
+
+func (st *structure) toOJ() oj {
+	reads := make([]any, 0, len(st.reads))
+	for _, r := range st.reads {
+		reads = append(reads, oj{
+			{"name", r.name},
+			{"direction", r.direction},
+			{"note", r.note},
+		})
+	}
+	bars := make([]any, 0, len(st.bars))
+	for _, b := range st.bars {
+		bars = append(bars, oj{
+			{"t", b.t},
+			{"o", b.o},
+			{"h", b.h},
+			{"l", b.l},
+			{"c", b.c},
+		})
+	}
+	out := oj{
+		{"displacement", st.displacement},
+		{"displacement_direction", st.displacementDirection},
+		{"displacement_atr", fOrNil(st.displacementATR)},
+		{"acceptance", st.acceptance},
+		{"acceptance_direction", st.acceptanceDirection},
+		{"acceptance_closes", st.acceptanceCloses},
+		{"follow_through", st.followThrough},
+		{"follow_through_direction", st.followThroughDir},
+		{"retracement_frac", fOrNil(st.retracementFrac)},
+		{"phase", st.phase},
+		{"bias_d1", intOrNil(st.biasD1)},
+		{"bias_h4", intOrNil(st.biasH4)},
+		{"asymmetry_total", fOrNil(st.asymmetryTotal)},
+		{"asymmetry_floor", fOrNil(st.asymmetryFloor)},
+		{"asymmetry_flipped", st.asymmetryFlipped},
+		{"room_r", fOrNil(st.roomR)},
+		{"session", strOrNilVal(st.session)},
+		{"adr_pct", fOrNil(st.adrPct)},
+		{"entry_level", fOrNil(st.entryLevel)},
+		{"stop_level", fOrNil(st.stopLevel)},
+		{"target_level", fOrNil(st.targetLevel)},
+		{"chart", oj{
+			{"tf", strOrNilVal(st.chartTF)},
+			{"bars", bars},
+		}},
+		{"reads", reads},
+		{"chart_reads", rawOrEmptyObj(st.chartReads)},
+		{"tf_agreement", rawOrEmptyObj(st.tfAgreement)},
+		{"confluence", rawOrEmptyObj(st.confluence)},
+	}
+	if st.situation != nil {
+		out = append(out, ojPair{"situation", st.situation})
+	}
+	return out
+}
+
+// rawOrEmptyObj: the Python to_dict writes {} for an absent
+// chart_reads / tf_agreement / confluence.
+func rawOrEmptyObj(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return oj{}
+	}
+	return raw
+}
+
+func (v *verdict) toOJ() oj {
+	out := oj{
+		{"mode", "live"},
+		{"rung", "code"},
+		{"decision", v.decision},
+		{"direction", v.direction},
+		{"expected_r", fOrNil(v.expectedR)},
+		{"confidence", v.confidence},
+		{"market_state", v.marketState},
+		{"structure", v.structure.toOJ()},
+		{"reason", v.reason},
+		{"reason_category", v.reasonCategory},
+	}
+	if v.floorResult != nil {
+		out = append(out, ojPair{"floor_result", v.floorResult})
+	}
+	return out
+}
+
+// evaluate runs one judgment: measure + verdict + the gate
+// stack's floor result riding the record as evidence — or,
+// when the request carries a pre-measured structure, the
+// verdict from that structure directly.
+func evaluate(req *Request) (oj, error) {
+	var st *structure
+	var err error
+	if len(req.Structure) > 0 {
+		st, err = decodeStructure(req.Structure)
+	} else {
+		st, err = measureDecisionStructure(req)
+	}
+	if err != nil {
+		return nil, err
+	}
+	vd, err := verdictFromStructure(st, req.Candidate, req.Decision)
+	if err != nil {
+		return nil, err
+	}
+	floorResult := getMap(req.Decision, "floor_result")
+	if len(floorResult) > 0 {
+		vd.floorResult = oj{
+			{"floor", fOrNil(optFloat(get(floorResult, "floor")))},
+			{"total", fOrNil(optFloat(get(floorResult, "total")))},
+		}
+	}
+	return vd.toOJ(), nil
+}
+
+// decodeStructure reads a DecisionStructure.to_dict() back
+// into the Go structure. Opaque evidence rides verbatim.
+func decodeStructure(raw json.RawMessage) (*structure, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var d map[string]any
+	if err := dec.Decode(&d); err != nil {
+		return nil, fmt.Errorf("bad structure: %w", err)
+	}
+	st := &structure{
+		displacement:     strVal2(get(d, "displacement")),
+		acceptance:       strVal2(get(d, "acceptance")),
+		followThrough:    strVal2(get(d, "follow_through")),
+		phase:            strVal2(get(d, "phase")),
+		asymmetryFlipped: boolOf(get(d, "asymmetry_flipped")),
+	}
+	var err error
+	if st.displacementDirection, err = intOf(get(d, "displacement_direction")); err != nil {
+		return nil, err
+	}
+	if st.acceptanceDirection, err = intOf(get(d, "acceptance_direction")); err != nil {
+		return nil, err
+	}
+	if st.acceptanceCloses, err = intOf(get(d, "acceptance_closes")); err != nil {
+		return nil, err
+	}
+	if st.followThroughDir, err = intOf(get(d, "follow_through_direction")); err != nil {
+		return nil, err
+	}
+	st.displacementATR = optFloat(get(d, "displacement_atr"))
+	st.retracementFrac = optFloat(get(d, "retracement_frac"))
+	st.asymmetryTotal = optFloat(get(d, "asymmetry_total"))
+	st.asymmetryFloor = optFloat(get(d, "asymmetry_floor"))
+	st.roomR = optFloat(get(d, "room_r"))
+	st.adrPct = optFloat(get(d, "adr_pct"))
+	st.entryLevel = optFloat(get(d, "entry_level"))
+	st.stopLevel = optFloat(get(d, "stop_level"))
+	st.targetLevel = optFloat(get(d, "target_level"))
+	st.biasD1 = biasOf(get(d, "bias_d1"))
+	st.biasH4 = biasOf(get(d, "bias_h4"))
+	if s, ok := get(d, "session").(string); ok {
+		st.session = &s
+	}
+	st.situation = rawSub(raw, "situation")
+	st.chartReads = rawSub(raw, "chart_reads")
+	st.tfAgreement = rawSub(raw, "tf_agreement")
+	st.confluence = rawSub(raw, "confluence")
+	if chart := getMap(d, "chart"); chart != nil {
+		if tf, ok := get(chart, "tf").(string); ok {
+			st.chartTF = &tf
+		}
+		if bars, ok := get(chart, "bars").([]any); ok {
+			for _, b := range bars {
+				bm, _ := b.(map[string]any)
+				if bm == nil {
+					continue
+				}
+				cb := chartBar{t: get(bm, "t")}
+				if v, ok := fnum(get(bm, "o")); ok {
+					cb.o = v
+				}
+				if v, ok := fnum(get(bm, "h")); ok {
+					cb.h = v
+				}
+				if v, ok := fnum(get(bm, "l")); ok {
+					cb.l = v
+				}
+				if v, ok := fnum(get(bm, "c")); ok {
+					cb.c = v
+				}
+				st.bars = append(st.bars, cb)
+			}
+		}
+		if st.bars == nil {
+			st.bars = []chartBar{}
+		}
+	}
+	if reads, ok := get(d, "reads").([]any); ok {
+		for _, r := range reads {
+			rm, _ := r.(map[string]any)
+			if rm == nil {
+				continue
+			}
+			dir, _ := intOf(get(rm, "direction"))
+			note, _ := get(rm, "note").(string)
+			name, _ := get(rm, "name").(string)
+			st.reads = append(st.reads, read{name, dir, note})
+		}
+	}
+	return st, nil
+}
+
+func strVal2(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func intOf(v any) (int, error) {
+	if v == nil {
+		return 0, nil
+	}
+	return pyInt(v)
+}
