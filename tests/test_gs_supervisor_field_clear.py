@@ -77,14 +77,20 @@ class _DynamicRun:
         self._live = {r["ProcessId"]: dict(r) for r in first}
         self._calls = 0
         self._switch_after = switch_after
+        self._killed: set = set()
         self.taskkills: list[int] = []
 
     def __call__(self, argv):
         if argv[0] == "powershell":
             self._calls += 1
             if self._calls > self._switch_after:
+                # A kill survives the table rebuild: without this,
+                # a process taskkilled from the later table
+                # reappears on the next enumeration (2026-12-06
+                # takeover lane).
                 self._live = {r["ProcessId"]: dict(r)
-                              for r in self._later}
+                              for r in self._later
+                              if r["ProcessId"] not in self._killed}
             rows = [dict(r) for r in self._live.values()]
             return SimpleNamespace(returncode=0,
                                    stdout=json.dumps(rows))
@@ -93,6 +99,7 @@ class _DynamicRun:
             self.taskkills.append(pid)
             if pid == 9999:
                 return SimpleNamespace(returncode=1, stdout="")
+            self._killed.add(pid)
             self.live.pop(pid, None)
             return SimpleNamespace(returncode=0, stdout="")
         if argv[0] == "wmic":
@@ -199,13 +206,18 @@ def test_field_clear_surviving_stale_engine_is_loud_but_spawns(
 # ------------------------------------------------------- second supervisor
 
 
-def test_second_supervisor_older_exits_with_distinct_code(tmp_path):
-    """Another supervisor OLDER than self is alive: no spawn, no
-    kill, exit code 2 (distinctive — not 0/1/130), a Telegram
-    alert naming it (pid, start time), and the log + journal name
-    it. Two supervisors spawning engines that kill each other is
-    the shape behind the 4+ deaths; the fix is convergence to one
-    supervisor, named loudly."""
+def test_second_supervisor_older_is_taken_over(tmp_path):
+    """Another supervisor OLDER than self is alive — and hours
+    old, i.e. from a previous session: it is TAKEN OVER (the
+    2026-12-06 incident: blanket older-wins deadlocked every
+    restart against a stale supervisor that never went away).
+    The stale supervisor is taskkilled, a Telegram alert names
+    the takeover (pid, start time), the log + journal name it,
+    and the spawn proceeds. (Was
+    test_second_supervisor_older_exits_with_distinct_code on the
+    field-clear lane: exit 2 was the old rule; the takeover
+    policy replaces it for stale supervisors. The exit-2 case
+    now lives in test_gs_supervisor_takeover.py, young-other.)"""
     mod = _load_run_mt5()
     alerts: list = []
     rows = _rows_for_self(extra=[
@@ -214,33 +226,47 @@ def test_second_supervisor_older_exits_with_distinct_code(tmp_path):
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
-                             max_attempts=5,
+                             max_attempts=1,
                              alert_fn=alerts.append)
-    assert rc == 2
-    assert spawn.calls == []
-    assert fake.taskkills == []
+    assert rc == 1  # max_attempts bound — it SPAWNED
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == [4444]
+    assert 4444 not in fake.live
     assert len(alerts) == 1
     assert "4444" in alerts[0]
+    assert "took over" in alerts[0].lower()
     log = _supervisor_log(tmp_path)
     assert "4444" in log
-    assert "another supervisor" in log.lower()
+    assert "took over" in log.lower()
     recs = [r for r in _journal_records(tmp_path)
-            if r.get("type") == "supervisor_already_running"]
+            if r.get("type") == "supervisor_takeover"]
     assert len(recs) == 1
     assert recs[0]["other_pid"] == 4444
+    assert recs[0]["terminated"] == [4444]
 
 
 def test_second_supervisor_newer_than_self_proceeds(tmp_path):
     """GUARD (not failing-first — the base also spawns): the age
-    rule's other direction. A supervisor NEWER than self is alive:
-    self proceeds and spawns — the newer one will see self as
-    older and exit when IT runs its check. A naive 'any other
+    rule's other direction. A supervisor NEWER than self is alive
+    AND young (seconds old — a genuine simultaneous start): self
+    proceeds and spawns — the newer one will see self as older
+    and exit when IT runs its check. A naive 'any other
     supervisor -> exit' implementation fails this test (and would
-    fail on simultaneous start, both exiting with no engine)."""
+    fail on simultaneous start, both exiting with no engine).
+    NOTE: the other supervisor's age is measured against NOW,
+    not against self — the old _NEW fixture (04:00 UTC, hours
+    old at test time) is a TAKEOVER case under the takeover
+    policy, so this guard uses fresh timestamps."""
+    from datetime import datetime, timedelta, timezone
+
     mod = _load_run_mt5()
-    rows = _rows_for_self(extra=[
-        _cim_row(4444, _NEW, _SUP_CMD),
-    ])
+    now = datetime.now(timezone.utc)
+    self_ts = (now - timedelta(seconds=60)).strftime(
+        "%Y%m%d%H%M%S") + ".000000+000"
+    other_ts = (now - timedelta(seconds=30)).strftime(
+        "%Y%m%d%H%M%S") + ".000000+000"
+    rows = [_cim_row(os.getpid(), self_ts, _SUP_CMD),
+            _cim_row(4444, other_ts, _SUP_CMD)]
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
@@ -250,11 +276,14 @@ def test_second_supervisor_newer_than_self_proceeds(tmp_path):
     assert fake.taskkills == []
 
 
-def test_second_supervisor_never_terminates_itself(tmp_path):
-    """The other-supervisor exit never taskkills anything — not
-    the other supervisor, not self, not a stale engine sitting
-    next to it. The field-clear runs only after the supervisor
-    check passes."""
+def test_takeover_never_terminates_self(tmp_path):
+    """The takeover terminates the STALE other supervisor and the
+    stale engine sitting next to it — but NEVER this supervisor's
+    own pid. (Was test_second_supervisor_never_terminates_itself
+    on the field-clear lane: under the old older-wins rule the
+    exit taskkilled nothing; under the takeover policy the old
+    other IS terminated — the pinned property is that self is
+    never a kill candidate.)"""
     mod = _load_run_mt5()
     rows = _rows_for_self(extra=[
         _cim_row(4444, _OLD, _SUP_CMD),
@@ -263,10 +292,15 @@ def test_second_supervisor_never_terminates_itself(tmp_path):
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
-                             max_attempts=5)
-    assert rc == 2
-    assert fake.taskkills == []
-    assert 1111 in fake.live  # untouched — the live supervisor owns it
+                             max_attempts=1)
+    assert rc == 1  # max_attempts bound — it SPAWNED
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == [4444, 1111]
+    assert os.getpid() not in fake.taskkills
+    recs = [r for r in _journal_records(tmp_path)
+            if r.get("type") == "supervisor_takeover"]
+    assert len(recs) == 1
+    assert recs[0]["other_pid"] == 4444
 
 
 # ------------------------------------------------------- death snapshot
