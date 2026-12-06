@@ -51,10 +51,16 @@ from tests.test_gs_race_selfheal import (
 
 
 def _load_run_mt5():
-    """scripts/run_mt5.py as a module (it is a script, not a package)."""
+    """scripts/run_mt5.py as a module (it is a script, not a package).
+
+    Registered in sys.modules before exec: module-level dataclasses
+    (and other annotation-resolving machinery) look their module up
+    there — without it, exec_module alone leaves sys.modules without
+    the name and dataclass creation fails (2026-12-06: _ProcRow)."""
     path = Path(__file__).resolve().parent.parent / "scripts" / "run_mt5.py"
     spec = importlib.util.spec_from_file_location("run_mt5", path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["run_mt5"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -173,6 +179,7 @@ def test_supervisor_module_load_imports_no_engine_code(tmp_path):
         "p = r'%s'\n"
         "spec = importlib.util.spec_from_file_location('run_mt5', p)\n"
         "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['run_mt5'] = mod\n"
         "spec.loader.exec_module(mod)\n"
         "bad = sorted(m for m in sys.modules\n"
         "             if m.startswith('goldenswing.execution.mt5')\n"

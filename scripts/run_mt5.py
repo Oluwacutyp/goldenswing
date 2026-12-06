@@ -32,11 +32,13 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -478,13 +480,431 @@ def _terminate_proc(proc) -> None:
         proc.kill()
 
 
+# ---------------------------------------------------------------
+# Supervisor field-clear + death snapshots (2026-12-06).
+#
+# The owner pulled 46dae80f, restarted, and the engine died at
+# warmup qm_d1 AGAIN — attempts 4 and 5, exit 1, phase startup, no
+# traceback, no death marker. The trace proves the shape: the death
+# bypasses Python (taskkill from ANOTHER engine process); the new
+# engine's claim runs on the poller thread concurrent with warmup,
+# and its synchronous fallback runs only AFTER warmup — so a death
+# at warmup qm_d1 happens before any claim can clear the stale
+# engine. The stale engine kills each attempt in turn, via the
+# yielded-standby stale-update peek (frozen offset — heartbeat
+# blind) or the deaf takeover of a dateless engine.
+#
+# The supervisor therefore clears the field BEFORE spawning
+# attempt 1 and snapshots the run_mt5.py process table on EVERY
+# child death. Same enumeration approach as sole_poller.py
+# (PowerShell CIM JSON, wmic CSV fallback, taskkill /F) — kept as
+# a compact supervisor-scoped copy because the supervisor must
+# never import engine code (importing goldenswing.execution pulls
+# the whole layer in via its package __init__); the command shapes
+# and the engine-script literal are pinned equal to sole_poller's
+# by tests/test_gs_supervisor_field_clear.py.
+# ---------------------------------------------------------------
+
+_ENGINE_SCRIPT = "run_mt5.py"
+_SUPERVISOR_ALREADY_RUNNING = 2
+_PS_LIST = [
+    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+    ("Get-CimInstance Win32_Process -Filter "
+     "\"Name='python.exe' OR Name='pythonw.exe'\" | "
+     "Select-Object ProcessId, CreationDate, CommandLine | "
+     "ConvertTo-Json -Compress"),
+]
+_WMIC_LIST = [
+    "wmic", "process", "where",
+    "name='python.exe' or name='pythonw.exe'",
+    "get", "ProcessId,CreationDate,CommandLine", "/FORMAT:CSV",
+]
+_TASKKILL = ["taskkill", "/PID", "{pid}", "/F"]
+
+
+@dataclass(frozen=True)
+class _ProcRow:
+    """One python.exe row from the process table (supervisor view)."""
+    pid: int
+    command_line: str
+    created: datetime | None  # None = CreationDate unavailable
+
+
+def _parse_sup_cim_datetime(raw: str | None) -> datetime | None:
+    """WMI CreationDate -> aware dt (same two shapes as sole_poller:
+    the WMI string ``20261203120000.000000+000`` and PowerShell's
+    ``/Date(<ms>)/``). None when missing/unparseable — a dateless
+    row is still orderable by pid (see _age_cmp_row)."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    m = re.match(r"^/Date\((-?\d+)([+-]\d{4})?\)/$", text)
+    if m:
+        try:
+            return datetime.fromtimestamp(int(m.group(1)) / 1000,
+                                          tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    m = re.match(r"^(\d{14})", text)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y%m%d%H%M%S").replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_cim_json_rows(text: str) -> list[_ProcRow]:
+    """Parse ConvertTo-Json output: one object, a list, or nothing."""
+    try:
+        data = json.loads(text or "")
+    except Exception:  # noqa: BLE001 - unparseable table = no rows
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return []
+    out: list[_ProcRow] = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        try:
+            pid = int(row.get("ProcessId"))
+        except (TypeError, ValueError):
+            continue
+        out.append(_ProcRow(
+            pid=pid,
+            command_line=str(row.get("CommandLine") or ""),
+            created=_parse_sup_cim_datetime(row.get("CreationDate"))))
+    return out
+
+
+def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
+    """Parse wmic /FORMAT:CSV output (header Node,CommandLine,
+    CreationDate,ProcessId; CommandLine may itself contain commas)."""
+    import csv as _csv
+    import io as _io
+
+    out: list[_ProcRow] = []
+    try:
+        rows = list(_csv.reader(_io.StringIO(text or "")))
+    except Exception:  # noqa: BLE001 - unparseable table = no rows
+        return []
+    if not rows:
+        return []
+    header = [h.strip() for h in rows[0]]
+    try:
+        i_pid = header.index("ProcessId")
+        i_cmd = header.index("CommandLine")
+        i_created = header.index("CreationDate")
+    except ValueError:
+        return []
+    for row in rows[1:]:
+        if len(row) <= max(i_pid, i_cmd, i_created):
+            continue
+        try:
+            pid = int(str(row[i_pid]).strip())
+        except (TypeError, ValueError):
+            continue
+        out.append(_ProcRow(
+            pid=pid,
+            command_line=str(row[i_cmd] or ""),
+            created=_parse_sup_cim_datetime(row[i_created])))
+    return out
+
+
+def _default_proc_run(argv: list[str]):
+    return subprocess.run(argv, capture_output=True, text=True,
+                          timeout=30, check=False)
+
+
+def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
+    """All python.exe/pythonw.exe processes, or ([], reason).
+
+    An injected ``run`` (tests) bypasses the Windows gate so the
+    real decision logic runs against a canned process table on any
+    host; a production call on a non-Windows host reports the
+    check unavailable instead of pretending to enumerate.
+    PowerShell CIM JSON first, wmic CSV fallback — the same
+    approach as sole_poller.py."""
+    run = run or _default_proc_run
+    if os.name != "nt" and run is _default_proc_run:
+        return [], "process table is Windows-only (not Windows)"
+    try:
+        res = run(_PS_LIST)
+        procs = _parse_cim_json_rows(getattr(res, "stdout", "") or "")
+        if procs or getattr(res, "returncode", 1) == 0:
+            return procs, ""
+    except Exception as exc:  # noqa: BLE001 - fall through to wmic
+        ps_err = f"powershell enumeration failed: {exc}"
+    else:
+        ps_err = "powershell enumeration returned nothing usable"
+    try:
+        res = run(_WMIC_LIST)
+        procs = _parse_wmic_csv_rows(getattr(res, "stdout", "") or "")
+        if procs or getattr(res, "returncode", 1) == 0:
+            return procs, ""
+    except Exception as exc:  # noqa: BLE001 - report, never raise
+        return [], f"{ps_err}; wmic fallback failed: {exc}"
+    return [], f"{ps_err}; wmic fallback returned nothing usable"
+
+
+def _terminate_pids(pids, run) -> tuple[list[int], list[int]]:
+    """taskkill each pid, verified gone by re-enumeration.
+    Returns (killed, still_present). Never raises: a refused kill
+    is a still-present entry, never an exception."""
+    killed: list[int] = []
+    still: list[int] = []
+    for pid in sorted(int(p) for p in pids):
+        try:
+            res = run([a.replace("{pid}", str(pid))
+                       for a in _TASKKILL])
+            ok = getattr(res, "returncode", 1) == 0
+        except Exception:  # noqa: BLE001 - kill refused = still
+            ok = False
+        if not ok:
+            still.append(pid)
+            continue
+        after, _ = _list_python_processes(run)
+        if any(p.pid == pid for p in after):
+            still.append(pid)
+        else:
+            killed.append(pid)
+    return killed, still
+
+
+def _is_supervisor_row(row: _ProcRow) -> bool:
+    return SUPERVISOR_FLAG in (row.command_line or "").split()
+
+
+def _is_engine_row(row: _ProcRow) -> bool:
+    return _ENGINE_SCRIPT in (row.command_line or "")
+
+
+def _fmt_row_started(created: datetime | None) -> str:
+    if created is None:
+        return "start time unknown"
+    return created.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _fmt_proc_row(row: _ProcRow) -> str:
+    return (f"pid {row.pid} (started "
+            f"{_fmt_row_started(row.created)}; "
+            f"{row.command_line})")
+
+
+def _age_cmp_row(row: _ProcRow, own_created: datetime,
+                 own_pid: int) -> int:
+    """-1 when ``row`` is older than this process, +1 when newer.
+    CreationDate, PID as tie-break; a missing CreationDate falls
+    back to PID order (PIDs increase within a boot session) — the
+    same rule as sole_poller._age_cmp, so a dateless process is
+    ordered instead of silently left alone."""
+    if row.created is not None:
+        mine = (row.created, row.pid)
+        theirs = (own_created, own_pid)
+        return -1 if mine < theirs else (1 if mine > theirs else 0)
+    return -1 if row.pid < own_pid else (1 if row.pid > own_pid
+                                         else 0)
+
+
+def _journal_file_from_argv(argv, journal_dir: Path) -> Path:
+    """The journal FILE: the --journal argv value when present,
+    else <journal_dir>/mt5_journal.jsonl (MT5RunnerConfig default).
+    Mirrors _journal_dir_from_argv."""
+    for i, arg in enumerate(argv):
+        if arg == "--journal" and i + 1 < len(argv):
+            return Path(argv[i + 1]).expanduser().resolve()
+        if arg.startswith("--journal="):
+            return Path(arg.split("=", 1)[1]).expanduser().resolve()
+    return Path(journal_dir) / "mt5_journal.jsonl"
+
+
+def _append_journal_record(journal_file: Path, record: dict) -> None:
+    """One JSON line in the journal file (best-effort, never
+    raises). Consumers filter by record type, so the supervisor's
+    types are ignored by existing readers; a torn line reads as
+    missing, never as a crash."""
+    with contextlib.suppress(OSError):
+        stamp = datetime.now(timezone.utc).isoformat()
+        payload = {"ts": stamp, **record}
+        with open(journal_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload) + "\n")
+
+
+def _snapshot_process_table(journal_dir: Path, journal_file: Path,
+                            *, run, attempt: int | None = None,
+                            death: str | None = None
+                            ) -> list[_ProcRow]:
+    """Snapshot the run_mt5.py process table into the supervisor
+    log + journal. Best-effort, never raises: an unreadable table
+    is one log line, never a broken restart. Returns the rows (the
+    test seam — production ignores them)."""
+    rows, err = _list_python_processes(run)
+    if err:
+        _append_supervisor_log(
+            journal_dir,
+            f"death snapshot unavailable: {err}")
+        return []
+    field = [r for r in rows
+             if _is_engine_row(r) or _is_supervisor_row(r)]
+    head = "death snapshot"
+    if attempt is not None:
+        head += f" (attempt {attempt}"
+        if death is not None:
+            head += f", {death}"
+        head += ")"
+    head += f": {len(field)} run_mt5.py process(es)"
+    _append_supervisor_log(journal_dir, head)
+    for row in sorted(field, key=lambda r: r.pid):
+        kind = ("supervisor" if _is_supervisor_row(row)
+                else "engine")
+        _append_supervisor_log(
+            journal_dir,
+            f"  snapshot: {kind} {_fmt_proc_row(row)}")
+    _append_journal_record(journal_file, {
+        "type": "supervisor_death_snapshot",
+        "attempt": attempt,
+        "death": death,
+        "processes": [
+            {"pid": r.pid, "cmdline": r.command_line,
+             "started": (r.created.isoformat()
+                         if r.created is not None else None)}
+            for r in sorted(field, key=lambda r: r.pid)]})
+    return field
+
+
+def _find_older_supervisor(rows, own_pid: int,
+                           own_created: datetime) -> _ProcRow | None:
+    """The oldest OTHER supervisor process that is OLDER than this
+    one — or None. A newer other supervisor is NOT returned: it
+    will see this one as older and exit when it runs its own
+    check (age rule — the same policy as the claim)."""
+    sups = [r for r in rows
+            if _is_supervisor_row(r) and r.pid != own_pid
+            and _age_cmp_row(r, own_created, own_pid) < 0]
+    if not sups:
+        return None
+    return min(sups, key=lambda r: (
+        r.created or datetime.min.replace(tzinfo=timezone.utc),
+        r.pid))
+
+
+def _report_other_supervisor(row: _ProcRow, journal_dir: Path,
+                             journal_file: Path, alert_fn) -> None:
+    """Name the other (older) supervisor LOUD: console +
+    supervisor log + journal + Telegram alert. Never raises."""
+    text = (f"MT5 supervisor: another supervisor is already "
+            f"running (pid {row.pid}, started "
+            f"{_fmt_row_started(row.created)}) — this supervisor "
+            f"will NOT spawn a competing engine; exiting")
+    print(text, flush=True)
+    _append_supervisor_log(journal_dir, text)
+    _append_journal_record(journal_file, {
+        "type": "supervisor_already_running",
+        "other_pid": row.pid,
+        "other_started": (row.created.isoformat()
+                          if row.created is not None else None),
+        "other_cmdline": row.command_line})
+    with contextlib.suppress(Exception):  # never raises
+        alert_fn(text)
+
+
+def _clear_stale_engines(rows, run, journal_dir: Path,
+                         journal_file: Path,
+                         own_pid: int) -> tuple[list[int], list[int]]:
+    """Terminate stale run_mt5.py ENGINE processes (supervisor rows
+    and this supervisor's own pid are never candidates). A kill
+    that fails is LOUD (log + journal) but never blocks the spawn.
+    Returns (killed, still_present)."""
+    stale = [r for r in rows
+             if _is_engine_row(r) and not _is_supervisor_row(r)
+             and r.pid != own_pid]
+    if not stale:
+        _append_supervisor_log(
+            journal_dir, "field-clear: no stale engine processes")
+        return [], []
+    killed, still = _terminate_pids([r.pid for r in stale], run)
+    by_pid = {r.pid: r for r in stale}
+    for pid in killed:
+        row = by_pid[pid]
+        _append_supervisor_log(
+            journal_dir,
+            f"field-clear: terminated stale engine "
+            f"{_fmt_proc_row(row)}")
+        print(f"MT5 supervisor: terminated stale engine "
+              f"{_fmt_proc_row(row)}", flush=True)
+    for pid in still:
+        row = by_pid[pid]
+        _append_supervisor_log(
+            journal_dir,
+            f"field-clear: stale engine {_fmt_proc_row(row)} "
+            f"could not be terminated — still present")
+        print(f"MT5 supervisor: WARNING: stale engine "
+              f"{_fmt_proc_row(row)} could not be terminated — "
+              f"still present", flush=True)
+    _append_journal_record(journal_file, {
+        "type": "supervisor_field_clear",
+        "terminated": sorted(killed),
+        "still_present": sorted(still),
+        "processes": [
+            {"pid": r.pid, "cmdline": r.command_line,
+             "started": (r.created.isoformat()
+                         if r.created is not None else None)}
+            for r in stale]})
+    return killed, still
+
+
+def _startup_field_check(journal_dir: Path, journal_file: Path,
+                         run, alert_fn) -> int | None:
+    """The supervisor-startup field check: converge to one
+    supervisor, then clear stale engines. Returns the exit code
+    when the supervisor must NOT proceed (another older
+    supervisor is alive), else None. Never raises: an unreadable
+    process table is a log line, never a refusal to run."""
+    rows, err = _list_python_processes(run)
+    if err:
+        note = (f"MT5 supervisor: process table unavailable "
+                f"({err}) — field-clear skipped")
+        print(note, flush=True)
+        _append_supervisor_log(journal_dir, note)
+        return None
+    own_pid = os.getpid()
+    self_row = next((r for r in rows if r.pid == own_pid), None)
+    own_created = (self_row.created
+                   if self_row is not None
+                   and self_row.created is not None
+                   else datetime.now(timezone.utc))
+    older = _find_older_supervisor(rows, own_pid, own_created)
+    if older is not None:
+        _report_other_supervisor(older, journal_dir, journal_file,
+                                 alert_fn)
+        return _SUPERVISOR_ALREADY_RUNNING
+    _clear_stale_engines(rows, run, journal_dir, journal_file,
+                         own_pid)
+    # Second check after the clear: a supervisor that started in
+    # the check-then-spawn window is caught here, before the loop.
+    rows2, err2 = _list_python_processes(run)
+    if not err2:
+        older2 = _find_older_supervisor(rows2, own_pid, own_created)
+        if older2 is not None:
+            _report_other_supervisor(older2, journal_dir,
+                                     journal_file, alert_fn)
+            return _SUPERVISOR_ALREADY_RUNNING
+    return None
+
+
 def _supervise(argv, *, spawn=None, sleep_fn=None,
                journal_dir=None, now_fn=None, alert_fn=None,
-               max_attempts=None) -> int:
+               max_attempts=None, proc_run=None) -> int:
     """The restart loop.  ``max_attempts`` bounds the loop
     (test hook; None = unbounded in production).  Returns 0
     only on a deliberate stop, 130 on owner Ctrl+C, 1 on
-    give-up or the attempts bound."""
+    give-up or the attempts bound, 2 when another (older)
+    supervisor is already running.  ``proc_run`` is the
+    subprocess-shaped process-table runner (test hook; None =
+    the production enumerator)."""
     if spawn is None:
         spawn = _default_spawn
     if sleep_fn is None:
@@ -496,6 +916,7 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     if journal_dir is None:
         journal_dir = _journal_dir_from_argv(argv)
     journal_dir = Path(journal_dir)
+    journal_file = _journal_file_from_argv(argv, journal_dir)
     run_id = uuid.uuid4().hex[:12]
     started_iso = datetime.now(timezone.utc).isoformat()
     pid_file = journal_dir / _SUPERVISOR_PID_FILE
@@ -504,6 +925,10 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     rapid = 0
     backoff = 2.0
     try:
+        field_exit = _startup_field_check(
+            journal_dir, journal_file, proc_run, alert_fn)
+        if field_exit is not None:
+            return field_exit
         while True:
             attempt += 1
             if max_attempts is not None and attempt > max_attempts:
@@ -546,6 +971,14 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             named = _describe_returncode(rc)
             if phase:
                 named = f"{named} (phase {phase})"
+            # Death snapshot: the run_mt5.py process table at the
+            # moment of death, log + journal — if the death
+            # recurs, the killer is on the record (2026-12-06:
+            # the stale-engine suspect is only proven live by
+            # this table, never by guessing).
+            _snapshot_process_table(
+                journal_dir, journal_file, run=proc_run,
+                attempt=attempt, death=named)
             stop_reason = _deliberate_stop_reason(journal_dir,
                                                   child_start)
             if stop_reason is not None:
@@ -697,6 +1130,9 @@ def main(argv: list[str] | None = None) -> int:
       it can NEVER match the engine pattern.
     - --mt5-supervisor: run the restart loop; the remaining
       args are the child's engine argv (the flag is stripped).
+      The loop returns 2 (never spawning) when another OLDER
+      supervisor is already running — convergence to one
+      supervisor, named loudly (2026-12-06 field-clear).
     - --engine-child: run the engine directly.
     The owner runs the same command as always."""
     if argv is None:
