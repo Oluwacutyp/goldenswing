@@ -904,19 +904,33 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
                             child_pid: int | None = None
                             ) -> list[_ProcRow]:
     """Snapshot the run_mt5.py process table into the supervisor
-    log + journal. Best-effort, never raises: an unreadable table
-    is one log line, never a broken restart. Returns the rows (the
-    test seam — production ignores them). The snapshot also names
-    WHO HOLDS THE POLL (the poll heartbeat files), the dead
-    child's last process heartbeat (phase / run id) and the dead
-    child's own poll heartbeat — so an exit 1 with no traceback
-    names its killer instead of staying a mystery (2026-12-06:
-    the death at qm_d1)."""
+    log + journal AND the console. Best-effort, never raises: an
+    unreadable table is one log line, never a broken restart.
+    Returns the rows (the test seam — production ignores them).
+    The snapshot also names WHO HOLDS THE POLL (the poll heartbeat
+    files), the dead child's last process heartbeat (phase / run
+    id) and the dead child's own poll heartbeat — so an exit 1 with
+    no traceback names its killer instead of staying a mystery
+    (2026-12-06: the death at qm_d1). The console mirror is the
+    point (2026-12-07 round 5): the log alone was never read — the
+    owner screenshots the console, so the snapshot must be on the
+    console too, same text both places."""
+    def _emit(text: str) -> None:
+        """One snapshot line to the supervisor log AND the console.
+
+        Same text both places, so log and console agree line for
+        line. Best-effort: a failed print never breaks the restart
+        loop.
+        """
+        _append_supervisor_log(journal_dir, text)
+        try:
+            print(f"MT5 supervisor: {text}", flush=True)
+        except Exception:  # noqa: BLE001, S110 - console is best-effort
+            pass
+
     rows, err = _list_python_processes(run)
     if err:
-        _append_supervisor_log(
-            journal_dir,
-            f"death snapshot unavailable: {err}")
+        _emit(f"death snapshot unavailable: {err}")
         return []
     field = [r for r in rows
              if _is_engine_row(r) or _is_supervisor_row(r)]
@@ -927,49 +941,46 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
             head += f", {death}"
         head += ")"
     head += f": {len(field)} run_mt5.py process(es)"
-    _append_supervisor_log(journal_dir, head)
+    _emit(head)
     for row in sorted(field, key=lambda r: r.pid):
         kind = ("supervisor" if _is_supervisor_row(row)
                 else "engine")
-        _append_supervisor_log(
-            journal_dir,
-            f"  snapshot: {kind} {_fmt_proc_row(row)}")
+        _emit(f"  snapshot: {kind} {_fmt_proc_row(row)}")
     holders = _read_poll_heartbeat_files(journal_dir)
     if holders:
         for h in holders:
             age = h["last_poll_age_s"]
             age_txt = (f"last poll {age:.0f}s ago"
                        if age is not None else "last poll unknown")
-            _append_supervisor_log(
-                journal_dir,
-                f"  snapshot: poll held by pid {h['pid']} "
-                f"(code {h['code']}, {age_txt}, "
-                f"{h['polls']} polls)")
+            _emit(f"  snapshot: poll held by pid {h['pid']} "
+                  f"(code {h['code']}, {age_txt}, "
+                  f"{h['polls']} polls)")
     else:
-        _append_supervisor_log(
-            journal_dir,
-            "  snapshot: no poll heartbeat files "
-            "(nobody holds the poll)")
+        _emit("  snapshot: no poll heartbeat files "
+              "(nobody holds the poll)")
     child_hb = _read_process_heartbeat(journal_dir)
     if child_hb is not None:
-        _append_supervisor_log(
-            journal_dir,
-            f"  snapshot: child last heartbeat: phase "
-            f"{child_hb.get('phase')}, run "
-            f"{child_hb.get('run_id')}, pid "
-            f"{child_hb.get('pid')}, last beat "
-            f"{child_hb.get('last_beat_iso')}")
+        _emit(f"  snapshot: child last heartbeat: phase "
+              f"{child_hb.get('phase')}, run "
+              f"{child_hb.get('run_id')}, pid "
+              f"{child_hb.get('pid')}, last beat "
+              f"{child_hb.get('last_beat_iso')}")
     child_poll = None
     if child_pid is not None:
         child_poll = next(
             (h for h in holders if h["pid"] == child_pid), None)
     if child_poll is not None:
-        _append_supervisor_log(
-            journal_dir,
-            f"  snapshot: child poll heartbeat: pid "
-            f"{child_poll['pid']} (code {child_poll['code']}, "
-            f"last poll {child_poll['last_poll_age_s']}s ago, "
-            f"{child_poll['polls']} polls)")
+        _emit(f"  snapshot: child poll heartbeat: pid "
+              f"{child_poll['pid']} (code {child_poll['code']}, "
+              f"last poll {child_poll['last_poll_age_s']}s ago, "
+              f"{child_poll['polls']} polls)")
+    elif child_pid is not None:
+        # A missing child heartbeat is evidence, not a skipped
+        # detail: the heartbeat was never written, was removed on
+        # yield, or the write itself is failing — each points at
+        # a different killer, so the absence is named LOUD.
+        _emit(f"  snapshot: child poll heartbeat: none for pid "
+              f"{child_pid}")
     _append_journal_record(journal_file, {
         "type": "supervisor_death_snapshot",
         "attempt": attempt,
