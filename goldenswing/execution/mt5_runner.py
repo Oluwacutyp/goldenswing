@@ -6469,6 +6469,23 @@ class MT5Runner:
         # new run (the supervisor reads it after the child exits).
         self._run_id = uuid.uuid4().hex[:12]
         self._tg_pump_started = False
+        # Round 6 — heartbeat FIRST, before feed connect: the engine
+        # is judged by its poll heartbeat from the moment it exists.
+        # _start_command_poller (the first poll-heartbeat write) runs
+        # only AFTER feed.connect() + executor.connect(), and connect()
+        # has no overall timeout (5 unbounded initialize() retries) —
+        # so an engine can sit heartbeat-less past the 120s deaf grace
+        # and be taskkilled by a live engine's claim/re-check before it
+        # ever writes one (2026-12-07: pid 5508 died with NO poll
+        # heartbeat file). Writing both heartbeats here makes the poll
+        # file exist from second zero with polls==0, so the polls==0
+        # exemption engages immediately and neither the claim-takeover
+        # nor the peek path can judge it deaf. Both writes are
+        # best-effort (never raise).
+        if getattr(self.cfg, "poll_commands", True):
+            self._write_poll_heartbeat()
+        self._write_process_heartbeat()
+        self._tg_heartbeat_last_write = time.monotonic()
         try:
             self._stopped_path().unlink(missing_ok=True)
         except OSError:
@@ -26004,8 +26021,11 @@ class MT5Runner:
         ``{pid, code, started_at, last_poll_at, polls}`` — the
         only evidence a duplicate engine answers.  Atomic tmp +
         replace, NO fsync: a liveness hint, not durable state; a
-        torn file reads as missing.  Written at poller start and
-        refreshed on poll success (throttled to 30s).  Never
+        torn file reads as missing.  Written at run start (before
+        feed connect — round 6: the file must exist from second
+        zero, or a >120s connect leaves the engine heartbeat-less
+        and a standby's re-check judges it deaf), at poller start,
+        and refreshed on poll success (throttled to 30s).  Never
         raises.
         """
         try:

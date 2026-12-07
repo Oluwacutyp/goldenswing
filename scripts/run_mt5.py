@@ -914,7 +914,12 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
     (2026-12-06: the death at qm_d1). The console mirror is the
     point (2026-12-07 round 5): the log alone was never read — the
     owner screenshots the console, so the snapshot must be on the
-    console too, same text both places."""
+    console too, same text both places. Round 6: the process
+    heartbeat is pid-checked against the child (mt5_HEARTBEAT is a
+    single shared file, last writer wins — a mismatch names the
+    other engine instead of misattributing its heartbeat to the
+    dead child), and holder lines mark live vs stale (a holder is
+    a file, not a process)."""
     def _emit(text: str) -> None:
         """One snapshot line to the supervisor log AND the console.
 
@@ -941,30 +946,65 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
             head += f", {death}"
         head += ")"
     head += f": {len(field)} run_mt5.py process(es)"
+    n_sup = sum(1 for r in field if _is_supervisor_row(r))
+    head += (f" ({n_sup} supervisor(s), "
+             f"{len(field) - n_sup} engine(s))")
     _emit(head)
     for row in sorted(field, key=lambda r: r.pid):
         kind = ("supervisor" if _is_supervisor_row(row)
                 else "engine")
         _emit(f"  snapshot: {kind} {_fmt_proc_row(row)}")
     holders = _read_poll_heartbeat_files(journal_dir)
+    live_pids = {r.pid for r in field}
     if holders:
         for h in holders:
             age = h["last_poll_age_s"]
             age_txt = (f"last poll {age:.0f}s ago"
                        if age is not None else "last poll unknown")
+            # Round 6: a holder is a FILE, not a process — say whether
+            # the pid is a live process or a stale record, and when the
+            # holder started, so the next screenshot can tell a live
+            # engine from a dead record (2026-12-07: ~30 files, no way
+            # to tell which were alive).
+            state = ("live" if h["pid"] in live_pids
+                     else "stale — pid not in process table")
+            started = h.get("started_at")
+            started_txt = (f", started {started}"
+                           if started else "")
             _emit(f"  snapshot: poll held by pid {h['pid']} "
                   f"(code {h['code']}, {age_txt}, "
-                  f"{h['polls']} polls)")
+                  f"{h['polls']} polls, {state}{started_txt})")
     else:
         _emit("  snapshot: no poll heartbeat files "
               "(nobody holds the poll)")
     child_hb = _read_process_heartbeat(journal_dir)
-    if child_hb is not None:
+    try:
+        hb_pid_matches = (child_hb is not None
+                          and child_pid is not None
+                          and int(child_hb.get("pid")) == int(child_pid))
+    except (TypeError, ValueError):
+        hb_pid_matches = False
+    if child_hb is not None and (child_pid is None or hb_pid_matches):
         _emit(f"  snapshot: child last heartbeat: phase "
               f"{child_hb.get('phase')}, run "
               f"{child_hb.get('run_id')}, pid "
               f"{child_hb.get('pid')}, last beat "
               f"{child_hb.get('last_beat_iso')}")
+    elif child_hb is not None:
+        # Round 6: mt5_HEARTBEAT is a SINGLE shared file (last writer
+        # wins) — when it belongs to another live engine, printing it
+        # as the child's misattributes a live engine's heartbeat to
+        # the dead child (2026-12-07: pid 3836's fresh heartbeat read
+        # as the dead 5508's). Name the mismatch instead.
+        _emit(f"  snapshot: child last heartbeat: none for pid "
+              f"{child_pid} (shared mt5_HEARTBEAT shows pid "
+              f"{child_hb.get('pid')}, run "
+              f"{child_hb.get('run_id')}, phase "
+              f"{child_hb.get('phase')} — another live engine "
+              f"overwrote it)")
+    elif child_pid is not None:
+        _emit(f"  snapshot: child last heartbeat: none for pid "
+              f"{child_pid} (no mt5_HEARTBEAT file)")
     child_poll = None
     if child_pid is not None:
         child_poll = next(
