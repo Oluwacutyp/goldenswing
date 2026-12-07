@@ -487,7 +487,9 @@ def _consumer_entry(proc: EngineProcess, own_pid: int,
     heartbeat ("unknown" when it writes none — old code never
     does); ``started`` is the heartbeat's start time, else the
     process CreationDate, else None; ``answering`` is True only
-    while the heartbeat is fresh.
+    while the heartbeat is fresh; ``polls`` is the heartbeat's
+    successful-poll count (0 = never polled, still starting up;
+    None = no heartbeat at all).
     """
     hb = (heartbeats or {}).get(proc.pid)
     code = hb["code"] if hb else "unknown"
@@ -497,6 +499,7 @@ def _consumer_entry(proc: EngineProcess, own_pid: int,
     answering = (last_poll_at is not None
                  and (now - last_poll_at).total_seconds()
                  <= HEARTBEAT_MAX_AGE_S)
+    polls = hb["polls"] if hb else None
     if proc.pid == own_pid:
         relation = "self"
     else:
@@ -506,7 +509,7 @@ def _consumer_entry(proc: EngineProcess, own_pid: int,
              "script": ENGINE_SCRIPT,
              "created": proc.created, "started": started,
              "code": code, "last_poll_at": last_poll_at,
-             "answering": answering,
+             "answering": answering, "polls": polls,
              "polling": _is_poller(proc),
              "relation": relation}
     if proc.pid in killed:

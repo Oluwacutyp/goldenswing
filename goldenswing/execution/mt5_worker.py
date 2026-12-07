@@ -213,6 +213,24 @@ class _Worker:
         raise RuntimeError(f"unknown worker method {method!r}")
 
 
+def _write_line(out, text: str) -> bool:
+    """One reply line to stdout. False when the pipe is dead.
+
+    The engine died first and closed the read end — on Windows the write
+    raises EINVAL (the broken-pipe errno). The caller ends the loop cleanly
+    instead of dying with a traceback that reads as the killer (2026-12-07:
+    the worker's EINVAL was the aftermath of the engine's taskkill, not its
+    cause). When the engine is alive, the EOF makes it respawn the worker on
+    the next call, as designed.
+    """
+    try:
+        out.write(text + "\n")
+        out.flush()
+    except OSError:
+        return False
+    return True
+
+
 def main() -> int:
     worker = _Worker()
     out = sys.stdout
@@ -223,10 +241,10 @@ def main() -> int:
         try:
             req = json.loads(line)
         except Exception as exc:  # noqa: BLE001 - malformed line
-            out.write(json.dumps(
-                {"id": None, "ok": False,
-                 "error": f"bad request line: {exc}"}) + "\n")
-            out.flush()
+            if not _write_line(out, json.dumps(
+                    {"id": None, "ok": False,
+                     "error": f"bad request line: {exc}"})):
+                break
             continue
         req_id = req.get("id")
         method = req.get("method", "")
@@ -246,8 +264,8 @@ def main() -> int:
                      "error": f"{type(exc).__name__}: {exc}",
                      "symbol": (worker.feed.cfg.symbol
                                 if worker.feed is not None else None)}
-        out.write(json.dumps(reply) + "\n")
-        out.flush()
+        if not _write_line(out, json.dumps(reply)):
+            break
     return 0
 
 

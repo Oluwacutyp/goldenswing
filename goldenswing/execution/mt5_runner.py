@@ -25732,6 +25732,15 @@ class MT5Runner:
             # started (pre-ownership backlog is drained, not
             # ignored).  A holder with no consumer entry has no
             # freshness evidence and stays a candidate, as today.
+            # A holder that never polled (polls == 0) is still
+            # starting up — its heartbeat is stale because the
+            # poller has not had a chance to poll yet (claim
+            # enumeration / warm-start lock), not because it is
+            # deaf — and is never a peek-kill candidate: the claim
+            # already exempts it (sole_poller._is_deaf), and the
+            # peek must too (2026-12-07: the death at the history
+            # fetch). A holder with no heartbeat at all (polls
+            # unknown, None) stays a candidate, as today.
             holders = list(getattr(self, "_tg_yielded_to", []) or [])
             by_pid = {c["pid"]: c
                       for c in outcome.get("consumers") or []
@@ -25739,7 +25748,8 @@ class MT5Runner:
             fresh = [pid for pid in holders
                      if (by_pid.get(pid) or {}).get("answering")]
             candidates = [pid for pid in holders
-                          if pid not in fresh]
+                          if pid not in fresh
+                          and (by_pid.get(pid) or {}).get("polls") != 0]
             if not candidates:
                 try:
                     self.journal.log_note(
@@ -25967,6 +25977,17 @@ class MT5Runner:
             except Exception:  # noqa: BLE001 - heartbeat never breaks
                 _log.debug("process heartbeat write failed",
                            exc_info=True)
+            # Startup liveness for the poll claim: while the pump has
+            # not started, the poll heartbeat is this engine's proof
+            # it is alive (not deaf) — the poller cannot refresh it
+            # while it is stuck in the claim or behind warm_start_all's
+            # lock, and a stale one gets this engine taskkilled by a
+            # yielded standby's re-check (2026-12-07).
+            try:
+                self._refresh_startup_poll_heartbeat()
+            except Exception:  # noqa: BLE001 - heartbeat never breaks
+                _log.debug("startup poll heartbeat refresh failed",
+                           exc_info=True)
             time.sleep(1.0)
 
     def _poll_heartbeat_dir(self) -> str:
@@ -26015,6 +26036,40 @@ class MT5Runner:
             os.remove(self._poll_heartbeat_path())
         except OSError:
             pass
+
+    def _refresh_startup_poll_heartbeat(self) -> None:
+        """Keep the poll heartbeat fresh while the engine is still starting up.
+
+        The watchdog thread runs every second during warm start, independent
+        of the command-poller thread and the worker-client lock — so it is
+        the one thread that can prove this engine alive while the poller is
+        stuck inside the startup claim (CIM+wmic enumeration, 20–120s+) or
+        blocked behind the main thread's multi-minute ``warm_start_all``
+        (any feed-needing command holds the lock). Without this, the
+        heartbeat written at poller start goes stale past 120s and a yielded
+        standby's re-check judges this starting engine deaf and taskkills it
+        (2026-12-07: the death at the history fetch, exit 1, phase startup,
+        no traceback — the worker's EINVAL write failure was the aftermath,
+        not the cause).
+
+        Bounded to startup: once the pump has started the poller owns the
+        heartbeat again, so a genuinely dead poller still goes stale and the
+        standby can still take over. Never raises.
+        """
+        if getattr(self, "_tg_pump_started", False):
+            return
+        if not getattr(self.cfg, "poll_commands", True):
+            return
+        try:
+            now_m = time.monotonic()
+            if now_m - getattr(self, "_tg_heartbeat_last_write",
+                               0.0) < 30.0:
+                return
+            self._tg_heartbeat_last_write = now_m
+            self._write_poll_heartbeat()
+        except Exception:  # noqa: BLE001 - heartbeat never breaks run
+            _log.debug("startup poll heartbeat refresh failed",
+                       exc_info=True)
 
     def _poll_loop(self, stats: dict | None) -> None:
         """Command polling on its own thread, from the ping onward.
