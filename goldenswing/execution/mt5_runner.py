@@ -1456,6 +1456,22 @@ def _code_version() -> str:
     return head
 
 
+def _own_code_or_unknown() -> str | None:
+    """This engine's code for the sole-poller claim, never raising.
+
+    Round 7 (2026-12-07): the claim's own_code lookup must not sink
+    the claim or its message — a _code_version() failure (git
+    unreadable) falls back to None, and the claim judges by
+    deafness alone (sole_poller: own_code None means the code rule
+    does not apply). The claim message prints "unknown" for a
+    missing code, as its success path already does.
+    """
+    try:
+        return _code_version()
+    except Exception:  # noqa: BLE001 - version is a label only
+        return None
+
+
 #: Process heartbeat: the watchdog writes one every
 #: _PROCESS_HEARTBEAT_INTERVAL_S seconds; a heartbeat older than
 #: _PROCESS_HEARTBEAT_STALE_S at the next start belongs to a run
@@ -6486,6 +6502,15 @@ class MT5Runner:
             self._write_poll_heartbeat()
         self._write_process_heartbeat()
         self._tg_heartbeat_last_write = time.monotonic()
+        # Round 7 — the watchdog starts HERE, with the heartbeat
+        # writes, not after connect: it is the only thread that
+        # refreshes the poll heartbeat during startup, and an engine
+        # stuck in connect (or in warm start with a hung claim)
+        # never refreshes its file if the watchdog does not exist
+        # yet (2026-12-07: pid 3536's file went 5631s stale and the
+        # engine was killed for it). The post-connect call below
+        # stays as the safety net (no-op while this thread lives).
+        self._start_watchdog_thread()
         try:
             self._stopped_path().unlink(missing_ok=True)
         except OSError:
@@ -25501,7 +25526,8 @@ class MT5Runner:
         try:
             from .sole_poller import claim_sole_poller
             outcome = claim_sole_poller(
-                heartbeat_dir=self._poll_heartbeat_dir())
+                heartbeat_dir=self._poll_heartbeat_dir(),
+                own_code=_own_code_or_unknown())
         except Exception as exc:  # noqa: BLE001 - claim never kills startup
             self.journal.log_note(
                 f"mt5: sole-poller check failed: {exc}")
@@ -25514,7 +25540,8 @@ class MT5Runner:
             try:
                 self._send_startup_progress(
                     f"sole-poller: WARNING: sole-poller check failed: "
-                    f"{exc}\ncode: {_code_version()}")
+                    f"{exc}\ncode: "
+                    f"{_own_code_or_unknown() or 'unknown'}")
             except Exception:  # noqa: BLE001 - report is best-effort
                 _log.debug("sole-poller failure report failed",
                            exc_info=True)
@@ -25562,7 +25589,7 @@ class MT5Runner:
 
     def _yield_getupdates_to(self, pids, *, announce=True,
                              holder_info=None) -> None:
-        """Stop polling: a newer engine owns getUpdates now.
+        """Stop polling: another engine owns getUpdates now.
 
         Provisional, never terminal (2026-12-05: the fresh engine
         yielded to a newer duplicate that held the poll but never
@@ -25586,10 +25613,10 @@ class MT5Runner:
         self._tg_yielded_recheck_ts = 0.0
         self._tg_yielded_holders = dict(holder_info or {})
         self._remove_poll_heartbeat()
-        msg = ("MT5 engine yielded getUpdates to newer engine "
+        msg = ("MT5 engine yielded getUpdates to engine "
                f"process(es) {sorted(int(p) for p in pids)} — this "
                "engine no longer answers Telegram commands; the "
-               "newer engine owns them now.")
+               "other engine owns them now.")
         try:
             self.journal.log_note(f"mt5: {msg}")
         except Exception:  # noqa: BLE001 - reporting never breaks run
@@ -25718,7 +25745,8 @@ class MT5Runner:
                 from .sole_poller import claim_sole_poller
                 outcome = claim_sole_poller(
                     heartbeat_dir=self._poll_heartbeat_dir(),
-                    grace_elapsed=grace)
+                    grace_elapsed=grace,
+                    own_code=_own_code_or_unknown())
             except Exception:  # noqa: BLE001 - retry next round
                 _log.debug("yielded re-claim failed", exc_info=True)
                 return
@@ -25967,7 +25995,13 @@ class MT5Runner:
             thread.start()
         except Exception as exc:  # noqa: BLE001 - watchdogs are
             # best-effort; the poller loop + on_idle still check.
+            # LOUD, not debug-only: a watchdog that never starts is
+            # exactly how a starting engine's poll heartbeat goes
+            # stale and gets it taskkilled (2026-12-07 round 7) —
+            # the console must say so instead of going quiet.
             _log.debug("watchdog thread failed to start: %s", exc)
+            print("MT5 startup: WARNING: watchdog thread failed "
+                  f"to start: {exc}", flush=True)
 
     def _watchdog_loop(self) -> None:
         """Both watchdog checks, every second, until stopped."""
@@ -26169,12 +26203,12 @@ class MT5Runner:
                 holder = info.get(pid) or {}
                 parts.append(f"engine PID {pid} (code "
                              f"{holder.get('code') or 'unknown'})")
-            holder_txt = ", ".join(parts) if parts else "a newer engine"
+            holder_txt = ", ".join(parts) if parts else "another engine"
             msg = (f"⚠️ MT5 engine warmup stuck on {step} for "
                    f"{elapsed:.0f}s (over {bound:.0f}s) — the engine "
                    "is not trading yet; this engine yielded "
                    f"getUpdates to {holder_txt} and does NOT answer "
-                   "commands — the newer engine owns them. Restart "
+                   "commands — the other engine owns them. Restart "
                    "that engine if it does not finish.")
         else:
             msg = (f"⚠️ MT5 engine warmup stuck on {step} for "

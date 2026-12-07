@@ -567,7 +567,8 @@ def claim_sole_poller(own_pid: int | None = None, *,
                       poll_commands: bool = True,
                       run=None, heartbeat_dir=None,
                       heartbeat_max_age_s: float = HEARTBEAT_MAX_AGE_S,
-                      grace_elapsed: bool = False) -> dict:
+                      grace_elapsed: bool = False,
+                      own_code: str | None = None) -> dict:
     """Terminate older duplicate engine pollers; return the outcome.
 
     Outcome: ``{"killed": [pid, ...], "still_present": [pid, ...],
@@ -580,7 +581,11 @@ def claim_sole_poller(own_pid: int | None = None, *,
     newer poller that stayed alive despite being deaf.
     ``yield_to`` holds live pollers NEWER than this process that
     are proven answering (fresh heartbeat) or too young to judge
-    — the caller must not poll alongside them.  ``consumers``
+    — the caller must not poll alongside them — and, since round 7,
+    live pollers OLDER than this process with the same code (a
+    fresh heartbeat, or polls==0 still starting up): an older
+    engine that proves it answers is not a stale duplicate, and
+    killing it aborts a live engine mid-startup.  ``consumers``
     lists every engine process on the box with pid, kind, script,
     code version, start time, last poll age, polling state and
     relation to this process.  ``note`` is plain-words lines for
@@ -592,14 +597,21 @@ def claim_sole_poller(own_pid: int | None = None, *,
     old rules (yield to newer, kill older only).  ``grace_elapsed``
     is True once the caller has waited out the takeover grace
     since it yielded — only then may a newer poller with an
-    unknown age be judged deaf.
+    unknown age be judged deaf.  ``own_code`` is this engine's
+    code version (its poll heartbeat's ``code`` when None): an
+    older poller running DIFFERENT code is killed even when it
+    proves it answers — an upgrade (or a rollback), the
+    claimant's code wins.  An older poller is therefore killable
+    only when it is deaf or runs different code; a live older
+    poller with the same code is yielded to, never killed.
     """
     try:
         return _claim_sole_poller(
             own_pid, poll_commands=poll_commands, run=run,
             heartbeat_dir=heartbeat_dir,
             heartbeat_max_age_s=heartbeat_max_age_s,
-            grace_elapsed=grace_elapsed)
+            grace_elapsed=grace_elapsed,
+            own_code=own_code)
     except Exception as exc:  # noqa: BLE001 - claim never kills startup
         return {"killed": [], "still_present": [], "checked": 0,
                 "yield_to": [], "takeover": [],
@@ -610,7 +622,8 @@ def claim_sole_poller(own_pid: int | None = None, *,
 def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
                        run=None, heartbeat_dir=None,
                        heartbeat_max_age_s: float = HEARTBEAT_MAX_AGE_S,
-                       grace_elapsed: bool = False) -> dict:
+                       grace_elapsed: bool = False,
+                       own_code: str | None = None) -> dict:
     if not poll_commands:
         return {"killed": [], "still_present": [], "checked": 0,
                 "yield_to": [], "takeover": [],
@@ -653,6 +666,18 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
     if heartbeat_dir is not None:
         for p in others:
             heartbeats[p.pid] = _read_heartbeat(heartbeat_dir, p.pid)
+
+    # The claimant's own code: the explicit parameter wins;
+    # otherwise the claimant's own poll heartbeat file (round 6
+    # writes it at run start, with the code) — a caller that never
+    # passes it still gets the upgrade rule when its file exists.
+    # A missing/torn file means deafness alone decides.
+    if own_code is None and heartbeat_dir is not None:
+        _own_hb = _read_heartbeat(heartbeat_dir, own_pid)
+        if _own_hb:
+            _own_code = _own_hb.get("code")
+            if _own_code and _own_code != "unknown":
+                own_code = _own_code
 
     def _heartbeat_fresh(pid: int) -> bool:
         hb = heartbeats.get(pid)
@@ -698,6 +723,44 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
             return False
         return not (age is None and not grace_elapsed)
 
+    def _code_differs(proc: EngineProcess) -> bool:
+        """This holder runs different code than the claimant: an
+        upgrade (or a rollback) — the claimant's code wins. Unknown
+        code (no heartbeat, or a heartbeat with no code) never
+        counts as differing: a code-less holder is judged by
+        deafness alone."""
+        if own_code is None:
+            return False
+        hb = heartbeats.get(proc.pid)
+        if not hb:
+            return False
+        code = hb.get("code")
+        if not code or code == "unknown":
+            return False
+        return code != own_code
+
+    def _no_heartbeat_old(proc: EngineProcess) -> bool:
+        """No poll heartbeat file at all, and past the grace — or
+        dateless: a stale orphan that never wrote one (the round-6
+        gap — every earlier protection requires a file to exist).
+        A live engine writes its run-start heartbeat in its first
+        second, so a no-file engine past 120s is not starting up.
+        A dateless no-file engine is killable too: PID order is
+        the age proxy when the date is missing (round 1:
+        test_claim_kills_dateless_duplicate_with_lower_pid), and
+        with no file there is no evidence it is starting up — a
+        dateless engine WITH a polls==0 file is still spared by
+        _is_deaf. This also covers the no-evidence case (no
+        heartbeat dir passed): the old rule killed older
+        duplicates there, and the age bound keeps that while
+        still sparing a young no-file starter. A no-file engine
+        inside the grace is spared by age alone.
+        """
+        if heartbeats.get(proc.pid) is not None:
+            return False
+        age = _proc_age_s(proc)
+        return age is None or age > TAKEOVER_GRACE_S
+
     # Newer pollers: yield only to the ones proven answering or
     # too young to judge; a deaf newer poller is taken over
     # (terminated) instead of yielded to — yielding to a deaf
@@ -707,11 +770,32 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
     newer = [p for p in others
              if _is_poller(p)
              and _age_cmp(p, own_created, own_pid) > 0]
+    older = [p for p in others
+             if _is_poller(p)
+             and _is_older(p, own_created, own_pid)]
     yield_to = sorted(p.pid for p in newer if not _is_deaf(p))
     deaf_newer = [p for p in newer if _is_deaf(p)]
-    killable = [p for p in others
-                if _is_poller(p)
-                and _is_older(p, own_created, own_pid)]
+    # Round 7 (2026-12-07): an older poller is killable ONLY when
+    # it is deaf, runs different code, or never wrote a heartbeat
+    # and is past the grace (stale orphan). The old rule killed
+    # every older poller unconditionally — and a newer engine's
+    # claim killed a LIVE older engine mid-startup (pid 3536, poll
+    # file written once at run start with polls==0, 5631s stale,
+    # killed by 4524's claim after 94 min in startup). A live
+    # older poller with the same code (fresh heartbeat, polls==0
+    # still starting up, or too young to judge) is not a stale
+    # duplicate: it joins yield_to, so the claimant yields to it
+    # instead of polling alongside it. A different-code older
+    # poller is still killed even when it proves it answers — an
+    # upgrade, the claimant's code wins — so a pull + restart
+    # still takes over from a live old-code orphan.
+    killable = [p for p in older
+                if _is_deaf(p) or _code_differs(p)
+                or _no_heartbeat_old(p)]
+    _killable_pids = {p.pid for p in killable}
+    yield_to = sorted(set(yield_to)
+                      | {p.pid for p in older
+                         if p.pid not in _killable_pids})
     killed, still = terminate_processes(
         [p.pid for p in killable] + [p.pid for p in deaf_newer],
         run=run)
@@ -759,9 +843,19 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
             f"started {_fmt_created(c['started'])}, "
             f"{_fmt_age(c['last_poll_at'], now)})"
             for c in consumers if c["pid"] in set(yield_to))
-        note = ("sole-poller check: newer duplicate engine "
-                f"process(es) {holders} already polling — this "
-                "engine yields and will not answer commands")
+        # Round 7: yield_to can now hold an OLDER live poller too
+        # (same code, proving it answers) — the note must not call
+        # it "newer". The all-newer wording stays pinned by the
+        # existing tests.
+        _any_older = any(
+            (c.get("relation") or "").startswith("older")
+            for c in consumers if c["pid"] in set(yield_to))
+        _kind = ("duplicate engine process(es)"
+                 if _any_older
+                 else "newer duplicate engine process(es)")
+        note = (f"sole-poller check: {_kind} {holders} already "
+                "polling — this engine yields and will not answer "
+                "commands")
     elif others:
         note = ("sole-poller check: no older duplicate engine "
                 "process found "

@@ -1419,6 +1419,52 @@ def _resolve_other_supervisor(rows, own_pid: int,
         return _SUPERVISOR_ALREADY_RUNNING
 
 
+#: A poll heartbeat this old means its engine is deaf (sole_poller
+#: HEARTBEAT_MAX_AGE_S, same 120s grace): the field-clear and the
+#: claim judge liveness by the same bound.
+_FIELD_CLEAR_HEARTBEAT_MAX_AGE_S = 120.0
+
+
+def _field_clear_decision(row, holder, own_code: str,
+                          now: datetime) -> tuple[bool, str]:
+    """(killable, reason) for one live engine row in the supervisor's
+    field-clear. Round 7 (2026-12-07): a second supervisor's
+    field-clear killed a LIVE engine mid-startup (pid 3536) — the
+    clear used to kill every engine row not in its own family. A
+    row is spared when it proves it is starting up (polls==0) or
+    alive with the same code (fresh heartbeat); it is killed when
+    it is deaf (stale heartbeat, or no heartbeat file and old) or
+    runs different code (an upgrade — the new code wins). The
+    claim is the backstop for anything spared: a spared engine
+    that later goes deaf is taken over by the new engine's
+    re-check, so sparing never strands the poll.
+    """
+    if holder is not None and holder.get("polls") == 0:
+        return False, "starting up (polls==0)"
+    age_s = holder.get("last_poll_age_s") if holder is not None else None
+    if age_s is not None and age_s <= _FIELD_CLEAR_HEARTBEAT_MAX_AGE_S:
+        code = holder.get("code") or "unknown"
+        if (own_code not in (None, "unknown")
+                and code not in (None, "unknown")
+                and code != own_code):
+            return True, (f"different code {code} "
+                          f"(this supervisor: {own_code})")
+        return False, "live, same code (fresh poll heartbeat)"
+    if holder is not None and age_s is not None:
+        return True, (f"deaf (last poll {age_s:.0f}s ago, "
+                      f"{holder.get('polls')} polls)")
+    # No usable heartbeat file: judge by process age. A young row
+    # may still be starting up (its run-start write lands in the
+    # first second — a row enumerated inside that second has no
+    # file yet); an old or dateless row with no file is a stale
+    # orphan.
+    if row.created is not None:
+        row_age = (now - row.created).total_seconds()
+        if row_age <= _FIELD_CLEAR_HEARTBEAT_MAX_AGE_S:
+            return False, "young, no poll heartbeat yet"
+    return True, "no poll heartbeat"
+
+
 def _clear_stale_engines(rows, run, journal_dir: Path,
                          journal_file: Path,
                          own_pid: int,
@@ -1427,7 +1473,9 @@ def _clear_stale_engines(rows, run, journal_dir: Path,
     """Terminate stale run_mt5.py ENGINE processes (supervisor rows
     and this supervisor's own pid are never candidates). A kill
     that fails is LOUD (log + journal) but never blocks the spawn.
-    Returns (killed, still_present)."""
+    Round 7 (2026-12-07): a live or starting-up engine is never
+    cleared — see _field_clear_decision. Returns (killed,
+    still_present)."""
     stale = [r for r in rows
              if _is_engine_row(r) and not _is_supervisor_row(r)
              and not _is_self_family_row(r, own_pid, own_token)]
@@ -1435,7 +1483,27 @@ def _clear_stale_engines(rows, run, journal_dir: Path,
         _append_supervisor_log(
             journal_dir, "field-clear: no stale engine processes")
         return [], []
-    killed, still = _terminate_pids([r.pid for r in stale], run)
+    holders = {h["pid"]: h
+               for h in _read_poll_heartbeat_files(journal_dir)}
+    own_code = _engine_code_version()
+    now = datetime.now(timezone.utc)
+    killable = []
+    spared = []
+    for row in stale:
+        _kill, reason = _field_clear_decision(
+            row, holders.get(row.pid), own_code, now)
+        if _kill:
+            killable.append(row)
+        else:
+            spared.append((row, reason))
+    for row, reason in spared:
+        _append_supervisor_log(
+            journal_dir,
+            f"field-clear: leaving live engine "
+            f"{_fmt_proc_row(row)} ({reason})")
+        print(f"MT5 supervisor: leaving live engine "
+              f"{_fmt_proc_row(row)} ({reason})", flush=True)
+    killed, still = _terminate_pids([r.pid for r in killable], run)
     by_pid = {r.pid: r for r in stale}
     for pid in killed:
         row = by_pid[pid]
@@ -1458,6 +1526,8 @@ def _clear_stale_engines(rows, run, journal_dir: Path,
         "type": "supervisor_field_clear",
         "terminated": sorted(killed),
         "still_present": sorted(still),
+        "spared": [{"pid": row.pid, "reason": reason}
+                   for row, reason in spared],
         "processes": [
             {"pid": r.pid, "cmdline": r.command_line,
              "started": (r.created.isoformat()
