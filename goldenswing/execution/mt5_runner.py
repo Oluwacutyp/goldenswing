@@ -6436,6 +6436,14 @@ class MT5Runner:
     # --------------------------------------------------------------- loop
     def run(self, *, max_ticks: int | None = None) -> dict:
         """Run the tick pump until stopped / capped.  Returns stats."""
+        # The code version is run()'s first console line, before
+        # history, before the claim, before anything the screenshot
+        # could miss (2026-12-07 round 3: the box ran stale code
+        # after a ship and no line on screen could say which code
+        # it was on). An in-process restart re-prints it, so every
+        # run's segment proves its own version.
+        print(f"MT5 startup: code version: {_code_version()}",
+              flush=True)
         feed = self.feed
         executor = self.executor
         if feed is None or executor is None:

@@ -80,6 +80,9 @@ _SUPERVISOR_PID_ENV = "GS_MT5_SUPERVISOR_PID"
 _SUPERVISOR_GIVE_UP_RAPID = 5
 _SUPERVISOR_RAPID_SECONDS = 120.0
 
+#: Cached short git HEAD for _engine_code_version (None = unlooked).
+_ENGINE_CODE_VERSION_CACHE: str | None = None
+
 
 def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
     """CLI/env -> (symbol, explicit).
@@ -90,6 +93,42 @@ def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
     explicit = args_symbol is not None or "GS_SYMBOL" in environ
     symbol = args_symbol or environ.get("GS_SYMBOL") or "XAUUSD"
     return symbol, explicit
+
+
+def _engine_code_version() -> str:
+    """Short git HEAD of this checkout, or "unknown".
+
+    Stdlib-only mirror of goldenswing.execution.mt5_runner
+    ._code_version: this module's top level must never import
+    engine code (the supervisor process must not import the
+    runner/feed/executor — see the note at the top), so the lookup
+    lives here too. Their agreement is pinned by
+    tests/test_gs_engine_death_killer3.py. Best-effort, cached,
+    never raises (a missing git binary or a non-checkout install
+    says "unknown").
+
+    Why it exists (2026-12-07 round 3): the box ran stale code
+    after a ship and nothing on screen could say which code it
+    WAS on — the claim line and the gate warning were both absent
+    before warmup qm_d1, which is impossible on daa2ab01 with
+    polling on. The version line makes the next screenshot settle
+    it in one glance.
+    """
+    global _ENGINE_CODE_VERSION_CACHE
+    if _ENGINE_CODE_VERSION_CACHE is not None:
+        return _ENGINE_CODE_VERSION_CACHE
+    head = "unknown"
+    try:
+        root = Path(__file__).resolve().parent.parent
+        res = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
+                             cwd=root, capture_output=True, text=True,
+                             timeout=5, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            head = res.stdout.strip()
+    except Exception:  # noqa: BLE001 - best-effort marker
+        head = "unknown"
+    _ENGINE_CODE_VERSION_CACHE = head
+    return head
 
 
 def _dotenv_path() -> Path:
@@ -1478,6 +1517,13 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     ``--supervisor-token <hex>`` (minted by main() at execv);
     it is this start's identity in the process table and is
     stripped from the argv forwarded to engine children."""
+    # The supervisor names its own code first — including the
+    # resolved script path, so a second copy of the checkout is
+    # named, not just its HEAD (2026-12-07 round 3: the box ran
+    # stale code after a ship and the screenshot could not say
+    # which code it was on).
+    print(f"MT5 supervisor: code version: {_engine_code_version()} "
+          f"— {Path(__file__).resolve()}", flush=True)
     if spawn is None:
         spawn = _default_spawn
     if sleep_fn is None:
@@ -1517,8 +1563,22 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                           ENGINE_CHILD_FLAG, *argv]
             env = {**os.environ,
                    _SUPERVISOR_PID_ENV: str(os.getpid())}
+            # The spawn names the engine's code version three ways
+            # (console, supervisor log, journal) so the version of
+            # every attempt is on the record without asking the
+            # owner (2026-12-07 round 3).
+            _ver = _engine_code_version()
             print(f"MT5 supervisor: starting engine "
-                  f"(attempt {attempt})", flush=True)
+                  f"(attempt {attempt}) — code version: {_ver}",
+                  flush=True)
+            _append_supervisor_log(
+                journal_dir,
+                f"starting engine (attempt {attempt}) — code "
+                f"version: {_ver}")
+            _append_journal_record(journal_file, {
+                "type": "supervisor_spawn",
+                "attempt": attempt,
+                "code_version": _ver})
             try:
                 proc = spawn(child_argv, env=env)
             except Exception as exc:  # noqa: BLE001 - a spawn
@@ -1592,6 +1652,13 @@ def _run_engine(argv: list[str]) -> int:
     that).  Engine imports are LAZY here so this module's top
     level stays stdlib-only and the supervisor process never
     imports engine code."""
+    # The code version is the FIRST console line of every engine
+    # child — before the lazy engine imports, before dotenv, before
+    # anything (2026-12-07 round 3: the box ran stale code after a
+    # ship and no line on screen could say which code it was on).
+    # After this, any screenshot settles it in one glance.
+    print(f"MT5 startup: code version: {_engine_code_version()}",
+          flush=True)
     from goldenswing.execution.mt5_isolated import isolated_pair
     from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
     from goldenswing.feed.mt5 import MT5FeedConfig
