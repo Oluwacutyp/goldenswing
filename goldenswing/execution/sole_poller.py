@@ -210,10 +210,14 @@ def _parse_hb_ts(value) -> datetime | None:
 def _read_heartbeat(heartbeat_dir, pid: int) -> dict | None:
     """One engine's poll heartbeat, or None.
 
-    ``{pid, code, started_at, last_poll_at, polls}``.  Missing,
-    torn, unparseable, or for another pid = no evidence — never a
-    guess.  The runner writes it (see MT5Runner._write_poll_
-    heartbeat); the claim only reads it.
+    ``{pid, code, started_at, last_poll_at, polls, yielded,
+    yielded_to}``.  Missing, torn, unparseable, or for another pid
+    = no evidence — never a guess.  The runner writes it (see
+    MT5Runner._write_poll_heartbeat); the claim only reads it.
+    ``yielded`` is True while the engine has yielded getUpdates to
+    another engine (round 8: the yield keeps the file, marked
+    yielded, instead of deleting it) — a yielded engine is a live
+    standby, not a deaf holder.
     """
     if not heartbeat_dir:
         return None
@@ -236,7 +240,9 @@ def _read_heartbeat(heartbeat_dir, pid: int) -> dict | None:
             "code": str(data.get("code") or "unknown"),
             "started_at": _parse_hb_ts(data.get("started_at")),
             "last_poll_at": _parse_hb_ts(data.get("last_poll_at")),
-            "polls": data.get("polls")}
+            "polls": data.get("polls"),
+            "yielded": bool(data.get("yielded")),
+            "yielded_to": data.get("yielded_to") or []}
 
 
 def terminate_processes(pids, run=None) -> tuple[list[int], list[int]]:
@@ -489,7 +495,8 @@ def _consumer_entry(proc: EngineProcess, own_pid: int,
     process CreationDate, else None; ``answering`` is True only
     while the heartbeat is fresh; ``polls`` is the heartbeat's
     successful-poll count (0 = never polled, still starting up;
-    None = no heartbeat at all).
+    None = no heartbeat at all); ``yielded`` is True while the
+    engine has yielded getUpdates to another engine (round 8).
     """
     hb = (heartbeats or {}).get(proc.pid)
     code = hb["code"] if hb else "unknown"
@@ -510,6 +517,7 @@ def _consumer_entry(proc: EngineProcess, own_pid: int,
              "created": proc.created, "started": started,
              "code": code, "last_poll_at": last_poll_at,
              "answering": answering, "polls": polls,
+             "yielded": bool(hb.get("yielded")) if hb else False,
              "polling": _is_poller(proc),
              "relation": relation}
     if proc.pid in killed:
@@ -530,9 +538,13 @@ def _inventory_lines(consumers: list[dict],
             who = "this process"
         else:
             who = c["relation"]
+        # Round 8: a yielded engine is live but not polling — the
+        # inventory must say so, or the next screenshot diagnosis
+        # reads it as a deaf holder.
+        state = ("yielded — not polling" if c.get("yielded")
+                 else ("polling" if c["polling"] else "not polling"))
         lines.append(
-            f"  engine PID {c['pid']} ({who}, "
-            f"{'polling' if c['polling'] else 'not polling'}, "
+            f"  engine PID {c['pid']} ({who}, {state}, "
             f"code {c['code']}, "
             f"started {_fmt_created(c['started'])}, "
             f"{_fmt_age(c['last_poll_at'], now)})")
@@ -706,6 +718,14 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
         if _heartbeat_fresh(proc.pid):
             return False
         hb = heartbeats.get(proc.pid)
+        if hb is not None and hb.get("yielded"):
+            # Round 8: a yielded engine does not own the poll — it
+            # never answers commands by design, so its stale or
+            # missing polls are not deafness. It is a live standby,
+            # not a holder that holds the poll but never answers.
+            # (Its file exists: the yield keeps it, marked yielded
+            # — see MT5Runner._yield_getupdates_to.)
+            return False
         if hb is not None and hb.get("polls") == 0:
             # Never polled: its heartbeat was written at poller
             # start and no poll has succeeded since — it is still
@@ -761,6 +781,15 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
         age = _proc_age_s(proc)
         return age is None or age > TAKEOVER_GRACE_S
 
+    def _is_yielded(proc: EngineProcess) -> bool:
+        """This holder has yielded getUpdates to another engine
+        (round 8: its heartbeat file says yielded). It is not
+        polling — the claimant must never yield TO it (yielding to
+        a non-poller leaves NOBODY answering) and must never kill
+        it for deafness (see _is_deaf)."""
+        hb = heartbeats.get(proc.pid)
+        return bool(hb is not None and hb.get("yielded"))
+
     # Newer pollers: yield only to the ones proven answering or
     # too young to judge; a deaf newer poller is taken over
     # (terminated) instead of yielded to — yielding to a deaf
@@ -773,7 +802,8 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
     older = [p for p in others
              if _is_poller(p)
              and _is_older(p, own_created, own_pid)]
-    yield_to = sorted(p.pid for p in newer if not _is_deaf(p))
+    yield_to = sorted(p.pid for p in newer
+                      if not _is_deaf(p) and not _is_yielded(p))
     deaf_newer = [p for p in newer if _is_deaf(p)]
     # Round 7 (2026-12-07): an older poller is killable ONLY when
     # it is deaf, runs different code, or never wrote a heartbeat
@@ -793,9 +823,18 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
                 if _is_deaf(p) or _code_differs(p)
                 or _no_heartbeat_old(p)]
     _killable_pids = {p.pid for p in killable}
+    # Round 8: a live older poller with the same code joins
+    # yield_to — unless it has yielded (it is not polling, so the
+    # claimant polls instead of yielding to a non-poller). A
+    # yielded older engine is never killable for deafness (see
+    # _is_deaf) and never has no heartbeat (the yield keeps its
+    # file) — only the different-code rule can still kill it.
     yield_to = sorted(set(yield_to)
                       | {p.pid for p in older
-                         if p.pid not in _killable_pids})
+                         if p.pid not in _killable_pids
+                         and not _is_yielded(p)})
+    yielded_others = sorted(p.pid for p in others
+                            if _is_yielded(p))
     killed, still = terminate_processes(
         [p.pid for p in killable] + [p.pid for p in deaf_newer],
         run=run)
@@ -856,6 +895,13 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
         note = (f"sole-poller check: {_kind} {holders} already "
                 "polling — this engine yields and will not answer "
                 "commands")
+    elif yielded_others:
+        # Round 8: the only other engine(s) are yielded standbys —
+        # live, but not polling. This engine polls; nobody is
+        # killed and nobody is yielded to.
+        note = ("sole-poller check: duplicate engine process(es) "
+                f"{yielded_others} already running but yielded "
+                "(not polling) — this engine polls")
     elif others:
         note = ("sole-poller check: no older duplicate engine "
                 "process found "

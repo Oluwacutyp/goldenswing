@@ -441,7 +441,7 @@ def _read_heartbeat_phase(journal_dir: Path) -> str | None:
 def _read_poll_heartbeat_files(journal_dir: Path) -> list[dict]:
     """Every mt5_poll_<pid>.json in the journal dir, parsed
     best-effort: {pid, code, started_at, last_poll_at,
-    last_poll_age_s, polls} — who holds the poll, and how
+    last_poll_age_s, polls, yielded} — who holds the poll, and how
     recently each holder proved it answers. A torn file reads as
     missing. Sorted by pid. Never raises."""
     try:
@@ -483,7 +483,8 @@ def _read_poll_heartbeat_files(journal_dir: Path) -> list[dict]:
             "last_poll_at": last_poll_at,
             "last_poll_age_s": (round(age, 1)
                                 if age is not None else None),
-            "polls": data.get("polls")})
+            "polls": data.get("polls"),
+            "yielded": bool(data.get("yielded"))})
     return sorted(holders, key=lambda h: h["pid"])
 
 
@@ -629,6 +630,14 @@ _SUPERVISOR_ALREADY_RUNNING = 2
 # and the older-wins rule still decides. See
 # _decide_other_supervisor.
 _SUPERVISOR_TAKEOVER_STALE_SECONDS = 60.0
+#: Seconds a same-token supervisor row must persist across a
+#: re-enumeration before it counts as a genuine second supervisor
+#: (round 8, 2026-12-07): the Windows execv handover phantom exits
+#: within seconds, so a row still present after this sleep is not
+#: our own handover — it is a real second supervisor sharing our
+#: token (the snapshot: two supervisors, same token, 10+ minutes).
+#: See _resolve_other_supervisor.
+_SUPERVISOR_HANDOVER_CONFIRM_S = 5.0
 _PS_LIST = [
     "powershell", "-NoProfile", "-NonInteractive", "-Command",
     ("Get-CimInstance Win32_Process -Filter "
@@ -1061,7 +1070,8 @@ def _supervisor_token_of(cmdline: str) -> str | None:
 
 
 def _is_self_family_row(row: _ProcRow, own_pid: int,
-                        own_token: str | None) -> bool:
+                        own_token: str | None, *,
+                        exempt_same_token: bool = True) -> bool:
     """This row IS this supervisor's own start: same kernel pid,
     or the same start token on its command line. The token covers
     the Windows execv handover — os.execv spawns a NEW pid while
@@ -1070,9 +1080,15 @@ def _is_self_family_row(row: _ProcRow, own_pid: int,
     alone cannot see the second one, the token can. A row with a
     DIFFERENT token is a genuinely different start; a row with NO
     token is an older build (pre-token) — also a different start,
-    never self-family."""
+    never self-family. Round 8: the token leg applies only while
+    ``exempt_same_token`` is True — a same-token row that PERSISTS
+    across a confirmation re-enumeration is a genuine second
+    supervisor, not the handover phantom, and resolves as one
+    once the caller passes ``exempt_same_token=False``."""
     if row.pid == own_pid:
         return True
+    if not exempt_same_token:
+        return False
     if own_token is None:
         return False
     return _supervisor_token_of(row.command_line) == own_token
@@ -1200,31 +1216,39 @@ def _journal_field_enumeration(rows, own_pid: int,
 
 
 def _find_other_supervisors(rows, own_pid: int,
-                            own_token: str | None = None
+                            own_token: str | None = None, *,
+                            exempt_same_token: bool = True
                             ) -> list[_ProcRow]:
     """ALL other supervisor processes, oldest first. Self-family
     is excluded by pid AND by start token (the Windows execv
     handover can show our own start under a second pid) — a row
     carrying our token can never count as 'another', whatever its
     pid. Rows with a different token, or no token (older builds),
-    are genuinely different starts."""
+    are genuinely different starts. Round 8: pass
+    ``exempt_same_token=False`` once a same-token row has been
+    confirmed persisting — it is then a genuine second supervisor,
+    not the handover phantom."""
     sups = [r for r in rows
             if _is_supervisor_row(r)
-            and not _is_self_family_row(r, own_pid, own_token)]
+            and not _is_self_family_row(
+                r, own_pid, own_token,
+                exempt_same_token=exempt_same_token)]
     return sorted(sups, key=lambda r: (
         r.created or datetime.min.replace(tzinfo=timezone.utc),
         r.pid))
 
 
 def _find_other_supervisor(rows, own_pid: int,
-                           own_token: str | None = None
+                           own_token: str | None = None, *,
+                           exempt_same_token: bool = True
                            ) -> _ProcRow | None:
     """The oldest OTHER supervisor process — any age — or None.
     Self-family is excluded by pid and by start token, so the
     exclusion lives in _is_self_family_row, shared with the
     field-clear filter and the takeover guard, so one predicate
     owns it everywhere."""
-    sups = _find_other_supervisors(rows, own_pid, own_token)
+    sups = _find_other_supervisors(rows, own_pid, own_token,
+                                   exempt_same_token=exempt_same_token)
     if not sups:
         return None
     return sups[0]
@@ -1297,14 +1321,20 @@ def _takeover_supervisor(row: _ProcRow, run, journal_dir: Path,
                          journal_file: Path, alert_fn,
                          own_pid: int,
                          age_seconds: float | None,
-                         own_token: str | None = None) -> bool:
+                         own_token: str | None = None,
+                         exempt_same_token: bool = True) -> bool:
     """Terminate a STALE other supervisor (age verified > 60s by
     the caller). Its engine child is left to the field-clear
     that follows — killing the supervisor FIRST means it cannot
     respawn one. Returns True when the supervisor is verified
     gone. Never raises; never touches own pid (the guard logs
-    LOUD if it ever trips — it must never happen)."""
-    if _is_self_family_row(row, own_pid, own_token):
+    LOUD if it ever trips — it must never happen). The guard
+    shares the caller's ``exempt_same_token``: a same-token row
+    confirmed persisting (round 8) is a genuine other and may be
+    taken over; an unconfirmed one is still our handover phantom
+    and is refused."""
+    if _is_self_family_row(row, own_pid, own_token,
+                           exempt_same_token=exempt_same_token):
         text = (f"MT5 supervisor: REFUSING to take over own "
                 f"start (pid {row.pid}) — this must never happen")
         print(text, flush=True)
@@ -1370,14 +1400,49 @@ def _resolve_other_supervisor(rows, own_pid: int,
     to prevent. A takeover loop that keeps finding stale
     supervisors (something respawning them) stops after
     _MAX_TAKEOVERS_PER_CHECK and yields LOUD instead of spinning.
-    Never raises."""
+    Round 8: the token exemption is the handover phantom's cover
+    only — a same-token row that PERSISTS across a confirmation
+    (sleep + re-enumeration, once per check) is a genuine second
+    supervisor and resolves as one. Never raises."""
     takeovers = 0
     current_rows = rows
     current_now = now
+    # The token exemption starts ON (the phantom case) and flips
+    # OFF only after a same-token row is confirmed persisting.
+    exempt_same_token = True
+    confirmed_same_token = False
     while True:
-        others = _find_other_supervisors(current_rows, own_pid,
-                                         own_token)
+        others = _find_other_supervisors(
+            current_rows, own_pid, own_token,
+            exempt_same_token=exempt_same_token)
         if not others:
+            if exempt_same_token and not confirmed_same_token:
+                # No genuine other — but a same-token row may be
+                # a persisting second supervisor, not our handover
+                # phantom. A phantom exits within seconds; confirm
+                # by re-enumerating after a short sleep, once.
+                same = [r for r in current_rows
+                        if _is_supervisor_row(r)
+                        and r.pid != own_pid
+                        and _is_self_family_row(r, own_pid,
+                                                own_token)]
+                if not same:
+                    return None
+                confirmed_same_token = True
+                _append_supervisor_log(
+                    journal_dir,
+                    "same-token supervisor row(s) "
+                    f"{sorted(r.pid for r in same)} — confirming "
+                    "it is not the execv handover phantom "
+                    f"(re-enumerating after "
+                    f"{_SUPERVISOR_HANDOVER_CONFIRM_S:.0f}s)")
+                if sleep_fn is not None:
+                    sleep_fn(_SUPERVISOR_HANDOVER_CONFIRM_S)
+                current_rows, _err, _found = _enumerate_with_self(
+                    run, own_pid, sleep_fn=sleep_fn)
+                current_now = datetime.now(timezone.utc)
+                exempt_same_token = False
+                continue
             return None
         stale: list[tuple[_ProcRow, float]] = []
         for row in others:
@@ -1401,7 +1466,9 @@ def _resolve_other_supervisor(rows, own_pid: int,
                 return _SUPERVISOR_ALREADY_RUNNING
             if _takeover_supervisor(victim, run, journal_dir,
                                     journal_file, alert_fn, own_pid,
-                                    age, own_token=own_token):
+                                    age, own_token=own_token,
+                                    exempt_same_token=(
+                                        exempt_same_token)):
                 takeovers += 1
                 current_rows, _err, _found = _enumerate_with_self(
                     run, own_pid, sleep_fn=sleep_fn)
@@ -1437,10 +1504,25 @@ def _field_clear_decision(row, holder, own_code: str,
     runs different code (an upgrade — the new code wins). The
     claim is the backstop for anything spared: a spared engine
     that later goes deaf is taken over by the new engine's
-    re-check, so sparing never strands the poll.
+    re-check, so sparing never strands the poll. Round 8: a
+    YIELDED engine is a live standby, not a deaf holder — its
+    stale file is not deafness, so it is spared too (unless
+    different code: it still trades on old code while yielded).
     """
     if holder is not None and holder.get("polls") == 0:
         return False, "starting up (polls==0)"
+    if holder is not None and holder.get("yielded"):
+        # Round 8: a yielded engine does not own the poll, so a
+        # stale file is not deafness — it is a live standby. Spare
+        # it, unless it runs different code (an upgrade: it still
+        # trades on old code while yielded, so the new code wins).
+        code = holder.get("code") or "unknown"
+        if (own_code not in (None, "unknown")
+                and code not in (None, "unknown")
+                and code != own_code):
+            return True, (f"yielded but different code {code} "
+                          f"(this supervisor: {own_code})")
+        return False, "yielded standby (not polling)"
     age_s = holder.get("last_poll_age_s") if holder is not None else None
     if age_s is not None and age_s <= _FIELD_CLEAR_HEARTBEAT_MAX_AGE_S:
         code = holder.get("code") or "unknown"

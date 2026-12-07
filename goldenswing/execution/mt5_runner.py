@@ -25601,9 +25601,11 @@ class MT5Runner:
         already announced a startup yield).  The holder's code and
         start time (holder_info: pid -> {"code", "started"}) ride
         along so the watchdog names who answers while this engine
-        stands by.  This engine's poll heartbeat is removed on
-        yield — a yielded engine must not look alive to the next
-        starter.  Never raises.
+        stands by.  This engine's poll heartbeat STAYS on yield,
+        marked yielded (round 8): deleting it let the next claim
+        read a live standby as a stale orphan and taskkill it —
+        the file is the proof of life, and the yielded flag is
+        what tells the judges it is not polling.  Never raises.
         """
         if getattr(self, "_tg_yielded", False):
             return
@@ -25612,7 +25614,7 @@ class MT5Runner:
         self._tg_yielded_since = time.monotonic()
         self._tg_yielded_recheck_ts = 0.0
         self._tg_yielded_holders = dict(holder_info or {})
-        self._remove_poll_heartbeat()
+        self._write_poll_heartbeat()
         msg = ("MT5 engine yielded getUpdates to engine "
                f"process(es) {sorted(int(p) for p in pids)} — this "
                "engine no longer answers Telegram commands; the "
@@ -25790,19 +25792,43 @@ class MT5Runner:
             by_pid = {c["pid"]: c
                       for c in outcome.get("consumers") or []
                       if isinstance(c, dict)}
+            # Round 8: a yielded holder does not own the poll — it
+            # never answers commands, and a stale update is not
+            # its fault. It is neither "fresh" (it proves nothing
+            # about the poll) nor a peek-kill candidate: the
+            # _tg_yielded_to list goes stale when a holder yields
+            # away, so the peek must never kill a live standby on
+            # its strength. The claim path already decides whether
+            # to resume when the only holders are yielded
+            # (yield_to excludes them).
             fresh = [pid for pid in holders
-                     if (by_pid.get(pid) or {}).get("answering")]
+                     if (by_pid.get(pid) or {}).get("answering")
+                     and not (by_pid.get(pid) or {}).get("yielded")]
             candidates = [pid for pid in holders
                           if pid not in fresh
-                          and (by_pid.get(pid) or {}).get("polls") != 0]
+                          and not (by_pid.get(pid) or {}).get(
+                              "yielded")
+                          and (by_pid.get(pid) or {}).get("polls")
+                          != 0]
             if not candidates:
+                yielded_holders = [
+                    pid for pid in holders
+                    if (by_pid.get(pid) or {}).get("yielded")]
                 try:
-                    self.journal.log_note(
-                        "mt5: standby re-check: holder(s) "
-                        f"{sorted(fresh)} prove they answer "
-                        "(fresh poll heartbeat) — a stale-looking "
-                        "update is the frozen-offset peek, not "
-                        "deafness; still yielded")
+                    if yielded_holders:
+                        self.journal.log_note(
+                            "mt5: standby re-check: holder(s) "
+                            f"{sorted(yielded_holders)} are yielded "
+                            "standbys (not polling — a stale-looking "
+                            "update is not their fault); still "
+                            "yielded")
+                    else:
+                        self.journal.log_note(
+                            "mt5: standby re-check: holder(s) "
+                            f"{sorted(fresh)} prove they answer "
+                            "(fresh poll heartbeat) — a stale-looking "
+                            "update is the frozen-offset peek, not "
+                            "deafness; still yielded")
                 except Exception:  # noqa: BLE001 - journal best-effort
                     _log.debug("standby re-check note failed",
                                exc_info=True)
@@ -26052,15 +26078,19 @@ class MT5Runner:
     def _write_poll_heartbeat(self) -> None:
         """Leave a poll heartbeat for the next starter's claim.
 
-        ``{pid, code, started_at, last_poll_at, polls}`` — the
-        only evidence a duplicate engine answers.  Atomic tmp +
-        replace, NO fsync: a liveness hint, not durable state; a
-        torn file reads as missing.  Written at run start (before
-        feed connect — round 6: the file must exist from second
-        zero, or a >120s connect leaves the engine heartbeat-less
-        and a standby's re-check judges it deaf), at poller start,
-        and refreshed on poll success (throttled to 30s).  Never
-        raises.
+        ``{pid, code, started_at, last_poll_at, polls, yielded,
+        yielded_to}`` — the only evidence a duplicate engine
+        answers.  Atomic tmp + replace, NO fsync: a liveness hint,
+        not durable state; a torn file reads as missing.  Written
+        at run start (before feed connect — round 6: the file must
+        exist from second zero, or a >120s connect leaves the
+        engine heartbeat-less and a standby's re-check judges it
+        deaf), at poller start, and refreshed on poll success
+        (throttled to 30s).  ``yielded`` rides the file too
+        (round 8): a yielded engine keeps its heartbeat, marked
+        yielded, so the next claim reads it as a live standby
+        instead of a stale orphan — the yield no longer deletes
+        the file.  Never raises.
         """
         try:
             now = time.time()
@@ -26071,7 +26101,12 @@ class MT5Runner:
                         started, tz=timezone.utc).isoformat(),
                     "last_poll_at": datetime.fromtimestamp(
                         now, tz=timezone.utc).isoformat(),
-                    "polls": int(getattr(self, "_tg_polls_total", 0))}
+                    "polls": int(getattr(self, "_tg_polls_total", 0)),
+                    "yielded": bool(getattr(self, "_tg_yielded",
+                                            False)),
+                    "yielded_to": sorted(
+                        int(p) for p in
+                        getattr(self, "_tg_yielded_to", []) or [])}
             path = self._poll_heartbeat_path()
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -26079,17 +26114,6 @@ class MT5Runner:
             os.replace(tmp, path)
         except Exception:  # noqa: BLE001 - heartbeat never breaks run
             _log.debug("poll heartbeat write failed", exc_info=True)
-
-    def _remove_poll_heartbeat(self) -> None:
-        """Drop this engine's poll heartbeat (yield / clean stop).
-
-        A yielded engine must not look alive to the next starter.
-        Best-effort; never raises.
-        """
-        try:
-            os.remove(self._poll_heartbeat_path())
-        except OSError:
-            pass
 
     def _refresh_startup_poll_heartbeat(self) -> None:
         """Keep the poll heartbeat fresh while the engine is still starting up.

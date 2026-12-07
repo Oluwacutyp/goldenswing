@@ -508,16 +508,28 @@ class _CimWmicRun:
     the CIM view as JSON; wmic returns the wmic view as CSV;
     taskkill removes the pid from both views (refused for 9999).
     ``wmic_lags_kill`` keeps a taskkilled pid in the wmic view
-    (WMI lag) so kill verification can be tested."""
+    (WMI lag) so kill verification can be tested. ``exit_pids``
+    are pids that exit after the first powershell enumeration
+    (round 8: the execv handover phantom — the pre-execv process
+    exits within seconds, so a fake that keeps it forever models
+    a second supervisor, not a phantom)."""
 
-    def __init__(self, cim_rows, wmic_rows, *, wmic_lags_kill=False):
+    def __init__(self, cim_rows, wmic_rows, *, wmic_lags_kill=False,
+                 exit_pids=()):
         self.cim_live = {r["ProcessId"]: dict(r) for r in cim_rows}
         self.wmic_live = {r["ProcessId"]: dict(r) for r in wmic_rows}
         self._wmic_lags_kill = wmic_lags_kill
+        self._exit_pids = set(exit_pids)
+        self._ps_calls = 0
         self.taskkills: list[int] = []
 
     def __call__(self, argv):
         if argv[0] == "powershell":
+            self._ps_calls += 1
+            if self._ps_calls >= 2:
+                for pid in self._exit_pids:
+                    self.cim_live.pop(pid, None)
+                    self.wmic_live.pop(pid, None)
             rows = [dict(r) for r in self.cim_live.values()]
             return SimpleNamespace(returncode=0,
                                    stdout=json.dumps(rows))
@@ -553,6 +565,37 @@ def _supervise_with_token(mod, tmp_path, spawn, run, token, **kw):
         journal_dir=tmp_path, proc_run=run, **kw)
 
 
+class _PhantomExitingRun:
+    """FakeRun whose phantom pid exits after the first powershell
+    enumeration — the real execv handover: the old pid is gone by
+    the time the start re-enumerates (round 8: persistence is
+    what distinguishes the phantom from a genuine second
+    supervisor, so the fake must model the exit)."""
+
+    def __init__(self, rows, *, phantom_pid):
+        self.live = {r["ProcessId"]: dict(r) for r in rows}
+        self.taskkills: list[int] = []
+        self._phantom_pid = phantom_pid
+        self._calls = 0
+
+    def __call__(self, argv):
+        if argv[0] == "powershell":
+            self._calls += 1
+            if self._calls >= 2:
+                self.live.pop(self._phantom_pid, None)
+            rows = [dict(r) for r in self.live.values()]
+            return SimpleNamespace(returncode=0,
+                                   stdout=json.dumps(rows))
+        if argv[0] == "taskkill":
+            pid = int(argv[2])
+            self.taskkills.append(pid)
+            self.live.pop(pid, None)
+            return SimpleNamespace(returncode=0, stdout="")
+        if argv[0] == "wmic":
+            return SimpleNamespace(returncode=1, stdout="")
+        return SimpleNamespace(returncode=0, stdout="")
+
+
 def test_handover_phantom_with_own_token_does_not_block_start(
         tmp_path):
     """[FF] THE PHANTOM SHAPE: a supervisor-shaped row 2s old,
@@ -561,13 +604,17 @@ def test_handover_phantom_with_own_token_does_not_block_start(
     different pids), must never count as "another supervisor":
     the start spawns, the phantom is never killed, never yielded
     to. On the base the phantom is older than self by 2s, so the
-    60s window yields (exit 2) and no engine ever runs."""
+    60s window yields (exit 2) and no engine ever runs. Round 8:
+    the fake models the real phantom — it EXITS before the
+    confirmation re-enumeration (a fake that keeps it forever
+    models a second supervisor, not a phantom, and persistence
+    is exactly what distinguishes the two)."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK),
             _cim_row(4596, _wmi_ts(now - timedelta(seconds=2)),
                      _SUP_CMD_TOK)]
-    fake = FakeRun(rows)
+    fake = _PhantomExitingRun(rows, phantom_pid=4596)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_token(mod, tmp_path, spawn, fake, _TOKEN,
                                max_attempts=1)
@@ -589,7 +636,10 @@ def test_partial_table_missing_stale_supervisor_still_converges(
     the stale supervisor is taken over, its engine cleared, the
     engine spawns — the phantom is ignored (own token). On the
     base the enumeration is CIM-only, so the stale supervisor is
-    invisible and the start yields to the phantom (exit 2)."""
+    invisible and the start yields to the phantom (exit 2).
+    Round 8: the phantom EXITS after the first enumeration (the
+    real handover phantom is gone within seconds) — a fake that
+    keeps it forever models a second supervisor, not a phantom."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     old = now - timedelta(hours=8)
@@ -598,7 +648,7 @@ def test_partial_table_missing_stale_supervisor_still_converges(
                     _SUP_CMD_TOK)]
     wmic = cim + [_cim_row(3624, _wmi_ts(old), _SUP_CMD),
                   _cim_row(1111, _wmi_ts(old), _CHILD_CMD)]
-    run = _CimWmicRun(cim, wmic)
+    run = _CimWmicRun(cim, wmic, exit_pids={4596})
     spawn = _FakeSpawn([1])
     alerts: list = []
     rc = _supervise_with_token(mod, tmp_path, spawn, run, _TOKEN,
