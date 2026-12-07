@@ -12,7 +12,9 @@ Startup therefore claims sole ownership: enumerate the engine
 processes on this box and terminate the OLDER ones, so the newest
 code is the one poller.  Windows-only (the engine runs on a Windows
 EC2); stdlib only — PowerShell ``Get-CimInstance Win32_Process``
-first, ``wmic`` as fallback, ``taskkill`` for the kill.  No new
+and ``wmic`` MERGED (a successful CIM call can still return a
+PARTIAL table — the 19:39 UTC incident — so a row either source
+sees is in the table), ``taskkill`` for the kill.  No new
 dependency, no new service.
 
 The claim runs in BOTH directions.  A starter that finds a NEWER
@@ -331,6 +333,33 @@ def _default_run(argv: list[str]):
                           timeout=30, check=False)
 
 
+def _merge_engine_processes(primary, secondary):
+    """Union of two process tables by pid: primary wins on
+    conflicts; a row only in secondary still counts. A row a
+    source MISSES is not a row that does not exist — the 19:39
+    UTC incident's CIM table missed an 8h-old supervisor wmic
+    saw, so the union is the table every decision runs on (same
+    shape as the supervisor's _merge_proc_rows)."""
+    by_pid = {p.pid: p for p in primary}
+    for p in secondary:
+        if p.pid not in by_pid:
+            by_pid[p.pid] = p
+    return sorted(by_pid.values(), key=lambda p: p.pid)
+
+
+def _list_wmic_processes(run):
+    """wmic CSV rows only, or ([], reason). Best-effort: a dead
+    wmic is an empty table, never an exception."""
+    try:
+        res = run(_WMIC_LIST)
+        procs = _parse_wmic_csv(getattr(res, "stdout", "") or "")
+        if procs or getattr(res, "returncode", 1) == 0:
+            return procs, ""
+    except Exception as exc:  # noqa: BLE001 - report, never raise
+        return [], f"wmic enumeration failed: {exc}"
+    return [], "wmic enumeration returned nothing usable"
+
+
 def _list_python_processes(run=None) -> tuple[list[EngineProcess], str]:
     """All python.exe/pythonw.exe processes, or ([], reason).
 
@@ -338,27 +367,40 @@ def _list_python_processes(run=None) -> tuple[list[EngineProcess], str]:
     real decision logic runs against a canned process table on any
     host; a production call on a non-Windows host reports the
     check unavailable instead of pretending to enumerate.
+    PowerShell CIM JSON AND wmic CSV, merged: a successful CIM
+    call can still return a PARTIAL table (the 19:39 UTC incident
+    — returncode 0, stale supervisor missing), so wmic is
+    consulted every time, not only when CIM fails outright. Each
+    source is best-effort; a row either source sees is in the
+    table. A kill is verified gone only when NEITHER source shows
+    it (see terminate_processes) — a CIM-only absence is not
+    proof of death.
     """
     run = run or _default_run
     if os.name != "nt" and run is _default_run:
         return [], "sole-poller check is Windows-only (not Windows)"
+    rows: list[EngineProcess] = []
+    errors: list[str] = []
     try:
         res = run(_PS_LIST)
-        procs = _parse_cim_json(getattr(res, "stdout", "") or "")
-        if procs or getattr(res, "returncode", 1) == 0:
-            return procs, ""
+        cim = _parse_cim_json(getattr(res, "stdout", "") or "")
+        if cim or getattr(res, "returncode", 1) == 0:
+            rows = cim
+        else:
+            errors.append(
+                "powershell enumeration returned nothing usable")
     except Exception as exc:  # noqa: BLE001 - fall through to wmic
-        ps_err = f"powershell enumeration failed: {exc}"
-    else:
-        ps_err = "powershell enumeration returned nothing usable"
-    try:
-        res = run(_WMIC_LIST)
-        procs = _parse_wmic_csv(getattr(res, "stdout", "") or "")
-        if procs or getattr(res, "returncode", 1) == 0:
-            return procs, ""
-    except Exception as exc:  # noqa: BLE001 - report, never raise
-        return [], f"{ps_err}; wmic fallback failed: {exc}"
-    return [], f"{ps_err}; wmic fallback returned nothing usable"
+        errors.append(f"powershell enumeration failed: {exc}")
+    wmic_rows, wmic_err = _list_wmic_processes(run)
+    rows = _merge_engine_processes(rows, wmic_rows)
+    if rows:
+        return rows, ""
+    if wmic_err:
+        errors.append(wmic_err)
+    if errors:
+        return [], "; ".join(errors)
+    return [], ("powershell enumeration returned nothing usable; "
+                "wmic fallback returned nothing usable")
 
 
 def _read_supervisor_pid_file(heartbeat_dir) -> int | None:
@@ -634,6 +676,19 @@ def _claim_sole_poller(own_pid: int | None, *, poll_commands: bool,
         if heartbeat_dir is None:
             return False
         if _heartbeat_fresh(proc.pid):
+            return False
+        hb = heartbeats.get(proc.pid)
+        if hb is not None and hb.get("polls") == 0:
+            # Never polled: its heartbeat was written at poller
+            # start and no poll has succeeded since — it is still
+            # starting up (its startup claim is running, or its
+            # first poll has not landed), so it cannot be
+            # "holding the poll but never answering".  Process age
+            # cannot decide this: warmup (minutes) exhausts the
+            # 120s grace before the engine ever polls (2026-12-06:
+            # the death at qm_d1).  A heartbeat with no "polls"
+            # key (None) is not a 0 — it falls through to the age
+            # rules below.
             return False
         age = _proc_age_s(proc)
         if age is not None and age <= TAKEOVER_GRACE_S:

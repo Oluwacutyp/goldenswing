@@ -25541,7 +25541,7 @@ class MT5Runner:
         except Exception:  # noqa: BLE001 - alert is best-effort
             _log.debug("takeover alert send failed", exc_info=True)
 
-    def _peek_stale_update(self) -> float | None:
+    def _peek_stale_update(self, holder_started_at=None) -> float | None:
         """Oldest unanswered update's age in seconds, or None.
 
         One getUpdates peek WITHOUT advancing the offset: the
@@ -25550,7 +25550,13 @@ class MT5Runner:
         holder left a command sitting unanswered through 2+ of
         its poll cycles — it polls but never answers.  A fresh
         update proves nothing (the holder takes it on its next
-        poll).  Never raises; None when the peek cannot run or
+        poll).  ``holder_started_at`` (epoch seconds, when known)
+        bounds the evidence: only updates that arrived AFTER the
+        holder started count — an older update is pre-ownership
+        backlog the holder drains on its first poll, not proof it
+        ignores commands (2026-12-06: the peek killed a brand-new
+        engine at qm_d1 on backlog it had not had a chance to
+        drain).  Never raises; None when the peek cannot run or
         nothing dated is sitting.
         """
         try:
@@ -25577,8 +25583,12 @@ class MT5Runner:
                 ts = float(date) if date is not None else None
             except (TypeError, ValueError):
                 ts = None
-            if ts is not None:
-                ages.append(now - ts)
+            if ts is None:
+                continue
+            if (holder_started_at is not None
+                    and ts <= holder_started_at):
+                continue
+            ages.append(now - ts)
         if not ages:
             return None
         oldest = max(ages)
@@ -25626,24 +25636,88 @@ class MT5Runner:
             # The holder claims to poll: prove it consumes.  A
             # stale update sitting unanswered means it polls but
             # never answers — terminate it and take the poll.
-            stale = self._peek_stale_update()
+            # The peek is NOT evidence against a holder that
+            # proves it answers: a fresh poll heartbeat means the
+            # holder polls, and a stale-looking update during its
+            # claim/drain window is the peek's own frozen offset,
+            # not deafness (2026-12-06: the peek killed a
+            # brand-new engine at qm_d1 despite its fresh
+            # heartbeat).  Only holders with NO fresh heartbeat
+            # are peek-kill candidates; the peek counts only
+            # updates that arrived after the oldest candidate
+            # started (pre-ownership backlog is drained, not
+            # ignored).  A holder with no consumer entry has no
+            # freshness evidence and stays a candidate, as today.
+            holders = list(getattr(self, "_tg_yielded_to", []) or [])
+            by_pid = {c["pid"]: c
+                      for c in outcome.get("consumers") or []
+                      if isinstance(c, dict)}
+            fresh = [pid for pid in holders
+                     if (by_pid.get(pid) or {}).get("answering")]
+            candidates = [pid for pid in holders
+                          if pid not in fresh]
+            if not candidates:
+                try:
+                    self.journal.log_note(
+                        "mt5: standby re-check: holder(s) "
+                        f"{sorted(fresh)} prove they answer "
+                        "(fresh poll heartbeat) — a stale-looking "
+                        "update is the frozen-offset peek, not "
+                        "deafness; still yielded")
+                except Exception:  # noqa: BLE001 - journal best-effort
+                    _log.debug("standby re-check note failed",
+                               exc_info=True)
+                return
+            started_ts = None
+            for pid in candidates:
+                started = (by_pid.get(pid) or {}).get("started")
+                if started is None:
+                    continue
+                try:
+                    ts = started.timestamp()
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                started_ts = ts if started_ts is None \
+                    else min(started_ts, ts)
+            stale = self._peek_stale_update(
+                holder_started_at=started_ts)
             if stale is None:
                 return
-            holders = list(getattr(self, "_tg_yielded_to", []) or [])
             try:
                 from .sole_poller import terminate_processes
-                killed, _still = terminate_processes(holders)
+                killed, _still = terminate_processes(candidates)
             except Exception:  # noqa: BLE001 - holder stays, retry
                 killed = []
             if killed:
-                self._resume_after_takeover(killed, holders,
-                                            stale_age_s=stale)
+                if fresh:
+                    # The deaf holders are gone, but a holder
+                    # that proves it answers still owns the poll:
+                    # stay yielded to it instead of resuming into
+                    # a poll race alongside it.
+                    self._tg_yielded_to = sorted(fresh)
+                    try:
+                        self.journal.log_note(
+                            "mt5: standby re-check: terminated "
+                            f"deaf holder(s) {sorted(killed)}; "
+                            "still yielded to "
+                            f"{sorted(fresh)} (fresh poll "
+                            "heartbeat)")
+                    except Exception:  # noqa: BLE001 - journal
+                        _log.debug("standby re-check note failed",
+                                   exc_info=True)
+                    print(f"MT5 startup: standby re-check: "
+                          f"terminated deaf holder(s) "
+                          f"{sorted(killed)}; still yielded to "
+                          f"{sorted(fresh)}", flush=True)
+                else:
+                    self._resume_after_takeover(killed, holders,
+                                                stale_age_s=stale)
             else:
                 try:
                     self.journal.log_note(
                         "mt5: standby re-check: a command sat "
                         f"unanswered for {stale:.0f}s but holder "
-                        f"{holders} could not be terminated — "
+                        f"{candidates} could not be terminated — "
                         "still yielded")
                 except Exception:  # noqa: BLE001 - journal best-effort
                     _log.debug("standby re-check note failed",

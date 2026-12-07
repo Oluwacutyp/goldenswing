@@ -377,19 +377,75 @@ def _describe_returncode(rc) -> str:
     return f"exit {rc}"
 
 
-def _read_heartbeat_phase(journal_dir: Path) -> str | None:
-    """The phase the child died in, from mt5_HEARTBEAT
-    (best-effort — a missing/torn heartbeat is no phase)."""
+def _read_process_heartbeat(journal_dir: Path) -> dict | None:
+    """mt5_HEARTBEAT as a dict (pid, run_id, code, phase, ...),
+    or None when missing/torn. Best-effort, never raises."""
     try:
         data = json.loads(
-            (journal_dir / "mt5_HEARTBEAT").read_text(
+            (Path(journal_dir) / "mt5_HEARTBEAT").read_text(
                 encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_heartbeat_phase(journal_dir: Path) -> str | None:
+    """The phase the child died in, from mt5_HEARTBEAT
+    (best-effort — a missing/torn heartbeat is no phase)."""
+    data = _read_process_heartbeat(journal_dir)
     if isinstance(data, dict):
         phase = data.get("phase")
         return str(phase) if phase else None
     return None
+
+
+def _read_poll_heartbeat_files(journal_dir: Path) -> list[dict]:
+    """Every mt5_poll_<pid>.json in the journal dir, parsed
+    best-effort: {pid, code, started_at, last_poll_at,
+    last_poll_age_s, polls} — who holds the poll, and how
+    recently each holder proved it answers. A torn file reads as
+    missing. Sorted by pid. Never raises."""
+    try:
+        paths = sorted(Path(journal_dir).glob("mt5_poll_*.json"))
+    except OSError:
+        return []
+    now = time.time()
+    holders: list[dict] = []
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        try:
+            pid = int(data.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not pid:
+            continue
+        last_poll_at = data.get("last_poll_at")
+        age = None
+        if isinstance(last_poll_at, (int, float)):
+            age = now - float(last_poll_at)
+        elif isinstance(last_poll_at, str):
+            try:
+                parsed = datetime.fromisoformat(last_poll_at)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                age = now - parsed.timestamp()
+        holders.append({
+            "pid": pid,
+            "code": str(data.get("code") or "unknown"),
+            "started_at": data.get("started_at"),
+            "last_poll_at": last_poll_at,
+            "last_poll_age_s": (round(age, 1)
+                                if age is not None else None),
+            "polls": data.get("polls")})
+    return sorted(holders, key=lambda h: h["pid"])
 
 
 def _read_fresh_marker(journal_dir: Path, name: str,
@@ -805,12 +861,18 @@ def _append_journal_record(journal_file: Path, record: dict) -> None:
 
 def _snapshot_process_table(journal_dir: Path, journal_file: Path,
                             *, run, attempt: int | None = None,
-                            death: str | None = None
+                            death: str | None = None,
+                            child_pid: int | None = None
                             ) -> list[_ProcRow]:
     """Snapshot the run_mt5.py process table into the supervisor
     log + journal. Best-effort, never raises: an unreadable table
     is one log line, never a broken restart. Returns the rows (the
-    test seam — production ignores them)."""
+    test seam — production ignores them). The snapshot also names
+    WHO HOLDS THE POLL (the poll heartbeat files), the dead
+    child's last process heartbeat (phase / run id) and the dead
+    child's own poll heartbeat — so an exit 1 with no traceback
+    names its killer instead of staying a mystery (2026-12-06:
+    the death at qm_d1)."""
     rows, err = _list_python_processes(run)
     if err:
         _append_supervisor_log(
@@ -833,6 +895,42 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
         _append_supervisor_log(
             journal_dir,
             f"  snapshot: {kind} {_fmt_proc_row(row)}")
+    holders = _read_poll_heartbeat_files(journal_dir)
+    if holders:
+        for h in holders:
+            age = h["last_poll_age_s"]
+            age_txt = (f"last poll {age:.0f}s ago"
+                       if age is not None else "last poll unknown")
+            _append_supervisor_log(
+                journal_dir,
+                f"  snapshot: poll held by pid {h['pid']} "
+                f"(code {h['code']}, {age_txt}, "
+                f"{h['polls']} polls)")
+    else:
+        _append_supervisor_log(
+            journal_dir,
+            "  snapshot: no poll heartbeat files "
+            "(nobody holds the poll)")
+    child_hb = _read_process_heartbeat(journal_dir)
+    if child_hb is not None:
+        _append_supervisor_log(
+            journal_dir,
+            f"  snapshot: child last heartbeat: phase "
+            f"{child_hb.get('phase')}, run "
+            f"{child_hb.get('run_id')}, pid "
+            f"{child_hb.get('pid')}, last beat "
+            f"{child_hb.get('last_beat_iso')}")
+    child_poll = None
+    if child_pid is not None:
+        child_poll = next(
+            (h for h in holders if h["pid"] == child_pid), None)
+    if child_poll is not None:
+        _append_supervisor_log(
+            journal_dir,
+            f"  snapshot: child poll heartbeat: pid "
+            f"{child_poll['pid']} (code {child_poll['code']}, "
+            f"last poll {child_poll['last_poll_age_s']}s ago, "
+            f"{child_poll['polls']} polls)")
     _append_journal_record(journal_file, {
         "type": "supervisor_death_snapshot",
         "attempt": attempt,
@@ -841,7 +939,10 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
             {"pid": r.pid, "cmdline": r.command_line,
              "started": (r.created.isoformat()
                          if r.created is not None else None)}
-            for r in sorted(field, key=lambda r: r.pid)]})
+            for r in sorted(field, key=lambda r: r.pid)],
+        "poll_holders": holders,
+        "child_heartbeat": child_hb,
+        "child_poll_heartbeat": child_poll})
     return field
 
 
@@ -1317,7 +1418,19 @@ def _startup_field_check(journal_dir: Path, journal_file: Path,
         own_token=own_token, sleep_fn=sleep_fn)
     if exit_code is not None:
         return exit_code
-    _clear_stale_engines(rows, run, journal_dir, journal_file,
+    # Fresh table for the clear: the takeover loop re-enumerated
+    # after each kill, and an engine the FIRST table missed — or
+    # one respawned while the takeover ran — is not in `rows`.
+    # Clearing from the pre-takeover snapshot lets it survive the
+    # whole startup, and its startup claim then kills the new
+    # engine as an "older poller" (2026-12-06: the death at
+    # qm_d1).  An unreadable fresh table falls back to the startup
+    # table rather than clearing nothing at all.
+    fresh_rows, fresh_err, _fresh_found = _enumerate_with_self(
+        run, own_pid, sleep_fn=sleep_fn)
+    if fresh_err and not fresh_rows:
+        fresh_rows = rows
+    _clear_stale_engines(fresh_rows, run, journal_dir, journal_file,
                          own_pid, own_token=own_token)
     # Second check after the clear: a supervisor that started in
     # the check-then-spawn window is caught here, before the loop.
@@ -1438,10 +1551,14 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             # moment of death, log + journal — if the death
             # recurs, the killer is on the record (2026-12-06:
             # the stale-engine suspect is only proven live by
-            # this table, never by guessing).
+            # this table, never by guessing). The snapshot also
+            # names who holds the poll and the child's last
+            # heartbeat state, so an exit 1 with no traceback
+            # names its killer.
             _snapshot_process_table(
                 journal_dir, journal_file, run=proc_run,
-                attempt=attempt, death=named)
+                attempt=attempt, death=named,
+                child_pid=getattr(proc, "pid", None))
             stop_reason = _deliberate_stop_reason(journal_dir,
                                                   child_start)
             if stop_reason is not None:
