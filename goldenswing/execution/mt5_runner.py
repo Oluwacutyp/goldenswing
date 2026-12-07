@@ -6571,6 +6571,39 @@ class MT5Runner:
             if not ok:
                 raise RuntimeError(f"MT5 runner: executor connect failed: {msg}")
 
+            # The feed/executor are live from here: pin them on the
+            # runner now (not after the zones, as before) so a
+            # command the poller thread answers during the warm
+            # start sees the connected halves.
+            self.feed = feed
+            self.executor = executor
+            # Start the command poller BEFORE the warm start, not
+            # after the ping: its thread runs the startup claim
+            # (sole getUpdates owner — kills older duplicate
+            # engines), and the claim costs one CIM+wmic
+            # enumeration plus a re-enumeration per killed pid
+            # (20-120s on the box).  Starting it after the ping
+            # left the engine entering warmup qm_d1 with the field
+            # unclear and the stale engine's killer alive — the
+            # 2026-12-06 death (exit 1, phase startup, no
+            # traceback, at the first warmup evaluation).  The
+            # claim now runs DURING history/zones/playbook warming,
+            # and the warmup gate below waits for it to land.
+            # The post-ping call below stays as the safety net
+            # (no-op while this thread lives).
+            self._start_command_poller(stats)
+            # The watchdog thread starts here too, not after the
+            # ping: it is the only thing that can page a HUNG
+            # claim (the poller thread is stuck inside the claim
+            # and the pump does not exist yet), and the claim now
+            # runs during the warm start — a claim hung there used
+            # to page nobody until the ping, minutes later.  The
+            # warmup-step check is a no-op until a warmup step
+            # starts, and the process heartbeat it writes is the
+            # "startup"-phase proof of life.  The post-ping call
+            # below stays as the safety net.
+            self._start_watchdog_thread()
+
             # Warm start: full closed history per TF -> forward-only stack.
             # Feed health is reported on the FEED_ERROR channel (ERROR)
             # when poll_status says not-ok — a stale / disconnected
@@ -6637,8 +6670,9 @@ class MT5Runner:
             self._send_startup_progress(
                 "MT5 engine: zones built "
                 f"({len(self._structural_zones)} zones)")
-            self.feed = feed
-            self.executor = executor
+            # (self.feed / self.executor were pinned right after
+            # the executor connected, before the warm start, so
+            # the poller thread's claim already sees them.)
             # Deterministic lifecycle: REPLAY -> RECONCILING -> LIVE.
             # Replay re-reads committed frames with effects suppressed;
             # reconcile with no unresolved outbox flips to LIVE.  Failure
@@ -6777,6 +6811,16 @@ class MT5Runner:
             # a slow start used to look identical to a dead engine.
             self._send_startup_progress(
                 "MT5 engine: warmup evaluations starting…")
+            # Warmup gate (2026-12-06 death): warmup runs ONLY
+            # after the startup claim lands — the claim kills
+            # older duplicate engines, and entering qm_d1 with
+            # the field unclear is exactly how the engine died
+            # (exit 1, phase startup, no traceback, at the first
+            # warmup evaluation).  The claim started before the
+            # warm start, so this usually returns at once; a slow
+            # claim waits here (bounded — a timeout warns and
+            # proceeds, never hangs startup).
+            self._wait_for_startup_claim()
             self._warmup_step("qm_d1", self._run_qm_d1,
                               self._stack.frames.get("D1"), stats,
                               source="warmup_scan")
@@ -25378,6 +25422,38 @@ class MT5Runner:
         finally:
             self._tg_claim_lock.release()
 
+    def _wait_for_startup_claim(self, *, timeout_s: float = 120.0) -> bool:
+        """Wait for the startup claim to land before warmup.
+
+        The poller thread claims first (its job — it started
+        before the warm start); this waits for its done-event.
+        When the thread failed to start, claim synchronously on
+        the main thread instead (the pre-pump fallback shape,
+        moved before warmup): a previous run's done-event is
+        cleared first, so this run's gate is satisfied only by
+        this run's claim.  A claim that never lands is a WARNING,
+        never a hang: warmup proceeds after the bound, the claim
+        keeps running on the poller thread, and the claim watchdog
+        still pages at its own bound.  Returns True when the
+        claim landed, False on timeout.
+        """
+        poller = getattr(self, "_tg_poller_thread", None)
+        done = getattr(self, "_tg_claim_done", None)
+        if done is None:
+            return False
+        if poller is None or not poller.is_alive():
+            done.clear()
+            self._claim_once_guarded()
+            return done.is_set()
+        landed = done.wait(timeout=timeout_s)
+        if not landed:
+            self._send_startup_progress(
+                "MT5 startup: WARNING: sole-poller claim has not "
+                f"landed after {timeout_s:.0f}s — warmup proceeds "
+                "anyway; the claim keeps running on the poller "
+                "thread.")
+        return landed
+
     def _claim_getupdates_ownership(self) -> None:
         """Startup: exactly one engine polls the bot token.
 
@@ -25796,6 +25872,17 @@ class MT5Runner:
         # next starter's claim — leave it before the thread starts
         # claiming, so a starter that races this one still sees it.
         self._write_poll_heartbeat()
+        # A fresh claim per run: the runner is reused across
+        # in-process restarts and _tg_claim_done stays set from the
+        # previous run — without the reset the restarted run's
+        # claim is skipped (the guard returns at once) and the
+        # warmup gate below would pass on a stale claim.  Cleared
+        # only when a NEW thread actually starts: when the old
+        # thread is still alive this method returns early above
+        # and the old claim's done-event rightly stands.
+        _done = getattr(self, "_tg_claim_done", None)
+        if _done is not None:
+            _done.clear()
         try:
             thread = threading.Thread(
                 target=self._poll_loop, args=(stats,),
