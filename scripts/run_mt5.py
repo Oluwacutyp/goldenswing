@@ -1966,11 +1966,20 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
             remaining = list(last_still)
             break
         current = verify
-        remaining = [r.pid for r in current
-                     if (_is_engine_row(r) or _is_supervisor_row(r))
-                     and r.pid != own_pid
-                     and _row_script_path(r) == own_script]
-        if not remaining:
+        present = {r.pid for r in current
+                   if (_is_engine_row(r) or _is_supervisor_row(r))
+                   and r.pid != own_pid
+                   and _row_script_path(r) == own_script}
+        # LIVE TWIN is only a pid a kill was attempted on and
+        # refused (last_still) that is still present. A row the
+        # sweep SKIPPED — ancestor, younger start, age-unprovable
+        # — was never attempted and is never a twin, even though
+        # it is still present (2026-12-08 pid 6216: the ancestor
+        # was skipped, then bannered as a twin anyway). The loop
+        # still re-sweeps while anything is present, so a late
+        # arrival gets its own classification pass.
+        remaining = [p for p in last_still if p in present]
+        if not present:
             break
     if terminated_all or remaining or foreign_reasons:
         parts = []
