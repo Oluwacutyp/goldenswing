@@ -568,6 +568,30 @@ _WMIC_LIST = [
     "get", "ProcessId,CreationDate,CommandLine", "/FORMAT:CSV",
 ]
 _TASKKILL = ["taskkill", "/PID", "{pid}", "/F"]
+_TASKKILL_TREE = ["taskkill", "/PID", "{pid}", "/F", "/T"]
+# WMI terminate through PowerShell CIM: a different API path from
+# taskkill (the WMI provider, not the taskkill client). The exit
+# code IS the WMI ReturnValue (0 = terminated, 2 = access denied,
+# 3 = insufficient privilege); a pid already gone exits 0 — the
+# presence re-check after the call is the arbiter either way.
+_PS_TERMINATE = [
+    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+    ("$p = Get-CimInstance Win32_Process -Filter "
+     "\"ProcessId={pid}\"; if ($null -eq $p) { exit 0 }; "
+     "exit $p.Terminate().ReturnValue"),
+]
+
+# The kill escalation ladder, in order. taskkill /F is the
+# historical method; /T adds the process tree (a supervisor killed
+# without /T leaves its engine child behind); WMI terminate is
+# the last resort — a different API path for the refusal shape
+# taskkill cannot reach (2026-12-08: pid 5780 and pid 2268 both
+# refused taskkill /F three sweeps running).
+_KILL_METHODS = [
+    ("taskkill /F", _TASKKILL),
+    ("taskkill /F /T", _TASKKILL_TREE),
+    ("WMI terminate", _PS_TERMINATE),
+]
 
 
 @dataclass(frozen=True)
@@ -742,26 +766,46 @@ def _pid_still_present(pid, run) -> bool:
     return any(r.pid == pid for r in rows)
 
 
+def _terminate_pid_escalated(pid, run):
+    """Kill ONE pid through the escalation ladder, verifying by
+    re-enumeration after every method. Returns (dead, method,
+    tried): dead True when the pid is gone from the table, method
+    the label that killed it (None when it died without a method
+    taking it — already gone between enumeration and kill), tried
+    every method label attempted, in order. Never raises: a refused
+    method is a tried entry, never an exception — the ladder moves
+    on. A method that reports success while the pid survives the
+    table escalates too: a zero returncode is not proof of death,
+    only the table is."""
+    tried: list[str] = []
+    for label, template in _KILL_METHODS:
+        tried.append(label)
+        try:
+            res = run([a.replace("{pid}", str(pid))
+                       for a in template])
+            ok = getattr(res, "returncode", 1) == 0
+        except Exception:  # noqa: BLE001 - kill refused = try next
+            ok = False
+        if not _pid_still_present(pid, run):
+            return True, (label if ok else None), tried
+    return False, None, tried
+
+
 def _terminate_pids(pids, run) -> tuple[list[int], list[int]]:
     """taskkill each pid, verified gone by re-enumeration.
     Returns (killed, still_present). Never raises: a refused kill
-    is a still-present entry, never an exception."""
+    is a still-present entry, never an exception. Each pid is
+    killed through the escalation ladder (taskkill /F, then
+    taskkill /F /T, then WMI terminate) — see
+    _terminate_pid_escalated."""
     killed: list[int] = []
     still: list[int] = []
     for pid in sorted(int(p) for p in pids):
-        try:
-            res = run([a.replace("{pid}", str(pid))
-                       for a in _TASKKILL])
-            ok = getattr(res, "returncode", 1) == 0
-        except Exception:  # noqa: BLE001 - kill refused = still
-            ok = False
-        if not ok:
-            still.append(pid)
-            continue
-        if _pid_still_present(pid, run):
-            still.append(pid)
-        else:
+        dead, _, _ = _terminate_pid_escalated(pid, run)
+        if dead:
             killed.append(pid)
+        else:
+            still.append(pid)
     return killed, still
 
 
@@ -1070,7 +1114,12 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     own row is partial by construction — it is re-enumerated
     until the row appears (bounded); if it never appears the
     check says so LOUD and still decides on the merged table
-    (the clear loop re-enumerates as it works)."""
+    (the clear loop re-enumerates as it works). Each pid is killed
+    through the escalation ladder (taskkill /F, taskkill /F /T, WMI
+    terminate), verified by re-enumeration after each method; a pid
+    no method kills is a LIVE TWIN, named with every method that
+    refused it — the kill method (or the refusal list) is journaled
+    per pid."""
     own_pid = os.getpid()
     rows, err, self_found = _enumerate_with_self(
         run, own_pid, sleep_fn=sleep_fn)
@@ -1106,38 +1155,54 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
             engs = [r for r in ordered if _is_engine_row(r)]
             killed: list[int] = []
             still: list[int] = []
+            kill_methods: dict[str, str] = {}
+            refused_methods: dict[str, list[str]] = {}
             for group in (sups, engs):
                 if not group:
                     continue
-                k, s = _terminate_pids([r.pid for r in group], run)
-                killed += k
-                still += s
+                for row in group:
+                    dead, method, tried = _terminate_pid_escalated(
+                        row.pid, run)
+                    if dead:
+                        killed.append(row.pid)
+                        if method is not None:
+                            kill_methods[str(row.pid)] = method
+                    else:
+                        still.append(row.pid)
+                        refused_methods[str(row.pid)] = list(tried)
             by_pid = {r.pid: r for r in ordered}
             for pid in killed:
                 row = by_pid[pid]
                 kind = ("supervisor" if _is_supervisor_row(row)
                         else "engine")
+                via = kill_methods.get(str(pid))
+                via_txt = f" via {via}" if via else ""
                 _append_supervisor_log(
                     journal_dir,
                     f"startup clear: terminated other {kind} "
-                    f"{_fmt_proc_row(row)}")
+                    f"{_fmt_proc_row(row)}{via_txt}")
                 print(f"MT5 supervisor: cleared other {kind} "
-                      f"{_fmt_proc_row(row)}", flush=True)
+                      f"{_fmt_proc_row(row)}{via_txt}", flush=True)
             for pid in still:
                 row = by_pid[pid]
+                tried_txt = ", ".join(
+                    refused_methods.get(str(pid), []))
                 _append_supervisor_log(
                     journal_dir,
                     f"startup clear: other "
                     f"{_fmt_proc_row(row)} could not be "
-                    f"terminated — still present")
+                    f"terminated — still present after {tried_txt}")
                 print(f"MT5 supervisor: WARNING: other "
                       f"{_fmt_proc_row(row)} could not be "
-                      f"terminated — still present", flush=True)
+                      f"terminated — still present after {tried_txt}",
+                      flush=True)
             _append_journal_record(journal_file, {
                 "type": "supervisor_startup_clear",
                 "sweep": sweep,
                 "terminated": list(killed),
                 "still_present": list(still),
+                "kill_methods": kill_methods,
+                "refused_methods": refused_methods,
                 "processes": [
                     {"pid": r.pid, "cmdline": r.command_line,
                      "started": (r.created.isoformat()
@@ -1165,10 +1230,22 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                 "run_mt5.py process(es): " + ", ".join(
                     f"pid {p}" for p in sorted(set(terminated_all))))
         if remaining:
+            # LOUD, not a quiet WARNING: a pid no method could kill
+            # is a LIVE TWIN running beside this one (2026-12-08:
+            # pid 5780 and pid 2268 both survived the clear). The
+            # spawn still proceeds — started-one never blocks on a
+            # survivor — but the twin is named here, in the journal,
+            # and in the alert, with every method that refused it.
             parts.append(
-                "pid(s) " + ", ".join(str(p) for p in sorted(remaining))
-                + " still present after the startup clear (kill "
-                "refused) — spawned anyway")
+                "⚠️ LIVE TWIN REMAINS — pid(s) "
+                + ", ".join(str(p) for p in sorted(remaining))
+                + " still present after the startup clear: kill "
+                "refused by every method (taskkill /F, taskkill "
+                "/F /T, WMI terminate) — a live twin supervisor/"
+                "engine is still running beside this one — spawned "
+                "anyway. Possible cause: the other process runs "
+                "elevated or in another session — start this one "
+                "the same way.")
         text = "MT5 supervisor: startup clear — " + "; ".join(parts)
         print(text, flush=True)
         _append_supervisor_log(journal_dir, text)

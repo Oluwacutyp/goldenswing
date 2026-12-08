@@ -605,7 +605,11 @@ def test_kill_verification_cross_checks_wmic(tmp_path):
     (WMI lag / a partial CIM table) -> still_present, never a
     false 'killed'. (Moved from test_gs_supervisor_takeover.py,
     deleted with the takeover machinery — the primitive
-    survives.)"""
+    survives.) 2026-12-08 escalation update: the unverified kill
+    now escalates to taskkill /F /T (and then WMI) before the
+    verdict, so taskkills is [4444, 4444] — the VERDICT is
+    unchanged (still_present, never a false killed); only the
+    attempt list grows, which is the escalation working."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     cim = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD),
@@ -616,7 +620,7 @@ def test_kill_verification_cross_checks_wmic(tmp_path):
     killed, still = mod._terminate_pids([4444], run)
     assert killed == []
     assert still == [4444]
-    assert run.taskkills == [4444]
+    assert run.taskkills == [4444, 4444]
 
 
 # ------------------------------------------------------- fail-safe
