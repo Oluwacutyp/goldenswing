@@ -21,6 +21,21 @@ for a younger row — it kills it, as before.
 Failing-first: tests 1 and 3 FAIL on base 6f308d9 and pass after.
 Tests 2, 4, 5 are PINs: stale older still killed, older still kills
 younger, foreign fresh older neither killed nor stood down for.
+
+RESOLUTION REFINEMENT (2026-12-08, pid 5960): the stand-down above
+is not enough. The owner ran the new code with ONLY the python
+command — no pull, no Activate — and a competing start (pid 5960,
+same parent 6492) still appeared seconds before his start, so his
+start stood down. The pull/Activate were never the trigger. The
+defect is the wait itself: the younger waits 60s, the older is still
+in its slow clear (not dead, not spawned), so the younger exits —
+and the older then dies without spawning, so NOBODY runs an engine.
+The younger must wait for a RESOLUTION (the older spawns an engine,
+or dies) and take over if the older is still stuck with no engine
+when the bound expires. Test 1 below is updated to that contract:
+a fresh older that never spawns is taken over, not stood down for.
+The true stand-down is now only when the older actually starts the
+engine (see test_gs_clear_standdown_resolve.py).
 """
 from tests.test_gs_clear_fallback_now import _taskkilled
 from tests.test_gs_clear_phantom import _foreign_supervisor_row
@@ -42,26 +57,33 @@ _YOUNGER = "20261206030100.000000+000"
 _FRESH_OLDER = "20261206030030.000000+000"
 
 
-def test_younger_stands_down_for_fresh_older(tmp_path):
-    """A start that arrives while an OLDER supervisor is still FRESH
-    (30s old) stands down: it kills nothing, spawns nothing, and
-    exits cleanly with a printed reason. Base: the younger kills the
-    older (age rule) and spawns — his window dies. Fixed: the older
-    start survives, this one stands down."""
+def test_younger_proceeds_when_fresh_older_never_spawns(tmp_path):
+    """RESOLUTION (2026-12-08, pid 5960): a fresh older start that
+    NEVER spawns an engine is taken over, not stood down for. The
+    old 60s wait exited while the older was still in its slow clear;
+    the older then died without spawning and nobody ran an engine.
+    Now the younger waits for a resolution (spawn or death) and, the
+    bound expired with the older still stuck and no engine, takes
+    over: it kills the stale older and spawns. Base (05da148): the
+    younger stands down (rc 0, no spawn) — FAILS. Fixed: it spawns.
+    The true stand-down (older actually starts the engine) is in
+    test_gs_clear_standdown_resolve.py."""
     mod = _load_run_mt5()
     run = _ReasonRun(_rows_for_self(
         extra=[_supervisor_row(4444, _FRESH_OLDER)],
         self_created=_YOUNGER))
     spawn = _FakeSpawn([1])
-    rc = _supervise_with_run(mod, tmp_path, spawn, run, max_attempts=1)
-    assert 4444 not in _taskkilled(run), (
-        "the younger start killed a fresh older start")
-    assert 4444 in run.live, "the fresh older start must survive"
-    assert len(spawn.calls) == 0, (
-        "a stood-down start must not spawn an engine")
-    assert rc == 0, "a stand-down is a clean exit, not a failure"
-    assert "standing down" in _supervisor_log(tmp_path), (
-        "the stand-down must say so on the console and in the log")
+    _supervise_with_run(mod, tmp_path, spawn, run, max_attempts=1)
+    assert 4444 in _taskkilled(run), (
+        "a fresh older start that never spawns must be cleared once "
+        "the resolve bound expires — the younger takes over")
+    assert 4444 not in run.live, "the stuck older start must be gone"
+    assert len(spawn.calls) == 1, (
+        "the younger must spawn once it takes over")
+    assert "standing down" not in _supervisor_log(tmp_path), (
+        "a stuck older start is not stood down for — it is taken over")
+    assert "taking over" in _supervisor_log(tmp_path), (
+        "the takeover must say so on the console and in the log")
 
 
 def test_younger_takes_over_when_fresh_older_dies_during_wait(tmp_path):

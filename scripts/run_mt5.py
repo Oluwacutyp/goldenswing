@@ -72,11 +72,18 @@ _SUPERVISOR_DATED_SELF_ATTEMPTS = 10
 # stale twin — the younger start stands down for it (2026-12-08
 # pid 5700) instead of killing it.
 _SUPERVISOR_FRESH_SECONDS = 60.0
-# Stand-down wait: how long the younger start waits for the fresh
-# older supervisor to die before giving up and exiting, polling
-# this often.
-_SUPERVISOR_STANDDOWN_WAIT_SECONDS = 60.0
+# Stand-down resolve: how long the younger start waits for the fresh
+# older supervisor to RESOLVE — spawn an engine or die — polling
+# this often, before taking over. The old 60s wait exited while the
+# older was still in its slow clear (2026-12-08 pid 5960): the older
+# then died without spawning and nobody ran an engine. The younger
+# now waits for a resolution, and takes over if the older is still
+# stuck with no engine when the bound expires.
+_SUPERVISOR_STANDDOWN_RESOLVE_SECONDS = 180.0
 _SUPERVISOR_STANDDOWN_POLL_SECONDS = 5.0
+# Console progress: the wait prints a line this often so the console
+# never looks dead while the younger stands by.
+_SUPERVISOR_STANDDOWN_PROGRESS_SECONDS = 30.0
 # Clear bound: the startup clear sweeps this many times
 # (enumerate -> terminate -> re-enumerate); a kill that refuses
 # is re-attempted on the next sweep, and a row that appears late
@@ -1623,7 +1630,12 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     (2026-12-08 pid 5700): a supervisor row that started within
     _SUPERVISOR_FRESH_SECONDS is a start still in progress, so the
     younger start stands down — it waits (bounded) for the older to
-    die, and if it is still there, exits cleanly without spawning.
+    RESOLVE: if the older spawns an engine, this start exits cleanly
+    without spawning; if the older dies, this start takes over; if
+    the older is still stuck with no engine when the bound expires,
+    this start takes over too (2026-12-08 pid 5960: the old wait
+    exited while the older was still in its slow clear, the older
+    then died without spawning, and nobody ran an engine).
     Only a STALE older supervisor is a kill target. Returns True
     when this start stood down, False otherwise."""
     if sleep_fn is None:
@@ -1691,16 +1703,19 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                  f"{script if script is not None else 'unresolvable'}")
         print(sight, flush=True)
         _append_supervisor_log(journal_dir, sight)
-    # STAND DOWN (2026-12-08, pid 5700): a start that arrives while
-    # an OLDER supervisor is still FRESH (started within
-    # _SUPERVISOR_FRESH_SECONDS) does not kill it — it stands down.
-    # The older start is the one he started; the task's later start
-    # must not kill it. Only a STALE older supervisor is a kill
-    # target. The younger waits (bounded) for the older to die; if
-    # it is still there, this start exits cleanly (code 0) without
-    # spawning. If the older dies during the wait, this start
-    # proceeds as the winner. A different-copy row never triggers a
-    # stand-down, and age must be provable (no fallback-now).
+    # STAND DOWN (2026-12-08, pid 5700; resolution 2026-12-08,
+    # pid 5960): a start that arrives while an OLDER supervisor is
+    # still FRESH (started within _SUPERVISOR_FRESH_SECONDS) does not
+    # kill it — it stands down. The older start is the one he
+    # started; the task's later start must not kill it. Only a STALE
+    # older supervisor is a kill target. The younger waits (bounded)
+    # for the older to RESOLVE — spawn an engine, or die. The old
+    # wait exited while the older was still in its slow clear and the
+    # older then died without spawning, so nobody ran an engine; the
+    # younger now takes over if the older is still stuck with no
+    # engine when the bound expires. A different-copy row never
+    # triggers a stand-down, and age must be provable (no
+    # fallback-now).
     def _fresh_older_supervisors(table):
         out = []
         for r in table:
@@ -1720,31 +1735,79 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     if age_provable:
         fresh_older = _fresh_older_supervisors(rows)
         if fresh_older:
-            stood_down = True
-            polls = int(_SUPERVISOR_STANDDOWN_WAIT_SECONDS
+            older_pids = {r.pid for r in fresh_older}
+            names = ", ".join(
+                f"pid {r.pid} (started "
+                f"{_fmt_row_started(r.created)})"
+                for r in sorted(fresh_older, key=lambda r: r.pid))
+            wait_note = (f"MT5 supervisor: waiting for supervisor "
+                         f"{names} to start the engine (up to "
+                         f"{int(_SUPERVISOR_STANDDOWN_RESOLVE_SECONDS)}s) "
+                         f"— standing by, not spawning")
+            print(wait_note, flush=True)
+            _append_supervisor_log(journal_dir, wait_note)
+            polls = int(_SUPERVISOR_STANDDOWN_RESOLVE_SECONDS
                         // _SUPERVISOR_STANDDOWN_POLL_SECONDS)
-            for _ in range(polls):
+            progress_every = max(
+                1,
+                int(_SUPERVISOR_STANDDOWN_PROGRESS_SECONDS
+                    // _SUPERVISOR_STANDDOWN_POLL_SECONDS))
+            resolved = None  # "spawned" | "died" | None (stuck)
+            spawned: list[_ProcRow] = []
+            verify_rows = rows
+            for poll in range(polls):
                 sleep_fn(_SUPERVISOR_STANDDOWN_POLL_SECONDS)
                 verify_rows, _, _ = _enumerate_with_self(
                     run, own_pid, sleep_fn=sleep_fn, attempts=1)
                 if not _fresh_older_supervisors(verify_rows):
-                    stood_down = False
+                    resolved = "died"
                     rows = verify_rows
                     break
-            if stood_down:
-                names = ", ".join(
-                    f"pid {r.pid} (started "
-                    f"{_fmt_row_started(r.created)})"
-                    for r in sorted(fresh_older, key=lambda r: r.pid))
+                # The older spawned an engine: an engine row whose
+                # parent is one of the fresh older supervisors.
+                # This start has not spawned yet, so any engine
+                # child of the older is the older's — the engine is
+                # up, stand down.
+                spawned = [r for r in verify_rows
+                           if _is_engine_row(r)
+                           and r.parent_pid in older_pids]
+                if spawned:
+                    resolved = "spawned"
+                    rows = verify_rows
+                    break
+                elapsed = (poll + 1) * _SUPERVISOR_STANDDOWN_POLL_SECONDS
+                if (poll + 1) % progress_every == 0:
+                    prog = (f"MT5 supervisor: still waiting for "
+                            f"supervisor {names} to start the engine "
+                            f"({int(elapsed)}s elapsed)")
+                    print(prog, flush=True)
+                    _append_supervisor_log(journal_dir, prog)
+            if resolved == "spawned":
                 note = (f"MT5 supervisor: standing down — "
-                        f"supervisor {names} is already starting; "
+                        f"supervisor {names} started the engine; "
                         f"this start exits without spawning")
                 print(note, flush=True)
                 _append_supervisor_log(journal_dir, note)
                 _append_journal_record(journal_file, {
                     "type": "supervisor_standdown",
-                    "fresh_older": [r.pid for r in fresh_older]})
+                    "fresh_older": [r.pid for r in fresh_older],
+                    "spawned_engine": [r.pid for r in spawned]})
                 return True
+            if resolved is None:
+                # Bound expired: the older is still starting with
+                # no engine. Take over — it is stale by now, and
+                # the sweep below clears it. Never exit to zero.
+                note = (f"MT5 supervisor: supervisor {names} is "
+                        f"still starting after "
+                        f"{int(_SUPERVISOR_STANDDOWN_RESOLVE_SECONDS)}s "
+                        f"with no engine — taking over")
+                print(note, flush=True)
+                _append_supervisor_log(journal_dir, note)
+                _append_journal_record(journal_file, {
+                    "type": "supervisor_standdown_resolve",
+                    "fresh_older": [r.pid for r in fresh_older],
+                    "outcome": "took_over"})
+                rows = verify_rows
     terminated_all: list[int] = []
     remaining: list[int] = []
     last_still: list[int] = []
