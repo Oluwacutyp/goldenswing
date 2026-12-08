@@ -6199,13 +6199,22 @@ class MT5Runner:
             pass
         return block
 
-    def _journal_manifest(self) -> None:
+    def _journal_manifest(self, acct: dict | None = None) -> None:
         """FUNNEL §4.6 / directive §2: the runtime manifest,
         journaled once per run — commit, tree state, config
         fingerprint, the registry roster with each playbook's
         native clock + route, and the doctrine flags.  "Which
         build, which config" is never carried in anyone's head
-        again (the R4 provenance failure)."""
+        again (the R4 provenance failure).
+
+        ``acct`` is the account state already fetched at connect
+        time (run() line ~6646).  The manifest NEVER calls the
+        terminal for it again (2026-12-08: the redundant
+        feed.account_state() here stalled startup at "journaling
+        runtime manifest…" — a live terminal call after the
+        warm-start fetch, when the terminal is busiest).  When no
+        acct is supplied the old feed call is the fallback.
+        """
         dirty = None
         try:
             out = subprocess.run(
@@ -6226,16 +6235,22 @@ class MT5Runner:
         # it (feed/mt5.py account_state), but no run ever READ or
         # journaled it — the 1:2000 assumption is checked live
         # from here on.  None when the feed cannot report it.
+        # Prefer the connect-time acct (already in hand); the feed
+        # call is only a fallback, never a second terminal round
+        # trip during startup (2026-12-08 manifest stall).
         _lev = None
-        try:
-            _feed_state = self.feed.account_state() \
-                if getattr(self, "feed", None) is not None else None
-            if isinstance(_feed_state, dict):
-                _lev = _feed_state.get("leverage")
-            elif _feed_state is not None:
-                _lev = getattr(_feed_state, "leverage", None)
-        except Exception:  # noqa: BLE001 - manifest only
-            _lev = None
+        if isinstance(acct, dict):
+            _lev = acct.get("leverage")
+        else:
+            try:
+                _feed_state = self.feed.account_state() \
+                    if getattr(self, "feed", None) is not None else None
+                if isinstance(_feed_state, dict):
+                    _lev = _feed_state.get("leverage")
+                elif _feed_state is not None:
+                    _lev = getattr(_feed_state, "leverage", None)
+            except Exception:  # noqa: BLE001 - manifest only
+                _lev = None
         try:
             self.journal.append({
                 "type": "manifest", "run_id": self._run_id,
@@ -6785,7 +6800,10 @@ class MT5Runner:
             print("MT5 startup: journaling runtime manifest…",
                   flush=True)
             _manifest_t0 = time.perf_counter()
-            self._journal_manifest()
+            # Pass the connect-time acct: the manifest must not make
+            # a second terminal call for leverage (2026-12-08: that
+            # redundant account_state() stalled startup here).
+            self._journal_manifest(acct)
             print(f"MT5 startup: manifest journaled in "
                   f"{time.perf_counter() - _manifest_t0:.1f}s",
                   flush=True)
