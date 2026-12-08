@@ -559,13 +559,15 @@ _PS_LIST = [
     "powershell", "-NoProfile", "-NonInteractive", "-Command",
     ("Get-CimInstance Win32_Process -Filter "
      "\"Name='python.exe' OR Name='pythonw.exe'\" | "
-     "Select-Object ProcessId, CreationDate, CommandLine | "
+     "Select-Object ProcessId, CreationDate, CommandLine, "
+     "SessionId, ParentProcessId | "
      "ConvertTo-Json -Compress"),
 ]
 _WMIC_LIST = [
     "wmic", "process", "where",
     "name='python.exe' or name='pythonw.exe'",
-    "get", "ProcessId,CreationDate,CommandLine", "/FORMAT:CSV",
+    "get", ("ProcessId,CreationDate,CommandLine,SessionId,"
+           "ParentProcessId"), "/FORMAT:CSV",
 ]
 _TASKKILL = ["taskkill", "/PID", "{pid}", "/F"]
 _TASKKILL_TREE = ["taskkill", "/PID", "{pid}", "/F", "/T"]
@@ -593,13 +595,227 @@ _KILL_METHODS = [
     ("WMI terminate", _PS_TERMINATE),
 ]
 
+# WMI Win32_Process.Terminate return values (the WMI terminate exit
+# code IS the ReturnValue): 0 success, 2 access denied, 3
+# insufficient privilege, 8 unknown failure, 9 path not found,
+# 21 invalid parameter.
+_WMI_TERMINATE_RETURN_VALUES = {
+    0: "success",
+    2: "Access denied",
+    3: "Insufficient privilege",
+    8: "Unknown failure",
+    9: "Path not found",
+    21: "Invalid parameter",
+}
+
+# Win32 token/process rights for the privileged kill
+# (SeDebugPrivilege): TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY,
+# SE_PRIVILEGE_ENABLED, PROCESS_TERMINATE, ERROR_NOT_ALL_ASSIGNED.
+_TOKEN_ADJUST_PRIVILEGES = 0x20
+_TOKEN_QUERY = 0x8
+_SE_PRIVILEGE_ENABLED = 0x2
+_PROCESS_TERMINATE = 0x1
+_ERROR_NOT_ALL_ASSIGNED = 1300
+
+_PRIVILEGED_KILL_LABEL = "privileged kill (SeDebugPrivilege)"
+
+
+@dataclass
+class _KillAttempt:
+    """One kill method's OBSERVED result — never a guess. returncode
+    None means the command itself never ran (error names why);
+    stderr is the method's own words (taskkill) or the WMI
+    ReturnValue's name; present_after is the table verdict after
+    this method."""
+    method: str
+    returncode: int | None
+    stderr: str
+    stdout: str
+    error: str
+    present_after: bool
+
+    def reason(self) -> str:
+        """One plain-words line: the reason AND what it means."""
+        if self.error:
+            return f"{self.method}: command did not run ({self.error})"
+        if self.method == "WMI terminate" and self.returncode is not None:
+            name = _WMI_TERMINATE_RETURN_VALUES.get(self.returncode)
+            base = f"WMI terminate: ReturnValue {self.returncode}"
+            if name:
+                base += f" ({name})"
+            if self.returncode == 0 and self.present_after:
+                return base + " — reported success but still in the table"
+            first = _first_line(self.stderr)
+            return base + (f" — {first}" if first else "")
+        if self.returncode == 0:
+            if self.present_after:
+                return f"{self.method}: rc=0 but still in the table"
+            return f"{self.method}: rc=0, gone"
+        first = _first_line(self.stderr)
+        text = f"{self.method}: rc={self.returncode}"
+        return text + (f" — {first}" if first else "")
+
+
+@dataclass
+class _KillOutcome:
+    """The kill verdict for one pid: dead, the method that killed it
+    (None when it died without a method taking it — already gone,
+    or gone by the time the check ran), and every attempt with its
+    observed reason. `tried` is the label list the journal's
+    refused_methods carries."""
+    dead: bool
+    method: str | None
+    attempts: list[_KillAttempt]
+
+    @property
+    def tried(self) -> list[str]:
+        return [a.method for a in self.attempts]
+
+
+def _first_line(text: str) -> str:
+    """The reason in one line: taskkill's 'Reason:' line when
+    present (that IS the refusal reason — 'Reason: Access is
+    denied.'), else the first non-empty line."""
+    first = ""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not first:
+            first = line
+        if line.lower().startswith("reason:"):
+            return line[:160]
+    return first[:160]
+
+
+def _is_access_denied(attempt: _KillAttempt) -> bool:
+    """The attempt's reason is an access wall: taskkill's own words,
+    or WMI ReturnValue 2/3. The reason that calls for the
+    privileged kill."""
+    if attempt.method == "WMI terminate" and attempt.returncode in (2, 3):
+        return True
+    return "access is denied" in (attempt.stderr or "").lower()
+
+
+def _run_kill_command(run, template, pid):
+    """Run one kill command; returns (returncode, stdout, stderr,
+    error). error is "" when the command ran; otherwise the
+    exception text — the command never ran, which is a fact about
+    the clear, never a refusal by the process."""
+    argv = [a.replace("{pid}", str(pid)) for a in template]
+    try:
+        res = run(argv)
+    except Exception as exc:  # noqa: BLE001 - record, never raise
+        return None, "", "", str(exc) or repr(exc)
+    return (getattr(res, "returncode", 1),
+            getattr(res, "stdout", "") or "",
+            getattr(res, "stderr", "") or "", "")
+
+
+def _terminate_process_privileged(pid: int) -> tuple[bool, str]:
+    """TerminateProcess with SeDebugPrivilege enabled (Windows
+    only). Returns (killed, detail). SeDebugPrivilege is held by
+    Administrators (disabled by default) and, once enabled, lets
+    TerminateProcess reach processes owned by other users or in
+    other sessions that a plain taskkill cannot — the method the
+    access-denied reason calls for. Never raises; off Windows it
+    reports unavailable instead of pretending to kill."""
+    if os.name != "nt":
+        return False, "privileged kill is Windows-only"
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+        h_token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(
+                kernel32.GetCurrentProcess(),
+                _TOKEN_ADJUST_PRIVILEGES | _TOKEN_QUERY,
+                ctypes.byref(h_token)):
+            return False, ("cannot open own token (error "
+                           f"{kernel32.GetLastError()})")
+        try:
+            luid = wintypes.LUID()
+            if not advapi32.LookupPrivilegeValueW(
+                    None, "SeDebugPrivilege", ctypes.byref(luid)):
+                return False, ("SeDebugPrivilege not held (error "
+                               f"{kernel32.GetLastError()})")
+
+            class _TokenPrivileges(ctypes.Structure):
+                _fields_ = [("PrivilegeCount", wintypes.DWORD),
+                            ("Privileges",
+                             wintypes.LUID_AND_ATTRIBUTES * 1)]
+
+            tp = _TokenPrivileges(
+                1, (wintypes.LUID_AND_ATTRIBUTES(
+                    luid, _SE_PRIVILEGE_ENABLED),))
+            if not advapi32.AdjustTokenPrivileges(
+                    h_token, False, ctypes.byref(tp), 0, None, None):
+                return False, ("cannot enable SeDebugPrivilege "
+                               f"(error {kernel32.GetLastError()})")
+            if kernel32.GetLastError() == _ERROR_NOT_ALL_ASSIGNED:
+                return False, ("SeDebugPrivilege not assigned to "
+                               "this token (error 1300)")
+        finally:
+            kernel32.CloseHandle(h_token)
+        h_proc = kernel32.OpenProcess(_PROCESS_TERMINATE, False, pid)
+        if not h_proc:
+            return False, ("OpenProcess failed (error "
+                           f"{kernel32.GetLastError()})")
+        try:
+            if kernel32.TerminateProcess(h_proc, 1):
+                return True, ""
+            return False, ("TerminateProcess failed (error "
+                           f"{kernel32.GetLastError()})")
+        finally:
+            kernel32.CloseHandle(h_proc)
+    except Exception as exc:  # noqa: BLE001 - never raises
+        return False, f"privileged kill failed: {exc}"
+
+
+# Owner lookup for a refused pid: Win32_Process.GetOwner is a
+# method, not a property, so it needs its own targeted query (only
+# ever run for a pid the clear could not kill — one subprocess call
+# per twin, not per sweep). stdout is "DOMAIN\\user"; exit 1 = pid
+# gone, 2 = owner unavailable.
+_PS_OWNER = [
+    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+    ("$p = Get-CimInstance Win32_Process -Filter "
+     "\"ProcessId={pid}\"; if ($null -eq $p) { exit 1 }; "
+     "$o = $p | Invoke-CimMethod -MethodName GetOwner; "
+     "if ($o.ReturnValue -ne 0) { exit 2 }; "
+     "Write-Output \"$($o.Domain)\\$($o.User)\""),
+]
+
+
+def _describe_process_owner(pid, run) -> str:
+    """DOMAIN\\user owning the pid, or "" when unknown. Best-effort,
+    never raises. A reply that is not a single DOMAIN\\user line
+    (JSON, multi-line, braces) is not an owner — ""."""
+    run = run or _default_proc_run
+    try:
+        res = run([a.replace("{pid}", str(pid)) for a in _PS_OWNER])
+    except Exception:  # noqa: BLE001 - unknown owner, never raise
+        return ""
+    if getattr(res, "returncode", 1) != 0:
+        return ""
+    text = (getattr(res, "stdout", "") or "").strip()
+    if not text or "\n" in text or any(c in text for c in "{}[]"):
+        return ""
+    return text
+
 
 @dataclass(frozen=True)
 class _ProcRow:
-    """One python.exe row from the process table (supervisor view)."""
+    """One python.exe row from the process table (supervisor view).
+    session_id / parent_pid are None when the source did not carry
+    them (old rows, or a source that could not read them) — the
+    identity checks treat None as 'unknown', never as a mismatch."""
     pid: int
     command_line: str
     created: datetime | None  # None = CreationDate unavailable
+    session_id: int | None = None
+    parent_pid: int | None = None
 
 
 def _parse_sup_cim_datetime(raw: str | None) -> datetime | None:
@@ -627,6 +843,31 @@ def _parse_sup_cim_datetime(raw: str | None) -> datetime | None:
         return None
 
 
+def _int_or_none(value) -> int | None:
+    """int(value) when it parses, else None — a missing or unreadable
+    SessionId/ParentProcessId is 'unknown', never an exception."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _csv_col(header: list[str], name: str) -> int | None:
+    """Index of an optional CSV column, or None when the source did
+    not carry it (old wmic shapes, partial rows)."""
+    try:
+        return header.index(name)
+    except ValueError:
+        return None
+
+
+def _csv_int(row: list[str], idx: int | None) -> int | None:
+    """int(row[idx]) when the optional column exists and parses."""
+    if idx is None or idx >= len(row):
+        return None
+    return _int_or_none(row[idx])
+
+
 def _parse_cim_json_rows(text: str) -> list[_ProcRow]:
     """Parse ConvertTo-Json output: one object, a list, or nothing."""
     try:
@@ -648,13 +889,18 @@ def _parse_cim_json_rows(text: str) -> list[_ProcRow]:
         out.append(_ProcRow(
             pid=pid,
             command_line=str(row.get("CommandLine") or ""),
-            created=_parse_sup_cim_datetime(row.get("CreationDate"))))
+            created=_parse_sup_cim_datetime(row.get("CreationDate")),
+            session_id=_int_or_none(row.get("SessionId")),
+            parent_pid=_int_or_none(row.get("ParentProcessId"))))
     return out
 
 
 def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
     """Parse wmic /FORMAT:CSV output (header Node,CommandLine,
-    CreationDate,ProcessId; CommandLine may itself contain commas)."""
+    CreationDate,ProcessId[,SessionId,ParentProcessId]; CommandLine
+    may itself contain commas). SessionId/ParentProcessId are
+    optional: an old wmic shape without them still parses, with
+    those fields None."""
     import csv as _csv
     import io as _io
 
@@ -672,6 +918,8 @@ def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
         i_created = header.index("CreationDate")
     except ValueError:
         return []
+    i_session = _csv_col(header, "SessionId")
+    i_parent = _csv_col(header, "ParentProcessId")
     for row in rows[1:]:
         if len(row) <= max(i_pid, i_cmd, i_created):
             continue
@@ -682,7 +930,9 @@ def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
         out.append(_ProcRow(
             pid=pid,
             command_line=str(row[i_cmd] or ""),
-            created=_parse_sup_cim_datetime(row[i_created])))
+            created=_parse_sup_cim_datetime(row[i_created]),
+            session_id=_csv_int(row, i_session),
+            parent_pid=_csv_int(row, i_parent)))
     return out
 
 
@@ -757,52 +1007,106 @@ def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
                 "wmic fallback returned nothing usable")
 
 
-def _pid_still_present(pid, run) -> bool:
-    """True when the pid is in the CIM table OR the wmic table —
-    a kill is only 'verified gone' when NEITHER source shows it.
-    One source can miss a live process (the 19:39 UTC partial
-    table), so a CIM-only absence is not proof of death."""
-    rows, _ = _list_python_processes(run)
-    return any(r.pid == pid for r in rows)
+def _pid_still_present(pid, run, expected=None) -> bool:
+    """True when the pid is in the CIM table OR the wmic table AND
+    is still the process we tried to kill. A kill is only 'verified
+    gone' when NEITHER source shows it — one source can miss a live
+    process (the 19:39 UTC partial table), so a CIM-only absence
+    is not proof of death. When `expected` (the enumerated row) is
+    given, the match is by IDENTITY, not pid alone: a row with a
+    different cmdline or a different (dated) start time is a
+    DIFFERENT process that reused the pid — the original is gone.
+    An unreadable table (no rows + an error) is UNKNOWN, never
+    dead: a broken enumeration must not declare a live twin
+    killed."""
+    rows, err = _list_python_processes(run)
+    if not rows and err:
+        return True
+    for row in rows:
+        if row.pid != pid:
+            continue
+        if expected is None:
+            return True
+        if row.command_line and _ENGINE_SCRIPT not in row.command_line:
+            continue  # pid reused by a non-run_mt5.py process
+        if (expected.created is not None and row.created is not None
+                and row.created != expected.created):
+            continue  # pid reused by a different run_mt5.py start
+        return True
+    return False
 
 
-def _terminate_pid_escalated(pid, run):
+def _terminate_pid_escalated(pid, run, expected=None,
+                             privileged_kill=None):
     """Kill ONE pid through the escalation ladder, verifying by
-    re-enumeration after every method. Returns (dead, method,
-    tried): dead True when the pid is gone from the table, method
-    the label that killed it (None when it died without a method
-    taking it — already gone between enumeration and kill), tried
-    every method label attempted, in order. Never raises: a refused
-    method is a tried entry, never an exception — the ladder moves
-    on. A method that reports success while the pid survives the
-    table escalates too: a zero returncode is not proof of death,
-    only the table is."""
-    tried: list[str] = []
+    re-enumeration after every method — and mapping each refusal
+    REASON to the action it calls for. Returns a _KillOutcome:
+    dead, the method that killed it (None when it died without a
+    method taking it — already gone), and every attempt with its
+    observed reason. Never raises.
+
+    The reason map (2026-12-08, pid 6140):
+    - the kill command itself never ran (run None / exception) ->
+      the runner is defaulted HERE so the command executes; an
+      attempt that still cannot run records its error and is never
+      reported as a refusal;
+    - access denied (taskkill stderr / WMI ReturnValue 2/3) ->
+      after the subprocess ladder, the privileged kill
+      (SeDebugPrivilege TerminateProcess) — the method that works
+      at that level;
+    - no such process / stale pid -> the identity re-check resolves
+      it dead (the check, not a fourth method);
+    - reported success but still in the table -> escalate; the
+      outcome names it stuck, never 'refused'.
+    A zero returncode is not proof of death, only the table is."""
+    run = run or _default_proc_run
+    privileged_kill = privileged_kill or _terminate_process_privileged
+    attempts: list[_KillAttempt] = []
     for label, template in _KILL_METHODS:
-        tried.append(label)
+        rc, stdout, stderr, error = _run_kill_command(run, template, pid)
+        present = _pid_still_present(pid, run, expected)
+        attempts.append(_KillAttempt(label, rc, stderr, stdout, error,
+                                    present))
+        if not present:
+            return _KillOutcome(True, label if rc == 0 else None,
+                                attempts)
+    if any(_is_access_denied(a) for a in attempts):
         try:
-            res = run([a.replace("{pid}", str(pid))
-                       for a in template])
-            ok = getattr(res, "returncode", 1) == 0
-        except Exception:  # noqa: BLE001 - kill refused = try next
-            ok = False
-        if not _pid_still_present(pid, run):
-            return True, (label if ok else None), tried
-    return False, None, tried
+            killed, detail = privileged_kill(pid)
+        except Exception as exc:  # noqa: BLE001 - record, never raise
+            killed, detail = False, str(exc) or repr(exc)
+        if killed:
+            present = _pid_still_present(pid, run, expected)
+            attempts.append(_KillAttempt(
+                _PRIVILEGED_KILL_LABEL, 0, "", "", "", present))
+        else:
+            present = _pid_still_present(pid, run, expected)
+            attempts.append(_KillAttempt(
+                _PRIVILEGED_KILL_LABEL, 1, detail, "", "", present))
+        if not present:
+            return _KillOutcome(
+                True,
+                _PRIVILEGED_KILL_LABEL if killed else None, attempts)
+    return _KillOutcome(False, None, attempts)
 
 
-def _terminate_pids(pids, run) -> tuple[list[int], list[int]]:
+def _terminate_pids(pids, run, expected_rows=None,
+                    privileged_kill=None) -> tuple[list[int], list[int]]:
     """taskkill each pid, verified gone by re-enumeration.
     Returns (killed, still_present). Never raises: a refused kill
     is a still-present entry, never an exception. Each pid is
     killed through the escalation ladder (taskkill /F, then
-    taskkill /F /T, then WMI terminate) — see
-    _terminate_pid_escalated."""
+    taskkill /F /T, then WMI terminate, then the reason-gated
+    privileged kill) — see _terminate_pid_escalated.
+    `expected_rows` maps pid -> the enumerated row, so the
+    presence check verifies identity, not pid alone."""
     killed: list[int] = []
     still: list[int] = []
+    expected_rows = expected_rows or {}
     for pid in sorted(int(p) for p in pids):
-        dead, _, _ = _terminate_pid_escalated(pid, run)
-        if dead:
+        outcome = _terminate_pid_escalated(
+            pid, run, expected_rows.get(pid), privileged_kill)
+        if outcome.dead:
             killed.append(pid)
         else:
             still.append(pid)
@@ -835,8 +1139,13 @@ def _fmt_row_started(created: datetime | None) -> str:
 
 
 def _fmt_proc_row(row: _ProcRow) -> str:
+    extra = ""
+    if row.session_id is not None:
+        extra += f"; session {row.session_id}"
+    if row.parent_pid is not None:
+        extra += f"; parent {row.parent_pid}"
     return (f"pid {row.pid} (started "
-            f"{_fmt_row_started(row.created)}; "
+            f"{_fmt_row_started(row.created)}{extra}; "
             f"{row.command_line})")
 
 
@@ -953,7 +1262,9 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
         "processes": [
             {"pid": r.pid, "cmdline": r.command_line,
              "started": (r.created.isoformat()
-                         if r.created is not None else None)}
+                         if r.created is not None else None),
+             "session_id": r.session_id,
+             "parent_pid": r.parent_pid}
             for r in sorted(field, key=lambda r: r.pid)],
         "child_heartbeat": child_hb})
     return field
@@ -1049,6 +1360,8 @@ def _journal_field_enumeration(rows, own_pid: int,
                       else "engine"),
              "started": (r.created.isoformat()
                          if r.created is not None else None),
+             "session_id": r.session_id,
+             "parent_pid": r.parent_pid,
              "started_source": ("CreationDate"
                                 if r.created is not None
                                 else "unknown")}
@@ -1092,8 +1405,47 @@ def _strip_legacy_supervisor_flags(argv):
     return out
 
 
+def _twin_cause_text(pid, row, outcome, owner, own_session, own_user):
+    """One plain-words cause for a surviving twin: the target's
+    session/user/parent, the reason each method gave, AND the kill
+    result — read from the observed attempts, never guessed.
+    `row` may be None (pid seen only by the verify table);
+    `outcome` may be None (never attempted this start)."""
+    target = _fmt_proc_row(row) if row is not None else f"pid {pid}"
+    if row is not None:
+        target += f"; user {owner if owner else 'unknown'}"
+    if outcome is None:
+        return (f"{target}: still present (seen by the verify table, "
+                "never attempted this start)")
+    attempts = outcome.attempts
+    tried_txt = ", ".join(outcome.tried)
+    reasons = "; ".join(a.reason() for a in attempts)
+    suffix = f"; tried: {tried_txt}" + (f" ({reasons})" if reasons else "")
+    if any(a.error for a in attempts):
+        err = next(a.error for a in attempts if a.error)
+        return (f"{target}: kill command did not run ({err}) — the "
+                "clear never attempted the kill" + suffix)
+    if any(_is_access_denied(a) for a in attempts):
+        priv = [a for a in attempts
+                if a.method == _PRIVILEGED_KILL_LABEL]
+        priv_txt = ("; privileged kill: " + priv[0].reason()
+                    if priv else "")
+        return (f"{target}: access denied — the target runs as a "
+                "different user, elevated, or in another session "
+                f"(this supervisor: session "
+                f"{own_session if own_session is not None else 'unknown'}, "
+                f"user {own_user or 'unknown'}); start this one the "
+                f"same way{priv_txt}" + suffix)
+    if attempts and all(a.returncode == 0 for a in attempts):
+        return (f"{target}: the kill reported success but the process "
+                "is still in the table — it is stuck and cannot die "
+                "from user mode; it may still be trading" + suffix)
+    return f"{target}: refused by every method" + suffix
+
+
 def _startup_clear(journal_dir: Path, journal_file: Path,
-                   run, alert_fn, sleep_fn=None) -> None:
+                   run, alert_fn, sleep_fn=None,
+                   privileged_kill=None) -> None:
     """The supervisor-startup clear (2026-12-07 started-one
     shape): terminate EVERY other run_mt5.py process — supervisor
     or engine, any age — except this process (own pid only). The
@@ -1116,10 +1468,16 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     check says so LOUD and still decides on the merged table
     (the clear loop re-enumerates as it works). Each pid is killed
     through the escalation ladder (taskkill /F, taskkill /F /T, WMI
-    terminate), verified by re-enumeration after each method; a pid
-    no method kills is a LIVE TWIN, named with every method that
-    refused it — the kill method (or the refusal list) is journaled
-    per pid."""
+    terminate), verified by re-enumeration after each method, and
+    each refusal reason is mapped to the action it calls for —
+    access denied escalates to the privileged kill
+    (SeDebugPrivilege), a stale/reused pid is resolved dead by
+    the identity check — so the reason is how the pid dies, not
+    an excuse for it surviving; the console prints the reason AND
+    the kill result for every method, and a pid no method kills is
+    a LIVE TWIN, named with its session/user/parent and every
+    method's observed reason — the kill method (or the refusal
+    list, attempts and reasons) is journaled per pid."""
     own_pid = os.getpid()
     rows, err, self_found = _enumerate_with_self(
         run, own_pid, sleep_fn=sleep_fn)
@@ -1144,6 +1502,10 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                                journal_file, "startup")
     terminated_all: list[int] = []
     remaining: list[int] = []
+    last_still: list[int] = []
+    last_outcomes: dict[int, _KillOutcome] = {}
+    last_rows: dict[int, _ProcRow] = {}
+    owners: dict[int, str] = {}
     current = rows
     for sweep in range(1, _MAX_STARTUP_SWEEPS + 1):
         others = [r for r in current
@@ -1157,19 +1519,36 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
             still: list[int] = []
             kill_methods: dict[str, str] = {}
             refused_methods: dict[str, list[str]] = {}
+            kill_attempts: dict[str, list[dict]] = {}
+            refused_reasons: dict[str, str] = {}
             for group in (sups, engs):
                 if not group:
                     continue
                 for row in group:
-                    dead, method, tried = _terminate_pid_escalated(
-                        row.pid, run)
-                    if dead:
+                    outcome = _terminate_pid_escalated(
+                        row.pid, run, expected=row,
+                        privileged_kill=privileged_kill)
+                    last_outcomes[row.pid] = outcome
+                    last_rows[row.pid] = row
+                    kill_attempts[str(row.pid)] = [
+                        {"method": a.method, "returncode": a.returncode,
+                         "stderr": _first_line(a.stderr),
+                         "error": a.error,
+                         "present_after": a.present_after}
+                        for a in outcome.attempts]
+                    if outcome.dead:
                         killed.append(row.pid)
-                        if method is not None:
-                            kill_methods[str(row.pid)] = method
+                        if outcome.method is not None:
+                            kill_methods[str(row.pid)] = outcome.method
                     else:
                         still.append(row.pid)
-                        refused_methods[str(row.pid)] = list(tried)
+                        refused_methods[str(row.pid)] = list(outcome.tried)
+                        refused_reasons[str(row.pid)] = "; ".join(
+                            a.reason() for a in outcome.attempts)
+                        if row.pid not in owners:
+                            owners[row.pid] = _describe_process_owner(
+                                row.pid, run)
+            last_still = list(still)
             by_pid = {r.pid: r for r in ordered}
             for pid in killed:
                 row = by_pid[pid]
@@ -1187,14 +1566,17 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                 row = by_pid[pid]
                 tried_txt = ", ".join(
                     refused_methods.get(str(pid), []))
+                reasons = refused_reasons.get(str(pid), "")
                 _append_supervisor_log(
                     journal_dir,
                     f"startup clear: other "
                     f"{_fmt_proc_row(row)} could not be "
-                    f"terminated — still present after {tried_txt}")
+                    f"terminated — still present after {tried_txt}"
+                    f" ({reasons})")
                 print(f"MT5 supervisor: WARNING: other "
                       f"{_fmt_proc_row(row)} could not be "
-                      f"terminated — still present after {tried_txt}",
+                      f"terminated — still present after {tried_txt}"
+                      f" ({reasons})",
                       flush=True)
             _append_journal_record(journal_file, {
                 "type": "supervisor_startup_clear",
@@ -1203,10 +1585,21 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                 "still_present": list(still),
                 "kill_methods": kill_methods,
                 "refused_methods": refused_methods,
+                "kill_attempts": kill_attempts,
+                "refused_reasons": refused_reasons,
+                "targets": {str(r.pid): {
+                    "session_id": r.session_id,
+                    "parent_pid": r.parent_pid,
+                    "user": owners.get(r.pid, ""),
+                    "started": (r.created.isoformat()
+                                if r.created is not None else None)}
+                    for r in ordered},
                 "processes": [
                     {"pid": r.pid, "cmdline": r.command_line,
                      "started": (r.created.isoformat()
-                                 if r.created is not None else None)}
+                                 if r.created is not None else None),
+                     "session_id": r.session_id,
+                     "parent_pid": r.parent_pid}
                     for r in ordered]})
             terminated_all += killed
         # Verify: fresh enumeration — catches late arrivals even
@@ -1214,7 +1607,10 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
         verify, verr, _ = _enumerate_with_self(
             run, own_pid, sleep_fn=sleep_fn, attempts=1)
         if verr and not verify:
-            remaining = []
+            # Unreadable table: fall back to the last sweep's
+            # still-list — a broken verify must not erase a refusal
+            # the kill loop already proved.
+            remaining = list(last_still)
             break
         current = verify
         remaining = [r.pid for r in current
@@ -1235,17 +1631,26 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
             # pid 5780 and pid 2268 both survived the clear). The
             # spawn still proceeds — started-one never blocks on a
             # survivor — but the twin is named here, in the journal,
-            # and in the alert, with every method that refused it.
+            # and in the alert, with its session/user/parent and
+            # the reason each method gave, so the cause is read
+            # from the console, never guessed.
+            self_row = next((r for r in rows if r.pid == own_pid),
+                            None)
+            own_session = (self_row.session_id if self_row is not None
+                           else None)
+            own_user = os.environ.get("USERNAME", "")
+            causes = "; ".join(
+                _twin_cause_text(
+                    p, last_rows.get(p), last_outcomes.get(p),
+                    owners.get(p, ""), own_session, own_user)
+                for p in sorted(remaining))
             parts.append(
                 "⚠️ LIVE TWIN REMAINS — pid(s) "
                 + ", ".join(str(p) for p in sorted(remaining))
-                + " still present after the startup clear: kill "
-                "refused by every method (taskkill /F, taskkill "
-                "/F /T, WMI terminate) — a live twin supervisor/"
-                "engine is still running beside this one — spawned "
-                "anyway. Possible cause: the other process runs "
-                "elevated or in another session — start this one "
-                "the same way.")
+                + " still present after the startup clear: "
+                + causes
+                + " — a live twin supervisor/engine is still "
+                "running beside this one — spawned anyway.")
         text = "MT5 supervisor: startup clear — " + "; ".join(parts)
         print(text, flush=True)
         _append_supervisor_log(journal_dir, text)
@@ -1255,7 +1660,8 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
 
 def _supervise(argv, *, spawn=None, sleep_fn=None,
                journal_dir=None, now_fn=None, alert_fn=None,
-               max_attempts=None, proc_run=None) -> int:
+               max_attempts=None, proc_run=None,
+               privileged_kill=None) -> int:
     """The restart loop.  ``max_attempts`` bounds the loop
     (test hook; None = unbounded in production).  Returns 0
     only on a deliberate stop, 130 on owner Ctrl+C, 1 on
@@ -1299,7 +1705,7 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     try:
         _startup_clear(
             journal_dir, journal_file, proc_run, alert_fn,
-            sleep_fn=sleep_fn)
+            sleep_fn=sleep_fn, privileged_kill=privileged_kill)
         while True:
             attempt += 1
             if max_attempts is not None and attempt > max_attempts:
