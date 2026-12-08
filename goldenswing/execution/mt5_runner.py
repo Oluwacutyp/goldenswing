@@ -29,13 +29,12 @@ Safety:
 - One position at a time (same as the paper loop).
 - Kill switch file stops the loop (checked every tick batch).
 - Telegram command polling is ON by default (``poll_commands=True``):
-  this engine OWNS ``getUpdates``.  The claim at startup (and the
-  periodic re-claim) leaves exactly one engine polling: older
-  duplicates are terminated, a newer duplicate that proves it
-  answers is yielded to, and a newer duplicate that holds the poll
-  but never answers is terminated on takeover (see sole_poller).
-  While another engine still runs (overlap window), start this
-  engine with ``--no-poll-commands``.
+  this engine polls ``getUpdates``.  Exactly one engine runs: the
+  supervisor's startup clear terminates every other run_mt5.py
+  process once at start (owner directive 2026-12-07 — the started
+  one always wins).  The engine itself never yields, claims,
+  re-checks, or kills.  While another engine still runs (overlap
+  window), start this engine with ``--no-poll-commands``.
 - Journal + risk state live under ``data/mt5_...`` — never the
   OANDA loop's ``data/paper_state/`` / ``trade_journal.jsonl`` and
   never the Exness loop's ``data/exness12/``.
@@ -1456,22 +1455,6 @@ def _code_version() -> str:
     return head
 
 
-def _own_code_or_unknown() -> str | None:
-    """This engine's code for the sole-poller claim, never raising.
-
-    Round 7 (2026-12-07): the claim's own_code lookup must not sink
-    the claim or its message — a _code_version() failure (git
-    unreadable) falls back to None, and the claim judges by
-    deafness alone (sole_poller: own_code None means the code rule
-    does not apply). The claim message prints "unknown" for a
-    missing code, as its success path already does.
-    """
-    try:
-        return _code_version()
-    except Exception:  # noqa: BLE001 - version is a label only
-        return None
-
-
 #: Process heartbeat: the watchdog writes one every
 #: _PROCESS_HEARTBEAT_INTERVAL_S seconds; a heartbeat older than
 #: _PROCESS_HEARTBEAT_STALE_S at the next start belongs to a run
@@ -1946,9 +1929,6 @@ class MT5Runner:
         # second is pre-ownership backlog.
         self._tg_process_started_ts = int(time.time())
         self._tg_poll_lock = threading.Lock()
-        self._tg_claim_lock = threading.Lock()
-        self._tg_claim_done = threading.Event()
-        self._tg_claim_pending = False
         self._tg_poller_thread = None
         self._tg_watchdog_thread = None
         # Warmup watchdog: the main thread records a heartbeat
@@ -1958,13 +1938,6 @@ class MT5Runner:
         self._tg_warmup_step_since: float | None = None
         self._tg_warmup_step_paged = False
         self._tg_warmup_watchdog_s = 300.0
-        # Claim watchdog: the startup claim can be slow (process
-        # enumeration on a loaded box); the pump's on_idle is the
-        # checker — it runs every spin even while the claim is
-        # pending.
-        self._tg_claim_started_ts: float | None = None
-        self._tg_claim_paged = False
-        self._tg_claim_watchdog_s = 300.0
         # Telegram command-poll health (lane-gs-pollfix): a dead
         # poller used to look exactly like "no new commands" — a
         # 409 Conflict from a second getUpdates consumer and any
@@ -2028,16 +2001,6 @@ class MT5Runner:
         self._tg_dry_alarm_after = 120   # polls (~1h) once channel live
         self._tg_dry_alarm_after_cold = 240  # polls (~2h) cold backstop
         self._tg_dry_fresh_tick_within = 900  # fresh tick = market open
-        # Sole-poller yield (lane-gs-poll-thief): this engine stops
-        # polling the moment a NEWER engine poller is found — at
-        # startup (a newer poller already lives) or on a periodic
-        # re-claim (one appears later).  Yielded is terminal for
-        # the run: the newer engine owns getUpdates now, and this
-        # one never resumes polling.  Re-claim runs off wall time
-        # (enumeration needs no ticks, so it works on weekends too).
-        self._tg_yielded = False        # yielded getUpdates to newer
-        self._tg_last_reclaim_ts = None  # wall s of last re-claim
-        self._tg_reclaim_every_s = 600  # re-claim every 10 minutes
         # Live-evaluation heartbeat (lane-gs-pollfix): proves the
         # tick loop still evaluates, and names what blocks new
         # signals.  Restart resets the counters; the journal keeps
@@ -6453,7 +6416,7 @@ class MT5Runner:
     def run(self, *, max_ticks: int | None = None) -> dict:
         """Run the tick pump until stopped / capped.  Returns stats."""
         # The code version is run()'s first console line, before
-        # history, before the claim, before anything the screenshot
+        # history, before anything the screenshot
         # could miss (2026-12-07 round 3: the box ran stale code
         # after a ship and no line on screen could say which code
         # it was on). An in-process restart re-prints it, so every
@@ -6485,31 +6448,20 @@ class MT5Runner:
         # new run (the supervisor reads it after the child exits).
         self._run_id = uuid.uuid4().hex[:12]
         self._tg_pump_started = False
-        # Round 6 — heartbeat FIRST, before feed connect: the engine
-        # is judged by its poll heartbeat from the moment it exists.
-        # _start_command_poller (the first poll-heartbeat write) runs
-        # only AFTER feed.connect() + executor.connect(), and connect()
-        # has no overall timeout (5 unbounded initialize() retries) —
-        # so an engine can sit heartbeat-less past the 120s deaf grace
-        # and be taskkilled by a live engine's claim/re-check before it
-        # ever writes one (2026-12-07: pid 5508 died with NO poll
-        # heartbeat file). Writing both heartbeats here makes the poll
-        # file exist from second zero with polls==0, so the polls==0
-        # exemption engages immediately and neither the claim-takeover
-        # nor the peek path can judge it deaf. Both writes are
-        # best-effort (never raise).
-        if getattr(self.cfg, "poll_commands", True):
-            self._write_poll_heartbeat()
+        # Process heartbeat FIRST, before feed connect: the engine
+        # proves it is alive from the moment it exists — connect()
+        # has no overall timeout (5 unbounded initialize() retries),
+        # so an engine can sit in connect for minutes, and a death
+        # there must still leave a heartbeat naming the phase
+        # (2026-12-07 round 6: pid 5508 died with NO heartbeat file
+        # at all). Best-effort (never raises).
         self._write_process_heartbeat()
-        self._tg_heartbeat_last_write = time.monotonic()
-        # Round 7 — the watchdog starts HERE, with the heartbeat
-        # writes, not after connect: it is the only thread that
-        # refreshes the poll heartbeat during startup, and an engine
-        # stuck in connect (or in warm start with a hung claim)
-        # never refreshes its file if the watchdog does not exist
-        # yet (2026-12-07: pid 3536's file went 5631s stale and the
-        # engine was killed for it). The post-connect call below
-        # stays as the safety net (no-op while this thread lives).
+        # The watchdog starts HERE, with the heartbeat write, not
+        # after connect: it is the thread that pages a stuck warmup
+        # or connect, and an engine stuck before connect never gets
+        # one if the watchdog does not exist yet. The post-connect
+        # call below stays as the safety net (no-op while this
+        # thread lives).
         self._start_watchdog_thread()
         try:
             self._stopped_path().unlink(missing_ok=True)
@@ -6628,30 +6580,22 @@ class MT5Runner:
             self.feed = feed
             self.executor = executor
             # Start the command poller BEFORE the warm start, not
-            # after the ping: its thread runs the startup claim
-            # (sole getUpdates owner — kills older duplicate
-            # engines), and the claim costs one CIM+wmic
-            # enumeration plus a re-enumeration per killed pid
-            # (20-120s on the box).  Starting it after the ping
-            # left the engine entering warmup qm_d1 with the field
-            # unclear and the stale engine's killer alive — the
-            # 2026-12-06 death (exit 1, phase startup, no
-            # traceback, at the first warmup evaluation).  The
-            # claim now runs DURING history/zones/playbook warming,
-            # and the warmup gate below waits for it to land.
+            # after the ping: its thread answers commands from the
+            # moment the feed is live, and warmup takes minutes on
+            # this box — a tap during warmup used to wait
+            # unanswered. The supervisor's startup clear already
+            # terminated every other run_mt5.py process before this
+            # engine spawned, so there is no field to clear here.
             # The post-ping call below stays as the safety net
             # (no-op while this thread lives).
             self._start_command_poller(stats)
             # The watchdog thread starts here too, not after the
-            # ping: it is the only thing that can page a HUNG
-            # claim (the poller thread is stuck inside the claim
-            # and the pump does not exist yet), and the claim now
-            # runs during the warm start — a claim hung there used
-            # to page nobody until the ping, minutes later.  The
-            # warmup-step check is a no-op until a warmup step
-            # starts, and the process heartbeat it writes is the
-            # "startup"-phase proof of life.  The post-ping call
-            # below stays as the safety net.
+            # ping: it is the only thing that can page a warmup
+            # step stuck before the pump exists. The warmup-step
+            # check is a no-op until a warmup step starts, and the
+            # process heartbeat it writes is the "startup"-phase
+            # proof of life. The post-ping call below stays as the
+            # safety net.
             self._start_watchdog_thread()
 
             # Warm start: full closed history per TF -> forward-only stack.
@@ -6722,7 +6666,7 @@ class MT5Runner:
                 f"({len(self._structural_zones)} zones)")
             # (self.feed / self.executor were pinned right after
             # the executor connected, before the warm start, so
-            # the poller thread's claim already sees them.)
+            # the poller thread already sees them.)
             # Deterministic lifecycle: REPLAY -> RECONCILING -> LIVE.
             # Replay re-reads committed frames with effects suppressed;
             # reconcile with no unresolved outbox flips to LIVE.  Failure
@@ -6799,18 +6743,17 @@ class MT5Runner:
             # Command poller on its own thread, from the ping
             # onward: warmup takes minutes, and a tap during
             # warmup used to wait unanswered (then get eaten by
-            # the drain). The thread claims + polls while the main
-            # thread warms up; if it cannot start, the pre-pump
-            # claim below runs synchronously (old path).
+            # the drain). The thread polls while the main
+            # thread warms up; if it cannot start, the pump's
+            # on_idle polls are the fallback.
             self._start_command_poller(stats)
-            # Watchdog thread, from the ping onward: it checks BOTH
-            # watchdogs every second, independent of the pump and
-            # the poller. The poller thread cannot check the claim
-            # watchdog while IT is stuck inside the claim, and the
-            # pump (whose on_idle is the other checker) does not
-            # exist until warmup finishes — so a claim stuck during
-            # warmup used to page nobody until the pump started,
-            # minutes later. This thread closes that hole.
+            # Watchdog thread, from the ping onward: it checks the
+            # warmup watchdog every second, independent of the
+            # pump and the poller. The pump (whose on_idle is the
+            # other checker) does not exist until warmup finishes
+            # — so a warmup step stuck before the pump used to
+            # page nobody until the pump started, minutes later.
+            # This thread closes that hole.
             self._start_watchdog_thread()
         except Exception as _startup_exc:
             self._send_startup_progress(
@@ -6837,11 +6780,11 @@ class MT5Runner:
             raise
 
         # The try below covers the post-ping warmup evaluations
-        # AND the claim + pump. A raise anywhere in this stretch
+        # AND the pump. A raise anywhere in this stretch
         # used to propagate out of run() to main() — which has no
         # try/except and no restart loop — so the process exited
         # with the ping as its last word (2026-12-05: no
-        # sole-poller message, no alert, total silence). The
+        # duplicate-engine message, no alert, total silence). The
         # warmup methods carry no internal guards of their own,
         # so the guard lives here.
         _pump_started = False
@@ -6861,16 +6804,6 @@ class MT5Runner:
             # a slow start used to look identical to a dead engine.
             self._send_startup_progress(
                 "MT5 engine: warmup evaluations starting…")
-            # Warmup gate (2026-12-06 death): warmup runs ONLY
-            # after the startup claim lands — the claim kills
-            # older duplicate engines, and entering qm_d1 with
-            # the field unclear is exactly how the engine died
-            # (exit 1, phase startup, no traceback, at the first
-            # warmup evaluation).  The claim started before the
-            # warm start, so this usually returns at once; a slow
-            # claim waits here (bounded — a timeout warns and
-            # proceeds, never hangs startup).
-            self._wait_for_startup_claim()
             self._warmup_step("qm_d1", self._run_qm_d1,
                               self._stack.frames.get("D1"), stats,
                               source="warmup_scan")
@@ -6931,17 +6864,9 @@ class MT5Runner:
                               FORMATION_TFS_SESSION, stats,
                               source="warmup_scan")
             pump = TickPump(feed, interval=self.cfg.tick_interval)
-            # Sole getUpdates owner: the command-poller thread
-            # (started after the ping) already claimed — the claim
-            # is its job, not the main thread's, so a slow claim
-            # can never stall the pump. Only when the thread failed
-            # to start or died does the main thread claim
-            # synchronously here (the old path). Never raises (see
-            # the method); the pump's polls stay gated until the
-            # claim lands.
-            _poller = getattr(self, "_tg_poller_thread", None)
-            if _poller is None or not _poller.is_alive():
-                self._claim_once_guarded()
+            # The command-poller thread (started after the ping)
+            # polls on its own; the pump's on_idle polls are the
+            # fallback if that thread failed to start or died.
             # on_idle: command polling MUST NOT depend on new ticks.
             # With the market closed the terminal returns the same
             # stale tick forever, TickPump dedupes it, and _on_tick
@@ -7012,11 +6937,10 @@ class MT5Runner:
             # work below, so a stopped engine stops polling
             # immediately. Without it the threads looped forever
             # after run() returned (only stop() set the flag), and
-            # a leaked poller kept polling — and reclaiming — into
-            # whatever ran next in the same process (2026-12-05:
-            # a leaked poller from an earlier battery test invoked
-            # the next test's patched claim and tripped its
-            # claim-started event before that test's own engine
+            # a leaked poller kept polling into whatever ran next
+            # in the same process (2026-12-05: a leaked poller
+            # from an earlier battery test answered the next
+            # test's patched API before that test's own engine
             # had even pinged).
             self._stopped = True
             # Cancel every pending order.  A resting
@@ -25445,505 +25369,10 @@ class MT5Runner:
                 print("MT5 engine: WARNING: dry-poll alarm failed: "
                       f"{exc}", flush=True)
 
-    def _claim_once_guarded(self) -> None:
-        """Run the startup claim exactly once, serialized.
-
-        The poller thread claims first; a second caller (the
-        pre-pump fallback) sees the done-event and returns instead
-        of re-enumerating. The heartbeat lets the claim watchdog
-        page if the claim itself overstays its bound. Never raises
-        out of the inner claim (see the method); a raise here
-        would still release the lock via finally.
-        """
-        self._tg_claim_lock.acquire()
-        try:
-            if self._tg_claim_done.is_set():
-                return
-            self._tg_claim_started_ts = time.monotonic()
-            self._tg_claim_paged = False
-            try:
-                self._claim_getupdates_ownership()
-            finally:
-                self._tg_claim_started_ts = None
-                self._tg_claim_done.set()
-            # The startup claim IS the last re-claim: a re-claim
-            # right after it would just repeat the enumeration.
-            self._tg_last_reclaim_ts = time.time()
-        finally:
-            self._tg_claim_lock.release()
-
-    def _wait_for_startup_claim(self, *, timeout_s: float = 120.0) -> bool:
-        """Wait for the startup claim to land before warmup.
-
-        The poller thread claims first (its job — it started
-        before the warm start); this waits for its done-event.
-        When the thread failed to start, claim synchronously on
-        the main thread instead (the pre-pump fallback shape,
-        moved before warmup): a previous run's done-event is
-        cleared first, so this run's gate is satisfied only by
-        this run's claim.  A claim that never lands is a WARNING,
-        never a hang: warmup proceeds after the bound, the claim
-        keeps running on the poller thread, and the claim watchdog
-        still pages at its own bound.  Returns True when the
-        claim landed, False on timeout.
-        """
-        poller = getattr(self, "_tg_poller_thread", None)
-        done = getattr(self, "_tg_claim_done", None)
-        if done is None:
-            return False
-        if poller is None or not poller.is_alive():
-            done.clear()
-            self._claim_once_guarded()
-            return done.is_set()
-        landed = done.wait(timeout=timeout_s)
-        if not landed:
-            self._send_startup_progress(
-                "MT5 startup: WARNING: sole-poller claim has not "
-                f"landed after {timeout_s:.0f}s — warmup proceeds "
-                "anyway; the claim keeps running on the poller "
-                "thread.")
-        return landed
-
-    def _claim_getupdates_ownership(self) -> None:
-        """Startup: exactly one engine polls the bot token.
-
-        Runs after warm start, before the tick pump: if this startup
-        then fails, the older engine is still alive and managing.
-        Terminates OLDER duplicate engine processes (same
-        ``run_mt5.py`` entry point, polling) so the newest code is
-        the one poller — and YIELDS (stops polling, loudly) when a
-        NEWER poller already lives AND proves it answers, instead
-        of polling alongside it.  A newer poller that holds the
-        poll but never answers is terminated on takeover instead
-        (see sole_poller).  The outcome is printed and journaled
-        either way, with every engine process on the box named
-        (code version, start time, last poll) — a second poller
-        must never again be invisible.  Never raises, never kills
-        anything that is not this engine — see sole_poller.
-        """
-        if not getattr(self.cfg, "poll_commands", True):
-            return
-        try:
-            from .sole_poller import claim_sole_poller
-            outcome = claim_sole_poller(
-                heartbeat_dir=self._poll_heartbeat_dir(),
-                own_code=_own_code_or_unknown())
-        except Exception as exc:  # noqa: BLE001 - claim never kills startup
-            self.journal.log_note(
-                f"mt5: sole-poller check failed: {exc}")
-            print(f"MT5 startup: WARNING: sole-poller check failed: "
-                  f"{exc}", flush=True)
-            # The failure reaches Telegram too: a silent claim used
-            # to look exactly like a dead engine (2026-12-05: the
-            # ping arrived, the claim message never did, commands
-            # stayed silent). _send_startup_progress never raises.
-            try:
-                self._send_startup_progress(
-                    f"sole-poller: WARNING: sole-poller check failed: "
-                    f"{exc}\ncode: "
-                    f"{_own_code_or_unknown() or 'unknown'}")
-            except Exception:  # noqa: BLE001 - report is best-effort
-                _log.debug("sole-poller failure report failed",
-                           exc_info=True)
-            return
-        note = str(outcome.get("note") or "")
-        # ALWAYS printed and sent: a clean check used to print
-        # nothing and journal only, so a clean start was
-        # indistinguishable from older code without the self-heal —
-        # the 2026-12-04 screenshot could not prove which code the
-        # box runs.  The note rides the startup progress message to
-        # chat, with the code version, so the next screenshot
-        # settles it in one glance.
-        warn = "WARNING: " if (outcome.get("still_present")
-                               or outcome.get("yield_to")
-                               or outcome.get("takeover_failed")) else ""
-        self.journal.log_note(f"mt5: {note}")
-        # Built defensively: a raise while building the text (code
-        # version) used to sink the whole send, so the claim
-        # message never arrived at all.
-        try:
-            code = _code_version()
-        except Exception:  # noqa: BLE001 - version is a label only
-            code = "unknown"
-        self._send_startup_progress(
-            f"sole-poller: {warn}{note}\ncode: {code}")
-        # A newer poller already lives and proves it answers:
-        # yield BEFORE the pump, so this process never polls
-        # alongside it.  The progress message above already
-        # announced it (announce=False).  The holder's code and
-        # start time ride along so the watchdog tells the truth
-        # about who answers while this engine stands by.
-        if outcome.get("yield_to"):
-            holders = {}
-            for c in outcome.get("consumers") or []:
-                if c["pid"] in set(outcome["yield_to"]):
-                    started = c.get("started")
-                    holders[c["pid"]] = {
-                        "code": c.get("code") or "unknown",
-                        "started": (started.strftime("%Y-%m-%d %H:%M UTC")
-                                    if started is not None
-                                    else "start time unknown")}
-            self._yield_getupdates_to(outcome["yield_to"],
-                                      announce=False,
-                                      holder_info=holders)
-
-    def _yield_getupdates_to(self, pids, *, announce=True,
-                             holder_info=None) -> None:
-        """Stop polling: another engine owns getUpdates now.
-
-        Provisional, never terminal (2026-12-05: the fresh engine
-        yielded to a newer duplicate that held the poll but never
-        answered, and BOTH engines went silent — the yielded
-        engine must keep watching and take over the moment the
-        holder goes deaf; see _poll_loop's standby watch).  Loud:
-        journal + console always; an outbound alert as well when
-        the yield happens mid-run (the startup progress message
-        already announced a startup yield).  The holder's code and
-        start time (holder_info: pid -> {"code", "started"}) ride
-        along so the watchdog names who answers while this engine
-        stands by.  This engine's poll heartbeat STAYS on yield,
-        marked yielded (round 8): deleting it let the next claim
-        read a live standby as a stale orphan and taskkill it —
-        the file is the proof of life, and the yielded flag is
-        what tells the judges it is not polling.  Never raises.
-        """
-        if getattr(self, "_tg_yielded", False):
-            return
-        self._tg_yielded = True
-        self._tg_yielded_to = sorted(int(p) for p in pids)
-        self._tg_yielded_since = time.monotonic()
-        self._tg_yielded_recheck_ts = 0.0
-        self._tg_yielded_holders = dict(holder_info or {})
-        self._write_poll_heartbeat()
-        msg = ("MT5 engine yielded getUpdates to engine "
-               f"process(es) {sorted(int(p) for p in pids)} — this "
-               "engine no longer answers Telegram commands; the "
-               "other engine owns them now.")
-        try:
-            self.journal.log_note(f"mt5: {msg}")
-        except Exception:  # noqa: BLE001 - reporting never breaks run
-            _log.debug("yield journal note failed", exc_info=True)
-        print(f"MT5 startup: WARNING: {msg}", flush=True)
-        if announce:
-            try:
-                self._send_alert(f"⚠️ {msg}")
-            except Exception:  # noqa: BLE001 - alert is best-effort
-                _log.debug("yield alert send failed", exc_info=True)
-
-    def _resume_after_takeover(self, killed, holders,
-                               stale_age_s=None) -> None:
-        """Resume polling after the deaf holder is gone.
-
-        Clears the yield, leaves a fresh poll heartbeat so the
-        next starter sees a live poller, and announces the
-        takeover (journal + console + alert) naming the
-        terminated holder.  Never raises.
-        """
-        self._tg_yielded = False
-        self._tg_yielded_to = []
-        self._tg_yielded_holders = {}
-        self._tg_last_reclaim_ts = time.time()
-        self._write_poll_heartbeat()
-        if killed:
-            if stale_age_s is not None:
-                detail = (f"a command sat unanswered for "
-                          f"{stale_age_s:.0f}s while engine "
-                          f"{sorted(int(p) for p in holders)} held "
-                          "the poll — terminated")
-            else:
-                detail = (f"deaf duplicate engine process(es) "
-                          f"{sorted(int(p) for p in killed)} "
-                          "terminated (no poll heartbeat — it held "
-                          "the poll but never answered)")
-            msg = ("MT5 engine took over getUpdates: " + detail +
-                   " — this engine answers commands now.")
-        else:
-            msg = ("MT5 engine resumed getUpdates: the newer "
-                   "duplicate engine is gone — this engine answers "
-                   "commands now.")
-        try:
-            self.journal.log_note(f"mt5: {msg}")
-        except Exception:  # noqa: BLE001 - reporting never breaks run
-            _log.debug("takeover journal note failed", exc_info=True)
-        print(f"MT5 startup: {msg}", flush=True)
-        try:
-            self._send_alert(f"⚠️ {msg}")
-        except Exception:  # noqa: BLE001 - alert is best-effort
-            _log.debug("takeover alert send failed", exc_info=True)
-
-    def _peek_stale_update(self, holder_started_at=None) -> float | None:
-        """Oldest unanswered update's age in seconds, or None.
-
-        One getUpdates peek WITHOUT advancing the offset: the
-        updates stay pending for their poller.  A peek that finds
-        an update older than the stale window (120s) means the
-        holder left a command sitting unanswered through 2+ of
-        its poll cycles — it polls but never answers.  A fresh
-        update proves nothing (the holder takes it on its next
-        poll).  ``holder_started_at`` (epoch seconds, when known)
-        bounds the evidence: only updates that arrived AFTER the
-        holder started count — an older update is pre-ownership
-        backlog the holder drains on its first poll, not proof it
-        ignores commands (2026-12-06: the peek killed a brand-new
-        engine at qm_d1 on backlog it had not had a chance to
-        drain).  Never raises; None when the peek cannot run or
-        nothing dated is sitting.
-        """
-        try:
-            res = self._tg_api("getUpdates",
-                               {"offset": self._tg_offset,
-                                "timeout": 0})
-        except Exception:  # noqa: BLE001 - peek is best-effort
-            return None
-        try:
-            updates = (res or {}).get("result", []) or []
-        except Exception:  # noqa: BLE001 - malformed peek result
-            return None
-        now = time.time()
-        ages: list[float] = []
-        for upd in updates:
-            if not isinstance(upd, dict):
-                continue
-            msg = upd.get("message") or {}
-            date = msg.get("date")
-            if date is None:
-                cb = upd.get("callback_query") or {}
-                date = (cb.get("message") or {}).get("date")
-            try:
-                ts = float(date) if date is not None else None
-            except (TypeError, ValueError):
-                ts = None
-            if ts is None:
-                continue
-            if (holder_started_at is not None
-                    and ts <= holder_started_at):
-                continue
-            ages.append(now - ts)
-        if not ages:
-            return None
-        oldest = max(ages)
-        return oldest if oldest > 120.0 else None
-
-    def _yielded_recheck(self, stats: dict | None) -> None:
-        """Standby watch: a yielded engine re-checks the holder.
-
-        Every 60s: re-run the claim (grace elapsed once 120s have
-        passed since the yield) and peek at getUpdates without
-        consuming.  A takeover outcome, an empty yield_to (the
-        holder is gone), or a stale update sitting unanswered all
-        mean the holder is deaf: terminate it and resume polling
-        in this thread.  A live holder is left alone.  Never
-        raises.
-        """
-        try:
-            now_m = time.monotonic()
-            last = getattr(self, "_tg_yielded_recheck_ts", 0.0) or 0.0
-            if now_m - last < 60.0:
-                return
-            self._tg_yielded_recheck_ts = now_m
-            since = getattr(self, "_tg_yielded_since", None)
-            grace = since is None or now_m - since >= 120.0
-            try:
-                from .sole_poller import claim_sole_poller
-                outcome = claim_sole_poller(
-                    heartbeat_dir=self._poll_heartbeat_dir(),
-                    grace_elapsed=grace,
-                    own_code=_own_code_or_unknown())
-            except Exception:  # noqa: BLE001 - retry next round
-                _log.debug("yielded re-claim failed", exc_info=True)
-                return
-            try:
-                self.journal.log_note(
-                    "mt5: sole-poller standby re-check: "
-                    f"{outcome.get('note') or ''}")
-            except Exception:  # noqa: BLE001 - journal best-effort
-                _log.debug("standby re-check journal note failed",
-                           exc_info=True)
-            if outcome.get("takeover") or not outcome.get("yield_to"):
-                self._resume_after_takeover(
-                    outcome.get("takeover") or [],
-                    outcome.get("yield_to") or [])
-                return
-            # The holder claims to poll: prove it consumes.  A
-            # stale update sitting unanswered means it polls but
-            # never answers — terminate it and take the poll.
-            # The peek is NOT evidence against a holder that
-            # proves it answers: a fresh poll heartbeat means the
-            # holder polls, and a stale-looking update during its
-            # claim/drain window is the peek's own frozen offset,
-            # not deafness (2026-12-06: the peek killed a
-            # brand-new engine at qm_d1 despite its fresh
-            # heartbeat).  Only holders with NO fresh heartbeat
-            # are peek-kill candidates; the peek counts only
-            # updates that arrived after the oldest candidate
-            # started (pre-ownership backlog is drained, not
-            # ignored).  A holder with no consumer entry has no
-            # freshness evidence and stays a candidate, as today.
-            # A holder that never polled (polls == 0) is still
-            # starting up — its heartbeat is stale because the
-            # poller has not had a chance to poll yet (claim
-            # enumeration / warm-start lock), not because it is
-            # deaf — and is never a peek-kill candidate: the claim
-            # already exempts it (sole_poller._is_deaf), and the
-            # peek must too (2026-12-07: the death at the history
-            # fetch). A holder with no heartbeat at all (polls
-            # unknown, None) stays a candidate, as today.
-            holders = list(getattr(self, "_tg_yielded_to", []) or [])
-            by_pid = {c["pid"]: c
-                      for c in outcome.get("consumers") or []
-                      if isinstance(c, dict)}
-            # Round 8: a yielded holder does not own the poll — it
-            # never answers commands, and a stale update is not
-            # its fault. It is neither "fresh" (it proves nothing
-            # about the poll) nor a peek-kill candidate: the
-            # _tg_yielded_to list goes stale when a holder yields
-            # away, so the peek must never kill a live standby on
-            # its strength. The claim path already decides whether
-            # to resume when the only holders are yielded
-            # (yield_to excludes them).
-            fresh = [pid for pid in holders
-                     if (by_pid.get(pid) or {}).get("answering")
-                     and not (by_pid.get(pid) or {}).get("yielded")]
-            candidates = [pid for pid in holders
-                          if pid not in fresh
-                          and not (by_pid.get(pid) or {}).get(
-                              "yielded")
-                          and (by_pid.get(pid) or {}).get("polls")
-                          != 0]
-            if not candidates:
-                yielded_holders = [
-                    pid for pid in holders
-                    if (by_pid.get(pid) or {}).get("yielded")]
-                try:
-                    if yielded_holders:
-                        self.journal.log_note(
-                            "mt5: standby re-check: holder(s) "
-                            f"{sorted(yielded_holders)} are yielded "
-                            "standbys (not polling — a stale-looking "
-                            "update is not their fault); still "
-                            "yielded")
-                    else:
-                        self.journal.log_note(
-                            "mt5: standby re-check: holder(s) "
-                            f"{sorted(fresh)} prove they answer "
-                            "(fresh poll heartbeat) — a stale-looking "
-                            "update is the frozen-offset peek, not "
-                            "deafness; still yielded")
-                except Exception:  # noqa: BLE001 - journal best-effort
-                    _log.debug("standby re-check note failed",
-                               exc_info=True)
-                return
-            started_ts = None
-            for pid in candidates:
-                started = (by_pid.get(pid) or {}).get("started")
-                if started is None:
-                    continue
-                try:
-                    ts = started.timestamp()
-                except (AttributeError, TypeError, ValueError):
-                    continue
-                started_ts = ts if started_ts is None \
-                    else min(started_ts, ts)
-            stale = self._peek_stale_update(
-                holder_started_at=started_ts)
-            if stale is None:
-                return
-            try:
-                from .sole_poller import terminate_processes
-                killed, _still = terminate_processes(candidates)
-            except Exception:  # noqa: BLE001 - holder stays, retry
-                killed = []
-            if killed:
-                if fresh:
-                    # The deaf holders are gone, but a holder
-                    # that proves it answers still owns the poll:
-                    # stay yielded to it instead of resuming into
-                    # a poll race alongside it.
-                    self._tg_yielded_to = sorted(fresh)
-                    try:
-                        self.journal.log_note(
-                            "mt5: standby re-check: terminated "
-                            f"deaf holder(s) {sorted(killed)}; "
-                            "still yielded to "
-                            f"{sorted(fresh)} (fresh poll "
-                            "heartbeat)")
-                    except Exception:  # noqa: BLE001 - journal
-                        _log.debug("standby re-check note failed",
-                                   exc_info=True)
-                    print(f"MT5 startup: standby re-check: "
-                          f"terminated deaf holder(s) "
-                          f"{sorted(killed)}; still yielded to "
-                          f"{sorted(fresh)}", flush=True)
-                else:
-                    self._resume_after_takeover(killed, holders,
-                                                stale_age_s=stale)
-            else:
-                try:
-                    self.journal.log_note(
-                        "mt5: standby re-check: a command sat "
-                        f"unanswered for {stale:.0f}s but holder "
-                        f"{candidates} could not be terminated — "
-                        "still yielded")
-                except Exception:  # noqa: BLE001 - journal best-effort
-                    _log.debug("standby re-check note failed",
-                               exc_info=True)
-        except Exception:  # noqa: BLE001 - standby watch never breaks run
-            _log.debug("yielded re-check failed", exc_info=True)
-
-    def _reclaim_getupdates_ownership(self) -> None:
-        """Periodic re-claim: a newer poller may appear after startup.
-
-        The startup kill is once-only — if it failed, or the newer
-        engine started later, the old code polled alongside it
-        forever (and the dry-poll alarm cannot fire on a weekend,
-        when no fresh ticks arrive).  Re-claim re-runs the claim
-        off wall time (enumeration needs no ticks) and yields the
-        moment a newer poller is found.  Never raises; a failed
-        re-claim simply retries at the next interval.
-        """
-        if not getattr(self.cfg, "poll_commands", True):
-            return
-        if getattr(self, "_tg_yielded", False):
-            return
-        try:
-            every = float(getattr(self, "_tg_reclaim_every_s", 600))
-        except (TypeError, ValueError):
-            every = 600.0
-        now = time.time()
-        last = getattr(self, "_tg_last_reclaim_ts", None)
-        if last is not None and now - last < every:
-            return
-        self._tg_last_reclaim_ts = now
-        try:
-            from .sole_poller import claim_sole_poller
-            outcome = claim_sole_poller(
-                heartbeat_dir=self._poll_heartbeat_dir())
-        except Exception:  # noqa: BLE001 - re-claim never breaks poll
-            return
-        try:
-            self.journal.log_note(
-                "mt5: sole-poller re-claim: "
-                f"{outcome.get('note') or ''}")
-        except Exception:  # noqa: BLE001 - journal is best-effort
-            _log.debug("re-claim journal note failed", exc_info=True)
-        if outcome.get("yield_to"):
-            holders = {}
-            for c in outcome.get("consumers") or []:
-                if c["pid"] in set(outcome["yield_to"]):
-                    started = c.get("started")
-                    holders[c["pid"]] = {
-                        "code": c.get("code") or "unknown",
-                        "started": (started.strftime("%Y-%m-%d %H:%M UTC")
-                                    if started is not None
-                                    else "start time unknown")}
-            self._yield_getupdates_to(outcome["yield_to"],
-                                      holder_info=holders)
-
     def _start_command_poller(self, stats: dict | None) -> None:
         """Start the command-poller thread (after the ping, before
         warmup). Silent no-op when polling is off or the thread
-        cannot start — the pump's own poll calls are the fallback,
-        and the pre-pump claim then runs synchronously (old path).
+        cannot start — the pump's own poll calls are the fallback.
         Never raises into startup.
         """
         if not getattr(self.cfg, "poll_commands", True):
@@ -25956,22 +25385,6 @@ class MT5Runner:
         _thread = getattr(self, "_tg_poller_thread", None)
         if _thread is not None and _thread.is_alive():
             return
-        self._tg_claim_pending = True
-        # The poll heartbeat is this engine's proof of life for the
-        # next starter's claim — leave it before the thread starts
-        # claiming, so a starter that races this one still sees it.
-        self._write_poll_heartbeat()
-        # A fresh claim per run: the runner is reused across
-        # in-process restarts and _tg_claim_done stays set from the
-        # previous run — without the reset the restarted run's
-        # claim is skipped (the guard returns at once) and the
-        # warmup gate below would pass on a stale claim.  Cleared
-        # only when a NEW thread actually starts: when the old
-        # thread is still alive this method returns early above
-        # and the old claim's done-event rightly stands.
-        _done = getattr(self, "_tg_claim_done", None)
-        if _done is not None:
-            _done.clear()
         try:
             thread = threading.Thread(
                 target=self._poll_loop, args=(stats,),
@@ -25980,7 +25393,6 @@ class MT5Runner:
             thread.start()
         except Exception as exc:  # noqa: BLE001 - fallback is pump
             self._tg_poller_thread = None
-            self._tg_claim_pending = False
             try:
                 self.journal.log_note(
                     "mt5: command-poller thread failed to start: "
@@ -25994,14 +25406,12 @@ class MT5Runner:
     def _start_watchdog_thread(self) -> None:
         """Start the watchdog thread (after the ping, before warmup).
 
-        One daemon thread, checking BOTH watchdogs every second
-        until the engine stops: a warmup step overstaying its bound,
-        and a startup claim overstaying its bound. It runs
-        independent of the pump and the poller — the poller thread
-        cannot check the claim watchdog while it is stuck inside
-        the claim, and the pump does not exist until warmup
-        finishes, so without this thread a claim stuck during
-        warmup paged nobody. Never raises into startup.
+        One daemon thread, checking the warmup watchdog every
+        second until the engine stops, and writing the process
+        heartbeat. It runs independent of the pump and the poller —
+        the pump does not exist until warmup finishes, so without
+        this thread a warmup stuck before the pump paged nobody.
+        Never raises into startup.
 
         A dead thread is NOT a live one: run()'s finally sets
         _stopped, which ends this thread — after an in-process
@@ -26021,26 +25431,22 @@ class MT5Runner:
             thread.start()
         except Exception as exc:  # noqa: BLE001 - watchdogs are
             # best-effort; the poller loop + on_idle still check.
-            # LOUD, not debug-only: a watchdog that never starts is
-            # exactly how a starting engine's poll heartbeat goes
-            # stale and gets it taskkilled (2026-12-07 round 7) —
+            # LOUD, not debug-only: a watchdog that never starts
+            # leaves a starting engine with no stuck-warmup page
+            # and no process heartbeat (2026-12-07 round 7) —
             # the console must say so instead of going quiet.
             _log.debug("watchdog thread failed to start: %s", exc)
             print("MT5 startup: WARNING: watchdog thread failed "
                   f"to start: {exc}", flush=True)
 
     def _watchdog_loop(self) -> None:
-        """Both watchdog checks, every second, until stopped."""
+        """Warmup watchdog check + process heartbeat, every second,
+        until stopped."""
         while not self._stopped:
             try:
                 self._watchdog_check()
             except Exception:  # noqa: BLE001 - watchdog never breaks
                 _log.debug("warmup watchdog check failed",
-                           exc_info=True)
-            try:
-                self._check_claim_watchdog()
-            except Exception:  # noqa: BLE001 - watchdog never breaks
-                _log.debug("claim watchdog check failed",
                            exc_info=True)
             # Process heartbeat: proof of life for the next start
             # (a hard kill leaves the last beat behind).  Throttled
@@ -26054,133 +25460,18 @@ class MT5Runner:
             except Exception:  # noqa: BLE001 - heartbeat never breaks
                 _log.debug("process heartbeat write failed",
                            exc_info=True)
-            # Startup liveness for the poll claim: while the pump has
-            # not started, the poll heartbeat is this engine's proof
-            # it is alive (not deaf) — the poller cannot refresh it
-            # while it is stuck in the claim or behind warm_start_all's
-            # lock, and a stale one gets this engine taskkilled by a
-            # yielded standby's re-check (2026-12-07).
-            try:
-                self._refresh_startup_poll_heartbeat()
-            except Exception:  # noqa: BLE001 - heartbeat never breaks
-                _log.debug("startup poll heartbeat refresh failed",
-                           exc_info=True)
             time.sleep(1.0)
-
-    def _poll_heartbeat_dir(self) -> str:
-        """Directory holding the poll heartbeat files (the journal dir)."""
-        return os.path.dirname(os.path.abspath(str(self.cfg.journal_path)))
-
-    def _poll_heartbeat_path(self) -> str:
-        return os.path.join(self._poll_heartbeat_dir(),
-                            f"mt5_poll_{os.getpid()}.json")
-
-    def _write_poll_heartbeat(self) -> None:
-        """Leave a poll heartbeat for the next starter's claim.
-
-        ``{pid, code, started_at, last_poll_at, polls, yielded,
-        yielded_to}`` — the only evidence a duplicate engine
-        answers.  Atomic tmp + replace, NO fsync: a liveness hint,
-        not durable state; a torn file reads as missing.  Written
-        at run start (before feed connect — round 6: the file must
-        exist from second zero, or a >120s connect leaves the
-        engine heartbeat-less and a standby's re-check judges it
-        deaf), at poller start, and refreshed on poll success
-        (throttled to 30s).  ``yielded`` rides the file too
-        (round 8): a yielded engine keeps its heartbeat, marked
-        yielded, so the next claim reads it as a live standby
-        instead of a stale orphan — the yield no longer deletes
-        the file.  Never raises.
-        """
-        try:
-            now = time.time()
-            started = getattr(self, "_tg_process_started_ts", now)
-            data = {"pid": os.getpid(),
-                    "code": _code_version(),
-                    "started_at": datetime.fromtimestamp(
-                        started, tz=timezone.utc).isoformat(),
-                    "last_poll_at": datetime.fromtimestamp(
-                        now, tz=timezone.utc).isoformat(),
-                    "polls": int(getattr(self, "_tg_polls_total", 0)),
-                    "yielded": bool(getattr(self, "_tg_yielded",
-                                            False)),
-                    "yielded_to": sorted(
-                        int(p) for p in
-                        getattr(self, "_tg_yielded_to", []) or [])}
-            path = self._poll_heartbeat_path()
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(data))
-            os.replace(tmp, path)
-        except Exception:  # noqa: BLE001 - heartbeat never breaks run
-            _log.debug("poll heartbeat write failed", exc_info=True)
-
-    def _refresh_startup_poll_heartbeat(self) -> None:
-        """Keep the poll heartbeat fresh while the engine is still starting up.
-
-        The watchdog thread runs every second during warm start, independent
-        of the command-poller thread and the worker-client lock — so it is
-        the one thread that can prove this engine alive while the poller is
-        stuck inside the startup claim (CIM+wmic enumeration, 20–120s+) or
-        blocked behind the main thread's multi-minute ``warm_start_all``
-        (any feed-needing command holds the lock). Without this, the
-        heartbeat written at poller start goes stale past 120s and a yielded
-        standby's re-check judges this starting engine deaf and taskkills it
-        (2026-12-07: the death at the history fetch, exit 1, phase startup,
-        no traceback — the worker's EINVAL write failure was the aftermath,
-        not the cause).
-
-        Bounded to startup: once the pump has started the poller owns the
-        heartbeat again, so a genuinely dead poller still goes stale and the
-        standby can still take over. Never raises.
-        """
-        if getattr(self, "_tg_pump_started", False):
-            return
-        if not getattr(self.cfg, "poll_commands", True):
-            return
-        try:
-            now_m = time.monotonic()
-            if now_m - getattr(self, "_tg_heartbeat_last_write",
-                               0.0) < 30.0:
-                return
-            self._tg_heartbeat_last_write = now_m
-            self._write_poll_heartbeat()
-        except Exception:  # noqa: BLE001 - heartbeat never breaks run
-            _log.debug("startup poll heartbeat refresh failed",
-                       exc_info=True)
 
     def _poll_loop(self, stats: dict | None) -> None:
         """Command polling on its own thread, from the ping onward.
 
-        The claim runs here (not on the main thread): warmup takes
-        minutes on this box, and a tap during warmup used to wait
-        unanswered — then get eaten by the first-poll drain. The
-        thread claims, then polls every poll_interval_seconds
-        until the engine stops; the pump's own poll calls are the
-        backup (serialized by the poll lock). The watchdog check
-        runs here too: this thread keeps looping even while the
-        main thread is stuck in a warmup pass.
-
-        A yielded engine does NOT exit: the thread stays alive as
-        a standby watch (see _yielded_recheck) and takes the poll
-        back the moment the holder goes deaf — exiting would leave
-        a deaf holder unchallenged forever, which is exactly how
-        the 2026-12-05 silence happened (the fresh engine yielded
-        to 5844 and both went quiet). Never raises.
+        The thread polls every poll_interval_seconds until the
+        engine stops; the pump's own poll calls are the backup
+        (serialized by the poll lock). The watchdog check runs
+        here too: this thread keeps looping even while the main
+        thread is stuck in a warmup pass. Never raises.
         """
-        try:
-            self._claim_once_guarded()
-        except Exception:  # noqa: BLE001 - claim never raises; belt
-            _log.debug("poller claim failed", exc_info=True)
         while not self._stopped:
-            if getattr(self, "_tg_yielded", False):
-                try:
-                    self._yielded_recheck(stats)
-                except Exception:  # noqa: BLE001 - watch never breaks
-                    _log.debug("yielded re-check failed",
-                               exc_info=True)
-                time.sleep(1.0)
-                continue
             try:
                 self._poll_telegram_commands(stats)
             except Exception:  # noqa: BLE001 - poller never breaks
@@ -26199,11 +25490,8 @@ class MT5Runner:
         the main thread is stuck in a warmup pass): a step running
         longer than the bound is named in chat with its elapsed
         time, once per step. Page, don't kill: the owner decides
-        on a restart.  The message tells the truth about who
-        answers: a yielded engine NEVER claims "commands still
-        answer" — it names the holder that owns them (2026-12-05:
-        the stuck-qm_m5 page said commands answer while this
-        engine had yielded to a deaf duplicate).  Never raises.
+        on a restart. The message says commands still answer —
+        this engine polls and answers them. Never raises.
         """
         step = getattr(self, "_tg_warmup_step", None)
         since = getattr(self, "_tg_warmup_step_since", None)
@@ -26219,26 +25507,10 @@ class MT5Runner:
         if elapsed < bound:
             return
         self._tg_warmup_step_paged = True
-        if getattr(self, "_tg_yielded", False):
-            holders = getattr(self, "_tg_yielded_to", []) or []
-            info = getattr(self, "_tg_yielded_holders", {}) or {}
-            parts = []
-            for pid in holders:
-                holder = info.get(pid) or {}
-                parts.append(f"engine PID {pid} (code "
-                             f"{holder.get('code') or 'unknown'})")
-            holder_txt = ", ".join(parts) if parts else "another engine"
-            msg = (f"⚠️ MT5 engine warmup stuck on {step} for "
-                   f"{elapsed:.0f}s (over {bound:.0f}s) — the engine "
-                   "is not trading yet; this engine yielded "
-                   f"getUpdates to {holder_txt} and does NOT answer "
-                   "commands — the other engine owns them. Restart "
-                   "that engine if it does not finish.")
-        else:
-            msg = (f"⚠️ MT5 engine warmup stuck on {step} for "
-                   f"{elapsed:.0f}s (over {bound:.0f}s) — the engine "
-                   "is not trading yet; commands still answer. "
-                   "Restart the engine if it does not finish.")
+        msg = (f"⚠️ MT5 engine warmup stuck on {step} for "
+               f"{elapsed:.0f}s (over {bound:.0f}s) — the engine "
+               "is not trading yet; commands still answer. "
+               "Restart the engine if it does not finish.")
         try:
             self.journal.log_note(
                 f"mt5: warmup stuck on {step}: {elapsed:.0f}s")
@@ -26250,45 +25522,6 @@ class MT5Runner:
             self._send_alert(msg)
         except Exception:  # noqa: BLE001 - page is best-effort
             _log.debug("warmup watchdog page failed", exc_info=True)
-
-    def _check_claim_watchdog(self) -> None:
-        """Page the owner if the startup claim itself overstays.
-
-        Runs on the pump's on_idle path (every spin, even while
-        the claim is pending): the poller thread is blocked inside
-        the claim and cannot check itself. Once per claim. Never
-        raises.
-        """
-        if not getattr(self, "_tg_claim_pending", False):
-            return
-        if self._tg_claim_done.is_set():
-            return
-        started = getattr(self, "_tg_claim_started_ts", None)
-        if started is None or getattr(self, "_tg_claim_paged", False):
-            return
-        try:
-            bound = float(getattr(self, "_tg_claim_watchdog_s", 300.0))
-        except (TypeError, ValueError):
-            bound = 300.0
-        elapsed = time.monotonic() - started
-        if elapsed < bound:
-            return
-        self._tg_claim_paged = True
-        msg = (f"⚠️ MT5 engine sole-poller claim stuck for "
-               f"{elapsed:.0f}s (over {bound:.0f}s) — commands are "
-               "not being polled yet; the engine keeps trading and "
-               "will poll the moment the claim lands.")
-        try:
-            self.journal.log_note(
-                f"mt5: sole-poller claim stuck: {elapsed:.0f}s")
-        except Exception:  # noqa: BLE001 - reporting never breaks
-            _log.debug("claim watchdog journal note failed",
-                       exc_info=True)
-        print(f"MT5 startup: WARNING: {msg}", flush=True)
-        try:
-            self._send_alert(msg)
-        except Exception:  # noqa: BLE001 - page is best-effort
-            _log.debug("claim watchdog page failed", exc_info=True)
 
     def _warmup_step(self, name: str, fn, *args, **kwargs):
         """One warmup pass, loud at start (console) and finish (chat).
@@ -26386,22 +25619,6 @@ class MT5Runner:
         (2026-12-04 live defect). The failure is journaled here and
         the next tick polls again.
         """
-        # Claim watchdog first: the pump's on_idle is the checker
-        # (it runs every spin even while the claim is pending).
-        try:
-            self._check_claim_watchdog()
-        except Exception:  # noqa: BLE001 - watchdog never breaks poll
-            _log.debug("claim watchdog check failed", exc_info=True)
-        # Claim gate: while the poller thread's startup claim is
-        # still running, the pump must not poll alongside the older
-        # engine the claim has not killed yet. The thread polls the
-        # moment its claim lands. Direct-call tests (no thread) are
-        # unaffected: pending is False until _start_command_poller.
-        _claim_done = getattr(self, "_tg_claim_done", None)
-        if getattr(self, "_tg_claim_pending", False) \
-                and _claim_done is not None \
-                and not _claim_done.is_set():
-            return
         # Poll lock: the thread and the pump are the two pollers in
         # this process — at most one getUpdates call + dispatch runs
         # at a time (same offset). Non-blocking: the loser skips
@@ -26410,12 +25627,6 @@ class MT5Runner:
         if _lock is not None and not _lock.acquire(blocking=False):
             return
         try:
-            # Periodic re-claim (lane-gs-poll-thief): a newer poller
-            # may appear after startup, and the dry-poll alarm
-            # cannot fire on a weekend (no fresh ticks) — so the
-            # re-claim, which needs no ticks, is the backstop that
-            # yields this poller.  Never raises into the poll path.
-            self._reclaim_getupdates_ownership()
             self._poll_telegram_commands_inner(stats)
         except Exception as exc:  # noqa: BLE001 - poller never breaks
             try:
@@ -26459,10 +25670,11 @@ class MT5Runner:
         """One getUpdates poll + owner-command dispatch (see the
         wrapper for the never-raise contract).
 
-        ON by default: this engine OWNS getUpdates — one consumer
-        only (see the sole-poller claim + standby watch).  First poll
-        only syncs the offset (drains the backlog without answering
-        stale commands); later polls answer.
+        ON by default: this engine polls getUpdates — the
+        supervisor's startup clear is the only duplicate
+        mechanism.  First poll only syncs the offset (drains the
+        backlog without answering stale commands); later polls
+        answer.
         A poll failure is LOUD (lane-gs-pollfix): journaled, printed
         (deduped), and the owner is paged after 3 consecutive
         failures — it must never again look like "no new commands".
@@ -26471,11 +25683,6 @@ class MT5Runner:
         counters) is threaded to Confirm taps.
         """
         if not self.cfg.poll_commands:
-            return
-        if getattr(self, "_tg_yielded", False):
-            # Yielded getUpdates to a newer engine (startup or
-            # re-claim): this engine stands by and resumes only
-            # via the standby watch (_yielded_recheck).
             return
         now = time.monotonic()
         if now - self._last_poll < self.cfg.poll_interval_seconds:
@@ -26510,17 +25717,6 @@ class MT5Runner:
             self._report_first_poll()
             return
         self._record_poll_success()
-        # This poll proves the engine answers: refresh the
-        # heartbeat (throttled to 30s) so the next starter's claim
-        # — and a yielded engine's standby watch — can see it.
-        try:
-            now_m = time.monotonic()
-            if now_m - getattr(self, "_tg_heartbeat_last_write",
-                               0.0) >= 30.0:
-                self._tg_heartbeat_last_write = now_m
-                self._write_poll_heartbeat()
-        except Exception:  # noqa: BLE001 - heartbeat never breaks poll
-            _log.debug("poll heartbeat refresh failed", exc_info=True)
         updates = res.get("result", []) or []
         self._count_poll(len(updates))
         self._report_first_poll(len(updates))

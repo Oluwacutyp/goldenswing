@@ -19,12 +19,15 @@ that module instead of the real MetaTrader5 package.  Real MT5 is
 Windows-only and cannot run here — live proof stays owed after
 pull + restart.
 """
+import io
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
+import goldenswing.execution.mt5_worker as _mw
 from goldenswing.alerts.commands import CommandContext
 from goldenswing.execution.mt5_commands import _mt5_status
 from goldenswing.execution.mt5_isolated import (
@@ -287,3 +290,28 @@ def test_full_warmup_status_order_on_fake_mt5(tmp_path, monkeypatch,
     except Exception:  # noqa: BLE001, S110 - test teardown never
         # fails the test (the worker is already dead or stopped).
         pass
+
+
+class _BrokenStdout:
+    """A stdout whose write raises the Windows broken-pipe errno (EINVAL)."""
+
+
+    def write(self, text):
+        raise OSError(22, "Invalid argument")
+
+    def flush(self):
+        pass
+
+
+def test_worker_reply_write_failure_exits_cleanly(monkeypatch):
+    """Moved from tests/test_gs_engine_death_killer4.py (round 4,
+    deleted with the claim machinery 2026-12-07): the worker dies
+    writing a reply to a closed pipe (its engine died first) with
+    an uncaught OSError + exit 1. The worker's contract is 'reply,
+    never die': a failed write must end the loop cleanly (return 0)
+    so the engine — when alive — sees EOF and respawns it, instead
+    of a traceback that reads as the killer."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO(
+        '{"id": 1, "method": "ping", "args": {}}\n'))
+    monkeypatch.setattr(sys, "stdout", _BrokenStdout())
+    assert _mw.main() == 0

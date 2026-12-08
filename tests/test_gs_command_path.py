@@ -18,8 +18,8 @@ C. The running code version is unprovable from the screenshot: no
 Fix: the pump never dies on one bad tick (on_error hook +
 _tick_error streak + alert after 3); an unexpected pump exit alerts
 the owner in chat; the poller never raises out of the tick loop; the
-startup ping names the gate ids + code version; the sole-poller
-outcome is always printed + sent; a gated-out command gets a
+startup ping names the gate ids + code version; a gated-out
+command gets a
 rate-limited notice on the owner channel (the stranger still gets NO
 direct reply — dispatch itself stays silent).
 """
@@ -386,26 +386,6 @@ def test_code_version_is_a_real_marker():
     assert fn is not None, "no _code_version helper on the runner"
     assert fn()
     assert fn() != "0.1.0"
-
-
-# ------------------------------------------------------- C: sole-poller proof
-
-
-def test_sole_poller_outcome_printed_on_clean_check(
-        tmp_path, capsys, monkeypatch):
-    """A clean single poller must still print its outcome: on main
-    _claim_getupdates_ownership prints ONLY on killed/still_present,
-    so a clean start is indistinguishable from older code without
-    the self-heal. After the fix the note is always printed."""
-    monkeypatch.setattr(
-        "goldenswing.execution.sole_poller.claim_sole_poller",
-        lambda **kw: {"killed": [], "still_present": [], "checked": 1,
-                      "note": "sole-poller check: this is the only "
-                              "engine process"})
-    runner = _runner(tmp_path, senders=[])
-    runner._claim_getupdates_ownership()
-    out = capsys.readouterr().out
-    assert "sole-poller check: this is the only engine process" in out
 
 
 def test_poller_never_raises_out_of_the_loop(tmp_path, monkeypatch):

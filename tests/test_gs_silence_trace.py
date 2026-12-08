@@ -2,21 +2,20 @@
 health must arrive in a message the owner can see.
 
 Regression: 2026-12-05 — owner pulled 8d1a7b1f, the "MT5 engine
-started" ping arrived, but NO sole-poller startup message ever
-arrived and commands stayed silent (fourth fix that did not change
-the silence). Traced: the claim code itself works when it runs
-(harness in gs-silence-trace-verify); the engine can die in the
-UNGUARDED stretch between the startup try (which ends after the
-ping) and the pump try (which starts at the claim) — a raise in the
-post-ping warmup evaluations propagates out of run() to main(),
-which has no try/except and no restart loop, so the process exits
-with the ping as its last word. The claim's except path was also
-Telegram-silent, _note_tg_failure could raise on a broken journal,
-and no poll-health message ever arrived on a healthy engine.
+started" ping arrived, but no startup message ever arrived and
+commands stayed silent (fourth fix that did not change the
+silence). Traced: the engine can die in the UNGUARDED stretch
+between the startup try (which ends after the ping) and the pump
+try — a raise in the post-ping warmup evaluations propagates out
+of run() to main(), which has no try/except and no restart loop,
+so the process exits with the ping as its last word.
+_note_tg_failure could raise on a broken journal, and no
+poll-health message ever arrived on a healthy engine. The claim
+tests that used to live here (F2) are deleted with the claim
+(2026-12-07 started-one shape).
 """
 import pytest
 
-from goldenswing.execution import sole_poller as _sole_poller
 from goldenswing.execution.mt5_runner import MT5Runner
 from tests.test_mt5_startup_progress import (
     RecordingSender,
@@ -64,47 +63,6 @@ def test_warmup_raise_after_ping_sends_failed_to_start(tmp_path,
     assert _texts(sender).index(
         next(t for t in sender.texts if "MT5 engine started" in t)) < \
         _texts(sender).index(failed[0])
-
-
-# ------------------------------------------------------- F2: the claim
-
-
-def test_claim_raise_still_sends_telegram_message(tmp_path, monkeypatch):
-    """If claim_sole_poller() raises, the failure must reach Telegram,
-    not just the journal + console. On base no message arrives."""
-    runner = _control_runner(tmp_path)
-    sender = FakeSender()
-    runner.senders = [sender]
-    monkeypatch.setattr(
-        _sole_poller, "claim_sole_poller",
-        lambda *a, **k: (_ for _ in ()).throw(
-            RuntimeError("powershell down")))
-    runner._claim_getupdates_ownership()
-    assert any("sole-poller" in t and "failed" in t.lower()
-               for t in _texts(sender)), sender.texts
-
-
-def test_code_version_raise_still_sends_claim_message(tmp_path, monkeypatch):
-    """If _code_version() raises while the claim text is built,
-    the claim message must still arrive (code "unknown"), not
-    die inside the claim. (Was the OANDA-line seam; the engine
-    no longer has one — live is MT5 only, owner 2026-12-05.)"""
-    import goldenswing.execution.mt5_runner as _mr
-
-    runner = _control_runner(tmp_path)
-    sender = FakeSender()
-    runner.senders = [sender]
-    monkeypatch.setattr(
-        _mr, "_code_version",
-        lambda: (_ for _ in ()).throw(RuntimeError("git boom")))
-    # The real claim on Linux reports "Windows-only" — that is the
-    # note; the point is the message ARRIVES despite the raise.
-    runner._claim_getupdates_ownership()
-    assert any(t.startswith("sole-poller:") for t in _texts(sender)), \
-        sender.texts
-    assert any("code: unknown" in t for t in _texts(sender)), \
-        sender.texts
-    assert all("OANDA" not in t for t in _texts(sender)), sender.texts
 
 
 # ------------------------------------------------------- F3: the seam

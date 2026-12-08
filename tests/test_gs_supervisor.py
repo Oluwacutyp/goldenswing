@@ -1,38 +1,24 @@
-"""GS supervisor FATE-SEPARATION (2026-12-05, new evidence 22:47 MST):
-the owner pulled GS main 71d6a3d2, restarted, and the engine died at
-warmup qm_d1 AGAIN — but the supervisor did NOT revive it: the console
-shows "starting engine (attempt 1)" and NO attempt 2. The supervisor
-process itself exited after the single child death. R5's skip logic
-never ran because there was no restart at all.
+"""GS supervisor STARTED-ONE shape (2026-12-07): the owner pulled GS
+main ce8936f5, restarted, and the engine died at warmup trend_momentum
+AGAIN — two supervisors sharing one start token each spawned an
+engine, and the engines killed each other (the token exemption, the
+sole-poller claim, the heartbeat files, the re-checks). The machinery
+was the defect.
 
-Verified fate-sharing facts (from scripts/run_mt5.py as read):
-- The supervisor ran IN-PROCESS: main() called _supervise in the
-  very process the owner started as plain ``python scripts/run_mt5.py``,
-  with NO distinguishing flag on its command line — to any
-  process-matcher (including the sole-poller duplicate claim) it
-  looked exactly like a plain engine run.
-- The supervisor read mt5_DEATH / mt5_STOPPED after the child exited
-  with NO check that the marker was written during THIS child's
-  lifetime — a stale marker could misclassify the death, and the
-  supervisor overwrote DEATH only when it read None, so a stale
-  marker persisted and was re-read as every later death's marker.
-- Give-up cannot explain attempt 1 (rapid 0->1, needs 5) — so the
-  exit came from a stop/clean/deliberate return, a supervisor crash,
-  or an external kill (e.g. the claim). The lane does not guess:
-  every exit path is provably correct instead.
+The fix (this file proves it): the plain command ``python
+scripts/run_mt5.py`` IS the supervisor — main() runs _supervise in
+the same process, no re-exec, no flag, no token. At start the
+supervisor clears the field once (every other run_mt5.py process,
+own pid only exempt), then the restart loop lives in a MINIMAL
+supervisor process that never imports engine code. The supervisor
+returns without restarting ONLY on owner Ctrl+C, a deliberate-stop
+marker written during THIS child's lifetime, or a real give-up after
+N consecutive rapid child deaths. Every other child exit restarts —
+including exit 1, SIGKILL-equivalent, no marker, and stale markers
+present.
 
-The fix (this file proves it): the restart loop lives in a MINIMAL
-supervisor process that never imports engine code; main() re-execs
-itself with --mt5-supervisor so its command line can NEVER match the
-engine pattern; the claim excludes it by pid AND by flag; the
-supervisor returns without restarting ONLY on owner Ctrl+C, a
-deliberate-stop marker written during THIS child's lifetime, or a
-real give-up after N consecutive rapid child deaths. Every other
-child exit restarts — including exit 1, SIGKILL-equivalent, no
-marker, and stale markers present.
-
-Failing-first: every test here fails on the f638d377 base (no
-_supervise, no flags, no lifetime check).
+Failing-first: the supervise tests fail on the ce8936f5 base (no
+plain-start supervisor, token/execv shape).
 """
 import importlib.util
 import json
@@ -41,13 +27,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-
-from goldenswing.execution.sole_poller import claim_sole_poller
-from tests.test_gs_race_selfheal import (
-    _ENGINE_CMD,
-    FakeRun,
-    _cim_row,
-)
 
 
 def _load_run_mt5():
@@ -151,24 +130,6 @@ def _write_marker(tmp_path, name, text, *, age_s=0):
     return p
 
 
-# ------------------------------------------------------- the flags agree
-
-
-def test_supervisor_flag_agrees_between_entry_and_claim():
-    """The distinguishing flag is a literal in BOTH files (neither
-    may import the other for it — run_mt5.py's top level is
-    stdlib-only so the supervisor never imports engine code, and
-    sole_poller.py is stdlib-only too).  A drift between the two
-    literals would silently un-exclude the supervisor from the
-    claim — so the agreement itself is pinned here."""
-    from goldenswing.execution import sole_poller
-
-    mod = _load_run_mt5()
-    assert mod.SUPERVISOR_FLAG == sole_poller.SUPERVISOR_FLAG
-    assert mod.ENGINE_CHILD_FLAG == sole_poller.ENGINE_CHILD_FLAG
-    assert mod._SUPERVISOR_PID_FILE == sole_poller._SUPERVISOR_PID_FILE
-
-
 def test_supervisor_module_load_imports_no_engine_code(tmp_path):
     """Loading run_mt5.py (the supervisor's own file) imports NO
     engine code: no runner, feed, executor, Telegram.  Proved in
@@ -195,55 +156,6 @@ def test_supervisor_module_load_imports_no_engine_code(tmp_path):
         capture_output=True, text=True, timeout=60, check=False)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "BAD:", out.stdout
-
-
-# ------------------------------------------------------- claim exclusion
-
-
-def test_claim_never_matches_supervisor_by_flag(tmp_path, monkeypatch):
-    """A claim scan with a supervisor present never matches it — by
-    COMMAND-LINE FLAG alone: no env var, no PID file, the supervisor
-    row is older and looks like a polling engine.  On the R3 shape
-    the supervisor carried no flag and the claim matched it by its
-    run_mt5.py command line."""
-    rows = [
-        _cim_row(4444, "20261203110000.000000+000",
-                 _ENGINE_CMD + " --mt5-supervisor"),
-        _cim_row(3333, "20261203113000.000000+000", _ENGINE_CMD),
-        _cim_row(5555, "20261203120000.000000+000",
-                 _ENGINE_CMD + " --engine-child"),
-    ]
-    fake = FakeRun(rows)
-    monkeypatch.delenv("GS_MT5_SUPERVISOR_PID", raising=False)
-    out = claim_sole_poller(own_pid=5555, run=fake,
-                            heartbeat_dir=str(tmp_path))
-    pids = [c["pid"] for c in out["consumers"]]
-    assert 4444 not in pids
-    assert 4444 not in out["killed"]
-    assert 4444 not in fake.taskkills
-    assert 3333 in out["killed"]  # older duplicate still killed
-    assert out["checked"] == 2  # only the two engines
-
-
-def test_claim_never_matches_supervisor_by_pid(tmp_path, monkeypatch):
-    """The pid leg still holds: a supervisor row WITHOUT the flag
-    (an older build's command line) is excluded by pid alone."""
-    rows = [
-        _cim_row(4444, "20261203110000.000000+000", _ENGINE_CMD),
-        _cim_row(3333, "20261203113000.000000+000", _ENGINE_CMD),
-        _cim_row(5555, "20261203120000.000000+000",
-                 _ENGINE_CMD + " --engine-child"),
-    ]
-    fake = FakeRun(rows)
-    monkeypatch.setenv("GS_MT5_SUPERVISOR_PID", "4444")
-    out = claim_sole_poller(own_pid=5555, run=fake,
-                            heartbeat_dir=str(tmp_path))
-    pids = [c["pid"] for c in out["consumers"]]
-    assert 4444 not in pids
-    assert 4444 not in out["killed"]
-    assert 4444 not in fake.taskkills
-    assert 3333 in out["killed"]
-    assert out["checked"] == 2
 
 
 # ------------------------------------------------------- restart: always
@@ -487,8 +399,8 @@ def test_supervisor_alert_posts_to_telegram(tmp_path, monkeypatch):
 
 def test_main_reexecs_plain_invocation_into_supervisor(monkeypatch):
     """The plain command the owner runs (``python scripts/run_mt5.py``)
-    re-execs itself with --mt5-supervisor: the supervisor process's
-    command line carries the distinguishing flag from birth.
+    runs the supervisor loop IN THIS PROCESS — no re-exec, no flag,
+    no token. main() hands its argv straight to _supervise.
 
     The isolated_pair guard is load-bearing: on the OLD code main()
     runs the engine directly (spawning a worker and running the
@@ -497,46 +409,19 @@ def test_main_reexecs_plain_invocation_into_supervisor(monkeypatch):
     mod = _load_run_mt5()
     seen = {}
 
-    def _fake_execv(path, argv):
-        seen["path"] = path
-        seen["argv"] = list(argv)
-        raise OSError("execv stubbed in test")
-
-    def _no_engine(*a, **k):
-        raise AssertionError("engine ran — plain invocation must "
-                             "re-exec into the supervisor")
-
-    monkeypatch.setattr(os, "execv", _fake_execv)
-    monkeypatch.setattr(mod, "isolated_pair", _no_engine,
-                        raising=False)
-    assert mod.main([]) == 1
-    assert seen["path"] == sys.executable
-    assert seen["argv"][0] == sys.executable
-    assert seen["argv"][1].endswith("run_mt5.py")
-    assert seen["argv"][2] == "--mt5-supervisor"
-
-
-def test_main_supervisor_flag_runs_supervise_loop(monkeypatch):
-    """main() with --mt5-supervisor runs the supervise loop with
-    the remaining args as the child argv (the flag itself is
-    stripped — the child never sees it)."""
-    mod = _load_run_mt5()
-    seen = {}
-
     def _fake_supervise(argv, **kw):
         seen["argv"] = list(argv)
         return 0
 
     def _no_engine(*a, **k):
-        raise AssertionError("engine ran — --mt5-supervisor must "
-                             "run the supervise loop")
+        raise AssertionError("engine ran — plain invocation must "
+                             "run the supervisor loop in-process")
 
     monkeypatch.setattr(mod, "_supervise", _fake_supervise)
     monkeypatch.setattr(mod, "isolated_pair", _no_engine,
                         raising=False)
-    assert mod.main(["--mt5-supervisor", "--journal",
-                     "/tmp/x/mt5_journal.jsonl"]) == 0
-    assert seen["argv"] == ["--journal", "/tmp/x/mt5_journal.jsonl"]
+    assert mod.main([]) == 0
+    assert seen["argv"] == []
 
 
 def test_main_engine_flag_runs_engine_directly(monkeypatch):
@@ -564,40 +449,28 @@ def test_main_engine_flag_runs_engine_directly(monkeypatch):
 
 def test_main_with_no_argv_forwards_engine_args(monkeypatch):
     """The LIVE path: argv=None reads sys.argv, and the plain
-    command forwards the engine args into the supervisor re-exec
-    (the 2026-12-05 E2E: the old code dropped --journal/--symbol/
+    command hands the engine args to the in-process supervisor
+    loop (the 2026-12-05 E2E: the old code dropped --journal/--symbol/
     --risk-pct when the supervisor spawned the child)."""
     mod = _load_run_mt5()
     seen = {}
 
-    def _fake_execv(path, argv):
+    def _fake_supervise(argv, **kw):
         seen["argv"] = list(argv)
-        raise OSError("execv stubbed in test")
+        return 0
 
     def _no_engine(*a, **k):
         raise AssertionError("engine ran — plain invocation must "
-                             "re-exec into the supervisor")
+                             "run the supervisor loop in-process")
 
-    monkeypatch.setattr(os, "execv", _fake_execv)
+    monkeypatch.setattr(mod, "_supervise", _fake_supervise)
     monkeypatch.setattr(mod, "isolated_pair", _no_engine,
                         raising=False)
     monkeypatch.setattr(
         sys, "argv",
         ["run_mt5.py", "--journal", "/tmp/x/mt5_journal.jsonl",
          "--symbol", "XAUUSD"])
-    assert mod.main() == 1
-    # (2026-12-06 19:39 UTC fix: the execv argv now also carries
-    # --supervisor-token <12 hex> between the flag and the engine
-    # args — the exact-equality pin below is updated for the new
-    # intended shape, not weakened: the engine args must still
-    # arrive in order, and the token must be present and hex.)
-    assert seen["argv"][:2] == [sys.executable, seen["argv"][1]]
-    assert seen["argv"][2] == "--mt5-supervisor"
-    assert seen["argv"][3] == "--supervisor-token"
-    token = seen["argv"][4]
-    assert len(token) == 12
-    int(token, 16)  # hex
-    assert seen["argv"][5:] == [
+    assert mod.main() == 0
+    assert seen["argv"] == [
         "--journal", "/tmp/x/mt5_journal.jsonl",
         "--symbol", "XAUUSD"]
-    assert seen["argv"][1].endswith("run_mt5.py")

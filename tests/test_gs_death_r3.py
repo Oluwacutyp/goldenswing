@@ -17,7 +17,7 @@ Failing-first: every test here fails on the a9ec8966 base.
 AFRESH (2026-12-05): the R3 supervisor + its tests are GONE —
 the rebuild (test_gs_engine_afresh.py) isolates the native
 calls in a worker instead of restarting the process.  What
-stays here: _run_with_restart, the sole-poller claim, the
+stays here: _run_with_restart, the
 heartbeat report, the clean-stop file, the watchdog thread.
 """
 import importlib.util
@@ -27,12 +27,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from goldenswing.execution.sole_poller import claim_sole_poller
-from tests.test_gs_race_selfheal import (
-    _ENGINE_CMD,
-    FakeRun,
-    _cim_row,
-)
 from tests.test_mt5_startup_progress import RecordingSender, _runner
 
 
@@ -74,32 +68,6 @@ def test_run_with_restart_restarts_on_system_exit():
         _FakeRunner(), None, sleep_fn=lambda s: None, max_restarts=3)
     assert stats == {"ticks": 3}
     assert len(calls) == 2
-
-
-# ------------------------------------------- supervisor never a victim
-
-
-def test_claim_never_lists_or_kills_supervisor(tmp_path, monkeypatch):
-    """R3-10: the supervisor runs the same run_mt5.py script but
-    never polls — the claim must never list it, yield to it, or
-    kill it (a child killing its own supervisor would orphan
-    itself and kill the restart loop).  On base the supervisor pid
-    is treated as an older duplicate engine and terminated."""
-    rows = [
-        _cim_row(4444, "20261203110000.000000+000", _ENGINE_CMD),
-        _cim_row(3333, "20261203113000.000000+000", _ENGINE_CMD),
-        _cim_row(5555, "20261203120000.000000+000",
-                 _ENGINE_CMD + " --supervised-child"),
-    ]
-    fake = FakeRun(rows)
-    monkeypatch.setenv("GS_MT5_SUPERVISOR_PID", "4444")
-    out = claim_sole_poller(own_pid=5555, run=fake)
-    pids = [c["pid"] for c in out["consumers"]]
-    assert 4444 not in pids
-    assert 4444 not in out["killed"]
-    assert 4444 not in fake.taskkills
-    assert 3333 in out["killed"]  # older duplicate still killed
-    assert out["checked"] == 2
 
 
 # ------------------------------------------------------- heartbeat

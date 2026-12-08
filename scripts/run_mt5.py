@@ -44,38 +44,32 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# Fate flags (2026-12-05 22:47 MST redesign): the plain command
-# re-execs itself with --mt5-supervisor; the supervisor spawns
-# engine children with --engine-child.  LITERALS here (and
-# literals in goldenswing/execution/sole_poller.py too — neither
-# file imports the other for them, because this module's top
-# level is stdlib-only so the supervisor process never imports
-# engine code); their agreement is pinned by
-# tests/test_gs_supervisor.py::test_supervisor_flag_agrees_between_entry_and_claim.
-SUPERVISOR_FLAG = "--mt5-supervisor"
+# Fate flag (2026-12-07 started-one shape): the plain command runs
+# the supervisor loop in the same process — no execv handover, no
+# supervisor flag, no token. The only fate flag is --engine-child,
+# carried by the supervisor's spawned engine children so a child
+# re-entering main() runs the engine instead of supervising (and
+# forking forever). Row classification follows the flag: a
+# run_mt5.py row WITHOUT --engine-child is a supervisor row (the
+# plain start IS the supervisor); a row WITH it is an engine row.
+# An old --mt5-supervisor row still classifies as a supervisor row
+# under this rule (it carries no --engine-child). A legacy
+# --mt5-supervisor / --supervisor-token on an old autostart line
+# is stripped by _supervise before the child spawns.
 ENGINE_CHILD_FLAG = "--engine-child"
-# Supervisor start token (2026-12-06 19:39 UTC incident): main()
-# mints a fresh token per start and the supervisor carries it on
-# its command line as `--supervisor-token <12 hex>`. A supervisor
-# row carrying THIS start's token is this start's own process
-# family (the Windows os.execv handover briefly shows two
-# supervisor-flagged rows under different pids); pid-equality
-# alone cannot see the second one, the token can. A row with a
-# DIFFERENT token is a genuinely different start; a row with NO
-# token is an older build (pre-token) — also a different start,
-# never self-family.
-SUPERVISOR_TOKEN_FLAG = "--supervisor-token"
 # Enumeration retry: a table without our own row raced our own
 # start and is partial by construction — re-enumerate this many
 # times (0.5s apart) before deciding on it.
 _SUPERVISOR_ENUM_ATTEMPTS = 3
 _SUPERVISOR_ENUM_RETRY_DELAY = 0.5
-# Clear bound: after this many kills in one start something is
-# respawning processes — stop clearing, log LOUD, and proceed
-# anyway (the engine claim is the backstop). The bound never
-# refuses the start: the started supervisor always wins.
-_MAX_CLEARS_PER_CHECK = 5
-# Supervisor pid file name (same literal in sole_poller.py).
+# Clear bound: the startup clear sweeps this many times
+# (enumerate -> terminate -> re-enumerate); a kill that refuses
+# is re-attempted on the next sweep, and a row that appears late
+# is caught too. The bound never refuses the start: the started
+# supervisor always wins, and a survivor is named LOUD, not
+# chased forever.
+_MAX_STARTUP_SWEEPS = 3
+# Supervisor pid file name.
 _SUPERVISOR_PID_FILE = "mt5_SUPERVISOR"
 _SUPERVISOR_PID_ENV = "GS_MT5_SUPERVISOR_PID"
 _SUPERVISOR_GIVE_UP_RAPID = 5
@@ -314,36 +308,29 @@ def _enable_faulthandler(journal_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------
-# Fate-separated supervisor (2026-12-05 22:47 MST redesign).
+# Supervisor (2026-12-07 started-one shape).
 #
-# The owner pulled GS main 71d6a3d2, restarted, and the engine
-# died at warmup qm_d1 AGAIN — but the supervisor did NOT revive
-# it: the console shows "starting engine (attempt 1)" and NO
-# attempt 2.  The supervisor process itself exited after the
-# single child death.  Verified fate-sharing facts:
-# - The R3 supervisor ran IN-PROCESS as plain
-#   ``python scripts/run_mt5.py`` with NO distinguishing flag —
-#   to any process-matcher it looked exactly like a plain
-#   engine run.
-# - It read mt5_DEATH / mt5_STOPPED after the child exited with
-#   NO check that the marker was written during THIS child's
-#   lifetime — a stale marker could misclassify the death, and
-#   it overwrote DEATH only when it read None, so a stale
-#   marker persisted and was re-read as every later death's
-#   marker.
-# - Give-up cannot explain attempt 1 (rapid 0->1, needs 5) —
-#   so the exit came from a stop/clean/deliberate return, a
-#   supervisor crash, or an external kill.  This loop does not
-#   guess: every exit path is provably correct instead.
+# The plain command ``python scripts/run_mt5.py`` IS the
+# supervisor: main() runs _supervise in the same process — no
+# re-exec, no distinguishing flag, no start token.  The
+# supervisor is a MINIMAL process: stdlib only, never imports
+# engine code (no runner, feed, executor, Telegram, claim
+# participation).  At start it clears the field once (every other
+# run_mt5.py process, own pid only exempt), then: spawn -> wait
+# -> name the death -> restart.  It returns without restarting
+# ONLY on (a) owner Ctrl+C, (b) a deliberate-stop marker written
+# during THIS child's lifetime, or (c) real give-up after N
+# consecutive rapid child deaths, counted only on child exits,
+# LOUD.  Every other child exit restarts.
 #
-# The supervisor is a MINIMAL process: stdlib only, never
-# imports engine code (no runner, feed, executor, Telegram,
-# claim participation).  Spawn -> wait -> name the death ->
-# restart.  It returns without restarting ONLY on (a) owner
-# Ctrl+C, (b) a deliberate-stop marker written during THIS
-# child's lifetime, or (c) real give-up after N consecutive
-# rapid child deaths, counted only on child exits, LOUD.
-# Every other child exit restarts.
+# History: the 2026-12-05 redesign separated the fates with an
+# execv handover (--mt5-supervisor + a per-start token) because
+# the in-process supervisor looked exactly like a plain engine
+# run to the claim.  The claim is deleted now, so the handover
+# has no job left — and the token exemption it carried let two
+# same-token supervisors spawn two engines that killed each other
+# (2026-12-07 19:17 MST).  The supervisor went back to the plain
+# start; the clear is the only duplicate mechanism.
 # ---------------------------------------------------------------
 
 
@@ -439,56 +426,6 @@ def _read_heartbeat_phase(journal_dir: Path) -> str | None:
     return None
 
 
-def _read_poll_heartbeat_files(journal_dir: Path) -> list[dict]:
-    """Every mt5_poll_<pid>.json in the journal dir, parsed
-    best-effort: {pid, code, started_at, last_poll_at,
-    last_poll_age_s, polls, yielded} — who holds the poll, and how
-    recently each holder proved it answers. A torn file reads as
-    missing. Sorted by pid. Never raises."""
-    try:
-        paths = sorted(Path(journal_dir).glob("mt5_poll_*.json"))
-    except OSError:
-        return []
-    now = time.time()
-    holders: list[dict] = []
-    for path in paths:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        try:
-            pid = int(data.get("pid") or 0)
-        except (TypeError, ValueError):
-            continue
-        if not pid:
-            continue
-        last_poll_at = data.get("last_poll_at")
-        age = None
-        if isinstance(last_poll_at, (int, float)):
-            age = now - float(last_poll_at)
-        elif isinstance(last_poll_at, str):
-            try:
-                parsed = datetime.fromisoformat(last_poll_at)
-            except ValueError:
-                parsed = None
-            if parsed is not None:
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                age = now - parsed.timestamp()
-        holders.append({
-            "pid": pid,
-            "code": str(data.get("code") or "unknown"),
-            "started_at": data.get("started_at"),
-            "last_poll_at": last_poll_at,
-            "last_poll_age_s": (round(age, 1)
-                                if age is not None else None),
-            "polls": data.get("polls"),
-            "yielded": bool(data.get("yielded"))})
-    return sorted(holders, key=lambda h: h["pid"])
-
-
 def _read_fresh_marker(journal_dir: Path, name: str,
                        since_wall_ts: float) -> str | None:
     """A marker file's text, ONLY when it was written during
@@ -522,7 +459,7 @@ def _deliberate_stop_reason(journal_dir: Path,
 
 
 def _send_supervisor_alert(text: str) -> None:
-    """Telegram alert for the give-up (stdlib urllib POST).
+    """Telegram alert for the supervisor (give-up, startup clear).
     Best-effort: no token/chat configured = silent no-op;
     any failure is swallowed — the alert must never kill the
     supervisor."""
@@ -598,28 +535,23 @@ def _terminate_proc(proc) -> None:
 
 
 # ---------------------------------------------------------------
-# Supervisor field-clear + death snapshots (2026-12-06).
+# Supervisor field-clear + death snapshots (2026-12-06, rewritten
+# 2026-12-07 for the started-one shape).
 #
 # The owner pulled 46dae80f, restarted, and the engine died at
 # warmup qm_d1 AGAIN — attempts 4 and 5, exit 1, phase startup, no
 # traceback, no death marker. The trace proves the shape: the death
-# bypasses Python (taskkill from ANOTHER engine process); the new
-# engine's claim runs on the poller thread concurrent with warmup,
-# and its synchronous fallback runs only AFTER warmup — so a death
-# at warmup qm_d1 happens before any claim can clear the stale
-# engine. The stale engine kills each attempt in turn, via the
-# yielded-standby stale-update peek (frozen offset — heartbeat
-# blind) or the deaf takeover of a dateless engine.
+# bypasses Python (taskkill from ANOTHER engine process).
 #
 # The supervisor therefore clears the field BEFORE spawning
 # attempt 1 and snapshots the run_mt5.py process table on EVERY
-# child death. Same enumeration approach as sole_poller.py
-# (PowerShell CIM JSON, wmic CSV fallback, taskkill /F) — kept as
-# a compact supervisor-scoped copy because the supervisor must
-# never import engine code (importing goldenswing.execution pulls
-# the whole layer in via its package __init__); the command shapes
-# and the engine-script literal are pinned equal to sole_poller's
-# by tests/test_gs_supervisor_field_clear.py.
+# child death. Enumeration is PowerShell CIM JSON + wmic CSV,
+# merged (a successful CIM call can still return a PARTIAL table —
+# the 19:39 UTC incident — so wmic is consulted every time, not
+# only when CIM fails outright), taskkill /F for the kill. Kept as
+# a supervisor-scoped copy because the supervisor must never
+# import engine code (importing goldenswing.execution pulls the
+# whole layer in via its package __init__).
 # ---------------------------------------------------------------
 
 _ENGINE_SCRIPT = "run_mt5.py"
@@ -647,8 +579,8 @@ class _ProcRow:
 
 
 def _parse_sup_cim_datetime(raw: str | None) -> datetime | None:
-    """WMI CreationDate -> aware dt (same two shapes as sole_poller:
-    the WMI string ``20261203120000.000000+000`` and PowerShell's
+    """WMI CreationDate -> aware dt (two shapes: the WMI string
+    ``20261203120000.000000+000`` and PowerShell's
     ``/Date(<ms>)/``). None when missing/unparseable — a dateless
     row is still orderable by pid."""
     if not raw:
@@ -834,11 +766,22 @@ def _terminate_pids(pids, run) -> tuple[list[int], list[int]]:
 
 
 def _is_supervisor_row(row: _ProcRow) -> bool:
-    return SUPERVISOR_FLAG in (row.command_line or "").split()
+    """A supervisor row: run_mt5.py in the cmdline, no
+    --engine-child. The plain start IS the supervisor, so a plain
+    row is a supervisor row; an old --mt5-supervisor row is one
+    too (it carries no --engine-child)."""
+    cmd = row.command_line or ""
+    return (_ENGINE_SCRIPT in cmd
+            and ENGINE_CHILD_FLAG not in cmd.split())
 
 
 def _is_engine_row(row: _ProcRow) -> bool:
-    return _ENGINE_SCRIPT in (row.command_line or "")
+    """An engine row: run_mt5.py in the cmdline, WITH
+    --engine-child. Engines are only ever spawned with the flag,
+    so this is exact."""
+    cmd = row.command_line or ""
+    return (_ENGINE_SCRIPT in cmd
+            and ENGINE_CHILD_FLAG in cmd.split())
 
 
 def _fmt_row_started(created: datetime | None) -> str:
@@ -886,19 +829,17 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
     log + journal AND the console. Best-effort, never raises: an
     unreadable table is one log line, never a broken restart.
     Returns the rows (the test seam — production ignores them).
-    The snapshot also names WHO HOLDS THE POLL (the poll heartbeat
-    files), the dead child's last process heartbeat (phase / run
-    id) and the dead child's own poll heartbeat — so an exit 1 with
-    no traceback names its killer instead of staying a mystery
-    (2026-12-06: the death at qm_d1). The console mirror is the
-    point (2026-12-07 round 5): the log alone was never read — the
+    The snapshot also names the dead child's last process
+    heartbeat (phase / run id) — so an exit 1 with no traceback
+    names its killer instead of staying a mystery (2026-12-06:
+    the death at qm_d1). The console mirror is the point
+    (2026-12-07 round 5): the log alone was never read — the
     owner screenshots the console, so the snapshot must be on the
     console too, same text both places. Round 6: the process
     heartbeat is pid-checked against the child (mt5_HEARTBEAT is a
     single shared file, last writer wins — a mismatch names the
     other engine instead of misattributing its heartbeat to the
-    dead child), and holder lines mark live vs stale (a holder is
-    a file, not a process)."""
+    dead child)."""
     def _emit(text: str) -> None:
         """One snapshot line to the supervisor log AND the console.
 
@@ -933,29 +874,6 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
         kind = ("supervisor" if _is_supervisor_row(row)
                 else "engine")
         _emit(f"  snapshot: {kind} {_fmt_proc_row(row)}")
-    holders = _read_poll_heartbeat_files(journal_dir)
-    live_pids = {r.pid for r in field}
-    if holders:
-        for h in holders:
-            age = h["last_poll_age_s"]
-            age_txt = (f"last poll {age:.0f}s ago"
-                       if age is not None else "last poll unknown")
-            # Round 6: a holder is a FILE, not a process — say whether
-            # the pid is a live process or a stale record, and when the
-            # holder started, so the next screenshot can tell a live
-            # engine from a dead record (2026-12-07: ~30 files, no way
-            # to tell which were alive).
-            state = ("live" if h["pid"] in live_pids
-                     else "stale — pid not in process table")
-            started = h.get("started_at")
-            started_txt = (f", started {started}"
-                           if started else "")
-            _emit(f"  snapshot: poll held by pid {h['pid']} "
-                  f"(code {h['code']}, {age_txt}, "
-                  f"{h['polls']} polls, {state}{started_txt})")
-    else:
-        _emit("  snapshot: no poll heartbeat files "
-              "(nobody holds the poll)")
     child_hb = _read_process_heartbeat(journal_dir)
     try:
         hb_pid_matches = (child_hb is not None
@@ -984,22 +902,6 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
     elif child_pid is not None:
         _emit(f"  snapshot: child last heartbeat: none for pid "
               f"{child_pid} (no mt5_HEARTBEAT file)")
-    child_poll = None
-    if child_pid is not None:
-        child_poll = next(
-            (h for h in holders if h["pid"] == child_pid), None)
-    if child_poll is not None:
-        _emit(f"  snapshot: child poll heartbeat: pid "
-              f"{child_poll['pid']} (code {child_poll['code']}, "
-              f"last poll {child_poll['last_poll_age_s']}s ago, "
-              f"{child_poll['polls']} polls)")
-    elif child_pid is not None:
-        # A missing child heartbeat is evidence, not a skipped
-        # detail: the heartbeat was never written, was removed on
-        # yield, or the write itself is failing — each points at
-        # a different killer, so the absence is named LOUD.
-        _emit(f"  snapshot: child poll heartbeat: none for pid "
-              f"{child_pid}")
     _append_journal_record(journal_file, {
         "type": "supervisor_death_snapshot",
         "attempt": attempt,
@@ -1009,9 +911,7 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
              "started": (r.created.isoformat()
                          if r.created is not None else None)}
             for r in sorted(field, key=lambda r: r.pid)],
-        "poll_holders": holders,
-        "child_heartbeat": child_hb,
-        "child_poll_heartbeat": child_poll})
+        "child_heartbeat": child_hb})
     return field
 
 
@@ -1021,74 +921,6 @@ def _is_self_row(row: _ProcRow, own_pid: int) -> bool:
     our own pid can never be another supervisor, a kill
     candidate, or a stale engine."""
     return row.pid == own_pid
-
-
-def _supervisor_token_of(cmdline: str) -> str | None:
-    """The --supervisor-token value in a cmdline, or None.
-
-    Both forms: ``--supervisor-token <hex>`` and
-    ``--supervisor-token=<hex>``. A supervisor row without the
-    flag is an older build (pre-token) — it has no token, never
-    a match."""
-    parts = (cmdline or "").split()
-    for i, part in enumerate(parts):
-        if part == SUPERVISOR_TOKEN_FLAG and i + 1 < len(parts):
-            return parts[i + 1]
-        if part.startswith(SUPERVISOR_TOKEN_FLAG + "="):
-            return part.split("=", 1)[1]
-    return None
-
-
-def _is_self_family_row(row: _ProcRow, own_pid: int,
-                        own_token: str | None) -> bool:
-    """This row IS this supervisor's own start: same kernel pid,
-    or the same start token on its command line. The token covers
-    the Windows execv handover — os.execv spawns a NEW pid while
-    the old one exits, so one start can briefly show two
-    supervisor-flagged rows under different pids; pid-equality
-    alone cannot see the second one, the token can. A row with a
-    DIFFERENT token is a genuinely different start; a row with NO
-    token is an older build (pre-token) — also a different start,
-    never self-family. A row carrying this start's token IS this
-    start, whatever its pid: it is never a kill candidate and
-    never a reason to yield (owner directive 2026-12-07: the
-    started one always wins)."""
-    if row.pid == own_pid:
-        return True
-    if own_token is None:
-        return False
-    return _supervisor_token_of(row.command_line) == own_token
-
-
-def _extract_supervisor_token(argv):
-    """(token, stripped_argv): the --supervisor-token value in
-    this supervisor's argv (first occurrence wins), and argv
-    with EVERY token flag (+ its value) removed — the engine
-    child never sees the token, so its command line stays the
-    plain engine shape. No flag present -> (None, argv)."""
-    token = None
-    stripped: list[str] = []
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg == SUPERVISOR_TOKEN_FLAG:
-            # Two-token form: the value follows unless it looks
-            # like another flag (a bare flag carries no value).
-            if (token is None and i + 1 < len(argv)
-                    and not argv[i + 1].startswith("-")):
-                token = argv[i + 1]
-                i += 2
-            else:
-                i += 1
-            continue
-        if arg.startswith(SUPERVISOR_TOKEN_FLAG + "="):
-            if token is None:
-                token = arg.split("=", 1)[1]
-            i += 1
-            continue
-        stripped.append(arg)
-        i += 1
-    return token, stripped
 
 
 def _enumerate_with_self(run, own_pid: int, *, sleep_fn=None,
@@ -1132,8 +964,7 @@ def _journal_field_enumeration(rows, own_pid: int,
                                own_started_source: str,
                                journal_dir: Path,
                                journal_file: Path,
-                               label: str,
-                               own_token: str | None = None) -> None:
+                               label: str) -> None:
     """The FULL enumeration, log + journal, on every field check:
     every run_mt5.py process (pid, cmdline, CreationDate + its
     source), the supervisor's OWN pid, and the source of its own
@@ -1164,7 +995,6 @@ def _journal_field_enumeration(rows, own_pid: int,
         "type": "supervisor_field_enumeration",
         "label": label,
         "own_pid": own_pid,
-        "own_token": own_token,
         "own_started": own_created.isoformat(),
         "own_started_source": own_started_source,
         "self_row_in_table": any(_is_self_row(r, own_pid)
@@ -1181,231 +1011,63 @@ def _journal_field_enumeration(rows, own_pid: int,
             for r in sorted(field, key=lambda r: r.pid)]})
 
 
-def _find_other_supervisors(rows, own_pid: int,
-                            own_token: str | None = None
-                            ) -> list[_ProcRow]:
-    """ALL other supervisor processes, oldest first. Self-family
-    is excluded by pid AND by start token (the Windows execv
-    handover can show our own start under a second pid) — a row
-    carrying our token can never count as 'another', whatever its
-    pid. Rows with a different token, or no token (older builds),
-    are genuinely different starts."""
-    sups = [r for r in rows
-            if _is_supervisor_row(r)
-            and not _is_self_family_row(r, own_pid, own_token)]
-    return sorted(sups, key=lambda r: (
-        r.created or datetime.min.replace(tzinfo=timezone.utc),
-        r.pid))
+def _sort_field_rows(rows):
+    """Other field rows, kill order: supervisors first (one can
+    respawn its engine mid-clear), then engines; dateless/oldest
+    first within a kind (a dateless row proves no age, so it goes
+    first rather than last)."""
+    def _key(r):
+        return (0 if _is_supervisor_row(r) else 1,
+                r.created or datetime.min.replace(tzinfo=timezone.utc),
+                r.pid)
+    return sorted(rows, key=_key)
 
 
-def _find_other_supervisor(rows, own_pid: int,
-                           own_token: str | None = None
-                           ) -> _ProcRow | None:
-    """The oldest OTHER supervisor process — any age — or None.
-    Self-family is excluded by pid and by start token, so the
-    exclusion lives in _is_self_family_row, shared with the
-    field-clear filter and the clear guard, so one predicate
-    owns it everywhere."""
-    sups = _find_other_supervisors(rows, own_pid, own_token)
-    if not sups:
-        return None
-    return sups[0]
-
-
-def _other_supervisor_age_seconds(row: _ProcRow,
-                                  now: datetime) -> float | None:
-    """Seconds since the other supervisor started, or None when
-    its CreationDate is missing — a dateless row proves no age."""
-    if row.created is None:
-        return None
-    return (now - row.created).total_seconds()
-
-
-def _clear_one_supervisor(row: _ProcRow, run, journal_dir: Path,
-                          journal_file: Path, alert_fn,
-                          own_pid: int,
-                          age_seconds: float | None,
-                          own_token: str | None = None) -> bool:
-    """Terminate one OTHER supervisor (any age, any token — the
-    started supervisor always wins). Its engine child is cleared
-    next by the sweep, so killing the supervisor FIRST means it
-    cannot respawn one. Returns True when the supervisor is
-    verified gone. Never raises; never touches own pid or own
-    token (the guard logs LOUD if it ever trips — it must never
-    happen). A kill that fails is LOUD (log + journal + alert)
-    but never blocks the spawn: the caller records it as refused
-    and moves on."""
-    if _is_self_family_row(row, own_pid, own_token):
-        text = (f"MT5 supervisor: REFUSING to clear own start "
-                f"(pid {row.pid}) — this must never happen")
-        print(text, flush=True)
-        _append_supervisor_log(journal_dir, text)
-        return False
-    age_text = (f"{age_seconds:.0f}s"
-                if age_seconds is not None else "unknown")
-    print(f"MT5 supervisor: taking over other supervisor "
-          f"{_fmt_proc_row(row)} (age {age_text}) — "
-          f"terminating it; the started supervisor always wins",
-          flush=True)
-    _append_supervisor_log(
-        journal_dir,
-        f"clear: terminating other supervisor "
-        f"{_fmt_proc_row(row)} (age {age_text})")
-    killed, still = _terminate_pids([row.pid], run)
-    _append_journal_record(journal_file, {
-        "type": "supervisor_takeover",
-        "other_pid": row.pid,
-        "other_started": (row.created.isoformat()
-                          if row.created is not None else None),
-        "other_age_seconds": age_seconds,
-        "other_cmdline": row.command_line,
-        "terminated": sorted(killed),
-        "still_present": sorted(still)})
-    if row.pid in killed:
-        text = (f"MT5 supervisor: took over from other "
-                f"supervisor {_fmt_proc_row(row)} "
-                f"(age {age_text}) — terminated it; the started "
-                f"supervisor always wins")
-        print(text, flush=True)
-        _append_supervisor_log(journal_dir, text)
-        with contextlib.suppress(Exception):  # never raises
-            alert_fn(text)
-        return True
-    refused = (f"MT5 supervisor: CLEAR REFUSED — other "
-               f"supervisor {_fmt_proc_row(row)} could not be "
-               f"terminated (still present) — proceeding anyway; "
-               f"the engine claim is the backstop")
-    print(refused, flush=True)
-    _append_supervisor_log(journal_dir, refused)
-    with contextlib.suppress(Exception):  # never raises
-        alert_fn(refused)
-    return False
-
-
-def _clear_limit_loud(journal_dir: Path, alert_fn) -> None:
-    """The clear cap tripped: more processes keep appearing, so
-    something is respawning them. LOUD (console + log + alert) —
-    and the start proceeds anyway."""
-    text = (f"MT5 supervisor: CLEAR LIMIT — "
-            f"{_MAX_CLEARS_PER_CHECK} other processes cleared "
-            f"and more are still appearing — something is "
-            f"respawning them; proceeding anyway, the engine "
-            f"claim is the backstop")
-    print(text, flush=True)
-    _append_supervisor_log(journal_dir, text)
-    with contextlib.suppress(Exception):  # never raises
-        alert_fn(text)
-
-
-def _clear_other_processes(run, journal_dir: Path,
-                           journal_file: Path, alert_fn,
-                           own_pid: int,
-                           own_token: str | None = None,
-                           sleep_fn=None
-                           ) -> tuple[list[int], list[int]]:
-    """Terminate EVERY other run_mt5.py process — supervisor or
-    engine, any age, any token — except self-family (own pid or
-    own token). The started supervisor always wins: a start never
-    yields, never exits because another supervisor is running.
-    Supervisors go first (so one cannot respawn its engine
-    mid-clear), then engines, oldest first; the sweep
-    re-enumerates after each kill, so a row that appears late is
-    caught too. A kill that fails is LOUD (log + journal) but
-    never blocks the spawn — the engine-level sole-poller claim
-    is the backstop for anything still standing. Bounded: at most
-    _MAX_CLEARS_PER_CHECK kills per start; if more keep appearing
-    the cap is logged LOUD and the start proceeds anyway.
-    Returns (killed, still_present). Never raises."""
-    killed_all: list[int] = []
-    still_all: list[int] = []
-    refused: set[int] = set()
-    clears = 0
-    while True:
-        rows_now, err, _found = _enumerate_with_self(
-            run, own_pid, sleep_fn=sleep_fn)
-        if err and not rows_now:
-            break
-        sups = [r for r in _find_other_supervisors(
-            rows_now, own_pid, own_token)
-            if r.pid not in refused]
-        if sups:
-            if clears >= _MAX_CLEARS_PER_CHECK:
-                _clear_limit_loud(journal_dir, alert_fn)
-                break
-            victim = sups[0]  # oldest first
-            age = _other_supervisor_age_seconds(
-                victim, datetime.now(timezone.utc))
-            if _clear_one_supervisor(
-                    victim, run, journal_dir, journal_file,
-                    alert_fn, own_pid, age, own_token=own_token):
-                clears += 1
-                killed_all.append(victim.pid)
-            else:
-                refused.add(victim.pid)
-                still_all.append(victim.pid)
+def _strip_legacy_supervisor_flags(argv):
+    """Drop legacy supervisor flags from a supervisor argv: older
+    starts carried --mt5-supervisor and --supervisor-token <hex>
+    (execv handover, deleted 2026-12-07 — the plain start IS the
+    supervisor now). A stale autostart line re-running the old
+    shape must not hand those flags to the engine child's
+    argparse. The token VALUE after a bare --supervisor-token
+    flag goes with it."""
+    out = []
+    skip_next = False
+    for arg in argv:
+        if skip_next:
+            skip_next = False
             continue
-        engs = [r for r in rows_now
-                if _is_engine_row(r)
-                and not _is_supervisor_row(r)
-                and not _is_self_family_row(r, own_pid, own_token)
-                and r.pid not in refused]
-        if engs:
-            if clears >= _MAX_CLEARS_PER_CHECK:
-                _clear_limit_loud(journal_dir, alert_fn)
-                break
-            killed, still = _terminate_pids(
-                [r.pid for r in engs], run)
-            by_pid = {r.pid: r for r in engs}
-            for pid in killed:
-                row = by_pid[pid]
-                _append_supervisor_log(
-                    journal_dir,
-                    f"field-clear: terminated stale engine "
-                    f"{_fmt_proc_row(row)}")
-                print(f"MT5 supervisor: terminated stale engine "
-                      f"{_fmt_proc_row(row)}", flush=True)
-            for pid in still:
-                row = by_pid[pid]
-                _append_supervisor_log(
-                    journal_dir,
-                    f"field-clear: stale engine "
-                    f"{_fmt_proc_row(row)} could not be "
-                    f"terminated — still present")
-                print(f"MT5 supervisor: WARNING: stale engine "
-                      f"{_fmt_proc_row(row)} could not be "
-                      f"terminated — still present", flush=True)
-            _append_journal_record(journal_file, {
-                "type": "supervisor_field_clear",
-                "terminated": sorted(killed),
-                "still_present": sorted(still),
-                "processes": [
-                    {"pid": r.pid, "cmdline": r.command_line,
-                     "started": (r.created.isoformat()
-                                 if r.created is not None else None)}
-                    for r in engs]})
-            clears += len(killed)
-            killed_all += killed
-            still_all += still
-            refused.update(still)
+        if arg == "--mt5-supervisor":
             continue
-        break
-    return killed_all, still_all
+        if arg == "--supervisor-token":
+            skip_next = True
+            continue
+        if arg.startswith("--supervisor-token="):
+            continue
+        out.append(arg)
+    return out
 
 
-def _startup_field_check(journal_dir: Path, journal_file: Path,
-                         run, alert_fn, own_token: str | None = None,
-                         sleep_fn=None) -> None:
-    """The supervisor-startup field check: clear the field so
-    the started supervisor always wins. Enumerate once (journal
-    the full table), terminate EVERY other run_mt5.py process,
-    then return: the supervisor ALWAYS proceeds to spawn — a
-    start never exits because another supervisor is running
-    (owner directive 2026-12-07: the started one always wins).
-    A kill that fails is LOUD but never blocks the spawn; the
-    engine-level sole-poller claim is the backstop for anything
-    still standing. Never raises: an unreadable process table
-    is a log line, never a refusal to run. A table that lacks
-    our own row is partial by construction — it is re-enumerated
+def _startup_clear(journal_dir: Path, journal_file: Path,
+                   run, alert_fn, sleep_fn=None) -> None:
+    """The supervisor-startup clear (2026-12-07 started-one
+    shape): terminate EVERY other run_mt5.py process — supervisor
+    or engine, any age — except this process (own pid only). The
+    started supervisor always wins: a start never yields, never
+    exits because another supervisor is running. Supervisors go
+    first (so one cannot respawn its engine mid-clear), then
+    engines, dateless/oldest first. The sweep re-enumerates after
+    every pass, so a row that appears late is caught too — and
+    the verify re-enumeration runs even when the first pass found
+    nothing. Bounded sweeps; a kill that refuses is LOUD (log +
+    journal + one alert) but never blocks the spawn — there is no
+    other duplicate mechanism anymore, so a survivor is named,
+    not chased. One supervisor_startup_clear record per sweep
+    that terminated something or found something still present,
+    and one alert per start when anything was terminated or is
+    still present. Never raises: an unreadable process table is
+    a log line, never a refusal to run. A table that lacks our
+    own row is partial by construction — it is re-enumerated
     until the row appears (bounded); if it never appears the
     check says so LOUD and still decides on the merged table
     (the clear loop re-enumerates as it works)."""
@@ -1414,7 +1076,7 @@ def _startup_field_check(journal_dir: Path, journal_file: Path,
         run, own_pid, sleep_fn=sleep_fn)
     if err and not rows:
         note = (f"MT5 supervisor: process table unavailable "
-                f"({err}) — field-clear skipped")
+                f"({err}) — startup clear skipped")
         print(note, flush=True)
         _append_supervisor_log(journal_dir, note)
         return
@@ -1430,12 +1092,88 @@ def _startup_field_check(journal_dir: Path, journal_file: Path,
         rows, own_pid)
     _journal_field_enumeration(rows, own_pid, own_created,
                                own_started_source, journal_dir,
-                               journal_file, "startup",
-                               own_token=own_token)
-    _clear_other_processes(run, journal_dir, journal_file,
-                           alert_fn, own_pid,
-                           own_token=own_token,
-                           sleep_fn=sleep_fn)
+                               journal_file, "startup")
+    terminated_all: list[int] = []
+    remaining: list[int] = []
+    current = rows
+    for sweep in range(1, _MAX_STARTUP_SWEEPS + 1):
+        others = [r for r in current
+                  if (_is_engine_row(r) or _is_supervisor_row(r))
+                  and r.pid != own_pid]
+        if others:
+            ordered = _sort_field_rows(others)
+            sups = [r for r in ordered if _is_supervisor_row(r)]
+            engs = [r for r in ordered if _is_engine_row(r)]
+            killed: list[int] = []
+            still: list[int] = []
+            for group in (sups, engs):
+                if not group:
+                    continue
+                k, s = _terminate_pids([r.pid for r in group], run)
+                killed += k
+                still += s
+            by_pid = {r.pid: r for r in ordered}
+            for pid in killed:
+                row = by_pid[pid]
+                kind = ("supervisor" if _is_supervisor_row(row)
+                        else "engine")
+                _append_supervisor_log(
+                    journal_dir,
+                    f"startup clear: terminated other {kind} "
+                    f"{_fmt_proc_row(row)}")
+                print(f"MT5 supervisor: cleared other {kind} "
+                      f"{_fmt_proc_row(row)}", flush=True)
+            for pid in still:
+                row = by_pid[pid]
+                _append_supervisor_log(
+                    journal_dir,
+                    f"startup clear: other "
+                    f"{_fmt_proc_row(row)} could not be "
+                    f"terminated — still present")
+                print(f"MT5 supervisor: WARNING: other "
+                      f"{_fmt_proc_row(row)} could not be "
+                      f"terminated — still present", flush=True)
+            _append_journal_record(journal_file, {
+                "type": "supervisor_startup_clear",
+                "sweep": sweep,
+                "terminated": list(killed),
+                "still_present": list(still),
+                "processes": [
+                    {"pid": r.pid, "cmdline": r.command_line,
+                     "started": (r.created.isoformat()
+                                 if r.created is not None else None)}
+                    for r in ordered]})
+            terminated_all += killed
+        # Verify: fresh enumeration — catches late arrivals even
+        # when this pass found nothing.
+        verify, verr, _ = _enumerate_with_self(
+            run, own_pid, sleep_fn=sleep_fn, attempts=1)
+        if verr and not verify:
+            remaining = []
+            break
+        current = verify
+        remaining = [r.pid for r in current
+                     if (_is_engine_row(r) or _is_supervisor_row(r))
+                     and r.pid != own_pid]
+        if not remaining:
+            break
+    if terminated_all or remaining:
+        parts = []
+        if terminated_all:
+            parts.append(
+                f"cleared {len(set(terminated_all))} other "
+                "run_mt5.py process(es): " + ", ".join(
+                    f"pid {p}" for p in sorted(set(terminated_all))))
+        if remaining:
+            parts.append(
+                "pid(s) " + ", ".join(str(p) for p in sorted(remaining))
+                + " still present after the startup clear (kill "
+                "refused) — spawned anyway")
+        text = "MT5 supervisor: startup clear — " + "; ".join(parts)
+        print(text, flush=True)
+        _append_supervisor_log(journal_dir, text)
+        with contextlib.suppress(Exception):  # never raises
+            alert_fn(text)
 
 
 def _supervise(argv, *, spawn=None, sleep_fn=None,
@@ -1445,15 +1183,15 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     (test hook; None = unbounded in production).  Returns 0
     only on a deliberate stop, 130 on owner Ctrl+C, 1 on
     give-up or the attempts bound.  Startup never yields to
-    another supervisor: the field check clears every other
+    another supervisor: the startup clear terminates every other
     run_mt5.py process first (owner directive 2026-12-07 — the
     started supervisor always wins), so a restart converges
     to one supervisor, named loudly.  ``proc_run`` is the
     subprocess-shaped process-table runner (test hook; None =
-    the production enumerator).  The supervisor's argv carries
-    ``--supervisor-token <hex>`` (minted by main() at execv);
-    it is this start's identity in the process table and is
-    stripped from the argv forwarded to engine children."""
+    the production enumerator).  Legacy --mt5-supervisor /
+    --supervisor-token flags in the argv (an old autostart line)
+    are stripped before the child spawns, so they never reach
+    the engine child's argparse."""
     # The supervisor names its own code first — including the
     # resolved script path, so a second copy of the checkout is
     # named, not just its HEAD (2026-12-07 round 3: the box ran
@@ -1477,15 +1215,14 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     started_iso = datetime.now(timezone.utc).isoformat()
     pid_file = journal_dir / _SUPERVISOR_PID_FILE
     _write_supervisor_pid_file(pid_file, run_id, started_iso)
-    own_token, engine_argv = _extract_supervisor_token(argv)
-    argv = engine_argv
+    argv = _strip_legacy_supervisor_flags(argv)
     attempt = 0
     rapid = 0
     backoff = 2.0
     try:
-        _startup_field_check(
+        _startup_clear(
             journal_dir, journal_file, proc_run, alert_fn,
-            own_token=own_token, sleep_fn=sleep_fn)
+            sleep_fn=sleep_fn)
         while True:
             attempt += 1
             if max_attempts is not None and attempt > max_attempts:
@@ -1547,9 +1284,8 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             # recurs, the killer is on the record (2026-12-06:
             # the stale-engine suspect is only proven live by
             # this table, never by guessing). The snapshot also
-            # names who holds the poll and the child's last
-            # heartbeat state, so an exit 1 with no traceback
-            # names its killer.
+            # names the child's last heartbeat state, so an exit 1
+            # with no traceback names its killer.
             _snapshot_process_table(
                 journal_dir, journal_file, run=proc_run,
                 attempt=attempt, death=named,
@@ -1703,55 +1439,20 @@ def _run_engine(argv: list[str]) -> int:
     return 0
 
 
-def _supervisor_execv_argv(argv, token=None):
-    """The execv argv for the supervisor fate: [python, script,
-    --mt5-supervisor, --supervisor-token <hex>, *engine args].
-    A fresh token is minted per call (uuid4, 12 hex) unless one
-    is passed — the token is this start's identity in the
-    process table (see SUPERVISOR_TOKEN_FLAG): a supervisor row
-    carrying it is this start's own handover, never 'another
-    supervisor'."""
-    if token is None:
-        token = uuid.uuid4().hex[:12]
-    return [sys.executable, os.path.abspath(__file__),
-            SUPERVISOR_FLAG, SUPERVISOR_TOKEN_FLAG, token, *argv]
-
-
 def main(argv: list[str] | None = None) -> int:
-    """Three fates, by flag (2026-12-05 22:47 MST redesign):
-    - plain ``python scripts/run_mt5.py`` (no flag): re-exec
-      into the fate-separated supervisor with
-      --mt5-supervisor, forwarding every engine arg.  The
-      supervisor's command line carries the flag from birth so
-      it can NEVER match the engine pattern, plus a fresh
-      --supervisor-token per start so a later start can tell
-      its own execv handover apart from a genuinely different
-      supervisor (2026-12-06 19:39 UTC fix).
-    - --mt5-supervisor: run the restart loop; the remaining
-      args are the child's engine argv (the flag is stripped).
-      Startup never yields to another supervisor: the field
-      check clears every other run_mt5.py process first, so
-      the started supervisor always wins and spawns (owner
-      directive 2026-12-07); the engine-level sole-poller
-      claim is the only duplicate backstop.
+    """Two fates, by flag (2026-12-07 started-one shape):
     - --engine-child: run the engine directly.
+    - anything else (the plain command): run the supervisor loop
+      IN THIS PROCESS — no re-exec, no flag, no token. The
+      started supervisor clears every other run_mt5.py process
+      once at start and spawns its engine.
     The owner runs the same command as always."""
     if argv is None:
         argv = sys.argv[1:]
-    if SUPERVISOR_FLAG in argv:
-        child_argv = [a for a in argv if a != SUPERVISOR_FLAG]
-        return _supervise(child_argv)
     if ENGINE_CHILD_FLAG in argv:
         engine_argv = [a for a in argv if a != ENGINE_CHILD_FLAG]
         return _run_engine(engine_argv)
-    try:
-        os.execv(sys.executable, _supervisor_execv_argv(argv))
-    except OSError as exc:
-        print(f"MT5 startup: FATAL: could not re-exec into the "
-              f"supervisor: {exc} — refusing to run the engine "
-              f"unsupervised", flush=True)
-        return 1
-    return 1  # os.execv never returns on success
+    return _supervise(list(argv))
 
 
 if __name__ == "__main__":

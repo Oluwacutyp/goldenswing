@@ -1,4 +1,5 @@
-"""GS supervisor FIELD-CLEAR + DEATH SNAPSHOTS (2026-12-06).
+"""GS supervisor FIELD-CLEAR + DEATH SNAPSHOTS (2026-12-06, rewritten
+2026-12-07 for the started-one shape).
 
 The owner pulled 46dae80f, restarted, and the engine died at warmup
 qm_d1 AGAIN — attempts 4 and 5 in the 03:33 screenshot, exit 1,
@@ -6,42 +7,44 @@ phase startup, no traceback, no death marker. The parent traced the
 code live: the death bypasses Python entirely (every Python-raised
 death writes a marker), exit 1 is taskkill's signature on this box,
 and the engine cannot kill itself — the only in-system terminator
-is ANOTHER engine process's sole-poller claim / yielded-standby
+was ANOTHER engine process's sole-poller claim / yielded-standby
 re-check (taskkill /F).
 
-The trace (WORKLOG.md, read fresh from 46dae80f) proves the shape:
-- The new engine's claim runs on the poller thread concurrent with
-  warmup — and the synchronous fallback runs only AFTER all warmup
-  evaluations. A death at warmup qm_d1 happens before any claim can
-  clear the stale engine.
-- Kill path A (stale-update peek, heartbeat-blind): a yielded older
-  engine's `_tg_offset` is frozen at yield time; its peek returns
-  every update since the yield, and any update >120s old makes it
-  taskkill the holder — the new engine — within 60s of its start.
-- Kill path B (deaf takeover): a dateless new engine with no fresh
-  heartbeat is terminated once the standby's grace elapsed (both
-  engines were dateless on the live box, 2026-12-05).
+The fix then: the supervisor clears the field BEFORE spawning
+attempt 1 and snapshots the run_mt5.py process table on EVERY child
+death — so the next death names its killer instead of guessing.
 
-The fix: the supervisor clears the field BEFORE spawning attempt 1
-(no warmup, no claim race, no new engine yet to kill) and snapshots
-the run_mt5.py process table on EVERY child death — so the next
-death names its killer instead of guessing. A second supervisor
-never spawns a competing engine: the older supervisor wins, the
-newer exits loudly (age rule — the same policy as the claim; a
-plain "any other supervisor -> exit" fails on simultaneous start,
-both exiting and no engine running at all).
+REWRITTEN 2026-12-07 (owner directive: "a single engine should
+always run and it's the one started" — the started-one shape):
+- The supervisor IS the plain start now: ``python
+  scripts/run_mt5.py`` runs the supervisor loop in the same
+  process, no execv handover, no --mt5-supervisor flag, no token.
+  A supervisor row is a plain run_mt5.py cmdline; an engine row
+  carries --engine-child. ``_SUP_CMD`` below is therefore the
+  PLAIN cmdline, not a flagged one.
+- The clear kills EVERY other run_mt5.py process once at start
+  (supervisors first, then engines), own pid only exempt. There
+  is no takeover, no yield, no age rule, no token family — the
+  old supervisor_takeover / supervisor_field_clear record types
+  are gone; one supervisor_startup_clear record per sweep.
+- The engine never claims, yields, re-checks, or kills (the
+  sole-poller claim is deleted with it). The supervisor's clear
+  is the only duplicate mechanism.
+- The death snapshot keeps the process table + the dead child's
+  process heartbeat (phase); the poll-holder and child-poll-
+  heartbeat sections are gone with the poll heartbeat itself.
 
-Failing-first: every test here fails on the 46dae80f base (no
-field-clear, no second-supervisor exit, no snapshot, no _PS_LIST).
-The two age-rule / fail-safe guard tests are marked as guards, not
-failing-first: they pin the design against a naive implementation.
+This file is the clear's rig: the helpers other supervisor test
+files import (_SUP_CMD, _CHILD_CMD, _DynamicRun, _CimWmicRun,
+_FakeProcWithPid, _supervise_with_run, _supervisor_log,
+_journal_records) and the clear's own tests.
 """
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from tests.test_gs_race_selfheal import (
-    _ENGINE_CMD,
     FakeRun,
     _cim_row,
 )
@@ -51,16 +54,33 @@ from tests.test_gs_supervisor import (
     _write_marker,
 )
 
-_SUP_CMD = _ENGINE_CMD + " --mt5-supervisor"
+# The engine entry point, as it appears in a Windows process table
+# (the cmdline literal the supervisor matches on).
+_ENGINE_CMD = ("python.exe C:\\Users\\Administrator\\goldenswing\\"
+               "scripts\\run_mt5.py")
+# The supervisor's cmdline IS the plain start now (no flag, no
+# token): a plain run_mt5.py row is a supervisor row.
+_SUP_CMD = _ENGINE_CMD
 _CHILD_CMD = _ENGINE_CMD + " --engine-child"
 _OLD = "20261206020000.000000+000"   # 02:00 UTC — older than self
 _NEW = "20261206040000.000000+000"   # 04:00 UTC — newer than self
 _SELF_CREATED = "20261206030000.000000+000"  # 03:00 UTC — self's age
 
 
+def _wmi_ts(dt: datetime) -> str:
+    """WMI CreationDate string for a datetime (the wmic shape)."""
+    return dt.strftime("%Y%m%d%H%M%S") + ".000000+000"
+
+
+def _date_ms(dt: datetime) -> str:
+    """PowerShell ConvertTo-Json CreationDate for a datetime: the
+    /Date(<ms>)/ shape the real CIM enumeration emits."""
+    return f"/Date({int(dt.timestamp() * 1000)})/"
+
+
 def _rows_for_self(*, extra=()):
-    """Fake table with the supervisor's own row (own pid, supervisor
-    flag, 03:00) plus ``extra`` rows."""
+    """Fake table with the supervisor's own row (own pid, plain
+    supervisor cmdline, 03:00) plus ``extra`` rows."""
     return [_cim_row(os.getpid(), _SELF_CREATED, _SUP_CMD),
             *extra]
 
@@ -111,6 +131,71 @@ class _DynamicRun:
         return self._live
 
 
+class _CimWmicRun:
+    """Fake run with SEPARATE CIM and wmic views of the process
+    table: CIM can miss rows wmic sees (the live 19:39 UTC shape
+    — CIM missed the 8h-old stale supervisor). powershell returns
+    the CIM view as JSON; wmic returns the wmic view as CSV;
+    taskkill removes the pid from both views (refused for 9999).
+    ``wmic_lags_kill`` keeps a taskkilled pid in the wmic view
+    (WMI lag) so kill verification can be tested."""
+
+    def __init__(self, cim_rows, wmic_rows, *, wmic_lags_kill=False):
+        self.cim_live = {r["ProcessId"]: dict(r) for r in cim_rows}
+        self.wmic_live = {r["ProcessId"]: dict(r) for r in wmic_rows}
+        self._wmic_lags_kill = wmic_lags_kill
+        self._ps_calls = 0
+        self.taskkills: list[int] = []
+
+    def __call__(self, argv):
+        if argv[0] == "powershell":
+            self._ps_calls += 1
+            rows = [dict(r) for r in self.cim_live.values()]
+            return SimpleNamespace(returncode=0,
+                                   stdout=json.dumps(rows))
+        if argv[0] == "wmic":
+            lines = ["Node,CommandLine,CreationDate,ProcessId"]
+            for r in self.wmic_live.values():
+                lines.append(
+                    f"EC2AMAZ-TEST,{r['CommandLine']},"
+                    f"{r['CreationDate']},{r['ProcessId']}")
+            return SimpleNamespace(
+                returncode=0, stdout="\n".join(lines) + "\n")
+        if argv[0] == "taskkill":
+            pid = int(argv[2])
+            self.taskkills.append(pid)
+            if pid == 9999:
+                return SimpleNamespace(returncode=1, stdout="")
+            self.cim_live.pop(pid, None)
+            if not self._wmic_lags_kill:
+                self.wmic_live.pop(pid, None)
+            return SimpleNamespace(returncode=0, stdout="")
+        return SimpleNamespace(returncode=0, stdout="")
+
+
+class _FakeProcWithPid:
+    """A child process with a scripted exit code AND a pid (the
+    supervisor's death snapshot names the child by pid)."""
+
+    def __init__(self, returncode):
+        self._rc = returncode
+        self.pid = 7777
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return self._rc
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return self._rc
+
+
 def _supervise_with_run(mod, tmp_path, spawn, run, **kw):
     return mod._supervise(
         [], spawn=spawn, sleep_fn=lambda s: None,
@@ -133,17 +218,28 @@ def _journal_records(tmp_path):
     return out
 
 
+def _clear_records(tmp_path):
+    """The supervisor_startup_clear journal records for a run."""
+    return [r for r in _journal_records(tmp_path)
+            if r.get("type") == "supervisor_startup_clear"]
+
+
+def _enumeration_records(tmp_path):
+    return [r for r in _journal_records(tmp_path)
+            if r.get("type") == "supervisor_field_enumeration"]
+
+
 # ------------------------------------------------------- field-clear
 
 
 def test_field_clear_kills_stale_engine_before_attempt_1(tmp_path):
-    """A stale engine (older, plain run_mt5.py cmdline) is
-    taskkilled BEFORE attempt 1 spawns — journaled (pid, cmdline,
-    start time) in the supervisor log + journal, and the spawned
+    """A stale engine (--engine-child, older) is taskkilled
+    BEFORE attempt 1 spawns — journaled (pid, cmdline, start
+    time) in the supervisor log + journal, and the spawned
     child is unaffected."""
     mod = _load_run_mt5()
     rows = _rows_for_self(extra=[
-        _cim_row(1111, _OLD, _ENGINE_CMD),
+        _cim_row(1111, _OLD, _CHILD_CMD),
     ])
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
@@ -156,17 +252,18 @@ def test_field_clear_kills_stale_engine_before_attempt_1(tmp_path):
     log = _supervisor_log(tmp_path)
     assert "1111" in log
     assert "terminated" in log.lower()
-    recs = [r for r in _journal_records(tmp_path)
-            if r.get("type") == "supervisor_field_clear"]
+    recs = _clear_records(tmp_path)
     assert len(recs) == 1
     assert recs[0]["terminated"] == [1111]
     assert "run_mt5.py" in recs[0]["processes"][0]["cmdline"]
 
 
 def test_field_clear_never_kills_supervisor_or_self(tmp_path):
-    """A stale --engine-child engine is cleared, but the supervisor
-    row (own pid, --mt5-supervisor flag) is never a kill candidate
-    — neither by pid nor by flag."""
+    """A stale --engine-child engine is cleared, but the
+    supervisor row (own pid, plain cmdline) is never a kill
+    candidate — never by pid. (There is no flag to hide behind
+    anymore: the plain start IS the supervisor, so own pid is
+    the only exemption.)"""
     mod = _load_run_mt5()
     rows = _rows_for_self(extra=[
         _cim_row(1111, _OLD, _CHILD_CMD),
@@ -187,7 +284,7 @@ def test_field_clear_surviving_stale_engine_is_loud_but_spawns(
     child dies."""
     mod = _load_run_mt5()
     rows = _rows_for_self(extra=[
-        _cim_row(9999, _OLD, _ENGINE_CMD),
+        _cim_row(9999, _OLD, _CHILD_CMD),
     ])
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
@@ -198,26 +295,24 @@ def test_field_clear_surviving_stale_engine_is_loud_but_spawns(
     log = _supervisor_log(tmp_path)
     assert "9999" in log
     assert "still present" in log
-    recs = [r for r in _journal_records(tmp_path)
-            if r.get("type") == "supervisor_field_clear"]
-    assert recs and recs[0]["still_present"] == [9999]
+    recs = _clear_records(tmp_path)
+    assert recs and recs[-1]["still_present"] == [9999]
 
 
 # ------------------------------------------------------- second supervisor
 
 
-def test_second_supervisor_older_is_taken_over(tmp_path):
+def test_second_supervisor_older_is_cleared(tmp_path):
     """Another supervisor OLDER than self is alive — and hours
-    old, i.e. from a previous session: it is TAKEN OVER (the
+    old, i.e. from a previous session: it is CLEARED (the
     2026-12-06 incident: blanket older-wins deadlocked every
     restart against a stale supervisor that never went away).
     The stale supervisor is taskkilled, a Telegram alert names
-    the takeover (pid, start time), the log + journal name it,
-    and the spawn proceeds. (Was
-    test_second_supervisor_older_exits_with_distinct_code on the
-    field-clear lane: exit 2 was the old rule; the takeover
-    policy replaces it for stale supervisors. The exit-2 case
-    now lives in test_gs_supervisor_takeover.py, young-other.)"""
+    the clear (pid), the log + journal name it, and the spawn
+    proceeds. (Was test_second_supervisor_older_is_taken_over:
+    the takeover record type and the 'took over' wording go with
+    the deleted takeover machinery — the clear is one record
+    now.)"""
     mod = _load_run_mt5()
     alerts: list = []
     rows = _rows_for_self(extra=[
@@ -234,28 +329,22 @@ def test_second_supervisor_older_is_taken_over(tmp_path):
     assert 4444 not in fake.live
     assert len(alerts) == 1
     assert "4444" in alerts[0]
-    assert "took over" in alerts[0].lower()
+    assert "clear" in alerts[0].lower()
     log = _supervisor_log(tmp_path)
     assert "4444" in log
-    assert "took over" in log.lower()
-    recs = [r for r in _journal_records(tmp_path)
-            if r.get("type") == "supervisor_takeover"]
+    assert "clear" in log.lower()
+    recs = _clear_records(tmp_path)
     assert len(recs) == 1
-    assert recs[0]["other_pid"] == 4444
     assert recs[0]["terminated"] == [4444]
 
 
-def test_second_supervisor_newer_than_self_proceeds(tmp_path):
-    """UPDATED (owner directive 2026-12-07 — single engine, the
-    started one always wins): a supervisor NEWER than self is
-    cleared, not yielded to. Under the old contract self
-    proceeded because the newer one would see self as older and
-    exit — that symmetry is exactly what left NOTHING running
-    (2026-12-07 23:12: two starts each yielded to the other's
-    young supervisor and both exited). Now the started
-    supervisor terminates the other and spawns."""
-    from datetime import datetime, timedelta, timezone
-
+def test_second_supervisor_newer_is_cleared_too(tmp_path):
+    """A supervisor NEWER than self is cleared, not yielded to.
+    (The old contract — self proceeds because the newer one would
+    see self as older and exit — is exactly what left NOTHING
+    running on 2026-12-07 23:12: two starts each yielded to the
+    other's young supervisor and both exited. Now the started
+    supervisor terminates the other and spawns.)"""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     self_ts = (now - timedelta(seconds=60)).strftime(
@@ -273,18 +362,16 @@ def test_second_supervisor_newer_than_self_proceeds(tmp_path):
     assert fake.taskkills == [4444]
 
 
-def test_takeover_never_terminates_self(tmp_path):
-    """The takeover terminates the STALE other supervisor and the
+def test_clear_never_terminates_self(tmp_path):
+    """The clear terminates the STALE other supervisor and the
     stale engine sitting next to it — but NEVER this supervisor's
-    own pid. (Was test_second_supervisor_never_terminates_itself
-    on the field-clear lane: under the old older-wins rule the
-    exit taskkilled nothing; under the takeover policy the old
-    other IS terminated — the pinned property is that self is
-    never a kill candidate.)"""
+    own pid. (Was test_takeover_never_terminates_self: the
+    takeover record goes with the takeover machinery — the
+    clear is one record now.)"""
     mod = _load_run_mt5()
     rows = _rows_for_self(extra=[
         _cim_row(4444, _OLD, _SUP_CMD),
-        _cim_row(1111, _OLD, _ENGINE_CMD),
+        _cim_row(1111, _OLD, _CHILD_CMD),
     ])
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
@@ -294,10 +381,9 @@ def test_takeover_never_terminates_self(tmp_path):
     assert len(spawn.calls) == 1
     assert fake.taskkills == [4444, 1111]
     assert os.getpid() not in fake.taskkills
-    recs = [r for r in _journal_records(tmp_path)
-            if r.get("type") == "supervisor_takeover"]
+    recs = _clear_records(tmp_path)
     assert len(recs) == 1
-    assert recs[0]["other_pid"] == 4444
+    assert recs[0]["terminated"] == [4444, 1111]
 
 
 # ------------------------------------------------------- death snapshot
@@ -350,7 +436,190 @@ def test_death_snapshot_on_clean_stop_too(tmp_path):
     assert "snapshot" in log.lower()
 
 
-# ------------------------------------------------------- fail-safe + agreement
+# ------------------------------------------------------- enumeration journal
+
+
+def test_field_enumeration_journaled_on_startup(tmp_path):
+    """Every field check journals the FULL enumeration: all
+    run_mt5.py processes (pid, cmdline, started + its source),
+    the supervisor's OWN pid, and the source of its own started
+    time — supervisor log + a supervisor_field_enumeration
+    journal record. There is exactly ONE enumeration record, the
+    startup one (the clear loop's verify sweeps are not separate
+    enumeration records)."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD),
+            _cim_row(1111, _wmi_ts(now - timedelta(hours=9)),
+                     _CHILD_CMD)]
+    fake = FakeRun(rows)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_run(mod, tmp_path, spawn, fake,
+                             max_attempts=1)
+    assert rc == 1
+    recs = _enumeration_records(tmp_path)
+    assert len(recs) == 1  # startup only — no re-check record
+    assert {r["label"] for r in recs} == {"startup"}
+    first = recs[0]
+    assert first["own_pid"] == os.getpid()
+    assert first["own_started_source"] == "process-table"
+    assert first["self_row_in_table"] is True
+    by_pid = {p["pid"]: p for p in first["processes"]}
+    assert set(by_pid) == {os.getpid(), 1111}
+    assert by_pid[os.getpid()]["kind"] == "supervisor"
+    assert by_pid[1111]["kind"] == "engine"
+    assert by_pid[1111]["started_source"] == "CreationDate"
+    assert by_pid[1111]["started"] is not None
+    assert "run_mt5.py" in by_pid[1111]["cmdline"]
+    # The clear loop killed 1111 after the startup enumeration.
+    assert 1111 not in fake.live
+    log = _supervisor_log(tmp_path)
+    assert "enumeration" in log.lower()
+    assert "1111" in log
+
+
+def test_field_enumeration_marks_self_row_missing(tmp_path):
+    """When the supervisor's own row is MISSING from the table
+    (the enumeration raced its own start), the record says so:
+    self_row_in_table False, own_started_source "fallback-now"
+    — the age comparisons that follow ran on a guessed own start
+    time, and the journal must show it."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    rows = [_cim_row(1111, _wmi_ts(now - timedelta(hours=9)),
+                     _CHILD_CMD)]
+    fake = FakeRun(rows)
+    spawn = _FakeSpawn([1])
+    _supervise_with_run(mod, tmp_path, spawn, fake, max_attempts=1)
+    recs = _enumeration_records(tmp_path)
+    assert recs
+    assert recs[0]["self_row_in_table"] is False
+    assert recs[0]["own_started_source"] == "fallback-now"
+    assert recs[0]["own_pid"] == os.getpid()
+    assert len(spawn.calls) == 1
+
+
+# ------------------------------------------------------- self-exclusion (real shape)
+
+
+def test_self_enumeration_real_cim_shape_supervise_spawns(tmp_path):
+    """GUARD: the full supervise loop against a self-only table
+    in the real /Date(ms)/ CIM shape spawns — never yields to
+    itself, never taskkills itself."""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    rows = [_cim_row(os.getpid(), _date_ms(now), _SUP_CMD)]
+    fake = FakeRun(rows)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_run(mod, tmp_path, spawn, fake,
+                             max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == []
+
+
+def test_self_enumeration_wmic_shape_supervise_spawns(tmp_path):
+    """The wmic CSV fallback shape, parsed through the real
+    parser: a table holding only this supervisor's own row
+    spawns — never taskkills itself. (Was the _find_other_supervisor
+    unit test; that function is deleted with the takeover
+    machinery — the supervise-level property is what matters.)"""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    cim: list = []
+    wmic = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD)]
+    run = _CimWmicRun(cim, wmic)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_run(mod, tmp_path, spawn, run,
+                             max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    assert run.taskkills == []
+
+
+def test_self_enumeration_dateless_self_supervise_spawns(tmp_path):
+    """A self row with NO CreationDate (dateless — the live box
+    has produced dateless rows) still spawns: the pid exclusion
+    does not depend on the date. (Was the _find_other_supervisor
+    unit test; that function is deleted — the supervise-level
+    property is what matters.)"""
+    mod = _load_run_mt5()
+    rows = [_cim_row(os.getpid(), None, _SUP_CMD)]
+    fake = FakeRun(rows)
+    parsed = mod._parse_cim_json_rows(json.dumps(rows))
+    assert parsed[0].created is None
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_run(mod, tmp_path, spawn, fake,
+                             max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+
+
+def test_self_row_missing_retries_enumeration(tmp_path):
+    """When the first enumeration MISSES the supervisor's own
+    row (the enumeration raced its own start — a partial table
+    by construction), the check re-enumerates instead of
+    deciding on the partial table: the DECIDING enumeration
+    record shows self_row_in_table True with source
+    "process-table", not "fallback-now"."""
+    mod = _load_run_mt5()
+    first = [_cim_row(1111, _OLD, _CHILD_CMD)]
+    later = [_cim_row(os.getpid(), _wmi_ts(datetime.now(timezone.utc)),
+                      _SUP_CMD),
+             _cim_row(1111, _OLD, _CHILD_CMD)]
+    run = _DynamicRun(first, later, switch_after=1)
+    spawn = _FakeSpawn([1])
+    rc = _supervise_with_run(mod, tmp_path, spawn, run,
+                             max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    recs = _enumeration_records(tmp_path)
+    assert recs
+    assert recs[0]["self_row_in_table"] is True
+    assert recs[0]["own_started_source"] == "process-table"
+
+
+# ------------------------------------------------------- enumeration primitives
+
+
+def test_list_processes_merges_cim_and_wmic(tmp_path):
+    """_list_python_processes returns the UNION of the CIM and
+    wmic tables: a row wmic sees but CIM misses is still in the
+    result. (Moved from test_gs_supervisor_takeover.py, which is
+    deleted with the takeover machinery — the primitive survives.)"""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    cim = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD)]
+    wmic = cim + [_cim_row(3624,
+                           _wmi_ts(now - timedelta(hours=8)),
+                           _SUP_CMD)]
+    run = _CimWmicRun(cim, wmic)
+    rows, err = mod._list_python_processes(run)
+    assert err == ""
+    assert {r.pid for r in rows} == {os.getpid(), 3624}
+
+
+def test_kill_verification_cross_checks_wmic(tmp_path):
+    """A kill is only 'verified gone' when NEITHER source shows
+    the pid: taskkill returns 0 but wmic still shows the pid
+    (WMI lag / a partial CIM table) -> still_present, never a
+    false 'killed'. (Moved from test_gs_supervisor_takeover.py,
+    deleted with the takeover machinery — the primitive
+    survives.)"""
+    mod = _load_run_mt5()
+    now = datetime.now(timezone.utc)
+    cim = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD),
+           _cim_row(4444, _wmi_ts(now - timedelta(hours=8)),
+                    _SUP_CMD)]
+    wmic = list(cim)
+    run = _CimWmicRun(cim, wmic, wmic_lags_kill=True)
+    killed, still = mod._terminate_pids([4444], run)
+    assert killed == []
+    assert still == [4444]
+    assert run.taskkills == [4444]
+
+
+# ------------------------------------------------------- fail-safe
 
 
 def test_enumeration_unavailable_proceeds(tmp_path):
@@ -369,19 +638,3 @@ def test_enumeration_unavailable_proceeds(tmp_path):
     assert rc == 1
     assert len(spawn.calls) == 1
     assert "unavailable" in _supervisor_log(tmp_path).lower()
-
-
-def test_supervisor_command_shapes_agree_with_claim():
-    """The supervisor's enumeration commands are the claim's
-    commands: PowerShell CIM JSON first, wmic CSV fallback,
-    taskkill /F for the kill, run_mt5.py as the engine script.
-    A drift would silently un-match the field the claim sees —
-    so the agreement itself is pinned here (same pattern as the
-    flag agreement test)."""
-    from goldenswing.execution import sole_poller
-
-    mod = _load_run_mt5()
-    assert mod._PS_LIST == sole_poller._PS_LIST
-    assert mod._WMIC_LIST == sole_poller._WMIC_LIST
-    assert mod._TASKKILL == sole_poller._TASKKILL
-    assert mod._ENGINE_SCRIPT == sole_poller.ENGINE_SCRIPT

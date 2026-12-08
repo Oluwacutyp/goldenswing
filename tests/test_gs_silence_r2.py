@@ -3,12 +3,12 @@ tap sent during warmup must be answered — not drained, not left
 waiting for minutes.
 
 Regression: 2026-12-05 ~05:32 — owner pulled 9821724, restarted
-05:29, ping arrived, but NO sole-poller message, NO poll-health
-message, NO "FAILED to start", and his 05:30 Status tap went
-unanswered. Traced: the round-1 premise (a warmup raise) is dead
-— no FAILED message means no raise. The engine was still IN the
-minutes-long warmup passes (pure computation on the single main
-thread): claim and pump both come after warmup, so nothing polled
+05:29, ping arrived, but NO poll-health message, NO "FAILED to
+start", and his 05:30 Status tap went unanswered. Traced: the
+round-1 premise (a warmup raise) is dead — no FAILED message
+means no raise. The engine was still IN the minutes-long warmup
+passes (pure computation on the single main thread): the poller
+and pump both come after warmup, so nothing polled
 — and when the first poll finally ran, its drain ATE the tap
 (sent after the restart, before the first poll). The poller must
 run on its own thread from the ping onward; the drain must answer
@@ -18,7 +18,6 @@ import threading
 import time
 from types import SimpleNamespace
 
-from goldenswing.execution import sole_poller as _sole_poller
 from goldenswing.execution.mt5_runner import MT5Runner
 from goldenswing.feed.mt5 import TickPump
 from tests.test_mt5_startup_progress import (
@@ -73,11 +72,10 @@ def _wait_for(predicate, timeout=10.0, interval=0.05):
 # threads) — so the waits for the engine to REACH the blocked step
 # are 240s, and the finally-joins wait out the remaining warmup
 # (90s) so no engine thread leaks into the next test. The BEHAVIOR
-# waits stay tight (reply/page within 10s of the step starting;
-# run() returns while the claim sleeps, bounded at 300s box time)
+# waits stay tight (reply/page within 10s of the step starting)
 # — those are the properties, not the box speed. Do not tighten
-# the 240s/90s bounds back: the battery run fails on them (T1/T2/
-# T3b starve past 120s under contention).
+# the 240s/90s bounds back: the battery run fails on them (T1/T2
+# starve past 120s under contention).
 
 # ------------------------------------------------- T1: tap during warmup
 
@@ -152,84 +150,6 @@ def test_hung_warmup_pass_pages_owner_naming_the_step(
     finally:
         release.set()
         thread.join(timeout=90)
-
-
-# --------------------------------------- T3: slow claim does not stall
-
-
-def test_slow_claim_does_not_stall_the_engine(tmp_path, monkeypatch):
-    """A claim that takes seconds must not stall the engine: the
-    pump must start (run returns) while the claim is still
-    sleeping — on base the claim runs on the main thread before
-    the pump, so run() cannot return until it does."""
-    monkeypatch.setenv("GS_TELEGRAM_CHAT_ID", GROUP)
-    monkeypatch.setenv("GS_TELEGRAM_OWNER_ID", str(OWNER_INT))
-    sender = RecordingSender()
-    runner = _startup_runner(
-        tmp_path, sender=sender, poll_interval_seconds=0)
-    runner._tg_api = FakeApi([])
-    claim_started = threading.Event()
-    claim_release = threading.Event()
-    real_claim = _sole_poller.claim_sole_poller
-
-    def slow_claim(*a, **k):
-        claim_started.set()
-        claim_release.wait(timeout=30)
-        return real_claim(*a, **k)
-
-    monkeypatch.setattr(_sole_poller, "claim_sole_poller", slow_claim)
-    t0 = time.monotonic()
-    thread = _run_in_thread(runner, max_ticks=1)
-    try:
-        assert claim_started.wait(timeout=240), "claim never started"
-        thread.join(timeout=90)
-        assert not thread.is_alive(), \
-            "run() did not return while the claim slept"
-        # The bound is box time, not the property: a full run takes
-        # ~50s on this box (playbook warming alone is ~25s), 2-4x
-        # under battery contention, so the property is that run()
-        # returns AT ALL while the claim sleeps — the claim is
-        # released only in the finally below.
-        assert time.monotonic() - t0 < 300, \
-            "engine stalled behind the claim"
-    finally:
-        claim_release.set()
-        thread.join(timeout=15)
-
-
-def test_hung_claim_pages_owner_naming_the_claim(tmp_path, monkeypatch):
-    """A claim that never returns must page the owner naming it,
-    within the (short, injected) bound — on base the claim runs on
-    the main thread, so nothing can page while it is stuck."""
-    monkeypatch.setenv("GS_TELEGRAM_CHAT_ID", GROUP)
-    monkeypatch.setenv("GS_TELEGRAM_OWNER_ID", str(OWNER_INT))
-    sender = RecordingSender()
-    runner = _startup_runner(
-        tmp_path, sender=sender, poll_interval_seconds=0)
-    runner._tg_api = FakeApi([])
-    runner._tg_claim_watchdog_s = 0.5
-    claim_started = threading.Event()
-    claim_release = threading.Event()
-
-    def hung_claim(*a, **k):
-        claim_started.set()
-        claim_release.wait(timeout=30)
-        return {"killed": [], "still_present": [], "checked": 0,
-                "yield_to": [], "consumers": [],
-                "note": "late claim"}
-
-    monkeypatch.setattr(_sole_poller, "claim_sole_poller", hung_claim)
-    thread = _run_in_thread(runner, max_ticks=1000)
-    try:
-        assert claim_started.wait(timeout=240), "claim never started"
-        paged = _wait_for(
-            lambda: any("claim stuck" in t for t in _texts(sender)),
-            timeout=10)
-        assert paged, f"no claim watchdog page: {sender.texts}"
-    finally:
-        claim_release.set()
-        runner.stop()
-        thread.join(timeout=30)
 
 
 # --------------------------------------------- T4: drain partition
