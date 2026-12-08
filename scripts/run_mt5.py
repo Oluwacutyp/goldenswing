@@ -67,6 +67,16 @@ _SUPERVISOR_ENUM_RETRY_DELAY = 0.5
 # — both concurrent starts kill each other). Wait this many times
 # (0.5s apart) for the row to date before deciding anything.
 _SUPERVISOR_DATED_SELF_ATTEMPTS = 10
+# Stand-down freshness: a supervisor row that started within this
+# many seconds of this start is a start still in progress, not a
+# stale twin — the younger start stands down for it (2026-12-08
+# pid 5700) instead of killing it.
+_SUPERVISOR_FRESH_SECONDS = 60.0
+# Stand-down wait: how long the younger start waits for the fresh
+# older supervisor to die before giving up and exiting, polling
+# this often.
+_SUPERVISOR_STANDDOWN_WAIT_SECONDS = 60.0
+_SUPERVISOR_STANDDOWN_POLL_SECONDS = 5.0
 # Clear bound: the startup clear sweeps this many times
 # (enumerate -> terminate -> re-enumerate); a kill that refuses
 # is re-attempted on the next sweep, and a row that appears late
@@ -1556,7 +1566,7 @@ def _twin_cause_text(pid, row, outcome, owner, own_session, own_user):
 
 def _startup_clear(journal_dir: Path, journal_file: Path,
                    run, alert_fn, sleep_fn=None,
-                   privileged_kill=None) -> None:
+                   privileged_kill=None) -> bool:
     """The supervisor-startup clear (2026-12-07 started-one
     shape, 2026-12-08 self-kill shape): terminate STALE other
     run_mt5.py processes — a supervisor row only when PROVEN older
@@ -1609,7 +1619,13 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     comparison inverts (2026-12-08 pid 620): the clear waits
     (bounded) for the row to date, and if it never does, kills
     NOTHING — age is unprovable, so every row is skipped and named,
-    never cleared."""
+    never cleared. A start never kills a FRESH older supervisor
+    (2026-12-08 pid 5700): a supervisor row that started within
+    _SUPERVISOR_FRESH_SECONDS is a start still in progress, so the
+    younger start stands down — it waits (bounded) for the older to
+    die, and if it is still there, exits cleanly without spawning.
+    Only a STALE older supervisor is a kill target. Returns True
+    when this start stood down, False otherwise."""
     if sleep_fn is None:
         sleep_fn = time.sleep
     own_pid = os.getpid()
@@ -1675,6 +1691,60 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                  f"{script if script is not None else 'unresolvable'}")
         print(sight, flush=True)
         _append_supervisor_log(journal_dir, sight)
+    # STAND DOWN (2026-12-08, pid 5700): a start that arrives while
+    # an OLDER supervisor is still FRESH (started within
+    # _SUPERVISOR_FRESH_SECONDS) does not kill it — it stands down.
+    # The older start is the one he started; the task's later start
+    # must not kill it. Only a STALE older supervisor is a kill
+    # target. The younger waits (bounded) for the older to die; if
+    # it is still there, this start exits cleanly (code 0) without
+    # spawning. If the older dies during the wait, this start
+    # proceeds as the winner. A different-copy row never triggers a
+    # stand-down, and age must be provable (no fallback-now).
+    def _fresh_older_supervisors(table):
+        out = []
+        for r in table:
+            if not (_is_supervisor_row(r) and r.pid != own_pid):
+                continue
+            if _row_script_path(r) != own_script:
+                continue
+            if r.created is None:
+                continue
+            if not ((r.created, r.pid) < (own_created, own_pid)):
+                continue
+            if ((own_created - r.created).total_seconds()
+                    >= _SUPERVISOR_FRESH_SECONDS):
+                continue
+            out.append(r)
+        return out
+    if age_provable:
+        fresh_older = _fresh_older_supervisors(rows)
+        if fresh_older:
+            stood_down = True
+            polls = int(_SUPERVISOR_STANDDOWN_WAIT_SECONDS
+                        // _SUPERVISOR_STANDDOWN_POLL_SECONDS)
+            for _ in range(polls):
+                sleep_fn(_SUPERVISOR_STANDDOWN_POLL_SECONDS)
+                verify_rows, _, _ = _enumerate_with_self(
+                    run, own_pid, sleep_fn=sleep_fn, attempts=1)
+                if not _fresh_older_supervisors(verify_rows):
+                    stood_down = False
+                    rows = verify_rows
+                    break
+            if stood_down:
+                names = ", ".join(
+                    f"pid {r.pid} (started "
+                    f"{_fmt_row_started(r.created)})"
+                    for r in sorted(fresh_older, key=lambda r: r.pid))
+                note = (f"MT5 supervisor: standing down — "
+                        f"supervisor {names} is already starting; "
+                        f"this start exits without spawning")
+                print(note, flush=True)
+                _append_supervisor_log(journal_dir, note)
+                _append_journal_record(journal_file, {
+                    "type": "supervisor_standdown",
+                    "fresh_older": [r.pid for r in fresh_older]})
+                return True
     terminated_all: list[int] = []
     remaining: list[int] = []
     last_still: list[int] = []
@@ -1956,6 +2026,7 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
         _append_supervisor_log(journal_dir, text)
         with contextlib.suppress(Exception):  # never raises
             alert_fn(text)
+    return False
 
 
 def _supervise(argv, *, spawn=None, sleep_fn=None,
@@ -1971,7 +2042,11 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     younger start always wins; 2026-12-08 — a newer start is never
     cleared by an older one, or two concurrent starts kill each
     other), so a restart converges to one supervisor, named loudly.
-    ``proc_run`` is the subprocess-shaped process-table runner (test hook; None =
+    A start never kills a FRESH older supervisor (2026-12-08
+    pid 5700): when an older supervisor started within
+    _SUPERVISOR_FRESH_SECONDS, the younger stands down and exits
+    cleanly instead of killing it — that is a deliberate stop, not
+    a yield. ``proc_run`` is the subprocess-shaped process-table runner (test hook; None =
     the production enumerator).  Legacy --mt5-supervisor /
     --supervisor-token flags in the argv (an old autostart line)
     are stripped before the child spawns, so they never reach
@@ -2004,9 +2079,14 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     rapid = 0
     backoff = 2.0
     try:
-        _startup_clear(
+        stood_down = _startup_clear(
             journal_dir, journal_file, proc_run, alert_fn,
             sleep_fn=sleep_fn, privileged_kill=privileged_kill)
+        if stood_down:
+            # A fresh older supervisor is already starting — this
+            # start exits cleanly (code 0) without spawning, so the
+            # task does not refire another competing start.
+            return 0
         while True:
             attempt += 1
             if max_attempts is not None and attempt > max_attempts:
