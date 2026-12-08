@@ -62,6 +62,11 @@ ENGINE_CHILD_FLAG = "--engine-child"
 # times (0.5s apart) before deciding on it.
 _SUPERVISOR_ENUM_ATTEMPTS = 3
 _SUPERVISOR_ENUM_RETRY_DELAY = 0.5
+# Dated-self wait: when the self row carries no CreationDate, the age
+# comparison would run on fallback-now and invert (2026-12-08 pid 620
+# — both concurrent starts kill each other). Wait this many times
+# (0.5s apart) for the row to date before deciding anything.
+_SUPERVISOR_DATED_SELF_ATTEMPTS = 10
 # Clear bound: the startup clear sweeps this many times
 # (enumerate -> terminate -> re-enumerate); a kill that refuses
 # is re-attempted on the next sweep, and a row that appears late
@@ -1599,7 +1604,14 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     cannot kill this start, and this start cannot kill it
     (2026-12-08 phantom starter). The clear prints the first
     enumeration result BEFORE any kill runs, so a start that dies
-    mid-clear leaves evidence on the console."""
+    mid-clear leaves evidence on the console. When the self row
+    carries no CreationDate, own_created is fallback-now and the age
+    comparison inverts (2026-12-08 pid 620): the clear waits
+    (bounded) for the row to date, and if it never does, kills
+    NOTHING — age is unprovable, so every row is skipped and named,
+    never cleared."""
+    if sleep_fn is None:
+        sleep_fn = time.sleep
     own_pid = os.getpid()
     rows, err, self_found = _enumerate_with_self(
         run, own_pid, sleep_fn=sleep_fn)
@@ -1609,16 +1621,34 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
         print(note, flush=True)
         _append_supervisor_log(journal_dir, note)
         return
-    if not self_found:
-        note = (f"MT5 supervisor: process table is PARTIAL — "
-                f"own pid {own_pid} never appeared after "
-                f"{_SUPERVISOR_ENUM_ATTEMPTS} enumerations — "
-                f"deciding on the merged table; the clear loop "
-                f"re-enumerates as it works")
-        print(note, flush=True)
-        _append_supervisor_log(journal_dir, note)
     own_created, own_started_source = _own_created_from_rows(
         rows, own_pid)
+    # DATED-SELF WAIT (2026-12-08, pid 620): when the self row is
+    # missing or dateless, own_created is now() — LATER than every
+    # other row — so every dated row looks OLDER and the clear kills
+    # a younger concurrent start, while that start does the same to
+    # this one: BOTH die (the 11:27 mutual kill — the "times are
+    # fouled"). Never arbitrate on fallback-now: wait (bounded) for
+    # the self row to carry a CreationDate first. If it never does,
+    # age is unprovable and the clear kills NOTHING (see age_provable
+    # below) — a named twin, never a mutual kill.
+    if own_started_source == "fallback-now":
+        for _ in range(_SUPERVISOR_DATED_SELF_ATTEMPTS):
+            sleep_fn(_SUPERVISOR_ENUM_RETRY_DELAY)
+            rows, err, self_found = _enumerate_with_self(
+                run, own_pid, sleep_fn=sleep_fn, attempts=1)
+            own_created, own_started_source = _own_created_from_rows(
+                rows, own_pid)
+            if own_started_source == "process-table":
+                break
+    age_provable = (own_started_source == "process-table")
+    if not self_found:
+        note = (f"MT5 supervisor: process table is PARTIAL — "
+                f"own pid {own_pid} never appeared in the process "
+                f"table — deciding on the merged table; the clear "
+                f"loop re-enumerates as it works")
+        print(note, flush=True)
+        _append_supervisor_log(journal_dir, note)
     _journal_field_enumeration(rows, own_pid, own_created,
                                own_started_source, journal_dir,
                                journal_file, "startup")
@@ -1696,6 +1726,15 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
         others = []
         skipped: list[_ProcRow] = []
         for row in field:
+            if not age_provable:
+                # Age unprovable (own row never dated): kill NOTHING.
+                # The row is skipped and named, never cleared — a
+                # clear on fallback-now kills younger starts.
+                skipped.append(row)
+                skipped_reasons[row.pid] = (
+                    "own start time unknown — age unprovable, "
+                    "not cleared")
+                continue
             if _is_supervisor_row(row):
                 if _is_older(row):
                     others.append(row)
