@@ -16747,11 +16747,20 @@ class MT5Runner:
                     t=t, armed_all=_armed_all,
                     candidates=_lc_candidates, rules=_bind_rules)
         for pb in self._get_playbooks():
-            # The playbook's OWN entry clock: its declared
-            # trigger_tf, else the fire's entry clock (an
-            # unregistered playbook), never H1 by default.
-            _clock = _trigger_tf_of(pb.name) \
-                or fire_entry_clock or "H1"
+            # The fire's OWN entry clock first: the setup that fired
+            # carries its stored trigger_tf (e.g. H4 for a D1-formed
+            # trend setup, M5 for an M5 mean-reversion instance).
+            # The registry's per-playbook trigger_tf is only a
+            # fallback for a fire with no clock (fresh detection /
+            # direct call).  Audit 2026-12-08 (f5cd0df2): the old
+            # order — registry first — re-evaluated a fired setup
+            # on a different clock than the one it fired on (a
+            # D1-formed trend setup firing on H4 was re-read on H1;
+            # an M5 mean-reversion instance was re-read on M15).
+            # A setup's clock is its identity; the evaluation must
+            # not silently switch it.
+            _clock = (fire_entry_clock
+                      or _trigger_tf_of(pb.name) or "H1")
             _clock_label = f"{str(_clock).lower()}_trigger"
             if pb.name in (self.cfg.disabled_playbooks or ()):
                 # Kill switch (/set) — not evaluated (A14).  FUNNEL:
