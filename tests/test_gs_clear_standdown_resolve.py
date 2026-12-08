@@ -1,92 +1,58 @@
-"""GS startup-clear STAND DOWN — RESOLUTION (2026-12-08, pid 5960).
+"""GS startup-clear ANCESTOR helper — unit tests (2026-12-08, pid 1372).
 
-The 05da148 stand-down is not enough. The owner ran the new code
-with ONLY the python command — no pull, no Activate — and a competing
-start (pid 5960, same parent 6492) still appeared seconds before his
-start, so his start stood down. The pull/Activate were never the
-trigger. The defect is the wait itself: the younger waits 60s, the
-older is still in its slow clear (not dead, not spawned), so the
-younger exits — and the older then dies without spawning, so NOBODY
-runs an engine. The engine never starts.
+The stand-down resolution wait is gone (see
+test_gs_clear_standdown.py — newest wins, no waiting). This file pins
+the ancestor helper that the sweep uses: `_ancestor_pids` walks
+ParentProcessId up from the self row and returns the ancestor pids.
+A row in that set is never a kill target.
 
-THE FIX (resolution wait): the younger waits until the fresh older
-supervisor RESOLVES — it spawns an engine, or it dies — and takes
-over if the older is still stuck with no engine when the bound
-(180s) expires. The true stand-down is now ONLY when the older
-actually starts the engine. The wait prints progress, so the console
-never looks dead while the younger stands by.
-
-Failing-first: both tests FAIL on base 05da148 and pass after.
-- test_younger_stands_down_when_fresh_older_spawns_engine: base
-  stands down on timeout (log says "is already starting", never
-  "started the engine") — the log wording is the tell.
-- test_wait_prints_progress_not_silence: base prints nothing during
-  the wait — no "waiting for" line at all.
+These are pure-function tests on _ProcRow objects (no supervisor
+run). The integration pin — an ancestor supervisor survives the
+clear and this start still spawns — is
+test_ancestor_supervisor_never_killed in test_gs_clear_standdown.py.
 """
-from tests.test_gs_clear_fallback_now import _taskkilled
-from tests.test_gs_clear_reason import _ReasonRun
-from tests.test_gs_clear_selfkill import _engine_row, _supervisor_row
-from tests.test_gs_clear_standdown import _FRESH_OLDER, _YOUNGER
-from tests.test_gs_supervisor import _FakeSpawn, _load_run_mt5
-from tests.test_gs_supervisor_field_clear import (
-    _DynamicRun,
-    _rows_for_self,
-    _supervise_with_run,
-    _supervisor_log,
-)
+from datetime import datetime, timezone
 
-# The older supervisor spawns its engine 15s after it started —
-# after the older (03:00:30), before this start (03:01).
-_SPAWNED_ENGINE = "20261206030045.000000+000"
+from tests.test_gs_supervisor import _load_run_mt5
 
 
-def test_younger_stands_down_when_fresh_older_spawns_engine(tmp_path):
-    """The TRUE stand-down: the fresh older start spawns an engine
-    during the wait (an engine row appears with the older as its
-    parent). The younger stands down — it kills nothing, spawns
-    nothing, and exits cleanly — because the engine IS up. Base: the
-    younger also exits, but on timeout, never knowing the engine
-    started (log says "is already starting"). Fixed: the stand-down
-    names that the older started the engine."""
+def _row(pid, parent=None):
     mod = _load_run_mt5()
-    first = _rows_for_self(
-        extra=[_supervisor_row(4444, _FRESH_OLDER)],
-        self_created=_YOUNGER)
-    later = _rows_for_self(
-        extra=[_supervisor_row(4444, _FRESH_OLDER),
-               _engine_row(5555, _SPAWNED_ENGINE, parent=4444)],
-        self_created=_YOUNGER)
-    run = _DynamicRun(first=first, later=later, switch_after=2)
-    spawn = _FakeSpawn([1])
-    rc = _supervise_with_run(mod, tmp_path, spawn, run, max_attempts=1)
-    assert 4444 not in _taskkilled(run), (
-        "the younger must not kill the older start that spawned")
-    assert 4444 in run.live, "the older start must survive"
-    assert 5555 in run.live, (
-        "the older start's engine must survive — the younger stood "
-        "down for it, it did not clear it")
-    assert len(spawn.calls) == 0, (
-        "a stood-down start must not spawn a duplicate engine")
-    assert rc == 0, "a stand-down is a clean exit, not a failure"
-    assert "started the engine" in _supervisor_log(tmp_path), (
-        "the stand-down must say the older started the engine, not "
-        "merely that it was already starting")
+    return mod._ProcRow(
+        pid=pid,
+        command_line="python.exe scripts\\run_mt5.py",
+        created=datetime(2026, 12, 6, 3, 0, tzinfo=timezone.utc),
+        session_id=2,
+        parent_pid=parent)
 
 
-def test_wait_prints_progress_not_silence(tmp_path):
-    """The wait is not silent: while the younger stands by for the
-    fresh older start to resolve, the console carries a progress line
-    naming the older start — the window never looks dead for minutes
-    with no output. Base: the 60s wait prints nothing at all."""
+def test_ancestor_chain_parent_and_grandparent():
+    """The walk follows the chain: self -> parent -> grandparent,
+    and stops when the chain leaves the table."""
     mod = _load_run_mt5()
-    run = _ReasonRun(_rows_for_self(
-        extra=[_supervisor_row(4444, _FRESH_OLDER)],
-        self_created=_YOUNGER))
-    spawn = _FakeSpawn([1])
-    _supervise_with_run(mod, tmp_path, spawn, run, max_attempts=1)
-    assert ("waiting for supervisor pid 4444"
-            in _supervisor_log(tmp_path)), (
-        "the wait must print a progress line naming the older start")
-    assert ("still waiting for supervisor pid 4444"
-            in _supervisor_log(tmp_path)), (
-        "the wait must keep printing progress, not go silent")
+    rows = [_row(100, parent=200), _row(200, parent=300),
+            _row(300, parent=6492), _row(400, parent=6492)]
+    assert mod._ancestor_pids(rows, 100) == {200, 300, 6492}
+
+
+def test_ancestor_empty_when_no_parent():
+    """No parent on the self row means no ancestors (the chain is
+    unknown, not an error)."""
+    mod = _load_run_mt5()
+    rows = [_row(100), _row(200, parent=6492)]
+    assert mod._ancestor_pids(rows, 100) == set()
+
+
+def test_ancestor_empty_when_self_row_missing():
+    """No self row in the table means no ancestors can be found."""
+    mod = _load_run_mt5()
+    rows = [_row(200, parent=6492)]
+    assert mod._ancestor_pids(rows, 100) == set()
+
+
+def test_ancestor_cycle_does_not_loop():
+    """A parent cycle (A's parent is B, B's parent is A) terminates
+    instead of looping forever."""
+    mod = _load_run_mt5()
+    rows = [_row(100, parent=200), _row(200, parent=100)]
+    assert mod._ancestor_pids(rows, 100) == {200}

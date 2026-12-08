@@ -67,23 +67,6 @@ _SUPERVISOR_ENUM_RETRY_DELAY = 0.5
 # — both concurrent starts kill each other). Wait this many times
 # (0.5s apart) for the row to date before deciding anything.
 _SUPERVISOR_DATED_SELF_ATTEMPTS = 10
-# Stand-down freshness: a supervisor row that started within this
-# many seconds of this start is a start still in progress, not a
-# stale twin — the younger start stands down for it (2026-12-08
-# pid 5700) instead of killing it.
-_SUPERVISOR_FRESH_SECONDS = 60.0
-# Stand-down resolve: how long the younger start waits for the fresh
-# older supervisor to RESOLVE — spawn an engine or die — polling
-# this often, before taking over. The old 60s wait exited while the
-# older was still in its slow clear (2026-12-08 pid 5960): the older
-# then died without spawning and nobody ran an engine. The younger
-# now waits for a resolution, and takes over if the older is still
-# stuck with no engine when the bound expires.
-_SUPERVISOR_STANDDOWN_RESOLVE_SECONDS = 180.0
-_SUPERVISOR_STANDDOWN_POLL_SECONDS = 5.0
-# Console progress: the wait prints a line this often so the console
-# never looks dead while the younger stands by.
-_SUPERVISOR_STANDDOWN_PROGRESS_SECONDS = 30.0
 # Clear bound: the startup clear sweeps this many times
 # (enumerate -> terminate -> re-enumerate); a kill that refuses
 # is re-attempted on the next sweep, and a row that appears late
@@ -1277,6 +1260,31 @@ def _fmt_proc_row(row: _ProcRow) -> str:
             f"{row.command_line})")
 
 
+def _ancestor_pids(rows, own_pid: int) -> set[int]:
+    """Pids of the invoking process's ancestors in this table — its
+    parent, grandparent, and so on — by walking ParentProcessId up
+    from the self row. The clear never kills an ancestor: a venv
+    launcher parent (a python.exe running run_mt5.py that spawns the
+    real interpreter as its child with the same cmdline) is
+    self-family, not a competitor — the 2026-12-08 pid 620/5700/
+    436/3424/5960/1372 shape, every one parented by powershell
+    6492, is a supervisor the newest start must clear, but a
+    launcher that IS this start's parent must survive. Returns an
+    empty set when the chain is unknown (no self row, no parent)."""
+    by_pid = {r.pid: r for r in rows}
+    out: set[int] = set()
+    seen = {own_pid}
+    cur = by_pid.get(own_pid)
+    while cur is not None and cur.parent_pid is not None:
+        parent = cur.parent_pid
+        if parent in seen:
+            break
+        seen.add(parent)
+        out.add(parent)
+        cur = by_pid.get(parent)
+    return out
+
+
 def _journal_file_from_argv(argv, journal_dir: Path) -> Path:
     """The journal FILE: the --journal argv value when present,
     else <journal_dir>/mt5_journal.jsonl (MT5RunnerConfig default).
@@ -1626,18 +1634,17 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     comparison inverts (2026-12-08 pid 620): the clear waits
     (bounded) for the row to date, and if it never does, kills
     NOTHING — age is unprovable, so every row is skipped and named,
-    never cleared. A start never kills a FRESH older supervisor
-    (2026-12-08 pid 5700): a supervisor row that started within
-    _SUPERVISOR_FRESH_SECONDS is a start still in progress, so the
-    younger start stands down — it waits (bounded) for the older to
-    RESOLVE: if the older spawns an engine, this start exits cleanly
-    without spawning; if the older dies, this start takes over; if
-    the older is still stuck with no engine when the bound expires,
-    this start takes over too (2026-12-08 pid 5960: the old wait
-    exited while the older was still in its slow clear, the older
-    then died without spawning, and nobody ran an engine).
-    Only a STALE older supervisor is a kill target. Returns True
-    when this start stood down, False otherwise."""
+    never cleared. A start never waits for another supervisor and
+    never exits because one is running (2026-12-08 pid 1372: the
+    180s resolution wait left the start taking over and then dying
+    without spawning, and the owner is right — when he starts it,
+    it starts). The NEWEST start wins: it clears every other
+    same-copy run_mt5.py process, fresh or stale, and spawns. The
+    older start never clears the newer one. A row that is an
+    ANCESTOR of this start (its parent, grandparent, ...) is never
+    a target — a venv launcher parent is self-family, not a
+    competitor. Returns False always now (no stand-down remains);
+    the return is kept for the _supervise call site."""
     if sleep_fn is None:
         sleep_fn = time.sleep
     own_pid = os.getpid()
@@ -1703,111 +1710,15 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                  f"{script if script is not None else 'unresolvable'}")
         print(sight, flush=True)
         _append_supervisor_log(journal_dir, sight)
-    # STAND DOWN (2026-12-08, pid 5700; resolution 2026-12-08,
-    # pid 5960): a start that arrives while an OLDER supervisor is
-    # still FRESH (started within _SUPERVISOR_FRESH_SECONDS) does not
-    # kill it — it stands down. The older start is the one he
-    # started; the task's later start must not kill it. Only a STALE
-    # older supervisor is a kill target. The younger waits (bounded)
-    # for the older to RESOLVE — spawn an engine, or die. The old
-    # wait exited while the older was still in its slow clear and the
-    # older then died without spawning, so nobody ran an engine; the
-    # younger now takes over if the older is still stuck with no
-    # engine when the bound expires. A different-copy row never
-    # triggers a stand-down, and age must be provable (no
-    # fallback-now).
-    def _fresh_older_supervisors(table):
-        out = []
-        for r in table:
-            if not (_is_supervisor_row(r) and r.pid != own_pid):
-                continue
-            if _row_script_path(r) != own_script:
-                continue
-            if r.created is None:
-                continue
-            if not ((r.created, r.pid) < (own_created, own_pid)):
-                continue
-            if ((own_created - r.created).total_seconds()
-                    >= _SUPERVISOR_FRESH_SECONDS):
-                continue
-            out.append(r)
-        return out
-    if age_provable:
-        fresh_older = _fresh_older_supervisors(rows)
-        if fresh_older:
-            older_pids = {r.pid for r in fresh_older}
-            names = ", ".join(
-                f"pid {r.pid} (started "
-                f"{_fmt_row_started(r.created)})"
-                for r in sorted(fresh_older, key=lambda r: r.pid))
-            wait_note = (f"MT5 supervisor: waiting for supervisor "
-                         f"{names} to start the engine (up to "
-                         f"{int(_SUPERVISOR_STANDDOWN_RESOLVE_SECONDS)}s) "
-                         f"— standing by, not spawning")
-            print(wait_note, flush=True)
-            _append_supervisor_log(journal_dir, wait_note)
-            polls = int(_SUPERVISOR_STANDDOWN_RESOLVE_SECONDS
-                        // _SUPERVISOR_STANDDOWN_POLL_SECONDS)
-            progress_every = max(
-                1,
-                int(_SUPERVISOR_STANDDOWN_PROGRESS_SECONDS
-                    // _SUPERVISOR_STANDDOWN_POLL_SECONDS))
-            resolved = None  # "spawned" | "died" | None (stuck)
-            spawned: list[_ProcRow] = []
-            verify_rows = rows
-            for poll in range(polls):
-                sleep_fn(_SUPERVISOR_STANDDOWN_POLL_SECONDS)
-                verify_rows, _, _ = _enumerate_with_self(
-                    run, own_pid, sleep_fn=sleep_fn, attempts=1)
-                if not _fresh_older_supervisors(verify_rows):
-                    resolved = "died"
-                    rows = verify_rows
-                    break
-                # The older spawned an engine: an engine row whose
-                # parent is one of the fresh older supervisors.
-                # This start has not spawned yet, so any engine
-                # child of the older is the older's — the engine is
-                # up, stand down.
-                spawned = [r for r in verify_rows
-                           if _is_engine_row(r)
-                           and r.parent_pid in older_pids]
-                if spawned:
-                    resolved = "spawned"
-                    rows = verify_rows
-                    break
-                elapsed = (poll + 1) * _SUPERVISOR_STANDDOWN_POLL_SECONDS
-                if (poll + 1) % progress_every == 0:
-                    prog = (f"MT5 supervisor: still waiting for "
-                            f"supervisor {names} to start the engine "
-                            f"({int(elapsed)}s elapsed)")
-                    print(prog, flush=True)
-                    _append_supervisor_log(journal_dir, prog)
-            if resolved == "spawned":
-                note = (f"MT5 supervisor: standing down — "
-                        f"supervisor {names} started the engine; "
-                        f"this start exits without spawning")
-                print(note, flush=True)
-                _append_supervisor_log(journal_dir, note)
-                _append_journal_record(journal_file, {
-                    "type": "supervisor_standdown",
-                    "fresh_older": [r.pid for r in fresh_older],
-                    "spawned_engine": [r.pid for r in spawned]})
-                return True
-            if resolved is None:
-                # Bound expired: the older is still starting with
-                # no engine. Take over — it is stale by now, and
-                # the sweep below clears it. Never exit to zero.
-                note = (f"MT5 supervisor: supervisor {names} is "
-                        f"still starting after "
-                        f"{int(_SUPERVISOR_STANDDOWN_RESOLVE_SECONDS)}s "
-                        f"with no engine — taking over")
-                print(note, flush=True)
-                _append_supervisor_log(journal_dir, note)
-                _append_journal_record(journal_file, {
-                    "type": "supervisor_standdown_resolve",
-                    "fresh_older": [r.pid for r in fresh_older],
-                    "outcome": "took_over"})
-                rows = verify_rows
+    # NO STAND-DOWN (2026-12-08 pid 1372): a start never waits
+    # for another supervisor and never exits because one is
+    # running. The 05da148 stand-down and the 3f4d968 resolution
+    # wait both left nobody running an engine (the younger
+    # exited, the older died without spawning). The NEWEST start
+    # wins: the sweep below clears every other same-copy
+    # run_mt5.py process (the age rule already makes the older
+    # skip the younger, so two concurrent starts converge to
+    # the newest) and this start spawns immediately.
     terminated_all: list[int] = []
     remaining: list[int] = []
     last_still: list[int] = []
@@ -1820,20 +1731,28 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     foreign_reasons: dict[int, str] = {}
     foreign_scripts: dict[int, str] = {}
     current = rows
+    # ANCESTOR RULE (2026-12-08 pid 1372): a row that is an ancestor
+    # of this start is never a target — a venv launcher parent is
+    # self-family. Computed once from the first table; the self
+    # row's parent chain does not change across sweeps.
+    ancestor_pids = _ancestor_pids(rows, own_pid)
     for sweep in range(1, _MAX_STARTUP_SWEEPS + 1):
-        # Age rule (2026-12-08 mutual kill): the clear removes STALE
-        # duplicates only. A supervisor row is a target ONLY when
-        # PROVEN older than this start — a younger start wins and is
-        # never cleared by the older one, or two concurrent starts
-        # kill each other and nothing runs. A dateless supervisor
-        # row proves no age and is never a target. An engine row is
-        # a target when older, or when its parent is not a younger
-        # supervisor in the table (an older supervisor's younger
-        # engine dies with it — no orphan trader; an unknown or dead
-        # parent is the old behaviour); a younger engine whose
-        # parent IS a younger supervisor is skipped — the winner's
-        # engine stays. Only supervisors run clears, so only they
-        # can mutual-kill; engines cannot kill this process.
+        # Age rule (2026-12-08 mutual kill; newest wins 2026-12-08
+        # pid 1372): a supervisor row is a target ONLY when PROVEN
+        # older than this start — a younger start wins and is never
+        # cleared by the older one, or two concurrent starts kill
+        # each other and nothing runs. The newest start is newer
+        # than every other supervisor, so it clears them all,
+        # fresh or stale, and spawns immediately — no waiting, no
+        # standing down. A dateless supervisor row proves no age
+        # and is never a target. An engine row is a target when
+        # older, or when its parent is not a younger supervisor in
+        # the table (an older supervisor's younger engine dies with
+        # it — no orphan trader; an unknown or dead parent is the
+        # old behaviour); a younger engine whose parent IS a younger
+        # supervisor is skipped — the winner's engine stays. Only
+        # supervisors run clears, so only they can mutual-kill;
+        # engines cannot kill this process.
         def _is_older(row):
             return (row.created is not None
                     and (row.created, row.pid) < (own_created, own_pid))
@@ -1859,6 +1778,14 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
         others = []
         skipped: list[_ProcRow] = []
         for row in field:
+            if row.pid in ancestor_pids:
+                # Ancestor of this start (parent, grandparent, ...):
+                # a venv launcher parent is self-family, never a
+                # competitor and never a kill target.
+                skipped.append(row)
+                skipped_reasons[row.pid] = (
+                    "ancestor of this start — never cleared")
+                continue
             if not age_provable:
                 # Age unprovable (own row never dated): kill NOTHING.
                 # The row is skipped and named, never cleared — a
@@ -2105,11 +2032,10 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     younger start always wins; 2026-12-08 — a newer start is never
     cleared by an older one, or two concurrent starts kill each
     other), so a restart converges to one supervisor, named loudly.
-    A start never kills a FRESH older supervisor (2026-12-08
-    pid 5700): when an older supervisor started within
-    _SUPERVISOR_FRESH_SECONDS, the younger stands down and exits
-    cleanly instead of killing it — that is a deliberate stop, not
-    a yield. ``proc_run`` is the subprocess-shaped process-table runner (test hook; None =
+    A start never waits for another supervisor and never exits
+    because one is running (2026-12-08 pid 1372): the newest start
+    clears every other same-copy run_mt5.py process and spawns
+    immediately — when he starts it, it starts. ``proc_run`` is the
     the production enumerator).  Legacy --mt5-supervisor /
     --supervisor-token flags in the argv (an old autostart line)
     are stripped before the child spawns, so they never reach
@@ -2142,14 +2068,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     rapid = 0
     backoff = 2.0
     try:
-        stood_down = _startup_clear(
+        # No stand-down remains (2026-12-08 pid 1372): the clear
+        # never exits this start. It clears the others and returns
+        # False; this start always proceeds to spawn.
+        _startup_clear(
             journal_dir, journal_file, proc_run, alert_fn,
             sleep_fn=sleep_fn, privileged_kill=privileged_kill)
-        if stood_down:
-            # A fresh older supervisor is already starting — this
-            # start exits cleanly (code 0) without spawning, so the
-            # task does not refire another competing start.
-            return 0
         while True:
             attempt += 1
             if max_attempts is not None and attempt > max_attempts:
