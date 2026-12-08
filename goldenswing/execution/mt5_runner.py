@@ -6776,12 +6776,38 @@ class MT5Runner:
             # FUNNEL §4.6: the runtime manifest (commit, config
             # fingerprint, registry roster + clocks) is journaled
             # once per run, before the first decision can land.
+            # Timed + loud (2026-12-08: the console sat silent at
+            # "zones built" — every step between zones and the
+            # warmup must name itself and its seconds, so a slow
+            # step is seen, never guessed. The manifest's
+            # feed.account_state() is the only I/O here that can
+            # block on the terminal.)
+            print("MT5 startup: journaling runtime manifest…",
+                  flush=True)
+            _manifest_t0 = time.perf_counter()
             self._journal_manifest()
+            print(f"MT5 startup: manifest journaled in "
+                  f"{time.perf_counter() - _manifest_t0:.1f}s",
+                  flush=True)
 
             # Fast-forward playbook streaming state over history; past
             # signals are discarded — only the latest close trades.
             # Range playbooks get the native H4 frame (no resample).
-            states = read_and_featurize(h1, None)
+            # Loud + timed (2026-12-08): featurizing 1999 H1 bars is
+            # the heavy silent step after "zones built" — it must
+            # announce itself and name its slowest families.
+            print(f"MT5 startup: featurizing H1 history "
+                  f"({len(h1)} bars)…", flush=True)
+            _feat_t0 = time.perf_counter()
+            _feat_timings: dict = {}
+            states = read_and_featurize(h1, None, timings=_feat_timings)
+            _feat_s = time.perf_counter() - _feat_t0
+            _slow = sorted(_feat_timings.items(),
+                           key=lambda kv: -kv[1])[:3]
+            print(f"MT5 startup: featurized H1 history in "
+                  f"{_feat_s:.1f}s (slowest: "
+                  + ", ".join(f"{k} {v:.1f}s" for k, v in _slow) + ")",
+                  flush=True)
             _playbooks = self._get_playbooks()
             print(f"MT5 startup: warming {len(_playbooks)} "
                   "playbooks over history…", flush=True)
@@ -6947,6 +6973,13 @@ class MT5Runner:
                               self._run_session_range_family,
                               FORMATION_TFS_SESSION, stats,
                               source="warmup_scan")
+            # LOUD completion (2026-12-08): after the last warmup
+            # pass the pump just started and the console went dark
+            # — a live engine looked identical to a dead one. The
+            # owner now hears, on console and in Telegram, that
+            # warmup finished and the engine is LIVE.
+            self._send_startup_progress(
+                "MT5 engine: warmup complete — engine LIVE")
             pump = TickPump(feed, interval=self.cfg.tick_interval)
             # The command-poller thread (started after the ping)
             # polls on its own; the pump's on_idle polls are the

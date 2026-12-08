@@ -9,6 +9,7 @@ exactly as Phase 2.
 from __future__ import annotations
 
 import dataclasses
+import time
 
 import pandas as pd
 
@@ -27,6 +28,12 @@ from .state import (BollingerState, DivergenceState, FeatureSet, FibState,
 class FeatureEngine:
     def __init__(self, config: FeatureConfig | None = None):
         self.cfg = config or FeatureConfig()
+        # Per-family seconds from the last compute() call, keyed by
+        # family name. The startup path prints the slowest families
+        # (2026-12-08: the engine sat silent at "zones built" while
+        # featurizing 1999 H1 bars — the console must name the slow
+        # step, not go dark). Pure bookkeeping, no behavior change.
+        self.last_family_seconds: dict[str, float] = {}
 
     def compute(self, df: pd.DataFrame, states: list[MarketState],
                 peers: dict | None = None) -> list[FeatureSet]:
@@ -35,33 +42,58 @@ class FeatureEngine:
         if len(states) != n:
             raise ValueError("states must align 1:1 with df bars")
 
-        bb = bollinger.compute(df, states, cfg) if cfg.bollinger \
-            else [BollingerState()] * n
-        fb = fibonacci.compute(df, states, cfg) if cfg.fib \
-            else [FibState()] * n
-        ich = ichimoku.compute(df, states, cfg) if cfg.ichimoku \
-            else [IchimokuState()] * n
-        rs = relstrength.compute(df, states, cfg, peers) if cfg.relstr \
-            else [RSState()] * n
-        pat = patterns.compute(df, states, cfg) if cfg.patterns \
-            else [PatternsState()] * n
-        zon = supply_demand.compute(df, states, cfg) if cfg.zones \
-            else [ZonesState()] * n
-        pha = phases.compute(df, states, cfg) if cfg.phases \
-            else [PhaseState()] * n
-        vol = volume.compute(df, states, cfg) if cfg.volume \
-            else [VolumeState()] * n
+        # Each family is timed into self.last_family_seconds so the
+        # startup path can name the slow step (2026-12-08: silent
+        # featurization after "zones built" looked like a hang).
+        # A disabled family records 0.0, never a missing key.
+        timings: dict[str, float] = {}
+
+        def _timed(name, fn):
+            t0 = time.perf_counter()
+            out = fn()
+            timings[name] = time.perf_counter() - t0
+            return out
+
+        bb = _timed("bollinger", lambda: (
+            bollinger.compute(df, states, cfg) if cfg.bollinger
+            else [BollingerState()] * n))
+        fb = _timed("fib", lambda: (
+            fibonacci.compute(df, states, cfg) if cfg.fib
+            else [FibState()] * n))
+        ich = _timed("ichimoku", lambda: (
+            ichimoku.compute(df, states, cfg) if cfg.ichimoku
+            else [IchimokuState()] * n))
+        rs = _timed("relstr", lambda: (
+            relstrength.compute(df, states, cfg, peers) if cfg.relstr
+            else [RSState()] * n))
+        pat = _timed("patterns", lambda: (
+            patterns.compute(df, states, cfg) if cfg.patterns
+            else [PatternsState()] * n))
+        zon = _timed("zones", lambda: (
+            supply_demand.compute(df, states, cfg) if cfg.zones
+            else [ZonesState()] * n))
+        pha = _timed("phases", lambda: (
+            phases.compute(df, states, cfg) if cfg.phases
+            else [PhaseState()] * n))
+        vol = _timed("volume", lambda: (
+            volume.compute(df, states, cfg) if cfg.volume
+            else [VolumeState()] * n))
         if cfg.footprints:
             rvol, vwap, _avail = volume.volume_arrays(df, cfg)
-            fp = footprints.compute(df, states, cfg, rvol, vwap)
+            fp = _timed("footprints", lambda: footprints.compute(
+                df, states, cfg, rvol, vwap))
         else:
+            timings["footprints"] = 0.0
             fp = [FootprintsState()] * n
-        mt = mtf.compute(df, states, cfg) if cfg.mtf \
-            else [MTFState()] * n
-        tl = trendlines.compute(df, states, cfg) if cfg.trendlines \
-            else [TrendlinesState()] * n
-        dv = divergence.compute(df, states, cfg) if cfg.divergence \
-            else [DivergenceState()] * n
+        mt = _timed("mtf", lambda: (
+            mtf.compute(df, states, cfg) if cfg.mtf
+            else [MTFState()] * n))
+        tl = _timed("trendlines", lambda: (
+            trendlines.compute(df, states, cfg) if cfg.trendlines
+            else [TrendlinesState()] * n))
+        dv = _timed("divergence", lambda: (
+            divergence.compute(df, states, cfg) if cfg.divergence
+            else [DivergenceState()] * n))
 
         sets = [FeatureSet(index=t, bollinger=bb[t], fib=fb[t],
                            ichimoku=ich[t], relstr=rs[t], patterns=pat[t],
@@ -73,9 +105,12 @@ class FeatureEngine:
         # it runs AFTER the partial FeatureSets exist (still causal:
         # aoc.compute is a pure function of bar t's confirmed state).
         if cfg.aoc:
-            ao = aoc.compute(df, states, cfg, sets)
+            ao = _timed("aoc", lambda: aoc.compute(df, states, cfg, sets))
             sets = [dataclasses.replace(fs, aoc=a)
                     for fs, a in zip(sets, ao)]
+        else:
+            timings["aoc"] = 0.0
+        self.last_family_seconds = timings
         return sets
 
     def attach(self, df: pd.DataFrame, states: list[MarketState],
@@ -88,8 +123,18 @@ class FeatureEngine:
 
 def read_and_featurize(df: pd.DataFrame, peers: dict | None = None,
                        feature_config: FeatureConfig | None = None,
+                       timings: dict | None = None,
                        ) -> list[MarketState]:
-    """Convenience: MarketReader + FeatureEngine.attach in one call."""
+    """Convenience: MarketReader + FeatureEngine.attach in one call.
+
+    ``timings`` is an optional out-param (a dict the caller passes):
+    it is filled with the per-family seconds from the featurization
+    (2026-12-08: the startup path prints the slowest families so a
+    slow featurization names itself instead of looking like a hang).
+    Callers that pass nothing are unaffected."""
     states = MarketReader().read(df)
-    FeatureEngine(feature_config).attach(df, states, peers)
+    engine = FeatureEngine(feature_config)
+    engine.attach(df, states, peers)
+    if timings is not None:
+        timings.update(engine.last_family_seconds)
     return states
