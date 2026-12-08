@@ -6873,12 +6873,20 @@ class MT5Runner:
             # feed connect + runner start, independent of command polling
             # (it fires even with --no-poll-commands).  Never raises.
             self._send_startup_ping(acct)
-            # Console confirmation that startup COMPLETED: without it
-            # the console goes blank after "playbooks warmed" and the
-            # owner cannot tell a started engine from a stalled one.
-            # (The TG ping above is Telegram-only; this is console-only.)
+            # Console confirmation that startup REACHED warmup:
+            # without it the console goes blank after "playbooks
+            # warmed" and the owner cannot tell a started engine
+            # from a stalled one.  (The TG ping above is
+            # Telegram-only; this is console-only.)  Audit
+            # 2026-12-08 (external, f5cd0df2): the old line said
+            # "engine started — tick pump running" HERE, before
+            # warmup — but the tick pump (TickPump) is only created
+            # AFTER all ten warmup stages complete.  The tick pump
+            # is NOT running during warmup; only the command
+            # poller thread answers commands then.  Say so.
             print(
-                "MT5 startup: engine started — tick pump running; "
+                "MT5 startup: engine started — warmup in progress "
+                "(tick pump starts after warmup); "
                 "commands polled every "
                 f"{self.cfg.poll_interval_seconds:.0f}s even with no "
                 "ticks (market closed => no new ticks, polling still "
@@ -19237,20 +19245,31 @@ class MT5Runner:
         # selection).  A trader does not refuse a trade because
         # the bookkeeping cannot prove when the signal was born.
         # Survey 4.3-remainder: the stamp's upstream enforcement
-        # is gone too — the QM routes hand stamped candidates to
-        # the executor with the verdict stamped honestly on the
-        # signal, so this note is where the stamp is named.
-        # Signals that were never stamped (the trigger path's own
-        # candidates, management layers on held positions) carry
-        # no stamp and are unaffected.
+        # Execution-eligibility is a HARD refusal at the shared
+        # order boundary, never evidence.  A signal stamped
+        # execution_eligible=False — a warmup_scan historical
+        # candidate, or any other ineligible instance — must never
+        # reach broker submission.  Audit 2026-12-08 (external,
+        # f5cd0df2): the old code logged "order proceeding despite
+        # execution-ineligible stamp — stamp is evidence only
+        # (survey 4.3), not a refusal" and placed the order anyway.
+        # Historical research must never accidentally become live
+        # execution.  The stamp is consulted here, at the one
+        # boundary every order route passes through, so no
+        # playbook or caller can bypass it.
         if getattr(sig, "execution_eligible", True) is False:
             _code = str(getattr(sig, "ineligible_reason_code", None)
-                        or "path.warmup_ineligible")
-            self.journal.log_note(
-                f"mt5: order proceeding {pb.name} despite "
+                        or "order.warmup_ineligible")
+            self._record_blocked(
                 f"execution-ineligible stamp ({_code}) — "
-                "stamp is evidence only (survey 4.3), not a "
-                "refusal")
+                "historical / ineligible candidate refused at the "
+                "order boundary, never submitted",
+                pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: "
+                f"execution-ineligible stamp ({_code}) — "
+                "warmup / ineligible candidate never submitted")
+            return
         # Survey finding 4.3: the judgment thesis lifecycle is
         # EVIDENCE at the shared order boundary, never a refusal
         # (owner ruling 2026-11-04 set the lifecycle up; 4.3
@@ -21336,6 +21355,25 @@ class MT5Runner:
             sig.ineligible_reason_code = str(
                 (provenance or {}).get("eligibility_code") or
                 "path.warmup_ineligible")
+        # Execution isolation (audit 2026-12-08): an ineligible
+        # candidate — a warmup_scan historical touch, or any other
+        # stamped instance — is OBSERVATION ONLY.  It never runs
+        # the judgment / scoring / sizing / order machinery: that
+        # work is wasted on a candidate that can never trade, and
+        # on warmup it is the stall itself (each touch paid for a
+        # full evidence assembly plus a Kelly journal scan, and
+        # qm_m5 warmup sat for 1068s on 1000 bars even after the
+        # scan window was cut).  Return the ineligible code here,
+        # before any of that work — the caller consumes the touch
+        # (any code other than risk.friction consumes it), and the
+        # touch's observation is already on the funnel record and
+        # the journal from the caller's own eval + note.
+        if not _prov_eligible:
+            self.journal.log_note(
+                f"mt5: qm_m5 touch {sig.index} ineligible "
+                f"({sig.ineligible_reason_code}) — observation "
+                "only, order path skipped")
+            return str(sig.ineligible_reason_code)
         # Step 17: the candidate's parent identity is its
         # candidate_lifecycle instance; its trigger identity is
         # the touch event itself (instance @ pattern_touch_ts) —
@@ -22219,6 +22257,21 @@ class MT5Runner:
             sig.ineligible_reason_code = str(
                 (provenance or {}).get("eligibility_code") or
                 "path.warmup_ineligible")
+        # Execution isolation (audit 2026-12-08): an ineligible
+        # candidate — a warmup_scan historical touch — is
+        # OBSERVATION ONLY.  It never runs the desk machinery:
+        # that work is wasted on a candidate that can never
+        # trade, and on warmup it is the stall itself (qm_d1
+        # warmup took 252s, qm_m5 1068s+, on a 1000-bar window).
+        # Return here, before any of that work — the touch's
+        # observation is already on the funnel record and the
+        # journal from the caller's own eval + note.
+        if not _prov_eligible:
+            self.journal.log_note(
+                f"mt5: qm_d1 touch {sig.index} ineligible "
+                f"({sig.ineligible_reason_code}) — observation "
+                "only, order path skipped")
+            return
         # Step 17: same identity stamping as the qm_m5 route —
         # parent = the candidate_lifecycle instance, trigger =
         # the touch event.

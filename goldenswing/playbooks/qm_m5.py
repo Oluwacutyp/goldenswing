@@ -65,6 +65,7 @@ row, never a copied engine.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -543,7 +544,16 @@ class QMPlaybookBase(Playbook):
         o, h, l, c = _arrays(ctx.df)
         engine = _QMEngine(self.params)
         out: list[Candidate] = []
-        for t in range(len(o)):
+        _n = len(o)
+        _t0 = time.monotonic()
+        for t in range(_n):
+            # Warmup progress (audit 2026-12-08): the full-history
+            # scan runs silently for minutes — print a line every
+            # 2000 bars so a slow scan is visibly moving, not dead.
+            if t and t % 2000 == 0:
+                print(f"qm_m5 candidates: bar {t}/{_n} "
+                      f"({time.monotonic() - _t0:.0f}s, "
+                      f"{len(out)} touches so far)", flush=True)
             for touch in engine.process(o, h, l, c, t, collect=True):
                 sim = _simulate(touch, o, h, l, c)
                 if sim is None:
