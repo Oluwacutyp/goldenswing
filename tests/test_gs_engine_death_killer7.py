@@ -239,36 +239,42 @@ def _field_clear_rig(tmp_path, *, polls, age_s, code):
 
 
 def test_field_clear_leaves_starting_engine_alone(tmp_path):
-    """[FF] A second supervisor's field-clear must NOT kill an engine
-    whose poll file shows polls==0 (still starting up, 5631s since its
-    one run-start write — pid 3536's exact shape): it is skipped, the
-    spawn still happens. On the base the clear kills every live engine
-    row not in its own family."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): a second supervisor's clear now takes EVERY
+    other engine, including one still starting up (polls==0,
+    5631s since its one run-start write — pid 3536's exact
+    shape). The liveness filter is deleted with the yield path:
+    sparing a live engine would leave the old engine holding
+    the poll while the started supervisor's child yields at the
+    claim forever. The started supervisor clears the field and
+    spawns; the engine-level sole-poller claim is the backstop."""
     mod, spawn, fake, _sup = _field_clear_rig(
         tmp_path, polls=0, age_s=5631, code="same")
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
                              max_attempts=1)
     assert rc == 1  # max_attempts bound, not a stop
     assert len(spawn.calls) == 1
-    assert 3333 not in fake.taskkills
-    assert 3333 in fake.live
+    assert 3333 in fake.taskkills
+    assert 3333 not in fake.live
     log = _supervisor_log(tmp_path)
     assert "3333" in log
 
 
 def test_field_clear_leaves_live_same_code_engine_alone(tmp_path):
-    """[FF] A second supervisor's field-clear must NOT kill an engine
-    that proves it answers (fresh heartbeat, 5s ago, polls 42) with
-    the SAME code — pid 4524's shape: live, same code, owned by
-    another spawner. On the base the clear kills it."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): a second supervisor's clear now takes a live
+    engine that proves it answers (fresh heartbeat, 5s ago,
+    polls 42) with the SAME code — pid 4524's shape. The
+    liveness filter is deleted with the yield path (see
+    test_field_clear_leaves_starting_engine_alone)."""
     mod, spawn, fake, _sup = _field_clear_rig(
         tmp_path, polls=42, age_s=5, code="same")
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
                              max_attempts=1)
     assert rc == 1
     assert len(spawn.calls) == 1
-    assert 3333 not in fake.taskkills
-    assert 3333 in fake.live
+    assert 3333 in fake.taskkills
+    assert 3333 not in fake.live
 
 
 def test_field_clear_still_kills_deaf_engine(tmp_path):

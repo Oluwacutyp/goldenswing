@@ -246,17 +246,14 @@ def test_second_supervisor_older_is_taken_over(tmp_path):
 
 
 def test_second_supervisor_newer_than_self_proceeds(tmp_path):
-    """GUARD (not failing-first — the base also spawns): the age
-    rule's other direction. A supervisor NEWER than self is alive
-    AND young (seconds old — a genuine simultaneous start): self
-    proceeds and spawns — the newer one will see self as older
-    and exit when IT runs its check. A naive 'any other
-    supervisor -> exit' implementation fails this test (and would
-    fail on simultaneous start, both exiting with no engine).
-    NOTE: the other supervisor's age is measured against NOW,
-    not against self — the old _NEW fixture (04:00 UTC, hours
-    old at test time) is a TAKEOVER case under the takeover
-    policy, so this guard uses fresh timestamps."""
+    """UPDATED (owner directive 2026-12-07 — single engine, the
+    started one always wins): a supervisor NEWER than self is
+    cleared, not yielded to. Under the old contract self
+    proceeded because the newer one would see self as older and
+    exit — that symmetry is exactly what left NOTHING running
+    (2026-12-07 23:12: two starts each yielded to the other's
+    young supervisor and both exited). Now the started
+    supervisor terminates the other and spawns."""
     from datetime import datetime, timedelta, timezone
 
     mod = _load_run_mt5()
@@ -273,7 +270,7 @@ def test_second_supervisor_newer_than_self_proceeds(tmp_path):
                              max_attempts=1)
     assert rc == 1  # max_attempts bound
     assert len(spawn.calls) == 1
-    assert fake.taskkills == []
+    assert fake.taskkills == [4444]
 
 
 def test_takeover_never_terminates_self(tmp_path):

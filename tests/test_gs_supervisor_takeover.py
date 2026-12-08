@@ -33,13 +33,16 @@ open questions with evidence, not assumption:
   path: a restart no longer depends on the old supervisor dying
   with its window.
 
-The fix (this file proves it): the other supervisor's age is
-measured against NOW, not against self. Age > 60s (a previous
-session — clearly stale) -> terminate it, let the field-clear
-take its engine child, journal both kills, alert LOUD, spawn.
-Age <= 60s (a genuine simultaneous start) -> older-wins /
-newer-yields (exit 2) — the deadlock guard stays. Age unknown
-(dateless row) -> yield, never take over blind.
+The fix (this file proves it): the started supervisor always
+wins — it terminates EVERY other supervisor (any age, any
+token) and clears every other engine, then spawns. Age is no
+longer a decision input: a young other is cleared, not yielded
+to (the 2026-12-07 23:12 incident: two starts each yielded to
+the other's young supervisor and both exited, nothing running).
+A dateless row is cleared too. A kill that refuses is LOUD
+(log + journal + alert) but never blocks the spawn — the
+engine-level sole-poller claim is the backstop. Owner
+directive 2026-12-07.
 
 Failing-first: every test marked [FF] fails on the 135ffec2 base
 (no takeover, no enumeration journal, no _find_other_supervisor).
@@ -108,9 +111,10 @@ def test_field_enumeration_journaled_on_startup(tmp_path):
     run_mt5.py processes (pid, cmdline, started + its source),
     the supervisor's OWN pid, and the source of its own started
     time — supervisor log + a supervisor_field_enumeration
-    journal record, for BOTH checks (startup + re-check). The
-    next 11:38-vs-10:28 question is answerable from this record,
-    not guessed."""
+    journal record. UPDATED (owner directive 2026-12-07): the
+    second check is gone — the clear loop re-enumerates as it
+    works — so there is exactly ONE enumeration record, the
+    startup one."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD),
@@ -122,8 +126,8 @@ def test_field_enumeration_journaled_on_startup(tmp_path):
                              max_attempts=1)
     assert rc == 1
     recs = _enumeration_records(tmp_path)
-    assert len(recs) == 2  # startup + re-check
-    assert {r["label"] for r in recs} == {"startup", "re-check"}
+    assert len(recs) == 1  # startup only — no re-check
+    assert {r["label"] for r in recs} == {"startup"}
     first = recs[0]
     assert first["own_pid"] == os.getpid()
     assert first["own_started_source"] == "process-table"
@@ -135,8 +139,8 @@ def test_field_enumeration_journaled_on_startup(tmp_path):
     assert by_pid[1111]["started_source"] == "CreationDate"
     assert by_pid[1111]["started"] is not None
     assert "run_mt5.py" in by_pid[1111]["cmdline"]
-    # The re-check runs after the field-clear killed 1111.
-    assert {p["pid"] for p in recs[1]["processes"]} == {os.getpid()}
+    # The clear loop killed 1111 after the startup enumeration.
+    assert 1111 not in fake.live
     log = _supervisor_log(tmp_path)
     assert "enumeration" in log.lower()
     assert "1111" in log
@@ -280,11 +284,14 @@ def test_takeover_stale_supervisor_and_its_engine(tmp_path):
 
 
 def test_takeover_refused_exits_without_spawning(tmp_path):
-    """[FF] A stale supervisor that REFUSES the taskkill (pid
-    9999) is NOT papered over: exit 2, no spawn, no engine
-    kill — proceeding would spawn the competing engine the
-    whole rule exists to prevent. The refusal is journaled +
-    alerted LOUD."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): a stale supervisor that REFUSES the taskkill
+    (pid 9999) does NOT block the start. The refusal is
+    journaled + alerted LOUD, the engine next to it is still
+    cleared, and the start spawns anyway — the engine-level
+    sole-poller claim is the backstop for the refused
+    supervisor. Under the old contract this exited 2 with no
+    spawn; that refusal-exit is deleted."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     old = now - timedelta(minutes=10)
@@ -295,18 +302,19 @@ def test_takeover_refused_exits_without_spawning(tmp_path):
     spawn = _FakeSpawn([1])
     alerts: list = []
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
-                             max_attempts=5,
+                             max_attempts=1,
                              alert_fn=alerts.append)
-    assert rc == 2
-    assert spawn.calls == []
-    assert fake.taskkills == [9999]  # attempted, once
-    assert 1111 in fake.live  # field-clear never ran
+    assert rc == 1  # max_attempts bound — it SPAWNED
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == [9999, 1111]  # 9999 attempted once
+    assert 1111 not in fake.live  # engine still cleared
     takes = _takeover_records(tmp_path)
     assert len(takes) == 1
     assert takes[0]["other_pid"] == 9999
     assert takes[0]["still_present"] == [9999]
     assert takes[0]["terminated"] == []
     assert alerts and "9999" in alerts[0]
+    assert "refused" in alerts[0].lower()
 
 
 def test_takeover_never_kills_self_or_non_run_mt5(tmp_path):
@@ -331,13 +339,15 @@ def test_takeover_never_kills_self_or_non_run_mt5(tmp_path):
 
 
 def test_takeover_age_boundary(tmp_path):
-    """[FF] The 60s line, both sides: 59s old yields (within the
-    simultaneous-start window — older-wins still applies), 61s
-    old is taken over. The one-second margins keep the test off
-    the wall-clock edge."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): the 60s line is GONE. Age no longer decides
+    anything: a 59s-old other and a 61s-old other are BOTH
+    cleared and the start spawns. The one-second margins keep
+    the test off the wall-clock edge; both sides of the old
+    line now behave identically."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
-    # 59s old, older than self (self 30s old) -> yield, exit 2.
+    # 59s old, older than self (self 30s old) -> cleared, spawn.
     rows = [_cim_row(os.getpid(),
                      _wmi_ts(now - timedelta(seconds=30)), _SUP_CMD),
             _cim_row(5555,
@@ -345,11 +355,11 @@ def test_takeover_age_boundary(tmp_path):
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
-                             max_attempts=5)
-    assert rc == 2
-    assert spawn.calls == []
-    assert fake.taskkills == []
-    # 61s old -> takeover, spawn.
+                             max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == [5555]
+    # 61s old -> cleared, spawn.
     rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD),
             _cim_row(5555,
                      _wmi_ts(now - timedelta(seconds=61)), _SUP_CMD)]
@@ -360,15 +370,18 @@ def test_takeover_age_boundary(tmp_path):
     assert rc == 1
     assert len(spawn.calls) == 1
     assert fake.taskkills == [5555]
-    assert len(_takeover_records(tmp_path)) == 1
+    assert len(_takeover_records(tmp_path)) == 2
 
 
 def test_young_other_supervisor_yields_no_kill(tmp_path):
-    """[FF] A supervisor 50s old — a genuine simultaneous start,
-    older than self (self 45s old) — still yields with exit 2
-    and NO kill: the deadlock guard stays for the young case.
-    (On the base this PROCEEDS: the base compares the other
-    against self's fixture age, not against now.)"""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): a supervisor 50s old — a genuine simultaneous
+    start, older than self (self 45s old) — is CLEARED and the
+    start spawns. The young-yield deadlock guard is deleted:
+    yielding to a young other is what left nothing running on
+    2026-12-07 23:12. No supervisor_already_running record is
+    written anymore (that record type goes with the yield
+    path)."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     rows = [_cim_row(os.getpid(),
@@ -379,29 +392,31 @@ def test_young_other_supervisor_yields_no_kill(tmp_path):
     spawn = _FakeSpawn([1])
     alerts: list = []
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
-                             max_attempts=5,
+                             max_attempts=1,
                              alert_fn=alerts.append)
-    assert rc == 2
-    assert spawn.calls == []
-    assert fake.taskkills == []
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == [5555]
     assert len(alerts) == 1
     assert "5555" in alerts[0]
-    recs = _already_running_records(tmp_path)
+    assert "took over" in alerts[0].lower()
+    assert _already_running_records(tmp_path) == []
+    recs = _takeover_records(tmp_path)
     assert len(recs) == 1
     assert recs[0]["other_pid"] == 5555
-    assert recs[0]["other_age_seconds"] is not None
-    assert recs[0]["other_age_seconds"] <= 60
-    assert _takeover_records(tmp_path) == []
 
 
 def test_simultaneous_starts_converge_to_one_engine(tmp_path):
-    """GUARD: two supervisors starting seconds apart converge to
-    exactly ONE engine: the newer start sees the older as older
-    and yields (exit 2, no spawn); the older start sees the
-    newer as newer and proceeds (spawns once)."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): two supervisors starting seconds apart BOTH
+    clear the other and spawn — neither yields. Convergence to
+    one engine now comes from the engine-level sole-poller
+    claim (the second engine to claim the poll yields), not
+    from a supervisor yield that could leave nothing running."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
-    # Older start (self 10s old, other 5s old = newer): proceeds.
+    # Older start (self 10s old, other 5s old = newer): clears
+    # the newer one and proceeds.
     rows = [_cim_row(os.getpid(),
                      _wmi_ts(now - timedelta(seconds=10)), _SUP_CMD),
             _cim_row(5555,
@@ -412,8 +427,9 @@ def test_simultaneous_starts_converge_to_one_engine(tmp_path):
                              max_attempts=1)
     assert rc == 1
     assert len(spawn.calls) == 1
-    assert fake.taskkills == []
-    # Newer start (self 5s old, other 10s old = older): yields.
+    assert fake.taskkills == [5555]
+    # Newer start (self 5s old, other 10s old = older): clears
+    # the older one and proceeds too.
     rows = [_cim_row(os.getpid(),
                      _wmi_ts(now - timedelta(seconds=5)), _SUP_CMD),
             _cim_row(5555,
@@ -421,17 +437,19 @@ def test_simultaneous_starts_converge_to_one_engine(tmp_path):
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
-                             max_attempts=5)
-    assert rc == 2
-    assert spawn.calls == []
-    assert fake.taskkills == []
+                             max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == [5555]
 
 
 def test_takeover_dateless_other_yields(tmp_path):
-    """[FF] A dateless other supervisor (no CreationDate — the
-    live box has produced dateless rows) is NEVER taken over
-    blind: its age is unprovable, so it yields with exit 2 and
-    the journal names the reason (age unknown)."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): a dateless other supervisor (no CreationDate
+    — the live box has produced dateless rows) is CLEARED like
+    any other: an unprovable age is no veto and no yield. The
+    takeover record names the unknown age (other_age_seconds
+    None)."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD),
@@ -439,24 +457,26 @@ def test_takeover_dateless_other_yields(tmp_path):
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
-                             max_attempts=5)
-    assert rc == 2
-    assert spawn.calls == []
-    assert fake.taskkills == []
-    assert _takeover_records(tmp_path) == []
-    recs = _already_running_records(tmp_path)
-    assert len(recs) == 1
-    assert recs[0]["other_pid"] == 4444
-    assert recs[0]["other_age_seconds"] is None
+                             max_attempts=1)
+    assert rc == 1
+    assert len(spawn.calls) == 1
+    assert fake.taskkills == [4444]
+    takes = _takeover_records(tmp_path)
+    assert len(takes) == 1
+    assert takes[0]["other_pid"] == 4444
+    assert takes[0]["other_age_seconds"] is None
+    assert _already_running_records(tmp_path) == []
 
 
 def test_takeover_second_check_catches_late_stale_supervisor(tmp_path):
     """[FF] THE CASCADE SHAPE: check 1's table MISSES the stale
     supervisor (the first start's enumeration was partial), so
-    check 1 passes — but the re-check after the field-clear sees
-    it (hours old) and takes it over before the spawn. The
-    double-start deadlock cannot hide in the check-then-spawn
-    window."""
+    the startup enumeration passes — but the clear loop's
+    re-enumeration after the (empty) first pass sees it (hours
+    old) and takes it over before the spawn. The double-start
+    deadlock cannot hide in the check-then-spawn window. The
+    old second check is gone; the sweep loop does the catching
+    now."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     old = now - timedelta(hours=9)
@@ -669,14 +689,13 @@ def test_partial_table_missing_stale_supervisor_still_converges(
 
 
 def test_dateless_row_does_not_veto_stale_takeover(tmp_path):
-    """[FF] A dateless other supervisor (no CreationDate) must
-    not veto the takeover of a genuinely stale dated one. The
-    old code picked the OLDEST other supervisor by (created or
-    datetime.min, pid) — a dateless row sorts FIRST — and yielded
-    to it, so the stale supervisor survived forever. The stale
-    one is taken over here; the dateless one is never killed,
-    and the start then yields to IT (the pinned dateless rule —
-    never take over blind — still stands)."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): a dateless other supervisor (no CreationDate)
+    vetoes NOTHING anymore — it is cleared in the same sweep
+    as the genuinely stale dated one (dateless sorts first, so
+    it goes first), and the start spawns. The old pinned rule
+    (never take over blind, yield to the dateless row) is
+    deleted with the yield path."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     old = now - timedelta(hours=8)
@@ -686,16 +705,15 @@ def test_dateless_row_does_not_veto_stale_takeover(tmp_path):
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_token(mod, tmp_path, spawn, fake, _TOKEN,
-                               max_attempts=5)
+                               max_attempts=1)
     takes = _takeover_records(tmp_path)
-    assert len(takes) == 1
-    assert takes[0]["other_pid"] == 5555
-    assert takes[0]["terminated"] == [5555]
-    assert 4444 in fake.live  # dateless row never killed
-    assert 4444 not in fake.taskkills
-    # Then it yields to the dateless row (pinned rule), exit 2.
-    assert rc == 2
-    assert spawn.calls == []
+    assert [t["other_pid"] for t in takes] == [4444, 5555]
+    assert all(t["terminated"] == [t["other_pid"]] for t in takes)
+    assert 4444 not in fake.live
+    assert 5555 not in fake.live
+    assert fake.taskkills == [4444, 5555]
+    assert rc == 1
+    assert len(spawn.calls) == 1
 
 
 def test_three_stale_supervisors_all_taken_over(tmp_path):
@@ -818,11 +836,13 @@ def test_supervisor_token_stripped_from_engine_child(tmp_path):
 
 
 def test_takeover_guard_refuses_own_token_family(tmp_path):
-    """[FF] The takeover guard refuses a row carrying THIS
+    """[FF] The clear guard refuses a row carrying THIS
     start's token even under a different pid (the handover
     phantom): it must never be a kill candidate. Direct unit
     test on the guard — the end-to-end shape is covered by
-    test_handover_phantom_with_own_token_does_not_block_start."""
+    test_handover_phantom_with_own_token_does_not_block_start.
+    UPDATED: the guard now lives in _clear_one_supervisor (the
+    old _takeover_supervisor is deleted with the yield path)."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     phantom = mod._ProcRow(
@@ -832,7 +852,7 @@ def test_takeover_guard_refuses_own_token_family(tmp_path):
     fake = FakeRun([])
     journal_file = tmp_path / "mt5_journal.jsonl"
     alerts: list = []
-    ok = mod._takeover_supervisor(
+    ok = mod._clear_one_supervisor(
         phantom, fake, tmp_path, journal_file, alerts.append,
         os.getpid(), 2.0, own_token=_TOKEN)
     assert ok is False

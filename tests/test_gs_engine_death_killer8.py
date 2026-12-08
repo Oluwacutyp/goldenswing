@@ -224,19 +224,21 @@ def _field_clear_rig(tmp_path, *, polls, age_s, code, yielded=False):
 
 
 def test_field_clear_leaves_yielded_engine_alone(tmp_path):
-    """[FF] A second supervisor's field-clear must NOT kill a
-    yielded engine (polls 42, last poll 300s ago — it polled, then
-    yielded; its file says yielded, same code): it is a live
-    standby, not a deaf holder. On the base the clear kills it as
-    deaf."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): a second supervisor's clear now takes a
+    yielded engine too (polls 42, last poll 300s ago — it
+    polled, then yielded; its file says yielded, same code).
+    The liveness filter is deleted with the yield path: the
+    started supervisor clears the field and spawns; the
+    engine-level sole-poller claim is the backstop."""
     mod, spawn, fake, _sup = _field_clear_rig(
         tmp_path, polls=42, age_s=300, code="same", yielded=True)
     rc = _supervise_with_run(mod, tmp_path, spawn, fake,
                              max_attempts=1)
     assert rc == 1  # max_attempts bound, not a stop
     assert len(spawn.calls) == 1
-    assert 3333 not in fake.taskkills
-    assert 3333 in fake.live
+    assert 3333 in fake.taskkills
+    assert 3333 not in fake.live
 
 
 def test_field_clear_still_kills_yielded_different_code_engine(
@@ -361,14 +363,15 @@ def test_yielded_recheck_peek_kills_deaf_holder_spares_yielded_standby(
 
 
 def test_same_token_supervisor_persists_then_start_yields(tmp_path):
-    """[FF] THE SECOND SUPERVISOR, live shape: another supervisor
-    pid 4596 started 2s before self, carrying THIS start's token,
-    and it PERSISTS — it is still there when the start
-    re-enumerates. It is a genuine second supervisor, not the
-    execv handover phantom (which exits within seconds): the start
-    must YIELD to it (older wins), never spawn a competing engine.
-    On the base the token exemption treats it as self-family
-    forever, so the start proceeds and spawns."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): another supervisor pid 4596 started 2s before
+    self, carrying THIS start's token, is SELF-FAMILY by
+    construction — the token is minted fresh per start, so a
+    row carrying it can only be this start's execv handover
+    phantom, never a genuine second supervisor. It is never a
+    kill candidate AND never blocks the start: the start spawns.
+    The round-8 "persists, therefore genuine second supervisor"
+    rule is deleted with the confirmation complexity."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK),
@@ -378,17 +381,21 @@ def test_same_token_supervisor_persists_then_start_yields(tmp_path):
     spawn = _FakeSpawn([1])
     rc = _supervise_with_token(mod, tmp_path, spawn, fake, _TOKEN,
                                max_attempts=1)
-    assert rc == 2  # _SUPERVISOR_ALREADY_RUNNING — yielded
-    assert len(spawn.calls) == 0
+    assert rc == 1  # max_attempts bound — it SPAWNED
+    assert len(spawn.calls) == 1
     assert fake.taskkills == []
+    assert 4596 in fake.live
 
 
 def test_same_token_supervisor_persists_stale_then_takeover(tmp_path):
-    """[FF] A same-token supervisor that is STALE (8h old) and
-    persists is a genuinely stale second supervisor: it is taken
-    over (terminated), its engine child is cleared, and the start
-    spawns. On the base the token exemption makes it invisible, so
-    the stale supervisor survives and spawns its own engine."""
+    """UPDATED (owner directive 2026-12-07 — the started one
+    always wins): a same-token supervisor that is STALE (8h old)
+    is SELF-FAMILY by construction (the token is minted fresh
+    per start — an 8h-old row carrying this start's token cannot
+    be a genuine second supervisor in production) and is never
+    killed; its ENGINE child carries no token, so it IS cleared,
+    and the start spawns. The round-8 stale-same-token takeover
+    is deleted with the confirmation complexity."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     old = now - timedelta(hours=8)
@@ -403,8 +410,8 @@ def test_same_token_supervisor_persists_stale_then_takeover(tmp_path):
                                alert_fn=alerts.append)
     assert rc == 1  # max_attempts bound — it SPAWNED
     assert len(spawn.calls) == 1
-    assert fake.taskkills == [4596, 1111]
-    assert 4596 not in fake.live
+    assert fake.taskkills == [1111]
+    assert 4596 in fake.live  # same token: self-family, never killed
     assert 1111 not in fake.live
 
 
