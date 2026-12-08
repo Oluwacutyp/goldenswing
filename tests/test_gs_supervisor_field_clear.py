@@ -42,6 +42,7 @@ _journal_records) and the clear's own tests.
 import json
 import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 from tests.test_gs_race_selfheal import (
@@ -54,10 +55,14 @@ from tests.test_gs_supervisor import (
     _write_marker,
 )
 
-# The engine entry point, as it appears in a Windows process table
-# (the cmdline literal the supervisor matches on).
-_ENGINE_CMD = ("python.exe C:\\Users\\Administrator\\goldenswing\\"
-               "scripts\\run_mt5.py")
+# The engine entry point, as it appears in a process table: the REAL
+# script path of the tree under test (the supervisor matches on the
+# cmdline literal). The same-path rule (2026-12-08 phantom starter)
+# compares each row's resolved script path against the supervisor's
+# own — so the fakes must carry the real path, not a Windows-shaped
+# literal that resolves nowhere on this box.
+_ENGINE_CMD = ("python.exe " + str(
+    Path(__file__).resolve().parent.parent / "scripts" / "run_mt5.py"))
 # The supervisor's cmdline IS the plain start now (no flag, no
 # token): a plain run_mt5.py row is a supervisor row.
 _SUP_CMD = _ENGINE_CMD

@@ -1191,6 +1191,34 @@ def _terminate_pids(pids, run, expected_rows=None,
     return killed, still
 
 
+def _script_path_from_cmdline(cmdline: str) -> str | None:
+    """The script-path token of a run_mt5.py cmdline, or None when no
+    token's last path component is run_mt5.py. Tokens split on
+    whitespace with surrounding quotes stripped; components split
+    on both separators so a Windows cmdline parses on any box."""
+    for token in (cmdline or "").split():
+        token = token.strip("\"'")
+        last = token.replace("\\", "/").rsplit("/", 1)[-1]
+        if last == _ENGINE_SCRIPT:
+            return token
+    return None
+
+
+def _row_script_path(row: _ProcRow) -> Path | None:
+    """The row's resolved script path, or None when the cmdline
+    carries no script-path token or it cannot resolve. A relative
+    token resolves against the current working directory — a bare
+    ``run_mt5.py`` start from the checkout dir is the same copy;
+    from anywhere else it is not."""
+    token = _script_path_from_cmdline(row.command_line)
+    if token is None:
+        return None
+    try:
+        return Path(token).resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def _is_supervisor_row(row: _ProcRow) -> bool:
     """A supervisor row: run_mt5.py in the cmdline, no
     --engine-child. The plain start IS the supervisor, so a plain
@@ -1564,7 +1592,14 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     kill command runs, the killer re-verifies the pid on a FRESH
     enumeration (cmdline + start time) — a pid that died or was
     reused since the sweep is not killed blind, and the invoking
-    process itself is never a target (self-guard)."""
+    process itself is never a target (self-guard). A row from a
+    DIFFERENT copy of the checkout (different resolved script
+    path) is never a target: it is named as a different copy, with
+    its path, and the start proceeds — a stale second copy's clear
+    cannot kill this start, and this start cannot kill it
+    (2026-12-08 phantom starter). The clear prints the first
+    enumeration result BEFORE any kill runs, so a start that dies
+    mid-clear leaves evidence on the console."""
     own_pid = os.getpid()
     rows, err, self_found = _enumerate_with_self(
         run, own_pid, sleep_fn=sleep_fn)
@@ -1587,6 +1622,29 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     _journal_field_enumeration(rows, own_pid, own_created,
                                own_started_source, journal_dir,
                                journal_file, "startup")
+    own_script = Path(__file__).resolve()
+    # FIRST SIGHT (2026-12-08 phantom starter): the clear prints the
+    # first enumeration result BEFORE any kill runs — who else is
+    # alive, from which copy — so a start that dies mid-clear leaves
+    # evidence on the console, not only in the journal. A silent
+    # death (version line only) means the process died during the
+    # first enumeration, before this print.
+    others_sight = [r for r in rows
+                    if (_is_engine_row(r) or _is_supervisor_row(r))
+                    and r.pid != own_pid]
+    sight_head = (f"MT5 supervisor: startup clear — "
+                  f"{len(others_sight)} other run_mt5.py process(es) "
+                  f"found; this copy: {own_script}")
+    print(sight_head, flush=True)
+    _append_supervisor_log(journal_dir, sight_head)
+    for row in sorted(others_sight, key=lambda r: r.pid):
+        kind = ("supervisor" if _is_supervisor_row(row) else "engine")
+        script = _row_script_path(row)
+        sight = (f"MT5 supervisor: startup clear — first sight: "
+                 f"{kind} {_fmt_proc_row(row)}; script: "
+                 f"{script if script is not None else 'unresolvable'}")
+        print(sight, flush=True)
+        _append_supervisor_log(journal_dir, sight)
     terminated_all: list[int] = []
     remaining: list[int] = []
     last_still: list[int] = []
@@ -1595,6 +1653,9 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     owners: dict[int, str] = {}
     seen_skipped: set[int] = set()  # skip lines print once per start
     skipped_reasons: dict[int, str] = {}
+    seen_foreign: set[int] = set()  # foreign lines print once per start
+    foreign_reasons: dict[int, str] = {}
+    foreign_scripts: dict[int, str] = {}
     current = rows
     for sweep in range(1, _MAX_STARTUP_SWEEPS + 1):
         # Age rule (2026-12-08 mutual kill): the clear removes STALE
@@ -1613,9 +1674,22 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
         def _is_older(row):
             return (row.created is not None
                     and (row.created, row.pid) < (own_created, own_pid))
-        field = [r for r in current
-                 if (_is_engine_row(r) or _is_supervisor_row(r))
-                 and r.pid != own_pid]
+        # SAME-PATH RULE (2026-12-08 phantom starter): the clear only
+        # ever targets rows from THIS copy of the checkout. A row
+        # from a different copy (or with no resolvable script path)
+        # is NEVER killed — it is named as a different copy and the
+        # start proceeds. A stale second copy's clear cannot kill
+        # this start, and this start cannot kill it.
+        field = []
+        foreign: list[_ProcRow] = []
+        for r in current:
+            if not ((_is_engine_row(r) or _is_supervisor_row(r))
+                    and r.pid != own_pid):
+                continue
+            if _row_script_path(r) == own_script:
+                field.append(r)
+            else:
+                foreign.append(r)
         younger_sup_pids = {r.pid for r in field
                             if _is_supervisor_row(r)
                             and not _is_older(r)}
@@ -1654,7 +1728,27 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                 f"{_fmt_proc_row(row)} — {why}")
             print(f"MT5 supervisor: skipped other "
                   f"{_fmt_proc_row(row)} — {why}", flush=True)
-        if others:
+        for row in foreign:
+            if row.pid in seen_foreign:
+                continue
+            seen_foreign.add(row.pid)
+            script = _script_path_from_cmdline(row.command_line)
+            if script is None:
+                foreign_reasons[row.pid] = (
+                    "script path unresolvable — not cleared")
+            else:
+                foreign_reasons[row.pid] = (
+                    "different copy of the checkout — not cleared")
+            foreign_scripts[row.pid] = script or row.command_line
+            _append_supervisor_log(
+                journal_dir,
+                f"startup clear: different copy "
+                f"{_fmt_proc_row(row)} — "
+                f"{foreign_reasons[row.pid]}")
+            print(f"MT5 supervisor: different copy "
+                  f"{_fmt_proc_row(row)} — "
+                  f"{foreign_reasons[row.pid]}", flush=True)
+        if others or foreign:
             ordered = _sort_field_rows(others)
             sups = [r for r in ordered if _is_supervisor_row(r)]
             engs = [r for r in ordered if _is_engine_row(r)]
@@ -1739,6 +1833,10 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                 "skipped_not_older": {
                     str(p): skipped_reasons[p]
                     for p in sorted(skipped_reasons)},
+                "foreign_copies": {
+                    str(p): {"script": foreign_scripts.get(p, ""),
+                             "reason": foreign_reasons[p]}
+                    for p in sorted(foreign_reasons)},
                 "kill_methods": kill_methods,
                 "refused_methods": refused_methods,
                 "kill_attempts": kill_attempts,
@@ -1771,10 +1869,11 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
         current = verify
         remaining = [r.pid for r in current
                      if (_is_engine_row(r) or _is_supervisor_row(r))
-                     and r.pid != own_pid]
+                     and r.pid != own_pid
+                     and _row_script_path(r) == own_script]
         if not remaining:
             break
-    if terminated_all or remaining:
+    if terminated_all or remaining or foreign_reasons:
         parts = []
         if terminated_all:
             parts.append(
@@ -1807,6 +1906,12 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                 + causes
                 + " — a live twin supervisor/engine is still "
                 "running beside this one — spawned anyway.")
+        if foreign_reasons:
+            parts.append(
+                "different copy running beside this one (never "
+                "cleared, never killed): " + ", ".join(
+                    f"pid {p} ({foreign_scripts.get(p, '')})"
+                    for p in sorted(foreign_reasons)))
         text = "MT5 supervisor: startup clear — " + "; ".join(parts)
         print(text, flush=True)
         _append_supervisor_log(journal_dir, text)
