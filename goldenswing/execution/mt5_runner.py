@@ -1517,6 +1517,14 @@ _PROCESS_HEARTBEAT_STALE_S = 30.0
 #: by missing the cache and rebuilding, exactly as before.
 _LIVE_PAGE_CACHE_TTL_S = 30.0
 
+#: qm_m5 warmup window (bars): a warmup scan only needs the recent
+#: M5 bars — the QM pattern lookback is bounded (~250 bars: 120
+#: pattern + 48 retrace + 48 hold + swing/ATR overhead).  Scanning
+#: the full 9999-bar frame re-simulates thousands of stale touches
+#: and overstayed the 300s warmup bound (463s on 2026-12-08).
+#: 1000 bars is ~3.5 days of M5 data with ample margin.
+_QM_WARMUP_BARS = 1000
+
 
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
@@ -20775,6 +20783,22 @@ class MT5Runner:
                     reason="M5 frame unavailable or shorter than "
                            "30 bars — not evaluated")
                 return []
+            # Warmup window (owner alert 2026-12-08: qm_m5 warmup
+            # stuck 463s over the 300s bound): the QM pattern
+            # lookback is bounded (MAX_PATTERN_BARS 120 +
+            # MAX_RETRACE_BARS 48 + MAX_HOLD_BARS 48 + swing/ATR
+            # overhead ~ 250 bars), so a warmup scan over the full
+            # 9999-bar M5 frame re-simulates thousands of stale
+            # touches that can never trade.  A warmup scan only
+            # needs the recent window; live closes still use the
+            # full frame.  Instance keys are timestamps, so the
+            # durable seen set still dedups across restarts.
+            if source == "warmup_scan" and len(m5_df) > _QM_WARMUP_BARS:
+                _n_full = len(m5_df)
+                m5_df = m5_df.iloc[-_QM_WARMUP_BARS:]
+                print(f"MT5 startup: warmup qm_m5 scanning last "
+                      f"{len(m5_df)} of {_n_full} M5 bars…",
+                      flush=True)
             # Step 4: native-clock pending guards run first, on
             # every M5 close, before new candidates are evaluated.
             self._check_native_pendings("M5", stats)
