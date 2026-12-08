@@ -93,19 +93,22 @@ def test_plan_tp1_exhausted_tp2_viable_plans_continuation():
     assert plan["planned_targets"] == [104.0]
 
 
-def test_plan_sub_floor_leg_with_positive_net_reward_selects():
-    # Survey finding 1.4: a ~0.9R leg is a real scalp, not a block.
-    # The old 1.20R floor rejected it; the planner now selects it
-    # with the measured reward carried.
+def test_plan_sub_floor_leg_with_positive_net_reward_rejects():
+    # Owner order 2026-12-07 (ticket 646323819) SUPERSEDES survey
+    # finding 1.4: a ~0.9R leg is no longer a real scalp — the
+    # planned objective must clear the 1.50R net floor.  The leg
+    # still prices honestly (net 0.897R carried), but the plan is
+    # blocked and no objective is planned.
     plan = _plan_targets(hierarchy_prices=[101.78], direction=1,
                          entry_mid=100.45, spread=0.02, stop=99.0,
                          cfg=HotScalpConfig())
     # Attainable entry 100.46; gross 1.32, net 1.31, risk 1.46.
-    assert plan["legs"][0]["verdict"] == "selected"
+    assert plan["legs"][0]["verdict"] == "rejected"
     assert plan["legs"][0]["net_rr"] == pytest.approx(0.897, abs=1e-3)
-    assert plan["plan_kind"] == "standard"
-    assert plan["planned_objective"] == 101.78
-    assert plan["planned_targets"] == [101.78]
+    assert "1.50R" in plan["legs"][0]["reason"]
+    assert plan["plan_kind"] == "blocked"
+    assert plan["planned_objective"] is None
+    assert plan["planned_targets"] == []
 
 
 def test_plan_leg_with_no_net_reward_rejects():
@@ -292,21 +295,33 @@ def test_exhibit_a_continuation_objective_was_there_all_along(tmp_path):
     assert legacy["reward"] == pytest.approx(0.6849999999999454)
     assert legacy["net_rr"] == pytest.approx(0.07638275703170794)
     assert legacy["verdict"] == "blocked"
-    # The new planner prices the creation hierarchy instead.
+    # The new planner prices the creation hierarchy instead — and
+    # under the 1.50R planned-objective floor (owner order 2026-12-07)
+    # TP1 itself no longer plans: it pays 1.456R net, below the
+    # floor, so the plan goes to the continuation objective that
+    # does clear it — the real shelf ~19 points out, which is
+    # exactly what the Nov 4 disease hid behind the micro-swing.
     assert [leg["price"] for leg in plan["legs"]] == \
         [3955.51, 3964.50]
-    assert plan["legs"][0]["verdict"] == "selected"
-    assert plan["legs"][1]["verdict"] == "viable"
-    assert plan["plan_kind"] == "standard"
+    assert plan["legs"][0]["verdict"] == "rejected"
+    assert plan["legs"][0]["net_rr"] == pytest.approx(1.4562, abs=1e-3)
+    assert plan["legs"][1]["verdict"] == "selected"
+    assert plan["legs"][1]["net_rr"] == pytest.approx(3.0318, abs=1e-3)
+    assert plan["plan_kind"] == "continuation"
     assert plan["hierarchy_source"] == "creation"
-    assert cand["target_reference"] == pytest.approx(3955.51)
-    assert cand["planned_targets"] == [3955.51, 3964.50]
+    assert plan["planned_objective"] == pytest.approx(3964.50)
+    assert cand["target_reference"] == pytest.approx(3964.50)
+    assert cand["planned_targets"] == [3964.50]
     assert cand["net_reward_risk"] == pytest.approx(
-        plan["legs"][0]["net_rr"])
-    assert cand["net_reward_risk"] >= 1.20
+        plan["legs"][1]["net_rr"])
+    assert cand["net_reward_risk"] >= 1.50
+    # The staged tp1/tp2 pair is the raw hierarchy (Nina sleeve
+    # staging) and still opens at 3955.51 — but the staged
+    # planned_objective follows the plan (3964.50), and the PLANNED
+    # ladder is what the order path trades (planned_targets above).
     assert cand["targets"]["tp1"] == pytest.approx(3955.51)
     assert cand["targets"]["planned_objective"] == \
-        pytest.approx(3955.51)
+        pytest.approx(3964.50)
     # The invented-target guard: the legacy micro-swing appears in
     # NO leg of the plan.
     assert 3947.646 not in [leg["price"] for leg in plan["legs"]]
@@ -373,13 +388,17 @@ _B_TICKS = [
 ]
 
 
-def test_exhibit_b_promotes_with_measured_reward_below_old_floor(tmp_path):
-    # Survey finding 1.4: B's one true objective prices at 1.126R
-    # net — below the old 1.20R floor, a real scalp.  The old code
-    # terminated it as geometry.net_rr_below_min; the candidate now
-    # promotes with the measured reward carried, and the legacy
-    # shadow still records what the old planner would have done
-    # (blocked at 0.096R against the in-zone micro-swing).
+def test_exhibit_b_blocks_with_measured_reward_below_planned_floor(tmp_path):
+    # Owner order 2026-12-07 (ticket 646323819) SUPERSEDES survey
+    # finding 1.4: B's one true objective prices at 1.126R net —
+    # below the 1.50R planned-objective floor, so it does NOT
+    # promote.  This is the intended consequence: a 1.126R first
+    # target is the same shape as the live 0.94R trade the owner
+    # rejected.  The exhibit's numbers stay as the audit trail (the
+    # plan table still prices the leg honestly); only the verdict
+    # changes — candidate_blocked under geometry.below_planned_floor,
+    # and the legacy shadow still records what the old planner would
+    # have done (blocked at 0.096R against the in-zone micro-swing).
     store = SetupStore(tmp_path / "hs.sqlite")
     setup = dict(_B_SETUP)
     creation = _m5_frame(_B_CREATION_HIGHS, "2026-11-04T06:50:00Z")
@@ -399,29 +418,30 @@ def test_exhibit_b_promotes_with_measured_reward_below_old_floor(tmp_path):
     mine = [e for e in events
             if e.get("setup_id") == _B_SETUP["setup_id"]]
     candidates = [e for e in mine if e["event"] == "candidate"]
-    assert len(candidates) == 1
-    cand = candidates[0]
-    # The plan table shows the honest numbers: one real objective.
-    plan = cand["target_plan"]
+    assert len(candidates) == 0
+    blocked = [e for e in mine if e["event"] == "candidate_blocked"]
+    assert len(blocked) == 1
+    assert blocked[0]["reason_code"] == "geometry.below_planned_floor"
+    # The plan table shows the honest numbers: one real objective,
+    # priced but below the floor.
+    plan = blocked[0]["target_plan"]
     assert [leg["price"] for leg in plan["legs"]] == [4022.522]
     leg = plan["legs"][0]
-    assert leg["verdict"] == "selected"
+    assert leg["verdict"] == "rejected"
     assert leg["remaining_reward"] == pytest.approx(1.892, abs=1e-3)
     assert leg["net_rr"] == pytest.approx(1.126, abs=1e-3)
-    assert plan["planned_objective"] == 4022.522
-    assert plan["plan_kind"] == "standard"
-    assert cand["target_reference"] == pytest.approx(4022.522)
-    assert cand["planned_targets"] == [4022.522]
-    assert cand["net_reward_risk"] == pytest.approx(1.126, abs=1e-3)
+    assert plan["min_planned_net_rr"] == pytest.approx(1.50)
+    assert plan["planned_objective"] is None
+    assert plan["plan_kind"] == "blocked"
+    assert plan["planned_targets"] == []
     # The legacy shadow still says what the old planner would have
     # done — blocked at 0.096R against the in-zone micro-swing.
-    legacy = cand["legacy_geometry"]
+    legacy = blocked[0]["legacy_geometry"]
     assert legacy["target"] == pytest.approx(4020.913)
     assert legacy["risk"] == pytest.approx(1.453173461546612)
     assert legacy["reward"] == pytest.approx(0.40299999999979264)
     assert legacy["net_rr"] == pytest.approx(0.09626893150725543)
     assert legacy["verdict"] == "blocked"
-    assert not any(e["event"] == "candidate_blocked" for e in mine)
 
 
 # ---------------------------------------------------------------- engine behaviour

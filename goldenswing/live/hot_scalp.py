@@ -62,12 +62,37 @@ class HotScalpConfig:
     trigger_band_atr: float = 0.08
     max_spread_atr_m1: float = 0.20
     # Recorded on every plan for reference only.  This value no
-    # longer gates promotion (survey finding 1.4): a leg is
-    # selectable when it still pays NET reward, and the only
-    # reward/cost bar is the system-wide cost gate at the order
-    # boundary (net-tp1-r >= 0.6, confluence.py), which this sleeve
-    # never consults or moves.
+    # longer gates promotion (survey finding 1.4); the LIVE planner
+    # gate is min_planned_net_rr below, and the system-wide cost gate
+    # at the order boundary (net-tp1-r >= 0.6, confluence.py) is now
+    # consulted by the promotion path in mt5_runner.py.
     min_net_reward_risk: float = 1.20
+    # LIVE GATE (owner order 2026-12-07, ticket 646323819): the
+    # planned objective must pay at least this many net risk
+    # multiples at the attainable entry.  The old rule selected the
+    # first leg with ANY net reward (survey finding 1.4), so a 0.94R
+    # leg became T1 and the sleeve paid a coin flip minus spread.
+    # 1.50R is the conservative floor: confluence.py's own tp1RR
+    # default, above the retired 1.20R legacy floor and the 0.6
+    # order-boundary cost-gate floor.  Paul's records name no R:R
+    # number, so the conservative value is taken (see WORKLOG).
+    min_planned_net_rr: float = 1.50
+    # Ladder separation: consecutive planned targets must sit at
+    # least this many risk multiples apart.  A rung closer than one
+    # R to the previous planned target is the same level re-priced,
+    # not a new structural target (the live ladder had 372 rungs
+    # 0.5 points apart).
+    min_ladder_step_r: float = 1.0
+    # Objective separation (owner refinement 2026-12-07): the
+    # hierarchy collapses to DISTINCT structural levels — a swing
+    # counts as a new objective only when it sits at least this
+    # many M5 ATRs from the last kept level.  Two levels within one
+    # ATR are within one bar's expected range of each other: the
+    # same level, not two objectives.  The live hierarchy carried
+    # 372 window-3 swings 0.5 apart; the collapse is what makes
+    # the planner's first leg the setup's real objective instead
+    # of the nearest micro-rung.
+    min_objective_separation_atr: float = 1.0
     fresh_m1_seconds: float = 120.0
     fresh_m5_seconds: float = 600.0
     fresh_m15_seconds: float = 1200.0
@@ -111,6 +136,11 @@ class HotScalpConfig:
             raise ValueError("ATR buffers are invalid")
         if self.max_spread_atr_m1 <= 0 or self.min_net_reward_risk <= 0:
             raise ValueError("cost and reward-risk limits must be positive")
+        if self.min_planned_net_rr <= 0 or self.min_ladder_step_r <= 0:
+            raise ValueError("planned-objective floor and ladder step "
+                             "must be positive")
+        if self.min_objective_separation_atr < 0:
+            raise ValueError("objective separation must not be negative")
 
 
 def _utc(value: Any) -> pd.Timestamp:
@@ -456,7 +486,8 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
         for setup in final:
             setup["target_hierarchy"] = _target_hierarchy(
                 m5, int(setup["direction"]), float(setup["zone_low"]),
-                float(setup["zone_high"]))
+                float(setup["zone_high"]), atr=atr,
+                min_separation_atr=cfg.min_objective_separation_atr)
     return final
 
 
@@ -495,7 +526,9 @@ def _target_from_structure(m5: pd.DataFrame, direction: int,
 
 
 def _target_hierarchy(m5: pd.DataFrame, direction: int,
-                      zone_low: float, zone_high: float) -> list[dict]:
+                      zone_low: float, zone_high: float, *,
+                      atr: float = 0.0,
+                      min_separation_atr: float = 1.0) -> list[dict]:
     """The setup's FULL structural objective hierarchy at creation.
 
     Every confirmed opposing swing STRICTLY beyond the trade-side
@@ -506,8 +539,22 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
     inside the zone it was entering).  Each objective traces to a
     swing in the creation frame; NOTHING is derived from distances,
     ATR multiples or R thresholds, so no target can be invented to
-    satisfy a floor.  The runner terminus beyond the last objective
-    stays open by design (``runner: "open"`` on the candidate).
+    satisfy a floor — prices are only ever DROPPED, never created.
+
+    DISTINCT levels only (owner refinement 2026-12-07): the raw
+    swing list collapses to structural levels — a swing counts as
+    a new objective only when it sits at least
+    ``min_separation_atr`` x ``atr`` from the last kept level.
+    In a grinding market the raw list is hundreds of window-3
+    swings 0.5 apart (the live trade's 372-leg ladder); those are
+    one level re-priced, and the planner taking the nearest one as
+    T1 is how a 2.5-point rung became the target of a setup whose
+    move had ~10 points in it.  After the collapse the planner's
+    first leg IS the setup's real objective: the nearest DISTINCT
+    structural level.  With ``atr`` unknown (0.0) the collapse is
+    off and every swing is kept, the old behaviour.
+    The runner terminus beyond the last objective stays open by
+    design (``runner: "open"`` on the candidate).
 
     Fallback mirrors the legacy target search (recent-window
     extreme) when no confirmed swing exists beyond the edge.
@@ -524,6 +571,13 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
         found.sort(key=lambda item: item[1], reverse=direction < 0)
     except (ValueError, TypeError, IndexError, KeyError):
         found = []
+    min_sep = float(min_separation_atr) * float(atr)
+    if min_sep > 0 and found:
+        kept: list[tuple[int, float]] = []
+        for pos, price in found:
+            if not kept or abs(price - kept[-1][1]) >= min_sep:
+                kept.append((pos, price))
+        found = kept
     objectives: list[dict] = []
     for rank, (pos, price) in enumerate(found, start=1):
         objectives.append({
@@ -564,24 +618,36 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     long, bid for a short — the spread/slippage between the mid
     reference and the fill is paid there, and the exit half-spread
     comes off each leg's reward), against the setup's structural
-    invalidation.  There is NO reward floor: a leg is selectable
-    when it still pays NET reward at the attainable entry (gross
-    reward minus the exit half-spread).  Reward is a sizing and
-    target decision, not a pass/fail on the setup's existence
-    (survey finding 1.4) — the only reward/cost bar is the
-    system-wide cost gate at the order boundary (net-tp1-r >= 0.6,
-    confluence.py), which this sleeve never consults or moves.
+    invalidation.  There IS a reward floor (owner order 2026-12-07,
+    ticket 646323819): a leg is selectable only when its NET reward
+    at the attainable entry is at least ``cfg.min_planned_net_rr``
+    (1.50R) — the old rule selected the first leg with ANY net reward
+    (survey finding 1.4), so a 0.94R leg became T1 and the sleeve
+    paid a coin flip minus spread.  Legs that pay net but below the
+    floor are ``rejected`` and the plan is ``blocked`` when no leg
+    clears it, which terminates the setup through the existing
+    candidate_blocked path.  The planned ladder is SEPARATED: rungs
+    closer than ``cfg.min_ladder_step_r`` (1.0R) to the previous
+    planned target are not separate structural levels — they drop
+    out of ``planned_targets`` (the full ``legs`` table still prices
+    every objective, for audit).  The system-wide cost gate at the
+    order boundary (net-tp1-r >= 0.6, confluence.py) is now consulted
+    by the promotion path in mt5_runner.py; it is the tripwire, the
+    floor is the gate.
 
     - ``exhausted``: no gross reward remains at the attainable
       entry (price already travelled to/past the objective);
     - ``rejected``: gross reward remains but the spread eats it —
-      no net reward remains, so there is no trade on this leg;
-    - ``selected``: the first leg that still pays net reward — the
-      planned objective; later legs that pay net are ``viable``.
+      no net reward remains, so there is no trade on this leg — OR
+      the leg pays net but below the planned-objective floor;
+    - ``selected``: the first leg whose net reward clears the floor
+      — the planned objective; later legs that clear it are
+      ``viable``.
 
     Net R/R is monotonic along the hierarchy (same risk, growing
-    reward), so the first paying leg is the honest plan: TP1 when
-    TP1 still pays, the continuation objective when it does not.
+    reward), so the first leg clearing the floor is the honest plan:
+    TP1 when TP1 still clears it, the continuation objective when it
+    does not.
     No leg's price ever comes from anywhere but the hierarchy the
     setup was created with.
     """
@@ -603,11 +669,17 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
             verdict = "rejected"
             reason = ("no net reward remains at the attainable entry — "
                       "the spread eats the gross reward")
+        elif net_rr < cfg.min_planned_net_rr:
+            verdict = "rejected"
+            reason = (f"pays net reward {net_rr:.2f}R but below the "
+                      f"{cfg.min_planned_net_rr:.2f}R planned-objective "
+                      f"floor (owner order 2026-12-07)")
         elif planned_rank is None:
             verdict = "selected"
             planned_rank = rank
             reason = ("first objective whose remaining reward clears "
-                      "the geometry floor at the attainable entry")
+                      "the planned-objective floor at the attainable "
+                      "entry")
         else:
             verdict = "viable"
             reason = "also clears the floor; rides behind the plan"
@@ -632,6 +704,22 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         plan_kind = "continuation"
     planned = (legs[planned_rank - 1] if planned_rank is not None
                else None)
+    # The planned ladder is SEPARATED: a rung is a separate
+    # structural level only when it sits at least min_ladder_step_r
+    # (in risk multiples) from the previous planned target.  The
+    # hierarchy's dense rungs (0.5 apart on the live trade — 372 legs)
+    # collapse to the levels that actually differ.  The full legs
+    # table above still prices every objective.
+    planned_targets: list[float] = []
+    if planned_rank is not None:
+        step = cfg.min_ladder_step_r * risk
+        last_kept: float | None = None
+        for leg in legs[planned_rank - 1:]:
+            price = leg["price"]
+            if last_kept is None or \
+                    (price - last_kept) * direction >= step:
+                planned_targets.append(price)
+                last_kept = price
     return {
         "entry_attainable": entry,
         "entry_reference_mid": float(entry_mid),
@@ -640,13 +728,16 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         # Recorded for reference only; it no longer gates anything
         # (survey finding 1.4).
         "min_net_reward_risk": float(cfg.min_net_reward_risk),
+        # The LIVE gates (owner order 2026-12-07, ticket 646323819):
+        # the planned objective must clear this net R:R floor, and
+        # the planned ladder steps by this many risk multiples.
+        "min_planned_net_rr": float(cfg.min_planned_net_rr),
+        "min_ladder_step_r": float(cfg.min_ladder_step_r),
         "legs": legs,
         "planned_objective": (planned["price"] if planned else None),
         "planned_rank": planned_rank,
         "plan_kind": plan_kind,
-        "planned_targets": ([leg["price"] for leg in
-                             legs[planned_rank - 1:]]
-                            if planned_rank is not None else []),
+        "planned_targets": planned_targets,
         "runner": "open",
     }
 
@@ -1000,7 +1091,13 @@ class HotScalpResearchEngine:
                         # a flag-off build): recompute from THIS
                         # frame, anchored at the zone edge — never
                         # from the mid — and say so on the record.
-                        _objs = _target_hierarchy(m5, direction, lo, hi)
+                        # The setup's own stored M5 ATR drives the
+                        # distinct-level collapse, as at creation.
+                        _objs = _target_hierarchy(
+                            m5, direction, lo, hi,
+                            atr=float(setup.get("atr_m5") or 0.0),
+                            min_separation_atr=(
+                                self.cfg.min_objective_separation_atr))
                         _prices = [o["price"] for o in _objs]
                         _h_source = "touch_recomputed"
                     _plan = _plan_targets(
@@ -1041,9 +1138,29 @@ class HotScalpResearchEngine:
                     if _plan["planned_objective"] is None:
                         _best = max(_plan["legs"],
                                     key=lambda leg: leg["net_rr"])
+                        # Two blocked shapes, named distinctly: no leg
+                        # pays net at all (old shape) vs legs pay net
+                        # but none clears the planned-objective floor
+                        # (owner order 2026-12-07 — a 0.94R leg is
+                        # not a trade, and the journal must say so).
+                        if _best["net_rr"] > 0:
+                            _reason_code = \
+                                "geometry.below_planned_floor"
+                            _terminate = (
+                                f"no objective clears the "
+                                f"{_plan['min_planned_net_rr']:.2f}R "
+                                f"planned-objective floor at the "
+                                f"attainable entry (best leg pays "
+                                f"{_best['net_rr']:.2f}R net)")
+                        else:
+                            _reason_code = \
+                                "geometry.no_positive_net_reward"
+                            _terminate = (
+                                "no objective pays positive net "
+                                "reward at the attainable entry")
                         _ev = {"event": "candidate_blocked",
                                "setup_id": sid,
-                               "reason_code": "geometry.no_positive_net_reward",
+                               "reason_code": _reason_code,
                                "target_plan": _plan,
                                "legacy_geometry": legacy_geometry}
                         # The headline risk/reward/net_rr keep the
@@ -1061,8 +1178,7 @@ class HotScalpResearchEngine:
                             _ev["net_rr"] = _best["net_rr"]
                         if self.store.terminate(
                                 sid, "blocked",
-                                "no objective pays positive net reward "
-                                "at the attainable entry",
+                                _terminate,
                                 now_ts):
                             self._spread_deferred.discard(sid)
                             self._no_target_deferred.discard(sid)

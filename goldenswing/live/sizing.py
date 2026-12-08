@@ -11,14 +11,26 @@ risk exceeds the balance the engine trades the broker MINIMUM
 size, never abandons the trade.  The only hard number is the
 broker minimum (0.01 lot on XAUUSDm); ``decline_below_min`` and
 ``risk_pct`` as a refusal gate are DEAD.  The coefficient
-``cfg.risk_pct`` (default 0.01) remains only as a sizing
-coefficient inside the formula — never a gate.
+``cfg.risk_pct`` (default 0.02) is the Kelly CAP — the ceiling on
+the dynamic fraction, never the flat rate (owner refinement
+2026-12-07; see ``kelly_fraction`` below).
 
 Confidence multiplier C is HELD at x1.0 (owner 2026-10-24):
 no honest confidence field exists at order time.  Proposed
 bands, NOT live — <60 -> x1.0, 60-79 -> x1.5, >=80 -> x2.0 —
 recorded here so they are activated by the owner's number
 only, never silently.
+
+Owner refinement 2026-12-07 (ticket 646323819): the flat 1%
+rule is REPLACED, not defended.  Lot size scales DYNAMICALLY
+with balance through the Kelly fraction (``kelly_fraction``
+below): risk_money = f x equity, where f is quarter-Kelly from
+the journal's own closed-trade population — so the size grows
+as the balance grows AND as proven edge grows, and shrinks
+when either falls.  ``cfg.risk_pct`` (default 0.02) is now the
+Kelly CAP, never the flat rate.  "ECF band" is the owner's term
+for this dynamic band; no definition for it exists in the
+records, so none is invented here.
 
 Hard rules implemented here:
 - **Decimal everywhere.**  Every Decimal is constructed via
@@ -195,6 +207,63 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     realized = lots * ticks * tick_value
     return SizingResult("ok", lots, raw, risk_money, realized,
                         risk_money - realized)
+
+
+def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
+                   cap: float, cold_start: float = 0.01,
+                   kelly_mult: float = 0.25) -> dict:
+    """Quarter-Kelly risk fraction from the journal's closed trades.
+
+    Owner refinement 2026-12-07: the flat 1% rule is replaced by a
+    DYNAMIC fraction — Kelly-style, scaling with balance through
+    risk_money = f x equity.  ``rows`` is the sleeve's OWN closed-
+    trade population (PerformanceBook rows: dicts with ``r_net``,
+    the trade's net R multiple) — never the raw book, never another
+    population's numbers (state_machine.py's Kelly warning).  p is
+    the win rate, b the payoff ratio (avg win R / avg loss R);
+    f* = p - q/b is the full Kelly fraction, and the live fraction
+    is quarter-Kelly (0.25 x f*, the repo's standing precedent:
+    full Kelly is "mathematically optimal, practically insane").
+
+    - Fewer than ``min_n`` closed trades: ``cold_start`` — one win
+      proves nothing, so a fresh account trades at the conservative
+      cold-start fraction and earns its growth.
+    - Clamped to [``floor``, ``cap``]: on negative edge the fraction
+      falls to the floor, never to zero — the halt invariants (15%
+      drawdown, 6 consecutive losses), not the sizer, decide when
+      to stop.
+    - Pure function: no journal, no runner, no config — the caller
+      supplies the rows and the cap (``cfg.risk_pct``).
+    """
+    n = len(rows)
+    if n < min_n:
+        return {"fraction": float(cold_start), "n": n, "win_rate": None,
+                "payoff": None, "full_kelly": None,
+                "source": "cold_start"}
+    wins = [float(r["r_net"]) for r in rows if float(r["r_net"]) > 0]
+    losses = [abs(float(r["r_net"])) for r in rows
+              if float(r["r_net"]) <= 0]
+    p = len(wins) / n
+    q = 1.0 - p
+    if not losses:
+        # No losing trade yet: b is unbounded, f* -> p; the payoff
+        # ratio is undefined (None), never an infinity — the
+        # evidence dict is journaled as JSON.
+        full = p
+        b = None
+    elif not wins:
+        # No winning trade: Kelly is negative (f* -> -inf as
+        # b -> 0); the fraction falls to the floor and full_kelly
+        # is reported as None (undefined), never -inf.
+        full = None
+        b = 0.0
+    else:
+        b = (sum(wins) / len(wins)) / (sum(losses) / len(losses))
+        full = p - q / b
+    fraction = float(min(max(kelly_mult * full, floor), cap)) \
+        if full is not None else float(floor)
+    return {"fraction": fraction, "n": n, "win_rate": p, "payoff": b,
+            "full_kelly": full, "source": "journal"}
 
 
 # ------------------------------------------------------------- RiskPool

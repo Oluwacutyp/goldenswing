@@ -21,6 +21,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.execution.learning import TradeJournal
 from goldenswing.execution.risk import RiskConfig, RiskGuards
 
+# The live MT5 engine's state file (MT5RunnerConfig.risk_state_path =
+# DATA_DIR / "mt5_risk_state.json").  The script used to default to
+# data/risk_state.json — the LEGACY runner's file (execution/runner.py),
+# which the live engine never writes — so on 2026-12-07 it read a stale
+# file that said "not halted" while the engine was HALTED on six
+# consecutive losses.  --state still overrides, for the legacy file.
+DEFAULT_RISK_STATE = "mt5_risk_state.json"
+
 
 def default_state_path(repo: Path | None = None) -> Path:
     """The risk state the live engine guards read.
@@ -33,7 +41,7 @@ def default_state_path(repo: Path | None = None) -> Path:
     ``--state`` still overrides it.
     """
     root = repo or Path(__file__).resolve().parents[1]
-    return root / "data" / "mt5_risk_state.json"
+    return root / "data" / DEFAULT_RISK_STATE
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -41,9 +49,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--reason", required=True,
                     help="why the halt is being cleared (journaled)")
     ap.add_argument("--state", default=None,
-                    help="risk state JSON path (default: "
-                         "data/mt5_risk_state.json — the file the "
-                         "live engine's guards read)")
+                    help=f"risk state path (default: data/{DEFAULT_RISK_STATE} — "
+                         "the file the live engine's guards read)")
     ap.add_argument("--journal", default=None,
                     help="trade journal path (default: data/trade_journal.jsonl)")
     ap.add_argument("--kill-switch", action="store_true",

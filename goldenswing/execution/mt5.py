@@ -444,7 +444,8 @@ class MT5Executor(Executor):
             balance=float(info.balance), equity=float(info.equity),
             free_margin=float(info.margin_free), currency=str(info.currency),
             connected=bool(getattr(term, "connected", False)) if term else False,
-            login=int(info.login))
+            login=int(info.login),
+            leverage=float(getattr(info, "leverage", 0) or 0) or None)
 
     def positions(self, symbol: str | None = None) -> list[Position]:
         mt5 = self._lib()

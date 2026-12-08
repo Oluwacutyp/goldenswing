@@ -147,9 +147,17 @@ def _runner(tmp_path, *, equity=1100.0):
 
 
 def _candidate(runner, *, setup_id, parent_id, entry=100.30, stop=90.30,
-               target=115.0, zone=(100.0, 100.6), direction=1):
+               target=117.0, zone=(100.0, 100.6), direction=1):
     """Arm + touch + claim one setup; return its candidate dict
-    in the engine's shape."""
+    in the engine's shape.
+
+    The fixture target must clear the order-boundary cost gate
+    (net-tp1-r >= 0.6, owner order 2026-12-07) even at the widest
+    stop this suite uses (26.0 risk: net 0.64R at 117.0) — a
+    candidate whose T1 pays less is refused at promotion before
+    the budget checks this suite pins, and the target never enters
+    the exposure math the suite measures (exposure is stop-based).
+    """
     setup = {
         "setup_id": setup_id, "parent_setup_id": parent_id,
         "symbol": "XAUUSD", "strategy": "breakout_retest",

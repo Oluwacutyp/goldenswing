@@ -81,7 +81,7 @@ from ..charts.signal_model import (ROLE_TRADE, chart_clocks_for,
                                    lifecycle_from_events, score_text)
 from ..charts.signal_view import build_signal_view_html
 from ..charts.terminal_server import TerminalServer
-from ..confluence import ConfluenceEngine
+from ..confluence import ConfluenceConfig, ConfluenceEngine, cost_gate_ok
 from ..features.engine import read_and_featurize
 from ..feed.tick_log import TickLogger
 from ..live.asymmetry import (STYLE_FLOORS, ScoreContext, floor_for,
@@ -130,7 +130,7 @@ from ..live.management_profiles import (
 from ..live.news import preprint_action as _preprint_action
 from ..live.smt import detect_smt as _detect_smt
 from ..live.opposing import risk_tier as _zone_risk_tier
-from ..live.sizing import RiskPool, size_for_risk
+from ..live.sizing import RiskPool, kelly_fraction, size_for_risk
 from ..forecast.mt5 import MT5Forecaster
 from ..live.urgency import urgency_score
 from ..live.volume_profile import volume_profile
@@ -382,7 +382,15 @@ SESSION_JUDGMENT_ROUTE_NAMES: frozenset = frozenset(
 @dataclass
 class MT5RunnerConfig:
     symbol: str = "XAUUSD"
-    risk_pct: float = 0.01
+    # Kelly CAP (owner refinement 2026-12-07, ticket 646323819):
+    # the flat 1% rule is REPLACED by the dynamic Kelly fraction
+    # (live/sizing.py kelly_fraction) — risk_money = f x equity,
+    # f from the journal's own closed-trade population, quarter-
+    # Kelly, clamped to [0.005, this cap].  The default 0.02 is the
+    # repo's quarter-Kelly top (state_machine.py: full Kelly 7.3%,
+    # quarter-Kelly 1.8%; RISK_BY_SCORE top tier 2.0%).  GS_RISK_PCT
+    # still overrides the CAP, never the live fraction.
+    risk_pct: float = 0.02
     magic: int = 260101
     # A14 UNSHADOW (owner addendum 2026-10-21): the shadow tier is
     # abolished on the MT5 path — a log-only signal can never be
@@ -407,10 +415,14 @@ class MT5RunnerConfig:
     # evaluation/forensics — every order path refuses a non-risk
     # sizing mode with a journal note instead of placing an order.
     # There is NO fixed-lots mode and no fixed_lots field: a size
-    # always derives from (k x equity x C x S) / (stop ticks x
-    # tick value), step-quantized down; a step-quantized size below
-    # the broker minimum FLOORS at the minimum with min_override
-    # (trade, never abandon); sizes quantize down, never round up.
+    # always derives from (f x equity x C x S) / (stop ticks x
+    # tick value), step-quantized down, where f is the DYNAMIC
+    # Kelly fraction (live/sizing.py kelly_fraction from the
+    # journal's closed trades, capped by cfg.risk_pct — owner
+    # refinement 2026-12-07, the flat 1% rule replaced); a
+    # step-quantized size below the broker minimum FLOORS at the
+    # minimum with min_override (trade, never abandon); sizes
+    # quantize down, never round up.
     sizing_mode: str = "risk"
     # A6: resting limits at FRESH MAJOR POIs, placed ahead of
     # arrival at the zone's proximal edge.
@@ -856,7 +868,7 @@ class MT5RunnerConfig:
     def from_env(cls, **overrides) -> "MT5RunnerConfig":
         cfg = cls(
             symbol=os.environ.get("GS_SYMBOL", "XAUUSD"),
-            risk_pct=float(os.environ.get("GS_RISK_PCT", "0.01")),
+            risk_pct=float(os.environ.get("GS_RISK_PCT", "0.02")),
             allow_live=os.environ.get("GS_MT5_ALLOW_LIVE", "0") == "1",
             poll_commands=os.environ.get("GS_MT5_POLL_COMMANDS", "1") != "0",
             terminal_host=os.environ.get("GS_TERMINAL_HOST", "127.0.0.1"),
@@ -1190,6 +1202,40 @@ def _hot_scalp_order_targets(candidate: dict) -> list[float]:
         ref = candidate.get("target_reference")
         return [float(ref)] if ref else []
     return targets
+
+
+def _hot_scalp_cost_gate(*, entry_ref: float, stop: float, direction: int,
+                         targets: list[float],
+                         spread_px: float | None) -> tuple[bool, str]:
+    """The system-wide cost gate (confluence.cost_gate_ok) on a Hot
+    Scalp promotion, in the shape the promotion path can call.
+
+    Owner order 2026-12-07: the sleeve never consulted the cost gate
+    — qm_m5/qm_d1 do (via hard_line_check), hot_scalp promoted on
+    planner geometry alone.  The gate measures the PLANNED ladder's
+    nearest target ahead of the entry (the planned T1), at the live
+    promotion-tick spread, so it reads what the planner actually
+    selected.  It is a tripwire here, stated honestly: with the
+    1.50R planner floor and the live friction gate (spread/stop <=
+    0.10) both its legs are implied — but an explicit named check
+    makes the sleeve's compliance auditable and fires if the floor
+    or the friction bound ever drift.  The gate alone would NOT
+    have blocked ticket 646323819 (old T1 nets 0.88R after cost —
+    above the 0.6 floor); the planner floor is the real fix.  An
+    empty ladder fails closed: no planned target means no cost
+    measurement, never a fallback pass.
+    """
+    if not targets:
+        return False, ("no-planned-target: the planned ladder is empty, "
+                       "so the cost gate has nothing to measure")
+    _signal = SimpleNamespace(
+        targets=list(targets),
+        invalidation=float(stop),
+        direction=int(direction),
+    )
+    return cost_gate_ok(_signal, entry_price=float(entry_ref),
+                        cfg=ConfluenceConfig(), playbook="hot_scalp",
+                        spread_px=spread_px)
 
 
 @dataclass
@@ -6170,6 +6216,26 @@ class MT5Runner:
                 dirty = bool(out.stdout.strip())
         except Exception:
             dirty = None
+        # Dynamic Kelly fraction at start (owner refinement
+        # 2026-12-07): the manifest journals the LIVE fraction +
+        # its evidence, not just the cap — what sizes the trades
+        # is a journal fact, never an implication.
+        _dyn_f, _dyn_ev = self._dynamic_risk_fraction()
+        # Broker-reported leverage, straight from the terminal
+        # (owner refinement 2026-12-07): the feed already returns
+        # it (feed/mt5.py account_state), but no run ever READ or
+        # journaled it — the 1:2000 assumption is checked live
+        # from here on.  None when the feed cannot report it.
+        _lev = None
+        try:
+            _feed_state = self.feed.account_state() \
+                if getattr(self, "feed", None) is not None else None
+            if isinstance(_feed_state, dict):
+                _lev = _feed_state.get("leverage")
+            elif _feed_state is not None:
+                _lev = getattr(_feed_state, "leverage", None)
+        except Exception:  # noqa: BLE001 - manifest only
+            _lev = None
         try:
             self.journal.append({
                 "type": "manifest", "run_id": self._run_id,
@@ -6178,6 +6244,7 @@ class MT5Runner:
                 "symbol": self.cfg.symbol,
                 "feed": type(getattr(self, "feed", None)).__name__
                 if getattr(self, "feed", None) is not None else None,
+                "leverage": _lev,
                 "roster": [{"name": s.name, "clock": s.native_tf,
                             "route": s.route,
                             "refinement_clock": s.refinement_tf,
@@ -6198,14 +6265,22 @@ class MT5Runner:
                     "sizing_mode_effective": self._sizing_mode(),
                     "risk_pct": self.cfg.risk_pct,
                     # The sizing formula, rendered with its live
-                    # coefficient (owner ruling 2026-10-24): lots =
-                    # max(0.01, floor((k*E*C)/(stop_ticks*tick_value)
-                    # /step)*step); C held at 1.0 — no honest
-                    # confidence field exists at order time.
+                    # coefficient (owner refinement 2026-12-07 —
+                    # the flat 1% rule is REPLACED by the dynamic
+                    # Kelly fraction): lots = max(0.01,
+                    # floor((f*E*C)/(stop_ticks*tick_value)/step)
+                    # *step); C held at 1.0 — no honest confidence
+                    # field exists at order time.  risk_pct is the
+                    # CAP on f; the live f + its Kelly evidence
+                    # are journaled alongside, so what sized the
+                    # trades is a journal fact.
                     "sizing_formula": (
-                        "lots = max(0.01, floor((k*E*C)/"
+                        "lots = max(0.01, floor((f*E*C)/"
                         "(stop_ticks*tick_value)/step)*step), "
-                        f"k={float(self.cfg.risk_pct)}, C=1.0 (held)"),
+                        f"f={_dyn_f:.4f}, cap={float(self.cfg.risk_pct)}, "
+                        "C=1.0 (held)"),
+                    "risk_fraction_dynamic": _dyn_f,
+                    "kelly": _dyn_ev,
                     "min_score": self.cfg.min_score,
                     "floor_authority": dict(_FLOOR_AUTHORITY),
                     # Judgment (owner orders 2026-10-23 +
@@ -13154,15 +13229,17 @@ class MT5Runner:
         detail = None
         if self._sizing_mode() == "risk":
             # Same formula as the base-order risk path (equity x
-            # k x C), C held at x1.0 — no honest confidence field
+            # f x C), C held at x1.0 — no honest confidence field
             # exists at order time; the old score band is REMOVED
-            # (owner ruling 2026-10-24).  The traffic tier no
-            # longer sizes the order (survey finding 1.7); the
-            # tier is still journaled as the zone's grade.
-            # Below-minimum floors to the broker minimum with
-            # min_override flagged (see size_for_risk).
+            # (owner ruling 2026-10-24).  f is the DYNAMIC Kelly
+            # fraction (owner refinement 2026-12-07), not the flat
+            # 1%.  The traffic tier no longer sizes the order
+            # (survey finding 1.7); the tier is still journaled
+            # as the zone's grade.  Below-minimum floors to the
+            # broker minimum with min_override flagged
+            # (see size_for_risk).
             _tier, _ceil = self._traffic(zone_d)
-            _k = float(self.cfg.risk_pct)
+            _k, _kelly = self._dynamic_risk_fraction()
             _confidence_mult = 1.0  # unresolved — see base path
             risk_money = float(acct.get("equity", 0.0)) \
                 * _k * _confidence_mult
@@ -13187,6 +13264,7 @@ class MT5Runner:
                       "lots": lots,
                       "min_override": bool(result.min_override),
                       "sizing_coefficient": _k,
+                      "kelly": _kelly,
                       "confidence_mult": _confidence_mult,
                       "scalars": {
                           "traffic_tier": _tier,
@@ -13966,11 +14044,12 @@ class MT5Runner:
         #   - aggregate stop exposure (per parent thesis, and
         #     across the sleeve) plus the candidate's estimated
         #     exposure must fit the envelope the RiskPool ledger
-        #     budgets one position with — equity x risk_pct x
-        #     layer_max_total_risk_mult; the sleeve scope scales
-        #     it by the guards' position cap.  The shared order
-        #     path's RiskGuards re-check the whole book with the
-        #     real sized lots downstream: this gate accounts, it
+        #     budgets one position with — equity x dynamic Kelly
+        #     fraction x layer_max_total_risk_mult; the sleeve
+        #     scope scales it by the guards' position cap.  The
+        #     shared order path's RiskGuards re-check the whole
+        #     book with the real sized lots downstream: this gate
+        #     accounts, it
         #     does not replace them.
         _sleeve = self._hot_scalp_sleeve_positions()
         if _sleeve:
@@ -14152,12 +14231,16 @@ class MT5Runner:
                     except (TypeError, ValueError):
                         _g_atr = 0.0
                 _est = None
+                # One dynamic fraction for the estimate AND the
+                # envelope below: the budget and the sizing must
+                # never disagree (owner refinement 2026-12-07).
+                _dyn_f, _ = self._dynamic_risk_fraction()
                 if _equity > 0 and _g_entry > 0 and _g_stop > 0:
                     _stop0 = TickManager.planned_stop(OrderRequest(
                         symbol=self.cfg.symbol, direction=_g_dir,
                         volume=0.0, stop_loss=_g_stop, atr=_g_atr))
                     _sized = size_for_risk(
-                        _equity * float(self.cfg.risk_pct),
+                        _equity * _dyn_f,
                         abs(_g_entry - _stop0), _spec)
                     if _sized.ok:
                         _est = float(_sized.estimated_stop_exposure)
@@ -14169,7 +14252,7 @@ class MT5Runner:
                     _sleeve_open = float(sum(_open_exp.values()))
                     _parent_open = float(sum(
                         _open_exp[s["ticket"]] for s in _same_thesis))
-                    _envelope = _equity * float(self.cfg.risk_pct) \
+                    _envelope = _equity * _dyn_f \
                         * float(self.cfg.layer_max_total_risk_mult)
                     _sleeve_cap = _envelope * float(
                         self.guards.cfg.max_positions)
@@ -14445,6 +14528,35 @@ class MT5Runner:
             _hs_evidence["independent_evidence_groups"] = \
                 sorted(_hs_groups)
         if _hs_candidate is not None:
+            # COST GATE (owner order 2026-12-07): the sleeve never
+            # consulted the system-wide cost gate — qm_m5/qm_d1 do,
+            # hot_scalp promoted on planner geometry alone.  The gate
+            # measures the planned ladder's nearest target ahead of
+            # the entry, at the live promotion-tick spread.  It is a
+            # tripwire (the 1.50R planner floor + the friction gate
+            # imply both its legs); a failure refuses the attempt
+            # here, before judgment, under the same claim resolution
+            # as every other transient refusal.
+            _cg_ok, _cg_reason = _hot_scalp_cost_gate(
+                entry_ref=entry_ref,
+                stop=float(candidate.get("structural_stop") or 0.0),
+                direction=direction, targets=_sig_targets,
+                spread_px=spread)
+            if not _cg_ok:
+                self.journal.log_note(
+                    f"mt5: hot_scalp promotion cost-gate-refused "
+                    f"{sid}: {_cg_reason}")
+                _chain("placement", "refused",
+                       {"reason_code": "hot_scalp.cost_gate",
+                        "cost_gate_reason": _cg_reason,
+                        "targets": _sig_targets,
+                        "spread": spread})
+                _resolve(False)
+                _emit_hs(result="refused",
+                         order_result="not_attempted",
+                         reason_code="hot_scalp.cost_gate",
+                         reason=_cg_reason, eligible=True)
+                return False
             _hs_bundle, _hs_refusal = self._judgment_authority(
                 candidate=_hs_candidate,
                 decision={},
@@ -15585,6 +15697,31 @@ class MT5Runner:
         is gone)."""
         return str(self.cfg.sizing_mode or "risk")
 
+    def _dynamic_risk_fraction(self) -> tuple[float, dict]:
+        """The live risk fraction + its Kelly evidence — the ONE
+        source of truth for every sizing site and every risk-budget
+        envelope (owner refinement 2026-12-07: the flat 1% rule is
+        replaced by Kelly-style dynamic sizing).
+
+        f is quarter-Kelly from the journal's own closed HOT_SCALP
+        trades (PerformanceBook rows, r_net per trade), capped by
+        ``cfg.risk_pct`` (default 0.02) and cold-starting at 0.01
+        while fewer than 20 closed trades exist — see
+        live/sizing.py kelly_fraction.  risk_money = f x equity, so
+        the size scales with balance on every trade and the fraction
+        itself grows as proven edge grows.  A journal that cannot be
+        read fails to cold start, never to a fabricated fraction.
+        Returns (fraction, evidence dict); the evidence is journaled
+        by the callers that size orders.
+        """
+        try:
+            rows = [r for r in self.journal.performance().rows
+                    if r.get("playbook") == "hot_scalp"]
+        except Exception:  # noqa: BLE001 - cold start, never a guess
+            rows = []
+        evidence = kelly_fraction(rows, cap=float(self.cfg.risk_pct))
+        return float(evidence["fraction"]), evidence
+
     def _zone_dict_for(self, verdict: dict | None,
                        direction: int) -> dict | None:
         """The graded structural zone behind this verdict, as a
@@ -16134,12 +16271,12 @@ class MT5Runner:
                        entry: float, stop: float, direction: int,
                        alert_id: str) -> RiskPool | None:
         """Create + book the RiskPool for a freshly opened base
-        position (A13).  Budget = the legacy total-risk envelope
-        (equity x risk_pct x layer cap multiple) so the rework's
-        ceiling is exactly the old one; distribution inside it is
-        evidence-driven.  Fixed mode books the owner's explicit
-        lots against an envelope at least as large (the pool is
-        the ledger there, RiskGuards remain the gate).
+        position (A13).  Budget = the total-risk envelope
+        (equity x dynamic Kelly fraction x layer cap multiple);
+        distribution inside it is evidence-driven.  Fixed mode
+        books the owner's explicit lots against an envelope at
+        least as large (the pool is the ledger there, RiskGuards
+        remain the gate).
 
         ``stop`` MUST be the buffered broker stop (state.sl /
         stop0), never the structural invalidation — step 2: the
@@ -16159,7 +16296,7 @@ class MT5Runner:
             return None
         if equity <= 0:
             return None
-        budget = equity * float(self.cfg.risk_pct) \
+        budget = equity * self._dynamic_risk_fraction()[0] \
             * float(self.cfg.layer_max_total_risk_mult)
         pool = RiskPool(budget)
         if not pool.authorize(alert_id, lots, entry, stop,
@@ -18241,7 +18378,7 @@ class MT5Runner:
         # skip (ceiling preserved). The retired legacy sizer must
         # never size a layer order (owner rulings).
         result = size_for_risk(
-            float(acct["equity"]) * float(self.cfg.risk_pct),
+            float(acct["equity"]) * self._dynamic_risk_fraction()[0],
             abs(float(sig.entry_ref) - stop0), spec)
         if not result.ok:
             self.journal.log_note(
@@ -18746,12 +18883,12 @@ class MT5Runner:
         Sizing truth (owner ruling 2026-10-23): dynamic risk
         sizing is the sole path — the intended size is derived
         from the risk budget, so the candidate's worst-case new
-        risk IS the budget itself (equity x risk_pct x score
-        band, pre-multiplier): if the BUDGET cannot fit, no
-        size the order path could compute fits either.  No
-        silent fallback exists: invalid risk sizing declines
-        inside the order path (sizing_declined) and is never
-        rescued by a fixed lot count (the mode no longer
+        risk IS the budget itself (equity x dynamic Kelly
+        fraction x score band, pre-multiplier): if the BUDGET
+        cannot fit, no size the order path could compute fits
+        either.  No silent fallback exists: invalid risk sizing
+        declines inside the order path (sizing_declined) and is
+        never rescued by a fixed lot count (the mode no longer
         exists).
 
         Fail closed: if the check itself cannot run (no spec,
@@ -18773,7 +18910,7 @@ class MT5Runner:
             band = 1.0 if total >= 75.0 else (
                 0.75 if total >= 60.0 else 0.5)
             new_risk = float(acct.get("equity", 0.0)) \
-                * float(self.cfg.risk_pct) * band
+                * self._dynamic_risk_fraction()[0] * band
             sizing_desc = (f"risk budget {new_risk:.2f} "
                            f"(band {band})")
             open_risk, unstopped = self._open_risk_state(spec)
@@ -19246,12 +19383,13 @@ class MT5Runner:
             lots = float(layer_lots)
         elif self._sizing_mode() == "risk":
             # ---- A13 risk sizing (Decimal, quantized once) ------
-            # Risk money = equity x k x C x session, where k is
-            # the sizing coefficient (cfg.risk_pct — a proposed
-            # coefficient, NOT a refusal gate), C is the
-            # confidence multiplier, and session is the OWNER's
-            # session multiplier (entry_gates) — the only scalar
-            # on the risk.  The five invented multipliers that
+            # Risk money = equity x f x C x session, where f is
+            # the DYNAMIC Kelly fraction (live/sizing.py, capped
+            # by cfg.risk_pct — owner refinement 2026-12-07), C
+            # is the confidence multiplier, and session is the
+            # OWNER's session multiplier (entry_gates) — the only
+            # scalar on the risk.  The five invented multipliers
+            # that
             # used to stack here (traffic tier, verdict
             # size_mult, news, posture, alignment) are GONE
             # (survey finding 1.7): size is by risk, and
@@ -19268,7 +19406,7 @@ class MT5Runner:
             _tier, _ceil = self._traffic(zone_d)
             _session_mult = session_multiplier(
                 now_utc, self.cfg.session_multipliers)
-            _k = float(self.cfg.risk_pct)
+            _k, _kelly = self._dynamic_risk_fraction()
             _confidence_mult = 1.0  # unresolved — see above
             risk_money = float(acct["equity"]) \
                 * _k * _confidence_mult * _session_mult
@@ -19324,7 +19462,11 @@ class MT5Runner:
                 # retired legs (traffic, verdict size_mult, news,
                 # posture, alignment) are pinned at 1.0: they no
                 # longer reach sizing (survey finding 1.7).
+                # sizing_coefficient is the DYNAMIC Kelly fraction
+                # (owner refinement 2026-12-07), with its evidence
+                # alongside; risk_pct (the cap) lives in config.
                 "sizing_coefficient": _k,
+                "kelly": _kelly,
                 "confidence_mult": _confidence_mult,
                 "scalars": {
                     "traffic_tier": _tier,

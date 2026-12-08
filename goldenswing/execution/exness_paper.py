@@ -146,7 +146,8 @@ class ExnessPaperExecutor(PaperExecutor):
             used += self.margin_for(pos.entry_price, pos.volume)
         return AccountState(balance=state.balance, equity=state.equity,
                             free_margin=state.equity - used,
-                            currency=state.currency)
+                            currency=state.currency,
+                            leverage=self._leverage)
 
     # -------------------------------------------------------- Executor API
     def place_order(self, request: OrderRequest) -> OrderResult:

@@ -118,6 +118,13 @@ class AccountState:
     currency: str = "USD"
     connected: bool = True
     login: int | None = None
+    # Broker-reported leverage (MT5 account_info().leverage), e.g.
+    # 2000.0 for the Exness demo.  None = unknown / not reported by
+    # this executor.  The live margin path uses the broker's own
+    # order_calc_margin, so this is a recorded fact, never an input
+    # to margin math (owner refinement 2026-12-07: the 1:2000
+    # assumption is journaled live instead of assumed).
+    leverage: float | None = None
 
 
 class Executor(ABC):
