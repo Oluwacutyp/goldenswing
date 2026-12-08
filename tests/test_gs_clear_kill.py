@@ -80,13 +80,20 @@ class _EscalatingRun:
         return SimpleNamespace(returncode=0, stdout="")
 
 
+_SELF_0904 = "20261208090400.000000+000"  # 09:04 UTC — the new start
+# (the real incident: the owner started the new supervisor after 5780,
+# so 5780 is an OLDER twin — the age rule, 2026-12-08 self-kill, only
+# ever targets older rows).
+
+
 def _supervisor_5780_rows():
     """Own row + pid 5780 as the other supervisor (the live shape:
-    venv python, plain run_mt5.py, started 08:21 UTC)."""
+    venv python, plain run_mt5.py, started 08:21 UTC). Self is the
+    09:04 start, so 5780 is an older twin (see _SELF_0904)."""
     return _rows_for_self(extra=[
         _cim_row(5780, "20261208082100.000000+000", _CHILD_CMD.replace(
             " --engine-child", "")),
-    ])
+    ], self_created=_SELF_0904)
 
 
 def test_refused_taskkill_escalates_to_tree_kill(tmp_path):

@@ -78,10 +78,15 @@ def _date_ms(dt: datetime) -> str:
     return f"/Date({int(dt.timestamp() * 1000)})/"
 
 
-def _rows_for_self(*, extra=()):
+def _rows_for_self(*, extra=(), self_created=_SELF_CREATED):
     """Fake table with the supervisor's own row (own pid, plain
-    supervisor cmdline, 03:00) plus ``extra`` rows."""
-    return [_cim_row(os.getpid(), _SELF_CREATED, _SUP_CMD),
+    supervisor cmdline, ``self_created``) plus ``extra`` rows.
+    The default self time (03:00) is the field-clear fixture; the
+    clear-reason file passes the real incident's new-start time
+    (09:04 UTC, two minutes after pid 6140) so 6140 is an OLDER
+    twin — the age rule (2026-12-08 self-kill) only ever targets
+    older rows."""
+    return [_cim_row(os.getpid(), self_created, _SUP_CMD),
             *extra]
 
 
@@ -339,12 +344,13 @@ def test_second_supervisor_older_is_cleared(tmp_path):
 
 
 def test_second_supervisor_newer_is_cleared_too(tmp_path):
-    """A supervisor NEWER than self is cleared, not yielded to.
-    (The old contract — self proceeds because the newer one would
-    see self as older and exit — is exactly what left NOTHING
-    running on 2026-12-07 23:12: two starts each yielded to the
-    other's young supervisor and both exited. Now the started
-    supervisor terminates the other and spawns.)"""
+    """A supervisor NEWER than self is NOT cleared — the younger start
+    wins. (CORRECTED 2026-12-08 self-kill: the old contract — "a newer
+    supervisor is cleared too" — is exactly what killed the fresh
+    c06dea4 start: two concurrent starts each cleared the other and
+    NOTHING ran. The started supervisor spawns; the younger start's
+    own clear kills the older one, so exactly one survives. Renamed
+    in place to keep the regression pin on this file and line.)"""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     self_ts = (now - timedelta(seconds=60)).strftime(
@@ -359,7 +365,9 @@ def test_second_supervisor_newer_is_cleared_too(tmp_path):
                              max_attempts=1)
     assert rc == 1  # max_attempts bound
     assert len(spawn.calls) == 1
-    assert fake.taskkills == [4444]
+    assert fake.taskkills == [], (
+        "the newer supervisor must not be cleared by the older start")
+    assert 4444 in fake.live, "the younger start must survive"
 
 
 def test_clear_never_terminates_self(tmp_path):

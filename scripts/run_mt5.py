@@ -638,6 +638,10 @@ class _KillAttempt:
         """One plain-words line: the reason AND what it means."""
         if self.error:
             return f"{self.method}: command did not run ({self.error})"
+        if self.method in ("identity-gate", "self-guard"):
+            # A gate, not a kill method: the reason IS the stderr
+            # text (plain words), never a returncode.
+            return f"{self.method}: {self.stderr or 'skipped'}"
         if self.method == "WMI terminate" and self.returncode is not None:
             name = _WMI_TERMINATE_RETURN_VALUES.get(self.returncode)
             base = f"WMI terminate: ReturnValue {self.returncode}"
@@ -662,10 +666,14 @@ class _KillOutcome:
     (None when it died without a method taking it — already gone,
     or gone by the time the check ran), and every attempt with its
     observed reason. `tried` is the label list the journal's
-    refused_methods carries."""
+    refused_methods carries. `skipped` names a kill that was never
+    attempted on principle (2026-12-08 self-kill): 'self' when the
+    target IS the invoking process — the clear must not report it
+    killed, still, or bannered as a twin."""
     dead: bool
     method: str | None
     attempts: list[_KillAttempt]
+    skipped: str | None = None
 
     @property
     def tried(self) -> list[str]:
@@ -1007,6 +1015,42 @@ def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
                 "wmic fallback returned nothing usable")
 
 
+def _same_start_time(a, b) -> bool:
+    """Same process start, allowing WMI/CIM precision skew: CIM
+    /Date(ms)/ is millisecond-precise, wmic is microsecond-precise,
+    so the same process can differ by sub-second truncation across
+    enumerations when one source misses a row. A genuinely different
+    start (pid reuse) is minutes apart, never sub-second. A missing
+    start time (dateless row) is no contradiction."""
+    if a is None or b is None:
+        return True
+    return abs((a - b).total_seconds()) <= 1.0
+
+
+def _verify_row_identity(pid, run, expected=None) -> str:
+    """Pre-kill identity gate (2026-12-08 self-kill): a FRESH
+    enumeration must still show this pid as the SAME live run_mt5.py
+    row (cmdline + start time). Returns 'match', 'gone' (the pid is
+    dead, or reused by another process / a different run_mt5.py
+    start), or 'unknown' (the table is unreadable — identity
+    unverifiable). A kill fires only on 'match': a pid whose
+    identity cannot be proven is never killed blind."""
+    rows, err = _list_python_processes(run)
+    if not rows and err:
+        return "unknown"
+    for row in rows:
+        if row.pid != pid:
+            continue
+        if expected is None:
+            return "match"
+        if row.command_line and _ENGINE_SCRIPT not in row.command_line:
+            return "gone"  # pid reused by a non-run_mt5.py process
+        if not _same_start_time(expected.created, row.created):
+            return "gone"  # pid reused by a different run_mt5.py start
+        return "match"
+    return "gone"  # pid not in the table at all
+
+
 def _pid_still_present(pid, run, expected=None) -> bool:
     """True when the pid is in the CIM table OR the wmic table AND
     is still the process we tried to kill. A kill is only 'verified
@@ -1029,8 +1073,7 @@ def _pid_still_present(pid, run, expected=None) -> bool:
             return True
         if row.command_line and _ENGINE_SCRIPT not in row.command_line:
             continue  # pid reused by a non-run_mt5.py process
-        if (expected.created is not None and row.created is not None
-                and row.created != expected.created):
+        if not _same_start_time(expected.created, row.created):
             continue  # pid reused by a different run_mt5.py start
         return True
     return False
@@ -1061,6 +1104,39 @@ def _terminate_pid_escalated(pid, run, expected=None,
     A zero returncode is not proof of death, only the table is."""
     run = run or _default_proc_run
     privileged_kill = privileged_kill or _terminate_process_privileged
+    # Self-guard (2026-12-08 self-kill): the killer NEVER kills the
+    # invoking process, no matter what list it was handed. The
+    # caller's filter excludes own pid; this is the backstop — a
+    # kill command for our own pid must not run at all.
+    if int(pid) == os.getpid():
+        return _KillOutcome(
+            False, None,
+            [_KillAttempt("self-guard", None,
+                          "target is the invoking process — never "
+                          "killed", "", "", True)],
+            skipped="self")
+    # Identity gate (2026-12-08 ghost kill): the pid is killed only
+    # when a FRESH enumeration still shows the SAME live run_mt5.py
+    # row (cmdline + start time). A pid that died or was reused
+    # between the sweep enumeration and the kill is not a target —
+    # killing it would kill a ghost (or a stranger holding a reused
+    # pid). A table that cannot be read cannot verify identity, so
+    # the kill does not run — never kill blind.
+    gate = _verify_row_identity(pid, run, expected)
+    if gate == "gone":
+        return _KillOutcome(
+            True, None,
+            [_KillAttempt("identity-gate", None,
+                          "pid is no longer the enumerated "
+                          "run_mt5.py row (dead or reused) — "
+                          "not killed", "", "", False)])
+    if gate == "unknown":
+        return _KillOutcome(
+            False, None,
+            [_KillAttempt("identity-gate", None,
+                          "process table unreadable — identity "
+                          "unverifiable, not killing blind",
+                          "", "", True)])
     attempts: list[_KillAttempt] = []
     for label, template in _KILL_METHODS:
         rc, stdout, stderr, error = _run_kill_command(run, template, pid)
@@ -1104,6 +1180,8 @@ def _terminate_pids(pids, run, expected_rows=None,
     still: list[int] = []
     expected_rows = expected_rows or {}
     for pid in sorted(int(p) for p in pids):
+        if int(pid) == os.getpid():
+            continue  # self-guard (2026-12-08 self-kill)
         outcome = _terminate_pid_escalated(
             pid, run, expected_rows.get(pid), privileged_kill)
         if outcome.dead:
@@ -1447,22 +1525,27 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                    run, alert_fn, sleep_fn=None,
                    privileged_kill=None) -> None:
     """The supervisor-startup clear (2026-12-07 started-one
-    shape): terminate EVERY other run_mt5.py process — supervisor
-    or engine, any age — except this process (own pid only). The
-    started supervisor always wins: a start never yields, never
-    exits because another supervisor is running. Supervisors go
-    first (so one cannot respawn its engine mid-clear), then
-    engines, dateless/oldest first. The sweep re-enumerates after
-    every pass, so a row that appears late is caught too — and
-    the verify re-enumeration runs even when the first pass found
-    nothing. Bounded sweeps; a kill that refuses is LOUD (log +
-    journal + one alert) but never blocks the spawn — there is no
-    other duplicate mechanism anymore, so a survivor is named,
-    not chased. One supervisor_startup_clear record per sweep
-    that terminated something or found something still present,
-    and one alert per start when anything was terminated or is
-    still present. Never raises: an unreadable process table is
-    a log line, never a refusal to run. A table that lacks our
+    shape, 2026-12-08 self-kill shape): terminate STALE other
+    run_mt5.py processes — a supervisor row only when PROVEN older
+    than this start (cmdline + start time), an engine row when older
+    or when its parent is not a younger supervisor — except this
+    process (own pid only). The YOUNGER start always wins: a start
+    never yields, never exits because another supervisor is running,
+    and never clears a newer start — two concurrent starts killed
+    each other (2026-12-08 mutual kill) under the old "any age"
+    rule. A dateless supervisor row proves no age and is never a
+    target. Supervisors go first (so one cannot respawn its engine
+    mid-clear), then engines, dateless/oldest first. The sweep
+    re-enumerates after every pass, so a row that appears late is
+    caught too — and the verify re-enumeration runs even when the
+    first pass found nothing. Bounded sweeps; a kill that refuses
+    is LOUD (log + journal + one alert) but never blocks the spawn
+    — there is no other duplicate mechanism anymore, so a survivor
+    is named, not chased. One supervisor_startup_clear record per
+    sweep that terminated something or found something still
+    present, and one alert per start when anything was terminated
+    or is still present. Never raises: an unreadable process table
+    is a log line, never a refusal to run. A table that lacks our
     own row is partial by construction — it is re-enumerated
     until the row appears (bounded); if it never appears the
     check says so LOUD and still decides on the merged table
@@ -1477,7 +1560,11 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     the kill result for every method, and a pid no method kills is
     a LIVE TWIN, named with its session/user/parent and every
     method's observed reason — the kill method (or the refusal
-    list, attempts and reasons) is journaled per pid."""
+    list, attempts and reasons) is journaled per pid. Before any
+    kill command runs, the killer re-verifies the pid on a FRESH
+    enumeration (cmdline + start time) — a pid that died or was
+    reused since the sweep is not killed blind, and the invoking
+    process itself is never a target (self-guard)."""
     own_pid = os.getpid()
     rows, err, self_found = _enumerate_with_self(
         run, own_pid, sleep_fn=sleep_fn)
@@ -1506,11 +1593,67 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     last_outcomes: dict[int, _KillOutcome] = {}
     last_rows: dict[int, _ProcRow] = {}
     owners: dict[int, str] = {}
+    seen_skipped: set[int] = set()  # skip lines print once per start
+    skipped_reasons: dict[int, str] = {}
     current = rows
     for sweep in range(1, _MAX_STARTUP_SWEEPS + 1):
-        others = [r for r in current
-                  if (_is_engine_row(r) or _is_supervisor_row(r))
-                  and r.pid != own_pid]
+        # Age rule (2026-12-08 mutual kill): the clear removes STALE
+        # duplicates only. A supervisor row is a target ONLY when
+        # PROVEN older than this start — a younger start wins and is
+        # never cleared by the older one, or two concurrent starts
+        # kill each other and nothing runs. A dateless supervisor
+        # row proves no age and is never a target. An engine row is
+        # a target when older, or when its parent is not a younger
+        # supervisor in the table (an older supervisor's younger
+        # engine dies with it — no orphan trader; an unknown or dead
+        # parent is the old behaviour); a younger engine whose
+        # parent IS a younger supervisor is skipped — the winner's
+        # engine stays. Only supervisors run clears, so only they
+        # can mutual-kill; engines cannot kill this process.
+        def _is_older(row):
+            return (row.created is not None
+                    and (row.created, row.pid) < (own_created, own_pid))
+        field = [r for r in current
+                 if (_is_engine_row(r) or _is_supervisor_row(r))
+                 and r.pid != own_pid]
+        younger_sup_pids = {r.pid for r in field
+                            if _is_supervisor_row(r)
+                            and not _is_older(r)}
+        others = []
+        skipped: list[_ProcRow] = []
+        for row in field:
+            if _is_supervisor_row(row):
+                if _is_older(row):
+                    others.append(row)
+                    continue
+                skipped.append(row)
+                if row.created is None:
+                    skipped_reasons[row.pid] = (
+                        "start time unknown — age unprovable, "
+                        "not cleared")
+                else:
+                    skipped_reasons[row.pid] = (
+                        "a younger start — not cleared; the "
+                        "younger start wins")
+            elif (_is_older(row)
+                  or row.parent_pid not in younger_sup_pids):
+                others.append(row)
+            else:
+                skipped.append(row)
+                skipped_reasons[row.pid] = (
+                    "its supervisor is a younger start — not "
+                    "cleared; the younger start wins")
+        for row in skipped:
+            if row.pid in seen_skipped:
+                continue
+            seen_skipped.add(row.pid)
+            why = skipped_reasons[row.pid]
+            _append_supervisor_log(
+                journal_dir,
+                f"startup clear: skipped other "
+                f"{_fmt_proc_row(row)} — {why}")
+            print(f"MT5 supervisor: skipped other "
+                  f"{_fmt_proc_row(row)} — {why}", flush=True)
         if others:
             ordered = _sort_field_rows(others)
             sups = [r for r in ordered if _is_supervisor_row(r)]
@@ -1536,6 +1679,16 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                          "error": a.error,
                          "present_after": a.present_after}
                         for a in outcome.attempts]
+                    if outcome.skipped == "self":
+                        # Self-guard fired (the filter let own pid
+                        # through — a bug): never killed, never
+                        # still, never bannered as a twin.
+                        _append_supervisor_log(
+                            journal_dir,
+                            f"startup clear: skipped own pid "
+                            f"{row.pid} (self-guard) — never a "
+                            "target")
+                        continue
                     if outcome.dead:
                         killed.append(row.pid)
                         if outcome.method is not None:
@@ -1583,6 +1736,9 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                 "sweep": sweep,
                 "terminated": list(killed),
                 "still_present": list(still),
+                "skipped_not_older": {
+                    str(p): skipped_reasons[p]
+                    for p in sorted(skipped_reasons)},
                 "kill_methods": kill_methods,
                 "refused_methods": refused_methods,
                 "kill_attempts": kill_attempts,
@@ -1666,11 +1822,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     (test hook; None = unbounded in production).  Returns 0
     only on a deliberate stop, 130 on owner Ctrl+C, 1 on
     give-up or the attempts bound.  Startup never yields to
-    another supervisor: the startup clear terminates every other
-    run_mt5.py process first (owner directive 2026-12-07 — the
-    started supervisor always wins), so a restart converges
-    to one supervisor, named loudly.  ``proc_run`` is the
-    subprocess-shaped process-table runner (test hook; None =
+    another supervisor: the startup clear terminates stale other
+    run_mt5.py processes first (owner directive 2026-12-07 — the
+    younger start always wins; 2026-12-08 — a newer start is never
+    cleared by an older one, or two concurrent starts kill each
+    other), so a restart converges to one supervisor, named loudly.
+    ``proc_run`` is the subprocess-shaped process-table runner (test hook; None =
     the production enumerator).  Legacy --mt5-supervisor /
     --supervisor-token flags in the argv (an old autostart line)
     are stripped before the child spawns, so they never reach

@@ -37,6 +37,10 @@ from tests.test_gs_supervisor_field_clear import (
 )
 
 _SUP_6140 = "20261208090200.000000+000"  # 09:02 UTC — pid 6140's start
+_SELF_0904 = "20261208090400.000000+000"  # 09:04 UTC — the new start
+# (the real incident: the owner started the new supervisor two minutes
+# after 6140, so 6140 is an OLDER twin — the age rule, 2026-12-08
+# self-kill, only ever targets older rows).
 _ACCESS_DENIED = ("ERROR: The process with PID 6140 could not be "
                   "terminated.\nReason: Access is denied.")
 
@@ -140,8 +144,10 @@ class _ReasonRun:
 
 def _supervisor_6140_rows(**extra):
     """Own row + pid 6140 as the other supervisor (the live shape:
-    venv python, plain run_mt5.py, started 09:02 UTC)."""
-    return _rows_for_self(extra=[_row_6140(**extra)])
+    venv python, plain run_mt5.py, started 09:02 UTC). Self is the
+    09:04 start, so 6140 is an older twin (see _SELF_0904)."""
+    return _rows_for_self(extra=[_row_6140(**extra)],
+                          self_created=_SELF_0904)
 
 
 def _denied_behaviour():
@@ -161,18 +167,23 @@ def test_none_runner_kill_is_not_silently_dead(tmp_path):
     _startup_clear, proc_run never defaulted). Base: the TypeError is
     swallowed, the (unavailable-on-Linux) table reads empty, and the
     pid is reported DEAD vacuously — a false dead. Fixed: the runner
-    defaults, the real taskkill is attempted, its failure is recorded
-    as an error on the attempt (command did not run), and the pid is
-    NOT declared dead."""
+    defaults (the gate's enumeration uses it — the "Windows-only"
+    error proves the default ran, not a TypeError) and the pid is NOT
+    declared dead. UPDATED 2026-12-08 self-kill: the identity gate
+    now stands before the ladder, and on an unreadable table it
+    refuses — no kill method runs (never kill blind) — so the
+    "taskkill attempted" shape is superseded by the gate attempt
+    naming the unreadable table; the invariant that matters (never
+    silently dead) holds, and the ladder itself is pinned by the
+    fake-runner tests below, where the table IS readable."""
     mod = _load_run_mt5()
     outcome = mod._terminate_pid_escalated(6140, None)
     assert outcome.dead is False
-    assert outcome.attempts, "the kill was attempted, not skipped"
-    assert all(a.error for a in outcome.attempts)
-    assert all("taskkill" in a.error or "WMI" in a.error
-               or "No such file" in a.error
-               for a in outcome.attempts)
-    assert "taskkill /F" in outcome.tried
+    assert outcome.attempts, "the gate was consulted, not skipped"
+    assert outcome.tried == ["identity-gate"], (
+        "on an unreadable table the gate refuses before any kill "
+        "method runs")
+    assert "unreadable" in outcome.attempts[0].reason()
 
 
 def test_kill_command_that_raises_is_named_not_refused(tmp_path):
@@ -358,14 +369,16 @@ def test_verify_table_unreadable_keeps_last_sweep_still(tmp_path):
     sweep's still-list — the LIVE TWIN banner still names the pid.
     Base: a failed verify resets remaining to [] and the banner
     never fires. CIM-list call count, derived from the flow: 1
-    startup + 3 re-checks + 1 verify + 3 re-checks + 1 verify + 3
-    re-checks = 12 before the sweep-3 verify."""
+    startup + 1 gate + 3 re-checks + 1 verify + 1 gate + 3
+    re-checks + 1 verify + 1 gate + 3 re-checks = 15 before the
+    sweep-3 verify. The gate (2026-12-08 self-kill) adds exactly
+    one identity enumeration per kill attempt per sweep."""
     mod = _load_run_mt5()
     run = _ReasonRun(_supervisor_6140_rows(),
                      taskkill={6140: {"taskkill": (1, ""),
                                       "taskkill_tree": (1, "")}},
                      wmi={6140: (1, "")},
-                     enum_fail_after=12)
+                     enum_fail_after=15)
     spawn = _FakeSpawn([1])
     _supervise_with_run(mod, tmp_path, spawn, run, max_attempts=1)
     log = _supervisor_log(tmp_path)
