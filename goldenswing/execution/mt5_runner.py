@@ -6229,7 +6229,15 @@ class MT5Runner:
         # 2026-12-07): the manifest journals the LIVE fraction +
         # its evidence, not just the cap — what sizes the trades
         # is a journal fact, never an implication.
-        _dyn_f, _dyn_ev = self._dynamic_risk_fraction()
+        # BOUNDED (2026-12-08): the Kelly read streams the whole
+        # journal. On a box restarted dozens of times that file is
+        # large, and the read stalled startup at "journaling
+        # runtime manifest…" — the manifest is provenance, it must
+        # NEVER block the engine from starting. When the journal
+        # is large the manifest journals the cold-start fraction
+        # and says so; the real Kelly is still computed at order
+        # time, where it sizes trades.
+        _dyn_f, _dyn_ev = self._manifest_kelly_fraction()
         # Broker-reported leverage, straight from the terminal
         # (owner refinement 2026-12-07): the feed already returns
         # it (feed/mt5.py account_state), but no run ever READ or
@@ -15747,6 +15755,32 @@ class MT5Runner:
         fixed-lots mode (the A13 override is revoked, the field
         is gone)."""
         return str(self.cfg.sizing_mode or "risk")
+
+    def _manifest_kelly_fraction(self) -> tuple[float, dict]:
+        """Kelly fraction for the manifest ONLY — bounded, never
+        blocking startup (2026-12-08).
+
+        The full Kelly read streams the whole journal. When the
+        journal is large that read stalls the manifest and the
+        engine never starts. The manifest is provenance, not a
+        sizing decision: when the journal file is over 2MB the
+        manifest journals the cold-start fraction and says so
+        (evidence ``manifest_kelly`` = ``skipped_large_journal``).
+        The real Kelly is still computed at order time, where it
+        sizes trades.  Small journals read normally.
+        """
+        try:
+            _size = Path(self.cfg.journal_path).stat().st_size
+        except OSError:
+            _size = 0
+        if _size > 2 * 1024 * 1024:
+            _cold = min(0.01, float(self.cfg.risk_pct))
+            return _cold, {
+                "fraction": _cold,
+                "manifest_kelly": "skipped_large_journal",
+                "journal_bytes": _size,
+            }
+        return self._dynamic_risk_fraction()
 
     def _dynamic_risk_fraction(self) -> tuple[float, dict]:
         """The live risk fraction + its Kelly evidence — the ONE

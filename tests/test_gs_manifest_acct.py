@@ -79,3 +79,30 @@ def test_manifest_survives_feed_failure_without_acct(tmp_path):
     runner._run_id = "testmanifest"
     runner._journal_manifest()  # must not raise
     assert _manifest_record(tmp_path)["leverage"] is None
+
+
+def test_manifest_skips_kelly_when_journal_large(tmp_path):
+    """A large journal must not stall the manifest: the Kelly read
+    is skipped, the cold-start fraction is journaled, and the
+    manifest still completes (2026-12-08: the full journal read
+    stalled startup at 'journaling runtime manifest…')."""
+    import time
+    # A journal over the 2MB bound: many filler lines.
+    path = tmp_path / "mt5_journal.jsonl"
+    filler = json.dumps({"type": "note", "text": "x" * 200}) + "\n"
+    with path.open("w", encoding="utf-8") as fh:
+        for _ in range(12000):
+            fh.write(filler)
+    assert path.stat().st_size > 2 * 1024 * 1024
+    feed = _CountingFeed(leverage=2000)
+    runner = _runner(tmp_path, feed=feed, executor=FakeExecutor())
+    runner._run_id = "testmanifest"
+    t0 = time.perf_counter()
+    runner._journal_manifest({"leverage": 2000})
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0, (
+        f"manifest must not stall on a large journal (took {elapsed:.1f}s)")
+    rec = _manifest_record(tmp_path)
+    assert rec["doctrine"]["risk_fraction_dynamic"] == 0.01
+    assert rec["doctrine"]["kelly"]["manifest_kelly"] == (
+        "skipped_large_journal")
