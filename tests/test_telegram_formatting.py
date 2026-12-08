@@ -78,6 +78,9 @@ class _FakeControl:
     def health_line(self):
         return "health: tick 1s ago | latency n/a | slippage n/a"
 
+    def setup_line(self):
+        return "setup: none — not evaluated yet"
+
 
 def _mt5_ctx(journal, tmp_path, *, control=None, feed_ok=True):
     return CommandContext(
@@ -127,26 +130,33 @@ def test_fmt_progress_bar():
 def test_mt5_status_sections_in_order(tmp_path):
     text = _mt5_text(_journal(tmp_path), tmp_path, "/status")
     sections = ["📊 MT5 ENGINE STATUS", "📡 Feed", "⚙️ Engine",
-                "🌍 Macro Alignment", "💵 DXY", "❤️ Health",
-                "🔧 Config", "📈 Open Positions", "⏳ Pending Orders",
-                "📅 Today (UTC)", "🚫 why no trades",
-                "🎯 Per-Playbook Signals"]
+                "📈 Open Positions", "📅 Today (UTC)",
+                "🎯 Live Setup", "❤️ Health"]
     assert "➡️ Next:" not in text  # next actions are buttons now
     positions = [text.index(s) for s in sections]
     assert positions == sorted(positions), text
     assert "✅" in text and "`4,176.4`" in text
-    assert "🟢 engine: RUNNING" in text
+    assert "🟢 engine: **RUNNING**" in text
     # Runtime Truth item 4: /status reports the dynamic sizing
     # rule — there is no fixed_lots key anymore.  Owner ruling
     # 2026-10-24: the display renders the formula (coefficient k,
     # confidence C, scalars S, broker-min floor), never the old
     # "risk 0.01/trade" shorthand that presented k as a fixed
-    # per-trade risk rule.
-    assert "`sizing=`" in text and "dynamic k=0.01" in text
-    assert "C=1.0 pending" in text
+    # per-trade risk rule.  Config lives behind Details now, so the
+    # sizing line is checked there.
     assert "fixed_lots" not in text
     # The old "/playbooks" CTA text line is gone by design — the
     # next actions are buttons now (pinned in test_mt5_next_buttons).
+    # The rest lives behind Details, in order (this fake control
+    # only provides alignment, DXY, config and blocked stats).
+    details = _mt5_text(_journal(tmp_path), tmp_path, "/status details")
+    assert "`sizing=`" in details and "dynamic k=0.01" in details
+    assert "C=1.0 pending" in details
+    assert "fixed_lots" not in details
+    rest = ["🌍 Macro Alignment", "💵 DXY", "🔧 Config",
+            "🚫 why no trades", "🎯 Per-Playbook Signals"]
+    d_positions = [details.index(s) for s in rest]
+    assert d_positions == sorted(d_positions), details
 
 
 def test_mt5_status_stale_feed_and_paused(tmp_path):
@@ -154,11 +164,13 @@ def test_mt5_status_stale_feed_and_paused(tmp_path):
     text = _mt5_text(journal, tmp_path, "/status",
                      control=_FakeControl(paused=True), feed_ok=False)
     assert "STALE ⚠️" in text
-    assert "⏸️ engine: PAUSED" in text
+    assert "⏸️ engine: **PAUSED**" in text
 
 
 def test_mt5_status_blocked_legs_and_counts(tmp_path):
-    text = _mt5_text(_journal(tmp_path), tmp_path, "/status")
+    # Blocked legs live behind Details now — the hub no longer
+    # carries them.
+    text = _mt5_text(_journal(tmp_path), tmp_path, "/status details")
     assert "d1_bias" in text
     assert "judas_swing" in text
     assert "why no trades" in text  # lowercase contract, kept

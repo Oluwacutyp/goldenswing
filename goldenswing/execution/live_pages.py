@@ -31,9 +31,12 @@ _BUTTON_LABEL_LIMIT = 30       # section buttons stay tappable
 #: Hub picks per command (base name -> section-title substrings, in
 #: order): the key lines the owner reads first on the hub.  Commands
 #: without an entry get the first line of every section instead.
+#: /status shows the condensed hub only (owner order 2026-12-07):
+#: Feed, Engine, Open Positions, Today, Live Setup (why no trades),
+#: Health.  The Live Setup first line is the why-no-trades answer.
 HUB_PICKS = {
     "/status": ("Feed", "Engine", "Open Positions",
-                "Today (UTC)", "why no trades"),
+                "Today (UTC)", "Live Setup", "Health"),
 }
 
 
@@ -226,6 +229,13 @@ def build_live_pages(text: str, *, command: str,
                     if first:
                         picked.append(first)
                     break
+        if not picked:
+            # A pick set that matches nothing (e.g. "/status
+            # details" inheriting the /status picks) must not blank
+            # the hub — fall back to one key line per section.
+            picked = [ln for ln in
+                      (_first_line(sec.body) for sec in sections[1:])
+                      if ln]
     else:
         picked = [ln for ln in
                   (_first_line(sec.body) for sec in sections[1:])

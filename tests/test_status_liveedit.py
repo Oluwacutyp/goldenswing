@@ -83,17 +83,21 @@ def _hub_edit(runner, api):
 
 
 # ------------------------------------------------------------ the defect
-def test_status_renders_multi_part(tmp_path, monkeypatch):
-    """Characterization pin: the harness status already renders to 2
-    parts, and a long Market Read pushes it past 3 — the dump shape
-    is real even in tests (live it is 7–9 parts)."""
+def test_status_hub_renders_one_part_details_multi_part(
+        tmp_path, monkeypatch):
+    """Characterization pin: the condensed hub renders to 1 part —
+    the whole hub is one message, never a dump — and a long Market
+    Read cannot push it past 1, because detail-only content lives
+    in the Details view, which is the multi-part one."""
     runner, _, _ = _setup(tmp_path, monkeypatch)
     result = _mt5_status(runner._command_context(), [])
-    assert len(render_messages(result.text or "")) >= 2
+    assert len(render_messages(result.text or "")) == 1
     runner.market_read_line = lambda: "\n".join(
         f"mark-{k} " + "filler words here " * 12 for k in range(90))
     result = _mt5_status(runner._command_context(), [])
-    assert len(render_messages(result.text or "")) >= 3
+    assert len(render_messages(result.text or "")) == 1
+    details = _mt5_status(runner._command_context(), ["details"])
+    assert len(render_messages(details.text or "")) >= 3
 
 
 def test_refresh_edits_one_hub_message(tmp_path, monkeypatch):
@@ -105,16 +109,16 @@ def test_refresh_edits_one_hub_message(tmp_path, monkeypatch):
     assert sender.texts == []  # nothing dumped
     assert len(render_messages(edit["text"])) == 1
     assert "MT5 ENGINE STATUS" in edit["text"]
-    assert "engine: RUNNING" in edit["text"]
+    assert "engine:" in edit["text"]
+    assert "<b>RUNNING</b>" in edit["text"]  # state word bold now
     assert "today (UTC):" in edit["text"]
     assert "feed" in edit["text"].lower()
-    # Every section (minus the title) has a button, and the control
-    # rows survive: Refresh + the next-action buttons still ride.
-    result = _mt5_status(runner._command_context(), [])
-    headers = [ln for ln in result.text.split("\n") if _is_header(ln)]
-    pages = _page_callbacks(edit["reply_markup"])
-    assert len(pages) == len(headers) - 1
+    # The condensed hub fits one message, so it carries no section
+    # buttons — the sections are in the text.  The control rows
+    # survive, and the rest lives behind one Details button.
+    assert _page_callbacks(edit["reply_markup"]) == []
     datas = _datas(edit["reply_markup"])
+    assert "mt5:cmd:/status details" in datas
     assert "mt5:refresh" in datas
     assert "mt5:cmd:/trades" in datas
     assert "mt5:cmd:/playbooks" in datas
@@ -122,44 +126,59 @@ def test_refresh_edits_one_hub_message(tmp_path, monkeypatch):
 
 
 def test_section_back_refresh_flow(tmp_path, monkeypatch):
-    """Hub → section → Back → Refresh, all edits to the SAME
-    message, nothing dumped at any step."""
+    """Hub → Details → section → Back → Refresh, all edits to the
+    SAME message, nothing dumped at any step.  The hub itself fits
+    one message, so section navigation lives in the Details view
+    (the multi-part one)."""
     runner, sender, api = _setup(tmp_path, monkeypatch)
     hub = _hub_edit(runner, api)
-    feed_cb = next(cb for text, cb in _page_callbacks(
-        hub["reply_markup"]) if "Feed" in text)
-    runner._handle_callback_query(_callback(feed_cb), {})
+    details_cb = next(d for d in _datas(hub["reply_markup"])
+                      if d == "mt5:cmd:/status details")
+    runner._handle_callback_query(_callback(details_cb), {})
     assert sender.texts == []
     edits = _edits(api)
     assert len(edits) == 2
     assert edits[1]["message_id"] == 5
-    assert "📡 Feed" in edits[1]["text"]
-    assert len(render_messages(edits[1]["text"])) == 1
-    # The section page carries a way back to the hub.
-    hub_cb = next(d for d in _datas(edits[1]["reply_markup"])
-                  if d == "mt5:page:/status:0")
-    runner._handle_callback_query(_callback(hub_cb), {})
+    assert "MT5 STATUS DETAILS" in edits[1]["text"]
+    forecast_cb = next(cb for text, cb in _page_callbacks(
+        edits[1]["reply_markup"]) if "Forecast" in text)
+    runner._handle_callback_query(_callback(forecast_cb), {})
+    assert sender.texts == []
     edits = _edits(api)
     assert len(edits) == 3
     assert edits[2]["message_id"] == 5
-    assert "MT5 ENGINE STATUS" in edits[2]["text"]
-    assert _page_callbacks(edits[2]["reply_markup"])
-    # Refresh re-renders the hub in place.
-    runner._handle_callback_query(_callback("mt5:refresh"), {})
+    assert "🔮 Forecast" in edits[2]["text"]
+    assert len(render_messages(edits[2]["text"])) == 1
+    # The section page carries a way back to the Details hub.
+    hub_cb = next(d for d in _datas(edits[2]["reply_markup"])
+                  if d == "mt5:page:/status details:0")
+    runner._handle_callback_query(_callback(hub_cb), {})
     edits = _edits(api)
     assert len(edits) == 4
     assert edits[3]["message_id"] == 5
-    assert "MT5 ENGINE STATUS" in edits[3]["text"]
+    assert "MT5 STATUS DETAILS" in edits[3]["text"]
+    assert _page_callbacks(edits[3]["reply_markup"])
+    # Refresh re-renders the hub in place.
+    runner._handle_callback_query(_callback("mt5:refresh"), {})
+    edits = _edits(api)
+    assert len(edits) == 5
+    assert edits[4]["message_id"] == 5
+    assert "MT5 ENGINE STATUS" in edits[4]["text"]
     assert sender.texts == []
 
 
 def test_every_section_reachable_from_hub(tmp_path, monkeypatch):
-    """Every section button lands on its own section, same message."""
+    """Every Details section button lands on its own section, same
+    message.  (The hub's own 6 sections are in the hub text.)"""
     runner, sender, api = _setup(tmp_path, monkeypatch)
     hub = _hub_edit(runner, api)
-    result = _mt5_status(runner._command_context(), [])
+    details_cb = next(d for d in _datas(hub["reply_markup"])
+                      if d == "mt5:cmd:/status details")
+    runner._handle_callback_query(_callback(details_cb), {})
+    details = _edits(api)[1]
+    result = _mt5_status(runner._command_context(), ["details"])
     headers = [ln for ln in result.text.split("\n") if _is_header(ln)]
-    pages = _page_callbacks(hub["reply_markup"])
+    pages = _page_callbacks(details["reply_markup"])
     assert len(pages) == len(headers) - 1
     for (text, cb), header in zip(pages, headers[1:]):
         plain = text.removesuffix("…")
@@ -176,7 +195,8 @@ def test_every_section_reachable_from_hub(tmp_path, monkeypatch):
 
 def test_long_section_paginates_in_place(tmp_path, monkeypatch):
     """A section longer than one message paginates inside the SAME
-    message (Prev/Next), instead of dumping."""
+    message (Prev/Next), instead of dumping.  Market Read lives
+    behind Details now, so the walk starts there."""
     runner, sender, api = _setup(tmp_path, monkeypatch)
     blocks = []
     for mark in ("mark-a", "mark-b", "mark-c"):
@@ -184,22 +204,26 @@ def test_long_section_paginates_in_place(tmp_path, monkeypatch):
             f"{mark} " + "filler words here " * 12 for _ in range(30)))
     runner.market_read_line = lambda: "\n\n".join(blocks)
     hub = _hub_edit(runner, api)
+    details_cb = next(d for d in _datas(hub["reply_markup"])
+                      if d == "mt5:cmd:/status details")
+    runner._handle_callback_query(_callback(details_cb), {})
+    details = _edits(api)[1]
     read_cb = next(cb for text, cb in _page_callbacks(
-        hub["reply_markup"]) if "Market Read" in text)
+        details["reply_markup"]) if "Market Read" in text)
     runner._handle_callback_query(_callback(read_cb), {})
-    edits = _edits(api)
-    assert len(edits) == 2
-    assert edits[1]["message_id"] == 5
-    assert "mark-a" in edits[1]["text"]
-    assert len(render_messages(edits[1]["text"])) == 1
-    nav = _page_callbacks(edits[1]["reply_markup"])
-    nxt = next(cb for text, cb in nav if "Next" in text)
-    runner._handle_callback_query(_callback(nxt), {})
     edits = _edits(api)
     assert len(edits) == 3
     assert edits[2]["message_id"] == 5
-    assert "mark-b" in edits[2]["text"] or "mark-c" in edits[2]["text"]
+    assert "mark-a" in edits[2]["text"]
     assert len(render_messages(edits[2]["text"])) == 1
+    nav = _page_callbacks(edits[2]["reply_markup"])
+    nxt = next(cb for text, cb in nav if "Next" in text)
+    runner._handle_callback_query(_callback(nxt), {})
+    edits = _edits(api)
+    assert len(edits) == 4
+    assert edits[3]["message_id"] == 5
+    assert "mark-b" in edits[3]["text"] or "mark-c" in edits[3]["text"]
+    assert len(render_messages(edits[3]["text"])) == 1
     # Walk Next until the last block appears (bounded — the section
     # is ~20KB, so several pages; the count is the renderer's, not
     # the test's). Every step stays on the same message, one part,
@@ -233,7 +257,8 @@ def test_typed_status_sends_one_hub_message(tmp_path):
     assert len(sender.texts) == 1
     assert len(render_messages(sender.texts[0])) == 1
     assert "MT5 ENGINE STATUS" in sender.texts[0]
-    assert _page_callbacks(sender.markups[-1])
+    # One-part hub: no section buttons; the rest rides behind Details.
+    assert "mt5:cmd:/status details" in _datas(sender.markups[-1])
 
 
 def test_typed_status_alias_sends_one_hub_message(tmp_path):
@@ -245,25 +270,30 @@ def test_typed_status_alias_sends_one_hub_message(tmp_path):
     assert len(sender.texts) == 1
     assert len(render_messages(sender.texts[0])) == 1
     assert "MT5 ENGINE STATUS" in sender.texts[0]
-    assert _page_callbacks(sender.markups[-1])
+    assert "mt5:cmd:/status details" in _datas(sender.markups[-1])
 
 
 def test_page_tap_rerenders_without_stored_state(tmp_path, monkeypatch):
     """A section tap works on a FRESH runner (no in-memory page
-    store): taps re-render the command, so they survive restarts."""
+    store): taps re-render the command, so they survive restarts.
+    Section taps live in the Details view now."""
     runner, _, api = _setup(tmp_path, monkeypatch)
     hub = _hub_edit(runner, api)
-    feed_cb = next(cb for text, cb in _page_callbacks(
-        hub["reply_markup"]) if "Feed" in text)
+    details_cb = next(d for d in _datas(hub["reply_markup"])
+                      if d == "mt5:cmd:/status details")
+    runner._handle_callback_query(_callback(details_cb), {})
+    details = _edits(api)[1]
+    forecast_cb = next(cb for text, cb in _page_callbacks(
+        details["reply_markup"]) if "Forecast" in text)
     runner2 = _runner(tmp_path)
     runner2.senders = [FakeSender()]
     api2 = FakeApi([])
     runner2._tg_api = api2
-    runner2._handle_callback_query(_callback(feed_cb), {})
+    runner2._handle_callback_query(_callback(forecast_cb), {})
     edits = _edits(api2)
     assert len(edits) == 1
     assert edits[0]["message_id"] == 5
-    assert "📡 Feed" in edits[0]["text"]
+    assert "🔮 Forecast" in edits[0]["text"]
     assert runner2.senders[0].texts == []
 
 
@@ -279,7 +309,8 @@ def test_unknown_and_out_of_range_page(tmp_path, monkeypatch):
     assert len(edits) == 1
     assert edits[0]["message_id"] == 5
     assert "MT5 ENGINE STATUS" in edits[0]["text"]
-    assert _page_callbacks(edits[0]["reply_markup"])
+    # The one-part hub carries no section buttons to clamp to.
+    assert _page_callbacks(edits[0]["reply_markup"]) == []
     assert sender.texts == []
 
 

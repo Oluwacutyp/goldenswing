@@ -22,12 +22,28 @@ from goldenswing.execution.learning import TradeJournal
 from goldenswing.execution.risk import RiskConfig, RiskGuards
 
 
+def default_state_path(repo: Path | None = None) -> Path:
+    """The risk state the live engine guards read.
+
+    The engine's RiskGuards load ``data/mt5_risk_state.json``
+    (mt5_runner.py), not ``data/risk_state.json`` — the old
+    default here silently reset a file the engine never reads,
+    printing "halted: False / nothing to reset" while the engine
+    stayed halted.  This is the single source for the default;
+    ``--state`` still overrides it.
+    """
+    root = repo or Path(__file__).resolve().parents[1]
+    return root / "data" / "mt5_risk_state.json"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--reason", required=True,
                     help="why the halt is being cleared (journaled)")
     ap.add_argument("--state", default=None,
-                    help="risk_state.json path (default: data/risk_state.json)")
+                    help="risk state JSON path (default: "
+                         "data/mt5_risk_state.json — the file the "
+                         "live engine's guards read)")
     ap.add_argument("--journal", default=None,
                     help="trade journal path (default: data/trade_journal.jsonl)")
     ap.add_argument("--kill-switch", action="store_true",
@@ -37,7 +53,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     repo = Path(__file__).resolve().parents[1]
-    state_path = Path(args.state) if args.state else repo / "data" / "risk_state.json"
+    state_path = (Path(args.state) if args.state
+                  else default_state_path(repo))
     guards = RiskGuards(state_path, RiskConfig())
     st = guards.state
     print(f"halted: {st.get('halted')}")

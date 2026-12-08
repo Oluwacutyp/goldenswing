@@ -125,7 +125,7 @@ def test_status_makes_no_full_journal_load(tmp_path, monkeypatch):
     router = mt5_router(OWNER)
     result, _ = router.dispatch(_update("/status"), _ctx(j, tmp_path))
     assert calls["n"] == 0
-    assert "today (UTC): 1 closed" in result.text
+    assert "today (UTC): **1** closed" in result.text
 
 
 def test_trade_section_bounded_memory_on_big_journal(tmp_path):
@@ -232,7 +232,7 @@ def test_status_trade_section_small_journal(tmp_path):
     router = mt5_router(OWNER)
     result, _ = router.dispatch(_update("/status"), _ctx(j, tmp_path))
     t = result.text
-    assert "today (UTC): 1 closed, 🟢 +1.50R (🟢 +150.00)" in t
+    assert "today (UTC): **1** closed, **🟢 +1.50R** (**🟢 +150.00**)" in t
     assert "last signal: sweep_reversal" in t
     assert "#3 sweep_reversal LONG" in t
 

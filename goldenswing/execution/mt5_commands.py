@@ -522,42 +522,149 @@ def _mt5_help(ctx: CommandContext, args: list[str]) -> CommandResult:
                          reply_markup=fmt_next_keyboard("/status", "/playbooks", "/health"))
 
 
+def _bold_setup_verdict(text: str) -> str:
+    """Bold the setup verdict word on the first line — the status
+    screen's own format.  The runner's setup_line contract stays
+    plain (its tests read "ARMED SHORT" as a substring), so the
+    bolding happens here, at display time, not in the runner."""
+    first, sep, rest = text.partition("\n")
+    first = first.replace("setup: ARMED", "setup: **ARMED**", 1)
+    first = first.replace("setup: none", "setup: **none**", 1)
+    return first + (sep + rest if sep else "")
+
+
 @mt5_command("/status", "MT5 engine health: positions+layers, pendings, blocked-leg stats, today's P&L")
 def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
+    # Condensed hub by default (owner order 2026-12-07): the six
+    # sections the owner reads — Feed, Engine, Open Positions,
+    # Today, Live Setup, Health.  `/status details` builds the
+    # rest behind one Details view.  The hub build never calls a
+    # detail-only runner method, so a tap never pays for sections
+    # it does not show; section taps reuse the built pages (see
+    # the runner's live-page cache) instead of re-running this.
+    details = bool(args) and str(args[0]).lower() == "details"
     fs = ctx.feed_status or {}
     ctrl = _control(ctx)
     cfg = ctrl.get_live_config() if ctrl is not None else None
 
     _glyph, _word = _screen_state(ctx)
-    lines = [fmt_section("📊", "MT5 ENGINE STATUS")
-             + f" — {_glyph} {_word}", ""]
-    # Feed — reconciled with the Health section below from ONE
-    # source (Runtime Truth item 1): the runner's feed_truth()
-    # carries market state + tick state, so this line can no
-    # longer claim a bare OK while Health reports a stale-tick
-    # breach on a closed market.  Guarded — old runners lack it.
-    lines.append(fmt_section("📡", "Feed"))
-    _truth = _feed_truth(ctx)
-    lines.append(fmt_feed_line(
-        fs, ctx.last_bar_time, ctx.last_price,
-        market_open=_truth.get("market_open"),
-        tick_state=_truth.get("tick_state"),
-        tick_age_s=_truth.get("tick_age_s")))
-    if ctrl is not None:
-        # Per-TF last closed bars (guarded — old runners lack it).
-        # The old /status showed only the H1 last bar, which read
-        # as "feed is H1-only": the stack carries all six TFs.
-        stack_line = getattr(ctrl, "stack_line", None)
-        if callable(stack_line):
-            lines.append(stack_line())
-        # Per-TF freshness (guarded — old runners lack it): age of
-        # each TF's last closed bar vs the engine clock, judged
-        # against the XAUUSD calendar. "Feed OK" (terminal
-        # connected) must never again stand in for fresh data.
-        freshness_line = getattr(ctrl, "freshness_line", None)
-        if callable(freshness_line):
-            lines.append(freshness_line())
-    lines.append("")
+    if details:
+        lines = [fmt_section("📑", "MT5 STATUS DETAILS")
+                 + f" — {_glyph} {_word}", ""]
+    else:
+        lines = [fmt_section("📊", "MT5 ENGINE STATUS")
+                 + f" — {_glyph} {_word}", ""]
+    if not details:
+        # Feed — reconciled with the Health section below from ONE
+        # source (Runtime Truth item 1): the runner's feed_truth()
+        # carries market state + tick state, so this line can no
+        # longer claim a bare OK while Health reports a stale-tick
+        # breach on a closed market.  Guarded — old runners lack it.
+        lines.append(fmt_section("📡", "Feed"))
+        _truth = _feed_truth(ctx)
+        lines.append(fmt_feed_line(
+            fs, ctx.last_bar_time, ctx.last_price,
+            market_open=_truth.get("market_open"),
+            tick_state=_truth.get("tick_state"),
+            tick_age_s=_truth.get("tick_age_s")))
+        if ctrl is not None:
+            # Per-TF last closed bars (guarded — old runners lack it).
+            # The old /status showed only the H1 last bar, which read
+            # as "feed is H1-only": the stack carries all six TFs.
+            stack_line = getattr(ctrl, "stack_line", None)
+            if callable(stack_line):
+                lines.append(stack_line())
+            # Per-TF freshness (guarded — old runners lack it): age of
+            # each TF's last closed bar vs the engine clock, judged
+            # against the XAUUSD calendar. "Feed OK" (terminal
+            # connected) must never again stand in for fresh data.
+            freshness_line = getattr(ctrl, "freshness_line", None)
+            if callable(freshness_line):
+                lines.append(freshness_line())
+        lines.append("")
+        # Engine state — the state word carries weight.
+        lines.append(fmt_section("⚙️", "Engine"))
+        if cfg is not None and cfg.get("paused"):
+            lines.append("⏸️ engine: **PAUSED** — new signals blocked, "
+                         "tick management (breakeven / trail / partial) "
+                         "continues")
+        else:
+            lines.append("🟢 engine: **RUNNING**")
+        lines.append("")
+        # One streaming journal pass for the whole trade section:
+        # today's closed trades + open positions. The old code loaded
+        # the entire journal three times here (positions, trades,
+        # opens) and died with a bare MemoryError on the 2GB box once
+        # the journal grew; the scan keeps one record at a time.
+        today = _today_utc()
+        todays, opens, scan_note = _status_trade_scan(ctx, today)
+        # Live positions from the terminal (MT5 = source of truth) win
+        # over journal opens: they include restart-adopted positions that
+        # have no signal record.  Journal opens are the fallback.
+        # Pending orders ride in this section now (no separate
+        # header — a second header would split the section):
+        # resting orders are what "open positions" means until one
+        # fills.
+        lines.append(fmt_section("📈", "Open Positions"))
+        note_shown = False
+        if scan_note is not None and not getattr(ctx, "live_positions", None):
+            lines.append(scan_note)
+            note_shown = True
+        else:
+            lines += _position_lines(ctx, opens=opens)
+        lines.append("")
+        lines += _pending_lines(ctx)
+        lines.append("")
+        lines.append(fmt_section("📅", "Today (UTC)"))
+        if scan_note is not None:
+            if not note_shown:
+                lines.append(scan_note)
+            lines.append("today (UTC): unknown — trade journal unreadable")
+        else:
+            day_r = sum(t["r_net"] for t in todays)
+            day_pnl = sum(t["pnl_money"] for t in todays)
+            lines.append(f"today (UTC): **{len(todays)}** closed, "
+                         f"**{fmt_r(day_r)}** (**{fmt_pnl(day_pnl)}**)")
+            if opens:
+                last_open = max(opens, key=lambda r: r.get("ts") or "")
+                lines.append(f"last signal: {last_open.get('playbook', '?')} "
+                             f"{last_open.get('ts', '?')}")
+            else:
+                lines.append("last signal: none journaled yet")
+        lines.append("")
+        # Live setup: armed / not-armed + why.  Guarded — old runners
+        # lack it.  This is the answer to "why no trades" when no
+        # playbook has been reached yet (blocked legs stay empty
+        # until a trigger fires, so they cannot answer it alone).
+        # Its first line is the hub's why-no-trades line.
+        if ctrl is not None:
+            setup_line = getattr(ctrl, "setup_line", None)
+            if callable(setup_line):
+                lines.append(fmt_section("🎯", "Live Setup"))
+                lines.append(_bold_setup_verdict(setup_line()))
+                lines.append("")
+        # Execution health: tick freshness / order latency /
+        # slippage.  Guarded — old runners lack it.
+        if ctrl is not None:
+            health = getattr(ctrl, "health_line", None)
+            if callable(health):
+                lines.append(fmt_section("❤️", "Health"))
+                lines.append(health())
+                lines.append("")
+        # The status screen IS the hub: it never carries a Back row
+        # to itself (back=False) — a « Back to Status » button on
+        # the status page is a button to the page you're already on.
+        # Details rides as one button instead: the rest of the
+        # screen is one tap away.
+        markup = mt5_control_with_next(
+            "/playbooks", "/health", "/trades", back=False)
+        markup["inline_keyboard"].append(
+            [{"text": "📑 Details",
+              "callback_data": "mt5:cmd:/status details"}])
+        return CommandResult(text="\n".join(lines), reply_markup=markup)
+    # -- Details view: everything the hub condensed away.  Built
+    # only when asked for (`/status details`), so the hub never
+    # pays for it.
     # Command-poll + live-evaluation heartbeat (lane-gs-pollfix).
     # Guarded — old runners lack them.  This is the answer to
     # "are my commands reaching the engine" and "why no signals"
@@ -574,16 +681,6 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
         if callable(eval_line):
             lines.append(fmt_section("💓", "Live Evaluation"))
             lines.append(eval_line())
-            lines.append("")
-    # Live setup: armed / not-armed + why.  Guarded — old runners
-    # lack it.  This is the answer to "why no trades" when no
-    # playbook has been reached yet (blocked legs stay empty
-    # until a trigger fires, so they cannot answer it alone).
-    if ctrl is not None:
-        setup_line = getattr(ctrl, "setup_line", None)
-        if callable(setup_line):
-            lines.append(fmt_section("🎯", "Live Setup"))
-            lines.append(setup_line())
             lines.append("")
     # Edge boundary (sweep vs breakout) + persisted hysteresis
     # clock + regime pause + pending-audit summary.  Guarded —
@@ -635,14 +732,6 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             lines.append(fmt_section("🗺️", "Market Situation"))
             lines.append(situation())
             lines.append("")
-    # Engine state
-    lines.append(fmt_section("⚙️", "Engine"))
-    if cfg is not None and cfg.get("paused"):
-        lines.append("⏸️ engine: PAUSED — new signals blocked, tick "
-                     "management (breakeven / trail / partial) continues")
-    else:
-        lines.append("🟢 engine: RUNNING")
-    lines.append("")
     if ctrl is not None:
         # MacroTrend alignment (D1/W1/MN1): sizing + Golden Swing
         # confirmation state.  Guarded — old runners lack it.
@@ -657,13 +746,6 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
         if callable(dxy):
             lines.append(fmt_section("💵", "DXY"))
             lines.append(dxy())
-            lines.append("")
-        # Execution health: tick freshness / order latency /
-        # slippage.  Guarded — old runners lack it.
-        health = getattr(ctrl, "health_line", None)
-        if callable(health):
-            lines.append(fmt_section("❤️", "Health"))
-            lines.append(health())
             lines.append("")
     # Forecast subsystem (owner rulings §3): real runtime values from
     # the runner's forecast_line — readiness, version, training time,
@@ -714,7 +796,8 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
     # and per situation cell — from the runner's
     # book_grading_line.  Guarded — old runners lack it.
     if ctrl is not None:
-        book_grading = getattr(ctrl, "book_grading_line",
+        book_grading = getattr(ctrl,
+                               "book_grading_line",
                                None)
         if callable(book_grading):
             lines.append(fmt_section("📜", "Book Grading"))
@@ -744,48 +827,9 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             f"{fmt_code('on' if cfg.get('manipulation_filter') else 'off')} "
             f"`pending_expiry=`{fmt_code(cfg.get('pending_expiry_bars'))} bars")
         lines.append("")
-    # One streaming journal pass for the whole trade section:
-    # today's closed trades + open positions. The old code loaded
-    # the entire journal three times here (positions, trades,
-    # opens) and died with a bare MemoryError on the 2GB box once
-    # the journal grew; the scan keeps one record at a time.
-    today = _today_utc()
-    todays, opens, scan_note = _status_trade_scan(ctx, today)
-    # Live positions from the terminal (MT5 = source of truth) win
-    # over journal opens: they include restart-adopted positions that
-    # have no signal record.  Journal opens are the fallback.
-    lines.append(fmt_section("📈", "Open Positions"))
-    note_shown = False
-    if scan_note is not None and not getattr(ctx, "live_positions", None):
-        lines.append(scan_note)
-        note_shown = True
-    else:
-        lines += _position_lines(ctx, opens=opens)
-    lines.append("")
-    lines.append(fmt_section("⏳", "Pending Orders"))
-    lines += _pending_lines(ctx)
-
-    lines += ["", fmt_section("📅", "Today (UTC)")]
-    if scan_note is not None:
-        if not note_shown:
-            lines.append(scan_note)
-        lines.append("today (UTC): unknown — trade journal unreadable")
-    else:
-        day_r = sum(t["r_net"] for t in todays)
-        day_pnl = sum(t["pnl_money"] for t in todays)
-        lines.append(f"today (UTC): {len(todays)} closed, "
-                     f"{fmt_r(day_r)} ({fmt_pnl(day_pnl)})")
-        if opens:
-            last_open = max(opens, key=lambda r: r.get("ts") or "")
-            lines.append(f"last signal: {last_open.get('playbook', '?')} "
-                         f"{last_open.get('ts', '?')}")
-        else:
-            lines.append("last signal: none journaled yet")
-
     # Why no trades: blocked-leg stats + per-playbook signal counts.
     if ctrl is not None:
         stats = ctrl.blocked_stats()
-        lines.append("")
         lines.append(fmt_section("🚫", "why no trades — blocked legs:"))
         legs = stats.get("legs") or {}
         if not legs and not stats.get("manipulation_blocked"):
@@ -840,13 +884,12 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             lines.append("")
             lines.append(fmt_section("🧭", "Decision Funnel"))
             lines.append(funnel())
-    # The status screen IS the hub: it never carries a Back row
-    # to itself (back=False) — a « Back to Status » button on
-    # the status page is a button to the page you're already on.
-    return CommandResult(text="\n".join(lines),
-                         reply_markup=mt5_control_with_next(
-                             "/playbooks", "/health", "/trades",
-                             back=False))
+    markup = mt5_control_with_next(
+        "/playbooks", "/health", "/trades", back=False)
+    markup["inline_keyboard"].append(
+        [{"text": "« Back to Status",
+          "callback_data": "mt5:cmd:/status"}])
+    return CommandResult(text="\n".join(lines), reply_markup=markup)
 
 
 @mt5_command("/marketread", "standing market read: trend + key zones + scenarios (same read as the /status section, on its own)")

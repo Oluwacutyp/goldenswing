@@ -1462,6 +1462,15 @@ def _code_version() -> str:
 _PROCESS_HEARTBEAT_INTERVAL_S = 5.0
 _PROCESS_HEARTBEAT_STALE_S = 30.0
 
+#: Live-page cache window (owner order 2026-12-07): a section tap
+#: reuses the pages built for the last fresh render of the same
+#: command instead of re-running the whole command handler on the
+#: poller thread.  30s bounds staleness (the poll interval); a
+#: typed command, Refresh, or a mutating confirm rebuilds.  The
+#: cache is in-memory on the runner — a tap works after a restart
+#: by missing the cache and rebuilding, exactly as before.
+_LIVE_PAGE_CACHE_TTL_S = 30.0
+
 
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
@@ -18579,18 +18588,25 @@ class MT5Runner:
         action, arg = staged["action"], staged.get("arg")
         try:
             if action == "pause":
-                return True, self.pause_engine()
-            if action == "resume":
-                return True, self.resume_engine()
-            if action == "trim":
-                return True, self.trim_top_layer()
-            if action == "cancel_pending":
-                return True, self.cancel_all_pending()
-            if action == "set":
-                return self.set_live_config(arg or {})
-            return False, f"unknown staged action {action!r} — not acted"
+                ok, text = True, self.pause_engine()
+            elif action == "resume":
+                ok, text = True, self.resume_engine()
+            elif action == "trim":
+                ok, text = True, self.trim_top_layer()
+            elif action == "cancel_pending":
+                ok, text = True, self.cancel_all_pending()
+            elif action == "set":
+                ok, text = self.set_live_config(arg or {})
+            else:
+                return False, f"unknown staged action {action!r} — not acted"
         except Exception as exc:
             return False, (f"{action} FAILED: {type(exc).__name__}: {exc}")
+        if ok:
+            # A mutating action changed the state the cached live
+            # pages show — the next tap rebuilds instead of
+            # serving the pre-action render.
+            self._invalidate_live_pages()
+        return ok, text
 
     def cancel_confirm(self, token: str) -> str:
         staged = self._confirm_tokens.pop(token, None)
@@ -24814,6 +24830,57 @@ class MT5Runner:
         })
         return out
 
+    # ------------------------------------------------- live-page cache
+    def _store_live_pages(self, command: str, pages) -> None:
+        """Remember built live pages for one command, so a section
+        tap within the window edits the cached page instead of
+        re-running the handler.  Never raises; a store failure
+        just means the next tap rebuilds."""
+        try:
+            cache = getattr(self, "_live_page_cache", None)
+            if cache is None:
+                cache = self._live_page_cache = {}
+            cache[command] = (time.monotonic(), list(pages))
+        except Exception:  # noqa: BLE001 - cache never breaks commands
+            _log.debug("live-page cache store failed", exc_info=True)
+
+    def _cached_live_pages(self, command: str):
+        """Fresh cached pages for a command, or None (miss/stale)."""
+        try:
+            cache = getattr(self, "_live_page_cache", None)
+            if not cache:
+                return None
+            entry = cache.get(command)
+            if entry is None:
+                return None
+            built_at, pages = entry
+            if time.monotonic() - built_at >= _LIVE_PAGE_CACHE_TTL_S:
+                return None
+            return pages
+        except Exception:  # noqa: BLE001 - cache never breaks commands
+            _log.debug("live-page cache read failed", exc_info=True)
+            return None
+
+    def _invalidate_live_pages(self) -> None:
+        """Drop cached pages (after a mutating action: the next tap
+        must show the new state, not the pre-action render)."""
+        try:
+            cache = getattr(self, "_live_page_cache", None)
+            if cache:
+                cache.clear()
+        except Exception:  # noqa: BLE001 - cache never breaks commands
+            _log.debug("live-page cache clear failed", exc_info=True)
+
+    def _edit_live_page(self, chat_id, message_id, page) -> None:
+        """Edit a message to one already-built live page."""
+        payload = {
+            "chat_id": chat_id, "message_id": message_id,
+            "text": page.html, "parse_mode": "HTML",
+        }
+        if page.reply_markup:
+            payload["reply_markup"] = json.dumps(page.reply_markup)
+        self._tg_api("editMessageText", payload)
+
     def _edit_command_result(self, chat_id, message_id, result,
                              command=None, page=0,
                              fallback_markup=None) -> str | None:
@@ -24862,19 +24929,13 @@ class MT5Runner:
                     f"mt5: live pages failed: {exc}")
                 pages = None
             if pages:
+                self._store_live_pages(command, pages)
                 # A page past the end (stale tap after the content
                 # shifted) lands on the hub, never on an arbitrary
                 # last section.
                 page = page if 0 <= page < len(pages) else 0
                 view = pages[page]
-                payload = {
-                    "chat_id": chat_id, "message_id": message_id,
-                    "text": view.html, "parse_mode": "HTML",
-                }
-                if view.reply_markup:
-                    payload["reply_markup"] = json.dumps(
-                        view.reply_markup)
-                self._tg_api("editMessageText", payload)
+                self._edit_live_page(chat_id, message_id, view)
                 return view.title
         if markup is not getattr(result, "reply_markup", None):
             try:
@@ -24979,6 +25040,7 @@ class MT5Runner:
                         f"mt5: live pages failed: {exc}")
                     pages = None
                 if pages:
+                    self._store_live_pages(command, pages)
                     return self._send_live_page(sender, pages[0])
         if hasattr(sender, "send_text"):
             try:
@@ -25936,12 +25998,15 @@ class MT5Runner:
                 _answer(parts[0].replace("_", " "))
                 return
             if action == "page":
-                # Live-page tap (mt5:page:<command>:<n>): re-render
-                # the named command fresh and edit the requested
-                # page in place.  No page state is kept — a tap
-                # works after a restart and always shows fresh
-                # data.  An unknown command answers honestly with
-                # no edit; a page past the end clamps to the hub.
+                # Live-page tap (mt5:page:<command>:<n>).  Cache
+                # first: a tap within the window edits the cached
+                # pages — the handler (and its runner calls) never
+                # runs, so the poller thread never blocks behind a
+                # status render.  A miss rebuilds exactly as
+                # before, so a tap works after a restart and always
+                # shows fresh data then.  An unknown command
+                # answers honestly with no edit; a page past the
+                # end clamps to the hub.
                 cmd_text, _, page_s = (arg or "").rpartition(":")
                 try:
                     page = int(page_s)
@@ -25954,6 +26019,14 @@ class MT5Runner:
                 parts = cmd_text[1:].split()
                 if not parts:
                     _answer("unknown button")
+                    return
+                pages = self._cached_live_pages(cmd_text)
+                if pages:
+                    page = page if 0 <= page < len(pages) else 0
+                    view = pages[page]
+                    if message_id is not None:
+                        self._edit_live_page(chat_id, message_id, view)
+                    _answer(view.title or "refreshed")
                     return
                 from .mt5_commands import MT5_COMMANDS as _MT5_REG
                 entry = _MT5_REG.get("/" + parts[0])

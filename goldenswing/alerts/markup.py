@@ -68,6 +68,7 @@ _DETAIL_LINES = (
 )
 
 _CODE_RE = re.compile(r"`([^`\n]+)`")
+_BOLD_RE = re.compile(r"\*\*([^*`\n]+)\*\*")
 
 
 def escape_html(text: str) -> str:
@@ -143,7 +144,14 @@ def _detail_child_flags(lines: list[str]) -> list[bool]:
 
 
 def _render_line(line: str, *, header: bool) -> str:
-    out = _CODE_RE.sub(r"<code>\1</code>", escape_html(line))
+    """One plain line -> HTML: ``**bold**`` spans become ``<b>``,
+    backtick spans become ``<code>``, headers wrap the whole line
+    in ``<b>``.  Bold runs first so the markers are consumed before
+    code spans; a bold span never contains a backtick (excluded by
+    the pattern), and neither marker survives into the output as
+    literal text."""
+    out = _BOLD_RE.sub(r"<b>\1</b>", escape_html(line))
+    out = _CODE_RE.sub(r"<code>\1</code>", out)
     if header:
         out = f"<b>{out}</b>"
     return out

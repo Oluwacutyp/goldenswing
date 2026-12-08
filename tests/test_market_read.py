@@ -183,6 +183,8 @@ def _update(text, chat_id=OWNER, update_id=1):
 
 
 def test_status_wiring_shows_market_read(tmp_path):
+    # Market Read lives behind Details now — the hub no longer
+    # carries it.
     ctx = CommandContext(journal=None, journal_path=None,
                          reports_dir=tmp_path / "reports")
     ctx.mt5_control = SimpleNamespace(
@@ -190,7 +192,7 @@ def test_status_wiring_shows_market_read(tmp_path):
         get_live_config=lambda: None,
         blocked_stats=lambda: {"legs": {}, "last": None})
     router = mt5_router(OWNER)
-    res, _ = router.dispatch(_update("/status"), ctx)
+    res, _ = router.dispatch(_update("/status details"), ctx)
     assert "Market Read" in res.text
     assert "trend: bearish — test read" in res.text
 

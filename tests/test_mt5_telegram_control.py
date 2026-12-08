@@ -402,15 +402,23 @@ def test_counter_bias_signal_scored_by_floor_counted_in_status(tmp_path):
     # macro aligned 0.5 (D1 -1 against the long, H4 +1 with it).
     assert breakdown["macro"]["subs"]["aligned"] == 0.5
     ctx = CommandContext(journal=runner.journal, mt5_control=runner)
-    res, _ = mt5_router(OWNER).dispatch(_update("/status"), ctx)
+    # The blocked-legs section lives behind Details now — the hub
+    # no longer carries it.
+    res, _ = mt5_router(OWNER).dispatch(_update("/status details"), ctx)
     assert "why no trades" in res.text
     assert "min_score" in res.text         # the floor leg, counted
     assert "judas_swing" in res.text       # last-blocked names it
     assert "d1_bias" not in res.text       # no hierarchy leg exists
     # The status screen IS the hub: no self-Back row (owner
-    # complaint 2026-10-26 — the old pin carried the bug).
-    assert res.reply_markup == mt5_control_with_next(
+    # complaint 2026-10-26 — the old pin carried the bug).  The
+    # first next action is Details now, as its own row.
+    res, _ = mt5_router(OWNER).dispatch(_update("/status"), ctx)
+    expected = mt5_control_with_next(
         "/playbooks", "/health", "/trades", back=False)
+    expected["inline_keyboard"].append(
+        [{"text": "📑 Details",
+          "callback_data": "mt5:cmd:/status details"}])
+    assert res.reply_markup == expected
 
 
 def test_pause_blocks_orders_and_counts_paused_leg(tmp_path):
@@ -624,10 +632,10 @@ def test_cancel_pending_button_cancels_only_on_confirm(tmp_path):
 
 def test_refresh_button_delivers_fresh_status(tmp_path):
     # Live edit (owner order 2026-12-04 — no more 7–9-message dumps):
-    # the full status renders to several Telegram messages, so
-    # refresh edits the tapped message in place with the live-page
-    # hub (compact summary + one button per section) instead of
-    # dumping fresh split messages through the send path.
+    # refresh edits the tapped message in place with the condensed
+    # hub (one message, six sections) instead of dumping fresh
+    # split messages through the send path.  Section-page buttons
+    # live in the Details view now — the hub fits one message.
     runner = _runner(tmp_path)
     runner.senders = [FakeSender()]
     api = FakeApi([_callback("mt5:refresh")])
@@ -638,7 +646,7 @@ def test_refresh_button_delivers_fresh_status(tmp_path):
     assert len(edits) == 1
     assert "MT5 ENGINE STATUS" in edits[0]["text"]
     assert len(render_messages(edits[0]["text"])) == 1
-    assert "mt5:page:/status:" in json.dumps(
+    assert "mt5:cmd:/status details" in json.dumps(
         json.loads(edits[0]["reply_markup"]))
     assert any(m == "answerCallbackQuery" for m, _ in api.calls)
 
@@ -1314,9 +1322,10 @@ def test_poll_line_reports_state(tmp_path):
 
 
 def test_status_renders_poll_and_eval_sections(tmp_path):
+    # Command Poll + Live Evaluation live behind Details now.
     runner = _runner(tmp_path)
     ctx = CommandContext(journal=runner.journal, mt5_control=runner)
-    res, _ = mt5_router(OWNER).dispatch(_update("/status"), ctx)
+    res, _ = mt5_router(OWNER).dispatch(_update("/status details"), ctx)
     assert "Command Poll" in res.text
     assert "command polling: ON" in res.text
     assert "Live Evaluation" in res.text

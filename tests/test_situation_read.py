@@ -210,10 +210,12 @@ class _BareControl:
 
 
 def _status_text(ctrl, tmp_path):
+    # Market Situation lives behind Details now — the hub no longer
+    # carries it.
     ctx = CommandContext(journal=None, journal_path=None,
                          reports_dir=tmp_path / "reports")
     ctx.mt5_control = ctrl
-    return _mt5_status(ctx, []).text
+    return _mt5_status(ctx, ["details"]).text
 
 
 def test_status_carries_the_situation_section(tmp_path):

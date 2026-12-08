@@ -415,7 +415,7 @@ def test_status_formatting_survives_conversion(tmp_path):
     assert "📊 MT5 ENGINE STATUS" in text
     assert "📡 Feed" in text and "📈 Open Positions" in text
     assert "`" in text  # code spans still present
-    assert "✅" in text and "🟢 engine: RUNNING" in text
+    assert "✅" in text and "🟢 engine: **RUNNING**" in text
     assert "➡️ Next:" not in text
 
 
@@ -476,7 +476,16 @@ def test_refresh_and_config_keep_merged_keyboards(tmp_path, monkeypatch):
     assert "mt5:cmd:/trades" in markup
     assert "mt5:cmd:/playbooks" in markup
     assert "mt5:cmd:/health" in markup
-    assert "mt5:page:/status:" in markup
+    # The condensed hub fits one message, so it carries no
+    # section-page buttons — the rest rides behind Details, whose
+    # view carries them.
+    assert "mt5:cmd:/status details" in markup
+    runner._handle_callback_query(_callback("mt5:cmd:/status details"),
+                                  {})
+    edits = _edits(api)
+    assert len(edits) == 2
+    assert "mt5:page:/status details:" in json.dumps(
+        json.loads(edits[1]["reply_markup"]))
     api.calls.clear()
     runner._handle_callback_query(_callback("mt5:config"), {})
     edits = _edits(api)
