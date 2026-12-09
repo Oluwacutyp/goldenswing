@@ -1,0 +1,80 @@
+"""Vertical slice driver — one complete slice end to end.
+
+Receives real historical XAUUSD data, maintains independent
+H4/H1/M15/M5/M1 intelligence, generates five synchronized charts,
+explains the relationships, evaluates one genuine QM M5 opportunity
+with its own immutable timeframe-role map, produces an explainable
+signal + chart bundle, tracks the setup through simulated execution,
+and records the whole run.
+
+Simulated execution ONLY — never the live executor.
+
+Usage:
+    PYTHONPATH=<tree>:<tree>/scripts python3 scripts/vertical_slice.py
+        [--as-of 2026-09-16T08:15:00Z] [--out-dir <dir>]
+        [--m1-dir <dir>]
+
+M1 data is real Dukascopy bid M1 (xauusd_bid_m1_YYYY_MM.csv, one file
+per month).  Point --m1-dir (or env GS_M1_DATA_DIR) at a directory
+holding those files, or place them in data/m1/ under the repo.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from goldenswing.intelligence.bundle import build_bundle
+from goldenswing.intelligence.data import load_frames
+
+DEFAULT_AS_OF = "2026-09-16T08:15:00Z"
+SYMBOL = "XAUUSD"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--as-of", default=DEFAULT_AS_OF,
+                    help="decision instant (UTC, ISO 8601)")
+    ap.add_argument("--out-dir", default=None,
+                    help="bundle output directory")
+    ap.add_argument("--m1-dir", default=None,
+                    help="directory holding real Dukascopy bid M1 CSVs")
+    args = ap.parse_args()
+    as_of = pd.Timestamp(args.as_of, tz="UTC")
+    out_dir = Path(args.out_dir) if args.out_dir else (
+        Path.cwd() / "vertical_slice_bundle")
+    print(f"GoldenSwing vertical slice — {SYMBOL} as of {as_of}")
+    frames = load_frames(as_of, m1_dir=args.m1_dir)
+    for tf, df in frames.items():
+        print(f"  {tf}: {len(df)} closed bars, last "
+              f"{df.index[-1]} close {df['close'].iloc[-1]:.2f}")
+    bundle = build_bundle(SYMBOL, as_of, frames, out_dir=out_dir,
+                          m1_dir=args.m1_dir)
+    print("\nPer-timeframe intelligence (independent reads):")
+    for tf, st in bundle.states.items():
+        print(f"  {st.summary()}")
+    print("\nRelationships:")
+    print(bundle.relationships.plain_language)
+    print(f"\nSetup: {bundle.setup.setup_id} "
+          f"({bundle.setup.playbook}, direction "
+          f"{bundle.setup.direction:+d})")
+    print(f"  entry {bundle.setup.entry:.2f} stop {bundle.setup.stop:.2f} "
+          f"targets {bundle.setup.targets}")
+    print(f"  role map: {bundle.setup.role_map.as_dict()}")
+    print(f"  lifecycle: {' -> '.join(h['state'] for h in bundle.setup.history)}")
+    print(f"\nSimulated outcome: {bundle.outcome.as_dict()}")
+    print(f"\nBundle: {out_dir}")
+    for tf, spec in bundle.charts.items():
+        print(f"  chart_{tf.lower()}.png  ({len(spec.candles)} candles, "
+              f"{len(spec.overlays)} overlays)")
+    print("  run_record.json  bundle.json")
+    print(f"\nFeed snapshot: {bundle.feed_snapshot_id}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
