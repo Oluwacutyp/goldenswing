@@ -101,6 +101,18 @@ except Exception:  # noqa: BLE001 - organ unavailable in a bare import
 
 
 # ------------------------------------------------------------ helpers
+#: Confidence calibration (audit P1): ``confidence`` is the share
+#: of measured reads behind the supported scenario — a report of
+#: how many reads agreed, not a probability.  With no
+#: out-of-sample calibration of the read-share against realized
+#: outcomes, a full-agreement share must not read as certainty:
+#: the reported confidence is capped at this named, conservative
+#: value, and the record names the cap and the missing
+#: calibration in ``confidence_basis``.  The cap cannot flip a
+#: verdict — confidence decides nothing.
+CONFIDENCE_UNCALIBRATED_CAP = 0.75
+
+
 def _f(value, default=None):
     try:
         if value is None:
@@ -233,6 +245,15 @@ class DecisionStructure:
     # read into the evidence: recorded in the market-state
     # picture, never a vote on the verdict.
     situation: dict | None = None
+    # The audit-P1 market-context snapshot (execution/
+    # market_context.py), when the runner built one for this
+    # judgment: the versioned snapshot digest + the usage record
+    # (which relationships were used / ignored / irrelevant, with
+    # the reason) + which source fed the verdict's aggregates and
+    # biases.  The snapshot's aggregates join ``reads`` like the
+    # reader's do (see measure_decision_structure); the usage
+    # record is the evidence of what the context did.
+    market_context: dict | None = None
     entry_level: float | None = None
     stop_level: float | None = None
     target_level: float | None = None
@@ -299,6 +320,10 @@ class DecisionStructure:
         if self.situation:
             # The situation rides along, never a vote.
             out["situation"] = self.situation
+        if self.market_context:
+            # The market-context snapshot + usage record (audit
+            # P1): the context the judgment actually read.
+            out["market_context"] = self.market_context
         return out
 
 
@@ -386,10 +411,35 @@ def measure_decision_structure(*, candidate: dict,
         floor = _f(floor_result.get("floor"))
         if score_total is None:
             score_total = _f(floor_result.get("total"))
+    # The market-context snapshot (audit P1): the versioned,
+    # timestamp-aligned context the runner built from the
+    # situation keeper, riding evidence["market_context"].  None
+    # when the runner built none — the judgment then reads
+    # exactly as before.
+    market_context = evidence.get("market_context")
+    if not isinstance(market_context, dict):
+        market_context = None
+    # HTF bias: the snapshot's D1/H4 states first when measured
+    # (the audit's repair — the funnel's observed biases are
+    # absent for the native routes, so they read null even when
+    # the situation knows the bias); observed when the snapshot
+    # has none; absent when neither has one.  Absent stays
+    # absent, never an assumed bias.
     bias_d1 = observed.get("bias_d1")
     bias_d1 = int(bias_d1) if bias_d1 in (1, -1) else None
     bias_h4 = observed.get("bias_h4")
     bias_h4 = int(bias_h4) if bias_h4 in (1, -1) else None
+    bias_d1_source = "observed" if bias_d1 is not None else "absent"
+    bias_h4_source = "observed" if bias_h4 is not None else "absent"
+    if market_context is not None:
+        mc_d1 = market_context.get("bias_d1")
+        if mc_d1 in (1, -1):
+            bias_d1 = int(mc_d1)
+            bias_d1_source = "snapshot"
+        mc_h4 = market_context.get("bias_h4")
+        if mc_h4 in (1, -1):
+            bias_h4 = int(mc_h4)
+            bias_h4_source = "snapshot"
 
     structure = DecisionStructure(
         phase=phase, bias_d1=bias_d1, bias_h4=bias_h4,
@@ -517,10 +567,42 @@ def measure_decision_structure(*, candidate: dict,
     # tf_agreement / confluence) — they are not separate
     # votes, and the verdict's reaction stays the entry-TF
     # one measured above.
+    # The TF agreement / confluence aggregates: the reader's when
+    # the reader ran for this candidate (its chart-based
+    # measurement at the level), else the snapshot's when a
+    # snapshot exists (the audit's repair — the native routes
+    # never get a reader, so their agreement/confluence were
+    # always empty), else absent.  Exactly ONE source feeds the
+    # verdict per aggregate — the snapshot never double-counts
+    # the reader's measurement, and the reader never masks the
+    # snapshot's.  The source is recorded on the market-context
+    # block, so the record says which one the verdict read.
     reader = reader or {}
+    reader_tf = reader.get("tf_agreement") or {}
+    reader_cf = reader.get("confluence") or {}
+    if not isinstance(reader_tf, dict):
+        reader_tf = {}
+    if not isinstance(reader_cf, dict):
+        reader_cf = {}
+    if reader_tf:
+        tf_agreement = reader_tf
+        tf_agreement_source = "reader"
+    elif market_context is not None:
+        tf_agreement = market_context.get("tf_agreement") or {}
+        tf_agreement_source = "snapshot"
+    else:
+        tf_agreement = {}
+        tf_agreement_source = "absent"
+    if reader_cf:
+        confluence = reader_cf
+        confluence_source = "reader"
+    elif market_context is not None:
+        confluence = market_context.get("confluence") or {}
+        confluence_source = "snapshot"
+    else:
+        confluence = {}
+        confluence_source = "absent"
     chart_reads = reader.get("chart_reads") or {}
-    tf_agreement = reader.get("tf_agreement") or {}
-    confluence = reader.get("confluence") or {}
     structure.chart_reads = {
         tf: (read.to_dict() if hasattr(read, "to_dict") else read)
         for tf, read in chart_reads.items()}
@@ -537,6 +619,33 @@ def measure_decision_structure(*, candidate: dict,
                       str(confluence.get("note") or
                           "confluence votes")))
     structure.reads = reads
+    # The market-context record (audit P1): the snapshot digest
+    # + which relationships were used / ignored / irrelevant for
+    # THIS judgment, with the reason, + which source fed each
+    # aggregate and bias.  Computed here — the measurement
+    # decides the aggregate source, so it classifies what fed
+    # the verdict.  A relationship is "used" only when the
+    # snapshot fed at least one aggregate (the reader-fed case
+    # records them all ignored, with the reason); the record
+    # never claims a relationship fed a verdict it did not.
+    if market_context is not None:
+        from .market_context import classify_context_use
+        aggregates_source = ("snapshot"
+                             if tf_agreement_source == "snapshot"
+                             or confluence_source == "snapshot"
+                             else "reader")
+        structure.market_context = {
+            **market_context,
+            "use": classify_context_use(
+                market_context,
+                role_map=market_context.get("role_map"),
+                direction=direction,
+                aggregates_source=aggregates_source),
+            "tf_agreement_source": tf_agreement_source,
+            "confluence_source": confluence_source,
+            "bias_d1_source": bias_d1_source,
+            "bias_h4_source": bias_h4_source,
+        }
     return structure
 
 
@@ -612,6 +721,32 @@ def verdict_from_structure(structure: DecisionStructure,
         # Recorded in the picture, never a vote: the situation
         # rides the record exactly as the evidence carried it.
         market_state["situation"] = structure.situation
+    if structure.market_context:
+        # The market-context summary (audit P1): the compact
+        # top-level read of the context the judgment used — the
+        # full block (per-TF states, relationships, usage
+        # reasons) rides the structure.  A reader of the
+        # verdict's top level sees which relationships were
+        # used / ignored / irrelevant without digging.
+        mc = structure.market_context
+        market_state["market_context"] = {
+            "version": mc.get("version"),
+            "situation_id": mc.get("situation_id"),
+            "as_of": mc.get("as_of"),
+            "tf_agreement_source": mc.get("tf_agreement_source"),
+            "confluence_source": mc.get("confluence_source"),
+            "bias_d1_source": mc.get("bias_d1_source"),
+            "bias_h4_source": mc.get("bias_h4_source"),
+            "used": [f"{u['htf']}->{u['ltf']}"
+                     for u in mc.get("use", [])
+                     if u.get("status") == "used"],
+            "ignored": [f"{u['htf']}->{u['ltf']}"
+                        for u in mc.get("use", [])
+                        if u.get("status") == "ignored"],
+            "irrelevant": [f"{u['htf']}->{u['ltf']}"
+                           for u in mc.get("use", [])
+                           if u.get("status") == "irrelevant"],
+        }
 
     # 1. Trade-existence: no direction, no entry, no stop,
     # or a zero stop distance — there is no trade to judge.
@@ -621,6 +756,12 @@ def verdict_from_structure(structure: DecisionStructure,
             "mode": "live", "rung": "code",
             "decision": "abstain", "direction": 0,
             "expected_r": None, "confidence": 0.0,
+            "confidence_basis": "invalid geometry — no trade to "
+                                "judge (confidence 0.0, not a "
+                                "calibrated probability)",
+            "expected_r_basis": "absent — no target or room "
+                                "measured; not a calibrated "
+                                "expectation",
             "market_state": market_state,
             "structure": structure.to_dict(),
             "reason": "invalid geometry: direction/entry/stop "
@@ -664,21 +805,47 @@ def verdict_from_structure(structure: DecisionStructure,
             supported = direction
             tie_broken_by_reaction = True
     # The report, never an input: the share of measured
-    # reads behind the supported scenario.
+    # reads behind the supported scenario — CAPPED at the
+    # uncalibrated cap (audit P1: a full-agreement share is not
+    # certainty).  The basis names the share, the cap, and the
+    # missing calibration.  The cap cannot flip a verdict.
     agreeing = long_support if supported == 1 \
         else short_support if supported == -1 else 0
-    confidence = round(agreeing / present, 4) if present else 0.0
+    if present:
+        confidence = round(
+            min(agreeing / present, CONFIDENCE_UNCALIBRATED_CAP), 4)
+        confidence_basis = (
+            f"read-share {agreeing}/{present}, capped at "
+            f"{CONFIDENCE_UNCALIBRATED_CAP} — uncalibrated: no "
+            "out-of-sample calibration of the read-share against "
+            "realized outcomes exists yet")
+    else:
+        confidence = 0.0
+        confidence_basis = "no measured reads — confidence 0.0"
 
     # The payoff is the structure's own geometry: first
     # target over the structural stop.  No target -> the
     # journey room; neither -> absent, never invented.
     # Recorded as evidence only — it never gates the verdict.
+    # Its basis names it geometric, not a calibrated
+    # expectation of realized R (audit P1).
     expected_r = None
+    expected_r_basis = ("absent — no target or room measured; "
+                        "not a calibrated expectation")
     if structure.target_level is not None and stop_dist:
         expected_r = round(
             abs(structure.target_level - entry) / stop_dist, 4)
+        expected_r_basis = ("geometric — first structural target "
+                            "over stop; not a calibrated "
+                            "expectation of realized R (no "
+                            "out-of-sample realized-R calibration "
+                            "exists yet)")
     elif structure.room_r is not None:
         expected_r = round(structure.room_r, 4)
+        expected_r_basis = ("geometric — journey room; not a "
+                            "calibrated expectation of realized R "
+                            "(no out-of-sample realized-R "
+                            "calibration exists yet)")
 
     reaction_for = [r for r in structure.reads
                     if r[0] in ("displacement", "acceptance",
@@ -698,6 +865,8 @@ def verdict_from_structure(structure: DecisionStructure,
             "decision": decision, "direction": supported,
             "expected_r": expected_r,
             "confidence": confidence,
+            "confidence_basis": confidence_basis,
+            "expected_r_basis": expected_r_basis,
             "market_state": market_state,
             "structure": structure.to_dict(),
             "reason": reason,

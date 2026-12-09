@@ -3680,7 +3680,8 @@ class MT5Runner:
                         evidence=evidence,
                         intended_tf=intended_tf,
                         eval_now=_eval_now,
-                        route=judgment_route)
+                        route=judgment_route,
+                        playbook=playbook)
                     _feed_block = _bundle["forecast_evidence"]
                     _judgment = _bundle["judgment"]
                 if _judgment is not None:
@@ -3908,7 +3909,8 @@ class MT5Runner:
     def _judgment_evaluate(self, *, candidate, decision,
                            evidence, intended_tf, eval_now,
                            route: str | None = None,
-                           reader: dict | None = None):
+                           reader: dict | None = None,
+                           playbook: str | None = None):
         """ONE core evaluation of one candidate, in the exact
         shape the journal carries: returns the bundle
         {"judgment": <block, effective mode stamped over the
@@ -3916,9 +3918,13 @@ class MT5Runner:
         or None>} — the forecast feed merge included, so the
         weighed evidence is the record's evidence, and (Phase 1,
         item 1) the current MarketSituation's contribution,
-        merged onto a copy of that evidence.  Raises on
-        failure: the _emit_eval tap logs its note as before;
-        the authority seam catches and fails closed.
+        merged onto a copy of that evidence.  ``playbook`` is
+        the candidate's registered playbook name when the caller
+        knows it (audit P1: the snapshot is built through that
+        playbook's own declared role map); None degrades to a
+        snapshot without a role map.  Raises on failure: the
+        _emit_eval tap logs its note as before; the authority
+        seam catches and fails closed.
 
         The verdict is CODE, always (owner orders 2026-10-23
         + 2026-11-27 — no AI judges a trade): the code verdict
@@ -3943,12 +3949,51 @@ class MT5Runner:
         # 2026-11-24).  No snapshot = no key: the evaluation is
         # byte-identical to its pre-Phase-1 shape.
         from .situation_input import situation_contribution
+        _situation = self._current_situation()
         _sit = situation_contribution(
-            self._current_situation(), intended_tf=intended_tf,
+            _situation, intended_tf=intended_tf,
             direction=(candidate or {}).get("direction"))
         if _sit is not None:
             judgment_evidence = dict(judgment_evidence or {})
             judgment_evidence["situation"] = _sit
+        # Audit P1: the same snapshot, as a versioned,
+        # timestamp-aligned MarketContextSnapshot, rides the
+        # evidence the core reads — through the playbook's own
+        # declared role map, so the judgment can state which
+        # relationships it used / ignored / found irrelevant,
+        # and its tf_agreement / confluence / D1-H4 biases come
+        # from the snapshot when the reader did not run.  The
+        # snapshot is built from the keeper's latest (the same
+        # dict the contribution above read — one keeper call,
+        # no second copy).  An unknown playbook degrades to a
+        # snapshot without a role map (the aggregates and biases
+        # still apply; the usage record says unclassified) —
+        # never a raise into the order path.
+        _mc = None
+        if _situation is not None:
+            try:
+                from .market_context import (
+                    build_market_context_snapshot,
+                    role_map_for_playbook,
+                )
+                _rm = None
+                if playbook:
+                    try:
+                        _rm = role_map_for_playbook(playbook)
+                    except ValueError:
+                        _rm = None
+                _mc = build_market_context_snapshot(
+                    _situation, as_of=eval_now,
+                    direction=(candidate or {}).get("direction"),
+                    playbook=playbook, role_map=_rm)
+            except Exception:  # noqa: BLE001 - a snapshot
+                # failure degrades to no snapshot (the judgment
+                # then reads exactly as before); it never breaks
+                # the decision path.
+                _mc = None
+        if _mc is not None:
+            judgment_evidence = dict(judgment_evidence or {})
+            judgment_evidence["market_context"] = _mc
         # The bars at decision time: the entry-clock frame is
         # the playbook's own clock (the reaction is read on
         # it, never on H1 by default).
@@ -3983,19 +4028,23 @@ class MT5Runner:
     def _judgment_authority(self, *, candidate, decision,
                             evidence, intended_tf, eval_now,
                             route: str | None = None,
-                            reader: dict | None = None):
+                            reader: dict | None = None,
+                            playbook: str | None = None):
         """The judgment seam, called by every order route the
         core evaluates (the trigger path — roster AND the
         five families, each under its own route — qm_m5, qm_d1,
         hot_scalp, resting_limit) at its order decision point
         — after the route's own facts and gates, BEFORE any
-        order dispatch.  The shared safeguard stack inside the
-        order path (friction gate, protective-stop presence,
-        RiskGuards / pool budget + min-lot floor, 15% drawdown
-        halt, position caps) still runs after, unchanged and
-        above: a "take" is necessary, never sufficient, and a
-        safeguard refusal journals under the safeguard's own
-        reason, never this one's.
+        order dispatch.  ``playbook`` is the candidate's
+        registered playbook name when the caller knows it
+        (audit P1: the snapshot is built through that
+        playbook's own declared role map).  The shared
+        safeguard stack inside the order path (friction gate,
+        protective-stop presence, RiskGuards / pool budget +
+        min-lot floor, 15% drawdown halt, position caps) still
+        runs after, unchanged and above: a "take" is necessary,
+        never sufficient, and a safeguard refusal journals
+        under the safeguard's own reason, never this one's.
 
         Returns (bundle, refusal_reason):
         - shadow mode: (None, None) — the caller proceeds
@@ -4031,7 +4080,8 @@ class MT5Runner:
             bundle = self._judgment_evaluate(
                 candidate=candidate, decision=decision,
                 evidence=evidence, intended_tf=intended_tf,
-                eval_now=eval_now, route=route, reader=reader)
+                eval_now=eval_now, route=route, reader=reader,
+                playbook=playbook)
         except Exception as exc:  # noqa: BLE001 - fail closed
             return {"judgment": None, "forecast_evidence": None}, (
                 "judgment core evaluation failed at the order "
@@ -14637,7 +14687,8 @@ class MT5Runner:
                 decision={},
                 evidence=_hs_evidence, intended_tf="M5",
                 eval_now=self._evaluation_now(),
-                route="hot_scalp_promotion")
+                route="hot_scalp_promotion",
+                playbook=pb.name)
         else:
             _hs_bundle, _hs_refusal = None, None
         _judgment_fields: dict = {
@@ -17865,7 +17916,8 @@ class MT5Runner:
                     evidence=_build_ev()[0],
                     intended_tf=eval_clock,
                     eval_now=self._evaluation_now(),
-                    reader=reader_data)
+                    reader=reader_data,
+                    playbook=pb.name)
             if _core_refusal is not None:
                 stats["judgment_refused"] = stats.get(
                     "judgment_refused", 0) + 1
@@ -21786,7 +21838,8 @@ class MT5Runner:
             # Pass 5 (§5.4 item 1): the native route names
             # itself at the seam, like every connected route.
             route="qm_m5_native",
-            eval_now=self._evaluation_now())
+            eval_now=self._evaluation_now(),
+            playbook=pb.name)
         if _core_refusal is not None:
             hard_checks.append({
                 "check": "judgment_core (active authority)",
@@ -22564,7 +22617,8 @@ class MT5Runner:
             # Pass 5 (§5.4 item 1): the native route names
             # itself at the seam, like every connected route.
             route="qm_d1_native",
-            eval_now=self._evaluation_now())
+            eval_now=self._evaluation_now(),
+            playbook=pb.name)
         if _core_refusal is not None:
             stats["gated"] = stats.get("gated", 0) + 1
             self._record_blocked(_core_refusal, "qm_d1")

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -483,6 +484,7 @@ type structure struct {
 	session               *string
 	adrPct                *float64
 	situation             json.RawMessage // nil when absent
+	marketContext         json.RawMessage // nil when absent
 	entryLevel            *float64
 	stopLevel             *float64
 	targetLevel           *float64
@@ -593,8 +595,32 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 			scoreTotal = optFloat(get(floorResult, "total"))
 		}
 	}
+	// HTF bias: the snapshot's D1/H4 states first when measured
+	// (audit P1 — the funnel's observed biases are absent for
+	// the native routes, so they read null even when the
+	// situation knows the bias); observed when the snapshot
+	// has none; absent when neither has one.
+	mc := getMap(evidence, "market_context")
 	biasD1 := biasOf(get(observed, "bias_d1"))
 	biasH4 := biasOf(get(observed, "bias_h4"))
+	biasD1Source := "absent"
+	if biasD1 != nil {
+		biasD1Source = "observed"
+	}
+	biasH4Source := "absent"
+	if biasH4 != nil {
+		biasH4Source = "observed"
+	}
+	if mc != nil {
+		if b := biasOf(get(mc, "bias_d1")); b != nil {
+			biasD1 = b
+			biasD1Source = "snapshot"
+		}
+		if b := biasOf(get(mc, "bias_h4")); b != nil {
+			biasH4 = b
+			biasH4Source = "snapshot"
+		}
+	}
 
 	session := strOrNil(get(observed, "session_bucket"))
 	if session == nil {
@@ -706,10 +732,43 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	}
 	reader := req.Reader
 	st.chartReads = rawSub(req.readerRaw, "chart_reads")
-	st.tfAgreement = rawSub(req.readerRaw, "tf_agreement")
-	st.confluence = rawSub(req.readerRaw, "confluence")
-	tfAg := getMap(reader, "tf_agreement")
-	conf := getMap(reader, "confluence")
+	// The TF agreement / confluence aggregates: the reader's
+	// when the reader ran for this candidate (its chart-based
+	// measurement at the level), else the snapshot's when a
+	// snapshot exists (audit P1 — the native routes never get
+	// a reader, so their agreement/confluence were always
+	// empty), else absent.  Exactly ONE source feeds the
+	// verdict per aggregate — never double-counted.  The raw
+	// bytes ride the structure verbatim (the request carries
+	// them), so the echo is byte-identical to the Python
+	// rung's.
+	mcRaw := rawSub(req.evidenceRaw, "market_context")
+	readerTF := getMap(reader, "tf_agreement")
+	readerCF := getMap(reader, "confluence")
+	tfAgSource := "absent"
+	cfSource := "absent"
+	if len(readerTF) > 0 {
+		st.tfAgreement = rawSub(req.readerRaw, "tf_agreement")
+		tfAgSource = "reader"
+	} else if mc != nil {
+		st.tfAgreement = rawSub(mcRaw, "tf_agreement")
+		tfAgSource = "snapshot"
+	}
+	if len(readerCF) > 0 {
+		st.confluence = rawSub(req.readerRaw, "confluence")
+		cfSource = "reader"
+	} else if mc != nil {
+		st.confluence = rawSub(mcRaw, "confluence")
+		cfSource = "snapshot"
+	}
+	tfAg := readerTF
+	if len(tfAg) == 0 && mc != nil {
+		tfAg = getMap(mc, "tf_agreement")
+	}
+	conf := readerCF
+	if len(conf) == 0 && mc != nil {
+		conf = getMap(mc, "confluence")
+	}
 	if maj, err := pyInt(get(tfAg, "majority")); err == nil && (maj == 1 || maj == -1) {
 		note := strOr(get(tfAg, "note"), "TF majority agrees")
 		reads = append(reads, read{"tf_agreement", maj, note})
@@ -717,6 +776,23 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	if cd, err := pyInt(get(conf, "direction")); err == nil && (cd == 1 || cd == -1) {
 		note := strOr(get(conf, "note"), "confluence votes")
 		reads = append(reads, read{"confluence", cd, note})
+	}
+	// The market-context record (audit P1): the snapshot
+	// digest + which relationships were used / ignored /
+	// irrelevant for THIS judgment, with the reason, + which
+	// source fed each aggregate and bias.  The merged object
+	// is built in the snapshot's own key order (the Python
+	// builder's order — market_context.py _SNAPSHOT_KEYS,
+	// then use / sources), so the echo is byte-identical to
+	// the Python rung's.
+	if mc != nil {
+		aggregatesSource := "reader"
+		if tfAgSource == "snapshot" || cfSource == "snapshot" {
+			aggregatesSource = "snapshot"
+		}
+		st.marketContext = ojBytes(marketContextOJ(
+			mcRaw, mc, direction, aggregatesSource,
+			tfAgSource, cfSource, biasD1Source, biasH4Source))
 	}
 	st.reads = reads
 	return st, nil
@@ -820,6 +896,267 @@ func truthy(v any) bool {
 
 func intStr(i int) string { return strconv.Itoa(i) }
 
+// ------------------------------------------------------------ market context (audit P1)
+//
+// The Go port of execution/market_context.py's classification:
+// per-relationship used / ignored / irrelevant for one
+// judgment, with the reason and the bearing.  The strings are
+// IDENTICAL to the Python module's — strict mode compares the
+// verdicts byte-for-byte, so a wording drift here is a port
+// bug, not a style difference.
+
+const confidenceUncalibratedCap = 0.75
+
+func pyListRepr(items []string) string {
+	// Python repr of a sorted list of strings:
+	// ['H4', 'M15', 'M5'].
+	out := "["
+	for i, s := range items {
+		if i > 0 {
+			out += ", "
+		}
+		out += "'" + s + "'"
+	}
+	return out + "]"
+}
+
+func roleTFs(roleMap map[string]any) map[string]bool {
+	out := map[string]bool{}
+	if roleMap == nil {
+		return out
+	}
+	for _, key := range []string{"context_tf", "formation_tf",
+		"refinement_tf", "trigger_tf", "entry_tf",
+		"management_tf", "invalidation_tf"} {
+		v, _ := get(roleMap, key).(string)
+		if v == "" {
+			continue
+		}
+		for _, tf := range strings.Split(v, ",") {
+			tf = strings.TrimSpace(tf)
+			if tf != "" {
+				out[tf] = true
+			}
+		}
+	}
+	return out
+}
+
+func relationshipBearing(rel map[string]any) (any, bool) {
+	// The direction a relationship's evidence supports (+1 /
+	// -1), 0 when contested, nil (ok=false) when the kind has
+	// no directional bearing at all.
+	kind, _ := get(rel, "kind").(string)
+	ev := getMap(rel, "evidence")
+	switch kind {
+	case "aligned":
+		bh, errH := pyInt(get(ev, "bias_h"))
+		bl, errL := pyInt(get(ev, "bias_l"))
+		if errH == nil && errL == nil && bh == bl &&
+			(bh == 1 || bh == -1) {
+			return bh, true
+		}
+		return nil, false
+	case "correcting":
+		bh, err := pyInt(get(ev, "bias_h"))
+		if err == nil && (bh == 1 || bh == -1) {
+			return bh, true
+		}
+		return nil, false
+	case "conflicting", "reversal_attempt":
+		return 0, true
+	}
+	return nil, false
+}
+
+func classifyContextUse(mc map[string]any, direction int,
+	aggregatesSource string) []any {
+	rels, _ := get(mc, "relationships").([]any)
+	roleMap := getMap(mc, "role_map")
+	tfs := roleTFs(roleMap)
+	out := []any{}
+	for _, rv := range rels {
+		rel, _ := rv.(map[string]any)
+		if rel == nil {
+			continue
+		}
+		htf, _ := get(rel, "htf").(string)
+		ltf, _ := get(rel, "ltf").(string)
+		source, _ := get(rel, "source").(string)
+		if source == "" {
+			source = "engine"
+		}
+		kindRaw := get(rel, "kind")
+		kind, _ := kindRaw.(string)
+		kindVal := any(nil)
+		if kindRaw != nil {
+			kindVal = kind
+		}
+		reason := ""
+		relReason, _ := get(rel, "reason").(string)
+		base := oj{
+			{"htf", htf},
+			{"ltf", ltf},
+			{"source", source},
+			{"kind", kindVal},
+		}
+		status := ""
+		var bearing any
+		switch {
+		case aggregatesSource == "reader":
+			status = "ignored"
+			reason = "the reader's chart-based agreement/confluence supplied the verdict's aggregates for this candidate; the snapshot's relationships are recorded but did not feed the verdict"
+		case roleMap == nil:
+			status = "ignored"
+			reason = "no role map for this evaluation — the snapshot's relationships could not be classified for a playbook"
+		case !tfs[htf] && !tfs[ltf]:
+			status = "irrelevant"
+			sorted := make([]string, 0, len(tfs))
+			for tf := range tfs {
+				sorted = append(sorted, tf)
+			}
+			sort.Strings(sorted)
+			reason = "neither " + htf + " nor " + ltf +
+				" is a role timeframe for this playbook (roles: " +
+				pyListRepr(sorted) + ")"
+		case kindRaw == nil:
+			status = "ignored"
+			if relReason == "" {
+				relReason = "bias unmeasured"
+			}
+			reason = "insufficient state — " + relReason
+		case kind != "aligned" && kind != "correcting" &&
+			kind != "conflicting" && kind != "reversal_attempt":
+			status = "ignored"
+			reason = "no directional bearing (" + kind + " — " +
+				relReason + ")"
+		default:
+			b, ok := relationshipBearing(rel)
+			if !ok {
+				status = "ignored"
+				reason = kind + " but the bearing could not be measured (bias unmeasured)"
+			} else {
+				status = "used"
+				bearing = b
+				if kind == "conflicting" || kind == "reversal_attempt" {
+					reason = kind + ": " + relReason + " — contested, named in the record, not a vote (disagreement is evidence, never a veto)"
+				} else if direction == 1 || direction == -1 {
+					side := "against"
+					if b == direction {
+						side = "with"
+					}
+					reason = kind + ": " + relReason + " — bears " + side + " the candidate direction"
+				} else {
+					reason = kind + ": " + relReason + " — bears no bearing on (no candidate direction) the candidate direction"
+				}
+			}
+		}
+		rec := append(oj{}, base...)
+		rec = append(rec,
+			ojPair{"status", status},
+			ojPair{"bearing", bearing},
+			ojPair{"reason", reason},
+		)
+		out = append(out, rec)
+	}
+	return out
+}
+
+// marketContextOJ builds the structure's market_context block:
+// the snapshot's own fields (verbatim, in the Python builder's
+// key order) + the usage record + the sources.
+func marketContextOJ(mcRaw json.RawMessage, mc map[string]any,
+	direction int, aggregatesSource, tfAgSource, cfSource,
+	biasD1Source, biasH4Source string) oj {
+	return oj{
+		{"version", rawSub(mcRaw, "version")},
+		{"situation_id", rawSub(mcRaw, "situation_id")},
+		{"created_at", rawSub(mcRaw, "created_at")},
+		{"as_of", rawSub(mcRaw, "as_of")},
+		{"max_bar_ts", rawSub(mcRaw, "max_bar_ts")},
+		{"per_tf", rawSub(mcRaw, "per_tf")},
+		{"relationships", rawSub(mcRaw, "relationships")},
+		{"bias_d1", rawSub(mcRaw, "bias_d1")},
+		{"bias_h4", rawSub(mcRaw, "bias_h4")},
+		{"tf_agreement", rawSub(mcRaw, "tf_agreement")},
+		{"confluence", rawSub(mcRaw, "confluence")},
+		{"role_map", rawSub(mcRaw, "role_map")},
+		{"playbook", rawSub(mcRaw, "playbook")},
+		{"excluded_tfs", rawSub(mcRaw, "excluded_tfs")},
+		{"use", classifyContextUse(mc, direction, aggregatesSource)},
+		{"tf_agreement_source", tfAgSource},
+		{"confluence_source", cfSource},
+		{"bias_d1_source", biasD1Source},
+		{"bias_h4_source", biasH4Source},
+	}
+}
+
+// marketContextSummary is the verdict's compact top-level read
+// of the market context: which relationships were used /
+// ignored / irrelevant, and which source fed each aggregate and
+// bias.  Built from the merged market_context raw bytes, in the
+// Python verdict's key order.
+func marketContextSummary(mcRaw json.RawMessage) oj {
+	dec := json.NewDecoder(bytes.NewReader(mcRaw))
+	dec.UseNumber()
+	var mc map[string]any
+	if err := dec.Decode(&mc); err != nil || mc == nil {
+		return oj{}
+	}
+	var used, ignored, irrelevant []any
+	if useList, ok := get(mc, "use").([]any); ok {
+		for _, uv := range useList {
+			um, _ := uv.(map[string]any)
+			if um == nil {
+				continue
+			}
+			name, _ := get(um, "htf").(string)
+			name += "->"
+			ltf, _ := get(um, "ltf").(string)
+			name += ltf
+			switch get(um, "status") {
+			case "used":
+				used = append(used, name)
+			case "ignored":
+				ignored = append(ignored, name)
+			case "irrelevant":
+				irrelevant = append(irrelevant, name)
+			}
+		}
+	}
+	if used == nil {
+		used = []any{}
+	}
+	if ignored == nil {
+		ignored = []any{}
+	}
+	if irrelevant == nil {
+		irrelevant = []any{}
+	}
+	strVal := func(key string) any {
+		v := get(mc, key)
+		if s, ok := v.(string); ok {
+			return s
+		}
+		if n, ok := v.(json.Number); ok {
+			return n
+		}
+		return nil
+	}
+	return oj{
+		{"version", strVal("version")},
+		{"situation_id", strVal("situation_id")},
+		{"as_of", strVal("as_of")},
+		{"tf_agreement_source", strVal("tf_agreement_source")},
+		{"confluence_source", strVal("confluence_source")},
+		{"bias_d1_source", strVal("bias_d1_source")},
+		{"bias_h4_source", strVal("bias_h4_source")},
+		{"used", used},
+		{"ignored", ignored},
+		{"irrelevant", irrelevant},
+	}
+}
+
 // ------------------------------------------------------------ the verdict
 
 type verdict struct {
@@ -827,6 +1164,8 @@ type verdict struct {
 	direction      int
 	expectedR      *float64
 	confidence     float64
+	confidenceBasis string
+	expectedRBasis  string
 	marketState    oj
 	structure      *structure
 	reason         string
@@ -873,11 +1212,17 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	if st.situation != nil {
 		marketState = append(marketState, ojPair{"situation", st.situation})
 	}
+	if st.marketContext != nil {
+		marketState = append(marketState,
+			ojPair{"market_context", marketContextSummary(st.marketContext)})
+	}
 
-	block := func(decision string, category int, reason string, supported int, expectedR *float64, confidence float64) *verdict {
+	block := func(decision string, category int, reason string, supported int, expectedR *float64, confidence float64, confidenceBasis, expectedRBasis string) *verdict {
 		return &verdict{
 			decision: decision, direction: supported,
 			expectedR: expectedR, confidence: confidence,
+			confidenceBasis: confidenceBasis,
+			expectedRBasis:  expectedRBasis,
 			marketState: marketState, structure: st,
 			reason: reason, reasonCategory: category,
 		}
@@ -887,7 +1232,9 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	if direction != 1 && direction != -1 || entry == nil || stop == nil || stopDist == nil || *stopDist == 0 {
 		return block("abstain", catInvalidGeometry,
 			"invalid geometry: direction/entry/stop missing or stop distance is zero — there is no trade to judge",
-			0, nil, 0.0), nil
+			0, nil, 0.0,
+			"invalid geometry — no trade to judge (confidence 0.0, not a calibrated probability)",
+			"absent — no target or room measured; not a calibrated expectation"), nil
 	}
 
 	// 2. The scenarios compete on the evidence.
@@ -934,18 +1281,39 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	} else if supported == -1 {
 		agreeing = shortSupport
 	}
+	// 3. Confidence: the agreement share of the reads, capped —
+	// the read-share is a measurement of agreement, never a
+	// calibrated probability (no out-of-sample calibration of
+	// the read-share against realized outcomes exists yet),
+	// so no verdict ever reports a silent 1.0.
 	confidence := 0.0
+	confidenceBasis := "no measured reads — confidence 0.0"
 	if present > 0 {
-		confidence = pyRound(float64(agreeing)/float64(present), 4)
+		share := float64(agreeing) / float64(present)
+		if share > confidenceUncalibratedCap {
+			share = confidenceUncalibratedCap
+		}
+		confidence = pyRound(share, 4)
+		confidenceBasis = "read-share " + intStr(agreeing) + "/" +
+			intStr(present) + ", capped at " +
+			pyStr(confidenceUncalibratedCap) +
+			" — uncalibrated: no out-of-sample calibration of the read-share against realized outcomes exists yet"
 	}
 
+	// 4. The target's geometric R: a first-structural-target
+	// over stop, or the journey room when no target is
+	// measured.  A geometry, never a calibrated expectation of
+	// realized R.
 	var expectedR *float64
+	expectedRBasis := "absent — no target or room measured; not a calibrated expectation"
 	if st.targetLevel != nil && stopDist != nil && *stopDist != 0 {
 		r := pyRound(math.Abs(*st.targetLevel-*entry) / *stopDist, 4)
 		expectedR = &r
+		expectedRBasis = "geometric — first structural target over stop; not a calibrated expectation of realized R (no out-of-sample realized-R calibration exists yet)"
 	} else if st.roomR != nil {
 		r := pyRound(*st.roomR, 4)
 		expectedR = &r
+		expectedRBasis = "geometric — journey room; not a calibrated expectation of realized R (no out-of-sample realized-R calibration exists yet)"
 	}
 
 	var reactionFor []read
@@ -969,27 +1337,27 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	if supported == 0 && present == 0 {
 		return block("abstain", catRegime,
 			"no measured direction ("+readsText+") — no reads measured; the evidence supports neither side and there is no trade to take",
-			supported, expectedR, confidence), nil
+			supported, expectedR, confidence, confidenceBasis, expectedRBasis), nil
 	}
 	if supported == 0 {
 		return block("abstain", catRegime,
 			"no measured direction ("+readsText+") — the reads split evenly; the evidence conflicts and supports both scenarios",
-			supported, expectedR, confidence), nil
+			supported, expectedR, confidence, confidenceBasis, expectedRBasis), nil
 	}
 	if supported != direction {
 		return block("abstain", catDirection,
 			"structure reads "+supportedSide+" ("+readsText+") — the candidate is "+side+" and fights the measured direction",
-			supported, expectedR, confidence), nil
+			supported, expectedR, confidence, confidenceBasis, expectedRBasis), nil
 	}
 	if len(reactionFor) == 0 {
 		return block("abstain", catQuality,
 			"structure reads "+side+" but no reaction read confirms it ("+readsText+") — displacement / acceptance / follow-through have not shown the move",
-			supported, expectedR, confidence), nil
+			supported, expectedR, confidence, confidenceBasis, expectedRBasis), nil
 	}
 	if present < 2 {
 		return block("abstain", catRegime,
 			"too little evidence: "+intStr(present)+" read measured ("+readsText+") — a take needs at least 2 measured reads",
-			supported, expectedR, confidence), nil
+			supported, expectedR, confidence, confidenceBasis, expectedRBasis), nil
 	}
 	payoffText := ""
 	if expectedR != nil {
@@ -1003,7 +1371,7 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	}
 	return block("take", catQuality,
 		"structure reads "+side+": "+readsText+" — the candidate agrees with the supported scenario on "+intStr(len(reactionFor))+" reaction read(s); "+payoffText+tieNote,
-		supported, expectedR, confidence), nil
+		supported, expectedR, confidence, confidenceBasis, expectedRBasis), nil
 }
 
 func readsTextOf(reads []read) string {
@@ -1099,6 +1467,9 @@ func (st *structure) toOJ() oj {
 	if st.situation != nil {
 		out = append(out, ojPair{"situation", st.situation})
 	}
+	if st.marketContext != nil {
+		out = append(out, ojPair{"market_context", st.marketContext})
+	}
 	return out
 }
 
@@ -1119,6 +1490,8 @@ func (v *verdict) toOJ() oj {
 		{"direction", v.direction},
 		{"expected_r", fOrNil(v.expectedR)},
 		{"confidence", v.confidence},
+		{"confidence_basis", v.confidenceBasis},
+		{"expected_r_basis", v.expectedRBasis},
 		{"market_state", v.marketState},
 		{"structure", v.structure.toOJ()},
 		{"reason", v.reason},
@@ -1203,6 +1576,7 @@ func decodeStructure(raw json.RawMessage) (*structure, error) {
 		st.session = &s
 	}
 	st.situation = rawSub(raw, "situation")
+	st.marketContext = rawSub(raw, "market_context")
 	st.chartReads = rawSub(raw, "chart_reads")
 	st.tfAgreement = rawSub(raw, "tf_agreement")
 	st.confluence = rawSub(raw, "confluence")

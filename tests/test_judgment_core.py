@@ -401,7 +401,14 @@ def test_deterministic_same_structure_same_verdict():
 def test_confidence_is_the_agreement_share():
     """Confidence is the share of measured reads agreeing
     with the measured direction — a count, never a hand-set
-    formula."""
+    formula — CAPPED at the uncalibrated cap (audit P1: a
+    full-agreement share is not certainty; no out-of-sample
+    calibration of the read-share exists yet, so the record
+    names the cap in confidence_basis).  Updated 2026-12-08
+    for the P1 cap; the share itself is unchanged."""
+    from goldenswing.execution.judgment import (
+        CONFIDENCE_UNCALIBRATED_CAP,
+    )
     up = _frame([3900.0] * 17 + [3901.0, 3903.0, 3905.0])
     structure = measure_decision_structure(
         candidate=_candidate(), evidence=_evidence(),
@@ -412,7 +419,8 @@ def test_confidence_is_the_agreement_share():
     agreeing = len(structure.reads_for(verdict["direction"]))
     assert present > 0
     assert verdict["confidence"] == pytest.approx(
-        agreeing / present)
+        min(agreeing / present, CONFIDENCE_UNCALIBRATED_CAP))
+    assert "uncalibrated" in verdict["confidence_basis"]
 
 
 def test_structure_is_plain_data_for_the_record():
