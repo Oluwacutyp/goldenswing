@@ -21,7 +21,14 @@ from pathlib import Path
 
 import pandas as pd
 
-from .charts import Overlay, build_chart_spec, render_chart, visual_qa
+from .charts import (
+    Overlay,
+    build_chart_spec,
+    copy_library,
+    render_bundle_page,
+    render_chart_html,
+    visual_qa,
+)
 from .data import feed_snapshot_id, to_utc
 from .relationships import explain_relationships
 from .roles import TimeframeRoleMap
@@ -31,6 +38,12 @@ from .timeframe import get_timeframe_snapshot
 
 SLICE_TFS = ("H4", "H1", "M15", "M5", "M1")
 PLAYBOOK_VERSION = "qm_m5 v1 (repo 4bd5a5dd)"
+
+# When the setup's span (target - stop) is under this fraction of a
+# chart's visible price range, three separate price lines would cram
+# into a few pixels and their axis labels would collide — so the
+# setup is drawn as one shaded zone instead (see build_bundle).
+ZONE_THRESHOLD = 0.10
 
 
 @dataclass
@@ -188,6 +201,13 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
                 price=setup.entry, label="QM touch",
                 source="qm_m5 candidates scan"),
     ]
+    # Zone-vs-line rule: three price-axis labels need ~10% of the
+    # pane height to sit without colliding.  When the setup's span
+    # (target - stop) is under 10% of the chart's visible price
+    # range, the three lines would cram into a few pixels — so the
+    # setup is drawn as ONE shaded zone (stop..target) instead.
+    # On a tight chart the three separate lines are the honest view.
+    setup_span = setup.targets[0] - setup.stop
     charts = {}
     for tf in SLICE_TFS:
         # Setup overlays are drawn only on a chart whose visible
@@ -200,9 +220,23 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
         hi = float(view["high"].max())
         keep = [ov for ov in setup_overlays
                 if lo - 1.0 <= ov.price <= hi + 1.0]
+        lines = [ov for ov in keep
+                 if ov.kind in ("entry", "stop", "target")]
+        if (len(lines) == 3
+                and setup_span / (hi - lo) < ZONE_THRESHOLD):
+            keep = [ov for ov in keep
+                    if ov.kind not in ("entry", "stop", "target",
+                                       "touch")]
+            keep.append(Overlay(
+                kind="zone", timestamp=pd.Timestamp(setup.formed_ts),
+                price=setup.stop, price_end=setup.targets[0],
+                label=(f"M5 setup zone {setup.stop:.2f}-"
+                       f"{setup.targets[0]:.2f}"),
+                source="qm_m5 setup geometry"))
         spec = build_chart_spec(symbol, tf, as_of, frames[tf], states[tf],
                                 overlays=keep)
-        render_chart(spec, str(out_dir / f"chart_{tf.lower()}.png"))
+        render_chart_html(spec, str(out_dir / f"chart_{tf.lower()}.html"),
+                          symbol=symbol)
         charts[tf] = spec
 
     bundle = Bundle(
@@ -262,4 +296,9 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
             "charts": {tf: spec.as_dict()
                        for tf, spec in charts.items()},
         }, indent=2, sort_keys=True))
+    # Self-contained HTML bundle: the vendored Lightweight Charts
+    # library beside the pages (offline, no CDN, no build step),
+    # one page with all five charts, plus one page per chart.
+    copy_library(out_dir)
+    render_bundle_page(bundle, str(out_dir / "bundle.html"))
     return bundle

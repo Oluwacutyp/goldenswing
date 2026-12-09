@@ -69,9 +69,9 @@ def main() -> int:
     print(f"\nSimulated outcome: {bundle.outcome.as_dict()}")
     print(f"\nBundle: {out_dir}")
     for tf, spec in bundle.charts.items():
-        print(f"  chart_{tf.lower()}.png  ({len(spec.candles)} candles, "
+        print(f"  {Path(spec.image_path).name}  ({len(spec.candles)} candles, "
               f"{len(spec.overlays)} overlays)")
-    print("  run_record.json  bundle.json")
+    print("  bundle.html  run_record.json  bundle.json")
     print(f"\nFeed snapshot: {bundle.feed_snapshot_id}")
     return 0
 

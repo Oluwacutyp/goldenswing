@@ -249,3 +249,132 @@ def test_run_record_is_reproducible():
     assert r1["timeframes"]["M1"]["source"] != ""
     assert r1["relationships"]
     assert r1["signal"]["entry"] == pytest.approx(4323.87, abs=0.01)
+
+
+# --- Charts rebuild (owner verdict 2026-12-08: the matplotlib PNGs
+# are POOR).  The renderer is now TradingView Lightweight Charts
+# (JS, dark theme, vendored library, no build step); the canonical
+# chart spec objects do NOT change, only the renderer. ---
+
+
+def test_html_bundle_is_produced():
+    """The bundle is a self-contained HTML page (one page, five
+    charts) plus one HTML file per chart, and the vendored
+    Lightweight Charts library sits beside them — no CDN, no build
+    step, openable in a browser on the owner's box."""
+    from goldenswing.intelligence.bundle import build_bundle
+    frames = _frames()
+    bundle = build_bundle(SYMBOL, AS_OF, frames)
+    out_dir = Path(bundle.out_dir)
+    page = out_dir / "bundle.html"
+    assert page.exists()
+    html = page.read_text()
+    assert "LightweightCharts" in html
+    assert "bundle" in html.lower()
+    lib = out_dir / "lightweight-charts.standalone.production.js"
+    assert lib.exists()
+    assert lib.stat().st_size > 100_000
+    lib_text = lib.read_text()
+    assert "LightweightCharts" in lib_text  # defines window.LightweightCharts
+    assert "5.0.8" in lib_text[:500]  # pinned version in the header
+    for tf in ("H4", "H1", "M15", "M5", "M1"):
+        f = out_dir / f"chart_{tf.lower()}.html"
+        assert f.exists()
+        text = f.read_text()
+        assert "LightweightCharts" in text
+        assert tf in text
+        # The chart's own candles are embedded in the page.
+        assert f'"timeframe": "{tf}"' in text or f"{tf}" in text
+        assert len(bundle.charts[tf].candles) == 60
+        # image_path now points at the HTML file, not a PNG.
+        assert bundle.charts[tf].image_path == str(f)
+
+
+def test_setup_zone_on_wide_charts_lines_on_tight_charts():
+    """Setup overlays ONLY where they belong: on a chart whose
+    visible range is wide against the setup's span, the three M5
+    levels are ONE shaded zone (labelled with the range), not three
+    lines crammed into a few pixels; on a tight chart they are the
+    three separate price lines.  Labels must never collide."""
+    from goldenswing.intelligence.bundle import build_bundle
+    frames = _frames()
+    bundle = build_bundle(SYMBOL, AS_OF, frames)
+    for tf in ("H4", "H1"):
+        kinds = {ov.kind for ov in bundle.charts[tf].overlays}
+        assert "zone" in kinds, f"{tf} must carry the setup as a zone"
+        assert not ({"entry", "stop", "target"} & kinds), (
+            f"{tf} must not carry three crammed setup lines")
+        zone = next(ov for ov in bundle.charts[tf].overlays
+                    if ov.kind == "zone")
+        assert zone.price == pytest.approx(4320.64, abs=0.01)
+        assert zone.price_end == pytest.approx(4330.395, abs=0.01)
+        assert "4320.64" in zone.label and "4330.40" in zone.label
+    for tf in ("M15", "M5"):
+        kinds = {ov.kind for ov in bundle.charts[tf].overlays}
+        assert {"entry", "stop", "target"} <= kinds, (
+            f"{tf} must carry the three separate setup lines")
+        assert "zone" not in kinds
+    # M1: entry + target are in the 60-bar window, but the stop
+    # (4320.64) sits below the window's low (4322.65) — it is
+    # genuinely off-chart there, so it is honestly absent, not drawn
+    # as a line the price never reached.  No zone on M1 either.
+    m1_kinds = {ov.kind for ov in bundle.charts["M1"].overlays}
+    assert {"entry", "target"} <= m1_kinds
+    assert "stop" not in m1_kinds
+    assert "zone" not in m1_kinds
+    # On M5 the three lines are far enough apart to label cleanly.
+    m5 = {ov.kind: ov.price for ov in bundle.charts["M5"].overlays
+          if ov.kind in ("entry", "stop", "target")}
+    assert m5["entry"] - m5["stop"] > 3.0
+    assert m5["target"] - m5["entry"] > 6.0
+
+
+def test_html_charts_carry_volume_where_real():
+    """Candles carry volume; the volume pane is real where the feed
+    has it and honestly absent where it does not (M1 is a bid feed
+    with no volume — no invented bars)."""
+    from goldenswing.intelligence.bundle import build_bundle
+    frames = _frames()
+    bundle = build_bundle(SYMBOL, AS_OF, frames)
+    for tf in ("H4", "H1", "M15", "M5"):
+        vols = [c.get("volume", 0) for c in bundle.charts[tf].candles]
+        assert len(vols) == 60
+        assert sum(vols) > 0, f"{tf} must have real volume"
+    m1_vols = [c.get("volume", 0) for c in bundle.charts["M1"].candles]
+    assert all(v == 0 for v in m1_vols)
+    m1_html = Path(bundle.out_dir, "chart_m1.html").read_text()
+    assert "no volume" in m1_html.lower()
+
+
+def test_html_bundle_no_lookahead():
+    """Every candle and overlay embedded in the HTML bundle is at or
+    before as_of — the renderer never leaks a future bar."""
+    import re
+
+    from goldenswing.intelligence.bundle import build_bundle
+    frames = _frames()
+    bundle = build_bundle(SYMBOL, AS_OF, frames)
+    page = Path(bundle.out_dir, "bundle.html").read_text()
+    for m in re.finditer(r'"time":\s*(\d+)', page):
+        ts = pd.Timestamp(int(m.group(1)), unit="s", tz="UTC")
+        assert ts <= AS_OF, f"future candle in bundle: {ts}"
+
+
+def test_visual_qa_still_passes_with_zones():
+    """Deterministic visual QA (§7.4) still passes on the rebuilt
+    bundle — and it now also guards the zone: a zone whose bounds
+    are moved off the real setup prices must fail."""
+    from goldenswing.intelligence.bundle import build_bundle
+    from goldenswing.intelligence.charts import visual_qa
+    frames = _frames()
+    bundle = build_bundle(SYMBOL, AS_OF, frames)
+    report = visual_qa(bundle)
+    assert report.passed
+    assert report.checked > 0
+    assert report.failures == []
+    zone = next(ov for ov in bundle.charts["H4"].overlays
+                if ov.kind == "zone")
+    zone.price_end = zone.price_end + 50.0  # move it off the real target
+    report2 = visual_qa(bundle)
+    assert not report2.passed
+    assert report2.failures
