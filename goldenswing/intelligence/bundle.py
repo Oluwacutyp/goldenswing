@@ -1,7 +1,8 @@
 """Signal chart bundle + reproducible run record (blueprint §7.3).
 
 One bundle per decision:
-- one chart per timeframe materially used (H4, H1, M15, M5, M1);
+- one chart per timeframe materially used (D1, H4, H2, H1, M30, M15,
+  M5, M3, M1 — the nine);
 - one synchronized as-of timestamp + feed snapshot ID;
 - exact overlay objects in data coordinates (time and price);
 - a concise thesis annotation (what formed, what triggered, what
@@ -29,14 +30,15 @@ from .charts import (
     render_chart_html,
     visual_qa,
 )
-from .data import feed_snapshot_id, to_utc
+from .data import NINE_TFS, feed_snapshot_id, to_utc
 from .relationships import explain_relationships
 from .roles import TimeframeRoleMap
 from .setup import Setup
 from .simulate import SimulatedOutcome, simulate_setup
 from .timeframe import get_timeframe_snapshot
 
-SLICE_TFS = ("H4", "H1", "M15", "M5", "M1")
+# The nine slice timeframes, ladder order (top first).
+SLICE_TFS = NINE_TFS
 PLAYBOOK_VERSION = "qm_m5 v1 (repo 4bd5a5dd)"
 
 # When the setup's span (target - stop) is under this fraction of a
@@ -116,6 +118,8 @@ def _find_qm_setup(m5_frame: pd.DataFrame, as_of: pd.Timestamp) -> Setup:
     from goldenswing.playbooks.base import EngineContext
     from goldenswing.playbooks.qm_m5 import QMM5Playbook
 
+    from .playbooks import role_map_for
+
     pb = QMM5Playbook()
     ctx = EngineContext(df=m5_frame, states=[], years=1.0,
                         instrument="XAUUSD")
@@ -131,11 +135,10 @@ def _find_qm_setup(m5_frame: pd.DataFrame, as_of: pd.Timestamp) -> Setup:
     sig = best.outcome.signal
     touch_ts = m5_frame.index[sig.index]
     direction = int(sig.direction)
-    role_map = TimeframeRoleMap(
-        context_tf="H4", formation_tf="M5", refinement_tf="M15",
-        trigger_tf="M5", entry_tf="M5", management_tf="M5",
-        invalidation_tf="M5",
-        expected_horizon="M5 scalp, 30-120 min")
+    # The bundle's established map, from the one source of truth
+    # (intelligence.playbooks.role_map_for) — the migration's qm_m5
+    # map is the same object, so the two cannot drift.
+    role_map = role_map_for("qm_m5")
     setup = Setup(
         setup_id=(f"qm_m5-{touch_ts.strftime('%Y%m%d-%H%M')}-"
                   f"{'long' if direction > 0 else 'short'}"),
@@ -167,8 +170,9 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     setup = _find_qm_setup(frames["M5"], as_of)
 
     # Thesis annotation (what formed / triggered / confirms / invalidates).
-    h4, h1, m15, m5 = (states["H4"], states["H1"], states["M15"],
-                       states["M5"])
+    d1, h4, h2, h1, m30, m15, m5, m3 = (
+        states["D1"], states["H4"], states["H2"], states["H1"],
+        states["M30"], states["M15"], states["M5"], states["M3"])
     thesis = Thesis(
         formed=(f"QM pattern on M5: head, neckline break, retracement "
                 f"to the QM level {setup.entry:.2f}, touch at "
@@ -176,9 +180,12 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
         triggered=(f"Price touched the QM level {setup.entry:.2f} on "
                    f"M5 at {pd.Timestamp(setup.formed_ts)}; "
                    f"displacement through the neckline preceded it"),
-        confirms=(f"H4 {h4.structure}/{h4.regime} context; H1 "
-                  f"{h1.structure}/{h1.regime}; M15 {m15.structure}/"
-                  f"{m15.regime}; M5 {m5.structure}/{m5.regime}"),
+        confirms=(f"D1 {d1.structure}/{d1.regime} context; H4 "
+                  f"{h4.structure}/{h4.regime}; H2 {h2.structure}/"
+                  f"{h2.regime}; H1 {h1.structure}/{h1.regime}; M30 "
+                  f"{m30.structure}/{m30.regime}; M15 {m15.structure}/"
+                  f"{m15.regime}; M5 {m5.structure}/{m5.regime}; M3 "
+                  f"{m3.structure}/{m3.regime}"),
         invalidates=(f"A close through the stop {setup.stop:.2f} "
                      f"invalidates the thesis; the setup expires if "
                      f"the entry is not reached within the expected "
@@ -298,7 +305,7 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
         }, indent=2, sort_keys=True))
     # Self-contained HTML bundle: the vendored Lightweight Charts
     # library beside the pages (offline, no CDN, no build step),
-    # one page with all five charts, plus one page per chart.
+    # one page with all nine charts, plus one page per chart.
     copy_library(out_dir)
     render_bundle_page(bundle, str(out_dir / "bundle.html"))
     return bundle

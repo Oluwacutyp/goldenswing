@@ -21,16 +21,24 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .data import TF_MINUTES, to_utc
+from .data import NINE_TFS, TF_MINUTES, to_utc
 
 STRUCTURES = ("uptrend", "downtrend", "range", "unclear")
 REGIMES = ("trend", "range", "compression", "transition", "unclear")
 
+# The ladder, top first; each timeframe's context is the one above
+# it (D1 is its own context — W1 is not in the slice).
+LADDER = NINE_TFS
+
 SOURCE_BY_TF = {
+    "D1": "derived:closed-H1 (oanda)",
     "H4": "derived:closed-H1 (oanda)",
+    "H2": "derived:closed-H1 (oanda)",
     "H1": "oanda XAUUSD H1",
+    "M30": "derived:closed-M15 (oanda)",
     "M15": "oanda XAUUSD M15",
     "M5": "oanda XAUUSD M5",
+    "M3": "derived:closed-M1 (dukascopy)",
     "M1": "dukascopy XAUUSD bid M1",
 }
 

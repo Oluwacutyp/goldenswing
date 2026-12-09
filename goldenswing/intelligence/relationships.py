@@ -22,6 +22,10 @@ Relationship kinds:
   by structural confirmation on another.
 - ``sequence`` — a higher-timeframe formation followed by the
   expected lower-timeframe displacement/shift/retest/trigger.
+- ``range_test`` — a lower timeframe is trending inside a
+  higher-timeframe range: it is testing the range, not yet a
+  breakout and not a conflict (the higher timeframe has not
+  been invalidated).
 - ``stale_or_missing`` — a timeframe's read is stale or absent.
 """
 from __future__ import annotations
@@ -33,7 +37,8 @@ import pandas as pd
 from .timeframe import TimeframeState
 
 KINDS = ("alignment", "pullback", "conflict", "reversal_attempt",
-         "sweep_confirmation", "sequence", "stale_or_missing")
+         "sweep_confirmation", "sequence", "range_test",
+         "stale_or_missing")
 
 
 @dataclass(frozen=True)
@@ -90,6 +95,20 @@ def _pair_relation(hi: TimeframeState, lo: TimeframeState,
             description=(f"{lo.timeframe} agrees with {hi.timeframe}: "
                          f"both {hi_s}"),
             evidence=ev, confidence=0.8, timestamp=as_of)
+    if hi_s == "range" and lo_s == "range":
+        return Relationship(
+            kind="alignment", from_tf=hi.timeframe, to_tf=lo.timeframe,
+            description=(f"{lo.timeframe} agrees with {hi.timeframe}: "
+                         f"both ranging — no disagreement to name"),
+            evidence=ev, confidence=0.8, timestamp=as_of)
+    if hi_s == "range" and lo_s in ("uptrend", "downtrend"):
+        return Relationship(
+            kind="range_test", from_tf=hi.timeframe, to_tf=lo.timeframe,
+            description=(f"{lo.timeframe} is {lo_s} inside the "
+                         f"{hi.timeframe} range — the lower timeframe "
+                         f"is testing the range, not yet a breakout "
+                         f"and not a conflict"),
+            evidence=ev, confidence=0.6, timestamp=as_of)
     if hi_s in ("uptrend", "downtrend") and lo_s == "range":
         return Relationship(
             kind="pullback", from_tf=hi.timeframe, to_tf=lo.timeframe,
@@ -131,12 +150,14 @@ def _pair_relation(hi: TimeframeState, lo: TimeframeState,
 
 def explain_relationships(
         states: dict[str, TimeframeState]) -> RelationshipExplanation:
-    """Build typed relationships over the five independent states and
-    a plain-language explanation.  Adjacent timeframe pairs are
-    compared (H4→H1, H1→M15, M15→M5, M5→M1) plus the H4→M5
-    sequence (formation → trigger)."""
+    """Build typed relationships over the independent states and a
+    plain-language explanation.  Adjacent timeframe pairs are
+    compared down the nine-ladder (D1→H4→H2→H1→M30→M15→M5→M3→M1)
+    plus the H4→M5 sequence (formation → trigger).  Pairs are only
+    built for timeframes present in ``states``."""
     as_of = max(s.as_of for s in states.values())
-    pairs = [("H4", "H1"), ("H1", "M15"), ("M15", "M5"), ("M5", "M1")]
+    pairs = [("D1", "H4"), ("H4", "H2"), ("H2", "H1"), ("H1", "M30"),
+             ("M30", "M15"), ("M15", "M5"), ("M5", "M3"), ("M3", "M1")]
     rels: list[Relationship] = []
     for hi_tf, lo_tf in pairs:
         if hi_tf in states and lo_tf in states:

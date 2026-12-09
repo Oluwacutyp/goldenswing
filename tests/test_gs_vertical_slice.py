@@ -40,11 +40,12 @@ def _frames():
 
 def test_independent_snapshot_per_timeframe():
     """Each timeframe has its own reader/state — never overwritten by
-    another timeframe's read (blueprint §4.1)."""
+    another timeframe's read (blueprint §4.1).  Nine timeframes now."""
     from goldenswing.intelligence.timeframe import get_timeframe_snapshot
     frames = _frames()
     states = {tf: get_timeframe_snapshot(SYMBOL, tf, AS_OF, frames)
-              for tf in ("H4", "H1", "M15", "M5", "M1")}
+              for tf in ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+                         "M3", "M1")}
     for tf, st in states.items():
         assert st.timeframe == tf
         assert st.symbol == SYMBOL
@@ -55,7 +56,7 @@ def test_independent_snapshot_per_timeframe():
         assert st.atr > 0
         assert st.n_bars > 0
         assert st.data_quality == "ok"
-    # The five reads are independent: H4's structure is H4's own, not
+    # The nine reads are independent: H4's structure is H4's own, not
     # a copy of H1's, and M1's last close is M1's own bar.
     assert states["M1"].last_close_ts == pd.Timestamp(
         "2026-09-16 08:14:00", tz="UTC")
@@ -63,6 +64,14 @@ def test_independent_snapshot_per_timeframe():
         "2026-09-16 07:00:00", tz="UTC")
     assert states["H4"].last_close_ts == pd.Timestamp(
         "2026-09-16 04:00:00", tz="UTC")
+    assert states["D1"].last_close_ts == pd.Timestamp(
+        "2026-09-15", tz="UTC")
+    assert states["H2"].last_close_ts == pd.Timestamp(
+        "2026-09-16 06:00:00", tz="UTC")
+    assert states["M30"].last_close_ts == pd.Timestamp(
+        "2026-09-16 07:30:00", tz="UTC")
+    assert states["M3"].last_close_ts == pd.Timestamp(
+        "2026-09-16 08:12:00", tz="UTC")
 
 
 def test_m1_reader_uses_real_m1_bars():
@@ -104,8 +113,9 @@ def test_no_lookahead_in_snapshots():
     """Every snapshot uses only bars closed by its as_of."""
     from goldenswing.intelligence.timeframe import get_timeframe_snapshot
     frames = _frames()
-    for tf, minutes in (("H4", 240), ("H1", 60), ("M15", 15),
-                        ("M5", 5), ("M1", 1)):
+    for tf, minutes in (("D1", 1440), ("H4", 240), ("H2", 120),
+                        ("H1", 60), ("M30", 30), ("M15", 15),
+                        ("M5", 5), ("M3", 3), ("M1", 1)):
         st = get_timeframe_snapshot(SYMBOL, tf, AS_OF, frames)
         assert st.last_close_ts + pd.Timedelta(minutes=minutes) <= AS_OF
         assert st.last_close_ts <= AS_OF
@@ -119,13 +129,14 @@ def test_relationships_are_typed_not_a_vote():
     from goldenswing.intelligence.timeframe import get_timeframe_snapshot
     frames = _frames()
     states = {tf: get_timeframe_snapshot(SYMBOL, tf, AS_OF, frames)
-              for tf in ("H4", "H1", "M15", "M5", "M1")}
+              for tf in ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+                         "M3", "M1")}
     rels = explain_relationships(states)
-    assert len(rels.relationships) >= 3
+    assert len(rels.relationships) >= 8
     kinds = {r.kind for r in rels.relationships}
     assert kinds <= {"alignment", "pullback", "conflict",
                      "reversal_attempt", "sweep_confirmation",
-                     "stale_or_missing", "sequence"}
+                     "stale_or_missing", "sequence", "range_test"}
     assert "mixed" not in kinds and "vote" not in kinds
     for r in rels.relationships:
         assert r.from_tf in states and r.to_tf in states
@@ -165,8 +176,8 @@ def test_setup_carries_immutable_role_map():
     assert setup.history[-1]["reason"] == "QM touch confirmed on M5"
 
 
-def test_chart_bundle_five_synchronized_charts():
-    """One chart per timeframe, one synchronized as-of + feed
+def test_chart_bundle_nine_synchronized_charts():
+    """One chart per timeframe (nine), one synchronized as-of + feed
     snapshot ID, overlays in data coordinates (time and price),
     thesis annotation, strategy version, role map, provenance
     (blueprint §7.3)."""
@@ -175,7 +186,8 @@ def test_chart_bundle_five_synchronized_charts():
     bundle = build_bundle(SYMBOL, AS_OF, frames)
     assert bundle.as_of == AS_OF
     assert bundle.feed_snapshot_id  # one snapshot ID for the bundle
-    assert set(bundle.charts) == {"H4", "H1", "M15", "M5", "M1"}
+    assert set(bundle.charts) == {"D1", "H4", "H2", "H1", "M30", "M15",
+                                  "M5", "M3", "M1"}
     for tf, spec in bundle.charts.items():
         assert spec.timeframe == tf
         assert spec.as_of == AS_OF

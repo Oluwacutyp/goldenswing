@@ -5,13 +5,20 @@ Sources (all real, no fabricated bars):
 - M1: Dukascopy bid M1 (``xauusd_bid_m1_YYYY_MM.csv``), UTC, one file
   per calendar month.  M1 is NEVER manufactured from M5/M15/H1
   (charter §3.3, blueprint §4.2).
-- H4: aggregated from CLOSED H1 bars only (H4 is composed of H1
-  bars; aggregation from complete lower bars is the charter's own
-  rule, §3.3).  Never from a higher timeframe.
+- D1 / H4 / H2: aggregated from CLOSED H1 bars only (a higher
+  timeframe is composed of complete lower bars; aggregation from
+  complete lower bars is the charter's own rule, §3.3).  Never from
+  a higher timeframe.
+- M30: aggregated from CLOSED M15 bars only (two M15 bars).
+- M3: aggregated from CLOSED M1 bars only (three M1 bars).
 
 Closed-bar rule (no lookahead): a bar opening at ``t`` with duration
 ``d`` is closed iff ``t + d <= as_of``.  ``load_frames`` returns only
-closed bars for every timeframe.
+closed bars for every timeframe — including the derived ones: a
+derived bar whose window has not closed by ``as_of`` is dropped
+(the forming day/hour is not in the frame).  A window with NO lower
+bars produces NO derived bar (the gap is a named absence, never
+forward-filled).
 """
 from __future__ import annotations
 
@@ -20,8 +27,17 @@ from pathlib import Path
 
 import pandas as pd
 
-TF_MINUTES = {"H4": 240, "H1": 60, "M30": 30, "M15": 15, "M5": 5, "M1": 1}
-SLICE_TFS = ("H4", "H1", "M15", "M5", "M1")
+TF_MINUTES = {"D1": 1440, "H4": 240, "H2": 120, "H1": 60, "M30": 30,
+              "M15": 15, "M5": 5, "M3": 3, "M1": 1}
+# The nine timeframes, top of the ladder first.
+NINE_TFS = ("D1", "H4", "H2", "H1", "M30", "M15", "M5", "M3", "M1")
+# The original five-timeframe slice; kept as an alias (the nine are
+# the slice now).
+SLICE_TFS = NINE_TFS
+# One step above each timeframe on the nine-ladder (D1 has no higher
+# timeframe in the slice — it is its own context).
+ABOVE_TF = {"H4": "D1", "H2": "H4", "H1": "H2", "M30": "H1",
+            "M15": "M30", "M5": "M15", "M3": "M5", "M1": "M3"}
 
 
 def default_m1_dir() -> Path:
@@ -89,22 +105,49 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     return out[["open", "high", "low", "close", "volume"]]
 
 
-def _h4_from_h1(h1_closed: pd.DataFrame) -> pd.DataFrame:
-    """H4 bars from closed H1 bars, aligned to UTC day start."""
-    h4 = h1_closed.resample("4h", origin="start_day").agg(
+def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
+                as_of: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Aggregate a higher timeframe from a lower frame's bars.
+
+    ``rule`` is the pandas resample rule (``"24h"`` / ``"4h"`` /
+    ``"2h"`` / ``"30min"`` / ``"3min"``), aligned to the UTC day
+    start so H2 sits on even hours, D1 on midnight, M30 on :00/:30
+    and M3 on 3-minute boundaries.  A window with no lower bars
+    produces NO bar (dropna — the gap is never forward-filled).
+    When ``as_of`` is given, a bar whose window has not closed by
+    ``as_of`` is dropped — the derived frame is closed-bars-only
+    for ANY as_of, so the snapshot's last-close assertion holds
+    (this also fixes the latent H4 case: the old ``_h4_from_h1``
+    kept a forming H4 bar whenever as_of fell inside its window).
+    When ``as_of`` is None (forward replay), bars are returned by
+    their open time with no closed filter — the replay reads them
+    as completed bars, like the native forward frames."""
+    agg = lower.resample(rule, origin="start_day").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last",
          "volume": "sum"})
-    return h4.dropna(subset=["open", "high", "low", "close"])
+    agg = agg.dropna(subset=["open", "high", "low", "close"])
+    if as_of is not None:
+        # Closed bars only: window end <= as_of.
+        agg = agg[agg.index + pd.Timedelta(minutes=minutes) <= as_of]
+    return agg
+
+
+def _h4_from_h1(h1_closed: pd.DataFrame,
+                as_of: pd.Timestamp) -> pd.DataFrame:
+    """H4 bars from closed H1 bars, aligned to UTC day start."""
+    return _aggregate(h1_closed, "4h", 240, as_of)
 
 
 def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
                 m1_dir: Path | str | None = None,
                 m1_lookback_days: int = 10) -> dict[str, pd.DataFrame]:
-    """Load all five slice timeframes as closed-bars-only frames.
+    """Load all nine slice timeframes as closed-bars-only frames.
 
-    Returns ``{"H4": df, "H1": df, "M15": df, "M5": df, "M1": df}``
-    where every bar in every frame closed at or before ``as_of``.
-    H4 is derived from closed H1; M1 is real Dukascopy bid M1.
+    Returns ``{"D1": df, "H4": df, "H2": df, "H1": df, "M30": df,
+    "M15": df, "M5": df, "M3": df, "M1": df}`` where every bar in
+    every frame closed at or before ``as_of``.  D1/H4/H2 are derived
+    from closed H1; M30 from closed M15; M3 from closed M1; M1 is
+    real Dukascopy bid M1.
     """
     as_of = to_utc(as_of)
     data_dir = Path(data_dir) if data_dir else DEFAULT_DATA_DIR
@@ -120,15 +163,24 @@ def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
                  as_of, "M5")
     m1_start = as_of - pd.Timedelta(days=m1_lookback_days)
     m1 = _closed(_load_m1(m1_dir, m1_start, as_of), as_of, "M1")
-    h4 = _h4_from_h1(h1)
+    d1 = _aggregate(h1, "24h", 1440, as_of)
+    h4 = _h4_from_h1(h1, as_of)
+    h2 = _aggregate(h1, "2h", 120, as_of)
+    m30 = _aggregate(m15, "30min", 30, as_of)
+    m3 = _aggregate(m1, "3min", 3, as_of)
 
     # Keep a bounded history per timeframe (enough for structure/ATR).
-    # H1 is kept long enough to cover the H4 window (300 H4 bars =
-    # 1200 H1 bars) so the frames stay consistent.
-    keep = {"H4": 300, "H1": 1300, "M15": 800, "M5": 1200, "M1": 8000}
-    frames = {"H4": h4.tail(keep["H4"]), "H1": h1.tail(keep["H1"]),
+    # H1 is kept long enough to cover the D1 window (60 D1 bars =
+    # 1440 H1 bars) and the H4 window (300 H4 bars = 1200 H1 bars)
+    # so the frames stay consistent.  M15 is kept long enough to
+    # cover the M30 window (400 M30 bars = 800 M15 bars).
+    keep = {"D1": 60, "H4": 300, "H2": 300, "H1": 1500, "M30": 400,
+            "M15": 900, "M5": 1200, "M3": 1200, "M1": 8000}
+    frames = {"D1": d1.tail(keep["D1"]), "H4": h4.tail(keep["H4"]),
+              "H2": h2.tail(keep["H2"]), "H1": h1.tail(keep["H1"]),
+              "M30": m30.tail(keep["M30"]),
               "M15": m15.tail(keep["M15"]), "M5": m5.tail(keep["M5"]),
-              "M1": m1.tail(keep["M1"])}
+              "M3": m3.tail(keep["M3"]), "M1": m1.tail(keep["M1"])}
     for tf, df in frames.items():
         if len(df) == 0:
             raise ValueError(f"no closed {tf} bars at or before {as_of}")
@@ -159,6 +211,25 @@ def load_forward(as_of: pd.Timestamp, tf: str,
     elif tf == "H1":
         frame = _load_oanda(
             data_dir / "OANDA_XAU_USD_H1_20241001_20261012.csv")
+    elif tf in ("D1", "H4", "H2"):
+        # Derived from the H1 file (forward replay: bars by open
+        # time, no closed filter — like the native forward frames).
+        h1 = _load_oanda(
+            data_dir / "OANDA_XAU_USD_H1_20241001_20261012.csv")
+        rule = {"D1": "24h", "H4": "4h", "H2": "2h"}[tf]
+        frame = _aggregate(h1, rule, TF_MINUTES[tf])
+        return frame[(frame.index > as_of) & (frame.index <= end)].copy()
+    elif tf == "M30":
+        m15 = _load_oanda(
+            data_dir / "OANDA_XAU_USD_M15_20241001_20261012.csv")
+        frame = _aggregate(m15, "30min", 30)
+        return frame[(frame.index > as_of) & (frame.index <= end)].copy()
+    elif tf == "M3":
+        if m1_dir is None:
+            m1_dir = default_m1_dir()
+        m1 = _load_m1(Path(m1_dir), as_of, end)
+        frame = _aggregate(m1, "3min", 3)
+        return frame[(frame.index > as_of) & (frame.index <= end)].copy()
     else:
         raise ValueError(f"no forward loader for {tf}")
     return frame[(frame.index > as_of) & (frame.index <= end)].copy()

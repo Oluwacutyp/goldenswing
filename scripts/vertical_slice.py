@@ -1,11 +1,11 @@
 """Vertical slice driver — one complete slice end to end.
 
 Receives real historical XAUUSD data, maintains independent
-H4/H1/M15/M5/M1 intelligence, generates five synchronized charts,
-explains the relationships, evaluates one genuine QM M5 opportunity
-with its own immutable timeframe-role map, produces an explainable
-signal + chart bundle, tracks the setup through simulated execution,
-and records the whole run.
+D1/H4/H2/H1/M30/M15/M5/M3/M1 intelligence, generates nine
+synchronized charts, explains the relationships, evaluates one
+genuine QM M5 opportunity with its own immutable timeframe-role
+map, produces an explainable signal + chart bundle, tracks the
+setup through simulated execution, and records the whole run.
 
 Simulated execution ONLY — never the live executor.
 

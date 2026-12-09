@@ -162,7 +162,7 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
 # boundary is sparse enough to read; on H1/H4 a bar spans sessions,
 # so the session is named in the header instead.
 SESSION_OPENS = ((0, "ASIA"), (7, "LDN"), (12, "NY"))
-SESSION_TFS = ("M15", "M5", "M1")
+SESSION_TFS = ("M30", "M15", "M5", "M3", "M1")
 
 
 def session_markers(spec: ChartSpec) -> list[dict]:
@@ -461,7 +461,7 @@ window.addEventListener('resize', function () {{
 
 def render_bundle_page(bundle, path: str) -> str:
     """Render the whole bundle as one HTML page: thesis, setup,
-    relationships, and all five charts with a synchronized crosshair
+    relationships, and all nine charts with a synchronized crosshair
     (hovering one chart moves the crosshair on the others)."""
     datas = {tf: _chart_data(spec, bundle.symbol)
              for tf, spec in bundle.charts.items()}
@@ -475,7 +475,8 @@ def render_bundle_page(bundle, path: str) -> str:
     else:
         outcome_text = "not filled"
     sections = []
-    for tf in ("H4", "H1", "M15", "M5", "M1"):
+    # Ladder order: bundle.charts is built in NINE_TFS order.
+    for tf in bundle.charts:
         spec = bundle.charts[tf]
         sections.append(
             f'<h2>{bundle.symbol} {tf}</h2>\n'
@@ -516,7 +517,7 @@ invalidation {setup.role_map.invalidation_tf} &middot; horizon
 <b>Invalidates:</b> {bundle.thesis.invalidates}
 </div>
 <div class="meta"><b>How the timeframes relate:</b><br>{rel_text}</div>
-<p class="note">Hover any chart — the crosshair follows on all five.
+<p class="note">Hover any chart — the crosshair follows on all nine.
 Times in UTC. Markers and lines come from the canonical analysis
 objects; nothing is drawn that the data did not produce.</p>
 {''.join(sections)}
@@ -552,7 +553,7 @@ Object.keys(DATAS).forEach(function (tf) {{
 }});
 window.addEventListener('resize', function () {{
   // Keep each chart full width when the window changes size.
-  var ids = ['h4', 'h1', 'm15', 'm5', 'm1'];
+  var ids = Object.keys(DATAS).map(function (tf) {{ return tf.toLowerCase(); }});
   REGISTRY.forEach(function (c, i) {{
     var el = document.getElementById('chart-' + ids[i]);
     if (el) c.chart.applyOptions({{ width: el.clientWidth }});
