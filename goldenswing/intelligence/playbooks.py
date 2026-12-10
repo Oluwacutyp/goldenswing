@@ -15,15 +15,19 @@ A playbook that cannot be evaluated through the intelligence
 interfaces is recorded as BLOCKED with a named reason; it is never
 reported as "0 candidates" when it could not scan at all.
 
-Blocked (3) — the ``needs_states`` playbooks.  Their scan paths
-require featurized MarketState objects from the engine's
-FeatureEngine pipeline; the slice's independent TimeframeState is
-a different object, and passing ``[]`` silently finds nothing
-(fvg_midline, sweep_reversal) or crashes (trendline_retest).
-Threading the engine's MarketState reader for the formation frame
-(or porting the three detectors to read the slice's
-TimeframeState/swings directly) is the follow-up; until then they
-are blocked, not silent.
+States-gated (3) — the ``needs_states`` playbooks.  Their scan paths
+require featurized MarketState objects, so the migration threads the
+engine's own reader for their formation frame:
+``market_states_for`` calls ``read_and_featurize`` — the runner's
+``_scan_states`` shape, cached per clock keyed by (tf, last bar,
+len) so the three share one featurization.  A featurization failure
+is a BLOCKED result naming the exception, never a silent skip.
+
+Vol (2) — the volatility-expansion family is vol-state-defined on
+H4/H1/M15, so it is evaluated across all three clocks (one role map
+per clock, one record per clock) with the slice's own situation
+(``intelligence.situation.situation_from_slice``) threaded for the
+multi-timeframe corroboration read.
 
 Role-map derivation (from the registry spec + the families' own
 ``scenario_clocks``):
@@ -49,7 +53,7 @@ frames, and the migration only reads their candidates.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pandas as pd
 
@@ -57,12 +61,26 @@ from ..execution.playbook_registry import PLAYBOOK_NAMES, spec_for, trigger_tf_o
 from .data import ABOVE_TF, NINE_TFS
 from .roles import TimeframeRoleMap
 from .setup import Setup
+from .situation import situation_from_slice
 
 #: Playbooks whose scan path requires featurized MarketState
-#: objects (``needs_states = True`` on the class) — blocked with a
-#: named reason, never reported as "0 candidates".
+#: objects (``needs_states = True`` on the class) — the migration
+#: threads real featurized states for their formation frame (see
+#: ``market_states_for``), never [].
 STATES_GATED: tuple[str, ...] = (
     "fvg_midline", "sweep_reversal", "trendline_retest")
+
+#: The vol family's formation clocks (SPEC §6.2 / registry): the
+#: family is vol-state-defined on H4/H1/M15, and is evaluated
+#: across all three, one role map per clock.
+VOL_CLOCKS: tuple[str, ...] = ("H4", "H1", "M15")
+VOL_PLAYBOOKS: tuple[str, ...] = (
+    "vol_expansion_escape", "vol_failed_expansion")
+
+#: Cache for featurized formation frames, keyed exactly like the
+#: runner's ``_scan_states_cache`` — (clock, last bar, length) — so
+#: the three gated playbooks share one featurization per frame.
+_MARKET_STATES_CACHE: dict = {}
 
 #: The bundle's established role maps for the two QM natives
 #: (blueprint §6, exact names).  qm_m5's M15 refinement is the
@@ -82,6 +100,53 @@ _QM_ROLE_MAPS: dict[str, TimeframeRoleMap] = {
 
 #: The slice's repo state, for the per-playbook version stamp.
 PLAYBOOK_VERSION = "slice a535b517"
+
+
+def market_states_for(tf: str, frame: pd.DataFrame) -> list:
+    """Featurized MarketStates for one formation frame — the runner's
+    ``_scan_states`` shape: ``read_and_featurize`` on the frame,
+    cached per (clock, last bar, length) so the three gated
+    playbooks share one featurization.  Raises on featurization
+    failure; the caller records that as BLOCKED with the reason."""
+    key = (tf, frame.index[-1], len(frame))
+    cached = _MARKET_STATES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from ..features import read_and_featurize
+    states = read_and_featurize(frame, None)
+    _MARKET_STATES_CACHE[key] = states
+    return states
+
+
+def _vol_sequence_phases(frame: pd.DataFrame) -> dict[str, int]:
+    """The vol coil-sequence phases present in one clock's frame
+    (``live/vol_expansion.sequence_at`` over every bar): how many
+    bars read coil / triggered / accepted / rejected.  The
+    measurement core, run on the frame itself — what the clock
+    reads, before any corroboration."""
+    from collections import Counter
+
+    from ..live import vol_expansion as _vol
+    prep = _vol.PreparedFrame(frame)
+    phases: Counter = Counter()
+    for j in range(len(frame)):
+        seq = _vol.sequence_at(prep, j)
+        if seq is not None:
+            phases[seq["phase"]] += 1
+    return dict(phases)
+
+
+def _vol_clock_role_map(clock: str) -> TimeframeRoleMap:
+    """The vol family's role map for ONE formation clock: the clock
+    is its own formation, trigger, entry, management and
+    invalidation (the coil that formed on the clock is managed
+    against that clock); context is one step up the ladder; the
+    registry horizon is intraday on every clock."""
+    return TimeframeRoleMap(
+        context_tf=ABOVE_TF.get(clock, clock),
+        formation_tf=clock, refinement_tf=None, trigger_tf=clock,
+        entry_tf=clock, management_tf=clock, invalidation_tf=clock,
+        expected_horizon=f"{clock} intraday")
 
 
 def role_map_for(name: str) -> TimeframeRoleMap:
@@ -114,6 +179,9 @@ class PlaybookResult:
     setup: Setup | None = None
     n_candidates: int = 0
     reason: str = ""
+    thesis: str = ""       # the evaluated candidate's own thesis
+    clocks: dict = field(default_factory=dict)  # vol only: per-clock
+    # records {role_map, status, n_candidates, setup, phases, reason}
 
     def as_dict(self) -> dict:
         return {
@@ -123,6 +191,17 @@ class PlaybookResult:
             "setup": self.setup.as_dict() if self.setup else None,
             "n_candidates": self.n_candidates,
             "reason": self.reason,
+            "thesis": self.thesis,
+            "clocks": {
+                clock: {
+                    "role_map": rec["role_map"].as_dict(),
+                    "status": rec["status"],
+                    "n_candidates": rec["n_candidates"],
+                    "setup": (rec["setup"].as_dict()
+                              if rec.get("setup") else None),
+                    "phases": dict(rec.get("phases", {})),
+                    "reason": rec["reason"],
+                } for clock, rec in self.clocks.items()},
         }
 
 
@@ -151,15 +230,18 @@ def _candidate_ts(cand, trig_frame: pd.DataFrame) -> pd.Timestamp | None:
 
 
 def _candidate_to_setup(name: str, cand, trig_frame: pd.DataFrame,
-                        as_of: pd.Timestamp) -> Setup:
+                        as_of: pd.Timestamp,
+                        role_map: TimeframeRoleMap | None = None) -> Setup:
     """Convert the latest candidate into a Setup with its role map.
     The setup is the playbook's own signal — entry/stop/targets are
     its geometry, not invented — and it walks the lifecycle to
-    ``candidate``, as the bundle's QM setup does."""
+    ``candidate``, as the bundle's QM setup does.  ``role_map`` is
+    the per-clock map for multi-clock playbooks (vol); otherwise
+    the playbook's own map."""
     sig = cand.outcome.signal
     formed_ts = _signal_ts(sig, trig_frame)
     direction = int(sig.direction)
-    role_map = role_map_for(name)
+    role_map = role_map or role_map_for(name)
     setup = Setup(
         setup_id=(f"{name}-{formed_ts.strftime('%Y%m%d-%H%M')}-"
                   f"{'long' if direction > 0 else 'short'}"),
@@ -179,6 +261,124 @@ def _candidate_to_setup(name: str, cand, trig_frame: pd.DataFrame,
     return setup
 
 
+def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
+                    states: dict, as_of: pd.Timestamp) -> PlaybookResult:
+    """Evaluate a vol playbook across its full H4/H1/M15 contract.
+
+    One fresh instance per clock, the clock threaded with
+    ``set_formation_tf`` and the slice's own situation threaded with
+    ``set_situation`` (the multi-timeframe corroboration read comes
+    from the slice's independent frames, never a single-indicator
+    read).  Each clock's record names what that clock read:
+    sequence phases in the frame, candidates, and why no signal.
+    The top-level setup is the latest candidate across clocks."""
+    role_map = role_map_for(name)
+    spec = spec_for(name)
+    sit = situation_from_slice(states, frames, as_of)
+    clocks: dict[str, dict] = {}
+    latest: tuple | None = None  # (ts, cand, clock)
+    total_cands = 0
+    for clock in VOL_CLOCKS:
+        clock_rm = _vol_clock_role_map(clock)
+        frame = frames.get(clock)
+        if frame is None:
+            clocks[clock] = {
+                "role_map": clock_rm, "status": "error",
+                "n_candidates": 0, "setup": None, "phases": {},
+                "reason": f"missing frame: {clock} not in the slice frames"}
+            continue
+        phases = _vol_sequence_phases(frame)
+        try:
+            pb = spec.playbook_class()
+            pb.set_formation_tf(clock)
+            pb.set_situation(sit)
+            from ..playbooks.base import EngineContext
+            ctx = EngineContext(df=frame, states=[], years=1.0,
+                                instrument="XAUUSD")
+            cands = pb.candidates(ctx)
+        except Exception as e:  # noqa: BLE001 - reported, never swallowed
+            clocks[clock] = {
+                "role_map": clock_rm, "status": "error",
+                "n_candidates": 0, "setup": None, "phases": phases,
+                "reason": f"{type(e).__name__}: {e}"}
+            continue
+        total_cands += len(cands)
+        at_or_before = []
+        for cand in cands:
+            ts = _candidate_ts(cand, frame)
+            if ts is not None and ts <= as_of:
+                at_or_before.append((ts, cand))
+        at_or_before.sort(key=lambda pair: pair[0])
+        # Why no signal, in the clock's own words: no sequence at
+        # all, or sequences that died on corroboration (no other
+        # timeframe contracting at as_of — the nearest ratios ride
+        # on the reason so the claim is checkable).
+        reason = (f"{clock}: {len(cands)} candidates in the frame, "
+                  f"{len(at_or_before)} at or before {as_of}; "
+                  f"sequence phases {phases}")
+        if not at_or_before:
+            resolved = phases.get("accepted", 0) + phases.get("rejected", 0)
+            if resolved:
+                ratios = sorted(
+                    (rec["volatility"].get("atr_ratio"), tf)
+                    for tf, rec in sit["per_tf"].items()
+                    if rec["volatility"].get("atr_ratio") is not None)
+                nearest = ", ".join(
+                    f"{tf} {ratio:.2f}" for ratio, tf in ratios[:2])
+                reason += (f"; {resolved} resolved escape(s) found but "
+                           f"none corroborated — no other timeframe's "
+                           f"ATR state reads contracting at as_of "
+                           f"(nearest: {nearest}; threshold 0.75)")
+            elif not phases:
+                reason += "; no coil/triggered/accepted/rejected " \
+                    "sequence in the frame at all"
+        if at_or_before:
+            latest_ts, latest_cand = at_or_before[-1]
+            try:
+                clock_setup = _candidate_to_setup(
+                    name, latest_cand, frame, as_of, role_map=clock_rm)
+            except Exception as e:  # noqa: BLE001 - reported
+                clocks[clock] = {
+                    "role_map": clock_rm, "status": "error",
+                    "n_candidates": len(cands), "setup": None,
+                    "phases": phases,
+                    "reason": (reason + f"; setup conversion failed: "
+                               f"{type(e).__name__}: {e}")}
+                continue
+            clocks[clock] = {
+                "role_map": clock_rm, "status": "evaluated",
+                "n_candidates": len(cands), "setup": clock_setup,
+                "phases": phases,
+                "reason": (reason + f"; latest candidate formed "
+                           f"{latest_ts}")}
+            if latest is None or latest_ts > latest[0]:
+                latest = (latest_ts, latest_cand, clock)
+        else:
+            clocks[clock] = {
+                "role_map": clock_rm, "status": "no_signal",
+                "n_candidates": len(cands), "setup": None,
+                "phases": phases, "reason": reason}
+    if latest is not None:
+        latest_ts, latest_cand, latest_clock = latest
+        setup = clocks[latest_clock]["setup"]
+        return PlaybookResult(
+            name=name, status="evaluated", role_map=role_map,
+            setup=setup, n_candidates=total_cands,
+            reason=(f"latest candidate formed {latest_ts} on "
+                    f"{latest_clock} ({total_cands} across "
+                    f"H4/H1/M15)"),
+            thesis=getattr(latest_cand, "thesis", ""),
+            clocks=clocks)
+    return PlaybookResult(
+        name=name, status="no_signal", role_map=role_map,
+        n_candidates=total_cands,
+        reason=(f"no {name} candidate at or before {as_of} on any "
+                f"of H4/H1/M15 ({total_cands} in the frames); "
+                f"per-clock: " + "; ".join(
+                    f"{c}: {clocks[c]['reason']}" for c in VOL_CLOCKS)),
+        clocks=clocks)
+
+
 def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
                       states: dict, as_of: pd.Timestamp) -> PlaybookResult:
     """Evaluate one playbook through the intelligence interfaces.
@@ -187,20 +387,13 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
     frames/states; ``as_of`` is the decision instant.  The playbook
     runs its own ``candidates`` on its own formation/trigger frames
     and the latest candidate at or before ``as_of`` becomes the
-    setup — or an honest no-signal / blocked / error result."""
+    setup — or an honest no-signal / blocked / error result.  The
+    vol family is evaluated across its full H4/H1/M15 contract
+    (see ``_evaluate_vol``); the states-gated playbooks scan on
+    real featurized MarketStates for their formation frame."""
     role_map = role_map_for(name)
-    if name in STATES_GATED:
-        return PlaybookResult(
-            name=name, status="blocked", role_map=role_map,
-            reason=(f"{name} needs_states: its scan path requires "
-                    f"featurized MarketState objects from the "
-                    f"engine's FeatureEngine pipeline; the slice's "
-                    f"independent TimeframeState is a different "
-                    f"object.  Passing [] would silently find "
-                    f"nothing (or crash for trendline_retest). "
-                    f"Thread the engine's MarketState reader for "
-                    f"the formation frame, or port the detector to "
-                    f"read the slice's TimeframeState/swings."))
+    if name in VOL_PLAYBOOKS:
+        return _evaluate_vol(name, frames, states, as_of)
     spec = spec_for(name)
     if spec is None:
         return PlaybookResult(
@@ -215,6 +408,20 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
             name=name, status="error", role_map=role_map,
             reason=(f"missing frame: formation {formation_tf} or "
                     f"trigger {trigger_tf} not in the slice frames"))
+    # States-gated playbooks scan on real featurized MarketStates
+    # for their formation frame (the runner's _scan_states shape);
+    # every other playbook ignores the argument and keeps [].
+    mstates: list = []
+    if name in STATES_GATED:
+        try:
+            mstates = market_states_for(formation_tf, form_frame)
+        except Exception as e:  # noqa: BLE001 - reported, never swallowed
+            return PlaybookResult(
+                name=name, status="blocked", role_map=role_map,
+                reason=(f"{name} needs_states: featurization of the "
+                        f"{formation_tf} formation frame failed "
+                        f"({type(e).__name__}: {e}) — cannot scan "
+                        f"without featurized MarketStates."))
     try:
         pb = spec.playbook_class()
         # Thread the family's own frame APIs (the runner's shape):
@@ -235,7 +442,7 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
             scan_frame.attrs["frames"] = {
                 tf: frames[tf] for tf in NINE_TFS if tf in frames}
         from ..playbooks.base import EngineContext
-        ctx = EngineContext(df=scan_frame, states=[], years=1.0,
+        ctx = EngineContext(df=scan_frame, states=mstates, years=1.0,
                             instrument="XAUUSD")
         cands = pb.candidates(ctx)
     except Exception as e:  # noqa: BLE001 - reported, never swallowed
@@ -271,7 +478,8 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
         name=name, status="evaluated", role_map=role_map, setup=setup,
         n_candidates=len(cands),
         reason=(f"latest candidate formed {latest_ts} "
-                f"({len(cands)} in the frame)"))
+                f"({len(cands)} in the frame)"),
+        thesis=getattr(latest, "thesis", ""))
 
 
 def evaluate_all(frames: dict[str, pd.DataFrame], states: dict,

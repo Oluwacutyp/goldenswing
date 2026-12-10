@@ -2,10 +2,12 @@
 
 Every registered playbook declares its own blueprint §6 timeframe-role
 map and is evaluated through the independent timeframe states/frames
-— not through the old H1-centred warming loop.  A playbook that
-cannot be evaluated through the intelligence interfaces is recorded
-as BLOCKED with a named reason; it is never reported as "0
-candidates" when it could not scan at all.
+— not through the old H1-centred warming loop.  All 31 are evaluated
+(the 3 formerly states-gated playbooks now run on real featurized
+MarketStates threaded from the engine's reader — see
+test_gs_slice_setups.py); a playbook that cannot be evaluated is
+recorded as BLOCKED with a named reason, never as "0 candidates"
+when it could not scan at all.
 
 Each test FAILS on base a535b517 (no playbooks module, no D1 frame)
 and PASSES after the expansion lands.  No strategy rule is changed
@@ -27,9 +29,9 @@ M1_DIR = REPO / "tests" / "fixtures" / "m1"
 
 # The three playbooks whose scan path requires featurized MarketState
 # objects from the engine's FeatureEngine pipeline (they declare
-# ``needs_states = True``).  The slice's independent TimeframeState
-# is a different object; passing [] would silently find nothing
-# (fvg_midline, sweep_reversal) or crash (trendline_retest).
+# ``needs_states = True``).  The migration threads real featurized
+# states for their formation frame (see test_gs_slice_setups.py), so
+# they evaluate like the other 28 — they are never blocked.
 STATES_GATED = ("fvg_midline", "sweep_reversal", "trendline_retest")
 
 
@@ -118,12 +120,13 @@ def test_role_maps_derive_from_registry():
 
 
 def test_migrated_playbooks_evaluate_through_intelligence():
-    """Every non-blocked playbook is evaluated through the
-    independent frames/states: the evaluation runs its own
-    detection (candidates on its formation/trigger frames, with
-    the formation frame threaded for two-clock families) and
-    returns either a setup with its role map or an honest
-    no-signal — never a crash, never a silent skip."""
+    """Every playbook is evaluated through the independent
+    frames/states: the evaluation runs its own detection (candidates
+    on its formation/trigger frames, with the formation frame
+    threaded for two-clock families and real featurized states for
+    the three needs_states playbooks) and returns either a setup
+    with its role map or an honest no-signal — never a crash, never
+    a silent skip, nothing blocked."""
     from goldenswing.intelligence.playbooks import evaluate_all
     frames = _frames()
     states = _states(frames)
@@ -131,10 +134,10 @@ def test_migrated_playbooks_evaluate_through_intelligence():
     assert len(results) == 31
     migrated = [n for n, r in results.items() if r.status != "blocked"]
     blocked = [n for n, r in results.items() if r.status == "blocked"]
-    assert set(blocked) == set(STATES_GATED)
-    assert len(migrated) == 28
+    assert blocked == []
+    assert len(migrated) == 31
     for name, r in results.items():
-        assert r.status in ("evaluated", "no_signal", "blocked"), name
+        assert r.status in ("evaluated", "no_signal"), name
         assert r.role_map is not None, name
         if r.status == "evaluated":
             assert r.setup is not None, name
@@ -165,21 +168,20 @@ def test_qm_m5_migration_matches_bundle_setup():
     assert r.setup.role_map == bundle.setup.role_map
 
 
-def test_states_gated_playbooks_are_blocked_not_silent():
-    """The three needs_states playbooks are BLOCKED with a reason
-    naming the featurized MarketState requirement — they are never
-    reported as '0 candidates' when they could not scan at all,
-    and the evaluation of the other 28 is unaffected."""
+def test_states_gated_playbooks_evaluate_with_real_states():
+    """The three needs_states playbooks are EVALUATED on real
+    featurized MarketStates threaded for their formation frame —
+    never blocked, never '0 candidates' from an empty states list
+    (the deep pin — states carry features, candidates are real —
+    is test_gs_slice_setups.py)."""
     from goldenswing.intelligence.playbooks import evaluate_playbook
     frames = _frames()
     states = _states(frames)
     for name in STATES_GATED:
         r = evaluate_playbook(name, frames, states, AS_OF)
-        assert r.status == "blocked", name
-        assert r.setup is None, name
-        assert "MarketState" in r.reason or "featurized" in r.reason, (
-            f"{name} reason must name the requirement: {r.reason!r}")
-        assert "needs_states" in r.reason, name
+        assert r.status == "evaluated", f"{name}: {r.status} {r.reason}"
+        assert r.setup is not None, name
+        assert r.n_candidates >= 1, name
 
 
 def test_two_clock_families_thread_formation():

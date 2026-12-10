@@ -393,7 +393,9 @@ def _legend_html(spec: ChartSpec, data: dict) -> str:
     if "level" in kinds:
         parts.append('<span class="lvl">- - -</span> reader S/R level')
     if "touch" in kinds:
-        parts.append('<span class="tgt">&#9679; TOUCH</span> QM touch')
+        touch = next(ov for ov in spec.overlays if ov.kind == "touch")
+        parts.append(
+            f'<span class="tgt">&#9679; TOUCH</span> {touch.label}')
     if {"entry", "stop", "target"} <= kinds:
         parts.append(
             '<span class="ent">ENTRY</span> &nbsp;'
@@ -631,8 +633,11 @@ def visual_qa(bundle) -> VisualQAReport:
                         f"{tag} zone bounds outside visible "
                         f"range [{lo:.2f}, {hi:.2f}]")
                 elif setup is not None and (
-                        abs(ov.price - setup.stop) > 0.01
-                        or abs(ov.price_end - setup.targets[0]) > 0.01):
+                        abs(min(ov.price, ov.price_end)
+                            - min(setup.stop, setup.targets[0])) > 0.01
+                        or abs(max(ov.price, ov.price_end)
+                               - max(setup.stop,
+                                     setup.targets[0])) > 0.01):
                     failures.append(
                         f"{tag} zone bounds {ov.price:.2f}-"
                         f"{ov.price_end:.2f} != setup stop/target "

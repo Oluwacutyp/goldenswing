@@ -71,7 +71,10 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
         frame = pd.concat([frame, forward]).sort_index()
     direction = setup.direction
     entry, stop = setup.entry, setup.stop
-    target = setup.targets[0]
+    # A setup may carry no targets (some detector signals have no
+    # pools ahead) — then the exit can only be the stop or expiry;
+    # the simulation records that honestly instead of crashing.
+    target = setup.targets[0] if setup.targets else None
     risk = abs(entry - stop)
     formed = to_utc(setup.formed_ts)
 
@@ -90,7 +93,8 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
                                 exit_price=None, exit_ts=None,
                                 r_net=None, bars_held=0)
     fill_ts = frame.index[fill_idx]
-    # After the fill, first of stop / target / expiry wins.
+    # After the fill, first of stop / target / expiry wins (no
+    # target when the setup carries none).
     for j in range(fill_idx, min(fill_idx + max_bars, len(frame))):
         ts, row = frame.index[j], frame.iloc[j]
         if direction > 0:
@@ -99,7 +103,7 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
                     filled=True, fill_price=entry, fill_ts=fill_ts,
                     exit="stop", exit_price=stop, exit_ts=ts,
                     r_net=-1.0, bars_held=j - fill_idx)
-            if row["high"] >= target:
+            if target is not None and row["high"] >= target:
                 return SimulatedOutcome(
                     filled=True, fill_price=entry, fill_ts=fill_ts,
                     exit="target", exit_price=target, exit_ts=ts,
@@ -111,7 +115,7 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
                     filled=True, fill_price=entry, fill_ts=fill_ts,
                     exit="stop", exit_price=stop, exit_ts=ts,
                     r_net=-1.0, bars_held=j - fill_idx)
-            if row["low"] <= target:
+            if target is not None and row["low"] <= target:
                 return SimulatedOutcome(
                     filled=True, fill_price=entry, fill_ts=fill_ts,
                     exit="target", exit_price=target, exit_ts=ts,
