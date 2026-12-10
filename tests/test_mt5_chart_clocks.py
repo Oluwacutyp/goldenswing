@@ -498,13 +498,15 @@ class TestRunnerWiring:
         assert (cc.management_tf, cc.context_tf, cc.entry_tf) \
             == ("H4", "H4", "M15")
 
-    def test_runner_frames_merge_m1_aux(self, tmp_path):
+    def test_runner_frames_include_stack_m1(self, tmp_path):
         runner = _runner(tmp_path)
-        runner._hot_scalp_aux_frames = {"M1": _frames()["M1"]}
+        runner._stack.frames["M1"] = _frames()["M1"]
+        runner._stack.cursors["M1"] = _frames()["M1"].index[-1]
         frames = runner._chart_frames()
         assert "M1" in frames
         cc = runner._chart_clocks_for(_sig(), _verdict(),
                                       "hot_scalp", "M5", frames)
         assert cc.entry_tf == "M1"
-        # The stack itself is untouched by the charting merge.
-        assert "M1" not in (runner._stack.frames or {})
+        # M1 is a full stack member (audit P4) — the chart frames
+        # ARE the stack frames, not a merged aux copy.
+        assert "M1" in (runner._stack.frames or {})

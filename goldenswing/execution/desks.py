@@ -9,10 +9,11 @@ Measurement mapping (verified against the live keeper): the desks read
 the situation keeper's per-TF states — discrete bias, AMD phase range
 for ``range_pos``, ``last_structure_event`` (BOS/CHOCH break; MSCH does
 not), ``velocity_atr`` momentum, ATR14, confirmed swings.  The H2
-frame is NOT in the live stack (``STACK_TFS`` is six TFs), so the swing
-desk derives its H2 state from the H1 frame at evaluation time — the
-exact ``_aggregate`` convention — and the runner fires it on H1 closes
-that cross an H2 boundary.
+frame is owned by the live stack (audit P4: H2 aggregated from closed
+H1 with the exact ``_aggregate`` convention), so the swing desk reads
+the keeper's H2 state; the evaluation-time derivation survives only
+as a fallback for callers without a stack.  The runner fires the
+swing desk on H2 closes.
 
 Risk reconciliation (harder wins, except where an owner ruling says
 otherwise — recorded, not silently dropped):
@@ -461,15 +462,16 @@ def evaluate_desk(desk: str, *, situation: dict | None,
 def _h2_state(situation: dict | None, frames: dict,
               as_of: pd.Timestamp | None) -> tuple[dict | None, str]:
     """The swing desk's H2 state: the keeper's when it carries one,
-    else derived from the H1 frame at evaluation time (H2 is not
-    in the live stack).  Neither is a guess — without either the
-    desk cannot evaluate."""
+    else derived from the H1 frame at evaluation time (fallback for
+    callers without a stack — the live stack owns H2 since audit
+    P4).  Neither is a guess — without either the desk cannot
+    evaluate."""
     state = _tf_state(situation, "H2")
     if state is not None:
         return state, "keeper"
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
-        return None, ("no H2 state — H2 is not in the live stack "
+        return None, ("no H2 state — H2 is not in the situation "
                       "and no H1 frame was passed to derive it from")
     derived = h2_frame_from_h1(h1, as_of=as_of)
     if len(derived) == 0:

@@ -75,8 +75,9 @@ def test_runner_shared_evidence_is_auditable_and_never_an_execution_gate():
     runner._stack = TimeframeStack.from_frames({
         "M5": _bars("M5", 120, "5min", 2000),
         "M15": _bars("M15", 80, "15min", 1998),
+        # M1 is a full stack member (audit P4), not an aux dict.
+        "M1": _bars("M1", 300, "min", 2000),
     })
-    runner._hot_scalp_aux_frames = {"M1": _bars("M1", 300, "min", 2000)}
     runner._last_tick = {"time": "2026-10-26T05:01:00Z", "bid": 2015.0, "ask": 2015.15}
     result = runner._build_shared_signal_evidence(
         direction=1, playbook="qm_m5", entry=2015.1,

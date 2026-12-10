@@ -102,6 +102,15 @@ from .range import (RangeDef, detect_range, range_setup,
 #: The full timeframe stack, slowest -> fastest.
 STACK_TFS: tuple[str, ...] = ("D1", "H4", "H1", "M15", "M30", "M5")
 
+#: The nine timeframes the LIVE engine owns (audit P4): the six
+#: stack TFs plus H2 (aggregated from closed H1), M3 (aggregated
+#: from closed M1) and M1 (native, promoted from the hot-scalp aux
+#: stream).  This is the OWNED-state roster, NOT a leg roster:
+#: STACK_TFS above stays the hierarchy legs, the feed
+#: granularities and the backtest frame set.  Slowest -> fastest.
+NINE_TFS: tuple[str, ...] = (
+    "D1", "H4", "H2", "H1", "M30", "M15", "M5", "M3", "M1")
+
 #: Minutes per bar, for causal closed-bar slicing.
 #: MN1 is nominal 30 days (43200 min): a calendar month is 28-31
 #: days, so duration arithmetic is NOT exact for MN1 — the
@@ -110,8 +119,9 @@ STACK_TFS: tuple[str, ...] = ("D1", "H4", "H1", "M15", "M30", "M5")
 #: special-case MN1 by month.  This entry exists so the generic
 #: ``TF_MINUTES[tf]`` lookups (next-close estimates) do not KeyError.
 TF_MINUTES: dict[str, float] = {
-    "M1": 1.0, "M5": 5.0, "M15": 15.0, "M30": 30.0, "H1": 60.0,
-    "H4": 240.0, "D1": 1440.0, "W1": 10080.0, "MN1": 43200.0,
+    "M1": 1.0, "M3": 3.0, "M5": 5.0, "M15": 15.0, "M30": 30.0,
+    "H1": 60.0, "H2": 120.0, "H4": 240.0, "D1": 1440.0,
+    "W1": 10080.0, "MN1": 43200.0,
 }
 
 #: Hard veto policy: OFF, unconditionally, in this module.

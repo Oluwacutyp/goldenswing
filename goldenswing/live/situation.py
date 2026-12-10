@@ -159,15 +159,19 @@ from .atr_regime import atr_regime as _atr_regime
 from .atr_regime import atr_series as _atr_series
 from .candle_taxonomy import patterns_at as _candle_patterns_at
 from .displacement import DISP_BODY_WICK_MIN, DISP_MIN_ATR
-from .hierarchy import _pending_swings
+from .hierarchy import NINE_TFS, _pending_swings
 from .regime import ATR_CONTRACTING, SHORT_WINDOW, classify_regime
 from .trend_momentum import VELOCITY_BARS as _VELOCITY_BARS
 
 SITUATION_VERSION = 1
 
-#: The timeframes the situation reads (SPEC §3.1).  M1 is reported
-#: in ``clocks`` only — Hot Scalp keeps its own M1 stream.
-SITUATION_TFS = ("D1", "H4", "H1", "M30", "M15", "M5")
+#: The timeframes the situation reads (SPEC §3.1) — all nine the
+#: live engine owns (audit P4): each has its own bars, its own
+#: clock and its own warmup in the live engine's state.  M1 used
+#: to be reported in ``clocks`` only (Hot Scalp kept its own M1
+#: stream); it is a full state now, and its clock comes from the
+#: owned stack cursor (:func:`stack_clocks`).
+SITUATION_TFS = NINE_TFS
 
 #: Readiness words (the brief's mapping: NO DATA -> not_ready,
 #: INSUFFICIENT -> collecting, else ready).
@@ -650,12 +654,18 @@ def build_tf_state(tf: str, frame: pd.DataFrame | None, *,
 
 def stack_clocks(stack, *, m1_last_close=None) -> dict:
     """Last CLOSED bar per TF from the stack cursors (SPEC §3.1),
-    plus M1's aux-frame last close when the runner supplies it."""
+    plus M1's aux-frame last close when the runner supplies it.
+
+    M1's clock comes from the OWNED stack cursor now (audit P4 —
+    M1 is a full stack member); the aux value is only a fallback
+    for a stack with no M1 frame, never an override of the cursor.
+    """
     clocks: dict = {}
     cursors = getattr(stack, "cursors", {}) or {}
     for tf in SITUATION_TFS:
         clocks[tf] = _iso(cursors.get(tf))
-    clocks["M1"] = _iso(m1_last_close)
+    if clocks.get("M1") is None:
+        clocks["M1"] = _iso(m1_last_close)
     return clocks
 
 

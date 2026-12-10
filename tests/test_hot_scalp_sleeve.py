@@ -135,9 +135,9 @@ def _runner(tmp_path, *, equity=1100.0):
         # above the entry, follow-through held — so the long
         # candidates this suite places read as a take.
         "M5": _up_m5_frame(),
-        "M15": _frame(15, "2026-10-26T12:15:00Z", 50)})
-    runner._hot_scalp_aux_frames = {
-        "M1": _frame(1, "2026-10-27T00:00:00Z", 50)}
+        "M15": _frame(15, "2026-10-26T12:15:00Z", 50),
+        # M1 is a full stack member (audit P4), not an aux dict.
+        "M1": _frame(1, "2026-10-27T00:00:00Z", 50)})
     store = SetupStore(tmp_path / "hot-scalp.sqlite")
     runner._hot_scalp = HotScalpResearchEngine(
         store, HotScalpConfig(min_m1_bars=100, min_m5_bars=100,

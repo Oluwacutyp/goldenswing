@@ -41,8 +41,10 @@ RELATIONSHIP_VERSION = 1
 
 #: The ordered pairs the desk trades across (SPEC §4.2(a)).
 PAIRS: tuple[tuple[str, str], ...] = (
-    ("D1", "H4"), ("D1", "H1"), ("H4", "H1"), ("H4", "M15"),
+    ("D1", "H4"), ("D1", "H1"), ("H4", "H2"), ("H2", "H1"),
+    ("H4", "H1"), ("H4", "M15"),
     ("H1", "M15"), ("H1", "M5"), ("M15", "M5"),
+    ("M5", "M3"), ("M3", "M1"),
 )
 
 #: Bedrock structure phases that count as "trend-phased".

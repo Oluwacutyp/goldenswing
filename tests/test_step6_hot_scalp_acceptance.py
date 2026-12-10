@@ -213,8 +213,9 @@ def test_runner_live_candidate_abstains_places_no_orders(tmp_path):
     runner = MT5Runner(cfg, feed=None, executor=_SilentExec())
     frames = _frames()
     runner._stack = TimeframeStack.from_frames(
-        {"H1": _h1_frame(), "M5": frames["M5"], "M15": frames["M15"]})
-    runner._hot_scalp_aux_frames = {"M1": frames["M1"]}
+        {"H1": _h1_frame(), "M5": frames["M5"], "M15": frames["M15"],
+         # M1 is a full stack member (audit P4), not an aux dict.
+         "M1": frames["M1"]})
     store = SetupStore(tmp_path / "hot-scalp.sqlite")
     store.arm(_setup())
     runner._hot_scalp = HotScalpResearchEngine(

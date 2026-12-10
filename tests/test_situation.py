@@ -33,8 +33,9 @@ from goldenswing.live.situation import (
     DELTA_KIND, SNAPSHOT_KIND, SituationKeeper, build_situation,
     build_tf_state)
 
-TF_FREQ = {"D1": "D", "H4": "4h", "H1": "h", "M30": "30min",
-           "M15": "15min", "M5": "5min"}
+TF_FREQ = {"D1": "D", "H4": "4h", "H2": "2h", "H1": "h",
+           "M30": "30min", "M15": "15min", "M5": "5min",
+           "M3": "3min", "M1": "min"}
 
 
 # ------------------------------------------------------------------
@@ -205,7 +206,8 @@ def test_build_situation_shape_and_clocks():
     for tf in situation.SITUATION_TFS:
         assert built["clocks"][tf] == str(stack.cursors[tf])
         assert built["per_tf"][tf]["readiness"] == "ready"
-    assert built["clocks"]["M1"] is None  # no aux frame supplied
+    # M1's clock is the owned stack cursor (audit P4) — already
+    # asserted in the loop above; no aux frame is involved anymore.
     json.dumps(built)
 
 
@@ -322,7 +324,7 @@ def test_keeper_ignores_non_situation_timeframes(tmp_path):
     keeper = SituationKeeper(tmp_path)
     stack = full_stack()
     assert keeper.on_tf_close("W1", stack, asof=None) is None
-    assert keeper.on_tf_close("M1", stack, asof=None) is None
+    assert keeper.on_tf_close("MN1", stack, asof=None) is None
     assert _journal_records(tmp_path) == []
 
 

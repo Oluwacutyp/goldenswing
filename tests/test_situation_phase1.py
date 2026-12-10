@@ -28,8 +28,9 @@ from goldenswing.execution.situation_input import (
     situation_contribution)
 from goldenswing.live import situation
 
-TF_FREQ = {"D1": "D", "H4": "4h", "H1": "h", "M30": "30min",
-           "M15": "15min", "M5": "5min"}
+TF_FREQ = {"D1": "D", "H4": "4h", "H2": "2h", "H1": "h",
+           "M30": "30min", "M15": "15min", "M5": "5min",
+           "M3": "3min", "M1": "min"}
 
 
 # ------------------------------------------------------------------

@@ -157,6 +157,7 @@ from ..live.hierarchy import (LEG_ORDER, TimeframeStack, TF_MINUTES,
                               live_setup_reason, log_feed_error,
                               log_hold_state, qm_annotation,
                               resolve_setup_for_touch, zones_by_side)
+from ..live.derived_frames import DERIVATIONS, derive_owned_new
 from ..live.exit import partial_r, realized_r
 from ..live.multitf import atr14
 from ..live.range import BoundaryTracker, RangeDef
@@ -1753,10 +1754,11 @@ class MT5Runner:
         self._playbooks: list | None = None
         self._engine: ConfluenceEngine | None = None
         self._stack: TimeframeStack | None = None
-        # M1 is an auxiliary trigger stream for Hot Scalp, deliberately kept
-        # outside the hierarchy stack so it cannot become a context vote.
-        self._hot_scalp_aux_frames: dict[str, pd.DataFrame] = {}
-        self._hot_scalp_last_processed_m1: pd.Timestamp | None = None
+        # M1 is a full stack member (audit P4 — promoted from the
+        # hot-scalp aux stream): its own frame, cursor and clock
+        # in the stack, never a side dict.  The guarded M1
+        # refresh below keeps its fail-closed isolation (a failed
+        # M1 refresh never breaks the main clock).
         self._hot_scalp_m1_refresh_error_key: str | None = None
         self._qm_touch: dict | None = None
         # Daily QM: last touch index already journal-logged
@@ -3025,18 +3027,16 @@ class MT5Runner:
                 return
             asof = tick.get("time") if isinstance(tick, dict) \
                 else None
-            m1_last = None
-            aux = getattr(self, "_hot_scalp_aux_frames", None) \
-                or {}
-            m1_frame = aux.get("M1")
-            if m1_frame is not None and len(m1_frame):
-                m1_last = m1_frame.index[-1]
+            # M1's last close from the OWNED stack cursor (audit
+            # P4 — M1 is a full stack member now, not an aux dict).
+            m1_last = self._stack.cursors.get("M1")
             outlook = getattr(self, "_forecast_last_outlook", None)
             price = None
             if isinstance(tick, dict):
                 price = tick.get("mid") or tick.get("bid")
             blocks = self._situation_blocks(tick, asof, price)
-            order = [t for t in ("D1", "H4", "M30", "M15", "M5")
+            order = [t for t in ("D1", "H4", "H2", "M30", "M15",
+                                "M5", "M3", "M1")
                      if t in appended]
             if "H1" in appended:
                 order.append("H1")
@@ -6796,28 +6796,36 @@ class MT5Runner:
             # when poll_status says not-ok — a stale / disconnected
             # feed is a feed problem, distinct from a flat-bias HOLD.
             self.report_feed_status(feed.poll_status())
-            # M1 is an auxiliary trigger stream for Hot Scalp, NOT a new
-            # higher-timeframe hierarchy leg. It is fetched only while the
-            # Hot Scalp sleeve is enabled.
+            # M1 is a full stack member (audit P4), not an
+            # auxiliary stream: it is fetched on every warm start
+            # (its own frame, cursor and clock in the stack), and
+            # Hot Scalp reads it from the stack like every other
+            # reader.  M1 is still NOT a hierarchy leg — the leg
+            # roster (STACK_TFS) is unchanged.
             if hasattr(feed, "cfg") and hasattr(feed.cfg, "auxiliary_tfs"):
                 _aux = tuple(getattr(feed.cfg, "auxiliary_tfs", ()) or ())
-                if self._hot_scalp is not None:
-                    feed.cfg.auxiliary_tfs = tuple(dict.fromkeys(_aux + ("M1",)))
-                else:
-                    feed.cfg.auxiliary_tfs = tuple(x for x in _aux if x != "M1")
+                feed.cfg.auxiliary_tfs = tuple(dict.fromkeys(_aux + ("M1",)))
             _warm_frames = feed.warm_start_all()
-            if self._hot_scalp is not None:
-                _m1 = _warm_frames.pop("M1", None)
-                if _m1 is not None and len(_m1):
-                    self._hot_scalp_aux_frames["M1"] = _m1.tail(3000)
-                    self._hot_scalp_last_processed_m1 = (
-                        _m1.index[-1] + pd.Timedelta(minutes=1))
-            else:
-                _warm_frames.pop("M1", None)
             self._stack = TimeframeStack.from_frames(_warm_frames)
             h1 = self._stack.frames.get("H1")
             if h1 is None or len(h1) == 0:
                 raise RuntimeError("MT5 runner: warm start returned no H1 bars")
+            # Audit P4 — the derived owned frames: H2 from closed
+            # H1, M3 from closed M1 (the slice's exact aggregation,
+            # closed bars only, gaps never forward-filled).  They
+            # enter the stack like any feed frame, with their own
+            # forward-only cursors; the _last_processed loop below
+            # covers them automatically.
+            _now = pd.Timestamp.now(tz="UTC")
+            for _tf, _frame in derive_owned_new(
+                    self._stack.frames, self._stack.cursors,
+                    as_of=_now).items():
+                _accepted, _rejected = self._stack.append(_tf, _frame)
+                if _accepted:
+                    self.journal.log_note(
+                        f"mt5 warm start: derived owned {_tf} "
+                        f"({_accepted} bars from "
+                        f"{'H1' if _tf == 'H2' else 'M1'})")
             # Forecast self-training, stated once at startup (no eager
             # bundle load for scoring — a multi-hundred-MB file is read
             # only when the first D1 close scores, and cached after
@@ -9205,44 +9213,58 @@ class MT5Runner:
         tick_time = pd.Timestamp(tick["time"])
         cursors = {t: self._stack.cursors.get(t)
                    for t in self._stack.frames}
-        # Phase 1: which TFs closed a bar on this tick?
+        # Phase 1: which TFs closed a bar on this tick?  M1 is
+        # handled by its own guarded block below (its fetch failure
+        # must never break the main clock), so it is excluded here.
+        # H2/M3 are derived owned frames (Phase 2b) — the feed
+        # NEVER fetches them: a feed fetch would be a second source
+        # of truth for a frame the engine owns by derivation, so
+        # they are excluded from the fetch loop like M1 is.
         closed_tfs = []
         for tf in list(self._stack.frames):
+            if tf == "M1" or tf in DERIVATIONS:
+                continue
             closed = MT5Feed.closed_bar_close(tf, tick_time)
             if closed > self._last_processed.get(tf, closed):
                 closed_tfs.append(tf)
-        # Refresh the separate M1 trigger stream on its own minute clock.
-        # It is deliberately not inserted into TimeframeStack: that stack is
-        # reserved for hierarchy/context frames. A missed/failed M1 refresh
-        # simply makes Hot Scalp fail closed on freshness; it cannot disturb
-        # the main strategy clock.
-        if self._hot_scalp is not None:
-            m1_close = MT5Feed.closed_bar_close("M1", tick_time)
-            if (self._hot_scalp_last_processed_m1 is None
-                    or m1_close > self._hot_scalp_last_processed_m1):
+        # Phase 1b: the M1 refresh on its own minute clock.  M1 is
+        # a full stack member since audit P4 (its own frame, cursor
+        # and clock), but its fetch stays isolated: a missed/failed
+        # M1 refresh simply makes Hot Scalp fail closed on
+        # freshness; it cannot disturb the main strategy clock.
+        appended: list[str] = []
+        appended_counts: dict[str, int] = {}
+        m1_close = MT5Feed.closed_bar_close("M1", tick_time)
+        if (self._last_processed.get("M1") is None
+                or m1_close > self._last_processed["M1"]):
+            try:
                 try:
-                    _m1_current = self._hot_scalp_aux_frames.get("M1")
-                    _m1_cursor = (_m1_current.index[-1]
-                                  if _m1_current is not None and len(_m1_current)
-                                  else None)
                     _m1_new = self.feed.fetch_new_all(
-                        {"M1": _m1_cursor}, tfs=("M1",)).get("M1")
-                    if _m1_new is not None and len(_m1_new):
-                        _m1_merged = pd.concat([_m1_current, _m1_new]) \
-                            if _m1_current is not None and len(_m1_current) \
-                            else _m1_new
-                        _m1_merged = _m1_merged.sort_index()
-                        _m1_merged = _m1_merged[~_m1_merged.index.duplicated(keep="last")]
-                        self._hot_scalp_aux_frames["M1"] = _m1_merged.tail(3000)
-                        self._hot_scalp_last_processed_m1 = (
-                            _m1_merged.index[-1] + pd.Timedelta(minutes=1))
-                    self._hot_scalp_m1_refresh_error_key = None
-                except Exception as _m1_exc:
-                    _error_key = f"{m1_close}:{type(_m1_exc).__name__}:{_m1_exc}"
-                    if _error_key != self._hot_scalp_m1_refresh_error_key:
-                        _log.warning("hot_scalp M1 refresh failed; scan will fail closed: %s", _m1_exc)
-                        self._hot_scalp_m1_refresh_error_key = _error_key
-        if not closed_tfs:
+                        {"M1": self._stack.cursors.get("M1")},
+                        tfs=("M1",)).get("M1")
+                except TypeError as _m1_type_error:
+                    # Legacy test doubles / externally supplied feeds
+                    # may still expose the pre-filter signature.
+                    if ("tfs" not in str(_m1_type_error)
+                            and "keyword" not in str(_m1_type_error)):
+                        raise
+                    _m1_new = self.feed.fetch_new_all(
+                        {"M1": self._stack.cursors.get("M1")}).get("M1")
+                if _m1_new is not None and len(_m1_new):
+                    _accepted, _rej = self._stack.append("M1", _m1_new)
+                    if _accepted:
+                        appended.append("M1")
+                        appended_counts["M1"] = _accepted
+                        self._last_processed["M1"] = (
+                            self._stack.cursors["M1"]
+                            + pd.Timedelta(minutes=TF_MINUTES["M1"]))
+                self._hot_scalp_m1_refresh_error_key = None
+            except Exception as _m1_exc:
+                _error_key = f"{m1_close}:{type(_m1_exc).__name__}:{_m1_exc}"
+                if _error_key != self._hot_scalp_m1_refresh_error_key:
+                    _log.warning("hot_scalp M1 refresh failed; scan will fail closed: %s", _m1_exc)
+                    self._hot_scalp_m1_refresh_error_key = _error_key
+        if not closed_tfs and not appended:
             return
         # Logged (info): this fetch is the live engine's normal
         # refresh path, NOT a second warm start.  fetch_new_all only
@@ -9251,19 +9273,20 @@ class MT5Runner:
         # history.  (Before this log, a refresh's W1/MN1 short-history
         # warnings looked like a duplicate warm start; those
         # warnings are now warm-start-only via warn_short=False.)
-        _log.info("mt5 refresh: TFs closed: %s — fetching new bars",
-                  closed_tfs)
-        try:
-            fresh = self.feed.fetch_new_all(cursors, tfs=tuple(closed_tfs))
-        except TypeError as _fetch_type_error:
-            # Legacy test doubles / externally supplied feeds may still expose
-            # the pre-filter signature; keep that adapter explicit.
-            if "tfs" not in str(_fetch_type_error) and "keyword" not in str(_fetch_type_error):
-                raise
-            fresh = self.feed.fetch_new_all(cursors)
+        if closed_tfs:
+            _log.info("mt5 refresh: TFs closed: %s — fetching new bars",
+                      closed_tfs)
+            try:
+                fresh = self.feed.fetch_new_all(cursors, tfs=tuple(closed_tfs))
+            except TypeError as _fetch_type_error:
+                # Legacy test doubles / externally supplied feeds may still expose
+                # the pre-filter signature; keep that adapter explicit.
+                if "tfs" not in str(_fetch_type_error) and "keyword" not in str(_fetch_type_error):
+                    raise
+                fresh = self.feed.fetch_new_all(cursors)
+        else:
+            fresh = {}
         # Phase 2: append every newly closed bar; refresh legs.
-        appended: list[str] = []
-        appended_counts: dict[str, int] = {}
         h1_accepted = 0
         for tf in closed_tfs:
             new = fresh.get(tf)
@@ -9291,16 +9314,34 @@ class MT5Runner:
                     self._stack.frames.get("D1"), stats)
             if tf == "H1":
                 h1_accepted += accepted
+        # Phase 2b — the derived owned frames (audit P4): H2 from
+        # the freshly closed H1 bars, M3 from the freshly closed
+        # M1 bars.  Same refresh, same as_of: a lower close
+        # derives exactly the newly closed derived bars, appended
+        # through the forward-only cursor like any feed frame —
+        # so the H2 close and the M1 close land in `appended`
+        # for the situation refresh and the desks below.
+        if "H1" in appended or "M1" in appended:
+            for _tf, _frame in derive_owned_new(
+                    self._stack.frames, self._stack.cursors,
+                    as_of=tick_time).items():
+                _accepted, _rej = self._stack.append(_tf, _frame)
+                if _accepted:
+                    appended.append(_tf)
+                    appended_counts[_tf] = _accepted
+                    self._last_processed[_tf] = (
+                        self._stack.cursors[_tf]
+                        + pd.Timedelta(minutes=TF_MINUTES[_tf]))
         # PASS 0 — MarketSituation (shadow): refresh the shared
         # market read from the just-appended closes, BEFORE this
         # cycle's evaluations run, so their funnel records carry
         # this situation's id.  Observation-only; never raises.
         self._situation_on_closes(appended, tick)
         # The v0.3 desks (gs-core v0.3 port) on their own clocks —
-        # swing on H2-boundary H1 closes, intraday on M15 closes,
-        # scalp on M5 closes — on the fresh situation, after the
-        # append phase.  A desk evaluation never raises into the
-        # refresh: a desk failure is a note, never a broken bar.
+        # swing on H2 closes, intraday on M15 closes, scalp on M5
+        # closes — on the fresh situation, after the append phase.
+        # A desk evaluation never raises into the refresh: a desk
+        # failure is a note, never a broken bar.
         try:
             self._run_desks(appended, stats, tick)
         except Exception as _desk_exc:  # noqa: BLE001
@@ -9886,8 +9927,7 @@ class MT5Runner:
             frames = dict(getattr(stack, "frames", {}) or {}) if stack is not None else {}
             m5 = frames.get("M5")
             m15 = frames.get("M15")
-            aux = getattr(self, "_hot_scalp_aux_frames", {}) or {}
-            m1 = aux.get("M1")
+            m1 = frames.get("M1")
             # This is an observational layer called on signal emissions, not a
             # history backfill. Bound every detector to recent causal windows so
             # a large MT5 cache cannot stall the tick-driven execution loop.
@@ -11526,13 +11566,15 @@ class MT5Runner:
         """One-line per-TF last closed bar for /status.
 
         The old /status showed only the H1 last bar, which read as
-        \"feed is H1-only\" — the stack carries D1/H4/H1/M15/M30/M5
-        (+ W1/MN1 macro).  This line proves it per TF.
+        \"feed is H1-only\" — the stack carries all nine owned TFs
+        (D1/H4/H2/H1/M30/M15/M5/M3/M1) (+ W1/MN1 macro).  This line
+        proves it per TF.
         """
         if self._stack is None:
             return "bars: no stack"
         parts = []
-        for tf in ("D1", "H4", "H1", "M15", "M30", "M5"):
+        for tf in ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+                   "M3", "M1"):
             frame = self._stack.frames.get(tf)
             if frame is None or len(frame) == 0:
                 parts.append(f"{tf}: —")
@@ -11561,10 +11603,11 @@ class MT5Runner:
             return "freshness: no stack"
         now = datetime.now(timezone.utc)
         market_open = xauusd_market_open(now)
-        intervals = {"D1": 1440, "H4": 240, "H1": 60,
-                     "M15": 15, "M30": 30, "M5": 5}
+        intervals = {"D1": 1440, "H4": 240, "H2": 120, "H1": 60,
+                     "M15": 15, "M30": 30, "M5": 5, "M3": 3, "M1": 1}
         parts = []
-        for tf in ("D1", "H4", "H1", "M15", "M30", "M5"):
+        for tf in ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+                   "M3", "M1"):
             frame = self._stack.frames.get(tf)
             if frame is None or len(frame) == 0:
                 parts.append(f"{tf}: UNKNOWN")
@@ -13808,7 +13851,6 @@ class MT5Runner:
             return []
         try:
             _scalp_frames = dict(stack.frames or {})
-            _scalp_frames["M1"] = self._hot_scalp_aux_frames.get("M1")
             events = engine.on_tick(
                 symbol=str(getattr(self.cfg, "symbol", "XAUUSD")),
                 tick=tick, frames=_scalp_frames, now=tick.get("time"))
@@ -13821,7 +13863,7 @@ class MT5Runner:
             # A stale feed is a state, not a per-tick event. Report once per
             # unchanged M1 close; reset after the sleeve recovers.
             if name == "scan_degraded":
-                m1 = self._hot_scalp_aux_frames.get("M1")
+                m1 = (stack.frames or {}).get("M1")
                 key = f"{event.get('reason_code')}:{m1.index[-1] if m1 is not None and len(m1) else 'missing'}"
                 if key == self._hot_scalp_last_degraded_key:
                     continue
@@ -14649,7 +14691,9 @@ class MT5Runner:
         try:
             bid, ask = float(tick.get("bid")), float(tick.get("ask"))
             spread = ask - bid
-            m1 = (getattr(self, "_hot_scalp_aux_frames", {}) or {}).get("M1")
+            _stack = getattr(self, "_stack", None)
+            m1 = ((_stack.frames or {}).get("M1")
+                  if _stack is not None else None)
             atr1 = float(_atr14(m1) or 0.0) if m1 is not None \
                 and len(m1) >= 15 else 0.0
         except (TypeError, ValueError):
@@ -20983,16 +21027,16 @@ class MT5Runner:
 
         Called from :meth:`_refresh_bars` after the append phase
         and the situation refresh, so the desks read the fresh
-        situation: the swing desk on H1 closes that cross an H2
-        boundary (H2 is not in the live stack — its frame is
-        derived from H1 at evaluation time), the intraday desk on
-        M15 closes, the scalp desk on M5 closes.  A desk with no
-        plan journals its reason and stays silent otherwise; a
-        plan goes through the judgment authority and the shared
-        order path exactly like every other route.  The D1+H4
-        anchor side is cached here for the per-tick manage pass
-        (the anchor is a D1/H4 read — it changes slowly, and the
-        manage pass must not re-derive it per tick).
+        situation: the swing desk on H2 closes (H2 is an owned
+        stack member since audit P4 — its own frame, cursor and
+        clock), the intraday desk on M15 closes, the scalp desk on
+        M5 closes.  A desk with no plan journals its reason and
+        stays silent otherwise; a plan goes through the judgment
+        authority and the shared order path exactly like every
+        other route.  The D1+H4 anchor side is cached here for the
+        per-tick manage pass (the anchor is a D1/H4 read — it
+        changes slowly, and the manage pass must not re-derive it
+        per tick).
         """
         if self._stack is None:
             return
@@ -21024,16 +21068,14 @@ class MT5Runner:
         _d1, _h4 = _bias("D1"), _bias("H4")
         self._desk_anchor_side = (
             _d1 if (_d1 is not None and _d1 == _h4) else 0)
-        if "H1" in appended:
-            # The swing desk fires once per H2 close: the H1
-            # close whose close time sits on an even UTC hour.
-            h1_close = self._last_processed.get("H1")
-            if (h1_close is not None and h1_close.hour % 2 == 0
-                    and h1_close != self._desk_last_h2_close):
-                self._desk_last_h2_close = h1_close
-                self._execute_desk_candidate(
-                    "swing", situation, price, spread, utc_hour,
-                    eval_now, stats)
+        if "H2" in appended:
+            # The swing desk fires once per H2 close — H2 is an
+            # owned stack member, so its close IS the desk's clock
+            # (no hour-parity proxy anymore).
+            self._desk_last_h2_close = self._stack.cursors.get("H2")
+            self._execute_desk_candidate(
+                "swing", situation, price, spread, utc_hour,
+                eval_now, stats)
         if "M15" in appended:
             self._execute_desk_candidate(
                 "intraday", situation, price, spread, utc_hour,
@@ -21100,9 +21142,11 @@ class MT5Runner:
             return
         plan = ev.plan
         # The swing desk's judgment reads the reaction on its own
-        # H2 clock — the derived H2 frame rides the override.
+        # H2 clock — the OWNED H2 frame rides the override (audit
+        # P4); only a stack without H2 falls back to deriving it
+        # from H1 at evaluation time.
         trigger_frame = frames.get(trigger_tf)
-        if desk == "swing":
+        if desk == "swing" and "H2" not in frames:
             h1 = frames.get("H1")
             if h1 is not None and len(h1):
                 frames = dict(frames)
@@ -24733,16 +24777,10 @@ class MT5Runner:
 
     def _chart_frames(self) -> dict:
         """The frame map every chart surface renders from: the
-        stack's frames PLUS the Hot Scalp M1 aux frame merged
-        for charting only (SPEC §8.3 — the TimeframeStack itself
-        is untouched)."""
-        frames = dict(self._stack.frames or {}) if self._stack \
+        stack's frames (M1 included — it is a full stack member
+        since audit P4, not a merged aux frame)."""
+        return dict(self._stack.frames or {}) if self._stack \
             else {}
-        aux = getattr(self, "_hot_scalp_aux_frames", None) or {}
-        m1 = aux.get("M1") if isinstance(aux, dict) else None
-        if m1 is not None and len(m1) > 0:
-            frames["M1"] = m1
-        return frames
 
     def _chart_clocks_for(self, sig, verdict, playbook: str,
                           entry_clock: str, frames: dict):

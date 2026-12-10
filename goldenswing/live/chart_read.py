@@ -31,7 +31,8 @@ from .volume_profile import volume_profile
 
 #: Timeframes the reader analyzes, slowest -> fastest.  M1 stays
 #: context only (urgency/velocity), never a chart read.
-READER_TFS: tuple[str, ...] = ("D1", "H4", "H1", "M30", "M15", "M5")
+READER_TFS: tuple[str, ...] = (
+    "D1", "H4", "H2", "H1", "M30", "M15", "M5", "M3", "M1")
 
 #: Minimum closed bars for a chart read: swings need two confirmed
 #: pairs per side (swing_n=3) and the reaction needs 2 bars.

@@ -133,7 +133,7 @@ def test_snapshot_carries_engine_relationships(tmp_path):
     keeper.on_tf_close("H1", stack, asof=stack.cursors["H1"])
     rels = keeper.latest()["relationships"]
     engine = [r for r in rels if r["source"] == "engine"]
-    assert len(engine) == 7
+    assert len(engine) == 11  # one row per PAIRS pair (7 + H2/M3/M1)
     assert all(r["kind"] == "aligned" for r in engine)
     # No hierarchy row: the keeper alone never consults the
     # verdict — the runner supplies the reading.

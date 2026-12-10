@@ -92,7 +92,6 @@ def measure(m5: pd.DataFrame, m15: pd.DataFrame, *, window: int,
         kill_switch_path=tmp / "mt5_KILL",
         news_pause_enabled=False)
     runner = MT5Runner(cfg, feed=None, executor=_NoOrderExec())
-    runner._hot_scalp_aux_frames = {}
 
     tail = m5.tail(window)
     samples = list(range(100, len(tail), step))

@@ -32,7 +32,7 @@ in the same absent-stays-absent form.
 
 from __future__ import annotations
 
-_TFS = ("D1", "H4", "H1", "M30", "M15", "M5")
+_TFS = ("D1", "H4", "H2", "H1", "M30", "M15", "M5", "M3", "M1")
 
 
 def _num(value, digits: int = 1) -> str | None:

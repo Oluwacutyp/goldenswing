@@ -68,9 +68,9 @@ COVERAGE_WINDOW_CYCLES = 3
 
 #: Timeframe weight for "strongest configuration" ranking:
 #: a gap on a slower clock outranks one on a faster clock.
-_TF_WEIGHT = {"D1": 6, "H4": 5, "H1": 4, "M30": 3,
-              "M15": 2, "M5": 1, "M1": 0}
-_TF_ORDER = ("D1", "H4", "H1", "M30", "M15", "M5", "M1")
+_TF_WEIGHT = {"D1": 8, "H4": 7, "H2": 6, "H1": 5, "M30": 4,
+              "M15": 3, "M5": 2, "M3": 1, "M1": 0}
+_TF_ORDER = ("D1", "H4", "H2", "H1", "M30", "M15", "M5", "M3", "M1")
 
 
 @dataclass(frozen=True)

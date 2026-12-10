@@ -131,8 +131,7 @@ def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
     executor = _RecordingExecutor()
     runner = MT5Runner(cfg, feed=_DemoFeed(), executor=executor)
     runner._stack = TimeframeStack.from_frames(
-        {tf: frames[tf].iloc[:0] for tf in ("H1", "M5", "M15")})
-    runner._hot_scalp_aux_frames = {"M1": frames["M1"].iloc[:0]}
+        {tf: frames[tf].iloc[:0] for tf in ("H1", "M5", "M15", "M1")})
     runner._hot_scalp = HotScalpResearchEngine(
         SetupStore(store_path), HotScalpConfig(enabled=True),
         instance_id="live-path-replay")
@@ -147,8 +146,7 @@ def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
             asof = {tf: _closed_asof(frames[tf], tf, now)
                     for tf in ("M1", "M5", "M15", "H1")}
             runner._stack.frames = {
-                tf: asof[tf] for tf in ("H1", "M5", "M15")}
-            runner._hot_scalp_aux_frames = {"M1": asof["M1"]}
+                tf: asof[tf] for tf in ("H1", "M5", "M15", "M1")}
         tick = {"time": now, "bid": float(row.bid),
                 "ask": float(row.ask),
                 "mid": (float(row.bid) + float(row.ask)) / 2.0,

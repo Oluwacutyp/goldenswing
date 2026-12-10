@@ -145,10 +145,13 @@ def test_a1_disagreement_is_layered_not_flattened():
     per_tf = {
         "D1": st(1, hi=2150.0, lo=1950.0),
         "H4": st(-1, hi=2100.0, lo=1980.0),
+        "H2": st(-1, hi=2110.0, lo=1990.0),
         "H1": st(1, hi=2120.0, lo=2000.0),
         "M30": st(0, "range"),
         "M15": st(-1, hi=2090.0, lo=2010.0),
         "M5": st(-1, "range", hi=2080.0, lo=2020.0),
+        "M3": st(-1, "range", hi=2085.0, lo=2015.0),
+        "M1": st(-1, hi=2075.0, lo=2025.0),
     }
     rels = R.compute_relationships(per_tf, price=2060.0)
     by_pair = {(r["htf"], r["ltf"]): r["kind"] for r in rels}
@@ -172,10 +175,11 @@ def test_a1_disagreement_is_layered_not_flattened():
 # ------------------------------------------------------------------
 # hierarchy reading over real frames
 # ------------------------------------------------------------------
-TF_FREQ = {"D1": "D", "H4": "4h", "H1": "h", "M30": "30min",
-           "M15": "15min", "M5": "5min"}
-_TF_N = {"D1": 150, "H4": 300, "H1": 500, "M30": 600,
-         "M15": 800, "M5": 1200}
+TF_FREQ = {"D1": "D", "H4": "4h", "H2": "2h", "H1": "h",
+           "M30": "30min", "M15": "15min", "M5": "5min",
+           "M3": "3min", "M1": "min"}
+_TF_N = {"D1": 150, "H4": 300, "H2": 400, "H1": 500, "M30": 600,
+         "M15": 800, "M5": 1200, "M3": 2000, "M1": 3000}
 
 
 def _frame(end, n, freq, drift=0.8, base=2000.0, amp=6.0,
