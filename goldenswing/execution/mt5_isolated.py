@@ -408,6 +408,21 @@ class IsolatedMT5Feed:
     def warm_start_all(self) -> dict[str, pd.DataFrame]:
         return _frames_from_wire(self._call("feed.warm_start_all"))
 
+    def warm_tfs(self) -> tuple[str, ...]:
+        """The warmup TF roster (2026-12-10 warmup fix): the same
+        deduped list :meth:`goldenswing.feed.mt5.MT5Feed.warm_tfs`
+        returns, via the worker.  The runner loops this list and
+        warms one TF at a time with progress."""
+        return tuple(self._call("feed.warm_tfs") or ())
+
+    def warm_one(self, tf: str) -> pd.DataFrame:
+        """One TF's warmup bars (closed-only), via the worker — the
+        worker-side feed serves it from its disk cache when one is
+        configured, fetching only the delta.  Same return shape as
+        :meth:`goldenswing.feed.mt5.MT5Feed.warm_one`."""
+        return _frame_from_wire(self._call(
+            "feed.warm_one", {"tf": tf}))
+
     def fetch_new_all(self, since_by_tf: dict | None = None, *,
                       tfs=None) -> dict[str, pd.DataFrame]:
         since = {k: (v.isoformat() if hasattr(v, "isoformat")

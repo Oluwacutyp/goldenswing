@@ -130,6 +130,12 @@ class MT5FeedConfig:
     tick_interval: float = 0.25
     warm_bars: dict[str, int] = field(
         default_factory=lambda: dict(_WARM_BARS))
+    #: Disk cache for warmup bars (2026-12-10 warmup fix): when set,
+    #: one CSV per TF lives under this dir and a restart reuses it,
+    #: fetching only the bars since the cached last bar instead of
+    #: refetching the whole warmup. None = no cache (every warmup
+    #: fetches everything, as before).
+    warmup_cache_dir: str | None = None
 
 
 class MT5Feed:
@@ -486,7 +492,114 @@ class MT5Feed:
                 index=pd.DatetimeIndex([], tz="UTC"))
         return self._frame(rates)
 
-    def warm_start_all(self) -> dict[str, pd.DataFrame]:
+    def warm_tfs(self) -> tuple[str, ...]:
+        """The warmup TF roster, deduped: hierarchy legs +
+        auxiliary (M1) + macro (W1/MN1).  The same list
+        :meth:`warm_start_all` fetches, exposed so the runner can
+        warm one TF at a time with progress instead of one black
+        box."""
+        return tuple(dict.fromkeys(tuple(self.cfg.granularities)
+                                   + tuple(self.cfg.auxiliary_tfs)
+                                   + tuple(self.cfg.macro_tfs)))
+
+    # ------------------------------------------------------- warmup cache
+    def _warmup_cache_paths(self, tf: str):
+        """(csv, sidecar) for one TF's warmup cache, or (None, None)
+        when no cache dir is configured."""
+        cache_dir = getattr(self.cfg, "warmup_cache_dir", None)
+        if not cache_dir:
+            return None, None
+        base = os.path.join(str(cache_dir),
+                            f"{self.cfg.symbol}_{tf}")
+        return base + ".csv", base + ".json"
+
+    def _load_warmup_cache(self, tf: str):
+        """Cached warmup frame for ``tf``, or None when there is no
+        usable cache (missing, corrupt, or the config it was saved
+        under — symbol / warm_bars count — has changed)."""
+        import json
+
+        csv_path, sidecar = self._warmup_cache_paths(tf)
+        if csv_path is None or not os.path.exists(csv_path):
+            return None
+        try:
+            with open(sidecar, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            if meta.get("symbol") != self.cfg.symbol \
+                    or meta.get("tf") != tf \
+                    or meta.get("warm_bars") != self.cfg.warm_bars.get(tf, 2000):
+                return None
+            df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
+            if len(df) == 0:
+                return None
+            df.index = pd.DatetimeIndex(df.index, tz="UTC")
+            df = df.sort_index()
+            df = df[~df.index.duplicated(keep="last")]
+            return df
+        except Exception:  # noqa: BLE001 - a bad cache is a full fetch
+            return None
+
+    def _save_warmup_cache(self, tf: str, frame) -> None:
+        """Write one TF's warmup frame to the disk cache, atomically
+        (temp file + os.replace) so an interrupted warmup never
+        leaves a half-written cache behind.  Best-effort: a cache
+        write failure must never break the warmup itself."""
+        import json
+
+        csv_path, sidecar = self._warmup_cache_paths(tf)
+        if csv_path is None or frame is None or len(frame) == 0:
+            return
+        try:
+            os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+            tmp_csv = csv_path + ".tmp"
+            frame.to_csv(tmp_csv)
+            os.replace(tmp_csv, csv_path)
+            meta = {"symbol": self.cfg.symbol, "tf": tf,
+                    "warm_bars": self.cfg.warm_bars.get(tf, 2000),
+                    "last_bar": str(frame.index[-1]),
+                    "saved_at": datetime.now(timezone.utc).isoformat()}
+            tmp_json = sidecar + ".tmp"
+            with open(tmp_json, "w", encoding="utf-8") as f:
+                json.dump(meta, f)
+            os.replace(tmp_json, sidecar)
+        except Exception:  # noqa: BLE001 - cache is best-effort
+            _log.debug("warmup cache save failed for %s", tf,
+                       exc_info=True)
+
+    def warm_one(self, tf: str) -> pd.DataFrame:
+        """One TF's warmup bars (closed-only), with the disk cache.
+
+        With a cache dir configured: load the cached frame and fetch
+        only the bars since its last bar (``bars_range``), then merge
+        (dedup + sort) and trim to the ``warm_bars`` tail.  Without a
+        cache, or when the cache is missing/corrupt/stale, do the
+        full fetch (``bars``).  The returned frame is identical in
+        shape either way — closed bars only, newest last.
+        """
+        now = datetime.now(timezone.utc)
+        want = self.cfg.warm_bars.get(tf, 2000)
+        cached = self._load_warmup_cache(tf)
+        if cached is not None:
+            try:
+                delta = self._closed_only(
+                    self.bars_range(tf, cached.index[-1], now), tf, now)
+                if delta is not None and len(delta):
+                    merged = pd.concat([cached, delta])
+                    merged = merged.sort_index()
+                    merged = merged[~merged.index.duplicated(keep="last")]
+                else:
+                    merged = cached
+                merged = merged.tail(want)
+                self._save_warmup_cache(tf, merged)
+                return merged
+            except Exception:  # noqa: BLE001 - fall back to full fetch
+                _log.debug("warmup cache delta failed for %s", tf,
+                           exc_info=True)
+        frame = self._closed_only(self.bars(tf, want), tf, now)
+        self._save_warmup_cache(tf, frame)
+        return frame
+
+    def warm_start_all(self, progress=None) -> dict[str, pd.DataFrame]:
         """Full CLOSED history per TF (forming bar dropped).
 
         The stack's forward-only cursor is keyed on bar opens: if the
@@ -496,13 +609,31 @@ class MT5Feed:
         avoids this with ``complete_only=True``; this method does
         the same.  Use :meth:`bars` for the raw frame (forming bar
         included) when you need it.
+
+        ``progress`` (optional) is called per TF as
+        ``progress(tf, n_bars, elapsed_s, cached)`` — the runner's
+        per-TF loop uses :meth:`warm_one` directly, but backtest and
+        other callers get the same per-TF visibility here.  One TF
+        at a time (not a dict comprehension) so a slow TF is named,
+        and so the disk cache can resume per TF.
         """
-        now = datetime.now(timezone.utc)
-        tfs = tuple(dict.fromkeys(tuple(self.cfg.granularities)
-                                  + tuple(self.cfg.auxiliary_tfs)
-                                  + tuple(self.cfg.macro_tfs)))
-        return {tf: self._closed_only(self.bars(tf, self.cfg.warm_bars.get(tf, 2000)), tf, now)
-                for tf in tfs}
+        import time as _time
+
+        out: dict[str, pd.DataFrame] = {}
+        for tf in self.warm_tfs():
+            t0 = _time.perf_counter()
+            csv_path, _ = self._warmup_cache_paths(tf)
+            had_cache = bool(csv_path and os.path.exists(csv_path))
+            frame = self.warm_one(tf)
+            out[tf] = frame
+            if progress is not None:
+                try:
+                    progress(tf, len(frame), _time.perf_counter() - t0,
+                             had_cache)
+                except Exception:  # noqa: BLE001 - progress never breaks
+                    _log.debug("warmup progress callback failed for %s",
+                               tf, exc_info=True)
+        return out
 
     def fetch_new_all(self, since_by_tf: dict | None = None, *,
                       tfs: tuple[str, ...] | list[str] | None = None

@@ -2022,6 +2022,13 @@ class MT5Runner:
         self._tg_warmup_step_since: float | None = None
         self._tg_warmup_step_paged = False
         self._tg_warmup_watchdog_s = 300.0
+        # Console heartbeat (2026-12-10 warmup fix): a step running
+        # longer than this prints "still …" to console every
+        # threshold, so a slow-but-healthy stage never reads as a
+        # hang on screen.  _tg_warmup_step_hb_last is the last
+        # heartbeat print (monotonic); reset per step.
+        self._tg_warmup_heartbeat_s = 30.0
+        self._tg_warmup_step_hb_last = 0.0
         # Telegram command-poll health (lane-gs-pollfix): a dead
         # poller used to look exactly like "no new commands" — a
         # 409 Conflict from a second getUpdates consumer and any
@@ -6785,8 +6792,32 @@ class MT5Runner:
             "poll mode: short poll (timeout=0) every "
             f"{self.cfg.poll_interval_seconds:.0f}s",
             flush=True)
+        # Watchdog FIRST, before feed.connect (2026-12-10 warmup
+        # fix): connect() has no overall timeout (5 unbounded
+        # initialize() retries), so an engine can sit in connect
+        # for minutes — the watchdog thread (started here, not after
+        # the executor connects) is what prints the "still …"
+        # heartbeat for a slow connect or fetch.  The later
+        # _start_watchdog_thread calls are no-ops while it lives.
+        self._start_watchdog_thread()
         try:
+            # Connect, loud at start and finish (2026-12-10 warmup
+            # fix): the console went silent right after the
+            # command-gate line while feed.connect() blocked on the
+            # terminal, and the owner could not tell working from
+            # stuck.  The watchdog step below is what the heartbeat
+            # watches while connect runs.
+            self._tg_warmup_step = "connecting feed"
+            self._tg_warmup_step_since = time.monotonic()
+            self._tg_warmup_step_paged = False
+            print("MT5 startup: connecting to MT5 feed…", flush=True)
+            _connect_t0 = time.perf_counter()
             ok, msg = feed.connect()
+            print(f"MT5 startup: feed connected in "
+                  f"{time.perf_counter() - _connect_t0:.1f}s",
+                  flush=True)
+            self._tg_warmup_step = None
+            self._tg_warmup_step_since = None
             if not ok:
                 # Feed failure on the FEED_ERROR channel (ERROR), before
                 # raising — a connect failure is a feed problem, and it
@@ -6812,7 +6843,19 @@ class MT5Runner:
                 raise RuntimeError(
                     f"MT5 runner: kill switch present at "
                     f"{self.cfg.kill_switch_path} — refusing to start.")
+            # Executor connect, loud like the feed connect above
+            # (2026-12-10 warmup fix): same silence hole, same fix.
+            self._tg_warmup_step = "connecting executor"
+            self._tg_warmup_step_since = time.monotonic()
+            self._tg_warmup_step_paged = False
+            print("MT5 startup: connecting to MT5 executor…", flush=True)
+            _exec_t0 = time.perf_counter()
             ok, msg = executor.connect(path=self.cfg.terminal_path)
+            print(f"MT5 startup: executor connected in "
+                  f"{time.perf_counter() - _exec_t0:.1f}s",
+                  flush=True)
+            self._tg_warmup_step = None
+            self._tg_warmup_step_since = None
             if not ok:
                 raise RuntimeError(f"MT5 runner: executor connect failed: {msg}")
 
@@ -6855,8 +6898,52 @@ class MT5Runner:
             if hasattr(feed, "cfg") and hasattr(feed.cfg, "auxiliary_tfs"):
                 _aux = tuple(getattr(feed.cfg, "auxiliary_tfs", ()) or ())
                 feed.cfg.auxiliary_tfs = tuple(dict.fromkeys(_aux + ("M1",)))
-            _warm_frames = feed.warm_start_all()
-            self._stack = TimeframeStack.from_frames(_warm_frames)
+            # Per-TF streaming warmup (2026-12-10 warmup fix): the
+            # old black box — feed.warm_start_all() fetching all nine
+            # TFs into one dict, then TimeframeStack.from_frames
+            # building a second copy — went silent for minutes and
+            # held the whole dataset in memory twice.  One TF at a
+            # time now: fetch it, append it to the stack, release
+            # the frame.  Each TF announces itself (console +
+            # Telegram) with its bar count and seconds, and sets the
+            # watchdog step so a stuck TF fetch pages.  The disk
+            # cache (warmup_cache_dir under the journal dir) makes a
+            # restart resume per TF instead of refetching everything.
+            # append() on a fresh stack is equivalent to from_frames
+            # for that TF (all bars accepted, cursor = last bar).
+            _cache_dir = os.path.join(
+                os.path.dirname(os.path.abspath(
+                    str(self.cfg.journal_path))), "warmup_cache")
+            if hasattr(feed, "cfg"):
+                try:
+                    feed.cfg.warmup_cache_dir = _cache_dir
+                except Exception:  # noqa: BLE001 - cache is best-effort
+                    _log.debug("warmup cache dir not settable",
+                               exc_info=True)
+            self._stack = TimeframeStack()
+            _warm_t0 = time.perf_counter()
+            for _tf in feed.warm_tfs():
+                self._tg_warmup_step = f"fetching {_tf}"
+                self._tg_warmup_step_since = time.monotonic()
+                self._tg_warmup_step_paged = False
+                self._tg_warmup_step_hb_last = 0.0
+                self._send_startup_progress(
+                    f"MT5 engine: fetching {_tf} history…")
+                _tf_t0 = time.perf_counter()
+                _frame = feed.warm_one(_tf)
+                _accepted, _rejected = self._stack.append(_tf, _frame)
+                _tf_s = time.perf_counter() - _tf_t0
+                self._send_startup_progress(
+                    f"MT5 engine: {_tf} history ready "
+                    f"({_accepted} bars, {_tf_s:.1f}s)")
+                self._tg_warmup_step = None
+                self._tg_warmup_step_since = None
+            self._send_startup_progress(
+                f"MT5 engine: history fetched in "
+                f"{time.perf_counter() - _warm_t0:.1f}s ("
+                + ", ".join(f"{tf}:{len(self._stack.frames.get(tf, []))}"
+                            for tf in self._stack.frames)
+                + ")")
             h1 = self._stack.frames.get("H1")
             if h1 is None or len(h1) == 0:
                 raise RuntimeError("MT5 runner: warm start returned no H1 bars")
@@ -6892,11 +6979,8 @@ class MT5Runner:
                     # would refresh on every tick.
                     self._last_processed[tf] = (
                         frame.index[-1] + pd.Timedelta(minutes=TF_MINUTES[tf]))
-            self._send_startup_progress(
-                "MT5 engine: history fetched ("
-                + ", ".join(f"{tf}:{len(self._stack.frames.get(tf, []))}"
-                            for tf in self._stack.frames)
-                + ")")
+            # (The "history fetched" line already went out right after
+            # the per-TF loop above — no second copy here.)
             # (The warm QM annotation scan that used to sit here
             # is gone: the native M5 route below — run once at
             # warm start with the run stats — feeds the same
@@ -26826,7 +26910,8 @@ class MT5Runner:
             time.sleep(1.0)
 
     def _watchdog_check(self) -> None:
-        """Page the owner if the main thread's warmup step overstays.
+        """Page the owner if the main thread's warmup step overstays,
+        and heartbeat on console while it runs long.
 
         Runs on the poller thread (which keeps looping even while
         the main thread is stuck in a warmup pass): a step running
@@ -26834,18 +26919,39 @@ class MT5Runner:
         time, once per step. Page, don't kill: the owner decides
         on a restart. The message says commands still answer —
         this engine polls and answers them. Never raises.
+
+        Console heartbeat (2026-12-10 warmup fix): a step running
+        longer than the heartbeat threshold (default 30s) prints
+        "still …" to console every threshold, so a slow-but-healthy
+        stage never reads as a hang on screen. The Telegram page
+        at the bound stays once-per-step.
         """
         step = getattr(self, "_tg_warmup_step", None)
         since = getattr(self, "_tg_warmup_step_since", None)
         if step is None or since is None:
             return
+        elapsed = time.monotonic() - since
+        try:
+            hb_s = float(getattr(self, "_tg_warmup_heartbeat_s", 30.0))
+        except (TypeError, ValueError):
+            hb_s = 30.0
+        if elapsed >= hb_s:
+            now = time.monotonic()
+            last_hb = float(getattr(self, "_tg_warmup_step_hb_last", 0.0)
+                            or 0.0)
+            if now - last_hb >= hb_s:
+                self._tg_warmup_step_hb_last = now
+                try:
+                    print(f"MT5 startup: still {step}… "
+                          f"({elapsed:.0f}s)", flush=True)
+                except Exception:  # noqa: BLE001, S110 - console never breaks
+                    pass
         if getattr(self, "_tg_warmup_step_paged", False):
             return
         try:
             bound = float(getattr(self, "_tg_warmup_watchdog_s", 300.0))
         except (TypeError, ValueError):
             bound = 300.0
-        elapsed = time.monotonic() - since
         if elapsed < bound:
             return
         self._tg_warmup_step_paged = True
@@ -26894,6 +27000,7 @@ class MT5Runner:
         self._tg_warmup_step = name
         self._tg_warmup_step_since = time.monotonic()
         self._tg_warmup_step_paged = False
+        self._tg_warmup_step_hb_last = 0.0
         print(f"MT5 startup: warmup {name}…", flush=True)
         t0 = time.monotonic()
         try:
