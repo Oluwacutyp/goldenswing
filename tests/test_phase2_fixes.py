@@ -315,9 +315,13 @@ def test_order_path_backstop_stamp_is_evidence_not_refusal(
                          "spread": 0.2,
                          "time": pd.Timestamp("2026-01-05",
                                                 tz="UTC")}
+    # Slice S1: the textbook target 90.0 nets ~1.41R under the
+    # shared R floor, so the gate would refuse it — re-based to
+    # 89.0 (~1.66R net) so this test keeps proving the stamp
+    # evidence, not the floor.
     sig = SimpleNamespace(
         direction=-1, index=0, score=60.0, entry_ref=96.0,
-        invalidation=100.0, targets=[90.0], atr=2.0, factors=[],
+        invalidation=100.0, targets=[89.0], atr=2.0, factors=[],
         kind="qm", execution_eligible=False,
         ineligible_reason_code="path.warmup_ineligible")
     pb = SimpleNamespace(name="qm_m5")
@@ -644,9 +648,12 @@ def test_decision_solvency_places_minimum_under_new_ruling(tmp_path):
     still QUALIFIES the setup (analytical layer unchanged),
     decision-stage solvency PASSES under the effective sizing
     mode, and the shared order path PLACES 0.01 lots with
-    min_override flagged and estimated stop exposure ~$4.67
+    min_override flagged and estimated stop exposure ~$4.74
     (drag negative — the honest arithmetic of the floor).
-    "daily loss room" stays gone (revoked premise, unchanged)."""
+    "daily loss room" stays gone (revoked premise, unchanged).
+    Slice S1: the exposure moved from $4.67 because the
+    textbook neckline re-base (90.0 -> 89.0) shifted the
+    frame ATR a touch, moving the buffered stop ~0.07."""
     runner = _small_account_runner(tmp_path)
     runner._run_qm_m5(_m5_fixture(), {})
     assert len(runner.executor.orders) == 1
@@ -672,7 +679,7 @@ def test_decision_solvency_places_minimum_under_new_ruling(tmp_path):
     assert detail["min_override"] is True
     assert detail["lots"] == pytest.approx(0.01)
     assert detail["estimated_stop_exposure"] == \
-        pytest.approx(4.6714, rel=1e-3)
+        pytest.approx(4.7429, rel=1e-3)
     assert detail["drag"] < 0
 
 
@@ -720,12 +727,19 @@ class _SizedQM:
 
     def candidates(self, ctx):
         last = len(ctx.df) - 1
+        # Slice S1: the target clears the shared 1.50R floor at
+        # ANY stub stop — it is set 2.0R beyond the entry from
+        # the stop (net ~1.98R after spread), so the sizing
+        # tests keep measuring sizing, not the floor.  A fixed
+        # 89.0 target cannot clear the floor when the stub stop
+        # widens (116.0 needs <= 66.0).
+        target = 96.0 - 2.0 * (self._stop - 96.0)
         sig = SimpleNamespace(
             direction=-1, index=last, score=60.0, entry_ref=96.0,
-            invalidation=self._stop, targets=[90.0], atr=2.0,
+            invalidation=self._stop, targets=[target], atr=2.0,
             factors=["qm"], kind="qm",
             live_context={"qm_level": 96.0, "head": 100.0,
-                          "neckline": 90.0, "tags": []})
+                          "neckline": 89.0, "tags": []})
         yield SimpleNamespace(
             signal_index=last, direction=-1,
             outcome=SimpleNamespace(signal=sig, r_net=1.0,
@@ -869,10 +883,10 @@ class _BothTagsQM(_SizedQM):
         last = len(ctx.df) - 1
         sig = SimpleNamespace(
             direction=-1, index=last, score=60.0, entry_ref=96.0,
-            invalidation=100.34, targets=[90.0], atr=2.0,
+            invalidation=100.34, targets=[89.0], atr=2.0,
             factors=["qm"], kind="qm",
             live_context={"qm_level": 96.0, "head": 100.0,
-                          "neckline": 90.0,
+                          "neckline": 89.0,
                           "tags": ["sweep_head",
                                    "displacement_break"]})
         yield SimpleNamespace(

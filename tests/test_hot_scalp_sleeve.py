@@ -147,16 +147,18 @@ def _runner(tmp_path, *, equity=1100.0):
 
 
 def _candidate(runner, *, setup_id, parent_id, entry=100.30, stop=90.30,
-               target=117.0, zone=(100.0, 100.6), direction=1):
+               target=140.0, zone=(100.0, 100.6), direction=1):
     """Arm + touch + claim one setup; return its candidate dict
     in the engine's shape.
 
-    The fixture target must clear the order-boundary cost gate
-    (net-tp1-r >= 0.6, owner order 2026-12-07) even at the widest
-    stop this suite uses (26.0 risk: net 0.64R at 117.0) — a
-    candidate whose T1 pays less is refused at promotion before
-    the budget checks this suite pins, and the target never enters
-    the exposure math the suite measures (exposure is stop-based).
+    The fixture target must clear the order-boundary gates
+    even at the widest stop this suite uses (26.0 risk): the
+    cost gate (net-tp1-r >= 0.6, owner order 2026-12-07) AND
+    the shared R floor (1.50R net, Slice S1).  The default
+    140.0 pays ~1.53R net at 26.0 risk; a candidate whose T1
+    pays less is refused at promotion before the budget checks
+    this suite pins, and the target never enters the exposure
+    math the suite measures (exposure is stop-based).
     """
     setup = {
         "setup_id": setup_id, "parent_setup_id": parent_id,
@@ -243,10 +245,10 @@ def _notes(runner):
 def test_two_independent_setups_stack_and_manage_independently(tmp_path):
     runner = _runner(tmp_path, equity=10000.0)
     a = _candidate(runner, setup_id="hs-a", parent_id="hp-a",
-                   entry=100.30, stop=90.30, target=115.0,
+                   entry=100.30, stop=90.30, target=116.0,
                    zone=(95.0, 106.0))
     b = _candidate(runner, setup_id="hs-b", parent_id="hp-b",
-                   entry=100.30, stop=92.30, target=112.0,
+                   entry=100.30, stop=92.30, target=113.0,
                    zone=(99.9, 100.5))
     assert _promote(runner, a) is True
     assert _promote(runner, b) is True
@@ -472,10 +474,10 @@ def test_global_max_positions_still_caps_the_sleeve(tmp_path):
 def test_close_of_one_position_leaves_the_other_byte_identical(tmp_path):
     runner = _runner(tmp_path, equity=10000.0)
     a = _candidate(runner, setup_id="hs-a", parent_id="hp-a",
-                   entry=100.30, stop=90.30, target=115.0,
+                   entry=100.30, stop=90.30, target=116.0,
                    zone=(95.0, 106.0))
     b = _candidate(runner, setup_id="hs-b", parent_id="hp-b",
-                   entry=100.30, stop=92.30, target=112.0,
+                   entry=100.30, stop=92.30, target=113.0,
                    zone=(99.9, 100.5))
     assert _promote(runner, a) is True
     assert _promote(runner, b) is True

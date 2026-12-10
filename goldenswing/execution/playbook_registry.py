@@ -671,6 +671,14 @@ MANAGEMENT_HORIZONS: tuple[str, ...] = ("scalp", "intraday", "swing")
 #: - "fixed_bracket_v1": Step 13's rule set — the placement
 #:   bracket only (initial structural stop + broker target; no
 #:   profit-lock / breakeven / trail / Chandelier movement).
+#: - "ladder_v1" (Slice S1, shared mechanisms): the declared
+#:   TP ladder policy — the position banks the declared
+#:   ladder's fractions at TP1/TP2 and the runner rides while
+#:   its thesis holds (``live/shared_mechanisms``).  qm_m5
+#:   rides it (its single neckline target is TP1 of the
+#:   declared ladder); the profile is the scalp profile on
+#:   the management clock, the partial schedule comes from
+#:   the declared ladder, never from the placement bracket.
 #: - "standard_v1": the desk's standing TickConfig exactly as
 #:   the runner constructs it (earned breakeven, profit lock,
 #:   R-trail, Chandelier, tiered partials).
@@ -686,6 +694,7 @@ MANAGEMENT_HORIZONS: tuple[str, ...] = ("scalp", "intraday", "swing")
 #:   standard_v1's value (POLICY_PARAMS says so per policy).
 MANAGEMENT_POLICIES: dict[str, int] = {
     "fixed_bracket_v1": 1,
+    "ladder_v1": 1,
     "standard_v1": 1,
     "standard_scalp_v1": 1,
     "standard_swing_v1": 1,
@@ -706,6 +715,22 @@ POLICY_PARAMS: dict[str, dict] = {
         "partial_source": "placement_bracket",
         "thesis_exit": None,
         "inherits_standard": (),
+    },
+    "ladder_v1": {
+        # Slice S1 (shared mechanisms): the declared-ladder
+        # policy.  The scalp profile (earned BE, 1.5R backstop,
+        # ATR trail) on the management clock; the partial
+        # schedule's targets + tiers come from the signal's
+        # DECLARED ladder (TP1/TP2 + runner, 50/25/25), never
+        # from the placement bracket or the sleeve hierarchy.
+        # Profit lock is the standard mode; the thesis exit
+        # arms like standard_v1's.
+        "profile_style": "scalp",
+        "profit_lock_mode": "standard",
+        "partial_source": "declared_ladder",
+        "thesis_exit": "parent_thesis_invalidation",
+        "inherits_standard": ("partial_tiers", "tier_min_volume",
+                              "breakeven_backstop_r"),
     },
     "standard_v1": {
         "profile_style": "trend",
@@ -759,7 +784,7 @@ def management_policy_for_horizon(horizon: str) -> tuple[str, int]:
     horizon, factored out so an instance that declares its
     own horizon (Pass 7b: a D1-formed trend scenario
     declares "swing" on its signal) resolves through the
-    SAME rule, never a second table.  qm_m5's fixed bracket
+    SAME rule, never a second table.  qm_m5's ladder policy
     is a NAME resolution, not a horizon one — it does not
     live here and no horizon input can reach it."""
     if horizon == "scalp":
@@ -775,14 +800,18 @@ def management_policy_for(name: str) -> tuple[str, int]:
     """Resolve a playbook's management policy (policy_id,
     version).  Step 18 resolved only qm_m5's fixed bracket;
     MarketSituation Pass 6 (SPEC §7.1) completes the horizon
-    resolution the Step-18 declaration was plumbed for: qm_m5
-    keeps fixed_bracket_v1 (D7 — untouched), the scalp horizon
-    resolves to standard_scalp_v1, the swing horizon to
+    resolution the Step-18 declaration was plumbed for.  Slice
+    S1 moves qm_m5 OFF the fixed bracket onto the declared
+    ladder (``ladder_v1`` — its single neckline target becomes
+    TP1 of a declared ladder; the fixed bracket forbade all
+    SL-tightening and carried an empty partial schedule, so no
+    runner could ever live there).  The scalp horizon resolves
+    to standard_scalp_v1, the swing horizon to
     standard_swing_v1, and intraday keeps standard_v1 with
     byte-identical parameters (the flip renames nothing about
     how an intraday position is managed)."""
     if str(name) == "qm_m5":
-        return "fixed_bracket_v1", MANAGEMENT_POLICIES["fixed_bracket_v1"]
+        return "ladder_v1", MANAGEMENT_POLICIES["ladder_v1"]
     return management_policy_for_horizon(
         management_horizon_for(name))
 

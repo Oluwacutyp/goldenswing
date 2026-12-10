@@ -6,9 +6,11 @@ swing) from its thesis — not its entry timeframe — and the six
 management fields persist per setup: registry declaration ->
 lifecycle store -> funnel records -> tracked position -> close
 record.  Policies resolve ONLY to established, tested rule sets
-(fixed_bracket_v1 = Step 13's qm_m5 bracket; standard_v1 =
-today's standing TickConfig): no new R/ATR numbers exist in
-this step, and Step 13's behaviour is pinned unchanged.
+(ladder_v1 = Slice S1's declared-ladder policy, qm_m5's since
+S1; fixed_bracket_v1 = Step 13's bracket, retained with no
+playbook on it; standard_v1 = today's standing TickConfig): no
+new R/ATR numbers exist in this step, and Step 13's behaviour
+is pinned unchanged.
 """
 from __future__ import annotations
 
@@ -61,7 +63,11 @@ def test_live_playbooks_gain_authority_from_declaring():
 
 # ------------------------------------------------------------- policies
 def test_policy_resolution_uses_only_established_rule_sets():
-    assert management_policy_for("qm_m5") == ("fixed_bracket_v1", 1)
+    # Slice S1: qm_m5 came off the fixed bracket onto the
+    # declared-ladder policy (its neckline target is TP1 of a
+    # ladder, and the runner must live past it — the bracket's
+    # no-tightening rule forbade that).
+    assert management_policy_for("qm_m5") == ("ladder_v1", 1)
     assert management_policy_for("sweep_reversal") == ("standard_v1", 1)
     # MarketSituation Pass 6 (SPEC §7.1): the horizon resolution
     # Step 18 was plumbed for — swing resolves to the swing
@@ -70,7 +76,7 @@ def test_policy_resolution_uses_only_established_rule_sets():
     assert management_policy_for("qm_d1") == ("standard_swing_v1", 1)
     assert management_policy_for("hot_scalp") == ("standard_scalp_v1", 1)
     for pid in MANAGEMENT_POLICIES:
-        assert pid in ("fixed_bracket_v1", "standard_v1",
+        assert pid in ("fixed_bracket_v1", "ladder_v1", "standard_v1",
                        "standard_scalp_v1", "standard_swing_v1")
 
 
@@ -97,7 +103,8 @@ def test_management_block_carries_all_six_fields():
     assert block["management_plan"]["horizon"] == "intraday"
     qm = management_block_for("qm_m5", sig)
     assert qm["management_horizon"] == "scalp"
-    assert qm["management_policy_id"] == "fixed_bracket_v1"
+    # Slice S1: qm_m5 rides the declared ladder now.
+    assert qm["management_policy_id"] == "ladder_v1"
     assert qm["management_context_timeframe"] == "M5"
     hs = management_block_for("hot_scalp", sig)
     assert hs["management_horizon"] == "scalp"
@@ -162,7 +169,12 @@ def test_position_carries_horizon_policy_and_close_names_them(tmp_path):
     assert closed[0]["management_horizon"] == "intraday"
 
 
-def test_qm_m5_position_agrees_with_the_fixed_bracket_rule(tmp_path):
+def test_qm_m5_position_agrees_with_the_ladder_rule(tmp_path):
+    # Slice S1: qm_m5 rides the declared ladder, not the
+    # fixed bracket — the position's recorded policy agrees
+    # with the registry's resolution, and the ladder's TP1/TP2
+    # tiers ride on the tick state (the runner is the broker
+    # TP, never a tier).  One truth, two surfaces.
     runner = _runner(tmp_path)
     pb = SimpleNamespace(name="qm_m5")
     sig = _sig(42, 2005.0, 1990.0)
@@ -172,7 +184,12 @@ def test_qm_m5_position_agrees_with_the_fixed_bracket_rule(tmp_path):
     assert stats.get("executed") == 1
     pos = runner.tick_manager.position(9001)
     assert pos.management_horizon == "scalp"
-    assert pos.management_policy_id == "fixed_bracket_v1"
-    # The recorded policy AGREES with the manager's own Step-13
-    # resolution for the same position — one truth, two surfaces.
-    assert runner.tick_manager.is_fixed_bracket(9001) is True
+    assert pos.management_policy_id == "ladder_v1"
+    # The recorded policy AGREES with the manager's own
+    # Slice-S1 resolution for the same position — one truth,
+    # two surfaces.
+    assert runner.tick_manager.is_fixed_bracket(9001) is False
+    # Ladder: entry 2005.0, stop0 1987.5 (risk 17.5), TP1 the
+    # 2040.0 neckline at 2.0R, TP2 2057.5 at 3.0R.
+    assert runner.tick_manager.ladder_tiers(9001) == (
+        (2.0, 0.50), (3.0, 0.25))

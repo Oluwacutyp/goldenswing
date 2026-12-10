@@ -626,11 +626,13 @@ def test_management_block_intraday_standard_on_formation_clock():
     assert params["thesis_exit"] == "parent_thesis_invalidation"
 
 
-def test_qm_m5_fixed_bracket_never_horizon_overridden():
-    """Step 13 is closed: even a (hypothetical) horizon-
-    carrying context cannot move qm_m5 off its fixed
-    bracket — the name resolution wins by name (the 7b
-    guard, re-pinned beside this family's wiring)."""
+def test_qm_m5_ladder_never_horizon_overridden():
+    """Slice S1: even a (hypothetical) horizon-carrying
+    context cannot move qm_m5 off its declared ladder —
+    the name resolution wins by name (the 7b guard,
+    re-pinned beside this family's wiring).  Step 13's
+    fixed bracket is closed for qm_m5."""
+
     carrier = SimpleNamespace(
         targets=[2010.0], invalidation=2000.0,
         live_context={"management_horizon": "swing"})
@@ -638,7 +640,7 @@ def test_qm_m5_fixed_bracket_never_horizon_overridden():
                             invalidation=2000.0, live_context={})
     block = management_block_for("qm_m5", carrier)
     control = management_block_for("qm_m5", plain)
-    assert block["management_policy_id"] == "fixed_bracket_v1"
+    assert block["management_policy_id"] == "ladder_v1"
     assert block["management_horizon"] == \
         control["management_horizon"]
 

@@ -244,7 +244,9 @@ def test_earned_scope_is_exactly_hot_scalp():
     assert cfg.profit_lock_earned_playbooks == ("hot_scalp",)
     assert cfg.profit_lock_backstop_r == pytest.approx(2.0)
     assert "hot_scalp" in cfg.profit_lock_progress_excluded_playbooks
-    assert cfg.fixed_bracket_playbooks == ("qm_m5",)
+    # Slice S1: the fixed-bracket tuple is EMPTY — qm_m5 rode
+    # it and now rides the declared ladder.
+    assert cfg.fixed_bracket_playbooks == ()
 
 
 # --------------------------------------- runner: acceptance feed

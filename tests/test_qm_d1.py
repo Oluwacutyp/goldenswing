@@ -1,12 +1,16 @@
 """Regression tests for QMD1Playbook (Quasimodo on D1).
 
 Same textbook QM series as test_qm_m5.py, read as DAILY bars: head
-100 (bar 10) -> neckline 90 (bar 17) -> failed rally to QM level 96
+100 (bar 10) -> neckline 89 (bar 17) -> failed rally to QM level 96
 (bar 23) -> close below the neckline (bar 27) -> retracement touch
-of 96 (bar 31) -> neckline target 90 (bar 34).  The D1 expiries
+of 96 (bar 31) -> neckline target 89 (bar 34).  The D1 expiries
 (60 / 20 / 20) all clear this series (head->break 17, break->touch
 4, touch->target 3), so the clean series fires identically — the D1
 params change the WINDOWS, not the structure.
+
+Slice S1: the neckline was 90.0 — see test_qm_m5.py for the
+re-base (the 90.0 neckline pays ~1.31R net, below the shared
+1.50R floor; 89.0 clears it).
 
 Expiry tests insert flat bars (no strict extremes, so no new pivots)
 to push one leg past its D1 window: a formation slower than a
@@ -52,7 +56,7 @@ BEARISH = [
     (97.0, 97.0, 96.0, 96.0),
     (96.0, 96.0, 95.0, 95.0),
     (95.0, 95.0, 94.0, 94.0),
-    (94.0, 94.0, 90.0, 92.0),   # 17: NECKLINE low 90 (wick)
+    (94.0, 94.0, 89.0, 92.0),   # 17: NECKLINE low 89 (wick)
     (92.0, 92.0, 91.0, 91.0),
     (91.0, 92.0, 91.0, 92.0),
     (92.0, 93.0, 92.0, 93.0),
@@ -62,14 +66,14 @@ BEARISH = [
     (95.5, 95.5, 95.0, 95.0),
     (95.0, 95.0, 94.0, 94.0),
     (94.0, 94.0, 92.0, 92.0),
-    (92.0, 92.0, 89.5, 89.5),   # 27: BREAK close 89.5 < 90
+    (92.0, 92.0, 88.5, 88.5),   # 27: BREAK close 88.5 < 89
     (89.5, 90.0, 89.5, 90.0),
     (90.0, 92.0, 90.0, 92.0),
     (92.0, 94.0, 92.0, 94.0),
     (94.0, 96.3, 94.0, 95.0),   # 31: TOUCH high 96.3 >= 96
     (95.0, 95.0, 94.0, 94.0),
     (94.0, 94.0, 92.0, 92.0),
-    (92.0, 92.0, 89.5, 90.0),   # 34: TARGET low 89.5 <= 90
+    (92.0, 92.0, 88.5, 89.0),   # 34: TARGET low 88.5 <= 89
     (90.0, 90.0, 89.0, 89.0),
     (89.0, 89.0, 88.5, 88.5),
     (88.5, 88.5, 88.0, 88.0),
@@ -158,10 +162,10 @@ def test_clean_bearish_qm_fires_on_daily():
     assert c.signal_index == 31
     sig = c.outcome.signal
     assert sig.entry_ref == pytest.approx(96.0)
-    assert sig.targets == [pytest.approx(90.0)]
+    assert sig.targets == [pytest.approx(89.0)]
     assert sig.invalidation == pytest.approx(100.37, abs=0.15)
     assert c.outcome.exit_reason == "target"
-    assert c.outcome.r_net == pytest.approx(1.37, rel=0.05)
+    assert c.outcome.r_net == pytest.approx(1.60, rel=0.05)
     assert c.context["head"] == pytest.approx(100.0)
     assert c.context["break_index"] == 27
 

@@ -177,7 +177,9 @@ def test_evaluate_management_with_profile_and_tf_state():
 
 # ------------------------------------------------------------ policies
 def test_policy_resolution_by_horizon():
-    assert management_policy_for("qm_m5") == ("fixed_bracket_v1", 1)
+    # Slice S1: qm_m5 came off the fixed bracket onto the
+    # declared-ladder policy.
+    assert management_policy_for("qm_m5") == ("ladder_v1", 1)
     assert management_policy_for("qm_d1") == ("standard_swing_v1", 1)
     assert management_policy_for("hot_scalp") == \
         ("standard_scalp_v1", 1)
@@ -185,8 +187,8 @@ def test_policy_resolution_by_horizon():
         ("standard_v1", 1)
     assert management_policy_for("range_qm") == ("standard_v1", 1)
     assert set(MANAGEMENT_POLICIES) == {
-        "fixed_bracket_v1", "standard_v1", "standard_scalp_v1",
-        "standard_swing_v1"}
+        "fixed_bracket_v1", "ladder_v1", "standard_v1",
+        "standard_scalp_v1", "standard_swing_v1"}
     for name in ("qm_m5", "qm_d1", "hot_scalp", "sweep_reversal"):
         assert management_horizon_for(name) in (
             "scalp", "intraday", "swing")
@@ -197,7 +199,10 @@ def test_policy_params_match_the_live_tick_config():
     # pinned against the TickConfig that actually enforces
     # them — drift between the two fails here, not live.
     live = TickConfig().policy_parameters()
-    assert live["fixed_bracket_playbooks"] == ["qm_m5"]
+    # Slice S1: the fixed-bracket tuple is EMPTY — qm_m5 rode
+    # it and now rides the declared ladder; the policy itself
+    # stays in the registry for compat.
+    assert live["fixed_bracket_playbooks"] == []
     assert POLICY_PARAMS["fixed_bracket_v1"]["profit_lock_mode"] \
         == "none"
     # The scalp policy's earned lock IS the live earned list.
@@ -248,16 +253,24 @@ def test_plan_declared_for_intraday():
     assert plan["profit_lock"] == {"mode": "standard"}
 
 
-def test_plan_for_qm_m5_is_the_bracket_only():
+def test_plan_for_qm_m5_is_the_declared_ladder():
+    # Slice S1: qm_m5 rides the declared ladder, not the
+    # bracket — TP1 is its 2040.0 neckline target, TP2 the
+    # 2060.0 structural level, the runner the 2075.0 R-rung;
+    # the trail is the scalp ATR trail and the lock is the
+    # standard lock (both were "none" under the bracket).
     plan = management_block_for("qm_m5", _sig())["management_plan"]
-    assert plan["policy_id"] == "fixed_bracket_v1"
-    assert plan["profile"] is None
-    assert plan["time_stop"] is None
-    assert plan["trail"] == {"method": "none"}
-    assert plan["profit_lock"] == {"mode": "none"}
-    assert plan["invalidation"]["thesis_exit"] is None
+    assert plan["policy_id"] == "ladder_v1"
+    assert plan["profile"]["profile"] == "scalp"
+    assert plan["time_stop"]["validity_window_bars"] == 24
+    assert plan["trail"] == {"method": "atr"}
+    assert plan["profit_lock"] == {"mode": "standard"}
+    assert plan["invalidation"]["thesis_exit"] == \
+        "parent_thesis_invalidation"
     assert plan["partial_schedule"]["source"] == \
-        "placement_bracket"
+        "declared_ladder"
+    assert plan["partial_schedule"]["targets"] == [
+        2040.0, 2060.0, 2075.0]
 
 
 def test_plan_for_swing_reads_on_the_d1_clock():
@@ -699,8 +712,14 @@ def _tick_stream(tm, ticket, prices):
     return out
 
 
-def test_qm_m5_tick_management_is_byte_identical():
-    tm = TickManager(tick=TickConfig())
+def test_fixed_bracket_tick_management_is_byte_identical():
+    # Slice S1: no playbook rides the fixed bracket by
+    # default any more (qm_m5 moved to the declared ladder),
+    # so the Step-13 machinery is pinned here via an explicit
+    # config — the machinery itself (partials bank on the
+    # tiers, the stop NEVER moves) is unchanged.
+    tm = TickManager(tick=TickConfig(
+        fixed_bracket_playbooks=("qm_m5",)))
     req = OrderRequest(symbol="XAUUSD", direction=1, volume=0.10,
                        stop_loss=1990.0, entry_ref=2000.0,
                        targets=[2015.0], atr=10.0, bar_index=5)

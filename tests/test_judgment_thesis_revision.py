@@ -446,10 +446,16 @@ def _thesis_events(tmp_path) -> list:
 
 
 def _child_sig(**kw) -> GoldenSignal:
+    # Slice S1: the standing target 3910.33 nets ~1.49R under
+    # the shared R floor's exact planner math, so the fixture
+    # target is 3909.0 (~1.56R net) — the minimum move that
+    # lets the child place.  The verdict's trigger target
+    # (3910.33, in _child_verdict) is untouched: evidence, not
+    # the order's target.
     base = dict(index=29, timestamp=None, direction=-1,
                 score=80.0, kind="fvg_limit", factors=[],
                 entry_zone=(3925.0, 3936.0), entry_ref=3930.786,
-                invalidation=3944.42, targets=[3910.33], atr=14.0)
+                invalidation=3944.42, targets=[3909.0], atr=14.0)
     base.update(kw)
     return GoldenSignal(**base)
 

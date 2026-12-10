@@ -15,6 +15,14 @@ constructed fixtures, not live counts.  The stamp's own
 enforcement upstream (the QM routes assess before dispatch)
 and the keeper's own journaling are untouched — only the
 shared boundary's refusal is gone.
+
+Slice S1 note: the standing fixture target 3910.33 nets
+~1.49R under the shared R floor's exact planner math, so
+every fixture here is re-based to 3909.0 (~1.56R net) — the
+minimum move that lets the order place, so these tests keep
+proving the backstop evidence, not the floor.  The verdict's
+trigger target (3910.33) is untouched: it is evidence, not
+the order's target.
 """
 from __future__ import annotations
 
@@ -44,7 +52,7 @@ def _journal_text(tmp_path) -> str:
 def _stamped_sig(**kw) -> SimpleNamespace:
     base = {"direction": -1, "index": 29, "score": 80.0,
             "entry_ref": 3930.786, "invalidation": 3944.42,
-            "targets": [3910.33], "atr": 14.0, "factors": [],
+            "targets": [3909.0], "atr": 14.0, "factors": [],
             "kind": "fvg_limit", "execution_eligible": False,
             "ineligible_reason_code": "path.warmup_ineligible"}
     base.update(kw)
@@ -105,7 +113,7 @@ def test_orphaned_child_places_with_evidence(tmp_path):
     _set_tick(runner, 3930.786)
     stats: dict = {}
     runner._place_live_order(
-        SimpleNamespace(name="fvg_limit"), _child_sig(), stats,
+        SimpleNamespace(name="fvg_limit"), _child_sig(targets=[3909.0]), stats,
         verdict=_child_verdict(), entry_bar=29)
     assert runner.executor.sent_kinds == ["market"]
     assert len(runner.executor.positions()) == 1
@@ -130,7 +138,7 @@ def test_gate_raising_is_evidence_not_refusal(tmp_path):
     _set_tick(runner, 3930.786)
     stats: dict = {}
     runner._place_live_order(
-        SimpleNamespace(name="fvg_limit"), _child_sig(), stats,
+        SimpleNamespace(name="fvg_limit"), _child_sig(targets=[3909.0]), stats,
         verdict=_child_verdict(), entry_bar=29)
     assert runner.executor.sent_kinds == ["market"]
     assert len(runner.executor.positions()) == 1
@@ -151,7 +159,7 @@ def test_live_thesis_child_places_without_evidence_note(
     _set_tick(runner, 3930.786)
     stats: dict = {}
     runner._place_live_order(
-        SimpleNamespace(name="fvg_limit"), _child_sig(), stats,
+        SimpleNamespace(name="fvg_limit"), _child_sig(targets=[3909.0]), stats,
         verdict=_child_verdict(), entry_bar=29)
     assert runner.executor.sent_kinds == ["market"]
     assert len(runner.executor.positions()) == 1
@@ -166,7 +174,7 @@ def test_clean_order_places_without_evidence_note(tmp_path):
     _set_tick(runner, 3930.786)
     stats: dict = {}
     runner._place_live_order(
-        SimpleNamespace(name="fvg_limit"), _child_sig(), stats,
+        SimpleNamespace(name="fvg_limit"), _child_sig(targets=[3909.0]), stats,
         verdict=_child_verdict(), entry_bar=29)
     assert runner.executor.sent_kinds == ["market"]
     assert len(runner.executor.positions()) == 1

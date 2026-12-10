@@ -100,7 +100,8 @@ def test_plan_from_aligned_candidate():
     assert plan["invalidation_price"] == 3890.0
     assert plan["target"] == 3920.0
     assert plan["execution_method"] == "limit"
-    assert plan["management_horizon"] == "fixed_bracket_v1"
+    # Slice S1: qm_m5 rides the declared ladder now.
+    assert plan["management_horizon"] == "ladder_v1"
     assert "aligned candidate" in plan["basis"]
 
 

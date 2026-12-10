@@ -11,6 +11,15 @@ its placement bracket (buffered structural SL + broker TP).
 Closes (initial stop, panic, caps, layer stops, timeouts) and
 partials are not stop moves and are untouched.
 
+Slice S1 (2026-12-08): qm_m5 came OFF the bracket onto the
+declared ladder (``ladder_v1``) — its neckline target is TP1
+of a ladder and the runner must live past it, which the
+bracket's no-tightening rule forbade.  The default tuple is
+now EMPTY; these tests pin the bracket MACHINERY with qm_m5
+explicitly registered, and the runner test pins the new
+ladder behaviour (the stop moves via the ladder's own
+mechanisms).  The machinery itself is unchanged.
+
 Evidence (Oct 29 journal, build e58b402): the progress-arm lock
 closed 10395 at +0.80R against a 4023.00 target (+1.52R) and
 10294 at +0.53R against a TP it later reached (+1.10R); the
@@ -37,6 +46,11 @@ ENTRY, STOP, BROKER_SL, TARGET, ATR = 4034.112, 4039.614, 4041.44, \
 
 
 def _manager(**cfg_kw):
+    # Slice S1: qm_m5 is registered EXPLICITLY here — the
+    # default tuple is empty since S1, and these tests pin the
+    # bracket machinery, not the default membership.  A caller
+    # that passes its own tuple (the lifted-bracket test) wins.
+    cfg_kw.setdefault("fixed_bracket_playbooks", ("qm_m5",))
     cfg = TickConfig(breakeven_mode="earned", breakeven_backstop_r=2.0,
                      **cfg_kw)
     return TickManager(exits=ExitConfig(), tick=cfg)
@@ -129,7 +143,12 @@ class FakeExecutor:
         return []
 
 
-def test_runner_never_modifies_qm5_stop(tmp_path):
+def test_runner_manages_qm5_stop_via_ladder(tmp_path):
+    # Slice S1: qm_m5 rides the declared ladder, not the
+    # bracket — the stop MOVES now, via the ladder's own
+    # mechanisms (here the standard profit-lock at entry −
+    # 0.75·ATR once the excursion earns it).  The bracket
+    # no longer applies to qm_m5 at all.
     cfg = MT5RunnerConfig(
         journal_path=tmp_path / "mt5_journal.jsonl",
         risk_state_path=tmp_path / "mt5_risk.json",
@@ -145,13 +164,17 @@ def test_runner_never_modifies_qm5_stop(tmp_path):
     runner.tick_manager.open(ticket=7, request=req, fill_price=ENTRY,
                              entry_bar=0, broker_sl=BROKER_SL,
                              playbook="qm_m5")
+    assert runner.tick_manager.is_fixed_bracket(7) is False
     # 1.6R excursion tick through the full runner manage path
     runner._manage_tick(4022.60, {"tick_actions": 0},
                         bid=4022.60, ask=4022.84)
-    assert ex.modify_calls == []
+    # The standard profit-lock moved the stop to entry −
+    # 0.75·ATR (4034.112 − 5.475 = 4028.637) — management,
+    # not the bracket.
+    assert ex.modify_calls == [(7, 4028.637)]
     notes = (tmp_path / "mt5_journal.jsonl").read_text()
-    assert "SL ->" not in notes
-    # config sanity: the runner's manager carries the default list
-    assert runner.tick_manager.tick_cfg.fixed_bracket_playbooks == \
-        ("qm_m5",)
+    assert "SL ->" in notes
+    # config sanity: the runner's manager carries the S1
+    # default — the fixed-bracket tuple is EMPTY.
+    assert runner.tick_manager.tick_cfg.fixed_bracket_playbooks == ()
     _ = replace  # imported for parity with step-10 isolation tests

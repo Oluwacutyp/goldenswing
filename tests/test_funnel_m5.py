@@ -56,7 +56,7 @@ from test_qm_d1 import BEARISH, _df as _qm_df
 
 def _m5_fixture():
     """The textbook bearish QM (test_qm_d1.BEARISH) on a 5-minute
-    clock: head 100 -> neckline 90 -> QM level 96 -> break ->
+    clock: head 100 -> neckline 89 -> QM level 96 -> break ->
     touch at bar 31.
 
     Phase 2 revision: the frame is truncated AT the touch bar —

@@ -116,19 +116,44 @@ def zone_intact(frame, *, direction: int, zone_top: float,
     short of that — wicks included — leaves the zone intact.
     A missing frame cannot prove intactness, so it reads False
     (fail closed: no re-entry on unproven ground).
+
+    This is the anchor-intact check with the zone as the
+    anchor (see :func:`anchor_intact`).
+    """
+    return anchor_intact(frame, direction=direction,
+                         anchor_top=zone_top,
+                         anchor_bottom=zone_bottom, atr=atr)
+
+
+def anchor_intact(frame, *, direction: int, anchor_top: float,
+                  anchor_bottom: float,
+                  atr: float | None = None) -> bool:
+    """Does a structural anchor still hold?
+
+    The zone-intact rule, generalized: a CLOSE through the
+    anchor's far edge (+ 0.25 ATR buffer) means the idea is
+    dead.  Anything short of that — wicks included — leaves
+    the anchor intact.  The anchor may be a confluence zone,
+    a session range, a QM level, a coil, a value area, or the
+    setup's own invalidation zone (see
+    ``live/shared_mechanisms.resolve_reentry_anchor``) — the
+    check is the same for all of them: the structure the
+    thesis stands on has not closed through.  A missing frame
+    cannot prove intactness, so it reads False (fail closed:
+    no re-entry, no hold, on unproven ground).
     """
     if frame is None or len(frame) < 1:
         return False
     try:
         last_close = float(frame["close"].iloc[-1])
     except Exception:  # noqa: BLE001 — an unreadable close
-        # cannot kill the zone
+        # cannot kill the anchor
         return False
     buf = 0.25 * atr if atr else 0.0
     if direction > 0:
-        return not (last_close < zone_bottom - buf)
+        return not (last_close < anchor_bottom - buf)
     if direction < 0:
-        return not (last_close > zone_top + buf)
+        return not (last_close > anchor_top + buf)
     return False
 
 
@@ -144,6 +169,13 @@ class ReentrySlot:
     zone_tf: str
     invalidation: float
     entry_level: float
+    # Slice S1: the structural anchor this slot stands on — a
+    # confluence zone ("zone") or a non-zone anchor
+    # ("session_range" / "qm_level" / "vol_coil" /
+    # "value_area" / "entry_zone" / "invalidation_zone").
+    # The top/bottom ARE the anchor's band either way; the
+    # kind names which structure it is, for the journal.
+    anchor_kind: str = "zone"
     attempts: int = 0
     max_attempts: int = MAX_ATTEMPTS
     bar0: int = 0
@@ -182,10 +214,13 @@ class ReentryBook:
             hunt_wick: float | None = None,
             attempts: int = 0,
             score: float = 0.0, targets: list | None = None,
-            atr: float = 0.0) -> ReentrySlot | None:
+            atr: float = 0.0,
+            anchor_kind: str = "zone") -> ReentrySlot | None:
         """Park one hunted idea for re-entry.  Returns None when
         the idea already has a slot (refresh, don't stack) or
-        the attempt cap is reached."""
+        the attempt cap is reached.  ``anchor_kind`` names the
+        structure the slot stands on (a confluence zone, or a
+        non-zone anchor resolved by the shared mechanisms)."""
         key = (playbook, int(direction),
                round(float(zone_bottom), 1),
                round(float(zone_top), 1))
@@ -202,7 +237,8 @@ class ReentryBook:
             entry_level=float(entry_level), attempts=int(attempts),
             bar0=int(bar0), parent_alert_id=str(parent_alert_id),
             hunt_wick=hunt_wick, score=float(score),
-            targets=list(targets or []), atr=float(atr))
+            targets=list(targets or []), atr=float(atr),
+            anchor_kind=str(anchor_kind or "zone"))
         self.slots.append(slot)
         return slot
 

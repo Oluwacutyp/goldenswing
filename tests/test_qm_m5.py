@@ -1,11 +1,17 @@
 """Regression tests for QMM5Playbook (Quasimodo on M5).
 
 Synthetic bars are hand-built OHLC with chained opens.  The bearish
-series is a clean textbook QM: head 100 (bar 10) -> neckline 90
+series is a clean textbook QM: head 100 (bar 10) -> neckline 89
 (bar 17) -> failed rally to QM level 96 (bar 23) -> close below the
 neckline (bar 27) -> retracement touch of 96 (bar 31) -> neckline
-target 90 (bar 34).  The bullish series is the exact mirror
+target 89 (bar 34).  The bullish series is the exact mirror
 (price' = 200 - price, high/low swapped).
+
+Slice S1: the neckline was 90.0 — it pays only ~1.31R net under
+the shared R floor's exact planner math, so the shared gate
+correctly refuses it.  89.0 (~1.53R net) is the minimum move
+that lets the textbook trade place; head, QM level and touch
+are untouched.
 """
 from __future__ import annotations
 
@@ -41,7 +47,7 @@ BEARISH = [
     (97.0, 97.0, 96.0, 96.0),
     (96.0, 96.0, 95.0, 95.0),
     (95.0, 95.0, 94.0, 94.0),
-    (94.0, 94.0, 90.0, 92.0),   # 17: NECKLINE low 90 (wick)
+    (94.0, 94.0, 89.0, 92.0),   # 17: NECKLINE low 89 (wick)
     (92.0, 92.0, 91.0, 91.0),
     (91.0, 92.0, 91.0, 92.0),
     (92.0, 93.0, 92.0, 93.0),
@@ -51,14 +57,14 @@ BEARISH = [
     (95.5, 95.5, 95.0, 95.0),
     (95.0, 95.0, 94.0, 94.0),
     (94.0, 94.0, 92.0, 92.0),
-    (92.0, 92.0, 89.5, 89.5),   # 27: BREAK close 89.5 < 90
+    (92.0, 92.0, 88.5, 88.5),   # 27: BREAK close 88.5 < 89
     (89.5, 90.0, 89.5, 90.0),
     (90.0, 92.0, 90.0, 92.0),
     (92.0, 94.0, 92.0, 94.0),
     (94.0, 96.3, 94.0, 95.0),   # 31: TOUCH high 96.3 >= 96
     (95.0, 95.0, 94.0, 94.0),
     (94.0, 94.0, 92.0, 92.0),
-    (92.0, 92.0, 89.5, 90.0),   # 34: TARGET low 89.5 <= 90
+    (92.0, 92.0, 88.5, 89.0),   # 34: TARGET low 88.5 <= 89
     (90.0, 90.0, 89.0, 89.0),
     (89.0, 89.0, 88.5, 88.5),
     (88.5, 88.5, 88.0, 88.0),
@@ -127,12 +133,12 @@ def test_clean_bearish_qm_fires():
     assert c.signal_index == 31  # the retracement-touch bar
     sig = c.outcome.signal
     assert sig.entry_ref == pytest.approx(96.0)        # QM level
-    assert sig.targets == [pytest.approx(90.0)]        # neckline target
+    assert sig.targets == [pytest.approx(89.0)]        # neckline target
     assert sig.invalidation == pytest.approx(100.37, abs=0.15)  # head + buffer
     assert c.outcome.exit_reason == "target"
-    assert c.outcome.r_net == pytest.approx(1.37, rel=0.05)
+    assert c.outcome.r_net == pytest.approx(1.60, rel=0.05)
     assert c.context["head"] == pytest.approx(100.0)
-    assert c.context["neckline"] == pytest.approx(90.0)
+    assert c.context["neckline"] == pytest.approx(89.0)
     assert c.context["qm_level"] == pytest.approx(96.0)
     assert c.context["break_index"] == 27
     assert "displacement_break" in c.context["tags"]  # break bar body >= 1 ATR
@@ -147,9 +153,9 @@ def test_clean_bullish_qm_fires_mirrored():
     assert c.direction == 1
     assert c.signal_index == 31
     assert c.outcome.signal.entry_ref == pytest.approx(104.0)
-    assert c.outcome.signal.targets == [pytest.approx(110.0)]
+    assert c.outcome.signal.targets == [pytest.approx(111.0)]
     assert c.outcome.exit_reason == "target"
-    assert c.outcome.r_net == pytest.approx(1.37, rel=0.05)
+    assert c.outcome.r_net == pytest.approx(1.60, rel=0.05)
 
 
 # ------------------------------------------------------------- near misses

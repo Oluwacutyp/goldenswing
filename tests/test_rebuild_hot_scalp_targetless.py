@@ -188,7 +188,12 @@ def test_targetless_candidate_reaches_order_path_with_empty_ladder(
 
 def test_targeted_candidate_still_places_with_its_target(tmp_path):
     """Control: the same path with a real target still carries it
-    onto the broker order and the position."""
+    onto the broker order and the position — Slice S1: the
+    broker TP sits at the RUNNER leg (2042.335), not at TP1
+    (2021.7), so the remainder lives past its first target;
+    the position's own target list still carries TP1 2021.7
+    (risk = stop0 1991.4825 − fill 2001.8 = 10.3175; TP2
+    2032.0175, runner 2042.335)."""
     executor = FakeExecutor()
     runner = _runner(tmp_path, executor=executor)
     _wire_feed(runner)
@@ -200,7 +205,7 @@ def test_targeted_candidate_still_places_with_its_target(tmp_path):
                              stats, verdict={"entry": 2001.8},
                              score=None)
     assert len(executor.orders) == 1
-    assert executor.orders[0]["tp"] == pytest.approx(2021.7)
+    assert executor.orders[0]["tp"] == pytest.approx(2042.335)
     pos = runner.tick_manager.position(executor.orders[0]["ticket"])
     assert list(pos.targets) == [pytest.approx(2021.7)]
 

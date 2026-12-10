@@ -163,7 +163,15 @@ class TickConfig:
     #: Supersedes step 10's narrower progress-arm exclusion for
     #: the listed playbooks (the exclusion still governs any
     #: playbook removed from this list later).
-    fixed_bracket_playbooks: tuple[str, ...] = ("qm_m5",)
+    #: Slice S1 (2026-12-08): EMPTY — qm_m5 rode the bracket
+    #: and now rides the declared ladder (``ladder_v1`` policy;
+    #: its single neckline target is TP1 of a declared ladder
+    #: and the runner must live past it, which the bracket's
+    #: no-tightening rule forbade).  The tuple and the Step-13
+    #: machinery stay (a future fixed-bracket playbook
+    #: re-registers here), but no playbook is fixed-bracket
+    #: today.
+    fixed_bracket_playbooks: tuple[str, ...] = ()
     #: Chandelier trailing (owner's TrailingStopEngine): once the
     #: excursion reaches ``chandelier_activation_r``, the stop is the
     #: best price since entry minus ``chandelier_atr_mult`` x ATR
@@ -325,6 +333,17 @@ class _TickState:
     #: scalp-cap and the broker stop are safety, not management,
     #: and stay active.  None = legacy TickConfig behaviour.
     narrative_plan: dict | None = None
+    #: Slice S1 — the DECLARED ladder's partial tiers, as
+    #: (trigger_R, fraction_of_orig_volume) pairs for the
+    #: TP1/TP2 legs (the runner leg is the broker TP, never a
+    #: tier).  When present, these tiers ARE the position's
+    #: partial schedule: a narrative plan still wins (it is
+    #: its own ladder), but the generic TickConfig tiers never
+    #: fire alongside them — one execution of the ladder, not
+    #: two partial mechanisms banking the same move.  Empty =
+    #: no declared ladder (adopted / pre-S1 positions), which
+    #: keep the TickConfig tiers exactly as before.
+    ladder_tiers: tuple = ()
     #: ATR at fill for the narrative trailing step (ATR-step
     #: trailing = best price since entry minus trail_step_atr x
     #: this ATR).  The SL locked at fill is never recalculated
@@ -436,6 +455,7 @@ class TickManager:
              narrative_atr: float = 0.0,
              narrative_choch_extreme: float | None = None,
              narrative_fvg: dict | None = None,
+             ladder_tiers: tuple | None = None,
              entry_zone=None) -> TrackedPosition:
         """Start tracking a live position (after the order filled).
 
@@ -450,6 +470,12 @@ class TickManager:
         :meth:`attach_narrative_plan`); when given, the plan owns
         breakeven / partials / trailing / time-stop for this
         position instead of the TickConfig defaults.
+        ``ladder_tiers`` (Slice S1) is the position's DECLARED
+        ladder as (trigger_R, fraction) pairs for the TP1/TP2
+        legs — the tick-level execution of the ladder.  A
+        narrative plan still wins over it; otherwise it
+        replaces the generic TickConfig tiers, so the ladder
+        banks exactly once.
         ``entry_zone`` is the signal's entry zone (low, high)
         the position was born from; it rides onto the tick state
         and floors the profit-lock outside the zone (see
@@ -479,6 +505,7 @@ class TickManager:
             pos=pos, broker_sl=(float(broker_sl) if broker_sl is not None
                                 else pos.stop0),
             playbook=str(playbook), entry_zone=zone,
+            ladder_tiers=tuple(ladder_tiers or ()),
             layers=[Layer(entry=float(fill_price),
                           volume=float(request.volume),
                           sl=float(broker_sl) if broker_sl is not None
@@ -530,6 +557,15 @@ class TickManager:
         st = self._states.get(ticket)
         return dict(st.narrative_plan) \
             if st is not None and st.narrative_plan is not None else None
+
+    def ladder_tiers(self, ticket: int) -> tuple:
+        """Slice S1: the declared ladder's partial tiers for a
+        position (``(trigger_R, fraction)`` pairs, TP1/TP2),
+        or () when the position carries no declared ladder."""
+        st = self._states.get(ticket)
+        if st is None:
+            return ()
+        return tuple(getattr(st, "ladder_tiers", None) or ())
 
     # --------------------------------------- P3 earned breakeven
     def mark_be_earned(self, ticket: int, via: str) -> bool:
@@ -960,14 +996,18 @@ class TickManager:
                          d * (price - pos.entry_price) / pos.risk_price)
 
         # 2. Partial bank: a narrative plan owns partials (its TP
-        #    ladder); otherwise tiered partials own them when
-        #    configured and the position is big enough, else the
-        #    legacy single pool partial.  A plan with no usable
+        #    ladder); otherwise the DECLARED ladder owns them
+        #    (Slice S1 — its TP1/TP2 tiers, so the ladder banks
+        #    exactly once); otherwise tiered partials own them
+        #    when configured and the position is big enough, else
+        #    the legacy single pool partial.  A plan with no usable
         #    TPs falls back to the TickConfig tiers.
         plan = st.narrative_plan
         if plan is not None:
             tiers = self._narrative_tiers(plan) \
                 or self.tick_cfg.partial_tiers
+        elif getattr(st, "ladder_tiers", None):
+            tiers = tuple(st.ladder_tiers)
         else:
             tiers = self.tick_cfg.partial_tiers
         if tiers and not pos.no_partial \

@@ -558,7 +558,9 @@ def build_plan(*, assessment: dict, candidate: dict | None,
         if intent in ("market", "limit"):
             plan["execution_method"] = intent
         if plan["playbook"] == "qm_m5":
-            plan["management_horizon"] = "fixed_bracket_v1"
+            # Slice S1: qm_m5 rides the declared ladder, not the
+            # fixed bracket.
+            plan["management_horizon"] = "ladder_v1"
         plan["basis"] = (f"aligned candidate "
                          f"{plan['playbook'] or 'unnamed'}")
     return plan

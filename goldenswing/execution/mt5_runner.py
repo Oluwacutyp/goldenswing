@@ -128,6 +128,14 @@ from ..live.management_profiles import (
     profile_for as _mgmt_profile_for, progress_due as _progress_due,
     structural_verdicts as _structural_verdicts,
     tp_ladder as _tp_ladder)
+from ..live.reentry import anchor_intact as _anchor_intact
+from ..live.shared_mechanisms import (
+    assess_r_floor as _assess_r_floor,
+    declare_ladder as _declare_ladder,
+    hold_policy_decision as _hold_policy_decision,
+    ladder_progress as _ladder_progress,
+    resolve_decision_geometry as _resolve_decision_geometry,
+    resolve_reentry_anchor as _resolve_reentry_anchor)
 from ..live.news import preprint_action as _preprint_action
 from ..live.smt import detect_smt as _detect_smt
 from ..live.opposing import risk_tier as _zone_risk_tier
@@ -1085,6 +1093,24 @@ def management_block_for(pb_name: str, sig=None) -> dict:
                 str(_declared_horizon))
     targets = list(getattr(sig, "targets", None) or [])
     inval = getattr(sig, "invalidation", None)
+    # Slice S1: the DECLARED ladder rides the block — TP1/TP2
+    # prices + fractions + a runner leg, declared from the
+    # signal's own levels (the playbook's targets are never
+    # moved here; the ladder only names how they are banked).
+    # The order path re-declares it on the executed geometry
+    # at placement; this is the proposal-time declaration.
+    _ladder = None
+    try:
+        _entry_ref = getattr(sig, "entry_ref", None)
+        _dir = getattr(sig, "direction", None)
+        if _entry_ref is not None and inval is not None \
+                and _dir in (1, -1):
+            _ladder = _declare_ladder(
+                entry=float(_entry_ref), stop=float(inval),
+                direction=int(_dir), targets=targets)
+    except Exception:  # noqa: BLE001 — an undeclared ladder
+        # is no ladder, never a refused order
+        _ladder = None
     context_tf = (
         spec.native_tf if spec is not None
         else "M5" if name == "hot_scalp" else "")
@@ -1141,6 +1167,19 @@ def management_block_for(pb_name: str, sig=None) -> dict:
             "parent thesis invalidated by the S2 keeper's "
             "named conditions")
     _tick_defaults = TickConfig()
+    # Slice S1: a ladder-policy plan carries the DECLARED
+    # ladder as its partial schedule — the ladder's prices
+    # are the schedule's targets and the ladder's legs are
+    # its tiers (R multiple, fraction).  Every other policy
+    # keeps the standing TickConfig tiers, byte-identical.
+    _plan_targets = targets
+    _plan_tiers = _tick_defaults.partial_tiers
+    if str(policy_id) == "ladder_v1" and _ladder is not None:
+        _plan_targets = [float(leg["price"])
+                         for leg in _ladder.legs]
+        _plan_tiers = tuple(
+            (float(leg["r_multiple"]), float(leg["fraction"]))
+            for leg in _ladder.legs)
     block["management_plan"] = _build_management_plan(
         policy_id=policy_id, policy_version=int(policy_version),
         horizon=block["management_horizon"],
@@ -1149,11 +1188,16 @@ def management_block_for(pb_name: str, sig=None) -> dict:
         invalidation_price=(
             float(inval) if inval is not None else None),
         invalidation_terms=terms,
-        targets=targets,
-        partial_tiers=_tick_defaults.partial_tiers,
+        targets=_plan_targets,
+        partial_tiers=_plan_tiers,
         tier_min_volume=_tick_defaults.tier_min_volume,
         sleeve_targets=list(
             getattr(sig, "planned_targets", None) or []))
+    # Slice S1: the declared ladder, on the block itself, so
+    # the order path and the fill can carry it into the
+    # position context without recomputing it.
+    block["ladder"] = (_ladder.journal() if _ladder is not None
+                       else None)
     return block
 
 
@@ -12421,6 +12465,96 @@ class MT5Runner:
             # read means no hold, never an invented one
             return None
 
+    def _shared_hold_for(self, ticket, pos, ctx, elapsed):
+        """The shared hold-through-pullback policy (Slice S1)
+        for a position the reader cannot judge — no zone_d, so
+        no reader validity.  Returns (hold, reason).
+
+        HOLD iff the thesis is intact (the position's
+        structural anchor still holds: no close through its
+        far edge, + 0.25 ATR — the anchor-intact rule) AND the
+        structure is intact (no through-CHoCH against the
+        position on its management TF — the structural
+        verdicts' own structure-break read) AND price has not
+        closed through invalidation AND the position is within
+        its validity window.  A hold must be PROVEN: an
+        unreadable anchor, unavailable verdicts, or no anchor
+        at all is no hold (fail closed — progress/drift
+        proceed as today).  The reader hold owns zone
+        positions; this owns the rest — the two never
+        disagree, they cover different positions.
+        """
+        if (ctx or {}).get("zone_d"):
+            return False, "reader-owned zone position"
+        anchor = (ctx or {}).get("reentry_anchor")
+        if not anchor:
+            return False, "no structural anchor to judge"
+        profile = (ctx or {}).get("profile")
+        window = int(getattr(profile, "validity_window_bars", 0)
+                     or 0) if profile is not None else 0
+        within = True if window <= 0 else int(elapsed) <= window
+        clock_tf = str(ctx.get("management_clock")
+                       or ctx.get("clock_tf") or "H1")
+        frames = (self._stack.frames
+                  if self._stack is not None else {})
+        try:
+            anchor_top = float(anchor.get("top"))
+            anchor_bottom = float(anchor.get("bottom"))
+        except (TypeError, ValueError):
+            return False, "anchor unreadable"
+        frame = frames.get(str(anchor.get("tf") or clock_tf))
+        d = int(pos.direction)
+        atr = None
+        try:
+            atr = float(atr14(frame)) \
+                if frame is not None and len(frame) else None
+        except Exception:  # noqa: BLE001 — no ATR means the
+            # intact check runs on price alone
+            atr = None
+        thesis_intact = _anchor_intact(
+            frame, direction=d, anchor_top=anchor_top,
+            anchor_bottom=anchor_bottom, atr=atr)
+        structure_intact = True
+        if profile is not None:
+            try:
+                keeper = getattr(self, "_situation_keeper", None)
+                latest = (keeper.latest()
+                          if keeper is not None
+                          and keeper is not False else None)
+                tf_state = (((latest or {}).get("per_tf") or {})
+                            .get(clock_tf) if latest else None)
+                elapsed_mgmt = int(self._mgmt_bar_now(clock_tf)) \
+                    - int(ctx.get("entry_mgmt_bar",
+                                  ctx["entry_bar"]))
+                verdicts = _structural_verdicts(
+                    profile, direction=d,
+                    elapsed_mgmt_bars=elapsed_mgmt,
+                    best_r=float(pos.best_r), tf_state=tf_state,
+                    targets_open=bool(pos.targets))
+                structure_intact = not bool(
+                    verdicts.get("structure_break"))
+            except Exception as exc:  # noqa: BLE001 — verdicts
+                # unavailable means the hold cannot be proven
+                return False, ("structure verdicts unavailable "
+                               f"({exc}) — no hold")
+        closed_through = False
+        try:
+            h1 = frames.get("H1")
+            if h1 is not None and len(h1):
+                last_close = float(h1["close"].iloc[-1])
+                inv = float((ctx or {}).get("invalidation")
+                            or pos.entry_price)
+                closed_through = (last_close - inv) * d < 0
+        except Exception:  # noqa: BLE001 — an unreadable close
+            # cannot prove the invalidation held
+            return False, "invalidation close unreadable — no hold"
+        res = _hold_policy_decision(
+            thesis_intact=thesis_intact,
+            structure_intact=structure_intact,
+            closed_through_invalidation=closed_through,
+            within_validity=within)
+        return bool(res["hold"]), res["reason"]
+
     def _manage_positions_bar_close(self, stats: dict,
                                     clocks: tuple | None = None
                                     ) -> None:
@@ -12648,6 +12782,24 @@ class MT5Runner:
             _reader_hold = bool(
                 _reader_validity is not None
                 and _reader_validity.holds)
+            # Slice S1 — the SHARED hold: positions the reader
+            # cannot judge (no zone_d) hold through a pullback
+            # on the same terms — thesis (anchor) intact +
+            # structure intact + no close through invalidation
+            # — via the shared hold policy.  Either hold yields
+            # the progress/drift exits for the window; the two
+            # cover different positions and never disagree.
+            _shared_hold, _shared_reason = False, ""
+            if not _reader_hold:
+                try:
+                    _shared_hold, _shared_reason = \
+                        self._shared_hold_for(ticket, pos, ctx,
+                                              elapsed)
+                except Exception as _sh_exc:  # noqa: BLE001 —
+                    # an unreadable shared hold is no hold
+                    _shared_hold, _shared_reason = (
+                        False, f"shared hold unreadable: {_sh_exc}")
+            _hold = bool(_reader_hold or _shared_hold)
             if _reader_hold and not ctx.get("reader_hold_logged"):
                 ctx["reader_hold_logged"] = True
                 self._log_management(
@@ -12662,9 +12814,23 @@ class MT5Runner:
                     f"mt5 reader hold released: ticket {ticket} "
                     f"validity no longer holds — progress/drift "
                     f"exits live again")
+            if _shared_hold and not ctx.get("shared_hold_logged"):
+                ctx["shared_hold_logged"] = True
+                self._log_management(
+                    ticket, pos, "shared_hold",
+                    f"mt5 shared hold: ticket {ticket} — "
+                    f"{_shared_reason} — progress/drift exits "
+                    f"skipped this pass")
+            elif not _shared_hold and ctx.get("shared_hold_logged"):
+                ctx["shared_hold_logged"] = False
+                self._log_management(
+                    ticket, pos, "shared_hold_released",
+                    f"mt5 shared hold released: ticket {ticket} — "
+                    f"{_shared_reason} — progress/drift exits "
+                    f"live again")
             # (3) progress stop (S10): trim once, exit on a
             # second full window of no progress.
-            if not _reader_hold and _progress_due(
+            if not _hold and _progress_due(
                     profile, elapsed_h1_bars=elapsed,
                     best_r=float(pos.best_r)):
                 if not ctx["progress_trimmed"]:
@@ -12692,7 +12858,7 @@ class MT5Runner:
             # direction; decay below the entry floor − margin,
             # with price NOT through invalidation, trims once and
             # exits on persistence.
-            if ctx.get("entry_total") is not None and not _reader_hold:
+            if ctx.get("entry_total") is not None and not _hold:
                 try:
                     now_score = self._score_for(
                         direction=d, verdict=None, price=mid,
@@ -12804,6 +12970,69 @@ class MT5Runner:
                     self._runner_partial(
                         ticket, pos, 0.5, "tp_zone", stats, mid)
                     continue
+            # (5b) Slice S1 — the DECLARED ladder's bar-close
+            # half: the tick tiers execute the ladder's TP1/TP2
+            # legs on excursion (see TickManager.open's
+            # ladder_tiers), so this pass does NOT bank what the
+            # tick path already banked — it only banks the
+            # fallback case the tick tiers can never reach
+            # (sub-minimum volume: the tiers never fire below
+            # tier_min_volume).  The broker TP already sits at
+            # the runner leg from placement, so there is no TP
+            # to advance here — the runner lives past TP1/TP2
+            # by construction.  Banked state syncs from the
+            # tick manager (tiers_done counts the ladder legs
+            # in order, when no narrative plan owns partials),
+            # so a leg is never banked twice.
+            _ladder = ctx.get("ladder")
+            if _ladder:
+                try:
+                    _banked = set(ctx.get("ladder_banked") or ())
+                    if self.tick_manager.narrative_plan(
+                            int(ticket)) is None:
+                        _tm_pos = self.tick_manager.position(
+                            int(ticket))
+                        _done = int(getattr(
+                            _tm_pos, "tiers_done", 0) or 0)
+                        _non_runner = [
+                            leg for leg in
+                            (_ladder.get("legs") or [])
+                            if str(leg.get("role") or "")
+                            != "runner"]
+                        for _leg in _non_runner[:_done]:
+                            _banked.add(str(_leg.get("role") or ""))
+                    # thesis_holds=True here only feeds the
+                    # runner_lives flag, which this step does
+                    # not consume: leg banking is price-level
+                    # fact, and the runner's life is the
+                    # trail/stop/time-stop's job (the thesis
+                    # death that ends a runner is the structure
+                    # break / invalidation the passes above
+                    # already enforce).
+                    _prog = _ladder_progress(
+                        ladder=_ladder, direction=d, price=mid,
+                        banked=tuple(_banked), thesis_holds=True)
+                except Exception:  # noqa: BLE001 — an unreadable
+                    # ladder is no bank this pass, never a crash
+                    _prog = None
+                    _banked = set()
+                if _prog is not None and _prog["bank"]:
+                    _role, _leg_price, _frac = _prog["bank"][0]
+                    ctx["ladder_banked"] = list(_banked)
+                    if float(pos.orig_volume) < float(
+                            self.tick_manager.tick_cfg
+                            .tier_min_volume):
+                        if self._runner_partial(
+                                ticket, pos, _frac,
+                                f"ladder_{_role}", stats, mid):
+                            ctx["ladder_banked"] = list(
+                                _prog["banked_roles"])
+                        continue
+                    # A normal-size position: the tick tiers own
+                    # this bank — the leg is reachable but the
+                    # tick has not processed it yet.  Leave it
+                    # to the tick path; fall through to the
+                    # remaining management below.
             # (6) ADR exhaustion bank (S8): the day's fuel is
             # spent and the position is a runner in profit — bank
             # half into the exhaustion rather than gifting it back.
@@ -13368,8 +13597,36 @@ class MT5Runner:
             return
         ctx = ((getattr(self, "_position_ctx", None) or {})
                .get(int(ticket)) or {})
+        # Slice S1: the re-entry hookup no longer returns early
+        # without a zone_d.  A zone setup keeps its confluence
+        # zone; a non-zone setup re-enters on the structural
+        # anchor it DOES carry (session range, QM level, coil,
+        # value area, entry zone, or its own invalidation
+        # zone), resolved at placement and parked on the
+        # position context.  The hunt detection, the
+        # anchor-intact check, the 2-attempt cap and the journal
+        # record type are the same for both — only the structure
+        # named differs.
         zone_d = ctx.get("zone_d")
-        if not zone_d:
+        if zone_d:
+            anchor = {"top": zone_d.get("top"),
+                      "bottom": zone_d.get("bottom"),
+                      "tf": zone_d.get("tf") or "H1",
+                      "kind": "zone"}
+        else:
+            anchor = ctx.get("reentry_anchor") or \
+                _resolve_reentry_anchor(
+                    playbook=str(ctx.get("playbook") or ""),
+                    signal=None,
+                    ctx={"clock_tf": str(
+                        ctx.get("clock_tf")
+                        or ctx.get("management_clock") or "H1"),
+                         "entry_ref": float(pos.entry_price),
+                         "invalidation": float(
+                             ctx.get("invalidation")
+                             or pos.entry_price)},
+                    direction=int(pos.direction))
+        if not anchor:
             return
         parent = str(pos.alert_id)
         attempts = int((self._reentry_attempts or {}).get(parent, 0))
@@ -13381,7 +13638,7 @@ class MT5Runner:
                        or ctx.get("management_clock") or "H1")
         frames = (self._stack.frames
                   if self._stack is not None else {})
-        from ..live.reentry import detect_stop_hunt, zone_intact
+        from ..live.reentry import detect_stop_hunt
         entry_frame = frames.get(clock_tf)
         atr = None
         try:
@@ -13399,13 +13656,14 @@ class MT5Runner:
                 f"mt5 re-entry: ticket {ticket} stop-out was not "
                 f"a hunt ({hunt['reason']}) — the idea ends")
             return
-        zone_tf = str((zone_d or {}).get("tf") or "H1")
+        zone_tf = str((anchor or {}).get("tf") or "H1")
         zone_frame = frames.get(zone_tf)
         try:
-            zone_top = float(zone_d.get("top"))
-            zone_bottom = float(zone_d.get("bottom"))
+            zone_top = float(anchor.get("top"))
+            zone_bottom = float(anchor.get("bottom"))
         except (TypeError, ValueError):
             return
+        anchor_kind = str((anchor or {}).get("kind") or "zone")
         zone_atr = None
         try:
             zone_atr = float(atr14(zone_frame)) \
@@ -13414,13 +13672,22 @@ class MT5Runner:
         except Exception:  # noqa: BLE001 — no zone ATR means the
             # intact check runs on price alone
             zone_atr = None
-        if not zone_intact(zone_frame, direction=int(pos.direction),
-                           zone_top=zone_top,
-                           zone_bottom=zone_bottom, atr=zone_atr):
-            self.journal.log_note(
-                f"mt5 re-entry: ticket {ticket} stop was hunted "
-                f"(wick {hunt['wick']:.2f}) but the {zone_tf} zone "
-                f"is dead — the idea ends, no re-entry")
+        if not _anchor_intact(zone_frame, direction=int(pos.direction),
+                              anchor_top=zone_top,
+                              anchor_bottom=zone_bottom,
+                              atr=zone_atr):
+            if anchor_kind == "zone":
+                self.journal.log_note(
+                    f"mt5 re-entry: ticket {ticket} stop was hunted "
+                    f"(wick {hunt['wick']:.2f}) but the {zone_tf} zone "
+                    f"is dead — the idea ends, no re-entry")
+            else:
+                self.journal.log_note(
+                    f"mt5 re-entry: ticket {ticket} stop was hunted "
+                    f"(wick {hunt['wick']:.2f}) but the "
+                    f"{anchor_kind} anchor "
+                    f"{zone_bottom:.1f}-{zone_top:.1f} ({zone_tf}) "
+                    f"is dead — the idea ends, no re-entry")
             return
         slot = book.arm(
             playbook=str(ctx.get("playbook") or ""),
@@ -13435,19 +13702,30 @@ class MT5Runner:
             attempts=attempts,
             score=float(ctx.get("entry_total") or 0.0),
             targets=list(getattr(pos, "targets", None) or []),
-            atr=float(atr) if atr else 0.0)
+            atr=float(atr) if atr else 0.0,
+            anchor_kind=anchor_kind)
         if slot is None:
             self.journal.log_note(
                 f"mt5 re-entry: ticket {ticket} attempt cap "
                 f"reached ({attempts}/2) — the idea ends")
             return
-        self.journal.log_note(
-            f"mt5 re-entry armed: {slot.playbook} "
-            f"{'+' if slot.direction > 0 else '-'}1 "
-            f"zone {zone_bottom:.1f}-{zone_top:.1f} ({zone_tf}), "
-            f"hunt wick {hunt['wick']:.2f}, attempt "
-            f"{attempts + 1}/2 — re-arms on arrival through the "
-            f"normal trigger + judgment seam")
+        if anchor_kind == "zone":
+            self.journal.log_note(
+                f"mt5 re-entry armed: {slot.playbook} "
+                f"{'+' if slot.direction > 0 else '-'}1 "
+                f"zone {zone_bottom:.1f}-{zone_top:.1f} ({zone_tf}), "
+                f"hunt wick {hunt['wick']:.2f}, attempt "
+                f"{attempts + 1}/2 — re-arms on arrival through the "
+                f"normal trigger + judgment seam")
+        else:
+            self.journal.log_note(
+                f"mt5 re-entry armed: {slot.playbook} "
+                f"{'+' if slot.direction > 0 else '-'}1 "
+                f"{anchor_kind} anchor "
+                f"{zone_bottom:.1f}-{zone_top:.1f} ({zone_tf}), "
+                f"hunt wick {hunt['wick']:.2f}, attempt "
+                f"{attempts + 1}/2 — re-arms on arrival through the "
+                f"normal trigger + judgment seam")
 
     def _maintain_reentry_book(self, mid: float) -> None:
         """Per-tick re-entry upkeep (slice 5): arrival re-arms
@@ -16736,6 +17014,29 @@ class MT5Runner:
             ceiling = min(ceiling, 2)
         return tier, ceiling
 
+    def _ladder_tiers_for(self, alert_id: str,
+                          fallback: dict | None = None) -> tuple:
+        """Slice S1: the declared ladder's tick tiers for a fill
+        — (trigger_R, fraction) for the TP1/TP2 legs, in order
+        (the runner leg is the broker TP, never a tier).  The
+        executed ladder parked at placement wins; the proposal
+        ladder on the signal's management block is the fallback
+        (pending fills placed before the park, restores).  ()
+        when the position carries no declared ladder."""
+        parked = (getattr(self, "_signal_ctx", None) or {}).get(
+            str(alert_id)) or {}
+        ladder = parked.get("ladder") or fallback or {}
+        tiers = []
+        for leg in (ladder.get("legs") or []):
+            if str(leg.get("role") or "") not in ("tp1", "tp2"):
+                continue
+            try:
+                tiers.append((float(leg.get("r_multiple")),
+                              float(leg.get("fraction"))))
+            except (TypeError, ValueError):
+                continue
+        return tuple(tiers)
+
     def _register_position_ctx(self, ticket: int, *,
                                alert_id: str, entry: float,
                                stop: float, direction: int) -> dict:
@@ -16798,6 +17099,25 @@ class MT5Runner:
             "invalidation": float(stop),
             "direction": int(direction),
             "zone_d": zone_d,
+            # Slice S1 (shared mechanisms): the declared ladder,
+            # the re-entry anchor and the decision geometry ride
+            # the position context from the parked decision
+            # context (the order path resolved them at
+            # placement).  A position parked before S1 carries
+            # none of them — the anchor then resolves from the
+            # fill facts alone (the invalidation-zone fallback),
+            # never invented.
+            "ladder": parked.get("ladder"),
+            "reentry_anchor": (
+                parked.get("reentry_anchor") or
+                _resolve_reentry_anchor(
+                    playbook=pb_name, signal=None,
+                    ctx={"clock_tf": clock_tf,
+                         "entry_ref": float(entry),
+                         "invalidation": float(stop)},
+                    direction=int(direction))),
+            "geometry": parked.get("geometry"),
+            "ladder_banked": [],
             "opposing_prox": (float(opp["proximal"])
                               if opp and opp.get("proximal")
                               is not None else None),
@@ -20254,11 +20574,141 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5: {pb.name} targets from the zone TP "
                 f"ladder: {[round(x, 2) for x in _targets]}")
+        # Slice S1 (shared mechanisms) — the R FLOOR on the
+        # ACTUAL fill, as a shared order-path gate (the
+        # hot_scalp planner's shape, generalized): the fill is
+        # the tick mid for a market order and the pending level
+        # for a limit/stop; risk is measured from the playbook's
+        # structural stop, net of the live half-spread.  A first
+        # target below the 1.50R conservative-fallback floor
+        # re-plans to the first further target that clears it,
+        # or refuses when none does.  Layers are management of
+        # a held position, never gated.  The gate never touches
+        # hot_scalp's own planner floor — the sleeve's planned
+        # targets already clear it, so the shared gate passes
+        # them unchanged.
+        _geometry = None
+        _ladder_exec = None
+        if not is_layer:
+            _fill = float(price) if kind == "market" \
+                else float(level)
+            _tick = self._last_tick or {}
+            try:
+                _spread = float(_tick.get("ask")) - float(
+                    _tick.get("bid")) \
+                    if _tick.get("ask") is not None \
+                    and _tick.get("bid") is not None else 0.0
+            except (TypeError, ValueError):
+                _spread = 0.0
+            _rf = _assess_r_floor(
+                entry_fill=_fill, stop=float(sig.invalidation),
+                direction=int(sig.direction), targets=_targets,
+                spread=_spread)
+            if _rf["decision"] == "refuse":
+                stats["gate_r_floor"] = stats.get(
+                    "gate_r_floor", 0) + 1
+                self._record_blocked(
+                    f"r_floor: {_rf['reason']}", pb.name)
+                self.journal.log_note(
+                    f"mt5: order refused {pb.name}: r_floor — "
+                    f"first target {_rf['first_target']} pays "
+                    f"{_rf['first_net_r']:.2f}R net on the fill "
+                    f"{_fill:.2f} (stop "
+                    f"{float(sig.invalidation):.2f}) — "
+                    f"{_rf['reason']}")
+                return
+            if _rf["decision"] == "plan_further":
+                _planned = float(_rf["planned_target"])
+                _targets = [_planned] + [
+                    t for t in _targets
+                    if (t - _planned) * int(sig.direction) > 0]
+                stats["r_floor_replanned"] = stats.get(
+                    "r_floor_replanned", 0) + 1
+                self.journal.log_note(
+                    f"mt5: r_floor re-planned {pb.name}: first "
+                    f"target {_rf['first_target']:.2f} pays "
+                    f"{_rf['first_net_r']:.2f}R net < 1.50R — "
+                    f"trading to the further target "
+                    f"{_planned:.2f} "
+                    f"({_rf['planned_net_r']:.2f}R net) instead")
+            elif _rf["decision"] == "unassessed":
+                self.journal.log_note(
+                    f"mt5: r_floor unassessed {pb.name}: "
+                    f"{_rf['reason']}")
+            # Slice S1 — SINGLE GEOMETRY: the decision is
+            # measured on the EXECUTED geometry (the actual
+            # fill + the playbook's levels); the verdict's
+            # trigger-computed geometry rides as evidence.
+            # The floor above and the ladder below are both
+            # computed on this executed geometry.
+            _geometry = _resolve_decision_geometry(
+                trigger_geometry={
+                    "entry": (verdict or {}).get("entry"),
+                    "stop": (verdict or {}).get("stop"),
+                    "target": (verdict or {}).get("target")},
+                executed_geometry={
+                    "entry": _fill, "stop": float(stop0),
+                    "targets": list(_targets)})
+            self.journal.log_note(
+                f"mt5 geometry: {pb.name} decision geometry = "
+                f"executed (fill {_fill:.2f}, stop "
+                f"{float(stop0):.2f}, targets "
+                f"{[round(t, 2) for t in _targets]}); trigger "
+                f"geometry as evidence (entry "
+                f"{(verdict or {}).get('entry')}, stop "
+                f"{(verdict or {}).get('stop')}, target "
+                f"{(verdict or {}).get('target')})")
+            # The ladder re-declared on the executed geometry
+            # (fill + broker stop + final targets) — this is
+            # the ladder management executes, and the one the
+            # fill carries into the position context.
+            _ladder_exec = None
+            try:
+                _ladder_exec = _declare_ladder(
+                    entry=_fill, stop=float(stop0),
+                    direction=int(sig.direction),
+                    targets=list(_targets)).journal()
+            except Exception:  # noqa: BLE001 — an undeclared
+                # executed ladder is no ladder, never a refused order
+                _ladder_exec = None
+            if signal_ctx is not None:
+                signal_ctx["geometry"] = _geometry
+                if _ladder_exec is not None:
+                    signal_ctx["ladder"] = _ladder_exec
+        # Slice S1 — the broker TP sits at the RUNNER leg, not
+        # at TP1: a broker TP at TP1 would close the whole
+        # remainder the moment price touches it, so no runner
+        # could ever live past its first target (the audit's
+        # gap: every family exits in full at the first
+        # structural target).  The ladder's TP1/TP2 fractions
+        # bank engine-side (the tick tiers execute the ladder);
+        # the broker TP is the final leg — the safety net that
+        # caps the trade if the engine dies.  Only when the
+        # ladder's TP1 is a real structural target: a pure
+        # R-rung ladder keeps today's take_profit (first target
+        # or none), so no target level is invented for the
+        # broker.
+        _take_profit = float(_targets[0]) if _targets else None
+        if _ladder_exec is not None:
+            _exec_legs = _ladder_exec.get("legs") or []
+            if _exec_legs and str(
+                    _exec_legs[0].get("source") or "") == \
+                    "structural_target" \
+                    and _ladder_exec.get("runner") is not None:
+                _take_profit = float(_ladder_exec["runner"])
+                self.journal.log_note(
+                    f"mt5 ladder: {pb.name} broker TP at the "
+                    f"runner {_take_profit:.2f} (ladder TP1 "
+                    f"{float(_exec_legs[0].get('price')):.2f} / "
+                    f"TP2 "
+                    f"{float(_exec_legs[1].get('price')):.2f} "
+                    f"bank engine-side) — the remainder rides "
+                    f"past TP1 instead of exiting in full there")
         request = OrderRequest(
             symbol=self.cfg.symbol, direction=int(sig.direction),
             volume=lots, stop_loss=float(stop0),
             entry_ref=float(sig.entry_ref),
-            take_profit=float(_targets[0]) if _targets else None,
+            take_profit=_take_profit,
             targets=list(_targets),
             atr=float(sig.atr), risk_money=0.0,
             alert_id=f"MT5-{pb.name}-{sig.index}",
@@ -20270,6 +20720,32 @@ class MT5Runner:
         # per-position management context.
         if signal_ctx is not None and not is_layer:
             self._signal_ctx[request.alert_id] = dict(signal_ctx)
+        # Slice S1: the decision geometry + executed ladder
+        # ride the parked context even for routes that pass no
+        # signal_ctx (hot_scalp) — the fill consumes them into
+        # the position context like every other parked field.
+        if not is_layer and _geometry is not None:
+            _parked = self._signal_ctx.get(request.alert_id) or {}
+            _parked["geometry"] = _geometry
+            if _ladder_exec is not None:
+                _parked["ladder"] = _ladder_exec
+            # Slice S1 — the re-entry anchor, resolved once
+            # here from the signal's own structure (session
+            # range / QM level / coil / value area / entry
+            # zone / invalidation zone).  Zone setups keep
+            # their zone_d; the anchor is what unlocks
+            # re-entry (and the shared hold) for the rest.
+            try:
+                _anchor = _resolve_reentry_anchor(
+                    playbook=pb.name, signal=sig,
+                    ctx=dict(_parked),
+                    direction=int(sig.direction))
+            except Exception:  # noqa: BLE001 — an unresolvable
+                # anchor is no anchor, never a refused order
+                _anchor = None
+            if _anchor is not None:
+                _parked["reentry_anchor"] = _anchor
+            self._signal_ctx[request.alert_id] = _parked
         # The stepper measures R on the BUFFERED stop: pass the
         # invalidation-view request for tracking so the buffer is not
         # applied twice (broker SL is already stop0).
@@ -20366,6 +20842,11 @@ class MT5Runner:
                                management_policy_id=str(
                                    _mgmt.get("management_policy_id")
                                    or ""),
+                               ladder_tiers=self._ladder_tiers_for(
+                                   request.alert_id,
+                                   fallback=(getattr(
+                                       sig, "management", None)
+                                       or {}).get("ladder")),
                                **_narr_kwargs)
         if _narr_state is not None:
             self._narrative_states[int(res.ticket)] = _narr_state
@@ -20969,6 +21450,9 @@ class MT5Runner:
                     _mgmt.get("management_horizon") or ""),
                 management_policy_id=str(
                     _mgmt.get("management_policy_id") or ""),
+                ladder_tiers=self._ladder_tiers_for(
+                    state.alert_id,
+                    fallback=_mgmt.get("ladder")),
                 **_narr_kwargs)
             if _narr_state is not None:
                 self._narrative_states[int(pos.ticket)] = _narr_state
@@ -21007,6 +21491,9 @@ class MT5Runner:
                                management_policy_id=str(
                                    _mgmt.get("management_policy_id")
                                    or ""),
+                               ladder_tiers=self._ladder_tiers_for(
+                                   state.alert_id,
+                                   fallback=_mgmt.get("ladder")),
                                **_narr_kwargs)
         if _narr_state is not None:
             self._narrative_states[int(pos.ticket)] = _narr_state
