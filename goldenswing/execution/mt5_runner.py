@@ -8420,7 +8420,53 @@ class MT5Runner:
                         entry_clock=_clocks.entry_tf,
                         clocks=_clocks, roles=(ROLE_TRADE,))
                     if _pngs:
-                        _close_pngs = _pngs
+                        # Audit P3: the close chart is reviewed
+                        # like any other — its objects come from
+                        # the position's own book (source
+                        # ``position:{ticket}``).  A REJECTED close
+                        # chart is not attached to the alert; the
+                        # close itself is unaffected.
+                        from goldenswing.charts.artifact import (
+                            read_chart_stamps,
+                            stamp_chart_png,
+                        )
+
+                        _record, _review = self._p3_review_chart(
+                            chart_id=f"position:{ticket}",
+                            playbook=pb, frames=_frames,
+                            clocks=_clocks, studies=None,
+                            style="roles", lifecycle=_lc,
+                            context=None, entry_study=None,
+                            signal={
+                                "entry": float(pos.entry_price),
+                                "stop": float(pos.invalidation),
+                                "targets": [float(t) for t in
+                                            (pos.targets or ())],
+                                "direction": int(pos.direction)},
+                            renderer=read_chart_stamps(
+                                _pngs[0]).get(
+                                "Renderer", "matplotlib-fallback"),
+                            roles=(ROLE_TRADE,))
+                        if _review["verdict"] == "PASS":
+                            _close_pngs = [
+                                stamp_chart_png(p, _record)
+                                for p in _pngs]
+                            _sidecar = self._charts_dir / \
+                                f"position-{ticket}-artifact.json"
+                            _sidecar.write_text(
+                                json.dumps(_record, indent=2,
+                                           default=str))
+                            self.journal.log_note(
+                                f"mt5: close chart {ticket} review "
+                                f"PASS record "
+                                f"{_record['record_sha'][:12]}")
+                        else:
+                            _reasons = "; ".join(
+                                d["detail"]
+                                for d in _review["defects"])
+                            self.journal.log_note(
+                                f"mt5: close chart review REJECTED "
+                                f"ticket {ticket}: {_reasons}")
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: close chart failed for ticket {ticket}: {exc}")
@@ -25023,6 +25069,9 @@ class MT5Runner:
                               if st["fib_range"] is not None else None),
                 },
             }
+            _lc = _ctx = _es = None
+            _qm_pattern = self._qm_pattern_for_chart(
+                sig, verdict, playbook)
             if self.cfg.chart_style == "blueprint":
                 # Named study profile: the legacy full-study trio.
                 panel_pngs = render_mt5_signal(
@@ -25041,8 +25090,7 @@ class MT5Runner:
                     nearby_zones=st["nearby"],
                     fib_levels=st["fib_levels"],
                     fib_range=st["fib_range"], ote_band=st["ote_band"],
-                    qm_pattern=self._qm_pattern_for_chart(
-                        sig, verdict, playbook),
+                    qm_pattern=_qm_pattern,
                     clocks=clocks, frames=frames)
                 _tags = ("h4", "h1", "entry")
             else:
@@ -25061,8 +25109,7 @@ class MT5Runner:
                 _spec = _spec_for(playbook) if playbook else None
                 _es = build_entry_study(
                     sig=sig, verdict=verdict,
-                    qm_pattern=self._qm_pattern_for_chart(
-                        sig, verdict, playbook),
+                    qm_pattern=_qm_pattern,
                     playbook=playbook,
                     declared_studies=tuple(
                         _spec.chart_studies or ())
@@ -25076,6 +25123,51 @@ class MT5Runner:
                     entry_clock=entry_clock, clocks=clocks,
                     freshness=freshness)
                 _tags = ("trade", "context", "entry")
+            # Audit P3: the chart ships as an inspectable artifact.
+            # The review gate runs on the rendered chart's own
+            # objects — a REJECTED chart is not written and not
+            # sent.  The runner returns (None, None) with a named
+            # journal note, exactly like any other chart failure,
+            # and the text alert still goes out.
+            from goldenswing.charts.artifact import (
+                read_chart_stamps,
+                stamp_chart_png,
+            )
+
+            _style = ("blueprint"
+                      if self.cfg.chart_style == "blueprint"
+                      else "roles")
+            if _style == "blueprint":
+                _lc = self._lifecycle_for_chart(
+                    sig, ticket=ticket, fill_price=fill_price,
+                    broker_stop=broker_stop)
+            _renderer = "matplotlib"
+            if _style == "roles" and panel_pngs:
+                _renderer = read_chart_stamps(
+                    panel_pngs[0]).get("Renderer",
+                                        "matplotlib-fallback")
+            _record, _review = self._p3_review_chart(
+                chart_id=f"{alert_id}{suffix}", playbook=playbook,
+                frames=frames, clocks=clocks, studies=st,
+                style=_style, lifecycle=_lc, context=_ctx,
+                entry_study=_es, zone=zone, qm_pattern=_qm_pattern,
+                signal={"entry": float(sig.entry_ref),
+                        "stop": float(sig.invalidation),
+                        "targets": [float(t) for t in
+                                    _targets_as_prices(
+                                        getattr(sig, "targets",
+                                                None))],
+                        "direction": int(sig.direction)},
+                renderer=_renderer, broker_stop=broker_stop)
+            if _review["verdict"] != "PASS":
+                _reasons = "; ".join(
+                    d["detail"] for d in _review["defects"])
+                self.journal.log_note(
+                    f"mt5: chart review REJECTED "
+                    f"{alert_id}{suffix}: {_reasons}")
+                return None, None
+            panel_pngs = [stamp_chart_png(p, _record)
+                          for p in panel_pngs]
             # Owner order 2026-10-31: the chart is THREE PNGs —
             # one file each, in panel order, next to the journal.
             paths = []
@@ -25084,6 +25176,10 @@ class MT5Runner:
                     f"{alert_id}{suffix}-{_tag}.png"
                 _p.write_bytes(_panel_png)
                 paths.append(_p)
+            _sidecar = self._charts_dir / \
+                f"{alert_id}{suffix}-artifact.json"
+            _sidecar.write_text(
+                json.dumps(_record, indent=2, default=str))
             # Pass 10 provenance: the resolver output rides the
             # deterministic journal in the chart record's shape —
             # which clocks the chart drew, which studies on which
@@ -25094,12 +25190,93 @@ class MT5Runner:
                     "alert_id": alert_id, "suffix": suffix,
                     "playbook": playbook,
                     "scenario_id": self._current_situation_id(),
+                    "chart_record_sha": _record["record_sha"],
+                    "chart_review": "PASS",
                     **_prov})
             return panel_pngs, paths
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: chart build failed for {alert_id}: {exc}")
             return None, None
+
+    def _p3_review_chart(self, *, chart_id: str, playbook: str,
+                         frames, clocks, studies, style: str,
+                         lifecycle, context=None, entry_study=None,
+                         zone=None, qm_pattern=None, signal: dict,
+                         renderer: str, roles=None,
+                         broker_stop=None):
+        """Audit P3: build the artifact record for a rendered chart
+        and review it.  Returns (record, review).  Never raises:
+        any failure to build or review is itself a REJECT naming
+        the cause, so the caller withholds the chart exactly like
+        any other chart failure — the text alert still goes out."""
+        try:
+            from goldenswing.charts.artifact import (
+                build_artifact_record,
+                collect_chart_objects,
+                panels_for_blueprint,
+                panels_for_trio,
+                review_chart,
+            )
+            from goldenswing.execution.source_snapshot import (
+                provenance_fields,
+            )
+
+            as_of = datetime.now(timezone.utc).isoformat()
+            situation_id = self._current_situation_id()
+            if style == "blueprint":
+                objects, refused = collect_chart_objects(
+                    lifecycle=lifecycle, context=None,
+                    entry_study=None, studies=studies,
+                    frames=frames, alert_id=chart_id, as_of=as_of,
+                    situation_id=situation_id, clocks=clocks,
+                    style="blueprint", zone=zone,
+                    qm_pattern=qm_pattern)
+                panels = panels_for_blueprint(
+                    frames=frames, entry=float(signal["entry"]),
+                    stop=float(signal["stop"]),
+                    broker_stop=broker_stop,
+                    targets=[float(t)
+                             for t in (signal.get("targets") or ())],
+                    fill_price=(float(lifecycle.fill_price)
+                                if lifecycle is not None
+                                and lifecycle.fill_price is not None
+                                else None),
+                    zone=zone, qm_pattern=qm_pattern,
+                    clocks=clocks)
+            else:
+                objects, refused = collect_chart_objects(
+                    lifecycle=lifecycle, context=context,
+                    entry_study=entry_study, studies=studies,
+                    frames=frames, alert_id=chart_id, as_of=as_of,
+                    situation_id=situation_id, clocks=clocks,
+                    style="roles")
+                sub_entry = any(
+                    getattr(s, "pane", "") == "sub"
+                    for s in (getattr(entry_study, "studies", ())
+                              or ()))
+                panels = panels_for_trio(
+                    frames=frames, lifecycle=lifecycle,
+                    context=context, entry_study=entry_study,
+                    clocks=clocks, sub_entry=sub_entry)
+                if roles is not None:
+                    panels = [p for p in panels
+                              if p["role"] in roles]
+            record = build_artifact_record(
+                chart_id=chart_id, instrument=self.cfg.symbol,
+                playbook=playbook, tf=clocks.management_tf,
+                as_of=as_of, objects=objects, refused=refused,
+                provenance=provenance_fields(
+                    self._source_snapshot(), self._run_id),
+                renderer=renderer, panels=panels)
+            return record, review_chart(record, frames=frames,
+                                        signal=signal)
+        except Exception as exc:  # noqa: BLE001 - the helper
+            # never raises: any failure is itself a REJECT naming
+            # the cause, so the caller withholds the chart
+            return None, {"verdict": "REJECT", "defects": [
+                {"kind": "unverifiable-record",
+                 "detail": f"artifact build failed: {exc}"}]}
 
     def _build_signal_view(self, sig, verdict: dict | None, *,
                            alert_id: str, playbook: str = "",
