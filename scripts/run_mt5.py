@@ -339,9 +339,127 @@ def _enable_faulthandler(journal_dir: Path) -> None:
 # ---------------------------------------------------------------
 
 
-def _default_spawn(argv, env=None):
-    """Thin subprocess.Popen wrapper (injection seam for tests)."""
-    return subprocess.Popen(argv, env=env)
+def _default_spawn(argv, env=None, log_path=None):
+    """Spawn a child DETACHED from this process's console and
+    session (OOM + RDP-survival fix, 2026-12-10).
+
+    The old shape was a bare Popen: the engine child shared the
+    supervisor's console and RDP session, so a session teardown
+    (RDP going down) killed the supervisor AND the engine, and
+    nothing restarted. Windows: DETACHED_PROCESS (no console)
+    + CREATE_NEW_PROCESS_GROUP (its own group, so a console
+    close / Ctrl+C to the supervisor's group never reaches it).
+    POSIX: start_new_session=True (a new session — the child is
+    not in the caller's process group, so killing that group
+    leaves the child alive).
+
+    A detached child has no console, so stdout/stderr MUST go
+    to a log file — prints to a closed stdout raise
+    BrokenPipeError and kill the engine. ``log_path`` is the
+    file (appended); when None, stdout/stderr inherit (the old
+    shape, used only by tests that inject a fake spawn).
+    """
+    kwargs: dict = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            subprocess.DETACHED_PROCESS
+            | subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        kwargs["start_new_session"] = True
+    if log_path is None:
+        return subprocess.Popen(argv, env=env, **kwargs)
+    # The child inherits its own handle to the log file, so the
+    # parent's copy can close once Popen returns (the with exits
+    # after the child is created).
+    with open(log_path, "a", encoding="utf-8") as fh:
+        kwargs["stdout"] = fh
+        kwargs["stderr"] = subprocess.STDOUT
+        return subprocess.Popen(argv, env=env, **kwargs)
+
+
+def _memory_line_supervisor(tag: str = "") -> str:
+    """One plain memory line for the SUPERVISOR process.
+
+    Stdlib-only (the supervisor never imports engine code):
+    Windows via ctypes GlobalMemoryStatusEx + GetProcessMemoryInfo,
+    POSIX via /proc/self/status + /proc/meminfo. Best-effort —
+    returns "" when unreadable, never raises.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _Status(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual",
+                             ctypes.c_ulonglong)]
+
+            status = _Status()
+            status.dwLength = ctypes.sizeof(status)
+            total = avail = 0
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(
+                    ctypes.byref(status)):
+                total = int(status.ullTotalPhys)
+                avail = int(status.ullAvailPhys)
+            rss = 0
+            with contextlib.suppress(Exception):  # best-effort
+                class _Counters(ctypes.Structure):
+                    _fields_ = [("cb", ctypes.c_ulong),
+                                ("PageFaultCount", ctypes.c_ulong),
+                                ("PeakWorkingSetSize", ctypes.c_size_t),
+                                ("WorkingSetSize", ctypes.c_size_t),
+                                ("QuotaPeakPagedPoolUsage",
+                                 ctypes.c_size_t),
+                                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                                ("QuotaPeakNonPagedPoolUsage",
+                                 ctypes.c_size_t),
+                                ("QuotaNonPagedPoolUsage",
+                                 ctypes.c_size_t),
+                                ("PagefileUsage", ctypes.c_size_t),
+                                ("PeakPagefileUsage", ctypes.c_size_t)]
+
+                counters = _Counters()
+                counters.cb = ctypes.sizeof(counters)
+                proc = ctypes.windll.kernel32.GetCurrentProcess()
+                if ctypes.windll.psapi.GetProcessMemoryInfo(
+                        proc, ctypes.byref(counters), counters.cb):
+                    rss = int(counters.WorkingSetSize)
+        else:
+            rss = 0
+            total = avail = 0
+            try:
+                with open("/proc/self/status",
+                          encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.startswith("VmRSS:"):
+                            rss = int(line.split()[1]) * 1024
+                            break
+            except (OSError, ValueError, IndexError):
+                pass
+            try:
+                with open("/proc/meminfo", encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.startswith("MemTotal:"):
+                            total = int(line.split()[1]) * 1024
+                        elif line.startswith("MemAvailable:"):
+                            avail = int(line.split()[1]) * 1024
+            except (OSError, ValueError, IndexError):
+                pass
+        mb = lambda n: f"{n / (1024 * 1024):.0f}"
+        line = (f"MT5 memory: RSS {mb(rss)} MB, system "
+                f"{mb(total)} MB total / {mb(avail)} MB free")
+        if tag:
+            line += f" [{tag}]"
+        return line
+    except Exception:  # noqa: BLE001 - best-effort probe
+        return ""
 
 
 def _journal_dir_from_argv(argv) -> Path:
@@ -2056,6 +2174,9 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     # which code it was on).
     print(f"MT5 supervisor: code version: {_engine_code_version()} "
           f"— {Path(__file__).resolve()}", flush=True)
+    _mem = _memory_line_supervisor("supervisor startup")
+    if _mem:
+        print(_mem, flush=True)
     if spawn is None:
         spawn = _default_spawn
     if sleep_fn is None:
@@ -2111,8 +2232,31 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 "type": "supervisor_spawn",
                 "attempt": attempt,
                 "code_version": _ver})
+            # The engine child is spawned DETACHED (no console,
+            # its own process group / session) with stdout/stderr
+            # to data/mt5_engine.log — a detached child has no
+            # console, so prints MUST go to a file (OOM +
+            # RDP-survival fix, 2026-12-10: the bare Popen shared
+            # the RDP session, so RDP going down killed the
+            # engine and the supervisor with it).
+            engine_log = journal_dir / "mt5_engine.log"
+            with contextlib.suppress(OSError), open(
+                    engine_log, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"\n--- engine attempt {attempt} "
+                    f"(code version: {_ver}) ---\n")
             try:
-                proc = spawn(child_argv, env=env)
+                try:
+                    proc = spawn(child_argv, env=env,
+                                 log_path=engine_log)
+                except TypeError:
+                    # A test-injected spawn that only takes
+                    # (argv, env) — the production spawn takes
+                    # log_path too. The retry is nested so a
+                    # failure it raises is still caught by the
+                    # spawn-failure handler below (a sibling
+                    # except would NOT catch it).
+                    proc = spawn(child_argv, env=env)
             except Exception as exc:  # noqa: BLE001 - a spawn
                 # failure is a death, never a supervisor crash:
                 # count it rapid, name it loud, keep looping.
@@ -2139,6 +2283,14 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             named = _describe_returncode(rc)
             if phase:
                 named = f"{named} (phase {phase})"
+            # Memory at death: if the box is out of memory when
+            # the child dies, the next crash names OOM (or rules
+            # it out) instead of going silent (OOM + RDP-survival
+            # fix, 2026-12-10).
+            _mem = _memory_line_supervisor("at engine death")
+            if _mem:
+                print(_mem, flush=True)
+                _append_supervisor_log(journal_dir, _mem)
             # Death snapshot: the run_mt5.py process table at the
             # moment of death, log + journal — if the death
             # recurs, the killer is on the record (2026-12-06:
@@ -2190,9 +2342,19 @@ def _run_engine(argv: list[str]) -> int:
     # After this, any screenshot settles it in one glance.
     print(f"MT5 startup: code version: {_engine_code_version()}",
           flush=True)
+    from goldenswing.execution.gs_memory import MemoryWatch, memory_line
     from goldenswing.execution.mt5_isolated import isolated_pair
     from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
     from goldenswing.feed.mt5 import MT5FeedConfig
+    # Memory: log the line at startup and start the watch (a
+    # daemon thread: a line every 5 minutes, a TIGHT warning when
+    # memory runs low). The next crash names OOM — or rules it
+    # out — instead of going silent (OOM + RDP-survival fix,
+    # 2026-12-10). The watch never kills the engine: a failure
+    # here is suppressed, never fatal.
+    with contextlib.suppress(Exception):
+        print(memory_line("startup"), flush=True)
+        MemoryWatch().start()
 
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--symbol", default=None,
@@ -2300,8 +2462,15 @@ def _run_engine(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Two fates, by flag (2026-12-07 started-one shape):
+    """Three fates, by flag (2026-12-07 started-one shape):
     - --engine-child: run the engine directly.
+    - --detach: re-spawn the supervisor DETACHED (its own
+      process group / session, console output to
+      data/mt5_supervisor_console.log) and exit 0 — the child
+      is the real supervisor. It carries GS_MT5_DETACHED=1 so
+      it does not re-detach in a loop. The running supervisor
+      then survives the RDP console closing / the session
+      going down (OOM + RDP-survival fix, 2026-12-10).
     - anything else (the plain command): run the supervisor loop
       IN THIS PROCESS — no re-exec, no flag, no token. The
       started supervisor clears every other run_mt5.py process
@@ -2312,6 +2481,19 @@ def main(argv: list[str] | None = None) -> int:
     if ENGINE_CHILD_FLAG in argv:
         engine_argv = [a for a in argv if a != ENGINE_CHILD_FLAG]
         return _run_engine(engine_argv)
+    if ("--detach" in argv
+            and os.environ.get("GS_MT5_DETACHED") != "1"):
+        argv = [a for a in argv if a != "--detach"]
+        journal_dir = _journal_dir_from_argv(argv)
+        console_log = journal_dir / "mt5_supervisor_console.log"
+        env = {**os.environ, "GS_MT5_DETACHED": "1"}
+        _default_spawn(
+            [sys.executable, str(Path(__file__).resolve()), *argv],
+            env=env, log_path=console_log)
+        print("MT5 supervisor: detached — running outside the "
+              "RDP console; console output now in "
+              f"{console_log}", flush=True)
+        return 0
     return _supervise(list(argv))
 
 

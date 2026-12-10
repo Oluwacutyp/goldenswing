@@ -971,14 +971,20 @@ def _mt5_assess(ctx: CommandContext, args: list[str]) -> CommandResult:
         try:
             refresh()
         except Exception:  # noqa: BLE001, S110 - refresh is
-            # best-effort; a stale index still answers, the full
-            # load below is the fallback
+            # best-effort; a stale index still answers, the tail
+            # below is the fallback
             pass
     if getattr(journal, "index_ready", False):
         latest = journal.index_latest_evaluations()
     else:
+        # Index not ready: the tail, never the full scan — the
+        # latest evaluations live near the end, and records() on
+        # the live ~2GB journal is the OOM kill (OOM +
+        # RDP-survival fix, 2026-12-10).
+        from goldenswing.alerts.commands import _tail_records
+
         try:
-            records = journal.records()
+            records = _tail_records(journal)
         except Exception as exc:
             return CommandResult(
                 text=f"journal read failed: {type(exc).__name__}: {exc}")

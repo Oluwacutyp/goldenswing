@@ -400,6 +400,36 @@ class CommandRouter:
 
 # ------------------------------------------------------------------ helpers
 
+#: A full journal scan (records() / records_with_health()) loads
+#: the whole file as Python dicts — a ~2GB journal is ~4-8GB in
+#: RAM, and on a 2GB box that IS the OOM kill. Journals above
+#: this size are never full-scanned while the incremental index
+#: builds; the commands answer from the bounded tail instead, or
+#: say the index is still building (see read_journal_records).
+#: (OOM + RDP-survival fix, 2026-12-10: /status during the ~30s
+#: build window was the trigger that killed the box.)
+_JOURNAL_FULL_SCAN_MAX_BYTES = 64 * 1024 * 1024
+
+#: Records the tail fallback reads (the last open, the latest
+#: evaluations, the playbook of a recent open all live near the
+#: end of the append-only journal).
+_TAIL_RECORDS = 2000
+
+
+def _tail_records(journal, n: int = _TAIL_RECORDS) -> list[dict]:
+    """The journal's last ``n`` records, bounded — the tail read
+    the fallbacks use instead of a full scan. Journals with
+    tail_records read the tail by seeking from the end; plainer
+    journals stream through iter_records keeping only the last
+    n (a deque — bounded memory, never the whole file)."""
+    tail = getattr(journal, "tail_records", None)
+    if callable(tail):
+        return tail(n)
+    from collections import deque
+
+    return list(deque(journal.iter_records(), maxlen=n))
+
+
 def _today_utc() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
@@ -426,7 +456,9 @@ def _open_position_lines(ctx: CommandContext) -> list[str]:
             for aid, r in journal.index_opens().items():
                 pb_by_alert[aid] = r.get("playbook", "?")
         else:
-            for r in ctx.journal.records():
+            # Index not ready: the tail, never the full scan —
+            # records() on the live ~2GB journal is the OOM kill.
+            for r in _tail_records(journal):
                 if r.get("type") == "open" and r.get("alert_id"):
                     pb_by_alert[r["alert_id"]] = r.get("playbook", "?")
     lines = []
@@ -492,7 +524,9 @@ def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
         if getattr(journal, "index_ready", False):
             last_open = journal.index_last_open()
         else:
-            opens = [r for r in ctx.journal.records()
+            # Index not ready: the tail, never the full scan —
+            # records() on the live ~2GB journal is the OOM kill.
+            opens = [r for r in _tail_records(journal)
                      if r.get("type") == "open"]
             if opens:
                 last_open = max(opens, key=lambda r: r.get("ts") or "")
@@ -570,10 +604,39 @@ def read_journal_records(ctx: CommandContext):
     names what went wrong.  Journals with records_with_health()
     (TradeJournal) report their skipped-line count; plainer
     journals read through records() with a zero count.
+
+    A large journal whose incremental index is not ready is NOT
+    full-scanned: loading the live ~2GB journal as Python dicts
+    is ~4-8GB in RAM and kills the 2GB box (OOM + RDP-survival
+    fix, 2026-12-10). The caller renders the returned error as
+    an honest "index still building" line instead — the index
+    lands in ~30s and the next call answers from it.
     """
     journal = ctx.journal
     if journal is None:
         return None, 0, "no journal attached"
+    refresh = getattr(journal, "refresh_index", None)
+    has_index = callable(refresh)
+    if has_index:
+        try:
+            refresh()
+        except Exception:  # noqa: BLE001, S110 - refresh is
+            # best-effort; a failed refresh falls back below
+            pass
+    if has_index and not getattr(journal, "index_ready", False):
+        size = getattr(journal, "size_bytes", None)
+        if callable(size):
+            size = size()
+        else:
+            try:
+                size = journal.path.stat().st_size
+            except (AttributeError, OSError):
+                size = 0
+        if size and size > _JOURNAL_FULL_SCAN_MAX_BYTES:
+            return None, 0, (
+                f"journal index still building "
+                f"({size / (1024 * 1024):.0f} MB journal) — "
+                f"try again in a moment")
     try:
         with_health = getattr(journal, "records_with_health", None)
         if callable(with_health):

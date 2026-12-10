@@ -106,7 +106,7 @@ class _FakeSpawn:
         self._proc_cls = proc_cls or _FakeProc
         self._n = 0
 
-    def __call__(self, argv, env=None):
+    def __call__(self, argv, env=None, log_path=None):
         self.calls.append((list(argv), dict(env or {})))
         if self._on_spawn is not None:
             self._on_spawn(self._n, argv, env)

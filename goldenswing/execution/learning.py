@@ -267,6 +267,77 @@ class TradeJournal:
         records, _bad = self.records_with_health()
         return records
 
+    @property
+    def size_bytes(self) -> int:
+        """Journal file size, bytes (0 = missing)."""
+        try:
+            return self.path.stat().st_size
+        except OSError:
+            return 0
+
+    def tail_records(self, n: int = 2000) -> list[dict]:
+        """The last ``n`` records, read by seeking from the end —
+        bounded memory, never a full scan.
+
+        The command fallbacks used to call :meth:`records` (the
+        whole file as Python dicts) while the incremental index
+        built (~30s on the live ~2GB journal). A 2GB JSONL file
+        is ~4-8GB of dicts — on a 2GB box that IS the OOM kill,
+        and /status during the build window was the trigger.
+        The fallbacks only need the tail (the last open, the
+        latest evaluations, the playbook of a recent open all
+        live near the end), so they read the tail instead. A
+        very old still-open position may lose its playbook
+        label during the build window only — transient, and
+        far better than killing the box.
+        """
+        if n <= 0 or not self.path.exists():
+            return []
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return []
+        # Read backwards in blocks until n newlines are found.
+        block = 65536
+        data = b""
+        pos = size
+        newlines = 0
+        with self.path.open("rb") as fh:
+            while pos > 0 and newlines <= n:
+                take = min(block, pos)
+                pos -= take
+                fh.seek(pos)
+                chunk = fh.read(take)
+                data = chunk + data
+                newlines += chunk.count(b"\n")
+        lines = data.split(b"\n")
+        # The first element is a partial line (cut mid-record)
+        # unless we read from offset 0 — drop it; the tail is
+        # still complete (the last n full lines are intact).
+        if pos > 0:
+            lines = lines[1:]
+        # A torn final line (an append in progress, no trailing
+        # newline) is not a record — drop it like iter_records.
+        if lines and not data.endswith(b"\n"):
+            lines = lines[:-1]
+        out: list[dict] = []
+        bad = 0
+        for raw in lines[-n:]:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                bad += 1
+                continue
+            if not isinstance(rec, dict):
+                bad += 1
+                continue
+            out.append(rec)
+        self.last_read_bad_lines = bad
+        return out
+
     # ------------------------------------------- incremental index
     @property
     def index_ready(self) -> bool:
