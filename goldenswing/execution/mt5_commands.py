@@ -39,8 +39,9 @@ from ..alerts.commands import (CommandContext, CommandResult,
                                fmt_next_keyboard, fmt_none, fmt_pnl,
                                fmt_progress, fmt_r, fmt_section,
                                journal_count_line, journal_db_result,
-                               journal_last_line, last_journal_manifest,
-                               next_button_rows, read_journal_records,
+                               journal_last_line, journal_summary,
+                               last_journal_manifest,
+                               next_button_rows,
                                write_journal_slice)
 from .mt5_config import (EXECUTE_PLAYBOOK_NAMES, SHADOW_PLAYBOOK_NAMES,
                         describe_change, parse_set)
@@ -958,12 +959,27 @@ def _mt5_assess(ctx: CommandContext, args: list[str]) -> CommandResult:
                                     render_assessment)
     if ctx.journal is None:
         return CommandResult(text="no journal attached.")
-    try:
-        records = ctx.journal.records()
-    except Exception as exc:
-        return CommandResult(
-            text=f"journal read failed: {type(exc).__name__}: {exc}")
-    latest = latest_evaluations(records)
+    # The latest evaluation per playbook — the index holds it
+    # (O(playbooks)); a journal without an index pays the full
+    # load, as before.
+    journal = ctx.journal
+    refresh = getattr(journal, "refresh_index", None)
+    if callable(refresh):
+        try:
+            refresh()
+        except Exception:  # noqa: BLE001, S110 - refresh is
+            # best-effort; a stale index still answers, the full
+            # load below is the fallback
+            pass
+    if getattr(journal, "index_ready", False):
+        latest = journal.index_latest_evaluations()
+    else:
+        try:
+            records = journal.records()
+        except Exception as exc:
+            return CommandResult(
+                text=f"journal read failed: {type(exc).__name__}: {exc}")
+        latest = latest_evaluations(records)
     if not latest:
         return CommandResult(
             text="no playbook evaluations journaled yet — the "
@@ -1364,14 +1380,14 @@ def _desk_day_stats(ctx: CommandContext):
                       "(net P&L, win rate, trades, equity, day "
                       "drawdown) to save / post")
 def _mt5_desk(ctx: CommandContext, args: list[str]) -> CommandResult:
-    from ..charts.desk import render_desk_card
+    from ..charts.desk import render_desk_card_cached
     if args:
         return CommandResult(text="usage: /desk")
     stats, _today = _desk_day_stats(ctx)
     if stats is None:
         return CommandResult(text="no journal attached.")
     try:
-        png = render_desk_card(stats)
+        png = render_desk_card_cached(stats)
     except Exception as exc:
         return CommandResult(
             text=f"desk image build failed: {type(exc).__name__}: {exc}")
@@ -1391,14 +1407,14 @@ def _mt5_deskdraft(ctx: CommandContext,
     # with the PNG attached.  GS sends a file and nothing else —
     # no queue client, no network call, no social code here.
     from ..alerts.desk_bundle import build_desk_bundle
-    from ..charts.desk import render_desk_card
+    from ..charts.desk import render_desk_card_cached
     if args:
         return CommandResult(text="usage: /deskdraft")
     stats, today = _desk_day_stats(ctx)
     if stats is None:
         return CommandResult(text="no journal attached.")
     try:
-        png = render_desk_card(stats)
+        png = render_desk_card_cached(stats)
     except Exception as exc:
         return CommandResult(
             text=f"desk image build failed: {type(exc).__name__}: {exc}")
@@ -1781,16 +1797,16 @@ def _mt5_journal_export(ctx: CommandContext, args: list[str]) -> CommandResult:
 def _mt5_journal(ctx: CommandContext, args: list[str]) -> CommandResult:
     if ctx.journal is None:
         return CommandResult(text="no journal attached.")
-    records, bad, error = read_journal_records(ctx)
+    count, bad, last, error = journal_summary(ctx)
     lines = [fmt_section("📓", "MT5 Journal"),
              f"journal: {fmt_code(ctx.journal_path or '(unknown path)')}"]
     if error is not None:
         # A failed read is a failure, not "records: 0".
         lines.append(f"journal read failed: {error}")
     else:
-        lines.append(journal_count_line(records, bad))
-        if records:
-            lines.append(journal_last_line(records[-1]))
+        lines.append(journal_count_line(count, bad))
+        if last is not None:
+            lines.append(journal_last_line(last))
     return CommandResult(text="\n".join(lines),
                          reply_markup=fmt_next_keyboard("/snapshot", "/health", "/status"))
 
@@ -1886,12 +1902,12 @@ def _mt5_health(ctx: CommandContext, args: list[str]) -> CommandResult:
                         f" — {fmt_code(dist_s)} of "
                         f"room to the {v['limit_pct']:.0%} halt")
     if ctx.journal is not None:
-        records, bad, error = read_journal_records(ctx)
+        _count, bad, _last, error = journal_summary(ctx)
         lines += ["", fmt_section("📓", "Journal")]
         if error is not None:
             lines.append(f"journal read failed: {error}")
         else:
-            count = f"journal records: {len(records)}"
+            count = f"journal records: {_count}"
             if bad:
                 count += f" ({bad} unreadable skipped)"
             lines.append(count)

@@ -69,7 +69,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..alerts.commands import (CommandContext, effective_owner_gate,
+from ..alerts.commands import (CommandContext, CommandResult,
+                               effective_owner_gate,
                                is_owner_callback)
 from ..alerts.model import send_failure_detail
 from ..backtest.data import REPO_ROOT
@@ -8952,6 +8953,23 @@ class MT5Runner:
         try:
             from . import lifecycle_ledger as _ledger
 
+            # The incremental fold when it is complete (the
+            # runner subscribed it before the index build, and
+            # its record count matches the index): /status
+            # details renders in milliseconds. Otherwise the
+            # full fold, as before — correct, today's speed.
+            fold = getattr(self, "_lifecycle_fold", None)
+            journal = getattr(self, "journal", None)
+            if fold is not None and journal is not None \
+                    and getattr(journal, "index_ready", False):
+                try:
+                    journal.refresh_index()
+                except Exception:  # noqa: BLE001, S110 - fallback below
+                    pass
+                if getattr(fold, "records_seen", -1) == \
+                        journal.index_record_count():
+                    return "\n".join(
+                        _ledger.render_lines(fold.result()))
             return "\n".join(_ledger.render_lines(
                 _ledger.build_ledger(
                     self.journal.records(),
@@ -26312,7 +26330,16 @@ class MT5Runner:
                 import requests
                 url = f"https://api.telegram.org/bot{token}/{method}"
                 if method == "getUpdates":
-                    r = requests.get(url, params=payload, timeout=10)
+                    # The transport timeout must cover the
+                    # long-poll wait (command-latency lane): a
+                    # 25s getUpdates with a 10s requests timeout
+                    # would die as a transport failure on every
+                    # quiet poll — and three of those page the
+                    # owner.  The tg-call CLI path already
+                    # allows 40s.
+                    wait = payload.get("timeout", 0) or 0
+                    r = requests.get(url, params=payload,
+                                     timeout=float(wait) + 10.0)
                 else:
                     r = requests.post(url, data=payload, timeout=10)
                 return r.json()
@@ -26613,12 +26640,83 @@ class MT5Runner:
                 print("MT5 engine: WARNING: dry-poll alarm failed: "
                       f"{exc}", flush=True)
 
+    def start_journal_index_build(self) -> None:
+        """Build the journal index (and the lifecycle fold) once,
+        in the background (command-latency lane).
+
+        The index parses each journal line once, ever; without
+        it every command re-parses the whole ~2GB journal
+        (~30s per /status live). The build runs on a daemon
+        thread while the engine runs — commands in that window
+        use the old full-scan fallback, never wait on it. The
+        lifecycle fold subscribes BEFORE the build starts, so
+        it sees every record; a fold subscribed late would miss
+        history, and :meth:`lifecycle_report_line` checks the
+        fold's record count against the index before trusting
+        it. Idempotent; never raises into startup.
+        """
+        if getattr(self, "_journal_index_build_started", False):
+            return
+        self._journal_index_build_started = True
+        try:
+            from . import lifecycle_ledger as _ledger
+            fold = _ledger.LedgerFold(
+                registered_names=_ledger.ALL_ROUTES)
+            self._lifecycle_fold = fold
+            journal = getattr(self, "journal", None)
+            subscribe = getattr(journal, "subscribe_index", None)
+            if callable(subscribe):
+                subscribe(fold)
+        except Exception:  # noqa: BLE001 - index is best-effort
+            _log.debug("lifecycle fold subscribe failed",
+                       exc_info=True)
+
+        def _build():
+            try:
+                journal = getattr(self, "journal", None)
+                refresh = getattr(journal, "refresh_index", None)
+                if callable(refresh):
+                    refresh()
+            except Exception:  # noqa: BLE001 - index is best-effort
+                _log.debug("journal index build failed",
+                           exc_info=True)
+            # Warm the forecaster's bundle check (command-latency
+            # lane): the first status_dict() pays the one-time
+            # joblib import + bundle load (~0.07s+). Pay it here,
+            # in the background, so the first /status details never
+            # does — the forecast section is otherwise 0ms. A
+            # missing bundle is a normal not-ready answer, not an
+            # error; best-effort, never raises.
+            try:
+                forecaster = getattr(self, "_forecaster", None)
+                status = getattr(forecaster, "status_dict", None)
+                if callable(status):
+                    status()
+            except Exception:  # noqa: BLE001 - best-effort warm
+                _log.debug("forecaster warm failed", exc_info=True)
+
+        try:
+            thread = threading.Thread(
+                target=_build, name="goldenswing-journal-index",
+                daemon=True)
+            thread.start()
+        except Exception:  # noqa: BLE001 - fallback is the full scan
+            _log.debug("journal index thread failed to start",
+                       exc_info=True)
+
     def _start_command_poller(self, stats: dict | None) -> None:
         """Start the command-poller thread (after the ping, before
         warmup). Silent no-op when polling is off or the thread
         cannot start — the pump's own poll calls are the fallback.
         Never raises into startup.
         """
+        # The journal index builds here too (command-latency
+        # lane): before the poller thread starts answering, so
+        # the first command already reads the folded index
+        # instead of re-parsing the whole journal — and even
+        # when polling is off, the pump's backup polls still
+        # need it.
+        self.start_journal_index_build()
         if not getattr(self.cfg, "poll_commands", True):
             return
         # A dead thread is NOT a live one: run()'s finally sets
@@ -26717,7 +26815,7 @@ class MT5Runner:
         """
         while not self._stopped:
             try:
-                self._poll_telegram_commands(stats)
+                self._poll_telegram_commands(stats, long_poll=True)
             except Exception:  # noqa: BLE001 - poller never breaks
                 _log.debug("poller loop poll failed", exc_info=True)
             try:
@@ -26893,14 +26991,19 @@ class MT5Runner:
 
         Audit P6: the command path was unmeasured, and a slow job
         kept the operator waiting in silence. Dispatch runs on a
-        worker thread; the waiter joins the ack threshold (2.0s)
+        worker thread; the waiter joins the ack threshold (0.25s)
         and, if the handler is still running, sends a fixed-form
         ack naming the command and the current state — never
-        claiming completion — then joins to completion and sends
-        the result. A job runs until it finishes: no abandonment,
-        the same blocking shape as the old synchronous dispatch.
-        The result is only ever sent after the handler returns.
-        Never raises (the poller never raises).
+        claiming completion — and RETURNS: the worker delivers
+        the result itself when the job finishes (command-latency
+        lane — the old unbounded join after the ack held the
+        poll loop under the poll lock, so one slow command
+        stalled every command behind it). A job runs until it
+        finishes: no abandonment. The result is only ever sent
+        after the handler returns. A dispatch-level failure
+        (the router itself raising) gets an honest error reply
+        in the router's own shape — never silence. Never raises
+        (the poller never raises).
         """
         command = self._resolve_command_line(upd, router)
         if command is None:
@@ -26918,24 +27021,77 @@ class MT5Runner:
                                exc_info=True)
             return
         holder: dict = {}
+        delivered = threading.Event()
+        acked = [False]
+        t0 = time.monotonic()
 
         def _run():
+            # The worker OWNS delivery: it records latency and
+            # sends the result (or the honest error reply)
+            # itself, then sets `delivered`. The dispatcher
+            # never delivers — so it never waits on a slow job.
+            # Concurrent sends already exist in production
+            # (engine-thread alerts + poller replies); each
+            # send is an independent Bot API call.
             try:
-                holder["result"] = router.dispatch(upd, ctx)[0]
-            except Exception as exc:  # noqa: BLE001 - captured below
-                holder["error"] = exc
+                try:
+                    holder["result"] = router.dispatch(upd, ctx)[0]
+                except Exception as exc:  # noqa: BLE001 - delivered below
+                    holder["error"] = exc
+                latency = time.monotonic() - t0
+                recorder = getattr(self, "_command_latency", None)
+                if "error" in holder:
+                    record_latency(self.journal, recorder, command,
+                                   latency, "error")
+                    try:
+                        self.journal.log_note(
+                            "mt5: command dispatch failed: "
+                            f"{holder['error']}")
+                    except Exception:  # noqa: BLE001 - never breaks
+                        _log.debug("command dispatch failure note "
+                                   "failed", exc_info=True)
+                    # Honest error reply, in the router's own
+                    # shape — a dispatch-level failure used to
+                    # end in silence (journal note only).
+                    self._reply_command(
+                        CommandResult(
+                            text=f"{command} failed: "
+                            f"{type(holder['error']).__name__}: "
+                            f"{holder['error']}"),
+                        command=command)
+                    return
+                result = holder.get("result")
+                if result is None:
+                    # A command from a non-owner chat: dispatch
+                    # returns (None, None) — gated out. (A known
+                    # command from the owner always returns a
+                    # result, even on failure.)
+                    record_latency(self.journal, recorder, command,
+                                   latency, "denied")
+                    return
+                record_latency(
+                    self.journal, recorder, command, latency,
+                    "acked_then_answered" if acked[0] else "answered")
+                self._reply_command(result, command=command)
+            finally:
+                delivered.set()
 
-        t0 = time.monotonic()
         worker = threading.Thread(target=_run, daemon=True,
                                   name="goldenswing-command")
         worker.start()
         ack_after = getattr(self, "_command_ack_after_s", ACK_AFTER_S)
         worker.join(timeout=ack_after)
-        acked = False
+        if delivered.is_set():
+            # Fast path: the worker already delivered; the poll
+            # loop moves on with the reply in hand, exactly as
+            # the old blocking shape did.
+            return
         if worker.is_alive():
             # Slow job: acknowledge now, result later. The ack is
             # fixed-form (the handler never writes ack text), so it
-            # cannot claim the work is done.
+            # cannot claim the work is done. The dispatcher then
+            # RETURNS — the worker delivers when the job finishes
+            # and the poll loop (and the lock) stay free.
             try:
                 msg = upd.get("message") or {}
                 chat_id = (msg.get("chat") or {}).get("id")
@@ -26951,7 +27107,7 @@ class MT5Runner:
                 if chat_id is not None:
                     self._tg_api("sendMessage", {
                         "chat_id": chat_id, "text": text})
-                    acked = True
+                    acked[0] = True
             except Exception as exc:  # noqa: BLE001 - ack never breaks
                 try:
                     self.journal.log_note(
@@ -26959,32 +27115,9 @@ class MT5Runner:
                 except Exception:  # noqa: BLE001 - reporting never breaks
                     _log.debug("command ack failure note failed",
                                exc_info=True)
-        worker.join()
-        latency = time.monotonic() - t0
-        recorder = getattr(self, "_command_latency", None)
-        if "error" in holder:
-            record_latency(self.journal, recorder, command,
-                           latency, "error")
-            try:
-                self.journal.log_note(
-                    f"mt5: command dispatch failed: {holder['error']}")
-            except Exception:  # noqa: BLE001 - reporting never breaks
-                _log.debug("command dispatch failure note failed",
-                           exc_info=True)
-            return
-        result = holder.get("result")
-        if result is None:
-            # A command from a non-owner chat: dispatch returns
-            # (None, None) — gated out. (A known command from the
-            # owner always returns a result, even on failure.)
-            record_latency(self.journal, recorder, command,
-                           latency, "denied")
-            return
-        record_latency(self.journal, recorder, command, latency,
-                       "acked_then_answered" if acked else "answered")
-        self._reply_command(result, command=command)
 
-    def _poll_telegram_commands(self, stats: dict | None = None) -> None:
+    def _poll_telegram_commands(self, stats: dict | None = None,
+                                long_poll: bool = False) -> None:
         """Poll getUpdates and answer owner commands (MT5 registry).
 
         Never raises: a bug in the command path (router/context
@@ -26992,6 +27125,13 @@ class MT5Runner:
         kill the pump — a dead engine looking like a deaf one
         (2026-12-04 live defect). The failure is journaled here and
         the next tick polls again.
+
+        ``long_poll`` is the dedicated poller thread's shape
+        (command-latency lane): it waits on getUpdates instead of
+        polling on the interval gate, so a command is seen in
+        milliseconds rather than up to ``poll_interval_seconds``
+        later. The pump's backup calls leave it False — the pump
+        must never long-poll, or ticks stall.
         """
         # Poll lock: the thread and the pump are the two pollers in
         # this process — at most one getUpdates call + dispatch runs
@@ -27001,7 +27141,7 @@ class MT5Runner:
         if _lock is not None and not _lock.acquire(blocking=False):
             return
         try:
-            self._poll_telegram_commands_inner(stats)
+            self._poll_telegram_commands_inner(stats, long_poll=long_poll)
         except Exception as exc:  # noqa: BLE001 - poller never breaks
             try:
                 self.journal.log_note(
@@ -27040,7 +27180,8 @@ class MT5Runner:
         return ts < started
 
     def _poll_telegram_commands_inner(
-            self, stats: dict | None = None) -> None:
+            self, stats: dict | None = None,
+            long_poll: bool = False) -> None:
         """One getUpdates poll + owner-command dispatch (see the
         wrapper for the never-raise contract).
 
@@ -27055,11 +27196,21 @@ class MT5Runner:
         A missing transport (no token, no CLI) is still logged +
         printed once per process start.  ``stats`` (this tick's
         counters) is threaded to Confirm taps.
+
+        ``long_poll`` (command-latency lane, poller thread only):
+        the getUpdates call waits up to 25s for an update
+        instead of returning empty at once, and the interval
+        gate is skipped — a command sent just after a poll is
+        seen in milliseconds, not up to ``poll_interval_seconds``
+        later.  The pump's backup polls keep ``timeout: 0``
+        and the gate: the pump must never block on Telegram.
         """
         if not self.cfg.poll_commands:
             return
         now = time.monotonic()
-        if now - self._last_poll < self.cfg.poll_interval_seconds:
+        if (not long_poll
+                and now - self._last_poll
+                < self.cfg.poll_interval_seconds):
             return
         self._last_poll = now
         if not self._telegram_available():
@@ -27081,7 +27232,8 @@ class MT5Runner:
         try:
             res = self._tg_api(
                 "getUpdates",
-                {"offset": self._tg_offset, "timeout": 0})
+                {"offset": self._tg_offset,
+                 "timeout": 25 if long_poll else 0})
         except Exception as exc:
             res = {"ok": False, "error_code": "transport",
                    "description": f"transport failure: {exc}"}

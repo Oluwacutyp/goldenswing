@@ -690,6 +690,88 @@ def evaluation_records(records: list[dict]) -> list[dict]:
     return [r for r in records if r.get("type") == "evaluation"]
 
 
+def _new_funnel_slot() -> dict:
+    """One empty per-playbook funnel slot (the shape
+    :func:`summarize_evaluations` returns per playbook)."""
+    return {
+        "evaluations": 0, "by_clock": {}, "outcomes": {},
+        "candidates": 0, "refusals_by_code": {},
+        "refusals_by_category": {},
+        "terminal_by_code": {}, "qualified": 0,
+        "reached_execution": 0, "orders": {},
+        "terminal": {"ordered": 0, "refused": 0, "ineligible": 0,
+                     "no_order": 0, "unresolved": 0, "shelf": 0}}
+
+
+def funnel_fold_record(by_playbook: dict, state: dict,
+                       rec: dict) -> None:
+    """Fold ONE evaluation record into ``by_playbook`` + ``state``
+    (``{"frame_mismatches": int, "trigger_events": dict}``) —
+    the per-record body of :func:`summarize_evaluations`,
+    factored out so the incremental lifecycle fold
+    (``lifecycle_ledger.LedgerFold``) runs the SAME code one
+    record at a time instead of a second copy that could
+    drift.  Non-evaluation records are ignored; trigger-event
+    records count into ``state["trigger_events"]`` only."""
+    if rec.get("type") != "evaluation":
+        return
+    if rec.get("kind") == "trigger_event":
+        stage = str(rec.get("trigger_stage") or "?")
+        events = state.setdefault("trigger_events", {})
+        events[stage] = events.get(stage, 0) + 1
+        return
+    name = str(rec.get("playbook") or "?")
+    slot = by_playbook.setdefault(name, _new_funnel_slot())
+    slot["evaluations"] += 1
+    clock = str(rec.get("evaluation_clock") or "?")
+    slot["by_clock"][clock] = slot["by_clock"].get(clock, 0) + 1
+    outcome = str(rec.get("outcome") or "?")
+    slot["outcomes"][outcome] = slot["outcomes"].get(outcome, 0) + 1
+    if rec.get("intended_tf") and rec.get("actual_input_tf") \
+            and rec["intended_tf"] != rec["actual_input_tf"]:
+        state["frame_mismatches"] = state.get("frame_mismatches", 0) + 1
+    if outcome == "candidate_emitted":
+        slot["candidates"] += 1
+        dec = terminal_decision(rec.get("decision")) or {}
+        # Terminal bucket: candidates reconcile in ONE view —
+        # candidates == sum(terminal.values()), always.
+        bucket = decision_bucket(dec)
+        slot["terminal"][bucket] += 1
+        # EVERY bucket's reason code (Runtime Truth item 2):
+        # the terminal decision's code wins; the record-level
+        # code is the fallback (the native routes stamp the
+        # eligibility code at record level).  A candidate with
+        # no code anywhere is counted under an explicit
+        # "no_code_recorded" key — visible, never silent.
+        code = dec.get("reason_code") or rec.get("reason_code") \
+            or "no_code_recorded"
+        by_code = slot["terminal_by_code"].setdefault(bucket, {})
+        by_code[code] = by_code.get(code, 0) + 1
+        # Analytical layer (two-layer verdict law): how many
+        # candidates the STRATEGY layer qualified, whatever
+        # the risk layer then did with them.
+        av = dec.get("analytical_verdict") or {}
+        if isinstance(av, dict) \
+                and av.get("verdict") == "qualified":
+            slot["qualified"] += 1
+        code = dec.get("reason_code")
+        if decision_bucket(dec) == "refused" and code:
+            slot["refusals_by_code"][code] = \
+                slot["refusals_by_code"].get(code, 0) + 1
+            cat = dec.get("reason_category")
+            if cat is None:
+                cat = category_for_code(
+                    code, dec.get("result"))
+            if cat is not None:
+                slot["refusals_by_category"][cat] = \
+                    slot["refusals_by_category"].get(cat, 0) + 1
+        if dec.get("execution_eligible"):
+            slot["reached_execution"] += 1
+        ores = dec.get("order_result")
+        if ores:
+            slot["orders"][ores] = slot["orders"].get(ores, 0) + 1
+
+
 def summarize_evaluations(records: list[dict],
                           registered_names=()) -> dict:
     """Aggregate funnel records into per-playbook funnel counts.
@@ -727,71 +809,11 @@ def summarize_evaluations(records: list[dict],
     """
     by_playbook: dict[str, dict] = {}
     not_called: list[str] = []
-    frame_mismatches = 0
-    trigger_events: dict[str, int] = {}
+    state: dict = {"frame_mismatches": 0, "trigger_events": {}}
     for r in evaluation_records(records):
-        if r.get("kind") == "trigger_event":
-            stage = str(r.get("trigger_stage") or "?")
-            trigger_events[stage] = trigger_events.get(stage, 0) + 1
-            continue
-        name = str(r.get("playbook") or "?")
-        slot = by_playbook.setdefault(name, {
-            "evaluations": 0, "by_clock": {}, "outcomes": {},
-            "candidates": 0, "refusals_by_code": {},
-            "refusals_by_category": {},
-            "terminal_by_code": {}, "qualified": 0,
-            "reached_execution": 0, "orders": {},
-            "terminal": {"ordered": 0, "refused": 0, "ineligible": 0,
-                         "no_order": 0, "unresolved": 0, "shelf": 0}})
-        slot["evaluations"] += 1
-        clock = str(r.get("evaluation_clock") or "?")
-        slot["by_clock"][clock] = slot["by_clock"].get(clock, 0) + 1
-        outcome = str(r.get("outcome") or "?")
-        slot["outcomes"][outcome] = slot["outcomes"].get(outcome, 0) + 1
-        if r.get("intended_tf") and r.get("actual_input_tf") \
-                and r["intended_tf"] != r["actual_input_tf"]:
-            frame_mismatches += 1
-        if outcome == "candidate_emitted":
-            slot["candidates"] += 1
-            dec = terminal_decision(r.get("decision")) or {}
-            # Terminal bucket: candidates reconcile in ONE view —
-            # candidates == sum(terminal.values()), always.
-            bucket = decision_bucket(dec)
-            slot["terminal"][bucket] += 1
-            # EVERY bucket's reason code (Runtime Truth item 2):
-            # the terminal decision's code wins; the record-level
-            # code is the fallback (the native routes stamp the
-            # eligibility code at record level).  A candidate with
-            # no code anywhere is counted under an explicit
-            # "no_code_recorded" key — visible, never silent.
-            code = dec.get("reason_code") or r.get("reason_code") \
-                or "no_code_recorded"
-            by_code = slot["terminal_by_code"].setdefault(
-                bucket, {})
-            by_code[code] = by_code.get(code, 0) + 1
-            # Analytical layer (two-layer verdict law): how many
-            # candidates the STRATEGY layer qualified, whatever
-            # the risk layer then did with them.
-            av = dec.get("analytical_verdict") or {}
-            if isinstance(av, dict) \
-                    and av.get("verdict") == "qualified":
-                slot["qualified"] += 1
-            code = dec.get("reason_code")
-            if decision_bucket(dec) == "refused" and code:
-                slot["refusals_by_code"][code] = \
-                    slot["refusals_by_code"].get(code, 0) + 1
-                cat = dec.get("reason_category")
-                if cat is None:
-                    cat = category_for_code(
-                        code, dec.get("result"))
-                if cat is not None:
-                    slot["refusals_by_category"][cat] = \
-                        slot["refusals_by_category"].get(cat, 0) + 1
-            if dec.get("execution_eligible"):
-                slot["reached_execution"] += 1
-            ores = dec.get("order_result")
-            if ores:
-                slot["orders"][ores] = slot["orders"].get(ores, 0) + 1
+        funnel_fold_record(by_playbook, state, r)
+    frame_mismatches = state["frame_mismatches"]
+    trigger_events = state["trigger_events"]
     for name in registered_names:
         if name not in by_playbook:
             not_called.append(str(name))

@@ -91,7 +91,14 @@ def test_latency_recorded_on_real_command_path(tmp_path):
 
 def test_slow_command_acks_before_result(tmp_path, monkeypatch):
     """A slow job sends an ack BEFORE the result, and the result
-    is never sent before the handler returns."""
+    is never sent before the handler returns.
+
+    Command-latency lane: the dispatcher no longer joins the
+    slow job — the poll thread returns promptly after the ack
+    and the worker delivers the result when the job finishes.
+    The ack-before-result order still holds, and the poller
+    being free is now part of the pin.
+    """
     from goldenswing.execution.mt5_commands import MT5_COMMANDS
     done = threading.Event()
     monkeypatch.setitem(MT5_COMMANDS, "/p6slow",
@@ -99,7 +106,7 @@ def test_slow_command_acks_before_result(tmp_path, monkeypatch):
                          _slow_handler(0.3, done)))
     runner = _runner(tmp_path)
     runner._command_router = None
-    # Test seam: the ack threshold (production default 2.0s).
+    # Test seam: the ack threshold (production default 0.25s).
     runner._command_ack_after_s = 0.05
     api = FakeApi([_owner_update("/p6slow")])
     poll_thread = threading.Thread(
@@ -123,8 +130,17 @@ def test_slow_command_acks_before_result(tmp_path, monkeypatch):
     assert "/p6slow" in ack_text
     from goldenswing.execution.command_latency import completion_claimed
     assert not completion_claimed(ack_text), ack_text
-    poll_thread.join(timeout=5.0)
-    assert not poll_thread.is_alive(), "poll thread hung"
+    # The poller is free: it returned after the ack instead of
+    # joining the slow job.
+    poll_thread.join(timeout=1.0)
+    assert not poll_thread.is_alive(), \
+        "poll thread still joined to the slow job"
+    assert not done.is_set(), \
+        "handler finished before the poller returned"
+    # The worker delivers the result when the job finishes.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not runner.senders[0].texts:
+        time.sleep(0.005)
     assert done.is_set(), "handler never finished"
     assert runner.senders[0].texts, "no result after the work"
     assert "slow result" in runner.senders[0].texts[0]

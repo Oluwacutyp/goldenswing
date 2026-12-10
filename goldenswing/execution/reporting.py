@@ -13,41 +13,27 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .learning import TradeJournal
+from .learning import TradeJournal, _join_open_close
 
 #: Where /report writes its document (overwritten each run).
 REPORTS_DIRNAME = "reports"
 
 
-def _to_float(value, default=0.0) -> float:
+def _use_index(journal) -> bool:
+    """True when the journal's incremental index is ready to
+    answer — the fast path.  Refreshes it first (incremental:
+    only bytes appended since the last refresh).  A journal
+    without an index, or one still building it, answers False
+    and the caller runs the exact old full scan."""
+    refresh = getattr(journal, "refresh_index", None)
+    if not callable(refresh):
+        return False
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _join_open_close(o: dict, r: dict) -> dict:
-    """One closed trade joined to its open record — the shape
-    :func:`iter_paper_trades` has always returned. Shared by the
-    trade helpers so the join lives in exactly one place."""
-    return {
-        "alert_id": r["alert_id"],
-        "ticket": r.get("ticket") or o.get("ticket"),
-        "playbook": o.get("playbook", "?"),
-        "direction": int(o.get("direction") or 0),
-        "score": _to_float(o.get("score")),
-        "entry": _to_float(o.get("entry")),
-        "stop": _to_float(o.get("stop")),
-        "volume": _to_float(o.get("volume")),
-        "risk_money": _to_float(o.get("risk_money")),
-        "exit": _to_float(r.get("exit")),
-        "reason": r.get("reason", "?"),
-        "pnl_money": _to_float(r.get("pnl_money")),
-        "r_net": _to_float(r.get("r_net")),
-        "hold_bars": int(r.get("hold_bars") or 0),
-        "opened_ts": o.get("ts"),
-        "closed_ts": r.get("ts"),
-    }
+        refresh()
+    except Exception:  # noqa: BLE001 - refresh failure falls back
+        # to the full scan
+        return False
+    return bool(getattr(journal, "index_ready", False))
 
 
 def iter_paper_trades(journal: TradeJournal) -> list[dict]:
@@ -57,11 +43,18 @@ def iter_paper_trades(journal: TradeJournal) -> list[dict]:
     entry, stop, volume, risk_money, exit, reason, pnl_money, r_net,
     hold_bars, opened_ts, closed_ts.  Sorted oldest-first.
 
-    One streaming pass over the journal (``iter_records``): the
-    joined list is the only thing retained. The journal is
-    append-only, so an open always precedes its close; a close for
-    an unknown alert is dropped, as before.
+    The journal's incremental index answers this in O(trades)
+    when it is ready (the fold is the same one below, run once
+    per record ever); otherwise one streaming pass over the
+    journal (``iter_records``): the joined list is the only
+    thing retained. The journal is append-only, so an open
+    always precedes its close; a close for an unknown alert is
+    dropped, as before.
     """
+    if _use_index(journal):
+        trades = journal.index_closed_trades()
+        trades.sort(key=lambda t: t["closed_ts"] or "")
+        return trades
     opens: dict = {}
     trades: list[dict] = []
     for r in journal.iter_records():
@@ -76,9 +69,12 @@ def iter_paper_trades(journal: TradeJournal) -> list[dict]:
 def open_positions(journal: TradeJournal) -> list[dict]:
     """Opens with no matching close — the paper book's live risk.
 
-    One streaming pass over the journal (``iter_records``): only the
+    The index answers in O(opens) when ready; otherwise one
+    streaming pass over the journal (``iter_records``): only the
     opens and their close-marks are retained, never the journal.
     """
+    if _use_index(journal):
+        return journal.index_open_positions()
     opens: dict = {}
     closed_ids: set = set()
     for r in journal.iter_records():
@@ -103,7 +99,16 @@ def trade_book_scan(journal: TradeJournal, today: str
     plus the opens it still needs to join. This is the helper
     ``_mt5_status`` uses so the old three-full-loads shape
     (positions, trades, opens) cannot recur.
+
+    The index answers from its folded state when ready — no
+    scan at all; otherwise the streaming pass below.
     """
+    if _use_index(journal):
+        todays = [t for t in journal.index_closed_trades()
+                  if (t.get("closed_ts") or "")[:10] == today]
+        todays.sort(key=lambda t: t["closed_ts"] or "")
+        return (todays, journal.index_open_positions(),
+                journal.index_bad_lines())
     opens: dict = {}
     closed_ids: set = set()
     todays: list[dict] = []

@@ -413,9 +413,22 @@ def _open_position_lines(ctx: CommandContext) -> list[str]:
         return [fmt_none()]
     pb_by_alert: dict[str, str] = {}
     if ctx.journal is not None:
-        for r in ctx.journal.records():
-            if r.get("type") == "open" and r.get("alert_id"):
-                pb_by_alert[r["alert_id"]] = r.get("playbook", "?")
+        journal = ctx.journal
+        refresh = getattr(journal, "refresh_index", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:  # noqa: BLE001, S110 - refresh is
+                # best-effort; a failed refresh falls back to the
+                # full scan below
+                pass
+        if getattr(journal, "index_ready", False):
+            for aid, r in journal.index_opens().items():
+                pb_by_alert[aid] = r.get("playbook", "?")
+        else:
+            for r in ctx.journal.records():
+                if r.get("type") == "open" and r.get("alert_id"):
+                    pb_by_alert[r["alert_id"]] = r.get("playbook", "?")
     lines = []
     for p in positions:
         side = "LONG 🟢" if p.direction > 0 else "SHORT 🔴"
@@ -467,10 +480,22 @@ def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
               f"{fmt_r(day_r)} ({fmt_pnl(day_pnl)})"]
     last_open = None
     if ctx.journal:
-        opens = [r for r in ctx.journal.records()
-                 if r.get("type") == "open"]
-        if opens:
-            last_open = max(opens, key=lambda r: r.get("ts") or "")
+        journal = ctx.journal
+        refresh = getattr(journal, "refresh_index", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:  # noqa: BLE001, S110 - refresh is
+                # best-effort; a failed refresh falls back to the
+                # full scan below
+                pass
+        if getattr(journal, "index_ready", False):
+            last_open = journal.index_last_open()
+        else:
+            opens = [r for r in ctx.journal.records()
+                     if r.get("type") == "open"]
+            if opens:
+                last_open = max(opens, key=lambda r: r.get("ts") or "")
     if last_open:
         lines.append(f"last signal: {last_open.get('playbook', '?')} "
                      f"{last_open.get('ts', '?')}")
@@ -508,6 +533,36 @@ def _trades(ctx: CommandContext, args: list[str]) -> CommandResult:
 # lines the tolerant reader had to skip are counted on the card —
 # never a silent "records: 0" for a journal that merely hiccuped.
 
+def journal_summary(ctx: CommandContext):
+    """(count, bad_lines, last_record, error) for ctx.journal —
+    the count + last-record facts /health and /journal render,
+    WITHOUT loading the journal.
+
+    The journal's incremental index answers in O(1) when ready;
+    plainer journals fall back to :func:`read_journal_records`
+    and the count/last are derived from the loaded list.
+    """
+    journal = ctx.journal
+    if journal is None:
+        return None, 0, None, "no journal attached"
+    refresh = getattr(journal, "refresh_index", None)
+    if callable(refresh):
+        try:
+            refresh()
+        except Exception:  # noqa: BLE001, S110 - refresh is
+            # best-effort; a failed refresh falls back to the
+            # full scan below
+            pass
+        if getattr(journal, "index_ready", False):
+            return (journal.index_record_count(),
+                    journal.index_bad_lines(),
+                    journal.index_last_record(), None)
+    records, bad, error = read_journal_records(ctx)
+    if error is not None:
+        return None, 0, None, error
+    return (len(records), bad, records[-1] if records else None, None)
+
+
 def read_journal_records(ctx: CommandContext):
     """(records, bad_lines, error) for ctx.journal.
 
@@ -529,9 +584,13 @@ def read_journal_records(ctx: CommandContext):
         return None, 0, f"{type(exc).__name__}: {exc}"
 
 
-def journal_count_line(records: list, bad_lines: int) -> str:
-    """'records: N' — with the skipped-line damage named when real."""
-    line = f"records: {len(records)}"
+def journal_count_line(records, bad_lines: int) -> str:
+    """'records: N' — with the skipped-line damage named when real.
+
+    ``records`` is the loaded list, or the count itself (the
+    summary path, which never loads the list)."""
+    n = records if isinstance(records, int) else len(records)
+    line = f"records: {n}"
     if bad_lines:
         line += (f" ({bad_lines} unreadable line"
                  f"{'s' if bad_lines != 1 else ''} skipped)")
@@ -567,11 +626,70 @@ DB_DOCUMENT_LIMIT_BYTES = 50_000_000
 DB_ARTIFACT_TARGET_BYTES = 45_000_000
 
 
+def _estimate_deflated_bytes(path: Path, samples: int = 3) -> float | None:
+    """Estimated deflated size of a file from 1MB samples.
+
+    Compresses up to ``samples`` 1MB windows (start / middle /
+    end) at level 6 and returns size / mean-ratio. The record mix
+    varies along a journal, so the estimate is rough (on the real
+    43k journal: 16.5MB estimated vs 12.9MB true at level 6) —
+    it is used ONLY as a pre-flight fit check: skip compression
+    work that clearly cannot fit the send cap, never as a
+    substitute for the real size check after the work. When the
+    estimate says "fits" the real work still runs and is still
+    checked; when it says "cannot fit" the answer falls to the
+    slice / refusal immediately instead of burning minutes on a
+    doomed whole-file compression (a 2GB journal gzips to ~100MB
+    — over the 50MB cap — after minutes of CPU). Returns None
+    when the file cannot be sampled.
+    """
+    import gzip
+    import io
+
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size == 0:
+        return 0.0
+    window = 1 << 20
+    offsets = [0] if size <= window else [
+        0, size // 2, max(0, size - window)]
+    ratios: list[float] = []
+    try:
+        with path.open("rb") as fh:
+            for off in offsets[:samples]:
+                fh.seek(off)
+                sample = fh.read(window)
+                if not sample:
+                    continue
+                buf = io.BytesIO()
+                with gzip.GzipFile(fileobj=buf, mode="wb",
+                                  compresslevel=6) as gz:
+                    gz.write(sample)
+                got = len(buf.getvalue())
+                if got:
+                    ratios.append(len(sample) / got)
+    except OSError:
+        return None
+    if not ratios:
+        return None
+    return size / (sum(ratios) / len(ratios))
+
+
 def _gzip_journal(src: Path, out_path: Path) -> Path:
-    """Stream-gzip a journal file (never whole-file in memory)."""
+    """Stream-gzip a journal file (never whole-file in memory).
+
+    Level 6, not 9: on the real 43k journal (183MB) level 9
+    took 8.6s for a 12.3MB gzip and level 6 takes 3.3s for
+    12.9MB — a 2.6x speedup for 0.6MB, both far under the
+    50MB cap. Level 9's extra squeeze is not worth the wait
+    on a command path.
+    """
     import gzip
     import shutil
-    with src.open("rb") as f_in, gzip.open(out_path, "wb") as f_out:
+    with src.open("rb") as f_in, gzip.open(
+            out_path, "wb", compresslevel=6) as f_out:
         shutil.copyfileobj(f_in, f_out, length=1 << 20)
     return out_path
 
@@ -600,28 +718,43 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
         return CommandResult(document=path, caption=f"{caption}{note}",
                              reply_markup=reply_markup)
     out_dir = Path(ctx.reports_dir) if ctx.reports_dir else path.parent
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        gz_path = _gzip_journal(path, out_dir / f"{path.name}.gz")
-    except Exception as exc:
-        return CommandResult(
-            text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
-                  f"50MB bot document limit, so the raw journal can't "
-                  f"be sent, and building a compressed copy failed: "
-                  f"{type(exc).__name__}: {exc}"),
-            reply_markup=reply_markup)
-    gz_size = gz_path.stat().st_size
-    gz_mb = gz_size / 1e6
-    if gz_size <= DB_DOCUMENT_LIMIT_BYTES:
-        return CommandResult(
-            text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
-                  f"50MB bot document limit, so the raw journal can't "
-                  f"be sent. Sending a lossless gzip copy instead "
-                  f"({gz_mb:.1f}MB — gunzip restores every record)."),
-            document=gz_path,
-            caption=f"{caption} (gzip — full journal, compressed)",
-            reply_markup=reply_markup)
-    # Even the gzip is over the cap: the newest records that fit.
+    # Pre-flight: when the journal is so large that even its
+    # compressed form cannot fit the cap, do NOT burn minutes
+    # gzipping the whole file first — a 2GB journal gzips to
+    # ~100MB, over the cap, after minutes of CPU, and the answer
+    # is the slice either way. The estimate is rough, so it only
+    # skips the clearly-doomed case; when it says "fits", the
+    # real gzip still runs and is still checked below.
+    gz_mb: float | None = None
+    gz_estimated = False
+    estimate = _estimate_deflated_bytes(path)
+    if estimate is not None and estimate > DB_DOCUMENT_LIMIT_BYTES:
+        gz_mb = estimate / 1e6
+        gz_estimated = True
+    if gz_mb is None:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            gz_path = _gzip_journal(path, out_dir / f"{path.name}.gz")
+        except Exception as exc:
+            return CommandResult(
+                text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
+                      f"50MB bot document limit, so the raw journal can't "
+                      f"be sent, and building a compressed copy failed: "
+                      f"{type(exc).__name__}: {exc}"),
+                reply_markup=reply_markup)
+        gz_size = gz_path.stat().st_size
+        gz_mb = gz_size / 1e6
+        if gz_size <= DB_DOCUMENT_LIMIT_BYTES:
+            return CommandResult(
+                text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
+                      f"50MB bot document limit, so the raw journal can't "
+                      f"be sent. Sending a lossless gzip copy instead "
+                      f"({gz_mb:.1f}MB — gunzip restores every record)."),
+                document=gz_path,
+                caption=f"{caption} (gzip — full journal, compressed)",
+                reply_markup=reply_markup)
+    # Even the gzip is over the cap (or the estimate said it
+    # cannot fit): the newest records that fit.
     slice_error = None
     try:
         slice_path = out_dir / f"{path.stem}_recent.jsonl"
@@ -634,14 +767,19 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
         return CommandResult(
             text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
                   f"50MB bot document limit; gzipped it is still "
-                  f"{gz_mb:.1f}MB, and slicing the newest records "
-                  f"failed"
+                  f"{gz_mb:.1f}MB"
+                  + (" (estimated — the full gzip was skipped"
+                     if gz_estimated else "")
+                  + ", and slicing the newest records failed"
                   + (f": {slice_error}" if slice_error else ".")),
             reply_markup=reply_markup)
     return CommandResult(
         text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
               f"50MB bot document limit, and even gzipped it is "
-              f"{gz_mb:.1f}MB. Sending the newest {prov['records']} "
+              f"{gz_mb:.1f}MB"
+              + (" (estimated — the full gzip was skipped"
+                 if gz_estimated else "")
+              + f". Sending the newest {prov['records']} "
               f"records instead ({prov['first_ts']} → "
               f"{prov['last_ts']}). Use /harvest for a ZIP of the "
               f"full journal."),
@@ -1152,8 +1290,20 @@ def _jsonl_health(path: Path) -> tuple[int, int]:
 def _trade_journal_health(ctx: CommandContext) -> tuple[int, int]:
     """(records, bad_lines) for the trade journal — through the
     attached journal's own read when one is attached (the same
-    read /journal reports), else the identical file walk."""
+    read /journal reports), else the identical file walk.
+
+    When the journal's incremental index is ready, the counts
+    come from it in O(1) — the index already parsed every
+    record once and maintains the counts. The full read is the
+    fallback while the index builds. (Command-latency lane:
+    the full read is a ~5s parse at 43k records, ~50s live —
+    the statebundle's verification must not pay it per call.)
+    """
     if ctx.journal is not None:
+        index_ready = getattr(ctx.journal, "index_ready", False)
+        if index_ready:
+            return (int(ctx.journal.index_record_count()),
+                    int(ctx.journal.index_bad_lines()))
         records, bad, error = read_journal_records(ctx)
         if error is not None:
             raise StateBundleError(f"journal read failed: {error}")
@@ -1310,6 +1460,31 @@ def build_state_bundle(ctx: CommandContext, *,
                 raise StateBundleError(
                     f"state file {p.name} is not readable JSON: "
                     f"{exc}") from exc
+
+    # ---- pre-flight: a bundle over the 45MB send cap is refused
+    # whole — but the refusal used to come only AFTER zipping the
+    # whole journal (a 2GB journal deflates to ~140MB, over the
+    # cap, after minutes of CPU). Estimate the packed size first
+    # (sample-ratio for the journal, raw sizes for the small state
+    # files — a safe overestimate) and refuse fast when it cannot
+    # fit. The estimate is rough, so it only refuses the
+    # clearly-doomed case; a bundle the estimate says fits is
+    # still packed and still checked against the cap below.
+    packed_estimate = 0.0
+    for p in files:
+        if p == journal_path:
+            est = _estimate_deflated_bytes(p)
+            packed_estimate += (est if est is not None
+                                else float(p.stat().st_size))
+        else:
+            packed_estimate += float(p.stat().st_size)
+    if packed_estimate > HARVEST_MAX_ZIP_BYTES:
+        raise StateBundleError(
+            f"state bundle refused before packing: journal "
+            f"{journal_path.name} is {journal_path.stat().st_size} "
+            f"bytes ({records} records) — packed it is estimated "
+            f"{packed_estimate:.0f} bytes, over the 45MB send cap; "
+            f"a state bundle is whole or refused, never sliced")
 
     # ---- pack: journal + state, then STATE.md, then the family
     # manifest, then the contract manifest LAST.
@@ -1848,16 +2023,16 @@ def _journal_export(ctx: CommandContext, args: list[str]) -> CommandResult:
 def _journal(ctx: CommandContext, args: list[str]) -> CommandResult:
     if ctx.journal is None:
         return CommandResult(text="no journal attached.")
-    records, bad, error = read_journal_records(ctx)
+    count, bad, last, error = journal_summary(ctx)
     lines = [fmt_section("📓", "Journal"),
              f"journal: {fmt_code(ctx.journal_path or '(unknown path)')}"]
     if error is not None:
         # A failed read is a failure, not "records: 0".
         lines.append(f"journal read failed: {error}")
     else:
-        lines.append(journal_count_line(records, bad))
-        if records:
-            lines.append(journal_last_line(records[-1]))
+        lines.append(journal_count_line(count, bad))
+        if last is not None:
+            lines.append(journal_last_line(last))
     lines.append(fmt_next_cta("/snapshot", "/health", "/status"))
     return CommandResult(text="\n".join(lines))
 

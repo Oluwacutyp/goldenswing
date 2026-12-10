@@ -35,10 +35,12 @@ from collections import deque
 _log = logging.getLogger(__name__)
 
 #: A command unanswered after this long gets an acknowledgement.
-#: Commands should answer in milliseconds; 2s is the line between
-#: "fast" and "slow enough to ack". This is the ONE timer this lane
-#: adds — it IS the ack pattern, not a guard.
-ACK_AFTER_S = 2.0
+#: Commands should answer in milliseconds; 0.25s is the line
+#: between "fast" and "slow enough to ack" (command-latency
+#: lane: the old 2.0s made every 2–30s journal-bound command
+#: sit silent for two seconds before even the ack). This is the
+#: ONE timer this lane adds — it IS the ack pattern, not a guard.
+ACK_AFTER_S = 0.25
 
 #: Max latency records kept in memory on the runner.
 MAX_RECORDS = 500

@@ -46,7 +46,9 @@ dressed as live.
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 
 import matplotlib
 
@@ -394,3 +396,35 @@ def render_desk_card(stats: dict) -> bytes:
                 metadata={"Software": "GoldenSwing charts"})
     plt.close(fig)
     return buf.getvalue()
+
+
+#: Single-entry render cache for :func:`render_desk_card_cached`:
+#: (fingerprint, png bytes).  One entry only — the card is
+#: re-rendered whenever its inputs change, and a stale cache
+#: must never outlive the stats it was drawn from.
+_DESK_CARD_CACHE: dict = {"fingerprint": None, "png": None}
+
+
+def render_desk_card_cached(stats: dict) -> bytes:
+    """Render the desk card, reusing the last render while its
+    inputs are unchanged (command-latency lane).
+
+    The matplotlib render costs ~0.5s however fast the journal
+    reads are — the fixed floor under /desk's real reply once
+    the journal scans are gone.  The cache keys on a fingerprint
+    of the WHOLE stats dict (day stats, monthly progress,
+    vitals, ticker), so a changed price, balance or trade
+    re-renders; a repeat call with unchanged inputs (flat
+    market, closed market, same-tick repeat) reuses the bytes.
+    Never stale by construction: any input change is a
+    different fingerprint."""
+    fingerprint = hashlib.sha256(
+        json.dumps(stats, sort_keys=True, default=str).encode(
+            "utf-8")).hexdigest()
+    if _DESK_CARD_CACHE["fingerprint"] == fingerprint \
+            and _DESK_CARD_CACHE["png"] is not None:
+        return _DESK_CARD_CACHE["png"]
+    png = render_desk_card(stats)
+    _DESK_CARD_CACHE["fingerprint"] = fingerprint
+    _DESK_CARD_CACHE["png"] = png
+    return png

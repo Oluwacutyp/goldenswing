@@ -21,12 +21,48 @@ is JSONL: one object per line, append-only, human-readable.
 from __future__ import annotations
 
 import json
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _to_float(value, default=0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _join_open_close(o: dict, r: dict) -> dict:
+    """One closed trade joined to its open record — the shape
+    :func:`goldenswing.execution.reporting.iter_paper_trades`
+    has always returned.  Lives here (not in reporting) so the
+    journal's incremental index can join without importing
+    reporting — reporting imports this module, so the reverse
+    import would be a cycle.  Reporting re-exports it."""
+    return {
+        "alert_id": r["alert_id"],
+        "ticket": r.get("ticket") or o.get("ticket"),
+        "playbook": o.get("playbook", "?"),
+        "direction": int(o.get("direction") or 0),
+        "score": _to_float(o.get("score")),
+        "entry": _to_float(o.get("entry")),
+        "stop": _to_float(o.get("stop")),
+        "volume": _to_float(o.get("volume")),
+        "risk_money": _to_float(o.get("risk_money")),
+        "exit": _to_float(r.get("exit")),
+        "reason": r.get("reason", "?"),
+        "pnl_money": _to_float(r.get("pnl_money")),
+        "r_net": _to_float(r.get("r_net")),
+        "hold_bars": int(r.get("hold_bars") or 0),
+        "opened_ts": o.get("ts"),
+        "closed_ts": r.get("ts"),
+    }
 
 
 class TradeJournal:
@@ -45,6 +81,36 @@ class TradeJournal:
         #: set by every records()/records_with_health() call so
         #: surfaces can report damage instead of hiding it.
         self.last_read_bad_lines = 0
+        # ------------------------------------------- incremental index
+        # (command-latency lane): the journal is append-only, so
+        # every reporting read re-parsing the WHOLE file per
+        # command made /status take ~30s on the live ~2GB journal.
+        # The index parses each line ONCE, ever, and keeps the
+        # folded state every consumer needs: record count, bad
+        # lines, last record, the trade book (opens + joined
+        # closes), the last open, the latest evaluation per
+        # playbook.  Consumers read the index; the full-scan
+        # helpers stay as the fallback while it builds and for
+        # journals that do not offer it.
+        self._index_lock = threading.Lock()
+        self._index_building = False
+        self._index_ready = False
+        self._index_offset = 0
+        self._index_dev = None
+        self._index_ino = None
+        self._index_record_count = 0
+        self._index_bad_lines = 0
+        self._index_last_record: dict | None = None
+        self._index_opens: dict[str, dict] = {}
+        self._index_closed_ids: set[str] = set()
+        self._index_closed: list[dict] = []
+        self._index_last_open: dict | None = None
+        self._index_latest_eval: dict[str, dict] = {}
+        #: Subscribers fed each newly parsed record, inline
+        #: (never materialized as a list): the lifecycle fold.
+        #: A subscriber offers ``index_record(rec)`` and
+        #: ``index_reset()``.
+        self._index_subscribers: list = []
 
     def set_provenance(self, provenance: dict | None = None,
                        **fields) -> None:
@@ -200,6 +266,283 @@ class TradeJournal:
     def records(self) -> list[dict]:
         records, _bad = self.records_with_health()
         return records
+
+    # ------------------------------------------- incremental index
+    @property
+    def index_ready(self) -> bool:
+        """True once the first full build completed: the folded
+        state below is complete and consumers may use it."""
+        return self._index_ready
+
+    def subscribe_index(self, subscriber) -> None:
+        """Feed each newly parsed record to ``subscriber`` (the
+        lifecycle fold): ``index_record(rec)`` per record,
+        ``index_reset()`` when the file is rebuilt.  Subscribing
+        after the index is ready does NOT replay history — the
+        runner subscribes before the first build."""
+        if subscriber not in self._index_subscribers:
+            self._index_subscribers.append(subscriber)
+
+    def _index_reset_locked(self) -> None:
+        """Clear all folded state (file replaced / truncated /
+        rotated).  Caller holds ``_index_lock``.  Subscribers
+        are reset too — their folds rebuild from the new file."""
+        self._index_ready = False
+        self._index_offset = 0
+        self._index_dev = None
+        self._index_ino = None
+        self._index_record_count = 0
+        self._index_bad_lines = 0
+        self._index_last_record = None
+        self._index_opens = {}
+        self._index_closed_ids = set()
+        self._index_closed = []
+        self._index_last_open = None
+        self._index_latest_eval = {}
+        for sub in list(self._index_subscribers):
+            fn = getattr(sub, "index_reset", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001, S110 - a
+                    # subscriber failure must not break the index
+                    pass
+
+    def _index_apply(self, rec: dict, into: dict) -> None:
+        """Fold one parsed record into scratch state ``into``
+        (keys: record_count, bad_lines, last_record, opens,
+        closed_ids, closed, last_open, latest_eval) AND offer
+        it to the subscribers, inline — never materialized as
+        a list, so a 2GB first build holds no record list in
+        memory.  The trade-book fold is the SAME fold the
+        reporting helpers have always done — an open always
+        precedes its close in the append-only journal, so a
+        close joins against opens seen so far.  If the merge
+        later aborts (the file rotated mid-parse) the reset
+        clears the subscribers too, so a fed-then-aborted
+        record never survives."""
+        into["record_count"] += 1
+        into["last_record"] = rec
+        rtype = rec.get("type")
+        if rtype == "open":
+            aid = rec.get("alert_id")
+            if aid is not None:
+                into["opens"][str(aid)] = rec
+            # The last open by timestamp (the paper /status
+            # "last signal" is max-ts, not last-in-file — the
+            # two agree on append-ordered journals, and max-ts
+            # stays right when they do not).
+            cur = into["last_open"]
+            if cur is None or (rec.get("ts") or "") > (
+                    cur.get("ts") or ""):
+                into["last_open"] = rec
+        elif rtype == "close":
+            aid = rec.get("alert_id")
+            if aid is not None and str(aid) in into["opens"]:
+                into["closed_ids"].add(str(aid))
+                into["closed"].append(
+                    _join_open_close(into["opens"][str(aid)], rec))
+        elif rtype == "evaluation" and rec.get("kind") in (
+                None, "playbook_eval"):
+            name = rec.get("playbook")
+            if name:
+                into["latest_eval"][str(name)] = rec
+        for sub in list(self._index_subscribers):
+            fn = getattr(sub, "index_record", None)
+            if callable(fn):
+                try:
+                    fn(rec)
+                except Exception:  # noqa: BLE001, S110 - a
+                    # subscriber failure must not break the index
+                    pass
+
+    def _index_parse_range(self, start: int, end: int,
+                           into: dict) -> int:
+        """Parse journal bytes from ``start`` to EOF into scratch
+        state ``into`` (keys: record_count, bad_lines,
+        last_record, opens, closed_ids, closed, last_open,
+        latest_eval).  Returns the offset actually consumed: a
+        torn final line (an append in progress, no trailing
+        newline) is NOT consumed — it is retried on the next
+        refresh.  A newline-terminated unparseable line is
+        counted bad once and skipped, exactly as
+        ``iter_records`` counts it.  Subscribers are fed inline
+        by ``_index_apply`` as each record parses."""
+        consumed = start
+        bad = 0
+        if end <= start or not self.path.exists():
+            return consumed
+        with self.path.open("rb") as fh:
+            fh.seek(start)
+            while True:
+                raw = fh.readline()
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    break  # torn tail — retry next refresh
+                consumed += len(raw)
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    bad += 1
+                    continue
+                if not isinstance(rec, dict):
+                    bad += 1
+                    continue
+                self._index_apply(rec, into)
+        into["bad_lines"] += bad
+        return consumed
+
+    def refresh_index(self, wait_s: float = 2.0) -> bool:
+        """Bring the index up to date; True when it is ready
+        afterwards, False when another thread is building it
+        (the caller falls back to the full scan — correct,
+        today's speed, only until the build lands).
+
+        The parse runs WITHOUT holding the lock (appends from
+        the engine thread never block on it); only the merge
+        is locked, and briefly.  If another thread is already
+        building, wait up to ``wait_s`` for it — an incremental
+        refresh finishes in milliseconds; a first build does
+        not, and the caller falls back instead of waiting 30s.
+        Never raises: a failed refresh leaves the index
+        not-ready and the caller falls back.
+        """
+        try:
+            deadline = time.monotonic() + max(0.0, wait_s)
+            while True:
+                with self._index_lock:
+                    if not self._index_building:
+                        self._index_building = True
+                        break
+                if time.monotonic() >= deadline:
+                    return self._index_ready
+                time.sleep(0.01)
+            try:
+                return self._refresh_locked()
+            finally:
+                with self._index_lock:
+                    self._index_building = False
+        except Exception:  # noqa: BLE001 - index build is
+            # best-effort; callers fall back to the full scan
+            try:
+                with self._index_lock:
+                    self._index_building = False
+            except Exception:  # noqa: BLE001, S110 - the lock
+                # release must not raise
+                pass
+            return self._index_ready
+
+    def _refresh_locked(self) -> bool:
+        """One refresh, called with the build claimed (no other
+        thread is building).  Parses only new bytes; a changed
+        file identity or a shrink resets and re-parses from
+        scratch."""
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            with self._index_lock:
+                self._index_reset_locked()
+                self._index_ready = True
+            return True
+        identity = (st.st_dev, st.st_ino)
+        with self._index_lock:
+            fresh = (not self._index_ready
+                     or (self._index_dev, self._index_ino) != identity
+                     or st.st_size < self._index_offset)
+            if fresh:
+                self._index_reset_locked()
+                start = 0
+            else:
+                start = self._index_offset
+            if st.st_size <= start:
+                self._index_ready = True
+                self._index_dev, self._index_ino = identity
+                return True
+        into: dict = {
+            "record_count": 0, "bad_lines": 0,
+            "last_record": None, "opens": {},
+            "closed_ids": set(), "closed": [],
+            "last_open": None, "latest_eval": {},
+        }
+        if not fresh:
+            # Incremental: seed the scratch state with the live
+            # state (copies — the live state is untouched until
+            # the merge).
+            into["record_count"] = self._index_record_count
+            into["bad_lines"] = self._index_bad_lines
+            into["last_record"] = self._index_last_record
+            into["opens"] = dict(self._index_opens)
+            into["closed_ids"] = set(self._index_closed_ids)
+            into["closed"] = list(self._index_closed)
+            into["last_open"] = self._index_last_open
+            into["latest_eval"] = dict(self._index_latest_eval)
+        end = self.path.stat().st_size
+        consumed = self._index_parse_range(start, end, into)
+        with self._index_lock:
+            # The file may have changed under us: re-stat, and
+            # only merge when the identity still matches and the
+            # file did not shrink below what we parsed.  A tail
+            # appended during the parse is folded by the next
+            # refresh — never by a half-merged state.
+            try:
+                st2 = self.path.stat()
+            except FileNotFoundError:
+                self._index_reset_locked()
+                self._index_ready = True
+                return True
+            if ((st2.st_dev, st2.st_ino) != identity
+                    or st2.st_size < consumed):
+                self._index_reset_locked()
+                return False
+            self._index_record_count = into["record_count"]
+            self._index_bad_lines = into["bad_lines"]
+            self._index_last_record = into["last_record"]
+            self._index_opens = into["opens"]
+            self._index_closed_ids = into["closed_ids"]
+            self._index_closed = into["closed"]
+            self._index_last_open = into["last_open"]
+            self._index_latest_eval = into["latest_eval"]
+            self._index_offset = consumed
+            self._index_dev, self._index_ino = identity
+            self.last_read_bad_lines = into["bad_lines"]
+            self._index_ready = True
+        return True
+
+    # -- index readers (call refresh_index() first) --
+    def index_record_count(self) -> int:
+        return self._index_record_count
+
+    def index_bad_lines(self) -> int:
+        return self._index_bad_lines
+
+    def index_last_record(self) -> dict | None:
+        return self._index_last_record
+
+    def index_last_open(self) -> dict | None:
+        return self._index_last_open
+
+    def index_closed_trades(self) -> list[dict]:
+        """Joined closed trades, in close order (callers sort
+        by closed_ts when they need it — the full-scan helper
+        sorts, and the index returns the same list)."""
+        return list(self._index_closed)
+
+    def index_open_positions(self) -> list[dict]:
+        """Opens with no matching close, in open order."""
+        return [o for aid, o in self._index_opens.items()
+                if aid not in self._index_closed_ids]
+
+    def index_opens(self) -> dict:
+        """alert_id -> open record (every open, closed or not)."""
+        return dict(self._index_opens)
+
+    def index_latest_evaluations(self) -> dict:
+        """playbook -> newest evaluation record."""
+        return dict(self._index_latest_eval)
 
     def performance(self) -> "PerformanceBook":
         return PerformanceBook(self.records())
