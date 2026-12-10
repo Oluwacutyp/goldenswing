@@ -39,6 +39,69 @@ pub enum Msg {
         tf: Tf,
         bar: Bar,
     },
+    /// account snapshot (1 Hz)
+    Acct {
+        equity: f64,
+        balance: f64,
+        free_margin: f64,
+        spread_pts: f64,
+        point: f64,
+    },
+    Fill {
+        id: String,
+        ticket: i64,
+        price: f64,
+        lots: f64,
+        sl: f64,
+        tp: f64,
+    },
+    Reject {
+        id: String,
+        text: String,
+    },
+    Pos {
+        ticket: i64,
+        id: String,
+        dir: i8,
+        lots: f64,
+        open: f64,
+        sl: f64,
+        tp: f64,
+        profit: f64,
+    },
+    PosEnd,
+    Closed {
+        ticket: i64,
+        id: String,
+        profit: f64,
+        price: f64,
+        reason: String,
+    },
+}
+
+/// Commands the core sends to the MT5 bridge.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Out {
+    Order { id: String, buy: bool, risk_pct: f64, sl: f64, tp: f64 },
+    Close { id: String, reason: String },
+    Modify { id: String, sl: f64, tp: f64 },
+}
+
+impl Out {
+    pub fn to_line(&self) -> String {
+        match self {
+            Out::Order { id, buy, risk_pct, sl, tp } => format!(
+                "ORDER|{}|{}|{:.3}|{:.5}|{:.5}",
+                id,
+                if *buy { "BUY" } else { "SELL" },
+                risk_pct,
+                sl,
+                tp
+            ),
+            Out::Close { id, reason } => format!("CLOSE|{}|{}", id, reason),
+            Out::Modify { id, sl, tp } => format!("MODIFY|{}|{:.5}|{:.5}", id, sl, tp),
+        }
+    }
 }
 
 fn field<T: FromStr>(p: &[&str], i: usize, name: &str) -> Result<T, String> {
@@ -112,6 +175,43 @@ pub fn parse_line(line: &str) -> Result<Msg, String> {
                 bar: bar_at(&p, 2)?,
             })
         }
+        "ACCT" => Ok(Msg::Acct {
+            equity: field(&p, 1, "equity")?,
+            balance: field(&p, 2, "balance")?,
+            free_margin: field(&p, 3, "free")?,
+            spread_pts: field(&p, 4, "spread")?,
+            point: field(&p, 5, "point")?,
+        }),
+        "FILL" => Ok(Msg::Fill {
+            id: field(&p, 1, "id")?,
+            ticket: field(&p, 2, "ticket")?,
+            price: field(&p, 3, "price")?,
+            lots: field(&p, 4, "lots")?,
+            sl: field(&p, 5, "sl")?,
+            tp: field(&p, 6, "tp")?,
+        }),
+        "REJECT" => Ok(Msg::Reject {
+            id: field(&p, 1, "id")?,
+            text: p.get(2).map(|t| t.to_string()).unwrap_or_default(),
+        }),
+        "POS" => Ok(Msg::Pos {
+            ticket: field(&p, 1, "ticket")?,
+            id: field(&p, 2, "id")?,
+            dir: field(&p, 3, "dir")?,
+            lots: field(&p, 4, "lots")?,
+            open: field(&p, 5, "open")?,
+            sl: field(&p, 6, "sl")?,
+            tp: field(&p, 7, "tp")?,
+            profit: field(&p, 8, "profit")?,
+        }),
+        "POSEND" => Ok(Msg::PosEnd),
+        "CLOSED" => Ok(Msg::Closed {
+            ticket: field(&p, 1, "ticket")?,
+            id: field(&p, 2, "id")?,
+            profit: field(&p, 3, "profit")?,
+            price: field(&p, 4, "price")?,
+            reason: p.get(5).map(|t| t.to_string()).unwrap_or_default(),
+        }),
         other => Err(format!("unknown message {other:?}")),
     }
 }
@@ -160,6 +260,41 @@ mod tests {
             Msg::Clk {
                 server_time: 1_796_774_401
             }
+        );
+    }
+
+    #[test]
+    fn parses_trading_messages_and_formats_commands() {
+        match parse_line("ACCT|50.25|50.0|49.0|25|0.01").unwrap() {
+            Msg::Acct { equity, spread_pts, point, .. } => {
+                assert_eq!(equity, 50.25);
+                assert_eq!(spread_pts, 25.0);
+                assert_eq!(point, 0.01);
+            }
+            o => panic!("{o:?}"),
+        }
+        match parse_line("FILL|I12|9001|4190.5|0.02|4180.0|4210.0").unwrap() {
+            Msg::Fill { id, ticket, lots, .. } => {
+                assert_eq!((id.as_str(), ticket, lots), ("I12", 9001, 0.02));
+            }
+            o => panic!("{o:?}"),
+        }
+        match parse_line("POS|9001|I12|-1|0.02|4190.5|4200|4170|-1.5").unwrap() {
+            Msg::Pos { dir, profit, .. } => assert_eq!((dir, profit), (-1, -1.5)),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(parse_line("POSEND").unwrap(), Msg::PosEnd);
+        match parse_line("CLOSED|9001|I12|3.2|4210|tp").unwrap() {
+            Msg::Closed { reason, profit, .. } => assert_eq!((reason.as_str(), profit), ("tp", 3.2)),
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(parse_line("REJECT|I12|min lot too big").unwrap(), Msg::Reject { .. }));
+        let o = Out::Order { id: "S1".to_string(), buy: true, risk_pct: 0.5, sl: 4180.0, tp: 4210.0 };
+        assert_eq!(o.to_line(), "ORDER|S1|BUY|0.500|4180.00000|4210.00000");
+        assert_eq!(Out::Close { id: "S1".to_string(), reason: "time".to_string() }.to_line(), "CLOSE|S1|time");
+        assert_eq!(
+            Out::Modify { id: "S1".to_string(), sl: 1.0, tp: 2.0 }.to_line(),
+            "MODIFY|S1|1.00000|2.00000"
         );
     }
 

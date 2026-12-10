@@ -1,6 +1,6 @@
 [package]
 name = "gs_core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "GoldenSwing core: nine-timeframe engine, analysts, forecaster, dashboard"
 

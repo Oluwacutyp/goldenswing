@@ -8,7 +8,9 @@
 use gs_core::brain::Brain;
 use gs_core::engine::{Engine, Event, DEFAULT_CAP};
 use gs_core::http::serve_http;
-use gs_core::net::{serve, NetEvent};
+use gs_core::net::{serve, NetEvent, Outbox};
+use gs_core::risk::RiskCfg;
+use gs_core::trader::Trader;
 use gs_core::proto::Msg;
 use gs_core::tf::Tf;
 use gs_core::tickbars::TickBars;
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  gs_core serve [addr] [--http addr]\n  gs_core replay <ticks.csv> [more.csv ...] [--h1 history.csv] [--http addr] [--bars-out bars.csv]"
+        "usage:\n  gs_core serve [addr] [--http addr] [--risk pct] [--daily-loss pct] [--no-trade]\n  gs_core replay <ticks.csv> [more.csv ...] [--h1 history.csv] [--http addr] [--bars-out bars.csv]"
     );
     std::process::exit(2);
 }
@@ -34,9 +36,20 @@ fn main() {
     let mut h1: Option<String> = None;
     let mut bars_out: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
+    let mut cfg = RiskCfg::default();
+    let mut trade = true;
     let mut i = 2;
     while i < args.len() {
-        if args[i] == "--http" && i + 1 < args.len() {
+        if args[i] == "--risk" && i + 1 < args.len() {
+            cfg.risk_pct = args[i + 1].parse().unwrap_or(cfg.risk_pct);
+            i += 2;
+        } else if args[i] == "--daily-loss" && i + 1 < args.len() {
+            cfg.daily_loss_pct = args[i + 1].parse().unwrap_or(cfg.daily_loss_pct);
+            i += 2;
+        } else if args[i] == "--no-trade" {
+            trade = false;
+            i += 1;
+        } else if args[i] == "--http" && i + 1 < args.len() {
             http = Some(args[i + 1].clone());
             i += 2;
         } else if args[i] == "--h1" && i + 1 < args.len() {
@@ -54,7 +67,7 @@ fn main() {
         "serve" => {
             let addr = rest.first().cloned().unwrap_or_else(|| "127.0.0.1:9009".to_string());
             let http = http.unwrap_or_else(|| "127.0.0.1:8080".to_string());
-            run_serve(&addr, &http);
+            run_serve(&addr, &http, cfg, trade);
         }
         "replay" if !rest.is_empty() => run_replay(&rest, h1, http, bars_out),
         _ => usage(),
@@ -129,13 +142,15 @@ fn start_http(addr: &str, board: &Arc<Mutex<String>>) {
     println!("dashboard: http://{addr}/");
 }
 
-fn run_serve(addr: &str, http: &str) {
+fn run_serve(addr: &str, http: &str, cfg: RiskCfg, trade: bool) {
     let board = Arc::new(Mutex::new("{}".to_string()));
     start_http(http, &board);
     let (tx, rx) = mpsc::channel::<NetEvent>();
+    let outbox = Outbox::default();
+    let ob = outbox.clone();
     let a = addr.to_string();
     thread::spawn(move || {
-        if let Err(e) = serve(&a, tx) {
+        if let Err(e) = serve(&a, tx, ob) {
             eprintln!("server error: {e}");
             std::process::exit(1);
         }
@@ -143,20 +158,45 @@ fn run_serve(addr: &str, http: &str) {
     println!("gs_core listening on {addr} - waiting for the MT5 bridge EA...");
     let mut engine = Engine::new(DEFAULT_CAP);
     let mut brain = Brain::new();
+    let mut trader = Trader::new(cfg.clone(), Some(std::path::PathBuf::from("gs_journal")));
+    trader.enabled = trade;
+    println!(
+        "trading {} | risk {:.2}%/trade | daily loss stop {:.1}% | journal: .\\gs_journal\\ (one file per day)",
+        if trade { "ON (demo)" } else { "OFF" },
+        cfg.risk_pct,
+        cfg.daily_loss_pct
+    );
     let mut last_status = Instant::now();
     let mut last_json = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(NetEvent::Connected(p)) => println!("bridge connected: {p}"),
-            Ok(NetEvent::Disconnected(p)) => println!("bridge disconnected: {p}"),
+            Ok(NetEvent::Disconnected(p)) => {
+                println!("bridge disconnected: {p}");
+                trader.on_disconnect();
+            }
             Ok(NetEvent::Bad { line, err }) => eprintln!("bad line ({err}): {line}"),
             Ok(NetEvent::Msg(m)) => {
                 let hist_end = matches!(m, Msg::HistEnd);
+                let m2 = m.clone();
                 let evs = engine.apply(m);
                 for ev in &evs {
                     print_event(ev);
                 }
                 brain.on_events(&engine, &evs);
+                trader.on_msg(&m2, &engine);
+                trader.on_events(&engine, &brain, &evs);
+                for o in trader.take_out() {
+                    let line = o.to_line();
+                    if outbox.send(&line) {
+                        println!("-> {line}");
+                    } else {
+                        eprintln!("could not send (bridge down): {line}");
+                        if let gs_core::proto::Out::Order { id, .. } = &o {
+                            trader.cancel_pending(id);
+                        }
+                    }
+                }
                 if hist_end {
                     brain.refresh_all(&engine);
                     print_status(&engine);
@@ -167,7 +207,10 @@ fn run_serve(addr: &str, http: &str) {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if last_json.elapsed() >= Duration::from_millis(500) {
-            publish(&board, brain.json(&engine));
+            let mut j = brain.json(&engine);
+            j.pop();
+            j.push_str(&format!(",\"trader\":{}}}", trader.json()));
+            publish(&board, j);
             last_json = Instant::now();
         }
         if last_status.elapsed() >= Duration::from_secs(300) {
@@ -322,14 +365,17 @@ fn run_replay(paths: &[String], h1: Option<String>, http: Option<String>, bars_o
         println!("read {path}: {file_n} ticks used, {file_bad} unreadable lines");
         if file_n == 0 {
             eprintln!(
-                "WARNING: {path} yielded 0 usable ticks — check the CSV format                  (expected `symbol,time,bid,...` or `time,bid,...`);                  {file_bad} unreadable lines"
+                "WARNING: {path} yielded 0 usable ticks — check the CSV format \
+                 (expected `symbol,time,bid,...` or `time,bid,...`); \
+                 {file_bad} unreadable lines"
             );
         }
     }
     println!("{n} ticks used, {bad} unreadable lines");
     if n == 0 {
         eprintln!(
-            "WARNING: replay ingested 0 ticks in total — no bars were built;              the engine state below is empty"
+            "WARNING: replay ingested 0 ticks in total — no bars were built; \
+             the engine state below is empty"
         );
     }
     if let Some(out) = &bars_out {

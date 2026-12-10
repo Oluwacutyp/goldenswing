@@ -90,6 +90,18 @@ function render(b){
     draw(p.cv,t);
   }
   let h="";
+  if(b.trader){
+    const t=b.trader;
+    h+='<div class="panel"><h3>Desks <span class="mut">'+(t.enabled?'trading on demo':'trading OFF')+'</span></h3><table class="small">'+
+       '<tr><td>Equity / today</td><td>'+(t.have_account?f2(t.equity)+' / '+(t.day_pnl_pct>=0?'+':'')+f2(t.day_pnl_pct)+'%':'no account data')+(t.halted?' <b class="dn">HALTED</b>':'')+'</td></tr>'+
+       '<tr><td>Risk per trade</td><td>'+t.risk_pct+'%</td></tr>';
+    for(const d of t.desks){
+      const p=d.position;
+      h+='<tr><td><b>'+d.desk+'</b> '+(p?('<span class="'+(p.dir>0?'up':'dn')+'">'+(p.dir>0?'LONG':'SHORT')+'</span> @'+f2(p.entry)+' P/L '+f2(p.profit):'<span class="mut">flat</span>')+'</td><td>'+d.n+' trades, '+(d.n?Math.round(100*d.wins/d.n)+'%':'-')+', '+(d.sum_r>=0?'+':'')+f2(d.sum_r)+'R</td></tr>';
+      if(d.note) h+='<tr><td colspan="2" class="mut" style="font-size:11px">'+d.note+'</td></tr>';
+    }
+    h+='</table></div>';
+  }
   for(const f of b.forecast){
     const px=f.price;
     h+='<div class="panel"><h3>'+f.hz+'h forecast <span class="mut">from '+f2(px)+' · ATR '+f2(f.atr)+'</span></h3><table class="small">'+

@@ -125,6 +125,17 @@ impl Engine {
                 Vec::new()
             }
             Msg::Official { tf, bar } => self.check_official(tf, bar),
+            // Trader messages, not engine messages: account snapshots,
+            // fills, rejects and position reports are consumed by the
+            // trader (trader.rs), never by the candle engine. Ignored
+            // here explicitly — no wildcard, so a new market-data
+            // variant added later still fails to compile until handled.
+            Msg::Acct { .. }
+            | Msg::Fill { .. }
+            | Msg::Reject { .. }
+            | Msg::Pos { .. }
+            | Msg::PosEnd
+            | Msg::Closed { .. } => Vec::new(),
         }
     }
 
