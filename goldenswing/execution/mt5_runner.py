@@ -219,6 +219,10 @@ from .friction_gate import (
     FRICTION_REASON_CODE as _FRICTION_CODE,
     assess_entry_friction as _assess_friction)
 from .signal_log import log_signal
+from .command_latency import (ACK_AFTER_S, CommandLatency,
+                             ack_text, record_latency,
+                             render_latency_lines,
+                             render_latency_oneliner, state_line)
 from .mt5_commands import (mt5_back_keyboard, mt5_confirm_keyboard,
                            mt5_control_keyboard, mt5_nav_keyboard,
                            mt5_router, parse_mt5_callback)
@@ -2062,6 +2066,15 @@ class MT5Runner:
         self._tg_poll_window_polls = 0   # polls since last summary line
         self._tg_poll_window_updates = 0
         self._tg_poll_summary_every = 120
+        # Command latency + ack (audit P6): the command path was
+        # unmeasured — nothing timed receive → reply, and no slow
+        # command ever acknowledged the operator. The recorder
+        # keeps this run's per-command latencies (the journal
+        # keeps the permanent record); the ack threshold is the
+        # one timer this lane adds — a command unanswered after
+        # it gets an ack, then its result when the work finishes.
+        self._command_latency = CommandLatency()
+        self._command_ack_after_s = ACK_AFTER_S
         # Dry-poll alarm (lane-gs-race-selfheal): a second getUpdates
         # consumer steals the updates, so this engine polls ok:true
         # with NOTHING for hours while the owner taps — no failure is
@@ -26841,6 +26854,136 @@ class MT5Runner:
         rest = " ".join(parts[1:])
         return name + (" " + rest if rest else "")
 
+    def command_latency_line(self) -> str:
+        """The /status Command latency section, from live numbers.
+
+        Per-command receive → reply latency this run, plus the
+        registered commands with no measurement yet (the gap,
+        named). Never raises: a broken render just means the
+        section is skipped by the caller.
+        """
+        recorder = getattr(self, "_command_latency", None)
+        if recorder is None:
+            return "  no commands measured yet this run"
+        try:
+            router = self._get_command_router()
+            names = list(getattr(router, "registry", {}).keys())
+        except Exception:  # noqa: BLE001 - render never breaks status
+            names = []
+        return "\n".join(render_latency_lines(
+            recorder.summary(), recorder.unmeasured(names)))
+
+    def command_latency_oneliner(self) -> str:
+        """One compact latency line for the /status hub Engine
+        section. Never raises."""
+        recorder = getattr(self, "_command_latency", None)
+        if recorder is None:
+            return "commands: none measured yet this run"
+        try:
+            router = self._get_command_router()
+            names = list(getattr(router, "registry", {}).keys())
+        except Exception:  # noqa: BLE001 - render never breaks status
+            names = []
+        return render_latency_oneliner(
+            recorder.summary(), recorder.unmeasured(names))
+
+    def _dispatch_command_with_ack(self, upd: dict, ctx,
+                                   router) -> None:
+        """Dispatch one message command with latency + ack.
+
+        Audit P6: the command path was unmeasured, and a slow job
+        kept the operator waiting in silence. Dispatch runs on a
+        worker thread; the waiter joins the ack threshold (2.0s)
+        and, if the handler is still running, sends a fixed-form
+        ack naming the command and the current state — never
+        claiming completion — then joins to completion and sends
+        the result. A job runs until it finishes: no abandonment,
+        the same blocking shape as the old synchronous dispatch.
+        The result is only ever sent after the handler returns.
+        Never raises (the poller never raises).
+        """
+        command = self._resolve_command_line(upd, router)
+        if command is None:
+            # Not a command: dispatch has no side effects here
+            # (the owner check runs only for commands), so keep
+            # the old direct path exactly.
+            try:
+                router.dispatch(upd, ctx)
+            except Exception as exc:  # noqa: BLE001 - poller never breaks
+                try:
+                    self.journal.log_note(
+                        f"mt5: command dispatch failed: {exc}")
+                except Exception:  # noqa: BLE001 - reporting never breaks
+                    _log.debug("command dispatch failure note failed",
+                               exc_info=True)
+            return
+        holder: dict = {}
+
+        def _run():
+            try:
+                holder["result"] = router.dispatch(upd, ctx)[0]
+            except Exception as exc:  # noqa: BLE001 - captured below
+                holder["error"] = exc
+
+        t0 = time.monotonic()
+        worker = threading.Thread(target=_run, daemon=True,
+                                  name="goldenswing-command")
+        worker.start()
+        ack_after = getattr(self, "_command_ack_after_s", ACK_AFTER_S)
+        worker.join(timeout=ack_after)
+        acked = False
+        if worker.is_alive():
+            # Slow job: acknowledge now, result later. The ack is
+            # fixed-form (the handler never writes ack text), so it
+            # cannot claim the work is done.
+            try:
+                msg = upd.get("message") or {}
+                chat_id = (msg.get("chat") or {}).get("id")
+                state = state_line(
+                    feed_status=getattr(ctx, "feed_status", None),
+                    last_price=getattr(ctx, "last_price", None),
+                    last_bar_time=getattr(ctx, "last_bar_time", None),
+                    n_positions=len(
+                        getattr(ctx, "live_positions", []) or []),
+                    n_pending=len(
+                        getattr(ctx, "pending_orders", []) or []))
+                text = ack_text(command, state)
+                if chat_id is not None:
+                    self._tg_api("sendMessage", {
+                        "chat_id": chat_id, "text": text})
+                    acked = True
+            except Exception as exc:  # noqa: BLE001 - ack never breaks
+                try:
+                    self.journal.log_note(
+                        f"mt5: command ack failed: {exc}")
+                except Exception:  # noqa: BLE001 - reporting never breaks
+                    _log.debug("command ack failure note failed",
+                               exc_info=True)
+        worker.join()
+        latency = time.monotonic() - t0
+        recorder = getattr(self, "_command_latency", None)
+        if "error" in holder:
+            record_latency(self.journal, recorder, command,
+                           latency, "error")
+            try:
+                self.journal.log_note(
+                    f"mt5: command dispatch failed: {holder['error']}")
+            except Exception:  # noqa: BLE001 - reporting never breaks
+                _log.debug("command dispatch failure note failed",
+                           exc_info=True)
+            return
+        result = holder.get("result")
+        if result is None:
+            # A command from a non-owner chat: dispatch returns
+            # (None, None) — gated out. (A known command from the
+            # owner always returns a result, even on failure.)
+            record_latency(self.journal, recorder, command,
+                           latency, "denied")
+            return
+        record_latency(self.journal, recorder, command, latency,
+                       "acked_then_answered" if acked else "answered")
+        self._reply_command(result, command=command)
+
     def _poll_telegram_commands(self, stats: dict | None = None) -> None:
         """Poll getUpdates and answer owner commands (MT5 registry).
 
@@ -26993,15 +27136,11 @@ class MT5Runner:
                 self._handle_callback_query(upd, stats)
                 continue
             try:
-                result, _chat_id = router.dispatch(upd, ctx)
+                self._dispatch_command_with_ack(upd, ctx, router)
             except Exception as exc:
                 self.journal.log_note(
                     f"mt5: command dispatch failed: {exc}")
                 continue
-            if result is not None:
-                self._reply_command(
-                    result,
-                    command=self._resolve_command_line(upd, router))
         # No trailing getUpdates "confirm" here either (see the drain
         # branch above): the offset is client-side state, and the
         # extra call only ever fetched-and-discarded the next batch.

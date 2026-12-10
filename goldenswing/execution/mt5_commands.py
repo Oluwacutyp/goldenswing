@@ -590,6 +590,16 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
                          "continues")
         else:
             lines.append("🟢 engine: **RUNNING**")
+        # Command latency (audit P6): one compact line on the hub
+        # — the measurement is operator-visible on the default
+        # view, one tap on Engine shows it; the full per-command
+        # table lives in `/status details`. Guarded — old runners
+        # lack it.
+        if ctrl is not None:
+            latency_line = getattr(
+                ctrl, "command_latency_oneliner", None)
+            if callable(latency_line):
+                lines.append(latency_line())
         lines.append("")
         # One streaming journal pass for the whole trade section:
         # today's closed trades + open positions. The old code loaded
@@ -828,6 +838,15 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
         if callable(judgment_authority):
             lines.append(fmt_section("⚖️", "Judgment Authority"))
             lines.append(judgment_authority())
+            lines.append("")
+    # Command latency (audit P6): per-command receive → reply
+    # latency this run + the registered commands with no
+    # measurement yet. Guarded — old runners lack it.
+    if ctrl is not None:
+        command_latency = getattr(ctrl, "command_latency_line", None)
+        if callable(command_latency):
+            lines.append(fmt_section("⏱️", "Command latency"))
+            lines.append(command_latency())
             lines.append("")
     if cfg is not None:
         lines.append(fmt_section("🔧", "Config"))
