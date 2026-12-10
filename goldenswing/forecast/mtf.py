@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
-from .structure import structure_member
+from .structure import chop_member, structure_member
 from .walkforward import make_models
 
 BUNDLE_VERSION = "forecast-bundle-v2"
@@ -270,6 +270,14 @@ def _forward_oof_probs(Xv, y_up, y_dn, horizon: int, rows,
         if member is not None:
             oof[dname]["structure"] = np.asarray(
                 member.predict_proba(Xv[pred_rows]), dtype=float)[:, 1]
+        # The chop read is the same shape: a fixed read of the
+        # frame's own columns, so its OOF probs are the read
+        # itself, and the Platt calibrator is fitted on the
+        # blend that includes it.
+        chop = chop_member(dname, feature_names)
+        if chop is not None:
+            oof[dname]["chop"] = np.asarray(
+                chop.predict_proba(Xv[pred_rows]), dtype=float)[:, 1]
     return pred_rows, oof
 
 
@@ -298,6 +306,12 @@ def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows,
         member = structure_member(dname, feature_names)
         if member is not None:
             models[dname]["structure"] = member
+        # The chop read is the same shape: a fixed read of the
+        # frame's own columns, joining as an equal-weight
+        # member.  No weight is fitted.
+        chop = chop_member(dname, feature_names)
+        if chop is not None:
+            models[dname]["chop"] = chop
         base_rates[dname] = float(yy.mean())
     # Probability calibration (audit P5 fix): one Platt
     # calibrator per direction, fitted on FORWARD out-of-fold

@@ -100,6 +100,66 @@ def structure_member(direction: str, feature_names):
     return StructureScore(direction, idx)
 
 
+#: Columns the chop member reads: the short (5-day) and long
+#: (20-day) swing-range positions.  The chop read is the
+#: DIFFERENCE between them — price near the top of its short
+#: range while low in its long range is a bounce to a lower
+#: high inside the big post-fall range, and it rolls over down.
+#: No new features are needed: both columns already exist in
+#: the structure block.
+CHOP_COLS = ("swing_range_pos_120", "swing_range_pos_480")
+
+
+class ChopScore:
+    """The chop/bottoming member: a fixed read of multi-scale
+    range disagreement, not a learned model.
+
+    ``fit`` is a no-op — the read cannot memorize train (and
+    in train it is ~0.5, so no train-learned model could use
+    it).  ``predict_proba`` maps the disagreement
+    ``c = pos_120 − pos_480`` (in [−1, 1]) to ``(c + 1) / 2``:
+    high disagreement scores high for ``dn`` and low for
+    ``up``.  A row with no read scores 0.5 — neutral, never a
+    confident claim."""
+
+    def __init__(self, direction: str, indices):
+        if direction not in ("up", "dn"):
+            raise ValueError(f"unknown direction {direction!r}")
+        self.direction = direction
+        self.indices = list(indices)
+
+    def fit(self, X, y):  # fixed read, no fitting
+        return self
+
+    def predict_proba(self, X):
+        arr = np.asarray(X, dtype=float)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        short = arr[:, self.indices[0]]
+        long_ = arr[:, self.indices[1]]
+        with np.errstate(invalid="ignore"):
+            disag = short - long_
+        prob = np.clip((disag + 1.0) / 2.0, 0.0, 1.0)
+        prob = np.where(np.isfinite(disag), prob, 0.5)
+        if self.direction == "dn":
+            p1 = prob
+        else:
+            p1 = 1.0 - prob
+        return np.column_stack([1.0 - p1, p1])
+
+
+def chop_member(direction: str, feature_names):
+    """Build the chop member for a direction from the frame's
+    feature names, or None when the frame predates the
+    swing-range columns (an older frame: no chop member)."""
+    if not feature_names:
+        return None
+    if not all(n in feature_names for n in CHOP_COLS):
+        return None
+    idx = [feature_names.index(n) for n in CHOP_COLS]
+    return ChopScore(direction, idx)
+
+
 def build_structure_features(h1: pd.DataFrame, *, as_of=None
                              ) -> pd.DataFrame:
     """Trailing-only swing-range structure features from the H1
