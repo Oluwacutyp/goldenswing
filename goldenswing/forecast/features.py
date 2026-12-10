@@ -89,10 +89,21 @@ def _nearest_dist_atr(state: MarketState, direction: int, which: str,
 
 
 def build_feature_frame(states: list[MarketState],
-                        opinions: pd.DataFrame | None = None
+                        opinions: pd.DataFrame | None = None,
+                        *, as_of=None
                         ) -> pd.DataFrame:
     """One feature row per state.  Row ``t`` aligns with bar ``t``
-    (``states[t].index == t`` — the reader's contract)."""
+    (``states[t].index == t`` — the reader's contract).
+
+    ``as_of`` is the decision instant; when given, any state
+    dated after it is refused with ValueError (audit P5
+    look-ahead guard) — a feature row built from a later state
+    must not score as if it were the decision instant.
+    """
+    if as_of is not None:
+        from .lookahead import states_cutoff
+
+        states_cutoff(states, as_of)
     if opinions is None:
         opinions = detector_opinions(states)
     rows: list[dict] = []

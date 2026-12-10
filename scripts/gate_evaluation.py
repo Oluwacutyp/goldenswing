@@ -1,0 +1,292 @@
+"""Gate evaluation (audit P5 demo): prove the forecast against the
+predeclared gates on real data, then print the honest verdict.
+
+Runs over real Dukascopy M1 (Apr–Oct 2026) aggregated to closed
+H1/M5/M15/H4/D1, with real tick spreads (2026-10-14) for the
+friction gate. Nothing here builds a new forecaster: the models
+are the forecast module's own (``mtf._fit_on_rows``) fitted on
+TRAIN rows only, and the gates are the predeclared
+``p5-gates-v1`` contract in ``goldenswing/forecast/governance.py``.
+
+What it measures:
+- out_of_sample: chronological 80/20 split with a 24-bar horizon
+  purge; AUC up and down on the holdout (horizon 24).
+- calibration: 10-bin ECE of the holdout up-probabilities.
+- friction: signals the holdout model fires (max(p_up, p_dn)
+  >= 0.60) that fall inside the tick-spread coverage; the live
+  friction limit (spread / stop > 0.10 refuses) applied with
+  stop = 1.0x ATR; the surviving set's hit rate.
+- stability: the holdout split into 3 chronological chunks;
+  each chunk must clear AUC 0.55 (the weaker direction governs).
+
+The verdict is PASS/FAIL/UNMEASURED per gate. A failing gate
+blocks live use and the verdict names the blocker — the forecast
+is then FIXED until it passes, never parked in shadow. There is
+no shadow state in this system.
+
+Usage:
+    python scripts/gate_evaluation.py [--m1-dir DIR]
+        [--tick-file FILE ...] [--out PATH]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.metrics import roc_auc_score
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from goldenswing.backtest.mtf12 import resample_bars
+from goldenswing.forecast import governance
+from goldenswing.forecast import mtf as mtf_mod
+from goldenswing.forecast.governance import (
+    chronological_split,
+    evaluate_gates,
+    validate_split,
+)
+from goldenswing.forecast.labels import build_labels_for_horizon
+from goldenswing.forecast.mtf import build_mtf_frame
+
+# The repo's own real-M1 loader (Dukascopy bid M1, epoch-ms CSVs).
+from goldenswing.intelligence.data import _load_m1
+
+HORIZON = 24
+SIGNAL_THRESHOLD = 0.60
+M1_DIR_DEFAULT = Path(
+    "/home/hatch/workspace/gs-vertical-slice-verify/data")
+TICK_DEFAULT = Path(
+    "/home/hatch/workspace/user/files/"
+    "mt5-ticks-1d-20261015-022453_2_99zb.csv")
+OUT_DEFAULT = Path(
+    "/home/hatch/workspace/gs-audit-p5-verify/prove/gate_verdict.json")
+
+
+def _aggregate(m1: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Closed bars only, stamped at bar close; the final partial
+    bucket is dropped by the resampler (never selected)."""
+    frames = {}
+    for tf in ("M5", "M15", "H1", "H4", "D1"):
+        frames[tf] = resample_bars(m1, tf)
+    return frames
+
+
+def _ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10
+         ) -> float | None:
+    """Expected calibration error: 10 equal-width bins, weighted
+    |mean prob - hit rate|."""
+    if len(probs) == 0:
+        return None
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    total = 0.0
+    for b in range(n_bins):
+        lo, hi = edges[b], edges[b + 1]
+        mask = (probs >= lo) & (probs < hi if b < n_bins - 1
+                                else probs <= hi)
+        if mask.sum() == 0:
+            continue
+        total += abs(probs[mask].mean() - labels[mask].mean()) \
+            * mask.mean()
+    return float(total)
+
+
+def _auc(y: np.ndarray, p: np.ndarray) -> float | None:
+    if len(np.unique(y)) < 2:
+        return None
+    return float(roc_auc_score(y, p))
+
+
+def _load_tick_spreads(paths: list[Path]) -> pd.Series:
+    """Median spread per H1 hour, from real tick files."""
+    frames = []
+    for path in paths:
+        if not path.exists():
+            print(f"tick file missing (skipped): {path}")
+            continue
+        d = pd.read_csv(path, usecols=["time", "spread"])
+        d["time"] = pd.to_datetime(d["time"], utc=True)
+        frames.append(d)
+    if not frames:
+        return pd.Series(dtype=float)
+    ticks = pd.concat(frames)
+    ticks["hour"] = ticks["time"].dt.floor("h")
+    return ticks.groupby("hour")["spread"].median()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--m1-dir", type=Path, default=M1_DIR_DEFAULT)
+    ap.add_argument("--tick-file", type=Path, action="append",
+                    default=[TICK_DEFAULT])
+    ap.add_argument("--out", type=Path, default=OUT_DEFAULT)
+    args = ap.parse_args()
+
+    m1 = _load_m1(args.m1_dir, pd.Timestamp("2026-04-01", tz="UTC"),
+                  pd.Timestamp("2026-10-19T13:59:00Z"))
+    print(f"M1 bars: {len(m1)} ({m1.index.min()} .. {m1.index.max()})")
+    frames = _aggregate(m1)
+    for tf, df in frames.items():
+        print(f"  {tf}: {len(df)} closed bars "
+              f"({df.index.min()} .. {df.index.max()})")
+
+    as_of = frames["H1"].index.max()
+    print(f"decision instant (as_of): {as_of}")
+
+    # Closed bars only at as_of: a coarser bar whose close stamp is
+    # after the decision instant has not closed yet — it is not
+    # input, it is future data. Drop it here; the guard below is
+    # what refuses a frame that still carries one.
+    frames = {tf: df[df.index <= as_of] for tf, df in frames.items()}
+    for tf, df in frames.items():
+        print(f"  {tf} closed at as_of: {len(df)} bars "
+              f"(last {df.index.max()})")
+
+    # ---- look-ahead guard, exercised on real data
+    leaked = dict(frames)
+    extra = frames["H1"].iloc[[-1]].copy()
+    extra.index = extra.index + pd.Timedelta(hours=5)
+    leaked["H1"] = pd.concat([frames["H1"], extra])
+    try:
+        build_mtf_frame(leaked, as_of=as_of)
+        print("LOOK-AHEAD GUARD: FAILED — a frame with a future "
+              "bar was accepted")
+        guard_ok = False
+    except ValueError as exc:
+        print(f"LOOK-AHEAD GUARD: refused a frame with a bar after "
+              f"as_of ({exc})")
+        guard_ok = True
+
+    X = build_mtf_frame(frames, as_of=as_of)
+    print(f"MTF frame: {len(X)} usable rows "
+          f"({X.index.min()} .. {X.index.max()})")
+
+    h1 = frames["H1"].sort_index()
+    atr = mtf_mod._atr(h1)
+    labels = build_labels_for_horizon(h1, atr.to_numpy(dtype=float),
+                                      HORIZON)
+    y_up = labels["y_up"].reindex(X.index)
+    y_dn = labels["y_dn"].reindex(X.index)
+    known = y_up.notna().to_numpy() & y_dn.notna().to_numpy()
+    print(f"labelled rows: {int(known.sum())} of {len(X)}")
+
+    # ---- chronological split with horizon purge
+    train_idx, hold_idx = chronological_split(
+        len(X), holdout_frac=0.20, horizon=HORIZON)
+    validate_split(train_idx, hold_idx, horizon=HORIZON)
+    train_mask = np.zeros(len(X), dtype=bool)
+    train_mask[train_idx] = True
+    train_mask &= known
+    hold_mask = np.zeros(len(X), dtype=bool)
+    hold_mask[hold_idx] = True
+    hold_mask &= known
+    print(f"train rows: {int(train_mask.sum())}, "
+          f"holdout rows: {int(hold_mask.sum())}")
+
+    Xv = X.to_numpy(dtype=float)
+    fitted = mtf_mod._fit_on_rows(Xv, y_up, y_dn, HORIZON, train_mask)
+
+    def _probs(dname: str, mask: np.ndarray) -> np.ndarray:
+        ps = [np.asarray(m.predict_proba(Xv[mask]), dtype=float)[:, 1]
+              for m in fitted["models"][dname].values()]
+        return np.mean(ps, axis=0)
+
+    p_up = _probs("up", hold_mask)
+    p_dn = _probs("dn", hold_mask)
+    y_up_h = y_up.to_numpy(dtype=float)[hold_mask]
+    y_dn_h = y_dn.to_numpy(dtype=float)[hold_mask]
+
+    oos = {"n_holdout": int(hold_mask.sum()),
+           "auc_up": _auc(y_up_h, p_up),
+           "auc_dn": _auc(y_dn_h, p_dn),
+           "horizon": HORIZON}
+    calibration = {"n": int(hold_mask.sum()),
+                   "ece": _ece(p_up, y_up_h)}
+
+    # ---- stability: 3 chronological chunks of the holdout
+    hold_pos = np.flatnonzero(hold_mask)
+    chunks = np.array_split(hold_pos, 3)
+    stability_chunks = []
+    for chunk in chunks:
+        cu = _auc(y_up.to_numpy(dtype=float)[chunk],
+                  _probs("up", np.isin(np.arange(len(X)), chunk)))
+        cd = _auc(y_dn.to_numpy(dtype=float)[chunk],
+                  _probs("dn", np.isin(np.arange(len(X)), chunk)))
+        aucs = [a for a in (cu, cd) if a is not None]
+        stability_chunks.append({
+            "n": len(chunk),
+            "auc_up": cu, "auc_dn": cd,
+            # The weaker direction governs the chunk.
+            "auc": min(aucs) if aucs else None})
+    stability = {"chunks": stability_chunks,
+                 "pooled_auc": _auc(
+                     np.concatenate([y_up_h, y_dn_h]),
+                     np.concatenate([p_up, p_dn]))}
+
+    # ---- friction: fired signals inside tick-spread coverage
+    spreads = _load_tick_spreads(args.tick_file)
+    print(f"tick-spread coverage: {len(spreads)} H1 hours "
+          f"({spreads.index.min() if len(spreads) else '-'} .. "
+          f"{spreads.index.max() if len(spreads) else '-'})")
+    atr_x = atr.reindex(X.index)
+    fired = np.maximum(p_up, p_dn) >= SIGNAL_THRESHOLD
+    n_signals = 0
+    n_refused = 0
+    hits = 0
+    for i, pos in enumerate(hold_pos):
+        if not fired[i]:
+            continue
+        hour = X.index[pos]
+        if hour not in spreads.index:
+            continue  # no real spread measured for this hour
+        spread = float(spreads.loc[hour])
+        stop = float(atr_x.iloc[pos])
+        if stop <= 0:
+            continue
+        n_signals += 1
+        if spread / stop > governance.GATES.friction_max_ratio:
+            n_refused += 1
+            continue
+        direction_up = p_up[i] >= p_dn[i]
+        hit = (y_up_h[i] == 1.0) if direction_up else (y_dn_h[i] == 1.0)
+        hits += int(hit)
+    surviving = n_signals - n_refused
+    friction = {"n_signals": n_signals, "n_refused": n_refused,
+                "hit_rate": (hits / surviving) if surviving else None}
+    print(f"friction: {n_signals} fired signals with tick coverage, "
+          f"{n_refused} refused, surviving hit rate "
+          f"{friction['hit_rate']}")
+
+    verdict = evaluate_gates(system="forecast-mtf-v1", oos=oos,
+                             calibration=calibration, friction=friction,
+                             stability=stability)
+    verdict["look_ahead_guard"] = "refused" if guard_ok else "FAILED"
+    verdict["rows"] = {"mtf_usable": len(X),
+                       "labelled": int(known.sum()),
+                       "n_train": int(train_mask.sum()),
+                       "n_holdout": int(hold_mask.sum())}
+    verdict["as_of"] = str(as_of)
+
+    print()
+    print(f"GATE SET {verdict['gate_set_version']} — "
+          f"system {verdict['system']}")
+    for name, g in verdict["gates"].items():
+        print(f"  {name}: {g['verdict']} — {g['detail']}")
+    print(f"  live_allowed: {verdict['live_allowed']} "
+          f"({verdict['status']})")
+    if verdict["blockers"]:
+        print(f"  blockers: {', '.join(verdict['blockers'])}")
+    print(f"  live use decision: "
+          f"{governance.live_use_decision(verdict)}")
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(verdict, indent=2, default=str))
+    print(f"verdict written to {args.out}")
+    return 0 if verdict["live_allowed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

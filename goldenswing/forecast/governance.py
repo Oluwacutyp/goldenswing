@@ -1,0 +1,268 @@
+"""Forecast governance (audit P5): predeclared gates, then live.
+
+The gates are written in code BEFORE any evaluation runs, so a
+pass is a fact about the forecast and not a fit to the data.
+There is no shadow state in this system: a forecast that passes
+all four gates is used LIVE on demo by judgment; a forecast that
+fails a gate is BLOCKED from live use until it is fixed — it is
+never parked in shadow, and the verdict says exactly which gate
+failed and why.
+
+Gate set ``p5-gates-v1`` (the thresholds are the audit's own):
+- out_of_sample: chronological holdout, horizon 24, AUC >= 0.55
+  in BOTH directions (up and down) with n_holdout >= 50. A
+  shuffled split is not chronological and fails validation.
+- calibration: ECE <= 0.10 with n >= 60 (the same ceiling the
+  live book's graduation gate already enforces).
+- friction: the live friction limit (spread / stop > 0.10
+  refuses the signal) applied to fired signals; the surviving
+  set must still hit at a rate > 0.50, with n >= 10.
+- stability: 3 chronological holdout chunks, each clearing
+  AUC >= 0.55 with n >= 20 — a forecast that only works in one
+  window is not stable.
+
+A gate with no measurement is UNMEASURED, and unmeasured is
+fail-closed: live use needs all four gates PASS.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+GATE_SET_VERSION = "p5-gates-v1"
+
+
+@dataclass(frozen=True)
+class GateSet:
+    """The predeclared contract. Frozen: the thresholds are
+    written once and cannot be moved after the fact — a gate
+    that moves to fit the data is not a gate."""
+    oos_min_auc: float = 0.55
+    oos_min_holdout_n: int = 50
+    oos_horizon: int = 24
+    cal_max_ece: float = 0.10
+    cal_min_n: int = 60
+    friction_max_ratio: float = 0.10
+    friction_min_n: int = 10
+    stability_chunks: int = 3
+    stability_min_auc: float = 0.55
+    stability_min_chunk_n: int = 20
+
+
+GATES = GateSet()
+
+PASS = "PASS"
+FAIL = "FAIL"
+UNMEASURED = "UNMEASURED"
+
+
+# ------------------------------------------------- chronological split
+
+def chronological_split(n: int, holdout_frac: float = 0.20,
+                        horizon: int = 24
+                        ) -> tuple[np.ndarray, np.ndarray]:
+    """Time-ordered train/holdout split with a horizon purge.
+
+    The holdout is the LAST ``holdout_frac`` of rows. Train rows
+    whose label window (``horizon`` bars forward) reaches into
+    the holdout are dropped — a label that overlaps the holdout
+    is a leak, not training data. Returns (train_idx,
+    holdout_idx) as sorted int arrays.
+    """
+    if n <= 0:
+        raise ValueError("cannot split: no rows")
+    cut = int(n * (1.0 - holdout_frac))
+    if cut <= horizon:
+        raise ValueError(
+            f"cannot split {n} rows: too few for a "
+            f"chronological holdout with horizon {horizon}")
+    train = np.arange(0, cut - horizon, dtype=int)
+    holdout = np.arange(cut, n, dtype=int)
+    return train, holdout
+
+
+def validate_split(train_idx, holdout_idx, horizon: int = 24
+                   ) -> None:
+    """Raise ValueError unless the split is chronological and
+    horizon-purged. A shuffled split fails here — it is not a
+    chronological holdout, however good its score looks."""
+    train = np.asarray(train_idx)
+    hold = np.asarray(holdout_idx)
+    if len(train) == 0 or len(hold) == 0:
+        raise ValueError("split is empty: no train or no holdout rows")
+    if len(np.intersect1d(train, hold)):
+        raise ValueError("split overlaps: a row is in both halves")
+    if not (np.diff(train) > 0).all() or not (np.diff(hold) > 0).all():
+        raise ValueError(
+            "split is not chronological: indices are not in time order")
+    if train.max() >= hold.min():
+        raise ValueError(
+            "split is not chronological: train rows run past the "
+            "holdout start")
+    if not (train + horizon < hold.min()).all():
+        raise ValueError(
+            f"split is not horizon-purged: a train row's {horizon}-bar "
+            "label window reaches the holdout")
+
+
+# ------------------------------------------------------------ gate logic
+
+def _gate(name: str, verdict: str, detail: str,
+          measured: dict | None = None) -> dict:
+    return {"verdict": verdict, "detail": detail,
+            "measured": measured or {}}
+
+
+def _oos_gate(oos) -> dict:
+    if oos is None:
+        return _gate("out_of_sample", UNMEASURED,
+                     "no out-of-sample measurement")
+    n = oos.get("n_holdout")
+    auc_up = oos.get("auc_up")
+    auc_dn = oos.get("auc_dn")
+    horizon = oos.get("horizon")
+    measured = {"n_holdout": n, "auc_up": auc_up, "auc_dn": auc_dn,
+                "horizon": horizon}
+    if horizon is not None and horizon != GATES.oos_horizon:
+        return _gate("out_of_sample", FAIL,
+                     f"measured at horizon {horizon}, "
+                     f"gate is {GATES.oos_horizon}", measured)
+    if n is None or n < GATES.oos_min_holdout_n:
+        return _gate("out_of_sample", FAIL,
+                     f"n_holdout {n} < {GATES.oos_min_holdout_n}",
+                     measured)
+    if auc_up is None or auc_dn is None:
+        return _gate("out_of_sample", FAIL,
+                     "one direction has no AUC", measured)
+    if auc_up < GATES.oos_min_auc or auc_dn < GATES.oos_min_auc:
+        return _gate(
+            "out_of_sample", FAIL,
+            f"AUC up {auc_up:.3f} / down {auc_dn:.3f} "
+            f"below {GATES.oos_min_auc}", measured)
+    return _gate("out_of_sample", PASS,
+                 f"AUC up {auc_up:.3f} / down {auc_dn:.3f} "
+                 f"on n={n}", measured)
+
+
+def _calibration_gate(calibration) -> dict:
+    if calibration is None:
+        return _gate("calibration", UNMEASURED,
+                     "no calibration measurement")
+    n = calibration.get("n")
+    ece = calibration.get("ece")
+    measured = {"n": n, "ece": ece}
+    if n is None or n < GATES.cal_min_n:
+        return _gate("calibration", FAIL,
+                     f"n {n} < {GATES.cal_min_n}", measured)
+    if ece is None:
+        return _gate("calibration", FAIL, "no ECE measured", measured)
+    if ece > GATES.cal_max_ece:
+        return _gate("calibration", FAIL,
+                     f"ECE {ece:.3f} > {GATES.cal_max_ece}", measured)
+    return _gate("calibration", PASS,
+                 f"ECE {ece:.3f} on n={n}", measured)
+
+
+def _friction_gate(friction) -> dict:
+    if friction is None:
+        return _gate("friction", UNMEASURED,
+                     "no friction measurement")
+    n = friction.get("n_signals")
+    refused = friction.get("n_refused")
+    hit_rate = friction.get("hit_rate")
+    ratio = (refused / n) if n and refused is not None else None
+    measured = {"n_signals": n, "n_refused": refused,
+                "refused_ratio": ratio, "hit_rate": hit_rate}
+    if n is None or n < GATES.friction_min_n:
+        return _gate("friction", FAIL,
+                     f"n_signals {n} < {GATES.friction_min_n}",
+                     measured)
+    if ratio is not None and ratio > GATES.friction_max_ratio:
+        return _gate("friction", FAIL,
+                     f"refused ratio {ratio:.3f} > "
+                     f"{GATES.friction_max_ratio}", measured)
+    if hit_rate is None:
+        return _gate("friction", FAIL,
+                     "no hit rate on the surviving set", measured)
+    if hit_rate <= 0.50:
+        return _gate("friction", FAIL,
+                     f"surviving-set hit rate {hit_rate:.3f} <= 0.50",
+                     measured)
+    return _gate("friction", PASS,
+                 f"refused ratio {ratio:.3f}, surviving hit rate "
+                 f"{hit_rate:.3f} on n={n}", measured)
+
+
+def _stability_gate(stability) -> dict:
+    if stability is None:
+        return _gate("stability", UNMEASURED,
+                     "no stability measurement")
+    chunks = stability.get("chunks") or []
+    measured = {"chunks": chunks,
+                "pooled_auc": stability.get("pooled_auc")}
+    if len(chunks) < GATES.stability_chunks:
+        return _gate("stability", FAIL,
+                     f"{len(chunks)} chunks < {GATES.stability_chunks}",
+                     measured)
+    for i, chunk in enumerate(chunks):
+        n = chunk.get("n")
+        auc = chunk.get("auc")
+        if n is None or n < GATES.stability_min_chunk_n:
+            return _gate("stability", FAIL,
+                         f"chunk {i}: n {n} < "
+                         f"{GATES.stability_min_chunk_n}", measured)
+        if auc is None or auc < GATES.stability_min_auc:
+            shown = "None" if auc is None else f"{auc:.3f}"
+            return _gate("stability", FAIL,
+                         f"chunk {i}: AUC {shown} < "
+                         f"{GATES.stability_min_auc}", measured)
+    return _gate("stability", PASS,
+                 f"{len(chunks)} chunks all >= "
+                 f"{GATES.stability_min_auc}", measured)
+
+
+def evaluate_gates(*, system: str, oos=None, calibration=None,
+                   friction=None, stability=None) -> dict:
+    """Evaluate the four predeclared gates and return the verdict.
+
+    ``oos``: {"n_holdout", "auc_up", "auc_dn", "horizon"}.
+    ``calibration``: {"n", "ece"}.
+    ``friction``: {"n_signals", "n_refused", "hit_rate"}.
+    ``stability``: {"chunks": [{"n", "auc"}], "pooled_auc"}.
+    Any measurement may be None (unmeasured — fail-closed).
+
+    The verdict has exactly two live states: "live" (all four
+    gates PASS) or "blocked" (anything else). There is no third
+    state — a blocked forecast is fixed until it passes, never
+    parked in shadow.
+    """
+    gates = {
+        "out_of_sample": _oos_gate(oos),
+        "calibration": _calibration_gate(calibration),
+        "friction": _friction_gate(friction),
+        "stability": _stability_gate(stability),
+    }
+    blockers = [name for name, g in gates.items()
+                if g["verdict"] != PASS]
+    live = not blockers
+    return {
+        "system": system,
+        "gate_set_version": GATE_SET_VERSION,
+        "gates": gates,
+        "live_allowed": live,
+        "status": "live" if live else "blocked",
+        "blockers": blockers,
+    }
+
+
+def live_use_decision(verdict: dict) -> str:
+    """The one decision the verdict carries: "live" or "blocked".
+
+    A passing verdict puts the forecast live on demo, used by
+    judgment. A failing verdict blocks live use until the
+    forecast is fixed. There is no shadow outcome.
+    """
+    if verdict.get("live_allowed") and verdict.get("status") == "live":
+        return "live"
+    return "blocked"

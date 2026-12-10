@@ -106,7 +106,7 @@ def _tf_features(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
     return out.replace([np.inf, -np.inf], np.nan)
 
 
-def build_mtf_frame(frames: dict) -> pd.DataFrame:
+def build_mtf_frame(frames: dict, *, as_of=None) -> pd.DataFrame:
     """One feature row per H1 bar, from the actual stack frames.
 
     ``frames`` maps TF -> closed-bar OHLC DataFrame (UTC
@@ -115,12 +115,22 @@ def build_mtf_frame(frames: dict) -> pd.DataFrame:
     (as-of merge — never a future bar). A TF with no frame is
     skipped (its columns simply don't exist); rows missing any
     present TF's warmup are dropped. Returns the usable rows only.
+
+    ``as_of`` (audit P5 look-ahead guard): the decision instant.
+    When given, every frame bar dated after it is refused with
+    ValueError — a frame built from a later snapshot must not
+    score as if it were the decision instant.
     """
+    from .lookahead import frame_cutoff
+
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
         raise ValueError("cannot build MTF frame: no H1 frame")
     if not isinstance(h1.index, pd.DatetimeIndex):
         raise ValueError("cannot build MTF frame: H1 needs a DatetimeIndex")
+    if as_of is not None:
+        for tf, frame in frames.items():
+            frame_cutoff(frame, as_of, what=f"{tf} frame")
     base = pd.DataFrame(index=h1.sort_index().index)
     blocks = []
     for tf in MTF_TFS:
@@ -293,11 +303,15 @@ def _rank_from_quantiles(score: float, quantiles) -> float:
     return float(100.0 * (q <= score).mean())
 
 
-def train_from_frames(frames: dict, out_path: str | Path) -> dict:
+def train_from_frames(frames: dict, out_path: str | Path, *,
+                      as_of=None) -> dict:
     """Train a v2 MTF bundle from the engine's own stack frames and
     save it atomically. Raises ValueError on failed data-quality
     gates — the caller records the precise reason and the old bundle
-    (if any) stays untouched. Returns a metadata summary."""
+    (if any) stays untouched. Returns a metadata summary.
+
+    ``as_of`` is the decision instant; when given, any frame bar
+    after it is refused (audit P5 look-ahead guard)."""
     import joblib
 
     h1 = frames.get("H1")
@@ -308,7 +322,7 @@ def train_from_frames(frames: dict, out_path: str | Path) -> dict:
     for col in ("open", "high", "low", "close"):
         if col not in h1.columns:
             raise ValueError(f"cannot train: H1 frame lacks '{col}'")
-    X = build_mtf_frame(frames)
+    X = build_mtf_frame(frames, as_of=as_of)
     if len(X) < MIN_USABLE_ROWS_TRAIN:
         raise ValueError(
             f"cannot train: too few usable MTF rows "
@@ -443,16 +457,26 @@ def _frames_fingerprint(frames: dict) -> str:
         return ""
 
 
-def last_mtf_row(frames: dict) -> pd.DataFrame:
+def last_mtf_row(frames: dict, *, as_of=None) -> pd.DataFrame:
     """The last MTF row for these frames — cached behind the
     content fingerprint, rebuilt only when the frames changed.
     An empty frame (no usable rows) is returned empty, not
-    raised: the callers report that state in their own words."""
+    raised: the callers report that state in their own words.
+
+    ``as_of`` is the decision instant; when given, any frame bar
+    after it is refused (audit P5 look-ahead guard). The check
+    runs before the cache lookup, so a leaked frame cannot slip
+    through on a cached row."""
+    if as_of is not None:
+        from .lookahead import frame_cutoff
+
+        for tf, frame in frames.items():
+            frame_cutoff(frame, as_of, what=f"{tf} frame")
     fp = _frames_fingerprint(frames)
     if fp and _LAST_ROW_CACHE["fingerprint"] == fp \
             and _LAST_ROW_CACHE["row"] is not None:
         return _LAST_ROW_CACHE["row"]
-    X = build_mtf_frame(frames)
+    X = build_mtf_frame(frames, as_of=as_of)
     row = X.iloc[[-1]] if len(X) else X
     if fp:
         _LAST_ROW_CACHE.update(fingerprint=fp, row=row)
@@ -460,7 +484,8 @@ def last_mtf_row(frames: dict) -> pd.DataFrame:
 
 
 def score_last_row(frames: dict, bundle: dict,
-                   X_row: pd.DataFrame | None = None
+                   X_row: pd.DataFrame | None = None,
+                   *, as_of=None
                    ) -> tuple[dict | None, str]:
     """Score the last H1 row's MTF features against a validated
     bundle. Returns (ForecastRanks-like dict, note) — ranks are
@@ -470,11 +495,15 @@ def score_last_row(frames: dict, bundle: dict,
     ``X_row`` reuses an already-built last MTF row (the
     forecaster's cached one); omitted, the row comes from the
     module's fingerprint cache, so a second scoring of the same
-    frames costs ~10ms, not another ~300ms frame build."""
+    frames costs ~10ms, not another ~300ms frame build.
+
+    ``as_of`` is the decision instant; when given, any frame bar
+    after it is refused (audit P5 look-ahead guard)."""
     from .mt5 import ForecastRanks  # local import: mt5 owns the rank type
 
     try:
-        row = X_row if X_row is not None else last_mtf_row(frames)
+        row = X_row if X_row is not None \
+            else last_mtf_row(frames, as_of=as_of)
     except Exception as exc:  # noqa: BLE001 — scoring honesty
         return None, f"cannot build MTF frame: {exc}"
     if len(row) == 0:
