@@ -20,6 +20,16 @@ imbalance created by the same impulse share one correlation group. Missing
 inputs remain neutral. Score weights are research weights, not calibrated
 probabilities; they rank candidates but never by themselves authorize an
 order — authorization sits with the runner's live order path.
+
+Targets come from the setup's own structure, at creation: the M5 hierarchy
+of distinct structural levels, ANCHORED on the next higher-timeframe (M15/H1)
+swing beyond the zone edge — the setup's real objective, the level the trade
+is actually playing toward (owner order 2026-12-08, ticket 646323819: the
+move had ~10 points in it and the planner grabbed the nearest 2.5-point M5
+rung). The HTF objective is T1 when it clears the 1.50R planned-objective
+floor; M5 near legs never select while HTF structure exists. The ladder
+after the anchor is HTF levels only, and with no HTF level the setup plans
+M5-only under the same floor, saying so on the plan.
 """
 from __future__ import annotations
 
@@ -96,6 +106,14 @@ class HotScalpConfig:
     fresh_m1_seconds: float = 120.0
     fresh_m5_seconds: float = 600.0
     fresh_m15_seconds: float = 1200.0
+    # Higher-timeframe freshness (owner order 2026-12-08): the H1
+    # frame is read for the HTF objective only when its last close
+    # is this fresh.  The horizon scales like the M15 one (1200s
+    # for a 15-minute bar — ~1.3 bars): 4800s for a 60-minute bar.
+    # A stale H1 contributes no levels rather than stale ones; M15
+    # is already freshness-gated for the whole scan, so it needs no
+    # second gate here.
+    fresh_h1_seconds: float = 4800.0
     # Zone-arrival entries (owner order 2026-11-03, Nina geometry):
     # a candidate may trigger AT the zone on a qualifying reaction,
     # without waiting for a cross of the level — displacement moves
@@ -153,7 +171,7 @@ def _utc(value: Any) -> pd.Timestamp:
 def _close_ts(frame: pd.DataFrame, tf: str) -> pd.Timestamp | None:
     if frame is None or not len(frame):
         return None
-    minutes = {"M1": 1, "M5": 5, "M15": 15}.get(tf)
+    minutes = {"M1": 1, "M5": 5, "M15": 15, "H1": 60}.get(tf)
     if minutes is None:
         return None
     return _utc(frame.index[-1]) + pd.Timedelta(minutes=minutes)
@@ -166,6 +184,18 @@ def _fresh(frame: pd.DataFrame, tf: str, now: pd.Timestamp,
         return False, None
     age = (now - closed).total_seconds()
     return age >= -2.0 and age <= max_age_seconds, float(max(0.0, age))
+
+
+def _fresh_h1_frame(frames: dict[str, pd.DataFrame], now: pd.Timestamp,
+                    cfg: HotScalpConfig) -> pd.DataFrame | None:
+    """The H1 frame for the HTF objective, or None when it is absent
+    or stale.  A stale H1 contributes no levels rather than stale
+    ones; the caller falls back to M15-only HTF structure."""
+    h1 = (frames or {}).get("H1")
+    if h1 is None or not len(h1):
+        return None
+    ok, _ = _fresh(h1, "H1", now, cfg.fresh_h1_seconds)
+    return h1 if ok else None
 
 
 def _stable_setup_id(symbol: str, strategy: str, direction: int,
@@ -487,8 +517,50 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
             setup["target_hierarchy"] = _target_hierarchy(
                 m5, int(setup["direction"]), float(setup["zone_low"]),
                 float(setup["zone_high"]), atr=atr,
-                min_separation_atr=cfg.min_objective_separation_atr)
+                min_separation_atr=cfg.min_objective_separation_atr,
+                # The HTF objective rides the creation frames: M15
+                # is already freshness-gated for the whole scan; H1
+                # only when its last close is fresh (a stale H1
+                # contributes no levels rather than stale ones).
+                # The runner hands the sleeve the full stack frames
+                # (D1/H4/H1/M15/M30/M5) — until this lane the sleeve
+                # read only M1/M5/M15, so the H1 levels the setup
+                # was playing toward were never in its hierarchy.
+                m15=m15, h1=_fresh_h1_frame(frames, now_ts, cfg))
     return final
+
+
+def _htf_swings(frame: pd.DataFrame, direction: int, edge: float,
+                timeframe: str) -> list[dict]:
+    """Confirmed window-3 swings on a higher timeframe beyond the
+    zone edge, nearest first.
+
+    The same detector as the M5 hierarchy (``find_swings(..., 3)``),
+    so an HTF level is the same kind of object as an M5 level — a
+    named swing with a timestamp — never an ATR multiple or an
+    invented distance.  ``[]`` when the frame is absent or too short
+    to confirm a swing.
+    """
+    if frame is None or len(frame) < 2 * 3 + 1:
+        return []
+    try:
+        highs, lows = find_swings(frame["high"].to_numpy(dtype=float),
+                                  frame["low"].to_numpy(dtype=float), 3)
+    except (ValueError, TypeError, IndexError, KeyError):
+        return []
+    pool = highs if direction > 0 else lows
+    side = "high" if direction > 0 else "low"
+    found = [(int(pos), float(price)) for pos, price in pool
+             if (float(price) > edge if direction > 0
+                 else float(price) < edge)]
+    found.sort(key=lambda item: item[1], reverse=direction < 0)
+    return [{
+        "price": price,
+        "timeframe": timeframe,
+        "source": f"{timeframe.lower()}_swing_{side}",
+        "swing_ts": (_utc(frame.index[pos]).isoformat()
+                     if 0 <= pos < len(frame) else None),
+    } for pos, price in found]
 
 
 def _targets_from_structure(m5: pd.DataFrame, direction: int,
@@ -528,7 +600,9 @@ def _target_from_structure(m5: pd.DataFrame, direction: int,
 def _target_hierarchy(m5: pd.DataFrame, direction: int,
                       zone_low: float, zone_high: float, *,
                       atr: float = 0.0,
-                      min_separation_atr: float = 1.0) -> list[dict]:
+                      min_separation_atr: float = 1.0,
+                      m15: pd.DataFrame | None = None,
+                      h1: pd.DataFrame | None = None) -> list[dict]:
     """The setup's FULL structural objective hierarchy at creation.
 
     Every confirmed opposing swing STRICTLY beyond the trade-side
@@ -555,6 +629,26 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
     off and every swing is kept, the old behaviour.
     The runner terminus beyond the last objective stays open by
     design (``runner: "open"`` on the candidate).
+
+    HIGHER-TIMEFRAME ANCHOR (owner order 2026-12-08, ticket
+    646323819): the ~10-point move the owner names is the next
+    M15/H1 swing beyond the zone edge, which is not in the M5
+    hierarchy at all — no M5-only rule can name it.  When ``m15``
+    / ``h1`` frames are supplied, their confirmed window-3 swings
+    beyond the edge join the hierarchy: the NEAREST across both
+    timeframes is the anchor (``kind: "htf_anchor"``, role
+    ``"htf_objective"``), further HTF swings ride behind it
+    (``kind: "htf"``).  No record settles which timeframe outranks
+    which, so nearest-across-both is the conservative pick — the
+    closest real HTF level, never the furthest.  Each HTF level
+    carries its provenance (``timeframe``, ``source``,
+    ``swing_ts``) so the journal shows WHY that level is the
+    target.  An M5 objective within one ATR of an HTF level is
+    the same level re-priced: the HTF entry keeps it and the M5
+    duplicate drops.  Zone edges are not sourced separately: the
+    sleeve has no zone-store handle at creation, and the zones
+    themselves are built from these swings — the swing IS the
+    level the zone edge names.
 
     Fallback mirrors the legacy target search (recent-window
     extreme) when no confirmed swing exists beyond the edge.
@@ -590,26 +684,68 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
             "swing_ts": (_utc(m5.index[pos]).isoformat()
                          if 0 <= pos < len(m5) else None),
         })
-    if objectives:
-        return objectives
-    recent = m5.tail(60)
-    column = "high" if direction > 0 else "low"
-    beyond = recent.loc[(recent[column] > edge if direction > 0
-                         else recent[column] < edge), column]
-    if not len(beyond):
-        return []
-    price = float(beyond.min() if direction > 0 else beyond.max())
-    extreme_label = (beyond.idxmin() if direction > 0
-                     else beyond.idxmax())
-    return [{"rank": 1, "role": "tp1", "price": price,
-             "source": ("recent_extreme_high" if direction > 0
-                        else "recent_extreme_low"),
-             "swing_ts": _utc(extreme_label).isoformat()}]
+    if not objectives:
+        recent = m5.tail(60)
+        column = "high" if direction > 0 else "low"
+        beyond = recent.loc[(recent[column] > edge if direction > 0
+                             else recent[column] < edge), column]
+        if len(beyond):
+            price = float(beyond.min() if direction > 0
+                          else beyond.max())
+            extreme_label = (beyond.idxmin() if direction > 0
+                             else beyond.idxmax())
+            objectives = [{"rank": 1, "role": "tp1", "price": price,
+                           "source": ("recent_extreme_high"
+                                      if direction > 0
+                                      else "recent_extreme_low"),
+                           "swing_ts": _utc(extreme_label).isoformat()}]
+    # Higher-timeframe anchor: the next M15/H1 swing beyond the
+    # edge is the setup's real objective.  HTF levels collapse
+    # among themselves by the same ATR rule, then keep their level
+    # against the M5 list — an M5 objective within one ATR of an
+    # HTF level is the same level re-priced, and the HTF entry
+    # (with its provenance) is the one that stays.
+    htf_levels: list[dict] = []
+    for _frame, _tf in ((m15, "M15"), (h1, "H1")):
+        htf_levels.extend(_htf_swings(_frame, direction, edge, _tf))
+    if htf_levels:
+        htf_levels.sort(key=lambda o: o["price"],
+                        reverse=direction < 0)
+        if min_sep > 0:
+            _kept_htf: list[dict] = []
+            for _lvl in htf_levels:
+                if not _kept_htf or abs(
+                        _lvl["price"] - _kept_htf[-1]["price"]) >= min_sep:
+                    _kept_htf.append(_lvl)
+            htf_levels = _kept_htf
+            objectives = [o for o in objectives
+                          if all(abs(o["price"] - h["price"]) >= min_sep
+                                 for h in htf_levels)]
+        for _i, _lvl in enumerate(htf_levels):
+            _lvl["kind"] = "htf_anchor" if _i == 0 else "htf"
+            _lvl["role"] = ("htf_objective" if _i == 0
+                            else "continuation")
+        objectives = objectives + htf_levels
+        objectives.sort(key=lambda o: o["price"],
+                        reverse=direction < 0)
+    # One ranking for the merged hierarchy; every objective carries
+    # its kind and timeframe so the planner (and the journal) can
+    # tell an M5 leg from the HTF anchor without re-deriving it.
+    for _rank, _obj in enumerate(objectives, start=1):
+        _obj.setdefault("kind", "m5")
+        _obj.setdefault("timeframe", "M5")
+        _obj["rank"] = _rank
+        if _obj["kind"] == "m5":
+            _obj["role"] = ("tp1" if _rank == 1 else
+                            "tp2" if _rank == 2 else "continuation")
+    return objectives
 
 
 def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                   entry_mid: float, spread: float, stop: float,
-                  cfg: HotScalpConfig) -> dict:
+                  cfg: HotScalpConfig,
+                  leg_kinds: list[str] | None = None,
+                  htf_objective: dict | None = None) -> dict:
     """Price EVERY objective in the hierarchy at the zone touch.
 
     The legacy planner priced only the nearest level from the mid
@@ -635,11 +771,35 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     by the promotion path in mt5_runner.py; it is the tripwire, the
     floor is the gate.
 
+    HIGHER-TIMEFRAME ANCHOR (owner order 2026-12-08, ticket
+    646323819): when the hierarchy carries an HTF objective
+    (``leg_kinds`` marks it ``"htf_anchor"``, ``htf_objective``
+    carries its provenance), the plan is anchored on it — the
+    setup's real objective, the level the trade is sized around.
+    The anchor is T1 when it clears the floor (``plan_kind``
+    ``"htf_objective"``).  M5 legs never select while an anchor
+    exists: they price for audit as ``"m5_leg"`` and never enter
+    the ladder — the nearest-rung grab is not reintroduced through
+    the back door.  A sub-floor or spent anchor CONTINUES to the
+    next HTF level that clears the floor (``plan_kind``
+    ``"continuation"``), exactly as the M5 planner continues past
+    a sub-floor TP1 to TP2 — the anchor is the first HTF level,
+    not a veto over the HTF levels behind it — and the plan blocks
+    when no HTF level clears.  The ladder after the selected leg
+    is HTF levels only, still >= 1.0R apart; with no further HTF
+    level it is short (anchor + open runner), never a dense M5
+    list.  With no anchor at all (``leg_kinds`` omitted, or no
+    ``"htf_anchor"`` among them) the behaviour is the c4e1d892
+    one: the first leg clearing the floor selects, M5-only, and
+    the plan says so (``htf_status`` ``"no_htf_level"``).
+
     - ``exhausted``: no gross reward remains at the attainable
       entry (price already travelled to/past the objective);
     - ``rejected``: gross reward remains but the spread eats it —
       no net reward remains, so there is no trade on this leg — OR
       the leg pays net but below the planned-objective floor;
+    - ``m5_leg``: an M5 structural leg in an anchored plan —
+      priced for audit, never selectable, never a ladder rung;
     - ``selected``: the first leg whose net reward clears the floor
       — the planned objective; later legs that clear it are
       ``viable``.
@@ -654,14 +814,42 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     entry = float(entry_mid) + (direction * float(spread) / 2.0)
     risk = (entry - float(stop)) if direction > 0 else \
         (float(stop) - entry)
+    # The anchor rides the kinds, not a position: a stored hierarchy
+    # from before this lane carries no kinds at all, and a
+    # length-mismatched kinds list is a caller bug — both fall back
+    # to the c4e1d892 M5-only behaviour instead of misreading a leg.
+    if leg_kinds is not None and \
+            len(leg_kinds) == len(hierarchy_prices):
+        kinds = [str(k) for k in leg_kinds]
+    else:
+        kinds = ["m5"] * len(hierarchy_prices)
+    anchor_idx = next((i for i, k in enumerate(kinds)
+                       if k == "htf_anchor"), None)
+    if anchor_idx is not None:
+        _anchor_src = htf_objective or {}
+        anchor = {
+            "price": float(hierarchy_prices[anchor_idx]),
+            "timeframe": _anchor_src.get("timeframe"),
+            "source": _anchor_src.get("source"),
+            "swing_ts": _anchor_src.get("swing_ts"),
+        }
+    else:
+        anchor = None
     legs: list[dict] = []
     planned_rank: int | None = None
     for rank, raw_price in enumerate(hierarchy_prices, start=1):
         price = float(raw_price)
+        kind = kinds[rank - 1]
         gross = (price - entry) if direction > 0 else (entry - price)
         net_reward = gross - float(spread) / 2.0
         net_rr = (net_reward / risk) if risk > 0 else 0.0
-        if gross <= 0:
+        if kind == "m5" and anchor_idx is not None:
+            verdict = "m5_leg"
+            reason = ("M5 structural leg, priced for audit — the plan "
+                      "is anchored on HTF levels; an M5 leg never "
+                      "selects while an HTF objective exists (owner "
+                      "order 2026-12-08)")
+        elif gross <= 0:
             verdict = "exhausted"
             reason = ("no reward remains at the attainable entry — "
                       "price already reached this objective")
@@ -688,6 +876,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
             "role": ("tp1" if rank == 1 else
                      "tp2" if rank == 2 else "continuation"),
             "price": price,
+            "kind": kind,
             "remaining_reward": gross,
             "net_reward": net_reward,
             "net_rr": net_rr,
@@ -698,6 +887,8 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         plan_kind = "no_target"
     elif planned_rank is None:
         plan_kind = "blocked"
+    elif anchor_idx is not None and planned_rank == anchor_idx + 1:
+        plan_kind = "htf_objective"
     elif planned_rank == 1:
         plan_kind = "standard"
     else:
@@ -709,17 +900,55 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     # (in risk multiples) from the previous planned target.  The
     # hierarchy's dense rungs (0.5 apart on the live trade — 372 legs)
     # collapse to the levels that actually differ.  The full legs
-    # table above still prices every objective.
+    # table above still prices every objective.  In an anchored
+    # plan the ladder is HTF levels only — an M5 leg between two
+    # HTF levels is not a rung, it is the same noise the anchor
+    # exists to skip.
     planned_targets: list[float] = []
     if planned_rank is not None:
         step = cfg.min_ladder_step_r * risk
         last_kept: float | None = None
         for leg in legs[planned_rank - 1:]:
+            if anchor_idx is not None and \
+                    leg["kind"] not in ("htf_anchor", "htf"):
+                continue
             price = leg["price"]
             if last_kept is None or \
                     (price - last_kept) * direction >= step:
                 planned_targets.append(price)
                 last_kept = price
+    # The HTF story, on the plan for the journal: which level
+    # anchors it, whether it held, and why not when it did not.
+    if anchor is None:
+        htf_status = "no_htf_level"
+        htf_reason = (f"no M15/H1 swing beyond the zone edge — M5-only "
+                      f"plan under the {cfg.min_planned_net_rr:.2f}R "
+                      f"floor")
+    else:
+        _anchor_leg = legs[anchor_idx]
+        _anchor_tf = anchor.get("timeframe") or "HTF"
+        _anchor_src = anchor.get("source") or "swing"
+        if _anchor_leg["verdict"] == "selected":
+            htf_status = "anchored"
+            htf_reason = (f"HTF objective {_anchor_leg['price']:.5f} "
+                          f"({_anchor_tf} {_anchor_src}) anchors the "
+                          f"plan at {_anchor_leg['net_rr']:.2f}R net")
+        elif _anchor_leg["verdict"] == "exhausted":
+            htf_status = "anchor_exhausted"
+            htf_reason = (f"HTF objective {_anchor_leg['price']:.5f} "
+                          f"({_anchor_tf} {_anchor_src}) is spent — "
+                          f"price already reached it")
+        elif _anchor_leg["net_rr"] > 0:
+            htf_status = "anchor_below_floor"
+            htf_reason = (f"HTF objective {_anchor_leg['price']:.5f} "
+                          f"({_anchor_tf} {_anchor_src}) pays "
+                          f"{_anchor_leg['net_rr']:.2f}R net, below the "
+                          f"{cfg.min_planned_net_rr:.2f}R floor")
+        else:
+            htf_status = "anchor_no_net"
+            htf_reason = (f"HTF objective {_anchor_leg['price']:.5f} "
+                          f"({_anchor_tf} {_anchor_src}) pays no net "
+                          f"reward at the attainable entry")
     return {
         "entry_attainable": entry,
         "entry_reference_mid": float(entry_mid),
@@ -739,6 +968,12 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         "plan_kind": plan_kind,
         "planned_targets": planned_targets,
         "runner": "open",
+        # The HTF objective (owner order 2026-12-08): the level the
+        # trade is sized around, with its provenance — or None when
+        # no M15/H1 swing exists beyond the zone edge.
+        "htf_objective": anchor,
+        "htf_status": htf_status,
+        "htf_reason": htf_reason,
     }
 
 
@@ -1084,7 +1319,7 @@ class HotScalpResearchEngine:
                         }
                     _stored = setup.get("target_hierarchy") or []
                     if _stored:
-                        _prices = [float(o["price"]) for o in _stored]
+                        _objs = list(_stored)
                         _h_source = "creation"
                     else:
                         # Armed before the hierarchy existed (or by
@@ -1093,17 +1328,30 @@ class HotScalpResearchEngine:
                         # from the mid — and say so on the record.
                         # The setup's own stored M5 ATR drives the
                         # distinct-level collapse, as at creation.
+                        # The recompute sees the HTF frames too: a
+                        # legacy setup's objective is an M15/H1
+                        # level exactly as a fresh setup's is.
                         _objs = _target_hierarchy(
                             m5, direction, lo, hi,
                             atr=float(setup.get("atr_m5") or 0.0),
                             min_separation_atr=(
-                                self.cfg.min_objective_separation_atr))
-                        _prices = [o["price"] for o in _objs]
+                                self.cfg.min_objective_separation_atr),
+                            m15=m15,
+                            h1=_fresh_h1_frame(frames, now_ts, self.cfg))
                         _h_source = "touch_recomputed"
+                    _prices = [float(o["price"]) for o in _objs]
+                    # Kinds ride the stored objects; a hierarchy
+                    # armed before this lane carries none, and the
+                    # planner reads that as M5-only (its fallback).
+                    _kinds = [str(o.get("kind") or "m5") for o in _objs]
+                    _anchor = next(
+                        (dict(o) for o in _objs
+                         if o.get("kind") == "htf_anchor"), None)
                     _plan = _plan_targets(
                         hierarchy_prices=_prices, direction=direction,
                         entry_mid=mid, spread=spread, stop=stop,
-                        cfg=self.cfg)
+                        cfg=self.cfg, leg_kinds=_kinds,
+                        htf_objective=_anchor)
                     _plan["hierarchy_source"] = _h_source
                     target_plan = _plan
                     if not _prices:
