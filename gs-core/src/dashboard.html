@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GoldenSwing</title>
+<style>
+:root{--bg:#fbfbf9;--fg:#1b1b1b;--mut:#6d6d68;--card:#f1f1ee;--line:#dcdcd5;--up:#17935c;--dn:#d04444;--acc:#2f6fdd;--zone:rgba(47,111,221,.12)}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--fg:#ececea;--mut:#9b9b95;--card:#1d1d1b;--line:#333330;--up:#34c487;--dn:#ee6b6b;--acc:#7aa7ff;--zone:rgba(122,167,255,.14)}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.35 system-ui,-apple-system,Segoe UI,sans-serif}
+header{display:flex;gap:16px;align-items:baseline;padding:8px 12px;border-bottom:1px solid var(--line)}
+header b{font-size:15px}.mut{color:var(--mut)}
+main{display:grid;grid-template-columns:1fr 330px;gap:8px;padding:8px}
+@media (max-width:1100px){main{grid-template-columns:1fr}}
+#grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+@media (max-width:800px){#grid{grid-template-columns:1fr}}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 8px;min-width:0}
+.ph{display:flex;justify-content:space-between;gap:6px;font-size:12px;margin-bottom:2px;flex-wrap:wrap}
+.ph .t{font-weight:600}
+canvas{width:100%;height:170px;display:block}
+.up{color:var(--up)}.dn{color:var(--dn)}
+#side .panel{margin-bottom:8px}
+#side h3{margin:0 0 4px;font-size:13px}
+#side table{width:100%;border-collapse:collapse}
+#side td{padding:1px 0}#side td:last-child{text-align:right}
+.small{font-size:11.5px}
+</style>
+</head>
+<body>
+<header><b>GoldenSwing</b><span id="sym" class="mut"></span><span id="clk" class="mut"></span><span id="status" class="mut">connecting...</span></header>
+<main>
+<div id="grid"></div>
+<aside id="side"></aside>
+</main>
+<script>
+const ORDER=["D1","H4","H2","H1","M30","M15","M5","M3","M1"];
+const grid=document.getElementById("grid"), side=document.getElementById("side");
+const panels={};
+for(const tf of ORDER){
+  const p=document.createElement("div"); p.className="panel";
+  p.innerHTML='<div class="ph"><span class="t">'+tf+'</span><span class="info mut"></span></div><canvas></canvas>';
+  grid.appendChild(p); panels[tf]={el:p,cv:p.querySelector("canvas"),info:p.querySelector(".info")};
+}
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const f2=x=>x==null?"-":Number(x).toFixed(2);
+const pct=x=>x==null?"-":Math.round(100*x)+"%";
+
+function draw(cv,d){
+  const dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
+  cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr);
+  const g=cv.getContext("2d"); g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,w,h);
+  const bars=d.bars.slice(-90); if(!bars.length) return;
+  let lo=Math.min(...bars.map(b=>b[3])), hi=Math.max(...bars.map(b=>b[2]));
+  const pad=(hi-lo)*0.06||1; lo-=pad; hi+=pad;
+  const W=w-54, bw=Math.max(1,W/bars.length), X=i=>(i+0.5)*bw, Y=p=>h-(p-lo)/(hi-lo)*h;
+  const up=css("--up"),dn=css("--dn"),acc=css("--acc"),mut=css("--mut");
+  const st=d.state;
+  if(st){
+    g.fillStyle=css("--zone");
+    for(const f of st.fvgs){const y1=Y(f[2]),y2=Y(f[1]); if(y2>0&&y1<h) g.fillRect(0,y1,W,Math.max(1,y2-y1));}
+    g.font="10px system-ui"; g.setLineDash([4,3]); g.lineWidth=1;
+    for(const [arr,col] of [[st.above,dn],[st.below,up]]){
+      for(const l of arr){ if(l[0]<lo||l[0]>hi) continue;
+        g.strokeStyle=col; g.globalAlpha=l[1]>=2?0.9:0.45; g.beginPath(); g.moveTo(0,Y(l[0])); g.lineTo(W,Y(l[0])); g.stroke();
+        g.globalAlpha=1; g.fillStyle=col; g.fillText(l[2].replace("_"," ")+(l[1]>1?" x"+l[1]:"")+" "+f2(l[0]),W+2,Y(l[0])+3);}
+    }
+    g.setLineDash([]);
+  }
+  bars.forEach((b,i)=>{
+    const col=b[4]>=b[1]?up:dn; g.strokeStyle=col; g.fillStyle=col;
+    g.beginPath(); g.moveTo(X(i),Y(b[2])); g.lineTo(X(i),Y(b[3])); g.stroke();
+    const y1=Y(Math.max(b[1],b[4])), y2=Y(Math.min(b[1],b[4]));
+    g.fillRect(X(i)-bw*0.35,y1,bw*0.7,Math.max(1,y2-y1));
+  });
+  const last=bars[bars.length-1][4];
+  g.strokeStyle=acc; g.setLineDash([2,2]); g.beginPath(); g.moveTo(0,Y(last)); g.lineTo(W,Y(last)); g.stroke(); g.setLineDash([]);
+  g.fillStyle=acc; g.font="11px system-ui"; g.fillText(f2(last),W+2,Y(last)-3);
+}
+
+function render(b){
+  document.getElementById("sym").textContent=b.symbol||"";
+  document.getElementById("clk").textContent=b.clk?new Date((b.clk-(b.server_offset||0))*1000).toISOString().slice(11,19)+" UTC":"";
+  for(const t of b.tfs){
+    const p=panels[t.tf]; if(!p) continue; const s=t.state;
+    if(s){
+      const cls=s.bias>0.15?"up":(s.bias<-0.15?"dn":"mut");
+      p.info.innerHTML='<span class="'+cls+'">'+s.trend+' '+(s.bias>=0?"+":"")+f2(s.bias)+'</span> · '+s.regime+(s.event!=="NONE"?' · <b>'+s.event+'</b>':'')+' · ATR '+f2(s.atr);
+    } else p.info.textContent="warming up";
+    draw(p.cv,t);
+  }
+  let h="";
+  for(const f of b.forecast){
+    const px=f.price;
+    h+='<div class="panel"><h3>'+f.hz+'h forecast <span class="mut">from '+f2(px)+' · ATR '+f2(f.atr)+'</span></h3><table class="small">'+
+      '<tr><td>High of window: typical / 1-in-10</td><td class="up">'+f2(px+f.up_q[2])+' / '+f2(px+f.up_q[4])+'</td></tr>'+
+      '<tr><td>Low of window: typical / 1-in-10</td><td class="dn">'+f2(px-f.dn_q[2])+' / '+f2(px-f.dn_q[4])+'</td></tr>'+
+      '<tr><td>Ends higher</td><td>'+pct(f.p_net_pos)+'</td></tr>'+
+      '<tr><td>Big move (&ge;'+f.big_atr+' ATR = '+Math.round(f.big_atr*f.atr)+' pts) either way</td><td><b>'+pct(f.p_big)+'</b> <span class="mut">(normal '+pct(f.p_big_base)+')</span></td></tr>';
+    for(const [lv,p] of f.touch_up.slice(0,3)) h+='<tr><td>&#9650; touch '+f2(lv)+'</td><td>'+pct(p)+'</td></tr>';
+    for(const [lv,p] of f.touch_dn.slice(0,3)) h+='<tr><td>&#9660; touch '+f2(lv)+'</td><td>'+pct(p)+'</td></tr>';
+    h+='</table></div>';
+  }
+  if(!b.forecast.length) h+='<div class="panel mut small">Forecast needs about 600 H1 bars of history.</div>';
+  h+='<div class="panel"><h3>Live scorecard <span class="mut">(display only)</span></h3><table class="small">'+
+     '<tr><td class="mut">horizon, graded</td><td class="mut">90% band covers high/low</td></tr>';
+  for(const c of b.scorecard) h+='<tr><td>'+c.hz+'h, n='+c.n+'</td><td>'+(c.n?pct(c.cov_up[4])+' / '+pct(c.cov_dn[4]):'-')+'</td></tr>';
+  h+='</table><div class="small mut">Ideal is 90%. Dashed lines on charts: red = liquidity above, green = below; shaded = open fair-value gaps.</div></div>';
+  side.innerHTML=h;
+}
+
+async function tick(){
+  try{
+    const r=await fetch("/api/board",{cache:"no-store"}); const b=await r.json();
+    if(b.tfs){render(b); document.getElementById("status").textContent="live";}
+    else document.getElementById("status").textContent="waiting for data";
+  }catch(e){document.getElementById("status").textContent="disconnected";}
+}
+setInterval(tick,1000); tick();
+</script>
+</body>
+</html>

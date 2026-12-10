@@ -1,0 +1,19 @@
+[package]
+name = "gs_core"
+version = "0.2.0"
+edition = "2021"
+description = "GoldenSwing core: nine-timeframe engine, analysts, forecaster, dashboard"
+
+[lib]
+name = "gs_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gs_core"
+path = "src/main.rs"
+
+# Deliberately NO dependencies: std only, so it builds offline and fast.
+[dependencies]
+
+[profile.release]
+opt-level = 3

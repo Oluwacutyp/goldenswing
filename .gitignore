@@ -22,3 +22,6 @@ data/KILL
 # Go rung build artifacts (built by `go build`, never committed).
 goldenswing/execution/judgment_go/gsjudgment
 goldenswing/execution/judgment_go/gsjudgment.exe
+
+# gs-core Rust build artifacts (built by `cargo build`, never committed).
+gs-core/target/
