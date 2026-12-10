@@ -10,11 +10,15 @@ manifest declaring fixed_lots=0.01 AND sizing_mode="risk";
 range playbooks declared H1 against the owner's §G ruling.
 
 Covered here:
-(P0-1) provenance + eligibility + idempotency — historical /
-       warmup / catch-up candidates reach the order path as
-       stamped evidence (survey 4.3-remainder: the stamp is
-       bookkeeping, the real checks decide); one instance is
-       routed once, never re-routed as a fresh burst;
+(P0-1) provenance + eligibility + idempotency — AUDIT
+       2026-12-08: historical / warmup / catch-up candidates
+       are OBSERVATION ONLY (the audit's hard refusal replaces
+       survey 4.3-remainder's "stamp is evidence, order
+       places"): the stamp is journaled on the route record,
+       the candidate never reaches the order machinery, 0
+       orders place, no candidate record exists; one instance
+       is observed once per run, never re-routed as a fresh
+       burst;
 (P0-2) truthful scores (asymmetry vs sleeve base, separately
        named) + terminal decision semantics that reconcile in
        ONE view (journal summary AND /status counters);
@@ -43,6 +47,7 @@ from goldenswing.execution.funnel import summarize_evaluations
 from goldenswing.execution.playbook_registry import (
     FLOOR_AUTHORITY, RANGE_SPECS, ROSTER_SPECS, ROSTER_SPECS_H1)
 from goldenswing.execution.risk import RiskConfig
+from goldenswing.live.derived_frames import derive_h2
 
 from test_funnel_m5 import (
     _evals, _fresh_tick, _last_decision, _m5_fixture, _qm_runner)
@@ -80,26 +85,25 @@ def _candidate_records(runner, playbook="qm_m5"):
 # ------------------------------------------------------ P0-1 replay
 
 def test_replay_multiday_history_routes_stamped_touches(tmp_path):
-    """Survey 4.3-remainder REPLACED
-    test_replay_multiday_history_zero_orders: that test asserted
+    """AUDIT 2026-12-08 REPLACES the survey 4.3-remainder shape:
     multiple days of historical M5 patterns through a LIVE-mode
-    runner produced ZERO order requests.  The stamp is evidence
-    now, never a refusal at the route — both historical touches
-    reach the executor, where the real checks decide.  They do
-    not decide alike: the 110-bar-old touch is refused by
-    judgment (the structure on the current frame reads LONG and
-    the candidate is SHORT — it fights the measured direction),
-    while the 19-bar-old touch passes and places.  The burst
-    regression this test guards is idempotency, not zero
-    orders: one instance is routed once, never re-routed as a
-    fresh burst (see test_instance_idempotent_across_restart)."""
+    runner are OBSERVATION ONLY.  Both historical touches are
+    SEEN (out == 2) and stamped (route records, result
+    "proceeding", code gate.data, execution_eligible False) —
+    but neither reaches the executor: the audit's execution
+    isolation returns before the order machinery, so 0 orders
+    place and NO candidate record exists for a stamped touch.
+    The burst regression this test guards is impossible by
+    construction now: one instance is observed once, never
+    re-routed as a fresh burst (see
+    test_instance_idempotent_across_restart)."""
     runner = _wire(_qm_runner(tmp_path), _history_frame())
     out = runner._run_qm_m5(_history_frame(), {})
     assert len(out) == 2  # both historical touches were SEEN
-    # Exactly one reaches an order: the 19-bar-old touch places;
-    # the 110-bar-old touch is refused downstream by judgment.
-    assert len(runner.executor.orders) == 1
-    assert runner.executor.orders[0]["alert_id"] == "MT5-qm_m5-122"
+    # Neither reaches an order: both are stamped ineligible
+    # (110 and 19 bars old, validity window 1) and the audit
+    # refuses them before the order machinery.
+    assert runner.executor.orders == []
     # The stamp is still journaled on the route record — result
     # "proceeding", code gate.data — for BOTH touches.
     stamps = [r for r in _evals(runner)
@@ -111,18 +115,21 @@ def test_replay_multiday_history_routes_stamped_touches(tmp_path):
         assert dec["reason_code"] == "gate.data"
         assert dec["execution_eligible"] is False
         assert dec["order_result"] == "attempted"
-    recs = _candidate_records(runner)
-    assert len(recs) == 2
-    by_result = {r["decision"]["result"]: r for r in recs}
-    assert by_result["refused"]["decision"]["reason_code"] == \
-        "judgment.abstain"
-    assert by_result["accepted"]["decision"]["order_result"] in (
-        "filled", "placed_pending")
-    for rec in recs:
+    # No candidate record exists for a stamped touch — the
+    # audit returns before the judgment / order machinery.
+    assert _candidate_records(runner) == []
+    for rec in stamps:
         prov = rec["candidate"]["provenance"]
         assert prov["touch_age_bars"] > lifecycle.QM_VALIDITY_WINDOW_BARS
         assert prov["execution_eligible"] is False
         assert prov["source"] == "live_close"
+    text = (tmp_path / "mt5_journal.jsonl").read_text()
+    # The journal writes JSON with ensure_ascii, so the em-dash
+    # in the note reads as \u2014 in the raw file — assert the
+    # ASCII-only halves, not the joined string.
+    assert "mt5: qm_m5 touch 31 ineligible (gate.data)" in text
+    assert "mt5: qm_m5 touch 122 ineligible (gate.data)" in text
+    assert text.count("observation only, order path skipped") == 2
 
 
 def test_replay_control_current_setup_routes(tmp_path):
@@ -137,22 +144,19 @@ def test_replay_control_current_setup_routes(tmp_path):
     assert prov["execution_eligible"] is True
 
 
-def test_warmup_scan_fresh_touch_proceeds_to_order(tmp_path):
-    """Survey 4.3-remainder REPLACED
-    test_warmup_scan_never_routes_even_a_fresh_touch: that test
-    asserted warmup provenance was categorically ineligible —
-    even when the touch is on the frame's last bar (the EC2 warm
-    start was exactly this shape).  The stamp is evidence now:
-    the warmup-discovered touch proceeds to the order path, the
-    boundary's evidence note fires with the real code, and the
-    order places.  The stamp is still journaled — the route
+def test_warmup_scan_fresh_touch_is_observation_only(tmp_path):
+    """AUDIT 2026-12-08 REPLACES the survey 4.3-remainder shape:
+    a warmup-discovered touch — even on the frame's last bar
+    (the EC2 warm start was exactly this shape) — is
+    OBSERVATION ONLY.  The stamp is still journaled — the route
     record carries it (result "proceeding", code
     path.warmup_ineligible) — and the strategy layer still
     never ran on it (analytical verdict "not_evaluated" on the
-    stamp record)."""
+    stamp record) — but the order path is skipped: 0 orders,
+    no candidate record."""
     runner = _wire(_qm_runner(tmp_path), _m5_fixture())
     runner._run_qm_m5(_m5_fixture(), {}, source="warmup_scan")
-    assert len(runner.executor.orders) == 1
+    assert runner.executor.orders == []
     stamps = [r for r in _evals(runner)
               if r["outcome"] == "stamp_proceeding"]
     assert len(stamps) == 1
@@ -169,18 +173,30 @@ def test_warmup_scan_fresh_touch_proceeds_to_order(tmp_path):
         "not_evaluated"
     assert rec["decision"]["execution"]["reason_code"] == \
         "path.warmup_ineligible"
-    cand = _candidate_records(runner)[0]
-    assert cand["decision"]["result"] == "accepted"
+    # No candidate record: the audit returns before the
+    # judgment / order machinery.
+    assert _candidate_records(runner) == []
     text = (tmp_path / "mt5_journal.jsonl").read_text()
-    assert "order proceeding qm_m5 despite execution-ineligible " \
-        "stamp (path.warmup_ineligible)" in text
+    # The journal writes JSON with ensure_ascii, so the em-dash
+    # in the note reads as \u2014 in the raw file — assert the
+    # ASCII-only halves, not the joined string.
+    assert "mt5: qm_m5 touch 31 ineligible " \
+        "(path.warmup_ineligible)" in text
+    assert "observation only, order path skipped" in text
 
 
 def test_provenance_five_timestamps_truthful(tmp_path):
+    """AUDIT 2026-12-08: a stamped touch has no candidate record
+    — the provenance rides the route's stamp record instead.
+    The five timestamps are the same block, read from the first
+    stamp record (the bar-31 touch)."""
     runner = _wire(_qm_runner(tmp_path), _history_frame())
     frame = _history_frame()
     runner._run_qm_m5(frame, {})
-    prov = _candidate_records(runner)[0]["candidate"]["provenance"]
+    stamps = [r for r in _evals(runner)
+              if r["outcome"] == "stamp_proceeding"]
+    assert len(stamps) == 2
+    prov = stamps[0]["candidate"]["provenance"]
     # Five distinct fields, each the time it claims to be.
     assert prov["pattern_touch_ts"] == str(frame.index[31])
     assert prov["evaluated_bar_ts"] == str(frame.index[-1])
@@ -195,28 +211,32 @@ def test_provenance_five_timestamps_truthful(tmp_path):
 
 
 def test_instance_idempotent_across_restart(tmp_path):
-    """Same journal dir, NEW runner process state: the durable
-    seen-instance set means the historical setups are not
-    re-journaled as candidates on restart, let alone
-    re-routed.  Survey 4.3-remainder changed what the FIRST
-    run does — the stamped touches now reach the executor,
-    where the checks decide (the 19-bar-old touch places, the
-    110-bar-old is refused by judgment) — but the idempotency
-    property this test guards is untouched: one instance is
-    routed once, never re-routed as a fresh burst."""
+    """Same journal dir, NEW runner process state.  AUDIT
+    2026-12-08: a stamped touch never produces a candidate
+    record, so it is never in the durable already-routed set
+    (built from candidate_emitted records only) — on restart
+    it is RE-OBSERVED (its stamp record re-emitted), never
+    re-ordered and never re-recorded as a candidate.  The
+    property that matters holds: 0 orders and 0 candidate
+    records on every run, and the in-run cursor still dedups
+    within a run (the second scan in r2 adds nothing)."""
     frame = _history_frame()
     r1 = _wire(_qm_runner(tmp_path), frame)
     r1._run_qm_m5(frame, {}, source="warmup_scan")
-    # The first run routes the stamped touches: one places.
-    assert len(r1.executor.orders) == 1
-    assert r1.executor.orders[0]["alert_id"] == "MT5-qm_m5-122"
+    # The first run observes the stamped touches: none places.
+    assert r1.executor.orders == []
+    assert _candidate_records(r1) == []
     journal_path = tmp_path / "mt5_journal.jsonl"
     before = [json.loads(line) for line in
               journal_path.read_text().splitlines() if line.strip()]
     n_cand_before = sum(
         1 for r in before if r.get("type") == "evaluation"
         and r.get("outcome") == "candidate_emitted")
-    assert n_cand_before == 2
+    assert n_cand_before == 0
+    n_stamp_before = sum(
+        1 for r in before if r.get("type") == "evaluation"
+        and r.get("outcome") == "stamp_proceeding")
+    assert n_stamp_before == 2
     # No sidecar by design (afresh rebuild): the durable
     # already-routed set is derived from the journal's own
     # candidate_emitted records at startup — there is no
@@ -233,6 +253,14 @@ def test_instance_idempotent_across_restart(tmp_path):
         1 for r in after if r.get("type") == "evaluation"
         and r.get("outcome") == "candidate_emitted")
     assert n_cand_after == n_cand_before  # nothing re-routed
+    # The stamp records ARE re-emitted on restart (2 -> 4): a
+    # stamped touch was never consumed as a candidate, so the
+    # restart re-observes it.  Within r2 the in-run cursor
+    # dedups — the second scan adds nothing.
+    n_stamp_after = sum(
+        1 for r in after if r.get("type") == "evaluation"
+        and r.get("outcome") == "stamp_proceeding")
+    assert n_stamp_after == 4
 
 
 def test_live_friction_refusal_stays_alive_across_restart(tmp_path):
@@ -295,30 +323,24 @@ def test_new_bar_signal_is_a_new_instance_and_routes(tmp_path):
     assert key2 != key1
 
 
-def test_order_path_backstop_stamp_is_evidence_not_refusal(
+def test_order_path_backstop_stamp_is_hard_refusal(
         tmp_path):
-    """Survey 4.3 REPLACED test_order_path_backstop_refuses_
-    ineligible_stamp: that test asserted the shared order path
-    refused a signal stamped execution-ineligible.  The stamp
-    is bookkeeping evidence now, never a refusal at the
-    boundary — the order proceeds to the real checks and
-    places, the stamp is journaled, and no ineligible stat is
-    counted (nothing was refused).  Survey 4.3-remainder
-    removed the stamp's own enforcement upstream too (the QM
-    routes assess and stamp, then dispatch) — see the P0-1
-    replay tests above, which now pin stamped warmup
-    candidates reaching order submission with the checks
-    deciding."""
+    """AUDIT 2026-12-08 REPLACES survey 4.3 on this path: the
+    shared order path HARD-REFUSES a signal stamped
+    execution-ineligible.  The stamp is journaled, the refusal
+    is recorded via _record_blocked with the real code, no
+    ineligible stat is counted (the boundary returns before
+    the stat machinery), and nothing is submitted.  Historical
+    research must never accidentally become live execution.
+    (The S1 target re-base below — 90.0 -> 89.0, ~1.66R net —
+    is now moot for this test: the refusal happens before the
+    R floor is ever consulted.  The target stays, harmless.)"""
     runner = _qm_runner(tmp_path)
     runner._stack = SimpleNamespace(frames={"H1": _flat_h1(30, 95.0)})
     runner._last_tick = {"mid": 96.0, "bid": 95.9, "ask": 96.1,
                          "spread": 0.2,
                          "time": pd.Timestamp("2026-01-05",
                                                 tz="UTC")}
-    # Slice S1: the textbook target 90.0 nets ~1.41R under the
-    # shared R floor, so the gate would refuse it — re-based to
-    # 89.0 (~1.66R net) so this test keeps proving the stamp
-    # evidence, not the floor.
     sig = SimpleNamespace(
         direction=-1, index=0, score=60.0, entry_ref=96.0,
         invalidation=100.0, targets=[89.0], atr=2.0, factors=[],
@@ -327,13 +349,14 @@ def test_order_path_backstop_stamp_is_evidence_not_refusal(
     pb = SimpleNamespace(name="qm_m5")
     stats: dict = {}
     runner._place_live_order(pb, sig, stats)
-    assert len(runner.executor.orders) == 1
+    assert runner.executor.orders == []
     assert not any(k.startswith("ineligible::") for k in stats)
+    assert runner._blocked_total == 1
+    assert runner._blocked_leg_counts == {"other": 1}
     text = (tmp_path / "mt5_journal.jsonl").read_text()
-    assert "order proceeding qm_m5 despite " \
-        "execution-ineligible stamp " \
+    assert "order refused qm_m5: execution-ineligible stamp " \
         "(path.warmup_ineligible)" in text
-    assert "evidence only (survey 4.3)" in text
+    assert "warmup / ineligible candidate never submitted" in text
 
 
 # ------------------------------------------------- P0-2 score truth
@@ -620,7 +643,12 @@ def test_manifest_surfaces_effective_sizing_mode(tmp_path):
     pinned A13 precedence (fixed_lots=0.01 overriding
     sizing_mode='risk').  A13 is REVOKED — fixed lots are gone
     from the production path; the manifest now reports the
-    dynamic rule and carries no fixed-lots keys at all."""
+    dynamic rule and carries no fixed-lots keys at all.
+    SECOND CORRECTION (owner refinement 2026-12-07, c4e1d892):
+    the flat 1% rule is REPLACED by the dynamic Kelly fraction
+    — risk_pct is the CAP on the Kelly fraction f (config
+    default 0.02), not the risk itself.  The manifest pins the
+    cap and the live cold-start fraction for this fixture."""
     runner = _small_account_runner(tmp_path)
     runner._journal_manifest()
     man = [r for r in runner.journal.records()
@@ -630,7 +658,11 @@ def test_manifest_surfaces_effective_sizing_mode(tmp_path):
     assert "fixed_lots_override" not in doc
     assert doc["sizing_mode"] == "risk"
     assert doc["sizing_mode_effective"] == "risk"
-    assert doc["risk_pct"] == 0.01
+    assert doc["risk_pct"] == 0.02
+    assert "cap=0.02" in doc["sizing_formula"]
+    # Cold start: no journal history, so the Kelly fraction
+    # sits at its 0.01 floor (n=0) — the dynamic rule, live.
+    assert doc["risk_fraction_dynamic"] == pytest.approx(0.01)
     roster = {row["name"]: row for row in man["roster"]}
     assert roster["range_qm"]["clock"] == "H4"
     assert roster["range_qm"]["refinement_clock"] == "H1"
@@ -1029,7 +1061,11 @@ def test_smt_refresh_reads_aligned_frames_not_positions(tmp_path):
 def test_scheduler_fires_sweeps_on_their_closes(tmp_path):
     """_refresh_bars wiring: an H1 close fires the roster sweep
     + range refinement; an H4 close on the same tick also fires
-    range generation; a tick closing nothing fires none."""
+    range generation; a tick closing nothing fires none.
+    The fake stack carries H2 — derived from H1 with the real
+    derive_h2 (audit P4: H2 is owned, derived from closed H1)
+    — so the derived-frame append in _refresh_bars has a frame
+    and a cursor to land on, exactly like the live stack."""
     runner = _qm_runner(tmp_path)
     calls = {"roster": [], "range": [], "qm_m5": 0, "qm_d1": 0}
     runner._run_roster_close_evals = lambda stats, source=None: \
@@ -1047,8 +1083,10 @@ def test_scheduler_fires_sweeps_on_their_closes(tmp_path):
         setattr(runner, name, lambda *a, **k: None)
     h1 = _flat_h1(30, 95.0)
     h4 = _frame([(95.0, 95.5, 94.5, 95.0)] * 30, freq="4h")
-    frames = {"H1": h1, "H4": h4}
-    cursors = {"H1": h1.index[-1], "H4": h4.index[-1]}
+    h2 = derive_h2(h1)
+    frames = {"H1": h1, "H4": h4, "H2": h2}
+    cursors = {"H1": h1.index[-1], "H4": h4.index[-1],
+               "H2": h2.index[-1]}
 
     class _Stack:
         def __init__(self):
@@ -1193,17 +1231,13 @@ def test_assessment_marks_absent_fields_explicitly(tmp_path):
 
 
 def test_assessment_verdict_follows_outcome_not_stamp(tmp_path):
-    """Survey 4.3-remainder REPLACED
-    test_assessment_verdict_vocabulary_and_expired: that test
-    asserted warmup/expired provenance read 'expired' in the
-    owner's vocabulary on the candidate record.  The stamp is
-    evidence now, not a verdict — the route record reads
-    'watch' (observed-only: the stamp was read, the action is
-    on the executor's terminal record), and the candidate
-    record reads the executor's outcome ('signal' when the
-    order places, 'rejected' when a downstream check refuses).
-    Every record still carries an assessment whose verdict is
-    in the vocabulary."""
+    """AUDIT 2026-12-08 REPLACES the survey 4.3-remainder shape:
+    a stamped candidate has NO candidate record — it never
+    reaches the order path, so there is no executor outcome to
+    read.  The route record IS the terminal record: it reads
+    'watch' (observed-only: the stamp was read, the candidate
+    was observed and skipped).  Every record still carries an
+    assessment whose verdict is in the vocabulary."""
     runner, _stack = _full_stack_runner(tmp_path)
     runner._run_qm_m5(_history_frame(), source="warmup_scan")
     evals = _evals(runner)
@@ -1215,13 +1249,11 @@ def test_assessment_verdict_follows_outcome_not_stamp(tmp_path):
               if r["outcome"] == "stamp_proceeding"]
     assert stamps and all(
         r["assessment"]["verdict"] == "watch" for r in stamps)
-    cand = _candidate_records(runner)
-    assert cand
-    for r in cand:
-        if r["decision"]["result"] == "accepted":
-            assert r["assessment"]["verdict"] == "signal"
-        else:
-            assert r["assessment"]["verdict"] == "rejected"
+    # No candidate record exists for a stamped touch — the
+    # audit returns before the judgment / order machinery, so
+    # the stamp record (verdict 'watch') is the terminal one.
+    assert _candidate_records(runner) == []
+    assert runner.executor.orders == []
     # And the §G shadow range records never read as a signal or
     # a rejection: shadow evaluation is observation — 'watch'
     # when a candidate is seen, 'no-setup' when none is.

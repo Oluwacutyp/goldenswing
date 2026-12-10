@@ -1,28 +1,34 @@
-"""Survey finding 4.3 — the two order-path backstops are
-bookkeeping evidence, never refusals.
+"""Survey finding 4.3 — the two order-path backstops.
+
+AUDIT 2026-12-08 (external, f5cd0df2) OVERRIDES survey 4.3
+on the stamped case: a candidate stamped execution-ineligible
+at creation is a HARD refusal at the shared order boundary —
+the order is refused, recorded via _record_blocked, journaled
+with the real code, and never submitted.  Historical research
+must never accidentally become live execution.
 
 - (a) A candidate stamped execution-ineligible at creation
   (warmup / catch-up / replay provenance, expired validity
-  window, unestablishable age) reaches the shared order
-  boundary and PLACES — the stamp is journaled as evidence.
+  window, unestablishable age) is refused at the shared order
+  boundary: 0 orders, the refusal counted, the stamp journaled.
 - (b) A child setup whose parent thesis closed, and a thesis
-  gate that itself raises, likewise PLACE — the orphan state
-  / the gate failure is journaled as evidence.
+  gate that itself raises, still PLACE — the orphan state /
+  the gate failure is journaled as evidence (survey 4.3 stands
+  for the thesis lifecycle, which is evidence, not a refusal).
 
 The journal shows 0 ``thesis_cut`` and 0 ``ineligible``
 occurrences in the 10-day window, so these are proven with
-constructed fixtures, not live counts.  The stamp's own
-enforcement upstream (the QM routes assess before dispatch)
-and the keeper's own journaling are untouched — only the
-shared boundary's refusal is gone.
+constructed fixtures, not live counts.
 
 Slice S1 note: the standing fixture target 3910.33 nets
 ~1.49R under the shared R floor's exact planner math, so
 every fixture here is re-based to 3909.0 (~1.56R net) — the
-minimum move that lets the order place, so these tests keep
+minimum move that lets the PLACING tests place, so they keep
 proving the backstop evidence, not the floor.  The verdict's
 trigger target (3910.33) is untouched: it is evidence, not
-the order's target.
+the order's target.  (For the stamped tests the target is
+moot — the refusal happens before the floor — but the shared
+fixture keeps one shape.)
 """
 from __future__ import annotations
 
@@ -59,30 +65,35 @@ def _stamped_sig(**kw) -> SimpleNamespace:
     return SimpleNamespace(**base)
 
 
-def test_warmup_stamp_is_evidence_not_refusal(tmp_path):
-    """(a) warmup provenance: the stamp is journaled, the order
-    places — the boundary no longer refuses on it."""
+def test_warmup_stamp_is_hard_refusal_at_boundary(tmp_path):
+    """(a) AUDIT 2026-12-08: warmup provenance is a HARD refusal
+    at the shared order boundary — the order is refused, counted
+    via _record_blocked, journaled with the real code, and never
+    submitted.  The stamp is still journaled; nothing places."""
     runner = _thesis_runner(tmp_path)
     _set_tick(runner, 3930.786)
     stats: dict = {}
     runner._place_live_order(
         SimpleNamespace(name="fvg_limit"), _stamped_sig(), stats,
         verdict=_child_verdict(), entry_bar=29)
-    assert runner.executor.sent_kinds == ["market"]
-    assert len(runner.executor.positions()) == 1
+    assert runner.executor.sent_kinds == []
+    assert len(runner.executor.positions()) == 0
     assert not any(k.startswith("ineligible::") for k in stats)
+    assert runner._blocked_total == 1
+    assert runner._blocked_leg_counts == {"other": 1}
     text = _journal_text(tmp_path)
-    assert "order proceeding fvg_limit despite " \
-        "execution-ineligible stamp " \
+    assert "order refused fvg_limit: execution-ineligible stamp " \
         "(path.warmup_ineligible)" in text
-    assert "evidence only (survey 4.3)" in text
+    assert "warmup / ineligible candidate never submitted" in text
 
 
-def test_unestablishable_age_stamp_is_evidence_not_refusal(
+def test_unestablishable_age_stamp_is_hard_refusal_at_boundary(
         tmp_path):
-    """(a) unestablishable age (gate.data): the survey's named
-    case — the trade is not refused because the bookkeeping
-    cannot prove when the signal was born."""
+    """(a) AUDIT 2026-12-08: unestablishable age (gate.data) is
+    a HARD refusal at the shared order boundary — the trade is
+    refused because the bookkeeping cannot prove when the signal
+    was born, and the refusal is counted and journaled, never
+    submitted."""
     runner = _thesis_runner(tmp_path)
     _set_tick(runner, 3930.786)
     stats: dict = {}
@@ -90,12 +101,15 @@ def test_unestablishable_age_stamp_is_evidence_not_refusal(
         SimpleNamespace(name="fvg_limit"),
         _stamped_sig(ineligible_reason_code="gate.data"), stats,
         verdict=_child_verdict(), entry_bar=29)
-    assert runner.executor.sent_kinds == ["market"]
-    assert len(runner.executor.positions()) == 1
+    assert runner.executor.sent_kinds == []
+    assert len(runner.executor.positions()) == 0
     assert not any(k.startswith("ineligible::") for k in stats)
+    assert runner._blocked_total == 1
+    assert runner._blocked_leg_counts == {"other": 1}
     text = _journal_text(tmp_path)
-    assert "execution-ineligible stamp (gate.data)" in text
-    assert "evidence only (survey 4.3)" in text
+    assert "order refused fvg_limit: execution-ineligible stamp " \
+        "(gate.data)" in text
+    assert "warmup / ineligible candidate never submitted" in text
 
 
 def test_orphaned_child_places_with_evidence(tmp_path):
