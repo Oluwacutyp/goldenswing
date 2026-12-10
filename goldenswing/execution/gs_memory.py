@@ -29,9 +29,13 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
-import resource
 import threading
 import time
+
+try:
+    import resource
+except ImportError:  # Windows has no `resource` module (POSIX-only)
+    resource = None
 
 #: Tight when free system memory drops below this fraction of
 #: total, or this process's RSS exceeds this fraction of total.
@@ -89,6 +93,8 @@ def peak_rss_bytes() -> int:
     """This process's peak RSS, bytes (0 = unknown)."""
     if os.name == "nt":
         return _peak_rss_windows()
+    if resource is None:  # Windows-shaped import env: no peak source
+        return 0
     try:
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         # Linux reports KB, macOS reports bytes.

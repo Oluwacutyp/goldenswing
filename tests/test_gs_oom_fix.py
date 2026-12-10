@@ -320,3 +320,39 @@ def test_detach_flag_respawns_supervisor(monkeypatch):
     assert env.get("GS_MT5_DETACHED") == "1"
     assert not supervise_calls, (
         "the parent must exit, not run the supervisor loop")
+
+
+# ------------------------------------------------------------ 6. Windows: no `resource`
+
+def test_gs_memory_imports_without_resource_module(tmp_path):
+    """Live outage (2026-12-10): the owner pulled b90a23e7 and
+    the engine died 5 times at startup — the engine log shows
+    ``ModuleNotFoundError: No module named 'resource'`` from
+    ``goldenswing/execution/gs_memory.py`` line 32. ``resource``
+    is POSIX-only; it does not exist on the Windows box. The
+    module's own promise is "a memory probe must never be the
+    thing that kills the engine" — the unguarded top-level
+    import broke it. This test proves the module imports and
+    reports with ``resource`` unavailable (the Windows shape):
+    a subprocess with ``resource`` blocked must exit 0 and
+    print a memory line."""
+    repo_root = Path(__file__).resolve().parent.parent
+    probe = tmp_path / "probe_no_resource.py"
+    probe.write_text(
+        "import sys\n"
+        "sys.modules['resource'] = None  # Windows: no resource\n"
+        "sys.path.insert(0, r'" + str(repo_root) + "')\n"
+        "from goldenswing.execution import gs_memory as mem\n"
+        "assert mem.rss_bytes() >= 0\n"
+        "assert mem.peak_rss_bytes() >= 0\n"
+        "assert isinstance(mem.memory_tight(), bool)\n"
+        "print(mem.memory_line('probe'), flush=True)\n",
+        encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(probe)],
+        capture_output=True, text=True, timeout=60, check=False,
+        env={**os.environ, "PYTHONNOUSERSITE": "1"})
+    assert proc.returncode == 0, (
+        f"gs_memory must import with resource blocked "
+        f"(Windows): {proc.stderr.strip()[-500:]}")
+    assert "MT5 memory:" in proc.stdout
