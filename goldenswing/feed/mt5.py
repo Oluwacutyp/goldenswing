@@ -453,6 +453,39 @@ class MT5Feed:
         return self.bars_for(self.cfg.symbol, tf, count,
                              warn_short=warn_short)
 
+    def bars_range(self, tf: str, start: datetime, end: datetime
+                   ) -> pd.DataFrame:
+        """Bars with opens in [``start``, ``end``) via copy_rates_range.
+
+        The range fetch ``bars()`` cannot do (it returns the latest
+        N bars) — the /export_all command streams a date range in
+        monthly chunks through this.  Forming bar included at the
+        live edge, exactly like ``bars()``; callers drop it with
+        ``_closed_only``.  Some terminal builds return nothing for
+        tz-aware UTC datetimes, so an empty first call retries
+        once with tz-naive datetimes (server-time interpretation)
+        — the backtest fetch's proven pattern.  An empty frame
+        (with the OHLC columns) when the terminal has no bars in
+        the window.
+        """
+        mt5 = self._lib()
+        rates = mt5.copy_rates_range(self.cfg.symbol,
+                                     self._tf_const(tf), start, end)
+        if rates is None or len(rates) == 0:
+            naive_start = start.replace(tzinfo=None) \
+                if getattr(start, "tzinfo", None) else start
+            naive_end = end.replace(tzinfo=None) \
+                if getattr(end, "tzinfo", None) else end
+            rates = mt5.copy_rates_range(self.cfg.symbol,
+                                         self._tf_const(tf),
+                                         naive_start, naive_end)
+        if rates is None or len(rates) == 0:
+            return pd.DataFrame(
+                columns=["open", "high", "low", "close", "volume",
+                         "real_volume", "spread"],
+                index=pd.DatetimeIndex([], tz="UTC"))
+        return self._frame(rates)
+
     def warm_start_all(self) -> dict[str, pd.DataFrame]:
         """Full CLOSED history per TF (forming bar dropped).
 

@@ -26,11 +26,14 @@ ride the Telegram alerts, and they would blow the ZIP cap).
 """
 from __future__ import annotations
 
+import shutil
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ..feed.tick_log import export_tick_history
+from ..feed.tick_log import export_tick_history, normalize_tick_frame
 from ..feed.mt5 import MT5Feed
+from ..live.derived_frames import derive_h2, derive_m3
 from ..alerts import commands as _alerts_commands
 from ..alerts.commands import (CommandContext, CommandResult,
                                CommandRouter, StateBundleError,
@@ -1512,6 +1515,326 @@ def _mt5_d1(ctx: CommandContext, args: list[str]) -> CommandResult:
         caption=f"📅 MT5 D1 bars: {len(out)} closed bars, {span} "
                 f"(real MT5 bars — no resampling)",
         reply_markup=fmt_next_keyboard("/status", "/marketread"))
+
+
+# ------------------------------------------------------------ /export_all
+#: The nine timeframes the engine owns, in delivery order, with
+#: their minutes (mirrors live.hierarchy.TF_MINUTES — kept local
+#: so this module does not import the whole hierarchy package).
+EXPORT_ALL_TFS = ("M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4", "D1")
+EXPORT_ALL_TF_MINUTES = {"M1": 1, "M3": 3, "M5": 5, "M15": 15, "M30": 30,
+                         "H1": 60, "H2": 120, "H4": 240, "D1": 1440}
+#: Native feed TFs; H2 and M3 are derived (H2 from closed H1, M3
+#: from closed M1) with the engine's own derivation.
+EXPORT_ALL_NATIVE_TFS = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
+EXPORT_ALL_DERIVED_SOURCE = {"H2": "H1", "M3": "M1"}
+
+#: /export_all defaults — the owner asked for December to now.
+EXPORT_ALL_DEFAULT_FROM = "2025-12-01"
+EXPORT_ALL_DEFAULT_TICK_DAYS = 1
+EXPORT_ALL_MAX_TICK_DAYS = 7  # same cap as /ticks
+
+#: Size pre-flight, grounded in measured data: the real 1-day tick
+#: file the owner shared is 331,385 rows / 26.4MB (~80 bytes/tick
+#: row) and compresses 10.8x at ZIP level 6; a month of M1 bars
+#: compresses 6.0x.  A bar row is ~75 bytes.  The estimate assumes
+#: 5x compression (below both measured ratios) and 5/7 trading
+#: days.  It refuses before any fetch when the export cannot fit
+#: the Telegram document cap.
+EXPORT_ALL_TARGET_BYTES = 45_000_000  # generated-artifact target
+EXPORT_ALL_HARD_CAP_BYTES = 50_000_000  # Telegram sendDocument cap
+_EXPORT_ALL_BAR_BYTES = 75
+_EXPORT_ALL_TICK_BYTES = 80
+_EXPORT_ALL_TICKS_PER_DAY = 331_386
+_EXPORT_ALL_COMPRESSION = 5.0
+_EXPORT_ALL_TRADING_FRACTION = 5.0 / 7.0
+
+EXPORT_ALL_USAGE = ("usage: /export_all [from] [to] [tick_days]  "
+                    "(dates YYYY-MM-DD, from=2025-12-01, to=today, "
+                    "tick_days 1–7, default 1)")
+
+
+class ExportAllError(Exception):
+    """An honest /export_all refusal — shown to the owner as-is."""
+
+
+def _export_all_estimate_bytes(from_dt: datetime, to_dt: datetime,
+                               tick_days: int) -> float:
+    """Conservative estimated ZIP bytes for the requested export."""
+    days = max(0.0, (to_dt - from_dt).total_seconds() / 86400.0)
+    minutes = days * 1440.0 * _EXPORT_ALL_TRADING_FRACTION
+    bars = 0.0
+    for tf in EXPORT_ALL_TFS:
+        if tf == "D1":
+            bars += days * _EXPORT_ALL_TRADING_FRACTION
+        else:
+            bars += minutes / EXPORT_ALL_TF_MINUTES[tf]
+    raw = bars * _EXPORT_ALL_BAR_BYTES
+    raw += tick_days * _EXPORT_ALL_TICKS_PER_DAY * _EXPORT_ALL_TICK_BYTES
+    return raw / _EXPORT_ALL_COMPRESSION
+
+
+def _export_all_month_chunks(start: datetime, end: datetime):
+    """[start, end) split at UTC month boundaries (00:00 on the 1st)."""
+    chunks = []
+    cur = start
+    while cur < end:
+        if cur.month == 12:
+            nxt = cur.replace(year=cur.year + 1, month=1, day=1)
+        else:
+            nxt = cur.replace(month=cur.month + 1, day=1)
+        nxt = nxt.replace(hour=0, minute=0, second=0, microsecond=0)
+        chunks.append((cur, min(nxt, end)))
+        cur = nxt
+    return chunks
+
+
+def _export_all_write_bars(frame, csv_path: Path, *, first: bool) -> None:
+    """Append one chunk of bars to a TF CSV in /d1 columns.
+
+    Derived frames carry no real_volume/spread (the aggregation
+    only sums volume) — they ride as 0, the feed's own convention
+    for "not reported", never a faked value.
+    """
+    out = frame.reset_index(names="time")
+    for col in ("real_volume", "spread"):
+        if col not in out.columns:
+            out[col] = 0
+    out = out[D1_COLUMNS]
+    out.to_csv(csv_path, mode="w" if first else "a",
+               header=first, index=False)
+
+
+def _export_all_parse_args(args: list[str]):
+    """(from_dt, to_dt_exclusive, tick_days) — ValueError on bad input.
+
+    ``to_dt`` is the start of the day AFTER ``to`` (exclusive end),
+    so the whole ``to`` day is covered; tick_days is clamped to
+    the /ticks cap of 7.
+    """
+    from_s = args[0] if len(args) > 0 else EXPORT_ALL_DEFAULT_FROM
+    to_s = args[1] if len(args) > 1 else None
+    tick_s = args[2] if len(args) > 2 else None
+    try:
+        from_dt = datetime.strptime(from_s, "%Y-%m-%d").replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError("bad from date (YYYY-MM-DD)")
+    if to_s is None:
+        to_date = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+    else:
+        try:
+            to_date = datetime.strptime(to_s, "%Y-%m-%d").replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            raise ValueError("bad to date (YYYY-MM-DD)")
+    if from_dt > to_date:
+        raise ValueError("from is after to")
+    if tick_s is None:
+        tick_days = EXPORT_ALL_DEFAULT_TICK_DAYS
+    else:
+        try:
+            tick_days = int(tick_s)
+        except ValueError:
+            raise ValueError("bad tick_days (1–7)")
+        if tick_days <= 0:
+            raise ValueError("tick_days must be 1–7")
+        tick_days = min(tick_days, EXPORT_ALL_MAX_TICK_DAYS)
+    return from_dt, to_date + timedelta(days=1), tick_days
+
+
+def build_export_all(feed, out_dir, *, from_dt: datetime,
+                     to_dt: datetime, tick_days: int,
+                     now: datetime | None = None):
+    """Build the /export_all ZIP from the live feed.
+
+    Returns (zip_path, manifest).  Raises ExportAllError with an
+    honest message on any refusal/failure; never leaves a partial
+    ZIP or stray CSVs behind.  Streams: each TF is fetched in
+    monthly chunks and appended to its CSV, ticks one day at a
+    time, and the ZIP is written from disk — the whole dataset is
+    never held in memory at once (a 2GB box OOMs on that).
+    """
+    now = now or datetime.now(timezone.utc)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    estimate = _export_all_estimate_bytes(from_dt, to_dt, tick_days)
+    if estimate > EXPORT_ALL_TARGET_BYTES:
+        raise ExportAllError(
+            f"export too large: estimated ZIP "
+            f"{estimate / 1e6:.0f}MB for "
+            f"{from_dt.date()}..{(to_dt - timedelta(days=1)).date()} "
+            f"+ {tick_days}d ticks exceeds the "
+            f"{EXPORT_ALL_TARGET_BYTES / 1e6:.0f}MB Telegram "
+            f"document target — narrow the range or reduce "
+            f"tick_days")
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    tag = (f"{from_dt.strftime('%Y%m%d')}-"
+           f"{(to_dt - timedelta(days=1)).strftime('%Y%m%d')}")
+    work = out_dir / f"export_all_{stamp}"
+    work.mkdir(parents=True, exist_ok=True)
+    zip_path = out_dir / f"mt5-export-{tag}-{stamp}.zip"
+    manifest: dict = {
+        "from": from_dt.date().isoformat(),
+        "to": (to_dt - timedelta(days=1)).date().isoformat(),
+        "tick_days": tick_days,
+        "bars": {}, "ticks": 0,
+        "estimate_bytes": estimate, "zip_bytes": None,
+    }
+    try:
+        csvs: dict[str, Path] = {}
+        derived_csv: dict[str, Path] = {
+            tf: work / f"mt5-{tf}-{tag}.csv"
+            for tf in EXPORT_ALL_DERIVED_SOURCE}
+        derived_first = {tf: True for tf in derived_csv}
+        derived_total = {tf: 0 for tf in derived_csv}
+        for tf in EXPORT_ALL_NATIVE_TFS:
+            csv_path = work / f"mt5-{tf}-{tag}.csv"
+            first = True
+            total = 0
+            for (cs, ce) in _export_all_month_chunks(from_dt, to_dt):
+                try:
+                    frame = feed.bars_range(tf, cs, ce)
+                except Exception as exc:  # noqa: BLE001 - honest error
+                    raise ExportAllError(
+                        f"{tf} export failed: "
+                        f"{type(exc).__name__}: {exc}")
+                frame = MT5Feed._closed_only(frame, tf, now)
+                if len(frame) == 0:
+                    continue
+                _export_all_write_bars(frame, csv_path, first=first)
+                first = False
+                total += len(frame)
+                # The derived TF rides on this chunk: H2 from
+                # closed H1, M3 from closed M1 — the engine's own
+                # derivation, per-chunk exact (chunks split at
+                # midnight, and no H2/M3 bar spans a midnight
+                # boundary).
+                if tf == "H1":
+                    derived = derive_h2(frame, as_of=now)
+                    if len(derived):
+                        _export_all_write_bars(
+                            derived, derived_csv["H2"],
+                            first=derived_first["H2"])
+                        derived_first["H2"] = False
+                        derived_total["H2"] += len(derived)
+                elif tf == "M1":
+                    derived = derive_m3(frame, as_of=now)
+                    if len(derived):
+                        _export_all_write_bars(
+                            derived, derived_csv["M3"],
+                            first=derived_first["M3"])
+                        derived_first["M3"] = False
+                        derived_total["M3"] += len(derived)
+            if total == 0:
+                raise ExportAllError(
+                    f"{tf} export failed: no closed bars in "
+                    f"{from_dt.date()}.."
+                    f"{(to_dt - timedelta(days=1)).date()} — "
+                    f"narrow the range or check the terminal history")
+            manifest["bars"][tf] = total
+            csvs[f"mt5-{tf}-{tag}.csv"] = csv_path
+        for tf, src in EXPORT_ALL_DERIVED_SOURCE.items():
+            if derived_total[tf] == 0:
+                raise ExportAllError(
+                    f"{tf} export failed: no derived bars from "
+                    f"{src} in {from_dt.date()}.."
+                    f"{(to_dt - timedelta(days=1)).date()}")
+            manifest["bars"][tf] = derived_total[tf]
+            csvs[f"mt5-{tf}-{tag}.csv"] = derived_csv[tf]
+        # Ticks: the last tick_days days up to now, one day at a
+        # time — a whole multi-day tick frame in memory is an OOM
+        # on the box.  Oldest day first, so the CSV stays in
+        # chronological order.
+        tick_csv = work / (f"mt5-ticks-{tick_days}d-"
+                           f"{now.strftime('%Y%m%d')}.csv")
+        symbol = getattr(getattr(feed, "cfg", None), "symbol", "") \
+            or getattr(feed, "symbol", "") or ""
+        tick_first = True
+        tick_total = 0
+        for d in range(tick_days - 1, -1, -1):
+            day_end = now - timedelta(days=d)
+            day_start = day_end - timedelta(days=1)
+            try:
+                raw = feed.ticks_range(day_start, day_end)
+            except Exception as exc:  # noqa: BLE001 - honest error
+                raise ExportAllError(
+                    f"ticks export failed: "
+                    f"{type(exc).__name__}: {exc}")
+            norm = normalize_tick_frame(raw, symbol=symbol)
+            if len(norm) == 0:
+                continue
+            norm.to_csv(tick_csv,
+                        mode="w" if tick_first else "a",
+                        header=tick_first, index=False)
+            tick_first = False
+            tick_total += len(norm)
+        if tick_total == 0:
+            raise ExportAllError(
+                "ticks export failed: no ticks in the last "
+                f"{tick_days} day(s) — check the terminal history")
+        manifest["ticks"] = tick_total
+        csvs[f"mt5-ticks-{tick_days}d-{now.strftime('%Y%m%d')}.csv"] = \
+            tick_csv
+        # ZIP from disk (streaming), then the real size check.
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
+                             compresslevel=6) as zf:
+            for arc, path in csvs.items():
+                zf.write(path, arc)
+        size = zip_path.stat().st_size
+        if size > EXPORT_ALL_HARD_CAP_BYTES:
+            raise ExportAllError(
+                f"export too large: the built ZIP is "
+                f"{size / 1e6:.0f}MB, over the "
+                f"{EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB Telegram "
+                f"document cap — narrow the range or reduce "
+                f"tick_days")
+        manifest["zip_bytes"] = size
+        return zip_path, manifest
+    except BaseException:
+        # Never leave a partial ZIP behind.
+        if zip_path.exists():
+            zip_path.unlink(missing_ok=True)
+        raise
+    finally:
+        # The ZIP is the deliverable; the per-TF CSVs are removed.
+        shutil.rmtree(work, ignore_errors=True)
+
+
+@mt5_command("/export_all", "export every timeframe + ticks as one ZIP from the live MT5 feed (default Dec 2025 to today)")
+def _mt5_export_all(ctx: CommandContext, args: list[str]) -> CommandResult:
+    # A slow job: the dispatcher acks at 0.25s and the worker owns
+    # delivery, so this handler just does the work and returns the
+    # document — it never holds the poller itself.
+    try:
+        from_dt, to_dt, tick_days = _export_all_parse_args(args)
+    except ValueError:
+        return CommandResult(text=EXPORT_ALL_USAGE)
+    if ctx.feed is None:
+        return CommandResult(
+            text="export needs the live MT5 feed "
+                 "(not available in this context).")
+    out_dir = Path(ctx.reports_dir) if ctx.reports_dir else Path.cwd()
+    try:
+        zip_path, manifest = build_export_all(
+            ctx.feed, out_dir, from_dt=from_dt, to_dt=to_dt,
+            tick_days=tick_days)
+    except ExportAllError as exc:
+        return CommandResult(text=str(exc))
+    except Exception as exc:  # noqa: BLE001 - honest error, never silence
+        return CommandResult(
+            text=f"export failed: {type(exc).__name__}: {exc}")
+    total_bars = sum(manifest["bars"].values())
+    caption = (f"📦 MT5 export {manifest['from']}..{manifest['to']}: "
+               f"{total_bars} bars across 9 timeframes + "
+               f"{manifest['ticks']} ticks ({tick_days}d), ZIP "
+               f"{manifest['zip_bytes'] / 1e6:.1f}MB — real MT5 bars, "
+               f"closed only, no resampling")
+    return CommandResult(
+        document=zip_path,
+        caption=caption,
+        reply_markup=fmt_next_keyboard("/status", "/ticks", "/d1"))
 
 
 # ------------------------------------------------------------------ /harvest
