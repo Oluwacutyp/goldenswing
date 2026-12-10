@@ -187,6 +187,59 @@ def resolve_record(record: dict, h1: pd.DataFrame,
 SAMPLE_RING_CAP = 1500
 
 
+# ------------------------------------------------- probability calibration
+# Audit P5 fix: the gate measures ECE on the ensemble's raw mean
+# probabilities, and the raw ensemble is systematically
+# overconfident (ECE 0.111 on the holdout — the middle bins read
+# ~0.1 above their hit rate). The rank-band book above is NOT a
+# probability calibrator. Platt scaling (logistic regression on
+# the log-odds of the raw probability) is the calibrator, fitted
+# on FORWARD out-of-fold probs from the TRAIN rows only — never
+# the holdout, never the rows the models themselves trained on
+# (see mtf._forward_oof_probs). Platt is monotonic, so the live
+# percentile ranks it feeds are unchanged.
+
+def fit_platt_calibrator(probs, labels):
+    """Fit a Platt calibrator: logistic regression on the log-odds
+    of the raw probability. Returns the fitted classifier.
+
+    Raises ValueError when the labels carry a single class or
+    fewer than 20 usable rows — a calibrator cannot be fitted
+    from one outcome or from nothing."""
+    from sklearn.linear_model import LogisticRegression
+
+    p = np.asarray(probs, dtype=float)
+    y = np.asarray(labels, dtype=float)
+    mask = np.isfinite(p) & np.isfinite(y)
+    p, y = p[mask], y[mask]
+    if len(np.unique(y)) < 2:
+        raise ValueError(
+            "cannot fit Platt calibrator: labels carry a single "
+            "class")
+    if len(p) < 20:
+        raise ValueError(
+            f"cannot fit Platt calibrator: only {len(p)} usable "
+            "rows")
+    clipped = np.clip(p, 1e-6, 1 - 1e-6)
+    logit = np.log(clipped / (1 - clipped)).reshape(-1, 1)
+    clf = LogisticRegression(C=1.0, max_iter=1000)
+    clf.fit(logit, y)
+    return clf
+
+
+def apply_platt_calibrator(calibrator, probs):
+    """Map raw probabilities through a fitted Platt calibrator.
+
+    Output is clipped to [0.01, 0.99]: a calibrated probability
+    is never stated as certain."""
+    p = np.asarray(probs, dtype=float)
+    clipped = np.clip(p, 1e-6, 1 - 1e-6)
+    logit = np.log(clipped / (1 - clipped)).reshape(-1, 1)
+    out = np.asarray(
+        calibrator.predict_proba(logit), dtype=float)[:, 1]
+    return np.clip(out, 0.01, 0.99)
+
+
 def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
     """F1: realized endpoint return + excursions per horizon for
     a journaled forecast — the resolution side of the outlook.

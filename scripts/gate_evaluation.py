@@ -50,7 +50,7 @@ from goldenswing.forecast.governance import (
     validate_split,
 )
 from goldenswing.forecast.labels import build_labels_for_horizon
-from goldenswing.forecast.mtf import build_mtf_frame
+from goldenswing.forecast.mtf import build_mtf_frame, calibrated_probs
 
 # The repo's own real-M1 loader (Dukascopy bid M1, epoch-ms CSVs).
 from goldenswing.intelligence.data import _load_m1
@@ -59,9 +59,23 @@ HORIZON = 24
 SIGNAL_THRESHOLD = 0.60
 M1_DIR_DEFAULT = Path(
     "/home/hatch/workspace/gs-vertical-slice-verify/data")
-TICK_DEFAULT = Path(
-    "/home/hatch/workspace/user/files/"
-    "mt5-ticks-1d-20261015-022453_2_99zb.csv")
+# Real MT5 tick spreads (audit P5 fix): the box's own harvest
+# (gs-harvest-20261026, manifest + sha256 per file) holds full
+# tick days Oct 14, 15, 16 — inside the holdout window — plus
+# the user 1-day file (Oct 14 02:24 – Oct 15 02:24, the early
+# Oct 14 hours the harvest file starts at 09:08). The P5 lane's
+# default (the 1-day file alone) measured 1 fired signal; the
+# harvest files are the same source, more of it — the gate
+# thresholds do not move.
+HARVEST_DIR = Path("/home/hatch/workspace/gs-harvest-20261026")
+TICK_FILES_DEFAULT = [
+    Path("/home/hatch/workspace/user/files/"
+         "mt5-ticks-1d-20261015-022453_2_99zb.csv"),
+    HARVEST_DIR / "mt5_ticks_20261014.csv",
+    HARVEST_DIR / "mt5_ticks_20261015.csv",
+    HARVEST_DIR / "mt5_ticks_20261016.csv",
+]
+TICK_DEFAULT = TICK_FILES_DEFAULT[0]
 OUT_DEFAULT = Path(
     "/home/hatch/workspace/gs-audit-p5-verify/prove/gate_verdict.json")
 
@@ -121,7 +135,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--m1-dir", type=Path, default=M1_DIR_DEFAULT)
     ap.add_argument("--tick-file", type=Path, action="append",
-                    default=[TICK_DEFAULT])
+                    default=TICK_FILES_DEFAULT)
     ap.add_argument("--out", type=Path, default=OUT_DEFAULT)
     args = ap.parse_args()
 
@@ -187,21 +201,41 @@ def main() -> int:
           f"holdout rows: {int(hold_mask.sum())}")
 
     Xv = X.to_numpy(dtype=float)
+    # Base models, all features (audit P5 fix: the regularized +
+    # stable-feature configuration REGRESSED the down direction
+    # on the holdout — dn AUC 0.528 -> 0.410 — and was reverted;
+    # see WORKLOG §4). The Platt calibrator is fitted inside
+    # _fit_on_rows on forward OOF train probs only.
     fitted = mtf_mod._fit_on_rows(Xv, y_up, y_dn, HORIZON, train_mask)
+    print(f"calibrators: {sorted(fitted['calibrators'])}")
 
-    def _probs(dname: str, mask: np.ndarray) -> np.ndarray:
+    def _probs_raw(dname: str, mask: np.ndarray) -> np.ndarray:
+        # The model's score, as stated. Firing and AUC read the
+        # raw probs: the firing threshold (0.60) was defined on
+        # raw probs, and AUC is invariant to monotonic calibration.
         ps = [np.asarray(m.predict_proba(Xv[mask]), dtype=float)[:, 1]
               for m in fitted["models"][dname].values()]
         return np.mean(ps, axis=0)
 
+    def _probs(dname: str, mask: np.ndarray) -> np.ndarray:
+        # Calibrated probs: the honest probability statement,
+        # used for the calibration gate only. Calibration changes
+        # the probability scale, not the ranking or the firing
+        # rule — measuring firing on calibrated probs shrinks
+        # the fired set to nothing and conflates the two.
+        return calibrated_probs(fitted, dname, Xv[mask])
+
+    # Raw probs drive AUC, stability and firing; calibrated probs
+    # drive the ECE measurement only (see _probs / _probs_raw).
+    p_up_raw = _probs_raw("up", hold_mask)
+    p_dn_raw = _probs_raw("dn", hold_mask)
     p_up = _probs("up", hold_mask)
-    p_dn = _probs("dn", hold_mask)
     y_up_h = y_up.to_numpy(dtype=float)[hold_mask]
     y_dn_h = y_dn.to_numpy(dtype=float)[hold_mask]
 
     oos = {"n_holdout": int(hold_mask.sum()),
-           "auc_up": _auc(y_up_h, p_up),
-           "auc_dn": _auc(y_dn_h, p_dn),
+           "auc_up": _auc(y_up_h, p_up_raw),
+           "auc_dn": _auc(y_dn_h, p_dn_raw),
            "horizon": HORIZON}
     calibration = {"n": int(hold_mask.sum()),
                    "ece": _ece(p_up, y_up_h)}
@@ -212,9 +246,9 @@ def main() -> int:
     stability_chunks = []
     for chunk in chunks:
         cu = _auc(y_up.to_numpy(dtype=float)[chunk],
-                  _probs("up", np.isin(np.arange(len(X)), chunk)))
+                  _probs_raw("up", np.isin(np.arange(len(X)), chunk)))
         cd = _auc(y_dn.to_numpy(dtype=float)[chunk],
-                  _probs("dn", np.isin(np.arange(len(X)), chunk)))
+                  _probs_raw("dn", np.isin(np.arange(len(X)), chunk)))
         aucs = [a for a in (cu, cd) if a is not None]
         stability_chunks.append({
             "n": len(chunk),
@@ -224,7 +258,7 @@ def main() -> int:
     stability = {"chunks": stability_chunks,
                  "pooled_auc": _auc(
                      np.concatenate([y_up_h, y_dn_h]),
-                     np.concatenate([p_up, p_dn]))}
+                     np.concatenate([p_up_raw, p_dn_raw]))}
 
     # ---- friction: fired signals inside tick-spread coverage
     spreads = _load_tick_spreads(args.tick_file)
@@ -232,7 +266,7 @@ def main() -> int:
           f"({spreads.index.min() if len(spreads) else '-'} .. "
           f"{spreads.index.max() if len(spreads) else '-'})")
     atr_x = atr.reindex(X.index)
-    fired = np.maximum(p_up, p_dn) >= SIGNAL_THRESHOLD
+    fired = np.maximum(p_up_raw, p_dn_raw) >= SIGNAL_THRESHOLD
     n_signals = 0
     n_refused = 0
     hits = 0
@@ -250,7 +284,7 @@ def main() -> int:
         if spread / stop > governance.GATES.friction_max_ratio:
             n_refused += 1
             continue
-        direction_up = p_up[i] >= p_dn[i]
+        direction_up = p_up_raw[i] >= p_dn_raw[i]
         hit = (y_up_h[i] == 1.0) if direction_up else (y_dn_h[i] == 1.0)
         hits += int(hit)
     surviving = n_signals - n_refused

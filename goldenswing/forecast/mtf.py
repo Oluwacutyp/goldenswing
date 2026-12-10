@@ -214,8 +214,46 @@ def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
     return out
 
 
+def _forward_oof_probs(Xv, y_up, y_dn, horizon: int, rows
+                       ) -> tuple[np.ndarray, dict]:
+    """Forward out-of-fold probs on the train rows, for the
+    probability calibrator.
+
+    Split the train rows chronologically: fit clone models on the
+    first 70%, predict the last 30%. The split is the LIVE
+    direction (past trains, future is predicted) with a horizon
+    purge on the fit side (a fit row's label window must end
+    before the predict block starts), so the OOF probs come from
+    models that never saw the predicted rows' outcomes. Returns
+    (predict_idx, {direction: {model: probs}}); empty when too
+    few rows to split honestly.
+    """
+    pos = np.flatnonzero(np.asarray(rows))
+    n = len(pos)
+    if n < 200:
+        return pos[:0], {}
+    cut = int(n * 0.70)
+    fit_rows = pos[:cut]
+    pred_rows = pos[cut:]
+    # Horizon purge on the fit side.
+    fit_rows = fit_rows[fit_rows + horizon < pos[cut]]
+    if len(fit_rows) < 50 or len(pred_rows) < 20:
+        return pos[:0], {}
+    oof: dict[str, dict] = {}
+    for dname, y in (("up", y_up), ("dn", y_dn)):
+        yy = y.to_numpy(dtype=float)
+        oof[dname] = {}
+        for name, model in make_models(0).items():
+            model.fit(Xv[fit_rows], yy[fit_rows])
+            oof[dname][name] = np.asarray(
+                model.predict_proba(Xv[pred_rows]), dtype=float)[:, 1]
+    return pred_rows, oof
+
+
 def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows) -> dict:
     """Fit one horizon's models on explicit MTF-frame rows."""
+    from .calibration import fit_platt_calibrator
+
     spec = spec_for(horizon)
     models: dict[str, dict] = {}
     base_rates: dict[str, float] = {}
@@ -226,8 +264,45 @@ def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows) -> dict:
             model.fit(Xv[rows], yy)
             models[dname][name] = model
         base_rates[dname] = float(yy.mean())
+    # Probability calibration (audit P5 fix): one Platt
+    # calibrator per direction, fitted on FORWARD out-of-fold
+    # probs from these train rows only. The calibrator never sees
+    # the holdout, and the OOF probs come from models trained on
+    # earlier rows predicting later ones. No calibrator when too
+    # few rows: the raw probs are used and the gate's ECE
+    # measures them as they are.
+    calibrators: dict[str, object] = {}
+    oof_idx, oof = _forward_oof_probs(Xv, y_up, y_dn, horizon, rows)
+    if len(oof_idx):
+        for dname, y in (("up", y_up), ("dn", y_dn)):
+            yy = y.to_numpy(dtype=float)[oof_idx]
+            ps = np.mean([oof[dname][m] for m in oof[dname]], axis=0)
+            try:
+                calibrators[dname] = fit_platt_calibrator(ps, yy)
+            except ValueError:
+                pass
     return {"models": models, "base_rates": base_rates,
-            "spec": asdict(spec), "labelled_bars": int(rows.sum())}
+            "spec": asdict(spec), "labelled_bars": int(rows.sum()),
+            "calibrators": calibrators}
+
+
+def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
+    """Ensemble mean probs for one direction, calibrated when the
+    fitted dict carries a Platt calibrator for it.
+
+    The calibrator is monotonic, so the ranking of the raw probs
+    is preserved — only the stated probability moves toward the
+    empirical rate. Without a calibrator the raw mean is
+    returned unchanged."""
+    from .calibration import apply_platt_calibrator
+
+    ps = [np.asarray(m.predict_proba(Xrows), dtype=float)[:, 1]
+          for m in fitted["models"][dname].values()]
+    p = np.mean(ps, axis=0) if ps else np.full(len(Xrows), np.nan)
+    cal = (fitted.get("calibrators") or {}).get(dname)
+    if cal is not None:
+        p = apply_platt_calibrator(cal, p)
+    return p
 
 
 def _validate_bundle(bundle) -> tuple[bool, str]:
