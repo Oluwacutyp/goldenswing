@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
+from .structure import structure_member
 from .walkforward import make_models
 
 BUNDLE_VERSION = "forecast-bundle-v2"
@@ -145,6 +146,17 @@ def build_mtf_frame(frames: dict, *, as_of=None) -> pd.DataFrame:
     if not blocks:
         raise ValueError("cannot build MTF frame: no usable TF frames")
     X = pd.concat(blocks, axis=1)
+    # Multi-day swing-range structure (forecast down signal):
+    # position in the trailing 5/10/20-day H1 range, distance
+    # from the 10-day swing low, and the 20-day range width.
+    # The existing per-TF range_pos uses 20-bar windows — the
+    # wrong window for a 10-day swing range. Computed from the
+    # H1 frame only, trailing-only; the as_of guard above
+    # already refused any frame bar after the decision instant.
+    from .structure import build_structure_features
+
+    X = pd.concat([X, build_structure_features(h1, as_of=as_of)],
+                  axis=1)
     # Cross-timeframe agreement: share of available TFs trending up.
     trend_cols = [c for c in X.columns if c.endswith("_trend")]
     if trend_cols:
@@ -196,7 +208,8 @@ def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
         }
         if train_mask.sum() >= 50 and hold_mask.sum() >= 10:
             try:
-                val = _fit_on_rows(Xv, y_up, y_dn, h, train_mask)
+                val = _fit_on_rows(Xv, y_up, y_dn, h, train_mask,
+                                   list(X.columns))
                 for dname, y in (("up", y_up), ("dn", y_dn)):
                     yy = y.to_numpy(dtype=float)[hold_mask]
                     if len(np.unique(yy)) < 2:
@@ -214,7 +227,8 @@ def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
     return out
 
 
-def _forward_oof_probs(Xv, y_up, y_dn, horizon: int, rows
+def _forward_oof_probs(Xv, y_up, y_dn, horizon: int, rows,
+                       feature_names=None
                        ) -> tuple[np.ndarray, dict]:
     """Forward out-of-fold probs on the train rows, for the
     probability calibrator.
@@ -247,11 +261,29 @@ def _forward_oof_probs(Xv, y_up, y_dn, horizon: int, rows
             model.fit(Xv[fit_rows], yy[fit_rows])
             oof[dname][name] = np.asarray(
                 model.predict_proba(Xv[pred_rows]), dtype=float)[:, 1]
+        # The structure score needs no fitting: it reads the
+        # predict rows directly, so its OOF probs are the score
+        # itself — and the Platt calibrator is fitted on the
+        # blend that includes it, exactly as the live ensemble
+        # is built.
+        member = structure_member(dname, feature_names)
+        if member is not None:
+            oof[dname]["structure"] = np.asarray(
+                member.predict_proba(Xv[pred_rows]), dtype=float)[:, 1]
     return pred_rows, oof
 
 
-def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows) -> dict:
-    """Fit one horizon's models on explicit MTF-frame rows."""
+def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows,
+                 feature_names=None) -> dict:
+    """Fit one horizon's models on explicit MTF-frame rows.
+
+    ``feature_names`` are the columns of ``Xv`` in order; when
+    they include the swing-range columns, the structure score
+    joins each direction's ensemble as an equal-weight member
+    (see structure.StructureScore) — the simple mean is the
+    system's own ensembling convention, so no weight is fitted.
+    Omitted, the ensemble is just the 3 learned models (an older
+    frame without the structure block)."""
     from .calibration import fit_platt_calibrator
 
     spec = spec_for(horizon)
@@ -263,6 +295,9 @@ def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows) -> dict:
         for name, model in make_models(0).items():
             model.fit(Xv[rows], yy)
             models[dname][name] = model
+        member = structure_member(dname, feature_names)
+        if member is not None:
+            models[dname]["structure"] = member
         base_rates[dname] = float(yy.mean())
     # Probability calibration (audit P5 fix): one Platt
     # calibrator per direction, fitted on FORWARD out-of-fold
@@ -272,7 +307,8 @@ def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows) -> dict:
     # few rows: the raw probs are used and the gate's ECE
     # measures them as they are.
     calibrators: dict[str, object] = {}
-    oof_idx, oof = _forward_oof_probs(Xv, y_up, y_dn, horizon, rows)
+    oof_idx, oof = _forward_oof_probs(Xv, y_up, y_dn, horizon, rows,
+                                      feature_names)
     if len(oof_idx):
         for dname, y in (("up", y_up), ("dn", y_dn)):
             yy = y.to_numpy(dtype=float)[oof_idx]
@@ -416,7 +452,7 @@ def train_from_frames(frames: dict, out_path: str | Path, *,
         y_up = labels["y_up"].reindex(X.index)
         y_dn = labels["y_dn"].reindex(X.index)
         known = y_up.notna().to_numpy()
-        horizons[h] = _fit_on_rows(Xv, y_up, y_dn, h, known)
+        horizons[h] = _fit_on_rows(Xv, y_up, y_dn, h, known, keep)
         horizons[h]["definition"] = (
             f"big move = favourable excursion >= "
             f"{spec_for(h).fav_mult:g}x ATR before adverse >= "

@@ -206,7 +206,8 @@ def main() -> int:
     # on the holdout — dn AUC 0.528 -> 0.410 — and was reverted;
     # see WORKLOG §4). The Platt calibrator is fitted inside
     # _fit_on_rows on forward OOF train probs only.
-    fitted = mtf_mod._fit_on_rows(Xv, y_up, y_dn, HORIZON, train_mask)
+    fitted = mtf_mod._fit_on_rows(Xv, y_up, y_dn, HORIZON, train_mask,
+                                  list(X.columns))
     print(f"calibrators: {sorted(fitted['calibrators'])}")
 
     def _probs_raw(dname: str, mask: np.ndarray) -> np.ndarray:
