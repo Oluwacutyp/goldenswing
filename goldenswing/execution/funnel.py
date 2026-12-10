@@ -179,6 +179,11 @@ _CODE_TO_CATEGORY = {
     "order.duplicate_working": CATEGORY_EXECUTION,
     "order.unclassified": CATEGORY_EXECUTION,
     "order.sizing_mode": CATEGORY_HARD_RISK,
+    # Audit P0: the degraded-feed refusal at the shared order
+    # boundary — the order never left the engine, so it is an
+    # execution-stage refusal (category 9), like a broker
+    # no-connection refusal.
+    "feed.stale": CATEGORY_EXECUTION,
 }
 
 
@@ -673,6 +678,8 @@ def classify_reason(reason: str) -> str:
         return "path.paused"
     if "market_closed" in low or "market closed" in low:
         return "path.market_closed"
+    if "feed stale" in low or "feed degraded" in low:
+        return "feed.stale"
     if "playbook_error" in low or "exception" in low:
         return "path.exception"
     return "gate.location"

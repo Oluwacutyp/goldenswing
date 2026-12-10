@@ -30,18 +30,45 @@ def _now_iso() -> str:
 
 
 class TradeJournal:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, provenance: dict | None = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        #: Run provenance stamped on every record (audit P0):
+        #: {"commit", "dirty_tree", "run_id"} — set by the runner
+        #: at start via :meth:`set_provenance`.  None = unknown
+        #: provenance (a journal opened outside a run); records
+        #: then carry no provenance fields, never invented ones.
+        self.provenance: dict | None = (
+            dict(provenance) if provenance else None)
         #: Unreadable lines skipped by the most recent read (torn
         #: final line after a crash mid-append, corrupt bytes) —
         #: set by every records()/records_with_health() call so
         #: surfaces can report damage instead of hiding it.
         self.last_read_bad_lines = 0
 
+    def set_provenance(self, provenance: dict | None = None,
+                       **fields) -> None:
+        """Set the run provenance stamped on every later record.
+
+        Called once by the runner at start, as
+        ``set_provenance(**provenance_fields(...))``.  Records
+        already written keep whatever they carried — provenance
+        is a run-start fact, never retrofitted.
+        """
+        merged = dict(provenance) if provenance else {}
+        merged.update(fields)
+        self.provenance = merged or None
+
     # ------------------------------------------------------------ writing
     def append(self, record: dict) -> dict:
         record = {"ts": _now_iso(), **record}
+        if self.provenance:
+            # Audit P0: every record carries the build commit, the
+            # dirty flag and the run id — setdefault, so a caller
+            # that already names them (evaluation records, the
+            # manifest) keeps its own values.
+            for key in ("commit", "dirty_tree", "run_id"):
+                record.setdefault(key, self.provenance.get(key))
         with self.path.open("a") as fh:
             fh.write(json.dumps(record, default=str) + "\n")
         return record

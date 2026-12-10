@@ -197,6 +197,8 @@ from .entry_gates import (
 from .executor import OrderRequest, OrderResult, PendingOrder
 from ..engine.runtime import DeterministicRuntime
 from .learning import TradeJournal
+from .source_snapshot import (capture_source_snapshot,
+                             provenance_fields, save_source_snapshot)
 from .mt5 import MT5Executor, build_ladder, select_order_type
 from .mt5_isolated import NativeCallKilled, isolated_pair
 from .funnel import (assessment_block as _assessment_block,
@@ -2107,6 +2109,14 @@ class MT5Runner:
         # (provenance is a journal fact now, not a memory).
         self._run_id: str = uuid.uuid4().hex[:12]
         self._build_commit_cache: str | None = None
+        self._source_snapshot_cache: dict | None = None
+        # Audit P0: the run's source provenance, stamped on every
+        # journal record from here on.  The journal exists already
+        # (created earlier in __init__); the snapshot is computed
+        # once per run and cached — the git calls run once, never
+        # per record.
+        self.journal.set_provenance(provenance_fields(
+            self._source_snapshot(), self._run_id))
         self._config_fingerprint_cache: str | None = None
         self._funnel_seq: int = 0
         self._funnel_counts: dict[str, dict] = {}
@@ -2260,6 +2270,11 @@ class MT5Runner:
             # Ruling-6 entry friction gate — its own leg, NOT the
             # hard-lines cost_gate leg (separate mechanisms).
             leg = "friction_gate"
+        elif reason.startswith("feed:"):
+            # Audit P0: the degraded-feed refusal is its own leg —
+            # a feed loss must be countable apart from every other
+            # refusal, so /status can say the feed blocked it.
+            leg = "feed"
         elif reason.startswith("cost_gate"):
             leg = "cost_gate"
         else:
@@ -2324,6 +2339,24 @@ class MT5Runner:
                 commit = ""
         self._build_commit_cache = commit or "unknown"
         return self._build_commit_cache
+
+    def _source_snapshot(self) -> dict:
+        """The run's source snapshot (audit P0): HEAD commit, dirty
+        flag, uncommitted diff + its hash.  Computed once per run
+        and cached — the same git calls the manifest used to make
+        inline, now shared, so the manifest, the journal
+        provenance and the saved diff copy all name the same
+        source.  Never raises (a runtime without git snapshots
+        as unknown/None, honestly)."""
+        if self._source_snapshot_cache is None:
+            try:
+                self._source_snapshot_cache = \
+                    capture_source_snapshot(REPO_ROOT)
+            except Exception:  # noqa: BLE001 - never raises
+                self._source_snapshot_cache = {
+                    "commit": "unknown", "dirty_tree": None,
+                    "diff": "", "diff_hash": None}
+        return self._source_snapshot_cache
 
     def _config_fingerprint(self) -> str:
         """Hash of the EFFECTIVE decision config (post /set store):
@@ -6300,17 +6333,19 @@ class MT5Runner:
         runtime manifest…" — a live terminal call after the
         warm-start fetch, when the terminal is busiest).  When no
         acct is supplied the old feed call is the fallback.
+        Audit P0: the source snapshot is shared (one computation
+        per run, cached) — the manifest, the journal provenance
+        and the saved diff copy all name the same source.  A dirty
+        tree is NAMED here (dirty_tree + diff_hash + the saved
+        diff copy next to the journal), never silently accepted.
         """
-        dirty = None
-        try:
-            out = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "status",
-                 "--porcelain"], capture_output=True, text=True,
-                timeout=3)
-            if out.returncode == 0:
-                dirty = bool(out.stdout.strip())
-        except Exception:
-            dirty = None
+        _snap = self._source_snapshot()
+        dirty = _snap.get("dirty_tree")
+        if _snap.get("diff"):
+            # Save the diff copy at run start, next to the journal,
+            # so a later audit can reconstruct exactly what ran.
+            save_source_snapshot(
+                _snap, self.cfg.journal_path.parent, self._run_id)
         # Dynamic Kelly fraction at start (owner refinement
         # 2026-12-07): the manifest journals the LIVE fraction +
         # its evidence, not just the cap — what sizes the trades
@@ -6349,6 +6384,7 @@ class MT5Runner:
             self.journal.append({
                 "type": "manifest", "run_id": self._run_id,
                 "commit": self._build_commit(), "dirty_tree": dirty,
+                "diff_hash": _snap.get("diff_hash"),
                 "config_fingerprint": self._config_fingerprint(),
                 "symbol": self.cfg.symbol,
                 "feed": type(getattr(self, "feed", None)).__name__
@@ -19473,6 +19509,58 @@ class MT5Runner:
                 str(getattr(sig, "setup_key", "") or ""),
                 str(getattr(sig, "trigger_key", "") or ""))
 
+    def _feed_degraded(self, now: datetime | None = None
+                       ) -> tuple[bool, str]:
+        """Is the feed lost, in the health monitor's own vocabulary
+        (audit P0 — fail-closed, not a warning)?
+
+        "stale" (no tick inside the threshold while the market is
+        open or its state is unknown) is a genuine feed loss: the
+        feed was there and is gone, and the engine must refuse new
+        submissions.  "live" is healthy.  "closed_expected" is the
+        calendar pause on a KNOWN closed market — not a failure,
+        and the market-open gate downstream refuses orders there
+        anyway, so this gate does not fire on it (a pause must
+        never be mislabelled a feed loss).
+
+        "no_ticks" (nothing ever arrived) is NOT a gate: it is the
+        pre-first-tick / startup state.  In the live loop an order
+        attempt before the first tick cannot happen — the order
+        path is tick-driven and warmup candidates are
+        execution-ineligible — and the market-open gate is the
+        backstop for a feed that never connected (it fail-closes
+        when the feed cannot answer).  Gating on no-ticks broke
+        the standing contract that an eligible signal places an
+        order (test_gs_execution_isolation and
+        test_h1_trigger_handoff — 16 neighbour failures, all this
+        refusal) and would refuse the P2/P4 demo re-fires, which
+        drive orders without noting health ticks.  The boundary is
+        pinned by test_no_tick_yet_does_not_block_eligible_order.
+        ``now`` defaults to the tick clock (the last tick's own
+        time) and falls back to the wall clock — the same clock
+        the order path already reads.  A missing health monitor
+        cannot prove the feed healthy and refuses: the monitor is
+        created unconditionally in __init__, so this is a backstop,
+        never the live path.
+        """
+        health = getattr(self, "_health", None)
+        if health is None:
+            return True, "feed degraded: no health monitor"
+        if now is None:
+            now = _tick_now_utc(getattr(self, "_last_tick", None))
+        state = health.tick_state(now)
+        if state == "stale":
+            age = health.tick_age_sec(now)
+            age_txt = (f"{age:.0f}s" if age is not None
+                       else "unknown time")
+            return True, (
+                f"feed stale: no tick for {age_txt} "
+                f"(threshold {health.tick_stale_sec:.0f}s) while "
+                "the market is open or unknown")
+        # "no_ticks" is startup, not a loss — see the docstring.
+        # "live" / "closed_expected" are not feed failures.
+        return False, ""
+
     def _place_live_order(self, pb, sig, stats: dict,
                           verdict: dict | None = None,
                           entry_bar: int | None = None,
@@ -19539,6 +19627,27 @@ class MT5Runner:
                 f"mt5: order refused {pb.name}: "
                 f"execution-ineligible stamp ({_code}) — "
                 "warmup / ineligible candidate never submitted")
+            return
+        # Audit P0 — degraded state blocks execution on feed loss
+        # (fail-closed, not a warning).  A stale tick / no tick
+        # while the market is open or unknown means the engine is
+        # flying blind: the order is refused at the shared order
+        # boundary, the refusal is recorded with its reason, and
+        # nothing is submitted.  The check runs per order attempt,
+        # so a fresh tick (tick_state back to "live") IS the proof
+        # that re-opens the gate — resume needs no second
+        # mechanism, and a calendar pause never trips it (a known
+        # closed market reads "closed_expected", not degraded).
+        _degraded, _degraded_reason = self._feed_degraded()
+        if _degraded:
+            self._record_blocked(
+                f"feed: {_degraded_reason} (feed.stale) — no "
+                "submission while degraded",
+                pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: "
+                f"{_degraded_reason} (feed.stale) — no submission "
+                "while degraded")
             return
         # Survey finding 4.3: the judgment thesis lifecycle is
         # EVIDENCE at the shared order boundary, never a refusal
