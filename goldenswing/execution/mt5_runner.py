@@ -8837,6 +8837,25 @@ class MT5Runner:
         except Exception as exc:  # noqa: BLE001 — status must not die
             return f"book evaluation: unavailable ({exc})"
 
+    def lifecycle_report_line(self) -> str:
+        """One /status Lifecycle block (audit P2): every route's
+        full lifecycle counts — evaluated, candidate, accepted,
+        rejected, submitted, filled, managed, closed, fully
+        graded — with reason codes and the live/analytical split,
+        folded from this runner's own journal by
+        lifecycle_ledger (a pure fold: it decides nothing and
+        changes no order path).  Historical warmup/replay
+        candidates are labelled as such, never as live trades."""
+        try:
+            from . import lifecycle_ledger as _ledger
+
+            return "\n".join(_ledger.render_lines(
+                _ledger.build_ledger(
+                    self.journal.records(),
+                    registered_names=_ledger.ALL_ROUTES)))
+        except Exception as exc:  # noqa: BLE001 — status must not die
+            return f"lifecycle: unavailable ({exc})"
+
     def coverage_report_line(self) -> str:
         """One /status Coverage block (Pass 9): the standing
         account of covered situation configurations and open

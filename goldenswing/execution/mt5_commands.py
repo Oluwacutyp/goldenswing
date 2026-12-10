@@ -792,6 +792,18 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             lines.append(fmt_section("🧭", "Coverage"))
             lines.append(coverage_report())
             lines.append("")
+    # Audit P2 lifecycle: every route's full lifecycle counts
+    # (evaluated through fully graded, with reason codes and
+    # the live/analytical split) — from the runner's
+    # lifecycle_report_line.  Guarded — old runners lack it.
+    if ctrl is not None:
+        lifecycle_report = getattr(ctrl,
+                                   "lifecycle_report_line",
+                                   None)
+        if callable(lifecycle_report):
+            lines.append(fmt_section("🔁", "Lifecycle"))
+            lines.append(lifecycle_report())
+            lines.append("")
     # Pass 9 book-vs-S1 grading: thesis survival per family
     # and per situation cell — from the runner's
     # book_grading_line.  Guarded — old runners lack it.
