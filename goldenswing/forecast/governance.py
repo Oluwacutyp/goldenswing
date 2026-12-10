@@ -82,6 +82,44 @@ def chronological_split(n: int, holdout_frac: float = 0.20,
     return train, holdout
 
 
+def anchored_split(n: int, holdout_start: int, horizon: int = 24
+                   ) -> tuple[np.ndarray, np.ndarray]:
+    """Time-ordered train/holdout split with a FIXED holdout window.
+
+    The holdout starts at row ``holdout_start`` — a fixed position,
+    not a fraction of the row count. When earlier data is prepended
+    to train (the forecast bottoming-data lane: Dec 2025 – Mar 2026
+    M1 added ahead of the Apr–Oct 2026 frame), the holdout rows do
+    not move: the same rows, the same decision instant, the same
+    test. The 80/20 procedure detail changes only in this one way
+    — the holdout is a fixed window rather than 20% of a larger
+    set — because the holdout is the test, and moving the test to
+    make it pass is not an option. Train rows whose label window
+    (``horizon`` bars forward) reaches into the holdout are purged,
+    exactly as in ``chronological_split``. Returns (train_idx,
+    holdout_idx) as sorted int arrays.
+
+    On the base frame (2316 rows, holdout starting at 1852) this
+    returns exactly what ``chronological_split(2316, 0.20, 24)``
+    returns — the anchored split reproduces the fractional split
+    where the frame has not grown; it only stops the holdout from
+    drifting once it has.
+    """
+    if n <= 0:
+        raise ValueError("cannot split: no rows")
+    if not 0 < holdout_start < n:
+        raise ValueError(
+            f"cannot split {n} rows: holdout start {holdout_start} "
+            "is not inside the frame")
+    if holdout_start <= horizon:
+        raise ValueError(
+            f"cannot split {n} rows: holdout start {holdout_start} "
+            f"leaves no purged train with horizon {horizon}")
+    train = np.arange(0, holdout_start - horizon, dtype=int)
+    holdout = np.arange(holdout_start, n, dtype=int)
+    return train, holdout
+
+
 def validate_split(train_idx, holdout_idx, horizon: int = 24
                    ) -> None:
     """Raise ValueError unless the split is chronological and

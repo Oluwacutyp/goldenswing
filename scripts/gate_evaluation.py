@@ -1,12 +1,20 @@
 """Gate evaluation (audit P5 demo): prove the forecast against the
 predeclared gates on real data, then print the honest verdict.
 
-Runs over real Dukascopy M1 (Apr–Oct 2026) aggregated to closed
-H1/M5/M15/H4/D1, with real tick spreads (2026-10-14) for the
-friction gate. Nothing here builds a new forecaster: the models
-are the forecast module's own (``mtf._fit_on_rows``) fitted on
-TRAIN rows only, and the gates are the predeclared
-``p5-gates-v1`` contract in ``goldenswing/forecast/governance.py``.
+Runs over real Dukascopy M1 (Dec 2025–Oct 2026: the Apr–Oct 2026
+base plus Dec 2025–Mar 2026 fetched earlier M1, train only),
+aggregated to closed H1/M5/M15/H4/D1, with real tick spreads
+(2026-10-14) for the friction gate. Nothing here builds a new
+forecaster: the models are the forecast module's own
+(``mtf._fit_on_rows``) fitted on TRAIN rows only, and the gates
+are the predeclared ``p5-gates-v1`` contract in
+``goldenswing/forecast/governance.py``. The holdout is a FIXED
+window (2026-09-21 11:00 .. 2026-10-16 13:00 UTC, 440 labelled
+rows) — the same rows, the same as_of, the same verdict
+procedure as the base run — because earlier data goes to train
+only and the holdout is the test: the 80/20 procedure detail
+changes only in that the holdout is now a fixed window rather
+than 20% of a larger set.
 
 What it measures:
 - out_of_sample: chronological 80/20 split with a 24-bar horizon
@@ -45,7 +53,7 @@ from goldenswing.backtest.mtf12 import resample_bars
 from goldenswing.forecast import governance
 from goldenswing.forecast import mtf as mtf_mod
 from goldenswing.forecast.governance import (
-    chronological_split,
+    anchored_split,
     evaluate_gates,
     validate_split,
 )
@@ -57,6 +65,14 @@ from goldenswing.intelligence.data import _load_m1
 
 HORIZON = 24
 SIGNAL_THRESHOLD = 0.60
+# Train starts at the first fetched earlier month (Dec 2025).
+# The bottoming regime (Mar 2026) needs ~63 weekday D1 bars of
+# feature warmup before its rows are usable, so the fetch starts
+# 2025-12-01 and the first usable new rows land in early Mar 2026.
+TRAIN_START = pd.Timestamp("2025-12-01", tz="UTC")
+# Frozen holdout: the base run's first holdout row. The anchored
+# split holds this timestamp fixed; train grows only before it.
+HOLDOUT_START = pd.Timestamp("2026-09-21 11:00", tz="UTC")
 M1_DIR_DEFAULT = Path(
     "/home/hatch/workspace/gs-vertical-slice-verify/data")
 # Real MT5 tick spreads (audit P5 fix): the box's own harvest
@@ -139,7 +155,7 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=OUT_DEFAULT)
     args = ap.parse_args()
 
-    m1 = _load_m1(args.m1_dir, pd.Timestamp("2026-04-01", tz="UTC"),
+    m1 = _load_m1(args.m1_dir, TRAIN_START,
                   pd.Timestamp("2026-10-19T13:59:00Z"))
     print(f"M1 bars: {len(m1)} ({m1.index.min()} .. {m1.index.max()})")
     frames = _aggregate(m1)
@@ -187,10 +203,27 @@ def main() -> int:
     known = y_up.notna().to_numpy() & y_dn.notna().to_numpy()
     print(f"labelled rows: {int(known.sum())} of {len(X)}")
 
-    # ---- chronological split with horizon purge
-    train_idx, hold_idx = chronological_split(
-        len(X), holdout_frac=0.20, horizon=HORIZON)
+    # ---- anchored split with horizon purge: the holdout is a
+    # FIXED window (first row HOLDOUT_START), not 20% of the grown
+    # frame. Earlier data goes to train only; the holdout rows,
+    # as_of, and verdict procedure are the same as the base run.
+    # The first holdout row must be present in the frame at
+    # exactly its frozen timestamp — if it is not, the frame
+    # moved and the run refuses rather than silently testing
+    # different rows.
+    hold_pos = int(X.index.searchsorted(HOLDOUT_START))
+    if hold_pos >= len(X) or X.index[hold_pos] != HOLDOUT_START:
+        raise ValueError(
+            "frozen holdout start "
+            f"{HOLDOUT_START} not in frame (first row at/after "
+            f"it: {X.index[hold_pos] if hold_pos < len(X) else None})"
+            " — the holdout moved; refusing to test other rows")
+    train_idx, hold_idx = anchored_split(len(X), hold_pos,
+                                         horizon=HORIZON)
     validate_split(train_idx, hold_idx, horizon=HORIZON)
+    print(f"split: anchored fixed window — holdout starts "
+          f"{X.index[hold_idx[0]]} (row {hold_idx[0]} of {len(X)}), "
+          f"train M1 from {TRAIN_START}")
     train_mask = np.zeros(len(X), dtype=bool)
     train_mask[train_idx] = True
     train_mask &= known
@@ -303,6 +336,16 @@ def main() -> int:
                        "labelled": int(known.sum()),
                        "n_train": int(train_mask.sum()),
                        "n_holdout": int(hold_mask.sum())}
+    verdict["split"] = {
+        "procedure": "anchored fixed window",
+        "train_m1_start": str(TRAIN_START),
+        "holdout_start": str(HOLDOUT_START),
+        "holdout_first_row": str(X.index[hold_idx[0]]),
+        "holdout_last_row": str(X.index[hold_idx[-1]]),
+        "reason": ("the holdout is the test: earlier data goes to "
+                   "train only, so the holdout is a fixed window "
+                   "rather than 20% of a larger set"),
+    }
     verdict["as_of"] = str(as_of)
 
     print()
