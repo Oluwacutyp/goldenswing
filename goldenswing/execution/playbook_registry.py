@@ -226,6 +226,17 @@ class PlaybookSpec:
     #: parameters require chronological, cost-aware demo
     #: evaluation before they may resolve here (rulings §4).
     management_horizon: str = "intraday"
+    #: The D1+H4 anchor (gs-core v0.3 port): True when this
+    #: playbook trades INDEPENDENTLY of the anchor — the anchor
+    #: still records its side on the judgment, but its action is
+    #: "independent" and it never names itself in an abstain
+    #: reason.  Default False for every playbook today: the
+    #: anchor research (sweep & reclaim against H4 bias, -0.40 /
+    #: -0.45 ATR in both halves) supports the anchor for all of
+    #: them, including sweeps.  The owner declares independence
+    #: per playbook later, by setting this flag — never by
+    #: special-casing the judgment.
+    anchor_independent: bool = False
     #: MarketSituation Pass 2 (SPEC §4.4 / §8.4): the chart
     #: studies this family declares for its chart clocks —
     #: METADATA ONLY in this pass; the consumer is the chart

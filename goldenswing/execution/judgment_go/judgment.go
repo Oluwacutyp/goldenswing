@@ -485,6 +485,7 @@ type structure struct {
 	adrPct                *float64
 	situation             json.RawMessage // nil when absent
 	marketContext         json.RawMessage // nil when absent
+	anchor                json.RawMessage // nil when absent (hand-built)
 	entryLevel            *float64
 	stopLevel             *float64
 	targetLevel           *float64
@@ -627,10 +628,18 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 		session = strOrNil(get(context, "session"))
 	}
 
+	// The D1+H4 anchor (gs-core v0.3 port): from the snapshot's
+	// D1/H4 biases + regime confidences, exactly the Python
+	// compute_anchor reading. Recorded, never a vote.
+	anchorOJ := computeAnchor(biasD1, biasH4,
+		regimeConfOf(mc, "D1"), regimeConfOf(mc, "H4"),
+		direction, boolOf(get(mc, "anchor_independent")))
+
 	st := &structure{
 		phase:            phase,
 		biasD1:           biasD1,
 		biasH4:           biasH4,
+		anchor:           ojBytes(anchorOJ),
 		asymmetryTotal:   scoreTotal,
 		asymmetryFloor:   floor,
 		asymmetryFlipped: boolOf(get(inferred, "score_flipped")),
@@ -808,6 +817,170 @@ func biasOf(v any) *int {
 		return &i
 	}
 	return nil
+}
+
+// computeAnchor mirrors market_context.compute_anchor exactly:
+// same fields, same strings, strength rounded to 4 decimals. The
+// D1+H4 anchor (gs-core v0.3 port): side = sign agreement of the
+// discrete biases (both ±1 and equal — exactly the Rust rule with
+// |bias| = 1 > 0.15); strength = mean D1/H4 regime_confidence when
+// measured, else nil (never invented). NEVER a vote — the htf_bias
+// read already votes the agreement once. Key order is the Python
+// dict's (side, strength, d1_bias, h4_bias, action, reason).
+func computeAnchor(biasD1, biasH4 *int, confD1, confH4 *float64,
+	direction int, independent bool) oj {
+	var d1, h4 *int
+	if biasD1 != nil && (*biasD1 == 1 || *biasD1 == -1) {
+		d1 = biasD1
+	}
+	if biasH4 != nil && (*biasH4 == 1 || *biasH4 == -1) {
+		h4 = biasH4
+	}
+	side := 0
+	if d1 != nil && h4 != nil && *d1 == *h4 {
+		side = *d1
+	}
+	var strength *float64
+	var confs []float64
+	for _, c := range []*float64{confD1, confH4} {
+		if c != nil && !math.IsNaN(*c) && !math.IsInf(*c, 0) {
+			confs = append(confs, *c)
+		}
+	}
+	if side != 0 && len(confs) > 0 {
+		sum := 0.0
+		for _, c := range confs {
+			sum += c
+		}
+		s := pyRound(sum/float64(len(confs)), 4)
+		strength = &s
+	}
+	var action string
+	switch {
+	case independent:
+		action = "independent"
+	case direction != 1 && direction != -1:
+		action = "no_direction"
+	case side == 0:
+		action = "no_anchor"
+	case side == direction:
+		action = "with"
+	default:
+		action = "against"
+	}
+	biasText := func(b *int) string {
+		if b == nil {
+			return "absent"
+		}
+		return fmt.Sprintf("%+d", *b)
+	}
+	var base string
+	if side != 0 {
+		strengthText := "unmeasured"
+		if strength != nil {
+			strengthText = strconv.FormatFloat(*strength, 'f', 2, 64)
+		}
+		base = fmt.Sprintf("D1+H4 anchor %+d (strength %s): D1 bias %+d, H4 bias %+d",
+			side, strengthText, *d1, *h4)
+	} else {
+		base = "no D1+H4 anchor: D1 bias " + biasText(d1) +
+			", H4 bias " + biasText(h4) +
+			" — the higher timeframes do not agree"
+	}
+	sideWord := "LONG"
+	if direction == -1 {
+		sideWord = "SHORT"
+	}
+	tail := ""
+	switch action {
+	case "with":
+		tail = " — candidate " + sideWord + " with the anchor"
+	case "against":
+		tail = " — candidate " + sideWord + " against the anchor"
+	case "independent":
+		tail = " — anchor-independent playbook: the anchor does not govern this route"
+	case "no_direction":
+		tail = " — no candidate direction"
+	}
+	return oj{
+		{"side", side},
+		{"strength", fOrNil(strength)},
+		{"d1_bias", intOrNil(d1)},
+		{"h4_bias", intOrNil(h4)},
+		{"action", action},
+		{"reason", base + tail},
+	}
+}
+
+// regimeConfOf reads one TF's regime_confidence from the snapshot
+// map (nil when the snapshot or the digest has none).
+func regimeConfOf(mc map[string]any, tf string) *float64 {
+	if mc == nil {
+		return nil
+	}
+	return optFloat(get(getMap(getMap(mc, "per_tf"), tf),
+		"regime_confidence"))
+}
+
+// regimeConfFromRaw reads one TF's regime_confidence from the
+// merged market_context raw bytes (the decode path).
+func regimeConfFromRaw(mcRaw json.RawMessage, tf string) *float64 {
+	perTF := rawSub(mcRaw, "per_tf")
+	if perTF == nil {
+		return nil
+	}
+	var m map[string]map[string]any
+	if json.Unmarshal(perTF, &m) != nil {
+		return nil
+	}
+	d, ok := m[tf]
+	if !ok {
+		return nil
+	}
+	return optFloat(d["regime_confidence"])
+}
+
+// anchorIndependentFromRaw reads the snapshot's anchor_independent
+// flag from the merged market_context raw bytes (false when absent).
+func anchorIndependentFromRaw(mcRaw json.RawMessage) bool {
+	var m map[string]any
+	if json.Unmarshal(mcRaw, &m) != nil {
+		return false
+	}
+	return boolOf(m["anchor_independent"])
+}
+
+// deriveAnchor computes the anchor for a structure that carries
+// none (a hand-built structure, fed to the verdict directly):
+// from the structure's own biases + the snapshot it carries, the
+// same reading the measurement computes. It feeds the verdict's
+// market_state only — the structure's own anchor stays nil, exactly
+// like the Python verdict_from_structure fallback.
+func deriveAnchor(st *structure, direction int) oj {
+	var confD1, confH4 *float64
+	var independent bool
+	if st.marketContext != nil {
+		confD1 = regimeConfFromRaw(st.marketContext, "D1")
+		confH4 = regimeConfFromRaw(st.marketContext, "H4")
+		independent = anchorIndependentFromRaw(st.marketContext)
+	}
+	return computeAnchor(st.biasD1, st.biasH4, confD1, confH4,
+		direction, independent)
+}
+
+// anchorActionSide reads the action + side out of an anchor's raw
+// bytes ("" / 0 when absent or unreadable).
+func anchorActionSide(raw json.RawMessage) (string, int) {
+	if len(raw) == 0 {
+		return "", 0
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return "", 0
+	}
+	action, _ := m["action"].(string)
+	side, _ := pyInt(m["side"])
+	return action, side
 }
 
 func boolOf(v any) bool {
@@ -1083,6 +1256,7 @@ func marketContextOJ(mcRaw json.RawMessage, mc map[string]any,
 		{"role_map", rawSub(mcRaw, "role_map")},
 		{"playbook", rawSub(mcRaw, "playbook")},
 		{"excluded_tfs", rawSub(mcRaw, "excluded_tfs")},
+		{"anchor_independent", rawSub(mcRaw, "anchor_independent")},
 		{"use", classifyContextUse(mc, direction, aggregatesSource)},
 		{"tf_agreement_source", tfAgSource},
 		{"confluence_source", cfSource},
@@ -1216,8 +1390,27 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 		marketState = append(marketState,
 			ojPair{"market_context", marketContextSummary(st.marketContext)})
 	}
+	// The D1+H4 anchor (gs-core v0.3 port): the structure's
+	// own anchor when it carries one, else the anchor derived
+	// from the structure's biases + its snapshot (hand-built
+	// structures). Named in the record, never a vote.
+	anchorRaw := st.anchor
+	if anchorRaw == nil {
+		anchorRaw = ojBytes(deriveAnchor(st, direction))
+	}
+	marketState = append(marketState, ojPair{"anchor", anchorRaw})
+	anchorAction, anchorSide := anchorActionSide(anchorRaw)
 
 	block := func(decision string, category int, reason string, supported int, expectedR *float64, confidence float64, confidenceBasis, expectedRBasis string) *verdict {
+		// An abstain against the anchor names it — the same
+		// shape as the P1 conflict clause. Invalid geometry
+		// is the one abstain that does NOT go through the
+		// Python _block (the early return has no trade to
+		// judge), so the clause stays off it here too.
+		if decision == "abstain" && anchorAction == "against" &&
+			category != catInvalidGeometry {
+			reason += fmt.Sprintf(" — D1+H4 anchor %+d against the candidate", anchorSide)
+		}
 		return &verdict{
 			decision: decision, direction: supported,
 			expectedR: expectedR, confidence: confidence,
@@ -1463,6 +1656,7 @@ func (st *structure) toOJ() oj {
 		{"chart_reads", rawOrEmptyObj(st.chartReads)},
 		{"tf_agreement", rawOrEmptyObj(st.tfAgreement)},
 		{"confluence", rawOrEmptyObj(st.confluence)},
+		{"anchor", st.anchor},
 	}
 	if st.situation != nil {
 		out = append(out, ojPair{"situation", st.situation})
@@ -1577,6 +1771,7 @@ func decodeStructure(raw json.RawMessage) (*structure, error) {
 	}
 	st.situation = rawSub(raw, "situation")
 	st.marketContext = rawSub(raw, "market_context")
+	st.anchor = rawSub(raw, "anchor")
 	st.chartReads = rawSub(raw, "chart_reads")
 	st.tfAgreement = rawSub(raw, "tf_agreement")
 	st.confluence = rawSub(raw, "confluence")

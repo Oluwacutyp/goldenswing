@@ -80,11 +80,11 @@ class ManagementProfile:
 #: 8 H1 bars (8 hours) instead of 8 days.  XD-4 repair: the
 #: conversion is wall-time faithful for every clock.
 _BARS_PER_H1 = {"M1": 60, "M5": 12, "M15": 4, "H1": 1, "H4": 1 / 4,
-                "D1": 1 / 24}
+                "D1": 1 / 24, "H2": 1 / 2}
 
 #: Minutes per bar, by clock (XD-4 elapsed conversion).
 TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,
-              "D1": 1440}
+              "D1": 1440, "H2": 120}
 
 
 def mgmt_clock_due(*, clock_tf: str, last_mgmt_bar: int | None,

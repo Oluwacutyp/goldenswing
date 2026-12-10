@@ -1,0 +1,644 @@
+"""The three v0.3 desks in the Python engine (gs-core v0.3 port).
+
+Reference: ``gs-core/src/desks.rs`` (three desks, one position slot each,
+all obeying the D1+H4 anchor), ``gs-core/src/trader.rs`` (break-even +1R,
+time stop, anchor-flip close, 3-bar cooldown, per-desk R stats) and
+``gs-core/src/risk.rs`` (0.5% per trade, 3% daily loss stop, max 3 open).
+
+Measurement mapping (verified against the live keeper): the desks read
+the situation keeper's per-TF states — discrete bias, AMD phase range
+for ``range_pos``, ``last_structure_event`` (BOS/CHOCH break; MSCH does
+not), ``velocity_atr`` momentum, ATR14, confirmed swings.  The H2
+frame is NOT in the live stack (``STACK_TFS`` is six TFs), so the swing
+desk derives its H2 state from the H1 frame at evaluation time — the
+exact ``_aggregate`` convention — and the runner fires it on H1 closes
+that cross an H2 boundary.
+
+Risk reconciliation (harder wins, except where an owner ruling says
+otherwise — recorded, not silently dropped):
+
+* Desk sizing is ``min(Kelly, 0.5%)`` (:func:`desk_risk_cap`); the
+  existing routes keep ``min(Kelly, 2% cap, GS_RISK_PCT)``.
+* The Rust 3% daily loss stop is NOT adopted as a halt — the owner
+  ruling 2026-10-23 removed daily loss caps and made the 15% daily
+  drawdown the sole account-level hard halt.  The 3% is a warning
+  threshold only (:func:`daily_loss_state`).
+* The Rust break-even (+1R, stop to entry + 0.05R) is NOT reproduced
+  as a per-position rule: the existing profit_lock arms at +1R and
+  locks entry + max(0.5R, 0.75 ATR) — strictly MORE protective — so
+  desk positions ride profit_lock + the earned breakeven + trail like
+  every other position.
+* Time stop: the desk max hold (swing 72h, intraday 12h, scalp 1h)
+  is a wall-clock check in the per-tick manage pass; the runner's
+  15-min scalp cap is harder and binds first for scalp positions
+  (:func:`effective_max_hold_secs`).
+* The 3-bar cooldown after a loss is per desk and longer than the
+  global 300s loss cooldown — both apply, the longer binds.
+
+The forecast cap is a no-op until a Python forecast graduates: the
+Python forecast is ungraduated (ECE ~0.14), so no reach limit is
+enforced and the plan records that, never a faked cap.
+
+Entry rules are DESIGN, not proven edge — the Rust core says so
+itself, and the desks have NO proven edge until per-desk live R
+says otherwise.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import pandas as pd
+
+from goldenswing.intelligence.data import _aggregate
+from goldenswing.live.multitf import find_swings
+from goldenswing.live.situation import build_tf_state
+
+from .market_context import compute_anchor
+
+#: Per-trade risk cap for desk orders — the Rust 0.5% default.
+DESK_RISK_CAP = 0.005
+
+#: The trigger timeframe of each desk (the clock it fires on).
+DESK_TRIGGER_TF = {"swing": "H2", "intraday": "M15", "scalp": "M5"}
+
+#: Trigger timeframe in seconds (the 3-bar cooldown's bar).
+_TRIGGER_SECS = {"swing": 2 * 3600, "intraday": 15 * 60, "scalp": 5 * 60}
+
+#: The desk's own max hold, in seconds (Rust trader max_hold_secs).
+_DESK_MAX_HOLD_SECS = {
+    "swing": 72 * 3600, "intraday": 12 * 3600, "scalp": 1 * 3600,
+}
+
+#: Blueprint §6 role maps for the desks, in the registry's
+#: TimeframeRoleMap shape — the desk's own clocks, so the judgment
+#: can read the desk's candidate through its role map.
+DESK_ROLE_MAPS = {
+    "swing": {
+        "context_tf": "D1", "formation_tf": "H2",
+        "refinement_tf": "H4", "trigger_tf": "H2",
+        "entry_tf": "H2", "management_tf": "H2",
+        "invalidation_tf": "H4",
+        "expected_horizon": "H2 swing, multi-day",
+    },
+    "intraday": {
+        "context_tf": "H4", "formation_tf": "H1",
+        "refinement_tf": "M15", "trigger_tf": "M15",
+        "entry_tf": "M15", "management_tf": "M15",
+        "invalidation_tf": "H1",
+        "expected_horizon": "M15 intraday, hours",
+    },
+    "scalp": {
+        "context_tf": "H1", "formation_tf": "M5",
+        "refinement_tf": "M15", "trigger_tf": "M5",
+        "entry_tf": "M5", "management_tf": "M5",
+        "invalidation_tf": "M5",
+        "expected_horizon": "M5 scalp, 30-120 min",
+    },
+}
+
+#: The desk geometry, in the Rust desks.rs numbers: stop TF, stop
+#: clamp in ATR multiples, target TFs (highest first), minimum RR,
+#: fallback RR when no pool sits beyond the minimum.
+_DESK_GEOMETRY = {
+    "swing": {"stop_tf": "H4", "stop_min": 1.0, "stop_max": 3.0,
+              "target_tfs": ("D1", "H4"), "min_rr": 1.5,
+              "fallback_rr": 2.5},
+    "intraday": {"stop_tf": "M15", "stop_min": 1.2, "stop_max": 3.5,
+                 "target_tfs": ("H1", "H4"), "min_rr": 1.5,
+                 "fallback_rr": 2.0},
+    "scalp": {"stop_tf": "M5", "stop_min": 1.0, "stop_max": 2.5,
+              "target_tfs": ("M15", "H1"), "min_rr": 1.4,
+              "fallback_rr": 1.6},
+}
+
+#: The scalp desk's session (Rust: 07–17 UTC only).
+_SCALP_SESSION_HOURS = (7, 17)
+
+#: The target cap (Rust build_plan): a pool beyond 6R is not a
+#: target — the structural fallback RR rides instead.
+_MAX_TARGET_R = 6.0
+
+#: The swing count for confirmed swings, matching the keeper's
+#: build_tf_state default.
+_SWING_N = 3
+
+
+# ------------------------------------------------------------ frames / levels
+def h2_frame_from_h1(h1_frame: pd.DataFrame,
+                     as_of: pd.Timestamp | None = None) -> pd.DataFrame:
+    """The H2 frame derived from the H1 frame — the exact
+    ``_aggregate`` convention (resample ``"2h"``, origin start_day,
+    OHLCV agg, dropna, closed-bars-only for any ``as_of``).  H2 bars
+    ARE the 2-hour aggregation of H1 bars on even-UTC-hour
+    boundaries; the live stack carries no H2 frame, so the swing
+    desk derives it here at evaluation time."""
+    return _aggregate(h1_frame, "2h", 120, as_of)
+
+
+def liquidity_levels(frame: pd.DataFrame,
+                     swing_n: int = _SWING_N) -> tuple[list[float],
+                                                       list[float]]:
+    """Liquidity levels from a frame's confirmed swings: ``(above,
+    below)`` — swing highs above, swing lows below, each sorted
+    nearest-first from the frame's last close outward.  The desk
+    target pools are the same levels read off the situation
+    states' confirmed swings; this is the frame-side form."""
+    highs, lows = find_swings(frame["high"], frame["low"], swing_n)
+    above = sorted({price for _, price in highs})
+    below = sorted({price for _, price in lows}, reverse=True)
+    return above, below
+
+
+# ------------------------------------------------------------ risk reconciliation
+def desk_risk_cap(kelly_fraction: float, risk_pct: float) -> float:
+    """The desk order's risk fraction: ``min(Kelly, 0.5%, the
+    account risk cap)`` — the Rust 0.5% per-trade default is the
+    desk-level binding cap; the account cap still applies."""
+    return min(kelly_fraction, DESK_RISK_CAP, risk_pct)
+
+
+def daily_loss_state(day_pnl_pct: float) -> dict:
+    """The daily-loss state for a day P&L in percent.  The Rust 3%
+    daily loss stop is a WARNING only, never a halt — the owner
+    ruling 2026-10-23 removed daily loss caps and made the 15%
+    daily drawdown the sole account-level hard halt.  The 3% is
+    recorded here so the desk can warn on it, and the 15% halt is
+    the only halt this returns."""
+    if day_pnl_pct <= -15.0:
+        return {"halt": True, "warning": True,
+                "reason": (
+                    f"daily loss {day_pnl_pct:.1f}% past the 15% "
+                    "daily drawdown halt — the sole account-level "
+                    "hard halt (owner ruling 2026-10-23)")}
+    if day_pnl_pct <= -3.0:
+        return {"halt": False, "warning": True,
+                "reason": (
+                    f"daily loss {day_pnl_pct:.1f}% past the 3% "
+                    "warning threshold — a warning only, never a "
+                    "halt; the 15% daily drawdown is the sole hard "
+                    "halt")}
+    return {"halt": False, "warning": False,
+            "reason": (
+                f"daily loss {day_pnl_pct:.1f}% inside the 3% "
+                "warning threshold")}
+
+
+def effective_max_hold_secs(desk: str,
+                            scalp_cap_minutes: float = 15.0) -> int:
+    """The wall-clock max hold that binds for a desk's position:
+    the desk's own max hold, except the scalp desk, where the
+    runner's 15-min scalp cap is harder and binds first."""
+    hold = _DESK_MAX_HOLD_SECS[desk]
+    if desk == "scalp":
+        hold = min(hold, int(scalp_cap_minutes * 60))
+    return hold
+
+
+# ------------------------------------------------------------ per-desk state
+@dataclass
+class DeskStats:
+    """Per-desk R stats (Rust trader on_msg Closed): trade count,
+    wins, summed R."""
+    n: int = 0
+    wins: int = 0
+    sum_r: float = 0.0
+
+    def record_close(self, r: float) -> None:
+        self.n += 1
+        if r > 0:
+            self.wins += 1
+        self.sum_r += r
+
+
+class DeskState:
+    """One desk's live state: its R stats and its 3-bar cooldown
+    after a loss (Rust trader: ``now + 3 * trigger_tf.secs()``).
+    A win never cools down; the cooldown is per desk, so one
+    desk's loss never blocks another desk."""
+
+    def __init__(self, desk: str):
+        if desk not in _DESK_GEOMETRY:
+            raise ValueError(f"unknown desk {desk!r}")
+        self.desk = desk
+        self.stats = DeskStats()
+        self._cooldown_until: float | None = None
+
+    def record_close(self, r: float, now: float) -> None:
+        self.stats.record_close(r)
+        if r < 0:
+            self._cooldown_until = now + 3 * _TRIGGER_SECS[self.desk]
+
+    def in_cooldown(self, now: float) -> bool:
+        return (self._cooldown_until is not None
+                and now < self._cooldown_until)
+
+
+@dataclass
+class DeskEvaluation:
+    """One desk evaluation: the plan, or None with the reason it
+    did not plan (the reason names the failing check)."""
+    plan: dict | None
+    reason: str
+
+
+# ------------------------------------------------------------ state readers
+def _per_tf(situation: dict | None) -> dict:
+    return (situation or {}).get("per_tf") or {}
+
+
+def _tf_state(situation: dict | None, tf: str) -> dict | None:
+    state = _per_tf(situation).get(tf)
+    return state if isinstance(state, dict) else None
+
+
+def _bias(state: dict | None) -> int | None:
+    if not state:
+        return None
+    bias = state.get("bias")
+    return bias if bias in (1, -1) else None
+
+
+def _regime_conf(state: dict | None) -> float | None:
+    if not state:
+        return None
+    conf = state.get("regime_confidence")
+    if isinstance(conf, (int, float)) and not math.isnan(conf):
+        return float(conf)
+    return None
+
+
+def _atr(state: dict | None) -> float | None:
+    if not state:
+        return None
+    vol = state.get("volatility") or {}
+    atr = vol.get("atr")
+    if isinstance(atr, (int, float)) and not math.isnan(atr) \
+            and atr > 0:
+        return float(atr)
+    return None
+
+
+def _range_pos(state: dict | None, price: float) -> float | None:
+    """Where the price sits in the TF's measured range, 0.0 at the
+    low, 1.0 at the high.  None when no range is measured — the
+    desk skips rather than guessing a location."""
+    if not state:
+        return None
+    phase = state.get("phase") or {}
+    high, low = phase.get("range_high"), phase.get("range_low")
+    if (not isinstance(high, (int, float))
+            or not isinstance(low, (int, float))
+            or high <= low):
+        return None
+    return (price - low) / (high - low)
+
+
+def _swing_price(state: dict | None, side: str) -> float | None:
+    """The confirmed swing on the side the stop sits beyond: the
+    low for a long, the high for a short."""
+    if not state:
+        return None
+    swings = state.get("swings") or {}
+    key = "confirmed_low" if side == "long" else "confirmed_high"
+    swing = swings.get(key) or {}
+    price = swing.get("price")
+    if isinstance(price, (int, float)) and not math.isnan(price):
+        return float(price)
+    return None
+
+
+def _breaks_in_dir(state: dict | None, direction: int) -> bool:
+    """A BOS/CHOCH break in the anchor's direction.  MSCH is a
+    character change, not a break — it never counts here."""
+    if not state:
+        return False
+    event = state.get("last_structure_event") or {}
+    return (event.get("kind") in ("bos", "choch")
+            and event.get("direction") == direction)
+
+
+def _momentum(state: dict | None) -> float | None:
+    if not state:
+        return None
+    mom = state.get("momentum") or {}
+    value = mom.get("velocity_atr")
+    if isinstance(value, (int, float)) and not math.isnan(value):
+        return float(value)
+    return None
+
+
+# ------------------------------------------------------------ geometry
+def _stop_for(state: dict | None, direction: int, price: float,
+              min_mult: float, max_mult: float) -> float | None:
+    """The protective stop (Rust relations.stop_for): beyond the
+    last opposite swing less 0.15 x ATR, else 1.5 ATR; clamped to
+    a minimum of ``min_mult`` ATR; None when the swing stop is
+    beyond ``max_mult`` ATR — too far to trade."""
+    atr = _atr(state)
+    if atr is None:
+        return None
+    side = "long" if direction > 0 else "short"
+    swing = _swing_price(state, side)
+    if swing is not None and ((direction > 0 and swing < price)
+                              or (direction < 0 and swing > price)):
+        sl = swing - direction * 0.15 * atr
+    else:
+        sl = price - direction * 1.5 * atr
+    dist = abs(price - sl)
+    if dist < min_mult * atr:
+        sl = price - direction * min_mult * atr
+    elif dist > max_mult * atr:
+        return None
+    return sl
+
+
+def _nearest_pool(situation: dict | None, tfs: tuple[str, ...],
+                  direction: int, price: float,
+                  min_dist: float) -> float | None:
+    """The nearest liquidity pool beyond ``min_dist`` on the target
+    TFs (Rust relations.nearest_target): the confirmed swing high
+    (long) / low (short) of each TF, nearest beyond the minimum
+    across all of them."""
+    best: float | None = None
+    for tf in tfs:
+        state = _tf_state(situation, tf)
+        # The pool is the swing on the TARGET side: the high a long
+        # runs into, the low a short runs into.
+        pool = _swing_price(
+            state, "short" if direction > 0 else "long")
+        if pool is None:
+            continue
+        dist = (pool - price) * direction
+        if dist >= min_dist and (best is None
+                                 or dist < (best - price) * direction):
+            best = pool
+    return best
+
+
+def _build_plan(desk: str, direction: int, price: float, sl: float,
+                situation: dict | None, why: str,
+                trigger_time) -> DeskEvaluation:
+    """The plan from a stop (Rust desks.build_plan): the target is
+    the nearest pool beyond min_rr, else the structural fallback
+    RR; a pool beyond 6R is not a target.  The forecast cap is a
+    no-op — no graduated Python forecast exists — and the plan
+    records that instead of faking one."""
+    geo = _DESK_GEOMETRY[desk]
+    risk = abs(price - sl)
+    if risk <= 0:
+        return DeskEvaluation(None, "desk stop at the entry — no risk")
+    tp = price + direction * geo["fallback_rr"] * risk
+    tag = "rr"
+    pool = _nearest_pool(situation, geo["target_tfs"], direction,
+                         price, geo["min_rr"] * risk)
+    if pool is not None and abs(pool - price) <= _MAX_TARGET_R * risk:
+        tp = pool
+        tag = "pool"
+    rr = abs(tp - price) / risk
+    if rr < geo["min_rr"]:
+        return DeskEvaluation(
+            None, f"desk target RR {rr:.2f} below the {geo['min_rr']} "
+                  "minimum")
+    plan = {
+        "desk": desk,
+        "dir": direction,
+        "entry": price,
+        "sl": sl,
+        "tp": tp,
+        "rr": rr,
+        "trigger_time": trigger_time,
+        "why": (f"{why} | stop {sl:.2f} target {tp:.2f} ({tag}) "
+                f"RR {rr:.1f}"),
+        "management_horizon": desk,
+        "management_context_timeframe": DESK_TRIGGER_TF[desk],
+        "risk_cap": DESK_RISK_CAP,
+        "forecast_cap": {
+            "applied": False,
+            "reason": ("forecast cap not applied: no graduated "
+                       "Python forecast — the analog forecaster is "
+                       "ungraduated (ECE ~0.14), so no reach limit "
+                       "is enforced"),
+        },
+    }
+    return DeskEvaluation(plan, plan["why"])
+
+
+# ------------------------------------------------------------ the desks
+def evaluate_desk(desk: str, *, situation: dict | None,
+                  frames: dict | None = None, price: float,
+                  spread: float, utc_hour: int,
+                  as_of: pd.Timestamp | None = None) -> DeskEvaluation:
+    """One desk's evaluation on the live situation (Rust
+    desks.evaluate, one desk at a time).  The direction IS the
+    D1+H4 anchor — a desk with no anchor does not trade.  The
+    checks run in the Rust order, and the first failing check
+    names the reason the desk skipped."""
+    if desk not in _DESK_GEOMETRY:
+        raise ValueError(f"unknown desk {desk!r}")
+    per_tf = _per_tf(situation)
+    d1_state, h4_state = per_tf.get("D1"), per_tf.get("H4")
+    d1, h4 = _bias(d1_state), _bias(h4_state)
+    side = d1 if (d1 is not None and d1 == h4) else 0
+    anchor = compute_anchor(
+        bias_d1=d1, bias_h4=h4,
+        regime_conf_d1=_regime_conf(d1_state),
+        regime_conf_h4=_regime_conf(h4_state),
+        direction=side, anchor_independent=False)
+    if side == 0:
+        return DeskEvaluation(None, anchor["reason"])
+    direction = side
+    frames = frames or {}
+
+    if desk == "swing":
+        return _evaluate_swing(situation, frames, direction, price,
+                               spread, utc_hour, as_of)
+    if desk == "intraday":
+        return _evaluate_intraday(situation, direction, price, spread)
+    return _evaluate_scalp(situation, direction, price, spread, utc_hour)
+
+
+def _h2_state(situation: dict | None, frames: dict,
+              as_of: pd.Timestamp | None) -> tuple[dict | None, str]:
+    """The swing desk's H2 state: the keeper's when it carries one,
+    else derived from the H1 frame at evaluation time (H2 is not
+    in the live stack).  Neither is a guess — without either the
+    desk cannot evaluate."""
+    state = _tf_state(situation, "H2")
+    if state is not None:
+        return state, "keeper"
+    h1 = frames.get("H1")
+    if h1 is None or len(h1) == 0:
+        return None, ("no H2 state — H2 is not in the live stack "
+                      "and no H1 frame was passed to derive it from")
+    derived = h2_frame_from_h1(h1, as_of=as_of)
+    if len(derived) == 0:
+        return None, "derived H2 frame is empty — no closed H2 bars"
+    return build_tf_state("H2", derived, asof=as_of), "derived"
+
+
+def _evaluate_swing(situation, frames, direction, price, spread,
+                    utc_hour, as_of) -> DeskEvaluation:
+    h2_state, h2_note = _h2_state(situation, frames, as_of)
+    if h2_state is None:
+        return DeskEvaluation(None, f"swing desk: {h2_note}")
+    h2_bias = _bias(h2_state)
+    if h2_bias is None or h2_bias * direction < 0.15:
+        return DeskEvaluation(
+            None, f"swing desk: H2 bias {h2_bias} not with the "
+                  f"anchor {direction:+d}")
+    loc = _range_pos(h2_state, price)
+    if loc is None:
+        return DeskEvaluation(
+            None, "swing desk: H2 range unmeasured — no range_pos, "
+                  "the desk cannot tell if the price is extended")
+    if direction > 0 and loc >= 0.8 or direction < 0 and loc <= 0.2:
+        return DeskEvaluation(
+            None, f"swing desk: range_pos {loc:.2f} — price extended "
+                  "in the H2 range")
+    h4_state = _tf_state(situation, "H4")
+    geo = _DESK_GEOMETRY["swing"]
+    sl = _stop_for(h4_state, direction, price,
+                   geo["stop_min"], geo["stop_max"])
+    if sl is None:
+        return DeskEvaluation(
+            None, "swing desk: stop too far — the H4 swing stop sits "
+                  f"beyond {geo['stop_max']} ATR")
+    return _build_plan(
+        "swing", direction, price, sl, situation,
+        f"D1+H4 anchor {direction:+d}, H2 bias {h2_bias:+d}, "
+        "not extended",
+        h2_state.get("last_close") or as_of)
+
+
+def _evaluate_intraday(situation, direction, price,
+                       spread) -> DeskEvaluation:
+    h1_state = _tf_state(situation, "H1")
+    m15_state = _tf_state(situation, "M15")
+    if h1_state is None or m15_state is None:
+        return DeskEvaluation(
+            None, "intraday desk: H1 or M15 state missing from the "
+                  "situation")
+    h1_bias = _bias(h1_state)
+    if h1_bias is None or h1_bias * direction < 0.1:
+        return DeskEvaluation(
+            None, f"intraday desk: H1 bias {h1_bias} not with the "
+                  f"anchor {direction:+d}")
+    if not _breaks_in_dir(m15_state, direction):
+        event = (m15_state.get("last_structure_event") or {})
+        return DeskEvaluation(
+            None, "intraday desk: no M15 break in the anchor's "
+                  f"direction (last event: {event.get('kind')} "
+                  f"{event.get('direction')})")
+    momentum = _momentum(m15_state)
+    if momentum is None or momentum * direction <= 0:
+        return DeskEvaluation(
+            None, f"intraday desk: M15 momentum {momentum} not "
+                  f"positive with the anchor {direction:+d}")
+    loc = _range_pos(h1_state, price)
+    if loc is None:
+        return DeskEvaluation(
+            None, "intraday desk: H1 range unmeasured — no range_pos")
+    if direction > 0 and loc >= 0.85 or direction < 0 and loc <= 0.15:
+        return DeskEvaluation(
+            None, f"intraday desk: range_pos {loc:.2f} — price "
+                  "extended in the H1 range")
+    m15_atr = _atr(m15_state)
+    if m15_atr is not None and spread > 0.2 * m15_atr:
+        return DeskEvaluation(
+            None, f"intraday desk: spread {spread} exceeds 0.2 x "
+                  f"M15 ATR ({0.2 * m15_atr:.2f})")
+    geo = _DESK_GEOMETRY["intraday"]
+    sl = _stop_for(m15_state, direction, price,
+                   geo["stop_min"], geo["stop_max"])
+    if sl is None:
+        return DeskEvaluation(
+            None, "intraday desk: stop too far — the M15 swing stop "
+                  f"sits beyond {geo['stop_max']} ATR")
+    event = (m15_state.get("last_structure_event") or {})
+    return _build_plan(
+        "intraday", direction, price, sl, situation,
+        f"anchor {direction:+d}, H1 bias {h1_bias:+d}, "
+        f"M15 {event.get('kind')}",
+        m15_state.get("last_close"))
+
+
+def _evaluate_scalp(situation, direction, price, spread,
+                    utc_hour) -> DeskEvaluation:
+    lo, hi = _SCALP_SESSION_HOURS
+    if not lo <= utc_hour < hi:
+        return DeskEvaluation(
+            None, f"scalp desk: outside its session — the scalp desk "
+                  f"trades {lo:02d}–{hi:02d} UTC only (hour {utc_hour})")
+    m5_state = _tf_state(situation, "M5")
+    m1_state = _tf_state(situation, "M1")
+    h1_state = _tf_state(situation, "H1")
+    if m5_state is None or m1_state is None or h1_state is None:
+        return DeskEvaluation(
+            None, "scalp desk: M5, M1 or H1 state missing from the "
+                  "situation")
+    if not _breaks_in_dir(m5_state, direction):
+        event = (m5_state.get("last_structure_event") or {})
+        return DeskEvaluation(
+            None, "scalp desk: no M5 break in the anchor's direction "
+                  f"(last event: {event.get('kind')} "
+                  f"{event.get('direction')})")
+    m5_bias = _bias(m5_state)
+    if m5_bias is None or m5_bias * direction < 0.1:
+        return DeskEvaluation(
+            None, f"scalp desk: M5 bias {m5_bias} not with the "
+                  f"anchor {direction:+d}")
+    m1_bias = _bias(m1_state)
+    if m1_bias is None or m1_bias * direction <= 0:
+        return DeskEvaluation(
+            None, f"scalp desk: M1 bias {m1_bias} not with the "
+                  f"anchor {direction:+d}")
+    h1_bias = _bias(h1_state)
+    if h1_bias is None or h1_bias * direction < 0.05:
+        return DeskEvaluation(
+            None, f"scalp desk: H1 bias {h1_bias} not with the "
+                  f"anchor {direction:+d}")
+    m5_atr = _atr(m5_state)
+    if m5_atr is not None and spread > 0.2 * m5_atr:
+        return DeskEvaluation(
+            None, f"scalp desk: spread {spread} exceeds 0.2 x M5 "
+                  f"ATR ({0.2 * m5_atr:.2f})")
+    geo = _DESK_GEOMETRY["scalp"]
+    sl = _stop_for(m5_state, direction, price,
+                   geo["stop_min"], geo["stop_max"])
+    if sl is None:
+        return DeskEvaluation(
+            None, "scalp desk: stop too far — the M5 swing stop sits "
+                  f"beyond {geo['stop_max']} ATR")
+    event = (m5_state.get("last_structure_event") or {})
+    return _build_plan(
+        "scalp", direction, price, sl, situation,
+        f"anchor {direction:+d}, H1 {h1_bias:+d}, "
+        f"M5 {event.get('kind')}, M1 {m1_bias:+d}",
+        m5_state.get("last_close"))
+
+
+# ------------------------------------------------------------ trader shapes
+def manage_positions(positions, *, anchor_side, now,
+                     scalp_cap_minutes: float = 15.0) -> list[dict]:
+    """The per-tick manage pass for desk positions (Rust trader
+    manage): the time stop first — a position held past its
+    (effective) max hold closes — then the anchor-flip close for
+    swing + intraday only (the scalp desk never flip-closes).
+    Break-even rides the existing profit_lock, not a per-position
+    rule here.  Returns ``[{ticket, desk, reason}]`` for the
+    positions to close; anything else rides."""
+    actions = []
+    for pos in positions:
+        desk = pos["desk"]
+        direction = pos["dir"]
+        held = now - pos["opened"]
+        if held >= effective_max_hold_secs(
+                desk, scalp_cap_minutes=scalp_cap_minutes):
+            actions.append({"ticket": pos["ticket"], "desk": desk,
+                            "reason": "desk_time_stop"})
+        elif (anchor_side in (1, -1) and anchor_side == -direction
+                and desk in ("swing", "intraday")):
+            actions.append({"ticket": pos["ticket"], "desk": desk,
+                            "reason": "desk_anchor_flip"})
+    return actions

@@ -245,6 +245,15 @@ class DecisionStructure:
     # read into the evidence: recorded in the market-state
     # picture, never a vote on the verdict.
     situation: dict | None = None
+    # The D1+H4 anchor (gs-core v0.3 port — relations.rs): the one
+    # cross-timeframe rule the data supports, as a NAMED reading on
+    # the record — side / strength / the biases it read / the action
+    # relative to the candidate / the reason in words.  NEVER a
+    # vote: the htf_bias read already votes the D1+H4 agreement
+    # once (see measure_decision_structure).  Always a dict once
+    # measured (None only on a hand-built structure — see
+    # verdict_from_structure, which derives it then).
+    anchor: dict | None = None
     # The audit-P1 market-context snapshot (execution/
     # market_context.py), when the runner built one for this
     # judgment: the versioned snapshot digest + the usage record
@@ -316,6 +325,7 @@ class DecisionStructure:
                 for tf, read in (self.chart_reads or {}).items()},
             "tf_agreement": self.tf_agreement or {},
             "confluence": self.confluence or {},
+            "anchor": self.anchor,
         }
         if self.situation:
             # The situation rides along, never a vote.
@@ -441,8 +451,33 @@ def measure_decision_structure(*, candidate: dict,
             bias_h4 = int(mc_h4)
             bias_h4_source = "snapshot"
 
+    # The D1+H4 anchor (gs-core v0.3 port): the one cross-timeframe
+    # rule the data supports, computed from the RESOLVED biases
+    # (snapshot first, observed when the snapshot has none) and the
+    # snapshot's per-TF regime confidences.  A NAMED reading on the
+    # record, never a vote — the htf_bias read below already votes
+    # the D1+H4 agreement once (correlated evidence counts once).
+    from .market_context import compute_anchor
+
+    def _regime_conf(tf: str):
+        per_tf = (market_context or {}).get("per_tf") or {}
+        digest = per_tf.get(tf) or {}
+        if not isinstance(digest, dict):
+            return None
+        conf = digest.get("regime_confidence")
+        return conf if isinstance(conf, (int, float)) else None
+
+    anchor = compute_anchor(
+        bias_d1=bias_d1, bias_h4=bias_h4,
+        regime_conf_d1=_regime_conf("D1"),
+        regime_conf_h4=_regime_conf("H4"),
+        direction=direction,
+        anchor_independent=bool(
+            (market_context or {}).get("anchor_independent", False)))
+
     structure = DecisionStructure(
         phase=phase, bias_d1=bias_d1, bias_h4=bias_h4,
+        anchor=anchor,
         asymmetry_total=score_total, asymmetry_floor=floor,
         asymmetry_flipped=bool(inferred.get("score_flipped")),
         room_r=_f(inferred.get("room_r")),
@@ -747,6 +782,31 @@ def verdict_from_structure(structure: DecisionStructure,
                            for u in mc.get("use", [])
                            if u.get("status") == "irrelevant"],
         }
+    # The D1+H4 anchor (gs-core v0.3 port): always on the
+    # market-state picture.  A hand-built structure (tests) carries
+    # no anchor — derive it here from the structure's own biases +
+    # the snapshot it carries, so the block is always present and
+    # always the same reading the structure records.
+    anchor = structure.anchor
+    if anchor is None:
+        from .market_context import compute_anchor as _compute_anchor
+        mc = structure.market_context or {}
+        per_tf = mc.get("per_tf") or {}
+
+        def _conf(tf: str):
+            digest = per_tf.get(tf) or {}
+            if not isinstance(digest, dict):
+                return None
+            conf = digest.get("regime_confidence")
+            return conf if isinstance(conf, (int, float)) else None
+
+        anchor = _compute_anchor(
+            bias_d1=structure.bias_d1, bias_h4=structure.bias_h4,
+            regime_conf_d1=_conf("D1"), regime_conf_h4=_conf("H4"),
+            direction=direction,
+            anchor_independent=bool(
+                mc.get("anchor_independent", False)))
+    market_state["anchor"] = anchor
 
     # 1. Trade-existence: no direction, no entry, no stop,
     # or a zero stop distance — there is no trade to judge.
@@ -860,6 +920,14 @@ def verdict_from_structure(structure: DecisionStructure,
         or "no reads measured"
 
     def _block(decision, category, reason):
+        # An abstain against the anchor names it — the same
+        # shape as the P1 conflict clause: the anchor is
+        # evidence, and the reason says which evidence
+        # the abstain stands on.
+        if (decision == "abstain" and anchor
+                and anchor.get("action") == "against"):
+            reason += (f" — D1+H4 anchor {anchor['side']:+d} "
+                       f"against the candidate")
         return {
             "mode": "live", "rung": "code",
             "decision": decision, "direction": supported,

@@ -1647,6 +1647,18 @@ class MT5Runner:
         # (and never spams) — observation degrades, decisions do
         # not depend on it.
         self._situation_keeper = None
+        # The v0.3 desks (gs-core v0.3 port): one DeskState per desk
+        # (its R stats + 3-bar loss cooldown), the cached D1+H4
+        # anchor side the per-tick manage pass reads (refreshed
+        # whenever a desk evaluates, on TF closes), and the last H2
+        # close the swing desk fired on (the swing desk fires once
+        # per H2 close, on the H1 close that crosses the boundary).
+        from .desks import DeskState as _DeskState
+        self._desk_states: dict = {
+            name: _DeskState(name)
+            for name in ("swing", "intraday", "scalp")}
+        self._desk_anchor_side: int = 0
+        self._desk_last_h2_close = None
         # PASS 2 — scenario book (lazy; built on first touch by
         # _scenario_book_get).  False marks a book whose state
         # could not be trusted, so the layer never retries (and
@@ -3910,7 +3922,9 @@ class MT5Runner:
                            evidence, intended_tf, eval_now,
                            route: str | None = None,
                            reader: dict | None = None,
-                           playbook: str | None = None):
+                           playbook: str | None = None,
+                           role_map: dict | None = None,
+                           frames_override: dict | None = None):
         """ONE core evaluation of one candidate, in the exact
         shape the journal carries: returns the bundle
         {"judgment": <block, effective mode stamped over the
@@ -3976,8 +3990,13 @@ class MT5Runner:
                     build_market_context_snapshot,
                     role_map_for_playbook,
                 )
-                _rm = None
-                if playbook:
+                # A caller-passed role map wins (the v0.3 desks
+                # define their own maps in desks.py — they are not
+                # registered playbooks, so the registry lookup
+                # below would degrade to no role map); else the
+                # playbook's own declared map.
+                _rm = role_map
+                if _rm is None and playbook:
                     try:
                         _rm = role_map_for_playbook(playbook)
                     except ValueError:
@@ -3996,12 +4015,18 @@ class MT5Runner:
             judgment_evidence["market_context"] = _mc
         # The bars at decision time: the entry-clock frame is
         # the playbook's own clock (the reaction is read on
-        # it, never on H1 by default).
+        # it, never on H1 by default).  A caller-passed frames
+        # override wins (the swing desk's H2 frame is derived,
+        # not in the stack, so the desk route passes the stack
+        # frames PLUS the derived H2 frame).
         frames = {}
-        try:
-            frames = self._stack.frames if self._stack else {}
-        except Exception:  # noqa: BLE001 - no stack, no bars
-            frames = {}
+        if frames_override is not None:
+            frames = frames_override
+        else:
+            try:
+                frames = self._stack.frames if self._stack else {}
+            except Exception:  # noqa: BLE001 - no stack, no bars
+                frames = {}
         # The verdict is the code's, always — no brain is
         # consulted on the decision path. The Go rung decides
         # first (the same code, in Go); the Python rung is the
@@ -4029,7 +4054,9 @@ class MT5Runner:
                             evidence, intended_tf, eval_now,
                             route: str | None = None,
                             reader: dict | None = None,
-                            playbook: str | None = None):
+                            playbook: str | None = None,
+                            role_map: dict | None = None,
+                            frames_override: dict | None = None):
         """The judgment seam, called by every order route the
         core evaluates (the trigger path — roster AND the
         five families, each under its own route — qm_m5, qm_d1,
@@ -4081,7 +4108,8 @@ class MT5Runner:
                 candidate=candidate, decision=decision,
                 evidence=evidence, intended_tf=intended_tf,
                 eval_now=eval_now, route=route, reader=reader,
-                playbook=playbook)
+                playbook=playbook, role_map=role_map,
+                frames_override=frames_override)
         except Exception as exc:  # noqa: BLE001 - fail closed
             return {"judgment": None, "forecast_evidence": None}, (
                 "judgment core evaluation failed at the order "
@@ -7665,6 +7693,75 @@ class MT5Runner:
                         f"{_cap['zone_high']:.2f} — capped level "
                         f"does not tighten the current stop, "
                         f"lock waits")
+        # The v0.3 desks' per-tick manage pass (gs-core v0.3
+        # trader.manage): the wall-clock time stop and the
+        # anchor-flip close for desk positions — swing +
+        # intraday only, the scalp desk never flip-closes.
+        # Break-even rides the existing profit_lock above, not a
+        # per-position rule here.  The anchor is the cached side
+        # from the last desk evaluation (D1/H4 — it changes
+        # slowly); a desk failure here is a note, never a
+        # broken tick.
+        try:
+            self._manage_desk_positions(price, stats)
+        except Exception as _desk_exc:  # noqa: BLE001
+            self.journal.log_note(
+                "mt5 desks: manage pass failed "
+                f"({type(_desk_exc).__name__}: {_desk_exc}) — "
+                "desk positions ride the TickManager this tick")
+
+    def _manage_desk_positions(self, price: float, stats: dict) -> None:
+        """The v0.3 desks' per-tick manage pass (Rust trader
+        manage): the wall-clock time stop and the anchor-flip
+        close for desk positions.  The scalp desk's effective
+        hold is the runner's configured scalp cap (the
+        15-min cap binds first, per the risk reconciliation),
+        so the cap follows ``GS_SCALP_CAP_MINUTES`` instead of
+        a hardcoded 15.  A desk close goes through the central
+        close recorder, so the desk's R stats + cooldown update
+        exactly like every other close.
+        """
+        from .desks import manage_positions
+
+        positions = []
+        for ticket in list(self.tick_manager.tickets()):
+            pos = self.tick_manager.position(ticket)
+            if pos is None:
+                continue
+            pb = self._playbook_from_alert_id(pos.alert_id or "")
+            if not pb.startswith("desk_"):
+                continue
+            desk = pb[len("desk_"):]
+            if desk not in getattr(self, "_desk_states", {}):
+                continue
+            if getattr(pos, "opened_at", None) is None:
+                continue
+            positions.append({
+                "ticket": ticket, "desk": desk,
+                "dir": int(pos.direction),
+                "entry": float(pos.entry_price),
+                "risk_pts": float(pos.risk_price),
+                "opened": float(pos.opened_at)})
+        if not positions:
+            return
+        now = self._evaluation_now().timestamp()
+        for action in manage_positions(
+                positions, anchor_side=self._desk_anchor_side,
+                now=now,
+                scalp_cap_minutes=float(self.cfg.scalp_cap_minutes)):
+            ticket = action["ticket"]
+            reason = action["reason"]
+            desk = action["desk"]
+            still = self.executor.positions()
+            if any(p.ticket == ticket for p in still):
+                res = self.executor.close_position(ticket)
+                if res.ok:
+                    self._record_close(ticket, price, reason, stats)
+                    self._send_alert(
+                        f"MT5 DESK {reason} desk_{desk} ticket "
+                        f"{ticket}: closed @ {price:.2f}")
+            else:
+                self._record_close(ticket, price, reason, stats)
 
     def _broker_close_price(self, ticket: int,
                             fallback: float) -> tuple[float, str | None]:
@@ -8383,6 +8480,25 @@ class MT5Runner:
                 self.journal.log_note(
                     f"mt5 narrative finalize failed for ticket "
                     f"{ticket}: {exc}")
+        # The v0.3 desks: a desk position's close feeds its
+        # DeskState — the per-desk R stats and the 3-bar loss
+        # cooldown.  Never breaks the close path (the position
+        # is still live here — the hook runs before remove()).
+        try:
+            _desk_pb = self._playbook_from_alert_id(
+                pos.alert_id or "")
+            if _desk_pb.startswith("desk_"):
+                _desk_state = (
+                    getattr(self, "_desk_states", None) or {}).get(
+                        _desk_pb[len("desk_"):])
+                if _desk_state is not None:
+                    _desk_state.record_close(
+                        float(total_r),
+                        self._evaluation_now().timestamp())
+        except Exception as _desk_exc:  # noqa: BLE001 - stats never break a close
+            self.journal.log_note(
+                f"mt5 desks: desk stats hook failed "
+                f"for {_desk_pb}: {_desk_exc}")
         self.tick_manager.remove(ticket)
         stats["reconciled_closed"] += 1
 
@@ -9161,6 +9277,17 @@ class MT5Runner:
         # cycle's evaluations run, so their funnel records carry
         # this situation's id.  Observation-only; never raises.
         self._situation_on_closes(appended, tick)
+        # The v0.3 desks (gs-core v0.3 port) on their own clocks —
+        # swing on H2-boundary H1 closes, intraday on M15 closes,
+        # scalp on M5 closes — on the fresh situation, after the
+        # append phase.  A desk evaluation never raises into the
+        # refresh: a desk failure is a note, never a broken bar.
+        try:
+            self._run_desks(appended, stats, tick)
+        except Exception as _desk_exc:  # noqa: BLE001
+            self.journal.log_note(
+                f"mt5 desks: evaluation failed ({type(_desk_exc).__name__}: "
+                f"{_desk_exc}) — no desk order this cycle")
         # MacroTrend alignment refreshes ONLY on D1/W1/MN1 closes
         # (EMA200 bias moves only when a macro bar closes).  It never
         # refreshes hierarchy legs — alignment is sizing +
@@ -15849,30 +15976,58 @@ class MT5Runner:
             }
         return self._dynamic_risk_fraction()
 
-    def _dynamic_risk_fraction(self) -> tuple[float, dict]:
+    def _dynamic_risk_fraction(self, playbook: str | None = None,
+                               cap: float | None = None
+                               ) -> tuple[float, dict]:
         """The live risk fraction + its Kelly evidence — the ONE
         source of truth for every sizing site and every risk-budget
         envelope (owner refinement 2026-12-07: the flat 1% rule is
         replaced by Kelly-style dynamic sizing).
 
-        f is quarter-Kelly from the journal's own closed HOT_SCALP
-        trades (PerformanceBook rows, r_net per trade), capped by
-        ``cfg.risk_pct`` (default 0.02) and cold-starting at 0.01
-        while fewer than 20 closed trades exist — see
+        f is quarter-Kelly from the journal's own closed trades of
+        the named ``playbook`` (PerformanceBook rows, r_net per
+        trade), capped by ``cap`` and cold-starting at 0.01 while
+        fewer than 20 closed trades exist — see
         live/sizing.py kelly_fraction.  risk_money = f x equity, so
         the size scales with balance on every trade and the fraction
         itself grows as proven edge grows.  A journal that cannot be
         read fails to cold start, never to a fabricated fraction.
+        The defaults are the standing route (hot_scalp's population,
+        capped by ``cfg.risk_pct``) — every existing caller rides
+        them unchanged.  A desk passes its own playbook
+        (``desk_<name>``) and its 0.5% cap, so a desk's Kelly is
+        read from the desk's OWN closed trades, never hot_scalp's
+        (the known open hot_scalp-only Kelly P0).  The cap binds
+        the cold start too — kelly_fraction returns the 0.01
+        cold-start fraction unclamped, so a 0.005 cap would
+        otherwise be exceeded before the desk has 20 trades.
         Returns (fraction, evidence dict); the evidence is journaled
         by the callers that size orders.
         """
+        _playbook = playbook or "hot_scalp"
+        _cap = float(cap) if cap is not None \
+            else float(self.cfg.risk_pct)
         try:
             rows = [r for r in self.journal.performance().rows
-                    if r.get("playbook") == "hot_scalp"]
+                    if r.get("playbook") == _playbook]
         except Exception:  # noqa: BLE001 - cold start, never a guess
             rows = []
-        evidence = kelly_fraction(rows, cap=float(self.cfg.risk_pct))
-        return float(evidence["fraction"]), evidence
+        evidence = kelly_fraction(rows, cap=_cap)
+        fraction = float(evidence["fraction"])
+        if fraction > _cap:
+            # The cap binds the cold start too (see docstring).
+            fraction = _cap
+            evidence = dict(evidence)
+            evidence["fraction"] = fraction
+            evidence["cap_applied"] = True
+        if playbook is not None or cap is not None:
+            # The desk path names its population + cap on the
+            # evidence, so the record reconstructs the size; the
+            # default path's evidence stays byte-identical.
+            evidence = dict(evidence)
+            evidence["kelly_playbook"] = _playbook
+            evidence["cap"] = _cap
+        return fraction, evidence
 
     def _zone_dict_for(self, verdict: dict | None,
                        direction: int) -> dict | None:
@@ -19579,7 +19734,15 @@ class MT5Runner:
             _tier, _ceil = self._traffic(zone_d)
             _session_mult = session_multiplier(
                 now_utc, self.cfg.session_multipliers)
-            _k, _kelly = self._dynamic_risk_fraction()
+            # A signal whose live_context names its own Kelly
+            # population + cap (the v0.3 desks: desk_<name> +
+            # the 0.5% desk cap) sizes from that population,
+            # never hot_scalp's; every other signal rides the
+            # standing defaults (hot_scalp population, cfg cap).
+            _lc = getattr(sig, "live_context", None) or {}
+            _k, _kelly = self._dynamic_risk_fraction(
+                playbook=_lc.get("kelly_playbook"),
+                cap=_lc.get("risk_cap"))
             _confidence_mult = 1.0  # unresolved — see above
             risk_money = float(acct["equity"]) \
                 * _k * _confidence_mult * _session_mult
@@ -20795,6 +20958,302 @@ class MT5Runner:
                 "re-routes on restart")
         self._routed_instances = routed
         return routed
+
+    def _run_desks(self, appended, stats, tick) -> None:
+        """The v0.3 desks (gs-core v0.3 port) on their own clocks.
+
+        Called from :meth:`_refresh_bars` after the append phase
+        and the situation refresh, so the desks read the fresh
+        situation: the swing desk on H1 closes that cross an H2
+        boundary (H2 is not in the live stack — its frame is
+        derived from H1 at evaluation time), the intraday desk on
+        M15 closes, the scalp desk on M5 closes.  A desk with no
+        plan journals its reason and stays silent otherwise; a
+        plan goes through the judgment authority and the shared
+        order path exactly like every other route.  The D1+H4
+        anchor side is cached here for the per-tick manage pass
+        (the anchor is a D1/H4 read — it changes slowly, and the
+        manage pass must not re-derive it per tick).
+        """
+        if self._stack is None:
+            return
+        situation = self._current_situation()
+        if situation is None:
+            return
+        try:
+            price = float(tick.get("mid") or 0.0)
+            bid = float(tick.get("bid") or 0.0)
+            ask = float(tick.get("ask") or 0.0)
+            tick_time = pd.Timestamp(tick["time"])
+        except Exception:  # noqa: BLE001 - no tick, no desks
+            return
+        if price <= 0:
+            return
+        spread = (ask - bid) if bid > 0 and ask > 0 else 0.0
+        utc_hour = int(tick_time.hour)
+        eval_now = self._evaluation_now()
+        # The anchor side, the same reading the desk evaluation
+        # makes (D1+H4 sign agreement) — cached for the manage
+        # pass's anchor-flip close.
+        per_tf = (situation or {}).get("per_tf") or {}
+
+        def _bias(tf):
+            state = per_tf.get(tf) or {}
+            bias = state.get("bias")
+            return bias if bias in (1, -1) else None
+
+        _d1, _h4 = _bias("D1"), _bias("H4")
+        self._desk_anchor_side = (
+            _d1 if (_d1 is not None and _d1 == _h4) else 0)
+        if "H1" in appended:
+            # The swing desk fires once per H2 close: the H1
+            # close whose close time sits on an even UTC hour.
+            h1_close = self._last_processed.get("H1")
+            if (h1_close is not None and h1_close.hour % 2 == 0
+                    and h1_close != self._desk_last_h2_close):
+                self._desk_last_h2_close = h1_close
+                self._execute_desk_candidate(
+                    "swing", situation, price, spread, utc_hour,
+                    eval_now, stats)
+        if "M15" in appended:
+            self._execute_desk_candidate(
+                "intraday", situation, price, spread, utc_hour,
+                eval_now, stats)
+        if "M5" in appended:
+            self._execute_desk_candidate(
+                "scalp", situation, price, spread, utc_hour,
+                eval_now, stats)
+
+    def _execute_desk_candidate(self, desk, situation, price, spread,
+                                utc_hour, eval_now, stats) -> None:
+        """One desk's candidate, end to end: the desk's own slot
+        (one position per desk) and 3-bar loss cooldown first,
+        then the desk evaluation, then the judgment authority
+        (the desk's own role map, the stack frames plus the
+        derived H2 frame for the swing desk), then the shared
+        order path with the desk's own Kelly population + 0.5%
+        cap riding the signal's live_context.  A refusal at any
+        step journals its reason and stops — never a silent drop.
+        """
+        from types import SimpleNamespace
+
+        from ..golden.detector import GoldenSignal
+        from ..live.posture import family_of as _family_of
+        from .desks import (
+            DESK_ROLE_MAPS,
+            DESK_TRIGGER_TF,
+            evaluate_desk,
+            h2_frame_from_h1,
+        )
+
+        pb_name = f"desk_{desk}"
+        trigger_tf = DESK_TRIGGER_TF[desk]
+        if not self._executes(pb_name):
+            self.journal.log_note(
+                f"mt5 desk {desk}: not executing "
+                "(execute_playbooks narrows it out)")
+            return
+        # One position slot per desk (Rust trader try_desk).
+        for ticket in list(self.tick_manager.tickets()):
+            pos = self.tick_manager.position(ticket)
+            if pos is not None and self._playbook_from_alert_id(
+                    pos.alert_id or "") == pb_name:
+                self.journal.log_note(
+                    f"mt5 desk {desk}: slot occupied "
+                    f"(ticket {ticket} still open) — no second "
+                    "position for this desk")
+                return
+        # The 3-bar cooldown after a loss (per desk).
+        now_ts = eval_now.timestamp()
+        desk_state = self._desk_states[desk]
+        if desk_state.in_cooldown(now_ts):
+            self.journal.log_note(
+                f"mt5 desk {desk}: in its 3-bar loss cooldown — "
+                "no new position for this desk yet")
+            return
+        frames = dict(self._stack.frames) if self._stack else {}
+        ev = evaluate_desk(
+            desk, situation=situation, frames=frames, price=price,
+            spread=spread, utc_hour=utc_hour, as_of=eval_now)
+        if ev.plan is None:
+            self.journal.log_note(f"mt5 desk {desk}: no plan — "
+                                  f"{ev.reason}")
+            return
+        plan = ev.plan
+        # The swing desk's judgment reads the reaction on its own
+        # H2 clock — the derived H2 frame rides the override.
+        trigger_frame = frames.get(trigger_tf)
+        if desk == "swing":
+            h1 = frames.get("H1")
+            if h1 is not None and len(h1):
+                frames = dict(frames)
+                frames["H2"] = h2_frame_from_h1(h1, as_of=eval_now)
+                trigger_frame = frames["H2"]
+        bar_index = (len(trigger_frame) - 1
+                     if trigger_frame is not None
+                     and len(trigger_frame)
+                     else self._current_h1_bar())
+        per_tf = (situation or {}).get("per_tf") or {}
+        trigger_state = per_tf.get(trigger_tf) or {}
+        trigger_atr = ((trigger_state.get("volatility") or {})
+                       .get("atr"))
+        atr = (float(trigger_atr)
+               if isinstance(trigger_atr, (int, float))
+               and trigger_atr > 0
+               else abs(float(plan["entry"]) - float(plan["sl"])))
+        pb_shim = SimpleNamespace(name=pb_name)
+        sig = GoldenSignal(
+            index=int(bar_index), timestamp=str(eval_now),
+            direction=int(plan["dir"]), score=0.0, kind=pb_name,
+            factors=[plan["why"]],
+            entry_zone=(float(plan["entry"]), float(plan["entry"])),
+            entry_ref=float(plan["entry"]),
+            invalidation=float(plan["sl"]),
+            targets=[float(plan["tp"])],
+            atr=float(atr), sweep_index=None)
+        # The desk carries no score — the judgment is the
+        # decision, not a score (sig.score 0.0 is the honest
+        # "no score measured", never a placeholder 60.0).
+        sig.live_context = {
+            "kelly_playbook": pb_name,
+            "risk_cap": float(plan["risk_cap"]),
+            "management_horizon": plan["management_horizon"],
+            "management_context_timeframe":
+                plan["management_context_timeframe"],
+            "desk": desk,
+        }
+        sig.management = management_block_for(pb_name, sig)
+        candidate = self._candidate_dict(sig)
+        evidence = {"desk": desk, "desk_why": plan["why"],
+                    "desk_rr": float(plan["rr"])}
+        # Decision-stage solvency first (the qm_m5 shape): a
+        # candidate the guards would refuse is refused here,
+        # with the guard's exact reason — the order path
+        # re-checks everything at placement and remains the
+        # authoritative backstop.
+        _solv_ok, _solv_reason = self._decision_solvency(
+            pb_shim, sig, score=None)
+        if not _solv_ok:
+            self.journal.log_note(
+                f"mt5 desk {desk}: decision-stage solvency refused "
+                f"— {_solv_reason}")
+            return
+        # The judgment authority governs the desk order: the
+        # desk's own role map, its own trigger clock, the stack
+        # frames plus the derived H2 frame.  In shadow mode
+        # nothing here runs (the authority returns None, None).
+        bundle, refusal = self._judgment_authority(
+            candidate=candidate, decision={},
+            evidence=dict(evidence), intended_tf=trigger_tf,
+            eval_now=eval_now, route=pb_name,
+            playbook=pb_name, role_map=DESK_ROLE_MAPS[desk],
+            frames_override=frames)
+        if refusal is not None:
+            self.journal.log_note(
+                f"mt5 desk {desk}: judgment refused — {refusal}")
+            try:
+                self._emit_eval(
+                    playbook=pb_name,
+                    evaluation_clock=f"{trigger_tf.lower()}_close",
+                    intended_tf=trigger_tf,
+                    actual_input_tf=trigger_tf,
+                    outcome="candidate_emitted",
+                    reason_code="judgment.abstain",
+                    reason=refusal,
+                    candidate=candidate,
+                    decision={
+                        "result": "refused",
+                        "reason_code": "judgment.abstain",
+                        "reason": refusal,
+                        "reason_category": (
+                            ((bundle or {}).get("judgment") or {})
+                            .get("reason_category")
+                            if bundle else None),
+                        "execution_eligible": True,
+                        "order_result": "not_attempted",
+                        **_verdict_blocks(
+                            analytical="qualified",
+                            eligible=True,
+                            execution_code="judgment.abstain",
+                            outcome="not_attempted")},
+                    evidence=dict(evidence),
+                    desk_cycle=False,
+                    judgment_route=pb_name,
+                    precomputed_judgment=bundle)
+            except Exception as _desk_exc:  # noqa: BLE001 - evidence only
+                self.journal.log_note(
+                    f"mt5 desks: abstain evidence emit failed "
+                    f"for {pb_name}: {_desk_exc}")
+            return
+        # The analytical verdict the order path reads (zone /
+        # regime / trigger), with the desk's own facts.
+        per_tf = (situation or {}).get("per_tf") or {}
+
+        def _bias(tf):
+            state = per_tf.get(tf) or {}
+            bias = state.get("bias")
+            return int(bias) if bias in (1, -1) else 0
+
+        verdict = {
+            "bias_d1": _bias("D1"), "bias_h4": _bias("H4"),
+            "h4_context": "", "regime": "trend",
+            "direction": int(plan["dir"]), "zone": None,
+            "major_zone": None, "trigger": pb_name,
+            "entry_clock": trigger_tf, "amd_phase": "unknown",
+            "desk": desk, "desk_rr": float(plan["rr"]),
+        }
+        sig_ctx = {
+            "playbook": pb_name, "style_key": desk,
+            "style_bucket": "DESK",
+            "family": _family_of(pb_name, ""),
+            "floor": 0.0,
+            "floor_path": f"DESK_{desk.upper()} (no floor)",
+            "path": f"DESK_{desk.upper()}", "route": pb_name,
+            "entry_total": 0.0, "zone_d": None,
+            "clock_tf": trigger_tf, "defended_stop": plan["sl"],
+            "evidence": dict(evidence),
+        }
+        pre = self._order_snapshot(stats)
+        self._place_live_order(
+            pb_shim, sig, stats, verdict=verdict,
+            entry_bar=int(bar_index), score=None,
+            signal_ctx=sig_ctx)
+        ores, ocode = self._order_outcome(
+            stats, pre, holding=bool(self.tick_manager.tickets()))
+        self.journal.log_note(
+            f"mt5 desk {desk}: {plan['why']} — order outcome: "
+            f"{ores}" + (f" ({ocode})" if ocode else ""))
+        try:
+            self._emit_eval(
+                playbook=pb_name,
+                evaluation_clock=f"{trigger_tf.lower()}_close",
+                intended_tf=trigger_tf,
+                actual_input_tf=trigger_tf,
+                outcome="candidate_emitted",
+                reason=(f"desk {desk}: {plan['why']}; order "
+                        f"outcome: {ores}"),
+                candidate=candidate,
+                decision={
+                    "result": "accepted", "reason_code": ocode,
+                    "reason": plan["why"],
+                    "execution_eligible": True,
+                    "order_result": ores,
+                    "reasoning_mode": "standalone",
+                    "selected_action": "submit to the shared "
+                                       "order path",
+                    **_verdict_blocks(
+                        analytical="qualified",
+                        eligible=ores in (
+                            "filled", "placed_pending",
+                            "layer_filled", "layer_pending",
+                            "layer_no_order"),
+                        execution_code=ocode, outcome=ores)},
+                evidence=dict(evidence), source="live_close",
+                precomputed_judgment=bundle)
+        except Exception as _desk_exc:  # noqa: BLE001 - evidence only
+            self.journal.log_note(
+                f"mt5 desks: take evidence emit failed "
+                f"for {pb_name}: {_desk_exc}")
 
     def _run_qm_m5(self, m5_df, stats: dict | None = None, *,
                    source: str = _lifecycle.SOURCE_LIVE_CLOSE

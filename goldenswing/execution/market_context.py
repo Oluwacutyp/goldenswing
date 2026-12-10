@@ -44,14 +44,17 @@ THIS judgment.
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 
 from .playbook_registry import spec_for, trigger_tf_of
 
 #: Definition version stamped on every snapshot.  A definition
 #: change bumps this, so a record never silently means a new
-#: thing under an old version.
-MARKET_CONTEXT_VERSION = 1
+#: thing under an old version.  v2 (gs-core v0.3 port): the
+#: snapshot carries ``anchor_independent`` (the playbook's
+#: registry flag — see :func:`compute_anchor`).
+MARKET_CONTEXT_VERSION = 2
 
 #: The situation engine's timeframes, in ladder order (the
 #: keeper's SITUATION_TFS — live/situation.py).
@@ -110,8 +113,89 @@ _SNAPSHOT_KEYS: tuple[str, ...] = (
     "version", "situation_id", "created_at", "as_of",
     "max_bar_ts", "per_tf", "relationships", "bias_d1", "bias_h4",
     "tf_agreement", "confluence", "role_map", "playbook",
-    "excluded_tfs",
+    "excluded_tfs", "anchor_independent",
 )
+
+
+def compute_anchor(*, bias_d1, bias_h4, regime_conf_d1=None,
+                   regime_conf_h4=None, direction=None,
+                   anchor_independent=False) -> dict:
+    """The D1+H4 anchor (gs-core v0.3 port — relations.rs ``relate()``,
+    reference/relations_research.py: the one cross-timeframe rule the
+    data supports — lower-timeframe reversals traded AGAINST the
+    higher-timeframe bias lost ~0.4 ATR per trade in BOTH halves).
+
+    The Rust anchor reads CONTINUOUS biases (|bias| > 0.15, agree in
+    sign).  The Python snapshot carries DISCRETE D1/H4 bias (-1/0/1),
+    so the Python anchor is: side = sign agreement of the discrete
+    biases (both ±1 and equal — exactly the Rust rule with |bias| = 1
+    > 0.15); strength = mean D1/H4 ``regime_confidence`` when measured,
+    else None (never invented).  The Rust bias gradation (0.05 / 0.1 /
+    0.15 thresholds distinguishing weak from strong) collapses to one
+    agreement check on discrete bias.
+
+    ``direction`` is the candidate's direction (+1 / -1 / None):
+    the ``action`` reads the anchor relative to it — with / against /
+    no_anchor / independent / no_direction.  The anchor NEVER votes:
+    it is a named reading on the record; the existing ``htf_bias``
+    read already votes the D1+H4 agreement once (judgment.py).
+    The Go rung mirrors this function exactly (same fields, same
+    strings, strength rounded to 4 decimals) — strict mode compares
+    the verdicts field by field.
+
+    Returns the anchor block: ``side`` (+1 / -1 / 0), ``strength``
+    (float | None), ``d1_bias`` / ``h4_bias`` (the inputs, ±1 | None),
+    ``action`` and ``reason`` (the reading, in words).
+    """
+    d1 = int(bias_d1) if bias_d1 in (1, -1) else None
+    h4 = int(bias_h4) if bias_h4 in (1, -1) else None
+    if d1 is not None and d1 == h4:
+        side = d1
+    else:
+        side = 0
+    confs = [c for c in (regime_conf_d1, regime_conf_h4)
+             if isinstance(c, (int, float)) and not math.isnan(c)]
+    strength = (round(sum(confs) / len(confs), 4)
+                if side != 0 and confs else None)
+    if anchor_independent:
+        action = "independent"
+    elif direction not in (1, -1):
+        action = "no_direction"
+    elif side == 0:
+        action = "no_anchor"
+    elif side == direction:
+        action = "with"
+    else:
+        action = "against"
+
+    def _bias_text(b):
+        return f"{b:+d}" if b is not None else "absent"
+
+    if side != 0:
+        strength_text = (f"{strength:.2f}" if strength is not None
+                         else "unmeasured")
+        base = (f"D1+H4 anchor {side:+d} (strength {strength_text}): "
+                f"D1 bias {d1:+d}, H4 bias {h4:+d}")
+    else:
+        base = (f"no D1+H4 anchor: D1 bias {_bias_text(d1)}, "
+                f"H4 bias {_bias_text(h4)} — the higher timeframes "
+                f"do not agree")
+    if action == "with":
+        tail = (f" — candidate {'LONG' if direction == 1 else 'SHORT'} "
+                f"with the anchor")
+    elif action == "against":
+        tail = (f" — candidate {'LONG' if direction == 1 else 'SHORT'} "
+                f"against the anchor")
+    elif action == "independent":
+        tail = (" — anchor-independent playbook: the anchor does not "
+                "govern this route")
+    elif action == "no_direction":
+        tail = " — no candidate direction"
+    else:
+        tail = ""
+    return {"side": side, "strength": strength,
+            "d1_bias": d1, "h4_bias": h4, "action": action,
+            "reason": base + tail}
 
 
 def role_map_for_playbook(name: str) -> dict:
@@ -360,6 +444,22 @@ def _snapshot_confluence(relationships: list, *,
             "direction": direction_out, "note": note}
 
 
+def _anchor_independent_for(playbook) -> bool:
+    """Whether ``playbook`` trades independently of the D1+H4
+    anchor (its registry ``anchor_independent`` flag).  False for
+    an unregistered playbook and for every playbook today — the
+    research supports the anchor for all of them, including
+    sweeps; the flag exists so the owner can declare independence
+    per playbook later, and the mechanism is tested via a flagged
+    test spec."""
+    if not playbook:
+        return False
+    spec = spec_for(str(playbook))
+    if spec is None:
+        return False
+    return bool(getattr(spec, "anchor_independent", False))
+
+
 def build_market_context_snapshot(situation, *, as_of,
                                   direction=None, playbook=None,
                                   role_map=None) -> dict | None:
@@ -416,6 +516,7 @@ def build_market_context_snapshot(situation, *, as_of,
         "role_map": role_map,
         "playbook": playbook,
         "excluded_tfs": excluded,
+        "anchor_independent": _anchor_independent_for(playbook),
     }
     # The key order is the contract (see _SNAPSHOT_KEYS) — the
     # Go rung emits it identically.
