@@ -288,3 +288,31 @@ class FakeMT5:
                                    volume=0.0)
         return SimpleNamespace(retcode=10009, comment="done",
                                order=0, deal=0, price=0.0, volume=0.0)
+
+
+class RangeFakeMT5(FakeMT5):
+    """FakeMT5 whose copy_rates_range generates bars across the window.
+
+    The base FakeMT5 answers copy_rates_range with 10 bars regardless
+    of the window; the isolated-feed export tests need a month of M1
+    bars (and the other TFs) across the requested range, through the
+    real worker subprocess (GS_MT5_WORKER_MT5_MODULE).  Same row
+    shape as the base fake; opens land on TF boundaries in
+    [start, end).
+    """
+
+    def copy_rates_range(self, symbol, timeframe, start, end):
+        tf = self._TF_BY_CONST.get(int(timeframe), "H1")
+        sec = _TF_SECONDS[tf]
+        s = int(start.timestamp())
+        e = int(end.timestamp())
+        rows = []
+        t = s - (s % sec)
+        i = 0
+        while t < e:
+            p = 2000.0 + i * 0.10
+            rows.append((t, p, p + 0.15, p - 0.10, p + 0.05,
+                         100 + (i % 37), 0, 30))
+            t += sec
+            i += 1
+        return np.array(rows, dtype=_RATES_DTYPE)

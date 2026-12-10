@@ -12,6 +12,7 @@ tests go through ``MT5_COMMANDS["/export_all"]``.
 """
 from __future__ import annotations
 
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,9 +20,15 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from goldenswing.alerts.commands import CommandContext
 from goldenswing.execution.mt5_commands import MT5_COMMANDS
+from goldenswing.execution.mt5_isolated import (
+    IsolatedMT5Feed,
+    isolated_pair,
+)
+from goldenswing.feed.mt5 import MT5FeedConfig
 
 TF_MINUTES = {"M1": 1, "M3": 3, "M5": 5, "M15": 15, "M30": 30,
               "H1": 60, "H2": 120, "H4": 240, "D1": 1440}
@@ -353,3 +360,135 @@ def test_feed_bars_range_returns_window(tmp_path):
     assert frame.index[0] == pd.Timestamp(start)
     assert frame.index[-1] < pd.Timestamp(end)
     assert frame.index.tz is not None
+
+
+# ------------------------------------------------------------ isolated feed
+# (fix lane: /export_all shipped but failed live — IsolatedMT5Feed had
+# no bars_range; the live engine uses the isolated feed, and the old
+# tests only exercised a fake feed / MT5Feed directly.  These tests
+# drive the call path THROUGH IsolatedMT5Feed, over the real worker
+# subprocess where it matters.)
+OHLC_COLUMNS = ["open", "high", "low", "close", "volume",
+                "real_volume", "spread"]
+
+
+@pytest.fixture
+def _isolated_feed(tmp_path):
+    """Real IsolatedMT5Feed over a real worker subprocess whose MT5
+    is RangeFakeMT5 (bars across the requested window)."""
+    feed, _executor = isolated_pair(
+        MT5FeedConfig(), worker_mt5_module="mt5_fakes:RangeFakeMT5",
+        marker_path=tmp_path / "mt5_NATIVE_KILL")
+    yield feed
+    feed.client.stop()
+
+
+def test_isolated_feed_bars_range_returns_frame(_isolated_feed):
+    """bars_range exists on the isolated feed and returns the frame
+    (same columns as MT5Feed.bars_range)."""
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    frame = _isolated_feed.bars_range("H1", start, end)
+    assert list(frame.columns) == OHLC_COLUMNS
+    assert len(frame) == 72  # 3 days of hourly bars
+    assert frame.index[0] == pd.Timestamp(start)
+    assert frame.index[-1] < pd.Timestamp(end)
+    assert frame.index.tz is not None
+
+
+class _RecordingClient:
+    """Stand-in for _WorkerClient: records the call, answers with a
+    __dataframe__ payload."""
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+        self.last_symbol = None
+
+    def call(self, method, args=None, timeout=None, feed_cfg=None):
+        self.calls.append((method, dict(args or {})))
+        return self.payload
+
+
+def test_isolated_feed_bars_range_wire_args_are_iso_strings():
+    """The client sends feed.bars_range with ISO-string start/end
+    (the JSON wire has no datetimes) and rebuilds the frame."""
+    from goldenswing.execution.mt5_worker import _json_safe
+
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    want = _bars_for("M1", start, end)
+    client = _RecordingClient(_json_safe(want))
+    feed = IsolatedMT5Feed(client=client)
+    out = feed.bars_range("M1", start, end)
+    assert client.calls == [("feed.bars_range",
+                             {"tf": "M1",
+                              "start": start.isoformat(),
+                              "end": end.isoformat()})]
+    assert list(out.columns) == OHLC_COLUMNS
+    assert len(out) == len(want)
+    assert out.index[0] == want.index[0]
+    assert out.index[-1] == want.index[-1]
+
+
+def test_worker_coerces_bars_range_iso_strings_to_datetimes():
+    """The worker turns the ISO-string wire args back into datetimes
+    before calling MT5Feed.bars_range (which needs datetimes for
+    copy_rates_range)."""
+    from goldenswing.execution.mt5_worker import _Worker
+
+    class _RecordingFeed:
+        def __init__(self):
+            self.calls = []
+
+        def bars_range(self, tf, start, end):
+            self.calls.append((tf, start, end))
+            return pd.DataFrame(
+                columns=OHLC_COLUMNS,
+                index=pd.DatetimeIndex([], tz="UTC"))
+
+    worker = _Worker()
+    fake = _RecordingFeed()
+    worker.feed = fake
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    result = worker.dispatch("feed.bars_range", {
+        "tf": "H1", "start": start.isoformat(),
+        "end": end.isoformat()})
+    tf, got_start, got_end = fake.calls[0]
+    assert tf == "H1"
+    assert isinstance(got_start, datetime), type(got_start)
+    assert isinstance(got_end, datetime), type(got_end)
+    assert got_start == start and got_end == end
+    assert isinstance(result, pd.DataFrame)
+
+
+def test_isolated_feed_monthly_m1_chunk_inside_default_timeout(
+        _isolated_feed):
+    """A full-month M1 chunk through the real worker completes inside
+    the 60s default timeout (no explicit _TIMEOUTS entry needed
+    unless this is tight)."""
+    start = datetime(2025, 12, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    t0 = time.monotonic()
+    frame = _isolated_feed.bars_range("M1", start, end)
+    elapsed = time.monotonic() - t0
+    assert len(frame) == 31 * 24 * 60  # 44,640 (fake minutes incl. weekends)
+    assert elapsed < 60.0, (
+        f"monthly M1 chunk took {elapsed:.1f}s (default timeout 60s)")
+    print(f"\nmonthly M1 chunk: {len(frame)} bars in {elapsed:.2f}s")
+
+
+def test_export_all_through_isolated_feed_produces_zip(
+        _isolated_feed, tmp_path):
+    """End-to-end regression: /export_all through the isolated feed
+    produces the ZIP with all nine timeframe CSVs (this is the exact
+    live failure — M1 raised AttributeError on the box)."""
+    ctx = _ctx(tmp_path, _isolated_feed)
+    res = _fn()(ctx, ["2025-12-01", "2025-12-04", "1"])
+    assert res.document is not None, res.text
+    members = _zip_members(Path(res.document))
+    names = sorted(members)
+    for tf in ALL_TFS:
+        assert any(n.startswith(f"mt5-{tf}-") for n in names), names
+    assert any(n.startswith("mt5-ticks-") for n in names), names

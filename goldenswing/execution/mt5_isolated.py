@@ -399,6 +399,12 @@ class IsolatedMT5Feed:
             {"tf": tf, "count": int(count),
              "warn_short": bool(warn_short)}))
 
+    def bars_range(self, tf: str, start, end) -> pd.DataFrame:
+        return _frame_from_wire(self._call(
+            "feed.bars_range",
+            {"tf": tf, "start": start.isoformat(),
+             "end": end.isoformat()}))
+
     def warm_start_all(self) -> dict[str, pd.DataFrame]:
         return _frames_from_wire(self._call("feed.warm_start_all"))
 

@@ -173,7 +173,7 @@ class _Worker:
             since = args.get("since_by_tf") or {}
             args = dict(args, since_by_tf={
                 k: pd.Timestamp(v) for k, v in since.items()})
-        elif method == "feed.ticks_range":
+        elif method in ("feed.ticks_range", "feed.bars_range"):
             args = dict(args,
                         start=datetime.fromisoformat(args["start"]),
                         end=datetime.fromisoformat(args["end"]))
