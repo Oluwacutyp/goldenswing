@@ -56,7 +56,12 @@ def study_series(frame, kind: str, params: dict | None = None
         period = int(params.get("period", 20))
         mult = float(params.get("mult", 2.0))
         mid = _sma(close, period)
-        sd = close.rolling(period, min_periods=1).std(ddof=0)
+        # Slice S3 (VOL audit §1/§2 (j)): the detector measures
+        # the squeeze with ddof=1 (goldenswing/features/common.py
+        # rolling_std), so the chart draws the same bands — the
+        # chart used ddof=0 and drew narrower bands than the
+        # squeeze the detector measured.
+        sd = close.rolling(period, min_periods=1).std(ddof=1)
         return {"mid": mid.to_numpy(dtype=float),
                 "upper": (mid + mult * sd).to_numpy(dtype=float),
                 "lower": (mid - mult * sd).to_numpy(dtype=float)}

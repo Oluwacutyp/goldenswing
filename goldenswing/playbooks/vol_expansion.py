@@ -41,11 +41,12 @@ order).
 """
 from __future__ import annotations
 
-from ..backtest.harness import simulate_signal_v2
+from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live import vol_expansion as _vol
 from ..live.regime import classify_regime
+from ..live.shared_mechanisms import assess_r_floor, resolve_reentry_anchor
 from .base import Candidate, EngineContext, Playbook
 
 FAMILY = "volatility_expansion"
@@ -68,6 +69,14 @@ class _VolExpansionBase(Playbook):
     hunting_ground = HuntingGround(excluded=set(), bonuses={})
     live = True  # LIVE on demo (owner order 2026-11-25).
     live_threshold = 60.0
+
+    #: Exit arm default (VOL slice A/B, tests/test_gs_vol.py):
+    #: the pre-registered rule did NOT adopt the ladder (H1 n=2,
+    #: the M15 ladder refuses every setup on the 1.50R floor), so
+    #: the default stays the v2 partial+trail control.  The ladder
+    #: arm stays available (exit_mode="ladder") for a future
+    #: re-test on a longer window.
+    default_exit_mode = "control"
 
     _phase: str = ""
 
@@ -203,13 +212,35 @@ class _VolExpansionBase(Playbook):
         self._processed = t
         return out
 
-    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+    def candidates(self, ctx: EngineContext,
+                   exit_mode: str | None = None) -> list[Candidate]:
+        """Batch scan.  ``exit_mode`` selects the exit arm:
+
+        - "control" (default): ``simulate_signal_v2`` as today —
+          the partial+trail exit (50% at the first pool >= 1.0R,
+          the rest trailing).
+        - "ladder": the S1 Nina ladder (``simulate_signal_v2``
+          with ``ExitConfig(nina_ladder=True)``) — TP1/TP2 at the
+          coil's own targets, the runner on v2's trail, the 1.50R
+          floor on the actual fill (refuse when no structural
+          target clears it).
+
+        The default is ``default_exit_mode``; the A/B in
+        tests/test_gs_vol.py compares the arms on the same
+        windows and the default follows its rule.  The entry set
+        is identical in both arms — only the exit differs (the
+        ladder may refuse sub-floor setups and drop unresolved
+        ones; it never invents a trade).
+        """
+        mode = exit_mode or self.default_exit_mode
         df = ctx.df
         if df is None or len(df) < 60:
             return []
         out: list[Candidate] = []
+        exits = (ExitConfig(nina_ladder=True)
+                 if mode == "ladder" else None)
         for j, sig in self._scan(df, 0, len(df) - 1):
-            oc = simulate_signal_v2(df, sig)
+            oc = simulate_signal_v2(df, sig, exits=exits)
             if oc is None:
                 continue
             side = "long" if sig.direction > 0 else "short"
@@ -218,7 +249,8 @@ class _VolExpansionBase(Playbook):
                 base_score=float(sig.score),
                 thesis=(f"{self.name} {side} @ "
                         f"{sig.entry_ref:.1f} (bar {j}): "
-                        f"{'; '.join(sig.factors)}"),
+                        f"{'; '.join(sig.factors)}; "
+                        f"exit arm: {mode}"),
                 context=dict(sig.live_context or {})))
         return out
 
@@ -234,7 +266,25 @@ class _VolExpansionBase(Playbook):
                  terms) -> dict:
         coil = seq["coil"]
         entry_tf = _vol.ENTRY_TF_DOWN.get(self._tf, "M5")
-        return {
+        # Slice S3 (audit §1/§2 (d)): the holding horizon is a
+        # property of the setup, so it rides the signal.  The
+        # family is intraday (H4/H1/M15 clocks); the position is
+        # expected to reach the impulse extreme within one
+        # validity window (16 management bars), and the setup
+        # itself expires at fire time unless the acceptance /
+        # rejection close that fired it still holds — the void
+        # level is the coil edge in the escape's direction.
+        edge = float(coil["high"] if seq["direction"] > 0
+                     else coil["low"])
+        expiry_condition = (
+            "the acceptance close must still be beyond the coil "
+            "edge at fire time; a close back inside the coil "
+            "voids the setup"
+            if hypothesis == "expansion_escape" else
+            "the rejection close must still be inside the coil "
+            "at fire time; a re-acceptance beyond the coil edge "
+            "voids the fade")
+        context = {
             "family": FAMILY,
             "hypothesis": hypothesis,
             "formation_tf": self._tf,
@@ -266,7 +316,26 @@ class _VolExpansionBase(Playbook):
             "corroboration": dict(corr),
             "situation_id": corr.get("situation_id"),
             "invalidation_terms": list(terms),
+            "holding_horizon": "intraday",
+            "expected_hold_bars": 16,
+            "setup_expiry": {
+                "condition": expiry_condition,
+                "void_level": edge,
+                "void_side": "long" if seq["direction"] > 0
+                             else "short",
+            },
         }
+        # Slice S3 (audit §1/§2 (f)): the coil is the re-entry
+        # zone this playbook offers — stamped explicitly on the
+        # signal so the offer is visible (the runner's S1 anchor
+        # resolution reads the same coil; the stamp changes no
+        # behaviour, it names the anchor the order path will use).
+        anchor = resolve_reentry_anchor(
+            playbook=self.name, signal=None,
+            ctx={"live_context": context})
+        if anchor is not None:
+            context["reentry_anchor"] = anchor
+        return context
 
     def _signal(self, *, index, timestamp, direction, score,
                 factors, entry_ref, invalidation, targets, atr,
@@ -335,6 +404,13 @@ class VolExpansionEscapePlaybook(_VolExpansionBase):
         context["acceptance"] = {
             "bar_ts": _ts(df, a), "close": geo["entry"],
             "edge": geo["edge"]}
+        # Slice S3 (audit §1 (a)/(c)): the R floor assessment
+        # on the entry reference rides the signal (the harness
+        # re-measures it on the actual fill at order time; the
+        # fill re-measurement is the Group C follow-up).
+        context["r_floor"] = assess_r_floor(
+            entry_fill=geo["entry"], stop=geo["stop"],
+            direction=d, targets=geo["targets"], spread=0.0)
         return self._signal(
             index=j, timestamp=df.index[j], direction=d,
             score=score,
@@ -390,6 +466,13 @@ class VolFailedExpansionPlaybook(_VolExpansionBase):
         context["rejection"] = {
             "bar_ts": _ts(df, r), "close": geo["entry"],
             "escape_direction": d, "extreme": geo["extreme"]}
+        # Slice S3 (audit §2 (a)/(c)): the R floor assessment
+        # on the entry reference rides the signal (the harness
+        # re-measures it on the actual fill at order time; the
+        # fill re-measurement is the Group C follow-up).
+        context["r_floor"] = assess_r_floor(
+            entry_fill=geo["entry"], stop=geo["stop"],
+            direction=-d, targets=geo["targets"], spread=0.0)
         return self._signal(
             index=j, timestamp=df.index[j], direction=-d,
             score=score,
