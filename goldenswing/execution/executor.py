@@ -69,6 +69,10 @@ class OrderResult:
     reason_code: str | None = None  # stable order-path code for a
     # refusal (lane 29: every refusal carries a code — the broker
     # layer names the cause, the runner only carries it).
+    bid: float | None = None        # live bid at refusal time (P0
+    ask: float | None = None        # evidence: the exact tick
+    # snapshot the backstop judged the pending against — the
+    # assessment needs both sides to show WHY it was refused).
 
 
 @dataclass

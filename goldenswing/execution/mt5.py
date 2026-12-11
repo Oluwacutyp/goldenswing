@@ -577,34 +577,42 @@ class MT5Executor(Executor):
         # Wrong-sided pending prices are refused, not sent: a BUY_LIMIT
         # must sit BELOW the ask, a BUY_STOP ABOVE it (mirrored for
         # sells).  The selection logic guarantees the side; this is
-        # the backstop against a broker rejection.
+        # the backstop against a broker rejection.  P0 evidence
+        # (owner correction 2026-12-11): the refusal carries the
+        # exact Bid/Ask snapshot — both sides — and the order type,
+        # so the assessment can show WHY it was refused.
         tick = mt5.symbol_info_tick(symbol)
         if tick is not None:
             ask, bid = float(tick.ask), float(tick.bid)
+            snap = f"(bid {bid:.2f}, ask {ask:.2f})"
             if request.direction == 1 and kind == "limit" \
                     and price >= ask:
                 return OrderResult(
                     False, message=f"BUY_LIMIT price {price:.2f} not below "
-                                   f"ask {ask:.2f}",
-                    reason_code="order.wrong_sided_price")
+                                   f"ask {ask:.2f} {snap}",
+                    reason_code="order.wrong_sided_price",
+                    bid=bid, ask=ask)
             if request.direction == 1 and kind == "stop" \
                     and price <= ask:
                 return OrderResult(
                     False, message=f"BUY_STOP price {price:.2f} not above "
-                                   f"ask {ask:.2f}",
-                    reason_code="order.wrong_sided_price")
+                                   f"ask {ask:.2f} {snap}",
+                    reason_code="order.wrong_sided_price",
+                    bid=bid, ask=ask)
             if request.direction == -1 and kind == "limit" \
                     and price <= bid:
                 return OrderResult(
                     False, message=f"SELL_LIMIT price {price:.2f} not above "
-                                   f"bid {bid:.2f}",
-                    reason_code="order.wrong_sided_price")
+                                   f"bid {bid:.2f} {snap}",
+                    reason_code="order.wrong_sided_price",
+                    bid=bid, ask=ask)
             if request.direction == -1 and kind == "stop" \
                     and price >= bid:
                 return OrderResult(
                     False, message=f"SELL_STOP price {price:.2f} not below "
-                                   f"bid {bid:.2f}",
-                    reason_code="order.wrong_sided_price")
+                                   f"bid {bid:.2f} {snap}",
+                    reason_code="order.wrong_sided_price",
+                    bid=bid, ask=ask)
         order_type = {
             (1, "limit"): mt5.ORDER_TYPE_BUY_LIMIT,
             (-1, "limit"): mt5.ORDER_TYPE_SELL_LIMIT,

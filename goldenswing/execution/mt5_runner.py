@@ -225,6 +225,7 @@ from .assessment_render import (is_judgment_record as
 from . import candidate_lifecycle as _lifecycle
 from . import journal_audit as _journal_audit
 from . import setup_lifecycle as _setup_lc
+from .opportunity import OpportunityTracker as _OpportunityTracker
 from .setup_lifecycle import (SetupLifecycleStore as _SetupStore,
                               TrackedSetup as _TrackedSetup)
 from .friction_gate import (
@@ -1653,6 +1654,15 @@ class MT5Runner:
                 "setup_lifecycle: persistent setup store "
                 f"unavailable ({_lc_exc}) — scan setups will not "
                 "persist this run")
+        # Refused opportunities (owner correction 2026-12-11): a
+        # pending placement refused as order.wrong_sided_price
+        # transitions the opportunity into
+        # ENTRY_LEVEL_ALREADY_CROSSED instead of dropping it, and
+        # is re-evaluated under the strategy's own entry contract.
+        # The tracker is the order path's own record (desk
+        # candidates are never store-registered, so the setup
+        # lifecycle store cannot be the single mechanism here).
+        self._opportunities = _OpportunityTracker()
         # Paul reader state: the inter-TF reader (built lazily
         # from the stack frames — see _ensure_reader), the
         # re-entry book (slice 5), the validity state per setup
@@ -2379,7 +2389,12 @@ class MT5Runner:
             f"{playbook or '?'}: {reason}"[:200]
 
     def _record_broker_refusal(self, stats: dict,
-                               res) -> None:
+                               res, *,
+                               order_type: str | None = None,
+                               candidate_age_s: float | None = None,
+                               valid_at_execution: bool | None = None,
+                               validity_reason: str | None = None
+                               ) -> None:
         """One broker refusal, counted AND detailed (lane 29).
 
         The counter delta is what :meth:`_order_outcome` observes
@@ -2387,13 +2402,224 @@ class MT5Runner:
         reports.  The code comes from the broker layer
         (``OrderResult.reason_code``); a result without one is
         the generic broker rejection, never silent — a refusal
-        with no code is the defect this lane closes."""
+        with no code is the defect this lane closes.
+
+        P0 refusal evidence (owner correction 2026-12-11): the
+        exact Bid/Ask snapshot rides the result (``res.bid`` /
+        ``res.ask`` — the tick the backstop judged the pending
+        against); the order type, the candidate's age and its
+        validity at execution time ride the caller's kwargs, so
+        the assessment can show WHY the order was refused."""
         stats["broker_refused"] = stats.get("broker_refused", 0) + 1
         self._last_broker_refusal = {
             "code": getattr(res, "reason_code", None)
                     or "order.broker_rejected",
             "retcode": getattr(res, "retcode", None),
-            "message": str(getattr(res, "message", "") or "")}
+            "message": str(getattr(res, "message", "") or ""),
+            "bid": getattr(res, "bid", None),
+            "ask": getattr(res, "ask", None),
+            "order_type": order_type,
+            "candidate_age_s": candidate_age_s,
+            "valid_at_execution": valid_at_execution,
+            "validity_reason": validity_reason}
+
+    def _broker_refusal_suffix(self, code: str | None) -> str:
+        """' — <broker message>' for the reason text when ``code``
+        is THIS attempt's broker refusal, else ''.
+
+        The broker message carries the live prices (e.g.
+        "BUY_LIMIT price 3720.80 not below ask 3720.55") — the
+        numbers the assessment needs to show WHY an order was
+        refused (owner case 2026-12-11).  The tie to this attempt
+        is the code match: _order_outcome read the same
+        _last_broker_refusal when it classified the outcome, so a
+        stale refusal from an earlier attempt never rides a gate
+        code.  Callers append it to their reason string; the card
+        layout itself is untouched (output-clarity lane)."""
+        det = self._last_broker_refusal or {}
+        if code and det.get("code") == code and det.get("message"):
+            return f" — {det['message']}"
+        return ""
+
+    # --------------------------------------- refused opportunities
+    # (owner correction 2026-12-11): a pending placement refused
+    # as order.wrong_sided_price NEVER converts into a market
+    # order and never silently drops the candidate.  The
+    # opportunity transitions into ENTRY_LEVEL_ALREADY_CROSSED
+    # and is re-evaluated under the strategy's own entry
+    # contract.  No order-type change happens here, ever — a
+    # different entry configuration can only arrive as a NEW
+    # candidate from the playbook's own next evaluation, through
+    # the full decision path.
+    def _pending_order_type(self, kind: str, direction: int) -> str:
+        """The MT5 order type a pending kind + direction names
+        (BUY_LIMIT / SELL_LIMIT / BUY_STOP / SELL_STOP) — the
+        P0 evidence names the order, not just the code."""
+        if int(direction) > 0:
+            return "BUY_LIMIT" if kind == "limit" else "BUY_STOP"
+        return "SELL_LIMIT" if kind == "limit" else "SELL_STOP"
+
+    def _opportunity_key(self, pb_name: str, sig) -> str:
+        """The opportunity's identity: the setup's instance key
+        when one exists (touch timestamp + direction + level —
+        unique per setup instance), else playbook:direction:entry
+        (best effort — the same level is the same opportunity)."""
+        setup_key = getattr(sig, "setup_key", None)
+        if setup_key:
+            return str(setup_key)
+        return (f"{pb_name}:{int(getattr(sig, 'direction', 0)):+d}:"
+                f"{float(getattr(sig, 'entry_ref', 0.0)):.2f}")
+
+    def _opportunity_trigger_tf(self, pb_name: str,
+                                verdict: dict | None) -> str | None:
+        """The strategy's OWN trigger clock — the clock its
+        re-evaluation runs on.  The verdict's entry clock first,
+        else the registry spec's trigger_tf.  Never a generic
+        H1: a generic confirmation must not be forced onto an
+        M15-native strategy."""
+        clock = (verdict or {}).get("entry_clock")
+        if clock:
+            return str(clock)
+        spec = None
+        try:
+            from .playbook_registry import spec_for as _spec_for
+            spec = _spec_for(str(pb_name)) if pb_name else None
+        except Exception:  # noqa: BLE001 — the registry lookup
+            # must never break the order path
+            spec = None
+        if spec is not None and getattr(spec, "trigger_tf", None):
+            return str(spec.trigger_tf)
+        return None
+
+    def _transition_refused_opportunity(
+            self, pb, sig, verdict, kind: str, level: float,
+            res, stats: dict):
+        """A wrong-sided refusal transitions the opportunity:
+        ENTRY_LEVEL_ALREADY_CROSSED, then re-evaluated at once
+        (awaiting-confirmation or expired) under the strategy's
+        own structural facts.  Returns the Opportunity (or None
+        when the tracker is unavailable — a bare test runner —
+        in which case the refusal is still recorded by the
+        caller).  Never raises into the order path, never
+        changes an order type."""
+        tracker = getattr(self, "_opportunities", None)
+        if tracker is None:
+            return None
+        try:
+            now = self._evaluation_now()
+        except Exception:  # noqa: BLE001 — the opportunity record
+            # must never break the order path
+            return None
+        try:
+            key = self._opportunity_key(
+                str(getattr(pb, "name", "") or ""), sig)
+            trigger_tf = self._opportunity_trigger_tf(
+                str(getattr(pb, "name", "") or ""), verdict)
+            # Candidate age: the signal bar's timestamp vs now.
+            # Unknown when the signal carries no parseable time —
+            # recorded as None (honest), never invented.
+            age_s = None
+            try:
+                ts = getattr(sig, "timestamp", None)
+                if ts is not None:
+                    bar_dt = pd.Timestamp(ts).to_pydatetime()
+                    if bar_dt.tzinfo is None:
+                        bar_dt = bar_dt.replace(tzinfo=timezone.utc)
+                    age_s = max(
+                        0.0, (now - bar_dt).total_seconds())
+            except Exception:  # noqa: BLE001 — the age is
+                # best-effort evidence; an unparseable timestamp
+                # records as unknown, never breaks the transition
+                age_s = None
+            # Validity window: 6 entry-clock bars (the setup
+            # lifecycle's own default), in seconds — only when
+            # the strategy's own clock is known.
+            window_s = None
+            if trigger_tf and trigger_tf in TF_MINUTES:
+                window_s = 6 * float(TF_MINUTES[trigger_tf]) * 60.0
+            tick = getattr(self, "_last_tick", None) or {}
+            bid = getattr(res, "bid", None)
+            if bid is None:
+                bid = tick.get("bid")
+            ask = getattr(res, "ask", None)
+            if ask is None:
+                ask = tick.get("ask")
+            opp = tracker.record_refusal(
+                key=key, playbook=str(getattr(pb, "name", "") or ""),
+                direction=int(getattr(sig, "direction", 0) or 0),
+                entry_ref=float(getattr(sig, "entry_ref", 0.0) or 0.0),
+                invalidation=float(getattr(sig, "invalidation", 0.0)
+                                   or 0.0),
+                targets=list(getattr(sig, "targets", None) or []),
+                atr=float(getattr(sig, "atr", 0.0) or 0.0),
+                trigger_tf=trigger_tf,
+                alert_id=str(getattr(
+                    sig, "alert_id", "") or "") or key,
+                setup_key=getattr(sig, "setup_key", None),
+                bid=(float(bid) if bid is not None else None),
+                ask=(float(ask) if ask is not None else None),
+                order_type=self._pending_order_type(
+                    kind, int(getattr(sig, "direction", 0) or 0)),
+                age_s=age_s, validity_window_s=window_s, now=now)
+            self.journal.log_note(
+                f"mt5 opportunity {opp.key}: ENTRY_LEVEL_ALREADY_"
+                f"CROSSED — {opp.order_type} at "
+                f"{float(level):.2f} refused "
+                f"(bid {opp.bid}, ask {opp.ask}); re-evaluated: "
+                f"{opp.state} — {opp.validity_reason}")
+            return opp
+        except Exception as _opp_exc:  # noqa: BLE001 — the
+            # opportunity record must never break the order path
+            try:
+                self.journal.log_note(
+                    "mt5 opportunity: transition failed "
+                    f"({type(_opp_exc).__name__}: {_opp_exc}) — "
+                    "refusal still recorded")
+            except Exception:  # noqa: BLE001, S110 — the journal
+                # is the last resort; if it fails there is nothing
+                # left to log to
+                pass
+            return None
+
+    def _link_refused_opportunity(self, pb, sig):
+        """A fresh candidate reaching the order path: is it the
+        re-evaluation of a refused opportunity?  Returns the
+        awaiting opportunity (or None).  A link is a journaled
+        fact, never a gate — the candidate is evaluated on its
+        own merits either way."""
+        tracker = getattr(self, "_opportunities", None)
+        if tracker is None:
+            return None
+        try:
+            key = self._opportunity_key(
+                str(getattr(pb, "name", "") or ""), sig)
+            return tracker.link_candidate(key)
+        except Exception:  # noqa: BLE001 — the link is a
+            # journaled fact; it must never break the order path
+            return None
+
+    def _sweep_refused_opportunities(self) -> None:
+        """Expire awaiting-confirmation opportunities whose
+        validity window lapsed — on the bar close, journaled,
+        never silent."""
+        tracker = getattr(self, "_opportunities", None)
+        if tracker is None:
+            return
+        try:
+            now = self._evaluation_now()
+        except Exception:  # noqa: BLE001 — the sweep is
+            # best-effort cleanup; it must never break the bar
+            # close
+            return
+        try:
+            for opp in tracker.sweep(now):
+                self.journal.log_note(
+                    f"mt5 opportunity {opp.key}: expired — "
+                    f"{opp.validity_reason}")
+        except Exception:  # noqa: BLE001, S110 — the sweep is
+            # best-effort cleanup; a failing key is re-swept on
+            # the next bar
+            pass
 
     def blocked_stats(self) -> dict:
         """Snapshot for /status: why no trades."""
@@ -9928,6 +10154,12 @@ class MT5Runner:
         # close.
         self._evaluate_store_setup_triggers(
             tick, appended, appended_counts, stats)
+        # Refused opportunities expire on their own window
+        # (owner correction 2026-12-11): an
+        # awaiting-confirmation opportunity whose validity window
+        # lapsed expires here, on the bar close — journaled,
+        # never silent.
+        self._sweep_refused_opportunities()
         # H1-3/H1-4 (rebuild 2026-11-28): entry-clock pending
         # guards for every appended non-H1 clock — score decay
         # first (mirroring the H1 close, which decays before
@@ -19162,7 +19394,8 @@ class MT5Runner:
                 floor_result={"floor": float(fl["floor"]),
                               "total": float(score.total),
                               "path": path},
-                reason=f"accepted on {path}; order outcome: {_ores}",
+                reason=f"accepted on {path}; order outcome: {_ores}"
+                + self._broker_refusal_suffix(_ocode),
                 selected_action=(
                     "layer onto the held position through the "
                     "funding ladder (_try_layer)"
@@ -20611,6 +20844,25 @@ class MT5Runner:
         one; ``layer_lots`` is the pre-capped layer size from
         ``_try_layer``.
         """
+        # Owner correction 2026-12-11: a fresh candidate reaching
+        # the order path may be the re-evaluation of a refused
+        # opportunity (same instance key, still
+        # awaiting-confirmation).  The link is a journaled fact,
+        # never a gate — the candidate is evaluated on its own
+        # merits either way, through the full decision path.
+        try:
+            _linked = self._link_refused_opportunity(pb, sig)
+            if _linked is not None:
+                self.journal.log_note(
+                    f"mt5 opportunity {_linked.key}: re-evaluation "
+                    f"— fresh candidate {pb.name} "
+                    f"{'+' if int(sig.direction) > 0 else '-'}1 @ "
+                    f"{float(sig.entry_ref):.2f} is the "
+                    f"re-evaluation of the refused opportunity "
+                    f"(attempt {_linked.re_evaluations + 1})")
+        except Exception:  # noqa: BLE001, S110 — the link is a
+            # journaled fact; it must never block the order path
+            pass
         # Survey finding 4.3: the execution-eligibility stamp
         # is EVIDENCE at the shared order boundary, never a
         # refusal.  A candidate stamped execution-ineligible at
@@ -21756,7 +22008,28 @@ class MT5Runner:
         if not res.ok:
             # Lane 29: same drop as the market-order site above —
             # the broker's reason is recorded, not dropped.
-            self._record_broker_refusal(stats, res)
+            # Owner correction 2026-12-11: a wrong-sided refusal
+            # transitions the opportunity (ENTRY_LEVEL_ALREADY_
+            # CROSSED, then re-evaluated) instead of dropping the
+            # candidate — and the P0 evidence (order type, age,
+            # validity) rides the refusal record.  No order-type
+            # change happens here, ever.
+            _opp = None
+            if res.reason_code == "order.wrong_sided_price":
+                _opp = self._transition_refused_opportunity(
+                    pb, sig, verdict, kind, level, res, stats)
+            self._record_broker_refusal(
+                stats, res,
+                order_type=self._pending_order_type(
+                    kind, int(sig.direction)),
+                candidate_age_s=(
+                    _opp.age_s if _opp is not None else None),
+                valid_at_execution=(
+                    _opp.valid_at_execution
+                    if _opp is not None else None),
+                validity_reason=(
+                    _opp.validity_reason
+                    if _opp is not None else None))
             self.journal.log_note(
                 f"mt5: pending {kind} FAILED {pb.name}: {res.message}")
             return False
@@ -22708,7 +22981,8 @@ class MT5Runner:
                 actual_input_tf=trigger_tf,
                 outcome="candidate_emitted",
                 reason=(f"desk {desk}: {plan['why']}; order "
-                        f"outcome: {ores}"),
+                        f"outcome: {ores}"
+                        + self._broker_refusal_suffix(ocode)),
                 candidate=candidate,
                 decision={
                     "result": "accepted", "reason_code": ocode,
@@ -23853,7 +24127,8 @@ class MT5Runner:
             intended_tf="M5", actual_input_tf="M5",
             last_bar_ts=last_bar_ts, data_freshness_s=freshness_s,
             outcome="candidate_emitted",
-            reason=judgment + f"; order outcome: {_ores}",
+            reason=judgment + f"; order outcome: {_ores}"
+            + self._broker_refusal_suffix(_ocode),
             candidate=candidate,
             decision={
                 "result": "accepted", "reason_code": _ocode,
@@ -24626,12 +24901,14 @@ class MT5Runner:
             intended_tf="D1", actual_input_tf="D1",
             last_bar_ts=bar_ts, outcome="candidate_emitted",
             reason=f"accepted on MACRO_SWING_OPEN; order "
-                   f"outcome: {_ores}",
+                   f"outcome: {_ores}"
+                   + self._broker_refusal_suffix(_ocode),
             candidate=self._candidate_dict(sig, breakdown,
                                            provenance),
             decision={"result": "accepted",
                       "reason_code": _ocode,
-                      "reason": f"order outcome: {_ores}",
+                      "reason": f"order outcome: {_ores}"
+                      + self._broker_refusal_suffix(_ocode),
                       "floor_result": {
                           "floor": float(fl["floor"]),
                           "total": float(score.total),
@@ -25593,16 +25870,21 @@ class MT5Runner:
                        or "unknown")
         desk_reason = str(getattr(sig, "desk_reason", "")
                           or "")
+        # The broker refusal's own message (live ask/bid +
+        # pending price) rides the reason when this attempt was
+        # refused by the broker — the assessment can show WHY.
+        _brk = self._broker_refusal_suffix(_ocode)
         if desk_dec == "PROPOSE":
             reason = (f"desk {desk_class} RISK — {name} {clock} "
-                      f"candidate proposed; order outcome: {_ores}")
+                      f"candidate proposed; order outcome: {_ores}"
+                      + _brk)
         elif desk_dec != "unknown":
             reason = (f"desk {desk_dec.lower()} "
                       f"({desk_class} RISK): {desk_reason}; order "
-                      f"outcome: {_ores}")
+                      f"outcome: {_ores}" + _brk)
         else:
             reason = (f"{name} {clock} candidate; order outcome: "
-                      f"{_ores}")
+                      f"{_ores}" + _brk)
         _rec = self._emit_eval(
             playbook=name, evaluation_clock=f"{clock.lower()}_close",
             intended_tf=clock, actual_input_tf=clock,
