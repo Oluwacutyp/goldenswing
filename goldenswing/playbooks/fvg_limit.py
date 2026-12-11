@@ -1,5 +1,12 @@
 """FVGLimitPlaybook — limit-at-touch FVG entry (paper-live sleeve).
 
+STATUS (2026-12-11, A/B gs-fvg-ab-verify): DOES NOT REPRODUCE on
+MT5 XAUUSDm — negative on both timeframes (H2 -0.011 M15,
+-0.148 H1).  The OANDA validation below does not transfer to
+this feed; do NOT cite this playbook as live evidence on MT5.
+Kept registered (deletion is only for unwanted capability) —
+the A/B's FVG shape lives in fvg_edge_m15.
+
 Validated: scripts/test_fvg_entry_ab.py on OANDA XAUUSD H1 2024-10->2026-10,
 all zones both directions (exactly as tested):
 

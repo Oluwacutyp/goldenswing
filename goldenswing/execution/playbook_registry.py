@@ -33,7 +33,8 @@ from dataclasses import dataclass
 from ..playbooks import (AuctionLVNTraversalPlaybook,
                          AuctionValueAcceptancePlaybook,
                          AuctionValueRejectionPlaybook,
-                         FVGLimitPlaybook, FVGMidlinePlaybook,
+                         FVGEdgeM15Playbook, FVGLimitPlaybook,
+                         FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
                          KillzoneOpenPlaybook,
                          LevelsQMPlaybook,
@@ -483,6 +484,13 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  management_horizon="swing", reversal=True),
     PlaybookSpec("levels_qm", LevelsQMPlaybook, "M15", ROUTE_NATIVE,
                  management_horizon="intraday", reversal=True),
+    # FvgGold entry shape on M15 (adopted 2026-12-11, A/B
+    # gs-fvg-ab-verify): FVG limit at the gap edge, stop beyond
+    # the same edge, 1.5R target, BE at +0.5 ATR, pending expiry
+    # with zone lifetime — no author score, no EA gates.  Native
+    # M15 desk route, like the other M15 reference-bot routes.
+    PlaybookSpec("fvg_edge_m15", FVGEdgeM15Playbook, "M15",
+                 ROUTE_NATIVE, management_horizon="intraday"),
 )
 
 _BY_NAME: dict[str, PlaybookSpec] = {s.name: s

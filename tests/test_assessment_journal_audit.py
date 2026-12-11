@@ -336,7 +336,7 @@ def test_range_h4_slice_is_causal_to_h1_close():
 
 def test_evidence_map_covers_registry_exactly():
     assert set(PLAYBOOK_EVIDENCE) == set(PLAYBOOK_NAMES)
-    assert len(PLAYBOOK_EVIDENCE) == 34  # +2 Pass 7a vol family, +2 Pass 7b trend family, +3 Pass 7c auction family, +2 Pass 7d mean reversion family, +4 Pass 7e session family, +3 consolidated-desk (qm_m15, qm_m15_daily, levels_h4_sup_buy)
+    assert len(PLAYBOOK_EVIDENCE) == 36  # +2 Pass 7a vol family, +2 Pass 7b trend family, +3 Pass 7c auction family, +2 Pass 7d mean reversion family, +4 Pass 7e session family, +3 consolidated-desk (qm_m15, qm_m15_daily, levels_h4_sup_buy), +1 FvgGold FVG (fvg_edge_m15), +1 levels_qm (was missing from the evidence map)
     for name, row in PLAYBOOK_EVIDENCE.items():
         assert row["route"], name
         assert row["authority"], name

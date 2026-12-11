@@ -189,7 +189,8 @@ from ..live.regime import classify_regime
 from ..live.volume import volume_features
 from ..reader.session_timeframes import (
     compose as _compose_session, session_of)
-from ..playbooks import (FVGLimitPlaybook, FVGMidlinePlaybook,
+from ..playbooks import (FVGEdgeM15Playbook, FVGLimitPlaybook,
+                         FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
                          KillzoneOpenPlaybook,
                          LevelsH4SupBuyPlaybook, NarrativePlaybook,
@@ -2208,9 +2209,11 @@ class MT5Runner:
         self._qm_m15_last_logged: int = -1
         self._qm_m15_daily_last_logged: int = -1
         self._levels_h4_last_logged: int = -1
+        self._fvg_edge_m15_last_logged: int = -1
         self._qm_m15_disabled_noted: bool = False
         self._qm_m15_daily_disabled_noted: bool = False
         self._levels_h4_disabled_noted: bool = False
+        self._fvg_edge_m15_disabled_noted: bool = False
         # Journal-derived restart idempotency (afresh: no sidecar,
         # no marks) — the set of instance keys this engine has
         # already routed, derived from the journal's own
@@ -8189,6 +8192,9 @@ class MT5Runner:
                               self._stack.frames.get("M15"),
                               self._stack.frames.get("H4"), stats,
                               source="warmup_scan")
+            self._warmup_step("fvg_edge_m15", self._run_fvg_edge_m15,
+                              self._stack.frames.get("M15"), stats,
+                              source="warmup_scan")
             # Phase 2 (P0-3): the scheduled roster evaluations run
             # once at warm start too — every playbook's evaluation
             # (or its honest not_eligible reason) is on record from
@@ -10625,6 +10631,8 @@ class MT5Runner:
                 self._run_levels_h4(
                     self._stack.frames.get("M15"),
                     self._stack.frames.get("H4"), stats)
+                self._run_fvg_edge_m15(self._stack.frames.get("M15"),
+                                       stats)
             if tf == "H1":
                 h1_accepted += accepted
         # Phase 2b — the derived owned frames (audit P4): H2 from
@@ -26519,6 +26527,23 @@ class MT5Runner:
             "levels_h4_sup_buy", pb, m15_df, "M15", stats,
             source=source, cursor_attr="_levels_h4_last_logged",
             disabled_attr="_levels_h4_disabled_noted",
+            style_key="intraday")
+
+    def _run_fvg_edge_m15(self, m15_df, stats: dict | None = None, *,
+                          source: str = _lifecycle.SOURCE_LIVE_CLOSE
+                          ) -> list[dict]:
+        """fvg_edge_m15 REAL order path on its own M15 clock (the
+        FvgGold entry shape, adopted 2026-12-11 — consolidated
+        desk, A/B gs-fvg-ab-verify arm A1-nogates).  The playbook
+        replays the port's exact machine on the REAL M15 frame;
+        the route is the generic desk-native route above, so the
+        candidate passes the geometry floor and judgment like
+        any other desk route."""
+        return self._run_desk_native(
+            "fvg_edge_m15", FVGEdgeM15Playbook(), m15_df, "M15",
+            stats, source=source,
+            cursor_attr="_fvg_edge_m15_last_logged",
+            disabled_attr="_fvg_edge_m15_disabled_noted",
             style_key="intraday")
 
     def _execute_consolidated_candidate(self, pb, sig, df, stats, *,

@@ -101,7 +101,14 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "near edge",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "DOES NOT REPRODUCE on MT5 XAUUSDm (measured "
+                 "2026-12-11, A/B gs-fvg-ab-verify): negative on "
+                 "both timeframes (H2 -0.011 M15, -0.148 H1); the "
+                 "OANDA validation it was built on does not "
+                 "transfer to this feed.  Do NOT cite it as live "
+                 "evidence on MT5.  Kept registered (deletion is "
+                 "only for unwanted capability) — the A/B's FVG "
+                 "shape lives in fvg_edge_m15.",
     },
     "fvg_midline": {
         "route": "h1_roster",
@@ -723,6 +730,56 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "UNVALIDATED (consolidated desk 2026-12-11): no "
                  "backtest, no win rate — forward live-demo "
                  "performance is the measurement.",
+    },
+    "levels_qm": {
+        "route": "native M15",
+        "detector": "H4 fractal swing low (swing_n=3, within the "
+                    "last 20 H4 bars, causal H4 only — bars closed "
+                    "before the touch) + a bullish M15 Quasimodo "
+                    "whose QM level sits within 0.5 H4-ATR(14) of "
+                    "that swing low; first-touch resting limit at "
+                    "the QM level; longs only; source must be "
+                    "live_close to reach the order path",
+        "authority": "native M15 order path (live_close source, "
+                     "inside validity window)",
+        "notes": "MEASURED on the 2026-12-11 MT5 export, corrected "
+                 "$0.24 spread: at-H4-level +15.32R, exp 0.696; "
+                 "M15 QM alone +52.74R, exp 0.527 (replay script "
+                 "gs-levels-qm-verify/prove/replay_levels_qm.py). "
+                 "Registered 2026-12-11 — it was missing from this "
+                 "map (pre-existing omission; the registry had 35 "
+                 "specs, the map 34).",
+    },
+    # FvgGold entry shape on M15 (adopted 2026-12-11, A/B
+    # gs-fvg-ab-verify, arm A1-nogates): a 3-candle FVG gap
+    # (>= 25 points) traded at the gap edge — limit at the edge,
+    # stop beyond the SAME edge ($4.50), target 1.5R, BE at
+    # +0.5 ATR, pending expiry tied to zone lifetime (placeable
+    # age [2, 20] bars, wall time <= 5h since the mid candle).
+    # No author score (proven inverted), no HTF-bias gate, no
+    # killzone, no $5/day loss limit.
+    "fvg_edge_m15": {
+        "route": "native M15",
+        "detector": "M15 closed bars only: 3-candle fair-value "
+                    "gap >= 25 points; resting limit at the gap "
+                    "edge (buy bottom + 1.5 / sell top - 1.5); stop "
+                    "beyond the same edge ($4.50 risk); target "
+                    "1.5R; breakeven (SL to entry +/- 2 points) "
+                    "once price moves +0.5 ATR; pending expires "
+                    "with the zone (age [2, 20] bars, wall <= 5h); "
+                    "source must be live_close to reach the order "
+                    "path",
+        "authority": "native M15 order path (live_close source, "
+                     "inside validity window)",
+        "notes": "MEASURED (A/B gs-fvg-ab-verify, A1-nogates, "
+                 "2026-12-11 MT5 export, $0.24 spread): 896 "
+                 "trades, +167.74R, exp +0.187 (H1 +0.106, H2 "
+                 "+0.272, t=+5.22).  The replay number is NOT the "
+                 "live expectation: the geometry floor admits "
+                 "~19% of replay trades (ATR <= 6.75 at "
+                 "placement); the floor-passed subset keeps exp "
+                 "+0.130.  The playbook passes the floor like any "
+                 "other route — it does not bypass it.",
     },
     "qm_d1": {
         "route": "native D1",

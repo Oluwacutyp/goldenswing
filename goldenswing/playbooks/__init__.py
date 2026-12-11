@@ -13,6 +13,7 @@ another is a new experiment, not a refactor.
 """
 from .base import (Candidate, EngineContext, Playbook, PlaybookVerdict,
                    evaluate_all_playbooks, snapshot_trigger_context)
+from .fvg_edge_m15 import FVGEdgeM15Playbook
 from .fvg_limit import FVGLimitPlaybook
 from .fvg_midline import FVGMidlinePlaybook
 from .inversion import InversionPlaybook
@@ -76,6 +77,7 @@ __all__ = [
     "snapshot_trigger_context",
     "SweepReversalPlaybook",
     "TurtleSoupPlaybook",
+    "FVGEdgeM15Playbook",
     "FVGMidlinePlaybook",
     "FVGLimitPlaybook",
     "TrendlineRetestPlaybook",
