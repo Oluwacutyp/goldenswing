@@ -128,6 +128,8 @@ def playbook_of(state: MarketState, kind: str) -> str:
         return "qm_m5"
     if kind == "qm_d1":
         return "qm_d1"
+    if kind == "levels_qm":
+        return "levels_qm"
     ev = state.last_structure_event
     if ev is not None and ev.kind == "BOS" and ev.direction == state.bias \
             and state.structure_event_age is not None \

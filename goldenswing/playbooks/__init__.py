@@ -18,6 +18,7 @@ from .fvg_midline import FVGMidlinePlaybook
 from .inversion import InversionPlaybook
 from .judas_swing import JudasSwingPlaybook
 from .killzone_open import KillzoneOpenPlaybook
+from .levels_qm import LevelsQMPlaybook
 from .narrative import NarrativePlaybook
 from .order_block import OrderBlockPlaybook
 from .levels_h4 import LevelsH4SupBuyPlaybook
@@ -112,5 +113,6 @@ __all__ = [
     "JudasSwingPlaybook",
     "OrderBlockPlaybook",
     "KillzoneOpenPlaybook",
+    "LevelsQMPlaybook",
     "NarrativePlaybook",
 ]

@@ -36,6 +36,7 @@ from ..playbooks import (AuctionLVNTraversalPlaybook,
                          FVGLimitPlaybook, FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
                          KillzoneOpenPlaybook,
+                         LevelsQMPlaybook,
                          MeanReversionExtensionFadePlaybook,
                          MeanReversionFailedContinuationPlaybook,
                          NarrativePlaybook,
@@ -462,6 +463,8 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  management_horizon="intraday"),
     PlaybookSpec("qm_d1", QMD1Playbook, "D1", ROUTE_NATIVE,
                  management_horizon="swing"),
+    PlaybookSpec("levels_qm", LevelsQMPlaybook, "M15", ROUTE_NATIVE,
+                 management_horizon="intraday"),
 )
 
 _BY_NAME: dict[str, PlaybookSpec] = {s.name: s

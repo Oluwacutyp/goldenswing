@@ -1,14 +1,14 @@
 """Pin the registry and standing rules.
 
-- Executing (31): ALL registered playbooks — there is NO shadow
+- Executing (32): ALL registered playbooks — there is NO shadow
   tier (owner order 2026-12-10: no shadow means no shadow, under
   any name — not a grading tier, not a holding pen, not "flagged
   off").  A playbook is live and trading, or it is being fixed
   while staying live.  The 7 live H1-roster playbooks in
   signal-path order (sweep_reversal, fvg_midline, trendline_retest,
   fvg_limit, killzone_open, judas_swing, range_sweep_reclaim),
-  then the scheduled families and the two native-clock
-  playbooks (qm_m5, qm_d1) — all live=True, including the ten
+  then the scheduled families and the three native-clock
+  playbooks (qm_m5, qm_d1, levels_qm) — all live=True, including the ten
   playbooks the ROSTER/TREND audits had demoted (inversion,
   turtle_soup, v_reversal, retracement_trap, order_block,
   range_qm, range_mean_reversion, range_compression_breakout,
@@ -20,7 +20,7 @@
   missing from the hand-maintained list (14), which made them
   unkillable via Telegram and silently dropped their persisted
   kill entries — the registry derivation is the fix, and this
-  test pins the full 31.
+  test pins the full 32.
 - No shadow tier exists.  A playbook leaves execution only via
   the per-playbook kill switch (``disabled_playbooks``), an
   operator control — never silently, never by a rule.
@@ -37,6 +37,7 @@ from goldenswing.playbooks import (
     InversionPlaybook,
     JudasSwingPlaybook,
     KillzoneOpenPlaybook,
+    LevelsQMPlaybook,
     NarrativePlaybook,
     OrderBlockPlaybook,
     QMD1Playbook,
@@ -56,7 +57,7 @@ from goldenswing.reader import session_timeframes
 
 
 def test_full_roster_executes_and_is_live():
-    """All 34 registered playbooks execute and are live — no
+    """All 35 registered playbooks execute and are live — no
     shadow tier (owner order 2026-12-10)."""
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
@@ -88,13 +89,15 @@ def test_full_roster_executes_and_is_live():
         # Desk lane: three new strategies join the registry
         # (see tests/test_gs_desk.py).
         "qm_m5", "qm_m15", "qm_m15_daily",
-        "levels_h4_sup_buy", "qm_d1")
+        "levels_h4_sup_buy", "qm_d1",
+        # Levels H4 QM Buy M15 (see tests/test_gs_levels_qm.py).
+        "levels_qm")
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
                 KillzoneOpenPlaybook,
                 JudasSwingPlaybook,
                 RangeSweepReclaimPlaybook,
-                QMM5Playbook, QMD1Playbook,
+                QMM5Playbook, QMD1Playbook, LevelsQMPlaybook,
                 InversionPlaybook, TurtleSoupPlaybook,
                 VReversalPlaybook, RetracementTrapPlaybook,
                 OrderBlockPlaybook, RangeQMPlaybook,
