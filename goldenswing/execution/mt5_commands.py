@@ -952,6 +952,47 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
                     "is flat — its bars are there, they just point "
                     "nowhere. missing = no data at all for that "
                     "timeframe.)")
+        # Missed opportunities (P2, owner order 2026-12-11):
+        # what the engine passed on, why, and what it cost —
+        # from blocked_stats()["missed"].  Silent when there
+        # is nothing to show yet.
+        _missed = stats.get("missed") or {}
+        if _missed.get("total"):
+            from .clarity import mono_table
+            lines.append("")
+            lines.append(fmt_section(
+                "🎯", "missed opportunities — what was passed on:"))
+            _av = _missed.get("avoidable") or 0
+            _cr = _missed.get("correct_refusal") or 0
+            _un = _missed.get("unavoidable") or 0
+            _pend = _missed.get("pending") or 0
+            _cost = _missed.get("avoidable_cost_r") or 0.0
+            lines.append(
+                f"Verdict: {_missed['total']} missed — "
+                f"{_av} avoidable, {_cr} correct refusals, "
+                f"{_un} unavoidable, {_pend} still open. "
+                f"Avoidable misses cost {_cost:+.2f}R net.")
+            _rows = []
+            for _m in (_missed.get("recent") or [])[:5]:
+                _cf = _m.get("counterfactual") or {}
+                _r = _cf.get("realized_r")
+                _rows.append([
+                    str(_m.get("playbook") or "?"),
+                    ("LONG" if (_m.get("direction") or 0) > 0
+                     else "SHORT"),
+                    f"{float(_m.get('entry') or 0.0):.2f}",
+                    str(_m.get("reason_code") or "?"),
+                    str(_cf.get("outcome") or "open"),
+                    f"{_r:+.2f}R" if _r is not None else "—",
+                    str(_m.get("avoidability") or "pending"),
+                ])
+            if _rows:
+                lines.append("")
+                lines.extend(mono_table(
+                    ["playbook", "dir", "entry", "why",
+                     "did it win?", "R", "avoidable?"],
+                    _rows, align=["l", "l", "r", "l", "l", "r",
+                                  "l"]))
         # Runtime Truth item 2: when the order path blocked
         # nothing but the funnel shows candidates ending earlier,
         # SAY SO here — the EC2 status showed "31/31 + 10/10

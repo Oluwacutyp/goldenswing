@@ -225,6 +225,8 @@ from .assessment_render import (is_judgment_record as
 from . import candidate_lifecycle as _lifecycle
 from . import journal_audit as _journal_audit
 from . import setup_lifecycle as _setup_lc
+from .opportunity import OPP_EXPIRED as _OPP_EXPIRED
+from .opportunity import MissedTracker as _MissedTracker
 from .opportunity import OpportunityTracker as _OpportunityTracker
 from .setup_lifecycle import (SetupLifecycleStore as _SetupStore,
                               TrackedSetup as _TrackedSetup)
@@ -1964,6 +1966,13 @@ class MT5Runner:
         # candidates are never store-registered, so the setup
         # lifecycle store cannot be the single mechanism here).
         self._opportunities = _OpportunityTracker()
+        # Missed-opportunity tracking (P2, owner order
+        # 2026-12-11): every non-taken candidate is recorded
+        # here with its reason, then resolved once enough bars
+        # have passed — what price actually did, and whether
+        # the miss was avoidable.  Same engine as the refused
+        # opportunities above, never a parallel store.
+        self._missed = _MissedTracker()
         # Paul reader state: the inter-TF reader (built lazily
         # from the stack frames — see _ensure_reader), the
         # re-entry book (slice 5), the validity state per setup
@@ -2881,6 +2890,13 @@ class MT5Runner:
                 f"{float(level):.2f} refused "
                 f"(bid {opp.bid}, ask {opp.ask}); re-evaluated: "
                 f"{opp.state} — {opp.validity_reason}")
+            if opp.state == _OPP_EXPIRED:
+                # Refused and expired at once (invalidation
+                # breached, aged out, or the re-evaluation
+                # bound): the opportunity is over without
+                # placement — a miss, recorded from the
+                # opportunity's own facts.
+                self._record_missed_from_opportunity(opp)
             return opp
         except Exception as _opp_exc:  # noqa: BLE001 — the
             # opportunity record must never break the order path
@@ -2930,20 +2946,187 @@ class MT5Runner:
                 self.journal.log_note(
                     f"mt5 opportunity {opp.key}: expired — "
                     f"{opp.validity_reason}")
+                # A wrong-sided opportunity that lapsed without
+                # placement is a MISS: it was refused, never
+                # placed, and the window is gone.  Recorded
+                # here, at expiry — not at refusal, while it
+                # could still have been placed.
+                self._record_missed_from_opportunity(opp)
         except Exception:  # noqa: BLE001, S110 — the sweep is
             # best-effort cleanup; a failing key is re-swept on
             # the next bar
             pass
 
+    # ------------------------------------------------ missed opportunities
+    def _record_missed(self, pb, sig, *, reason_code: str,
+                       reason_detail: str = "",
+                       score=None, desk_decision: str | None = None,
+                       desk_risk_class: str | None = None,
+                       inv_x: float | None = None,
+                       tgt_x: float | None = None):
+        """Record one non-taken candidate as a miss (P2).
+        Never raises into the order path, never gates it — the
+        miss is history, not a decision.  Returns the miss (or
+        None when the tracker is unavailable — a bare test
+        runner — in which case the refusal is still recorded
+        by the caller)."""
+        tracker = getattr(self, "_missed", None)
+        if tracker is None:
+            return None
+        try:
+            now = self._evaluation_now()
+        except Exception:  # noqa: BLE001 — the miss record
+            # must never break the order path
+            return None
+        try:
+            key = self._opportunity_key(
+                str(getattr(pb, "name", "") or ""), sig)
+            trigger_tf = self._opportunity_trigger_tf(
+                str(getattr(pb, "name", "") or ""), None)
+            score_v = None
+            try:
+                if score is not None:
+                    score_v = float(
+                        getattr(score, "total", 0.0) or 0.0)
+                else:
+                    score_v = float(
+                        getattr(sig, "score", 0.0) or 0.0) or None
+            except (TypeError, ValueError):
+                score_v = None
+            miss = tracker.record_miss(
+                key=key,
+                playbook=str(getattr(pb, "name", "") or ""),
+                direction=int(getattr(sig, "direction", 0) or 0),
+                entry_ref=float(getattr(sig, "entry_ref", 0.0)
+                                or 0.0),
+                invalidation=float(getattr(sig, "invalidation", 0.0)
+                                   or 0.0),
+                targets=list(getattr(sig, "targets", None) or []),
+                atr=float(getattr(sig, "atr", 0.0) or 0.0),
+                trigger_tf=trigger_tf, score=score_v,
+                desk_decision=(desk_decision if desk_decision
+                               is not None else str(getattr(
+                                   sig, "desk_decision", "") or "")
+                               or None),
+                desk_risk_class=(
+                    desk_risk_class if desk_risk_class is not None
+                    else str(getattr(sig, "desk_risk_class", "")
+                             or "") or None),
+                reason_code=reason_code,
+                reason_detail=reason_detail, missed_at=now,
+                inv_x=inv_x, tgt_x=tgt_x)
+            self.journal.log_note(
+                f"mt5 missed {miss.key}: {miss.playbook} "
+                f"{'LONG' if miss.direction > 0 else 'SHORT'} "
+                f"entry {miss.entry_ref:.2f} not taken — "
+                f"{reason_code}: {reason_detail}")
+            return miss
+        except Exception:  # noqa: BLE001 — the miss record
+            # must never break the order path
+            return None
+
+    def _record_missed_from_opportunity(self, opp) -> None:
+        """A refused opportunity that expired: the same miss,
+        from the opportunity's own facts (the broker-refusal
+        evidence rides along — bid/ask, order type, age)."""
+        tracker = getattr(self, "_missed", None)
+        if tracker is None or opp is None:
+            return
+        try:
+            miss = tracker.record_miss(
+                key=str(getattr(opp, "key", "") or ""),
+                playbook=str(getattr(opp, "playbook", "") or ""),
+                direction=int(getattr(opp, "direction", 0) or 0),
+                entry_ref=float(getattr(opp, "entry_ref", 0.0)
+                                or 0.0),
+                invalidation=float(getattr(opp, "invalidation", 0.0)
+                                   or 0.0),
+                targets=list(getattr(opp, "targets", None) or []),
+                atr=float(getattr(opp, "atr", 0.0) or 0.0),
+                trigger_tf=getattr(opp, "trigger_tf", None),
+                score=None,
+                desk_decision=None, desk_risk_class=None,
+                reason_code="order.wrong_sided_price",
+                reason_detail=str(
+                    getattr(opp, "validity_reason", "") or ""),
+                missed_at=getattr(opp, "refused_at", None))
+            self.journal.log_note(
+                f"mt5 missed {miss.key}: {miss.playbook} "
+                f"entry {miss.entry_ref:.2f} expired without "
+                f"placement — order.wrong_sided_price: "
+                f"{miss.reason_detail}")
+        except Exception:  # noqa: BLE001, S110 — the miss record
+            # must never break the sweep
+            pass
+
+    def _resolve_missed_opportunities(self) -> None:
+        """Resolve open misses against the live frames, on the
+        bar close next to the refused-opportunity sweep.  Each
+        open miss gets its counterfactual from the M15 bars
+        after it (16 bars = 4h horizon); a miss whose
+        counterfactual is still pending stays open for later
+        bars.  Journaled when a miss resolves, never silent.
+        Never raises into the bar close."""
+        tracker = getattr(self, "_missed", None)
+        stack = getattr(self, "_stack", None)
+        if tracker is None or stack is None:
+            return
+        try:
+            frame = (stack.frames.get("M15")
+                     if hasattr(stack, "frames") else None)
+            if frame is None or len(frame) == 0:
+                return
+            bars = [{
+                "time": idx,
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+            } for idx, row in frame.iterrows()]
+        except Exception:  # noqa: BLE001 — resolution is
+            # best-effort; a bad frame is re-tried next close
+            return
+        try:
+            for miss in tracker.open():
+                before = miss.state
+                tracker.resolve(miss.key, bars)
+                if miss.state == "resolved" and before != "resolved":
+                    cf = miss.counterfactual
+                    self.journal.log_note(
+                        f"mt5 missed {miss.key}: resolved — "
+                        f"{cf.outcome if cf else '?'}"
+                        + (f" {cf.realized_r:+.2f}R net"
+                           if cf is not None
+                           and cf.realized_r is not None else "")
+                        + f" — {miss.avoidability}: "
+                        f"{miss.avoidability_reason}")
+        except Exception:  # noqa: BLE001, S110 — resolution
+            # must never break the bar close
+            pass
+
     def blocked_stats(self) -> dict:
         """Snapshot for /status: why no trades."""
-        return {"legs": dict(self._blocked_leg_counts),
-                "last": self._blocked_last,
-                "last_detail": self._blocked_last_detail,
-                "total": self._blocked_total,
-                "manipulation_blocked": self._manipulation_blocked,
-                "confirmation_blocked": self._confirmation_blocked,
-                "signal_counts": dict(self._signal_counts)}
+        stats = {"legs": dict(self._blocked_leg_counts),
+                 "last": self._blocked_last,
+                 "last_detail": self._blocked_last_detail,
+                 "total": self._blocked_total,
+                 "manipulation_blocked": self._manipulation_blocked,
+                 "confirmation_blocked": self._confirmation_blocked,
+                 "signal_counts": dict(self._signal_counts)}
+        # Missed opportunities (P2): what the engine passed on
+        # and what it cost — guarded, old runners lack it.
+        missed = getattr(self, "_missed", None)
+        if missed is not None:
+            try:
+                stats["missed"] = missed.summary()
+            except Exception:  # noqa: BLE001 — the hub must
+                # never break on a summary failure
+                stats["missed"] = {"total": 0, "avoidable": 0,
+                                   "unavoidable": 0,
+                                   "correct_refusal": 0,
+                                   "pending": 0,
+                                   "avoidable_cost_r": 0.0,
+                                   "recent": []}
+        return stats
 
     # ------------------------------------------------ FUNNEL (§1)
     # Decision-funnel instrumentation: one evaluation record per
@@ -10561,6 +10744,10 @@ class MT5Runner:
         # lapsed expires here, on the bar close — journaled,
         # never silent.
         self._sweep_refused_opportunities()
+        # Missed opportunities resolve on their own bars (P2):
+        # what price actually did after each non-taken
+        # candidate, and whether the miss was avoidable.
+        self._resolve_missed_opportunities()
         # H1-3/H1-4 (rebuild 2026-11-28): entry-clock pending
         # guards for every appended non-H1 clock — score decay
         # first (mirroring the H1 close, which decays before
@@ -19312,6 +19499,14 @@ class MT5Runner:
                 self.journal.log_note(
                     f"mt5: {pb.name} signal refused: geometry "
                     f"floor — {_geo.detail}")
+                # P2: a floor-refused candidate is a miss — it
+                # was not taken, and the counterfactual will say
+                # what it cost.  Score/desk are not known yet
+                # on the decision path; they record as None.
+                self._record_missed(
+                    pb, sig, reason_code="risk.geometry",
+                    reason_detail=_geo.detail,
+                    inv_x=_geo.inv_x, tgt_x=_geo.tgt_x)
                 _emit_sig(
                     result="refused",
                     reason_code=_GEOMETRY_CODE,
@@ -21418,6 +21613,22 @@ class MT5Runner:
                     f"{_desk_decision.decision.lower()} — "
                     f"{_desk_decision.reason} "
                     f"(risk {_desk_decision.risk.risk_class})")
+                # P2: a desk refusal (REJECT / ABSORBED /
+                # CONFLICT_LOST) is a miss.  HOLD is a
+                # deferral, not a miss — the ledger holds it
+                # and it can still trade.
+                if _desk_decision.decision in (
+                        "REJECT", "ABSORBED", "CONFLICT_LOST"):
+                    self._record_missed(
+                        pb, sig,
+                        reason_code=(
+                            "desk."
+                            f"{_desk_decision.decision.lower()}"),
+                        reason_detail=_desk_decision.reason,
+                        score=score,
+                        desk_decision=_desk_decision.decision,
+                        desk_risk_class=(
+                            _desk_decision.risk.risk_class))
                 return
             if _desk_decision is not None:
                 # The risk class rides the signal (the
@@ -21506,6 +21717,12 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: market closed "
                 f"({open_reason})")
+            # P2: a candidate refused because the market was
+            # closed is a miss — unavoidable by definition,
+            # and the counterfactual will prove it.
+            self._record_missed(
+                pb, sig, reason_code="market_closed",
+                reason_detail=open_reason, score=score)
             return
         # Step 15 duplicate guard (rulings 2026-10-30 §2): the SAME
         # parent thesis expressed by two playbooks must not create
@@ -21703,6 +21920,13 @@ class MT5Runner:
                     f"risk_geometry: {_geo.detail}", pb.name)
                 self.journal.log_note(
                     f"mt5: order refused {pb.name}: {_geo.detail}")
+                # P2: the order-path floor refusal is the same
+                # miss (deduped per key — the decision-path
+                # record stands when it already exists).
+                self._record_missed(
+                    pb, sig, reason_code="risk.geometry",
+                    reason_detail=_geo.detail, score=score,
+                    inv_x=_geo.inv_x, tgt_x=_geo.tgt_x)
                 return
         if is_layer:
             # Layer size was pre-capped by _try_layer (total risk cap).
@@ -26411,6 +26635,25 @@ class MT5Runner:
         else:
             reason = (f"{name} {clock} candidate; order outcome: "
                       f"{_ores}" + _brk)
+        # Missed-opportunity counterfactual (P2): a candidate
+        # re-emitted at a level the engine previously missed
+        # carries the prior miss's counterfactual on its
+        # assessment — what the engine passed on last time, and
+        # whether it was avoidable.  First-time candidates have
+        # no prior miss, so the field is absent, never null.
+        _missed_cf = None
+        _missed = getattr(self, "_missed", None)
+        if _missed is not None:
+            try:
+                _prior = _missed.get(
+                    self._opportunity_key(name, sig))
+                if (_prior is not None
+                        and _prior.state == "resolved"
+                        and _prior.counterfactual is not None):
+                    _missed_cf = _prior.counterfactual.to_dict()
+            except Exception:  # noqa: BLE001 — the assessment
+                # must never break on a lookup failure
+                _missed_cf = None
         _rec = self._emit_eval(
             playbook=name, evaluation_clock=f"{clock.lower()}_close",
             intended_tf=clock, actual_input_tf=clock,
@@ -26450,7 +26693,9 @@ class MT5Runner:
                     execution_code=_ocode, outcome=_ores)},
             evidence={**evidence, "desk_risk_class": desk_class,
                       "desk_decision": desk_dec},
-            assessment={"score_explanation": _score_expl},
+            assessment={"score_explanation": _score_expl,
+                        **({"missed_counterfactual": _missed_cf}
+                           if _missed_cf is not None else {})},
             source=_src,
             precomputed_judgment=None)
         self._announce_assessment(_rec)

@@ -50,7 +50,7 @@ Bounds (retries stay bounded):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 #: The level was crossed at refusal time (the recorded fact).
 OPP_ENTRY_CROSSED = "entry_level_already_crossed"
@@ -236,3 +236,640 @@ class OpportunityTracker:
                     "validity window lapsed with no fresh candidate")
                 expired.append(opp)
         return expired
+
+
+# ------------------------------------------------------- missed opportunities
+# P2 of the owner program (2026-12-11): the engine must learn from
+# every outcome, including the ones it did not take.  A candidate
+# that ends refused / expired / invalidated / market-closed is a
+# MISSED opportunity — recorded here, on the same engine as the
+# refused-opportunity tracker above, never a parallel store.  A
+# miss is terminal history: a later fresh candidate at the same
+# level is a NEW attempt, not a resurrection of the missed one,
+# so misses are never voided — they are resolved (counterfactual
+# computed) once enough bars have passed.
+#
+# The counterfactual is honest about what bars can say: a touch
+# counts only when a bar's range actually reached the level, and
+# when one bar's range covers BOTH the stop and the target the
+# intra-bar order is unknown — the outcome is ``ambiguous``,
+# never guessed.  The live runner resolves on its own M15 frame;
+# the prove scripts resolve the seeded cases on M1 bars, which
+# is strictly finer; the two must agree.
+
+#: Median XAUUSDm spread, parent-verified 2026-12-11 against
+#: the export itself (3-decimal quotes, tick ask-bid median
+#: 0.20, M15 spread column median 240 points, point 0.001).
+#: One spread is deducted per round trip in the counterfactual
+#: R math, the same convention as the levels_qm replay.
+SPREAD_COST_POINTS = 0.24
+
+#: Counterfactual horizon, in bars of the resolution frame:
+#: 16 M15 bars (4h) after the miss.  On M1 bars the caller
+#: passes the equivalent count (240).  Past the horizon with
+#: no event, the outcome is ``unresolved`` — not a win, not a
+#: loss, just not yet judged.
+MISS_HORIZON_BARS = 16
+
+#: Avoidability verdicts.
+MISS_AVOIDABLE = "avoidable"
+MISS_UNAVOIDABLE = "unavoidable"
+#: The refusal was RIGHT even though the trade would have
+#: won — the geometry floor is a statistical gate, and one
+#: winning instance never overturns it.  (Levels target-leg
+#: calibration 2026-12-11 kept the floor at 1.00x ATR: the
+#: 0.75–1.00x bucket has no edge, so a floor refusal there
+#: is the gate doing its job.)
+MISS_CORRECT_REFUSAL = "correct_refusal"
+MISS_PENDING = "pending"
+
+#: Counterfactual outcomes.
+CF_TP1_HIT = "tp1_hit"
+CF_TP2_HIT = "tp2_hit"
+CF_STOP_HIT = "stop_hit"
+CF_NO_ENTRY = "no_entry"
+CF_AMBIGUOUS = "ambiguous"
+CF_UNRESOLVED = "unresolved"
+
+
+@dataclass
+class Counterfactual:
+    """What price actually did after a miss.
+
+    Halves model (the owner's own journaling: TP1 partial +
+    remainder): TP1 banks half at TP1's R; the remainder runs
+    to TP2, the stop, or the horizon close (marked at the last
+    close).  ``realized_r`` is NET of the spread.  ``outcome``
+    is the FIRST event after the fill; ``tp2_hit`` /
+    ``stop_hit`` / ``remainder_outcome`` say what happened to
+    the remainder.  When no stop level exists (a reference
+    claim with no GS candidate) ``realized_r`` is None — the
+    touch facts are still recorded, the R is honestly absent.
+
+    Remainder management (the owner's own rule, stated by the
+    03:15 reference trade: "stop to BE, remainder BE"): once
+    TP1 is banked the remainder's stop moves to the entry —
+    breakeven.  The remainder can then only win (TP2) or
+    close at breakeven (0R); it can never lose.  A bar that
+    covers both the breakeven level and TP2 is ambiguous.
+    """
+
+    outcome: str
+    tp1_hit: bool = False
+    tp2_hit: bool = False
+    stop_hit: bool = False
+    entry_filled: bool = False
+    realized_r: float | None = None
+    realized_r_gross: float | None = None
+    mae_r: float | None = None
+    mfe_r: float | None = None
+    bars_to_outcome: int | None = None
+    entry_bar_ts: str | None = None
+    exit_bar_ts: str | None = None
+    remainder_outcome: str = ""
+    note: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "outcome": self.outcome,
+            "tp1_hit": self.tp1_hit, "tp2_hit": self.tp2_hit,
+            "stop_hit": self.stop_hit,
+            "entry_filled": self.entry_filled,
+            "realized_r": self.realized_r,
+            "realized_r_gross": self.realized_r_gross,
+            "mae_r": self.mae_r, "mfe_r": self.mfe_r,
+            "bars_to_outcome": self.bars_to_outcome,
+            "entry_bar_ts": self.entry_bar_ts,
+            "exit_bar_ts": self.exit_bar_ts,
+            "remainder_outcome": self.remainder_outcome,
+            "note": self.note,
+        }
+
+
+def _bar_ts(bar: dict) -> datetime | None:
+    raw = bar.get("time")
+    if raw is None:
+        return None
+    try:
+        import pandas as pd
+
+        ts = pd.Timestamp(raw).to_pydatetime()
+    except Exception:  # noqa: BLE001 — an unparseable bar time
+        # is skipped by the caller, never guessed
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts
+
+
+def evaluate_counterfactual(*, direction: int, entry: float,
+                            stop: float | None,
+                            targets: list | None,
+                            bars: list[dict],
+                            missed_at: datetime | None = None,
+                            horizon_bars: int = MISS_HORIZON_BARS,
+                            spread_points: float = SPREAD_COST_POINTS
+                            ) -> Counterfactual:
+    """Walk bars after a miss and say what the trade would
+    have done.  Pure: no state, no I/O.
+
+    ``bars`` are chronological {time, high, low, close} dicts
+    (M1 preferred — finer touch timing; M15 is the fallback).
+    A touch counts only when a bar's range actually reached
+    the level.  The entry is a limit: it fills on the first
+    bar whose range includes it.  After the fill, the first
+    event wins; when one bar's range covers BOTH the stop and
+    the first target the intra-bar order is unknown and the
+    outcome is ``ambiguous``.  ``stop=None`` means no stop
+    level exists (a reference claim): touches are recorded
+    but R is None, never invented.
+    """
+    d = 1 if int(direction) >= 0 else -1
+    entry_f = float(entry)
+    stop_f = float(stop) if stop is not None else None
+    tgts = [float(t) for t in (targets or [])]
+    tp1 = tgts[0] if tgts else None
+    tp2 = tgts[1] if len(tgts) > 1 else None
+    risk = abs(entry_f - stop_f) if stop_f is not None else None
+
+    def _r(price: float) -> float | None:
+        if risk is None or risk <= 0:
+            return None
+        return d * (float(price) - entry_f) / risk
+
+    usable = []
+    for bar in bars or []:
+        ts = _bar_ts(bar)
+        if ts is None:
+            continue
+        # Bars are keyed by their OPEN: the bar opening exactly
+        # at the miss is future price action (the evaluation
+        # happens as it opens), so only bars that opened BEFORE
+        # the miss are skipped.
+        if missed_at is not None and ts < missed_at:
+            continue
+        try:
+            usable.append({
+                "ts": ts,
+                "high": float(bar["high"]),
+                "low": float(bar["low"]),
+                "close": float(bar["close"]),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    usable = usable[: int(horizon_bars)]
+    if not usable:
+        return Counterfactual(
+            outcome=CF_UNRESOLVED,
+            note="no bars after the miss inside the horizon")
+
+    filled_idx = None
+    for i, bar in enumerate(usable):
+        if d > 0 and bar["low"] <= entry_f:
+            filled_idx = i
+            break
+        if d < 0 and bar["high"] >= entry_f:
+            filled_idx = i
+            break
+    if filled_idx is None:
+        return Counterfactual(
+            outcome=CF_NO_ENTRY,
+            note=(f"price never reached the entry "
+                  f"{entry_f:.2f} in {len(usable)} bars"))
+
+    entry_ts = usable[filled_idx]["ts"].isoformat()
+    # MAE/MFE are measured ONLY while the trade is live — bars
+    # after the exit belong to a trade that is already over.
+    # The walk below tracks them as running values and snapshots
+    # them at each return.
+    mae = 0.0
+    mfe = 0.0
+
+    def _extend_excursion(bar: dict) -> None:
+        nonlocal mae, mfe
+        adverse = _r(bar["low"]) if d > 0 else _r(bar["high"])
+        favour = _r(bar["high"]) if d > 0 else _r(bar["low"])
+        if adverse is not None:
+            mae = min(mae, adverse)
+        if favour is not None:
+            mfe = max(mfe, favour)
+
+    def _hit_stop(bar: dict) -> bool:
+        if stop_f is None:
+            return False
+        return bar["low"] <= stop_f if d > 0 else bar["high"] >= stop_f
+
+    def _hit(price: float | None, bar: dict) -> bool:
+        if price is None:
+            return False
+        return bar["high"] >= price if d > 0 else bar["low"] <= price
+
+    spread_r = (float(spread_points) / risk
+                if risk is not None and risk > 0 else 0.0)
+
+    # The fill bar itself: the limit fills on the way to the
+    # stop only when the price path crosses the entry first —
+    # for a limit that is the approach from the entry side, so
+    # a fill bar that also reaches the stop is a stop-out, not
+    # an ambiguity.  The genuine ambiguity is stop AND target
+    # in one bar after the fill: either could have come first.
+    for j in range(filled_idx, len(usable)):
+        bar = usable[j]
+        _extend_excursion(bar)
+        hit_s = _hit_stop(bar)
+        hit_t1 = _hit(tp1, bar)
+        if hit_s and hit_t1:
+            return Counterfactual(
+                outcome=CF_AMBIGUOUS, entry_filled=True,
+                mae_r=mae, mfe_r=mfe,
+                bars_to_outcome=j - filled_idx,
+                entry_bar_ts=entry_ts,
+                exit_bar_ts=bar["ts"].isoformat(),
+                note=("one bar's range covered both the stop "
+                      "and TP1 — intra-bar order unknown"))
+        if hit_s:
+            gross = -1.0
+            return Counterfactual(
+                outcome=CF_STOP_HIT, stop_hit=True,
+                entry_filled=True, realized_r_gross=gross,
+                realized_r=gross - spread_r,
+                mae_r=mae, mfe_r=mfe,
+                bars_to_outcome=j - filled_idx,
+                entry_bar_ts=entry_ts,
+                exit_bar_ts=bar["ts"].isoformat(),
+                remainder_outcome="stop before TP1: full loss")
+        if hit_t1:
+            r_tp1 = _r(tp1)
+            if r_tp1 is None:
+                return Counterfactual(
+                    outcome=CF_TP1_HIT, tp1_hit=True,
+                    entry_filled=True, mae_r=mae, mfe_r=mfe,
+                    bars_to_outcome=j - filled_idx,
+                    entry_bar_ts=entry_ts,
+                    exit_bar_ts=bar["ts"].isoformat(),
+                    remainder_outcome="no stop level: R unmeasurable",
+                    note=("TP1 reached; no stop level exists so "
+                          "no R is computed"))
+            # Single target: the whole position closes at TP1.
+            # There is no remainder to run — running half to
+            # the horizon close would invent a position the
+            # plan never held.
+            if tp2 is None:
+                return Counterfactual(
+                    outcome=CF_TP1_HIT, tp1_hit=True,
+                    entry_filled=True,
+                    realized_r_gross=r_tp1,
+                    realized_r=r_tp1 - spread_r,
+                    mae_r=mae, mfe_r=mfe,
+                    bars_to_outcome=j - filled_idx,
+                    entry_bar_ts=entry_ts,
+                    exit_bar_ts=bar["ts"].isoformat(),
+                    remainder_outcome=("single target: whole "
+                                       "position closed at TP1"))
+            # Remainder runs to TP2, breakeven, or the horizon.
+            # The stop moved to the entry once TP1 banked, so
+            # the remainder can only win or close at breakeven.
+            half_banked = 0.5 * r_tp1
+            for k in range(j, len(usable)):
+                bar2 = usable[k]
+                _extend_excursion(bar2)
+                hit_t2 = _hit(tp2, bar2)
+                hit_be = (bar2["low"] <= entry_f if d > 0
+                          else bar2["high"] >= entry_f)
+                if hit_be and hit_t2:
+                    return Counterfactual(
+                        outcome=CF_AMBIGUOUS, tp1_hit=True,
+                        entry_filled=True, mae_r=mae, mfe_r=mfe,
+                        bars_to_outcome=k - filled_idx,
+                        entry_bar_ts=entry_ts,
+                        exit_bar_ts=bar2["ts"].isoformat(),
+                        note=("remainder bar covered both the "
+                              "breakeven level and TP2 — intra-bar "
+                              "order unknown"))
+                if hit_t2:
+                    r_tp2 = _r(tp2)
+                    gross = half_banked + 0.5 * r_tp2
+                    return Counterfactual(
+                        outcome=CF_TP2_HIT, tp1_hit=True,
+                        tp2_hit=True, entry_filled=True,
+                        realized_r_gross=gross,
+                        realized_r=gross - spread_r,
+                        mae_r=mae, mfe_r=mfe,
+                        bars_to_outcome=k - filled_idx,
+                        entry_bar_ts=entry_ts,
+                        exit_bar_ts=bar2["ts"].isoformat(),
+                        remainder_outcome="TP2 hit")
+                if hit_be:
+                    gross = half_banked
+                    return Counterfactual(
+                        outcome=CF_TP1_HIT, tp1_hit=True,
+                        entry_filled=True,
+                        realized_r_gross=gross,
+                        realized_r=gross - spread_r,
+                        mae_r=mae, mfe_r=mfe,
+                        bars_to_outcome=k - filled_idx,
+                        entry_bar_ts=entry_ts,
+                        exit_bar_ts=bar2["ts"].isoformat(),
+                        remainder_outcome="stop moved to breakeven "
+                                          "after TP1; remainder "
+                                          "closed at breakeven")
+            last_close_r = _r(usable[-1]["close"])
+            gross = (half_banked + 0.5 * last_close_r
+                     if last_close_r is not None else None)
+            return Counterfactual(
+                outcome=CF_TP1_HIT, tp1_hit=True,
+                entry_filled=True,
+                realized_r_gross=gross,
+                realized_r=(gross - spread_r
+                            if gross is not None else None),
+                mae_r=mae, mfe_r=mfe,
+                bars_to_outcome=j - filled_idx,
+                entry_bar_ts=entry_ts,
+                exit_bar_ts=usable[-1]["ts"].isoformat(),
+                remainder_outcome="horizon end: remainder still "
+                                  "open above breakeven, marked "
+                                  "at the last close",
+                note=(f"TP1 hit; remainder unresolved after "
+                      f"{len(usable) - filled_idx} bars"))
+    return Counterfactual(
+        outcome=CF_UNRESOLVED, entry_filled=True,
+        mae_r=mae, mfe_r=mfe,
+        entry_bar_ts=entry_ts,
+        note=(f"filled but neither stop nor TP1 reached in "
+              f"{len(usable) - filled_idx} bars"))
+
+
+def classify_avoidability(*, reason_code: str,
+                          counterfactual: Counterfactual | None,
+                          inv_x: float | None = None,
+                          tgt_x: float | None = None
+                          ) -> tuple[str, str]:
+    """Was this miss avoidable?  Pure: the rules live here, in
+    code — never decided case by case.
+
+    - Unresolved / ambiguous counterfactual: pending — there is
+      nothing to judge yet, or the bars cannot say.
+    - Stop hit first / price never came back: unavoidable —
+      the refusal saved a loss, or there was nothing to take.
+    - Market closed: unavoidable — the trade could not have
+      been placed at all.
+    - Geometry floor + won: CORRECT REFUSAL, not avoidable —
+      the floor is a statistical gate, calibrated on real
+      setups (inversion 2,670; levels target-leg calibration
+      2026-12-11 kept it at 1.00x ATR — the 0.75–1.00x bucket
+      has no edge), and one winning instance never overturns
+      it.  The single exception is a floor refusal whose
+      recorded legs actually PASS the floor (a measurement
+      bug): that refusal was wrong, and it is avoidable.
+    - Desk / wrong-sided / stale-read / no-signal / friction
+      + won: avoidable — a judgment, a recovery path, a read
+      or a definition failed on an instance that then won.
+    """
+    if counterfactual is None or counterfactual.outcome in (
+            CF_UNRESOLVED, CF_AMBIGUOUS):
+        return (MISS_PENDING,
+                ("not enough bars — or bars that cannot say — "
+                "to judge the miss yet"))
+    if counterfactual.outcome == CF_NO_ENTRY:
+        return (MISS_UNAVOIDABLE,
+                ("price never came back to the entry inside the "
+                "window — nothing to take"))
+    if counterfactual.outcome == CF_STOP_HIT:
+        return (MISS_UNAVOIDABLE,
+                ("the stop would have been hit first — the "
+                "refusal saved a loss"))
+    # The trade would have won (TP1 or TP2 hit).
+    if reason_code == "market_closed":
+        return (MISS_UNAVOIDABLE,
+                ("the market was closed — the trade could not "
+                "have been placed even though it would have won"))
+    if reason_code == "risk.geometry":
+        if (inv_x is not None and tgt_x is not None
+                and inv_x >= 0.50 and tgt_x >= 1.00):
+            return (MISS_AVOIDABLE,
+                    ("the recorded legs pass the floor "
+                    f"(invalidation {inv_x:.2f}x, target "
+                    f"{tgt_x:.2f}x ATR) — the refusal itself "
+                    "was wrong"))
+        leg = ""
+        if inv_x is not None and tgt_x is not None:
+            leg = (f" (invalidation {inv_x:.2f}x, target "
+                   f"{tgt_x:.2f}x ATR)")
+        return (MISS_CORRECT_REFUSAL,
+                "the geometry floor refused a noise-sized "
+                "setup and the gate did its job — one winning "
+                "instance does not overturn a calibrated floor "
+                "(levels target-leg calibration 2026-12-11: "
+                "floor stays 1.00x ATR)" + leg)
+    if str(reason_code).startswith("desk."):
+        return (MISS_AVOIDABLE,
+                ("the desk refused a setup that then won — the "
+                "desk's judgment was wrong on this instance"))
+    if reason_code == "order.wrong_sided_price":
+        return (MISS_AVOIDABLE,
+                ("the entry was crossed and the trade won — the "
+                "recovery path did not place a valid trade"))
+    if reason_code == "route.no_signal":
+        return (MISS_AVOIDABLE,
+                ("the route never fired on a setup that then "
+                "won — definition gap"))
+    if reason_code in ("risk_friction", "cost_gate"):
+        return (MISS_AVOIDABLE,
+                ("the cost gate blocked a trade that won net of "
+                "spread"))
+    if str(reason_code).startswith("feed:"):
+        return (MISS_AVOIDABLE,
+                ("refused on a stale or degraded read; the "
+                "setup was valid and won"))
+    return (MISS_AVOIDABLE,
+            f"refused as {reason_code} and the trade won")
+
+
+@dataclass
+class MissedOpportunity:
+    """One non-taken opportunity and what happened next."""
+
+    key: str
+    playbook: str
+    direction: int
+    entry_ref: float
+    invalidation: float | None
+    targets: list
+    atr: float
+    trigger_tf: str | None
+    score: float | None
+    desk_decision: str | None
+    desk_risk_class: str | None
+    reason_code: str
+    reason_detail: str
+    missed_at: datetime | None
+    inv_x: float | None = None
+    tgt_x: float | None = None
+    levels_source: str = "gs"
+    state: str = "open"
+    counterfactual: Counterfactual | None = None
+    avoidability: str = MISS_PENDING
+    avoidability_reason: str = "not yet resolved"
+    history: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "key": self.key, "playbook": self.playbook,
+            "direction": self.direction,
+            "entry": self.entry_ref,
+            "invalidation": self.invalidation,
+            "targets": list(self.targets or []),
+            "atr": self.atr, "trigger_tf": self.trigger_tf,
+            "score": self.score,
+            "desk_decision": self.desk_decision,
+            "desk_risk_class": self.desk_risk_class,
+            "reason_code": self.reason_code,
+            "reason_detail": self.reason_detail,
+            "missed_at": (self.missed_at.isoformat()
+                          if self.missed_at is not None else None),
+            "inv_x": self.inv_x, "tgt_x": self.tgt_x,
+            "levels_source": self.levels_source,
+            "state": self.state,
+            "counterfactual": (self.counterfactual.to_dict()
+                               if self.counterfactual else None),
+            "avoidability": self.avoidability,
+            "avoidability_reason": self.avoidability_reason,
+        }
+
+
+class MissedTracker:
+    """Every non-taken opportunity, with its counterfactual.
+
+    Recorded at the refusal point (floor, desk, market-closed)
+    or at expiry (a wrong-sided opportunity that lapsed
+    without placement).  A miss is terminal history — a later
+    fresh candidate at the same level is a new attempt, never
+    a resurrection — so misses are resolved, never voided.
+    Resolution is explicit (``resolve`` takes the bars), so
+    the live runner feeds its own frames and the prove scripts
+    feed export bars through the same function.
+    """
+
+    def __init__(self) -> None:
+        self._missed: dict[str, MissedOpportunity] = {}
+
+    def get(self, key: str) -> MissedOpportunity | None:
+        return self._missed.get(key)
+
+    def all(self) -> list[MissedOpportunity]:
+        return list(self._missed.values())
+
+    def open(self) -> list[MissedOpportunity]:
+        return [m for m in self._missed.values()
+                if m.state == "open"]
+
+    def resolved(self) -> list[MissedOpportunity]:
+        return [m for m in self._missed.values()
+                if m.state == "resolved"]
+
+    def record_miss(self, *, key: str, playbook: str,
+                    direction: int, entry_ref: float,
+                    invalidation: float | None,
+                    targets: list, atr: float,
+                    trigger_tf: str | None,
+                    score: float | None = None,
+                    desk_decision: str | None = None,
+                    desk_risk_class: str | None = None,
+                    reason_code: str, reason_detail: str = "",
+                    missed_at: datetime | None = None,
+                    inv_x: float | None = None,
+                    tgt_x: float | None = None,
+                    levels_source: str = "gs"
+                    ) -> MissedOpportunity:
+        """Record one non-taken opportunity.  Idempotent per
+        key: a re-record of an open miss returns it unchanged
+        (the first refusal is the fact); a resolved miss is
+        never overwritten."""
+        existing = self._missed.get(key)
+        if existing is not None:
+            return existing
+        miss = MissedOpportunity(
+            key=key, playbook=playbook, direction=int(direction),
+            entry_ref=float(entry_ref),
+            invalidation=(float(invalidation)
+                          if invalidation is not None else None),
+            targets=list(targets or []), atr=float(atr or 0.0),
+            trigger_tf=trigger_tf, score=score,
+            desk_decision=desk_decision,
+            desk_risk_class=desk_risk_class,
+            reason_code=reason_code, reason_detail=reason_detail,
+            missed_at=missed_at, inv_x=inv_x, tgt_x=tgt_x,
+            levels_source=levels_source)
+        miss.history.append({
+            "state": "open",
+            "ts": (missed_at.isoformat()
+                   if missed_at is not None else None),
+            "detail": f"missed as {reason_code}: {reason_detail}"})
+        self._missed[key] = miss
+        return miss
+
+    def resolve(self, key: str, bars: list[dict], *,
+                horizon_bars: int = MISS_HORIZON_BARS
+                ) -> MissedOpportunity | None:
+        """Compute the counterfactual for one open miss from
+        the bars after it, and classify its avoidability.
+        Returns the miss (or None when the key is unknown).
+        A miss whose counterfactual is still pending stays
+        open — resolution is re-attempted on later bars."""
+        miss = self._missed.get(key)
+        if miss is None:
+            return None
+        cf = evaluate_counterfactual(
+            direction=miss.direction, entry=miss.entry_ref,
+            stop=miss.invalidation, targets=miss.targets,
+            bars=bars, missed_at=miss.missed_at,
+            horizon_bars=horizon_bars)
+        miss.counterfactual = cf
+        verdict, reason = classify_avoidability(
+            reason_code=miss.reason_code, counterfactual=cf,
+            inv_x=miss.inv_x, tgt_x=miss.tgt_x)
+        miss.avoidability = verdict
+        miss.avoidability_reason = reason
+        if verdict != MISS_PENDING:
+            miss.state = "resolved"
+            miss.history.append({
+                "state": "resolved",
+                "ts": None,
+                "detail": (f"counterfactual {cf.outcome}"
+                           + (f" {cf.realized_r:+.2f}R net"
+                              if cf.realized_r is not None
+                              else "")
+                           + f" — {verdict}: {reason}")})
+        return miss
+
+    def summary(self) -> dict:
+        """The status-hub view: counts by verdict, what the
+        avoidable misses cost (net R), and the recent misses
+        newest first (8 max — the hub shows 5)."""
+        items = sorted(
+            self._missed.values(),
+            key=lambda m: (m.missed_at is not None,
+                           m.missed_at or datetime.min.replace(
+                               tzinfo=timezone.utc)),
+            reverse=True)
+        cost_r = 0.0
+        for m in items:
+            if (m.avoidability == MISS_AVOIDABLE
+                    and m.counterfactual is not None
+                    and m.counterfactual.realized_r is not None):
+                cost_r += float(m.counterfactual.realized_r)
+        return {
+            "total": len(items),
+            "avoidable": sum(1 for m in items
+                             if m.avoidability == MISS_AVOIDABLE),
+            "unavoidable": sum(
+                1 for m in items
+                if m.avoidability == MISS_UNAVOIDABLE),
+            "correct_refusal": sum(
+                1 for m in items
+                if m.avoidability == MISS_CORRECT_REFUSAL),
+            "pending": sum(1 for m in items
+                           if m.avoidability == MISS_PENDING),
+            "avoidable_cost_r": round(cost_r, 2),
+            "recent": [m.to_dict() for m in items[:8]],
+        }
