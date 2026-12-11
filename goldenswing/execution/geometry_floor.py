@@ -1,0 +1,218 @@
+"""Minimum trade-geometry floor (stop/target distance).
+
+A HARD refusal at decision time: a setup whose invalidation
+(stop) or target fits inside normal bar noise must never become
+a TAKE.  This is a fact about the trade's geometry relative to
+the market's own movement — it sits OUTSIDE any judgment or
+scoring (no score, floor, regime or bias reading can override
+or be overridden by it), exactly like the entry friction gate
+(``friction_gate.py``), and it runs BEFORE the signal is
+accepted, alerted or ordered — not only in the order path.
+
+Why this exists (live signal 2026-12-11 15:15 UTC, inversion
+M15, LONG entry 3683.44 / invalidation 3682.53 / target
+3689.64): the invalidation sat 0.91 points from entry — 0.07x
+the playbook ATR (~12.9) — and the target 6.20 points away,
+0.48x ATR.  The whole trade, stop to target, spanned ~7
+points, less than half of one normal M15 bar's range.  The
+6.80R the alert showed was an artifact of dividing the target
+by the tiny invalidation distance; the real broker-stop R was
+1.5R.  Nothing measured the invalidation distance: the
+asymmetry floor is evidence-only, and the friction gate
+measures spread against the BUFFERED broker stop
+(invalidation + 0.25 ATR buffer), so the buffer alone
+guarantees a pass — with spread ~0.25 and ATR ~13 the
+minimum possible friction ratio is ~0.08, under the 0.10
+limit, however thin the invalidation.  The gate is
+structurally blind to thin invalidations.  This floor is
+the missing measurement.
+
+Floors (all in units of the signal's own ATR — the ATR the
+playbook used to build the setup, never an absolute price
+distance, so the floor scales with the market's own
+volatility):
+
+- invalidation distance >= 0.50x ATR: the thesis must survive
+  half a normal bar's range.  A stop inside half a bar is
+  noise — a single ordinary bar can close through it by doing
+  nothing unusual.  Measured on the real MT5 M15 export
+  (2,670 inversion setups, 2025-12-01 -> 2026-12-10):
+  invalidation/ATR p10 0.052, median 0.312, p90 0.922.  The
+  live signal was 0.071 — bottom decile.  The floor keeps the
+  setups whose thesis survives half a bar.
+- target distance >= 1.00x ATR: the target must be at least
+  one full normal bar's range away.  A target inside one bar
+  is noise — the trade must need real movement, not one bar's
+  breathing.  Measured on the same export: target/ATR p10
+  0.453, median 0.843, p90 1.757.  The live signal was 0.481.
+  Together the two floors keep 831/2670 (31.1%) of inversion
+  setups on the real export — the ones with real geometry.
+- stop-to-target range: implied, not a third check.  Range =
+  invalidation distance + target distance >= 0.50 + 1.00 =
+  1.50x ATR by construction, so a refused-or-passed setup's
+  whole trade always spans at least one and a half normal
+  bars.  R-multiples are deliberately NOT the floor: R is
+  meaningless when the stop itself is tiny (the live signal's
+  6.80R was exactly that artifact).
+
+The spread side is NOT duplicated here: the entry friction
+gate (spread / broker stop <= 0.10, live spread) is called
+at decision time too, next to this floor, by the runner —
+one mechanism, one place.  This helper is pure geometry.
+
+Fail closed: missing, non-finite or non-positive ATR, entry
+or invalidation, a degenerate (zero / wrong-side)
+invalidation or target, refuses the entry (no crash, no
+order) — an unmeasurable geometry is not a free pass.  A
+signal with NO declared target skips the target check (an
+open-ended runner has no target to measure) but still faces
+the invalidation floor.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+# The thesis must survive half a normal bar's range.
+MIN_INVALIDATION_ATR = 0.50
+# The target must be at least one full normal bar's range away.
+MIN_TARGET_ATR = 1.00
+
+# Dedicated reason code (funnel taxonomy category 3 — invalid
+# trade geometry; see execution/funnel.py).
+GEOMETRY_REASON_CODE = "risk.geometry"
+
+
+@dataclass(frozen=True)
+class GeometryAssessment:
+    """One floor reading.  ``refused`` is the verdict; the
+    measured fields are what gets journaled — a refusal
+    without its measurements is not auditable."""
+
+    refused: bool
+    inv_distance: float | None = None
+    tgt_distance: float | None = None
+    range_distance: float | None = None
+    atr: float | None = None
+    inv_x: float | None = None
+    tgt_x: float | None = None
+    range_x: float | None = None
+    detail: str = ""
+
+    @property
+    def reason_code(self) -> str | None:
+        return GEOMETRY_REASON_CODE if self.refused else None
+
+
+def _finite(value) -> float | None:
+    """float(value) when it is a real, finite number, else None."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _first_target(targets) -> float | None:
+    """First declared target price, else None (no target)."""
+    if targets is None:
+        return None
+    try:
+        seq = list(targets)
+    except TypeError:
+        return _finite(targets)
+    if not seq:
+        return None
+    return _finite(seq[0])
+
+
+def assess_geometry(*, entry, invalidation, targets=None,
+                    direction, atr) -> GeometryAssessment:
+    """Assess one proposed setup's geometry against the floor.
+
+    entry / invalidation: the proposed entry level and the
+    structural invalidation (price units).  targets: the
+    declared target price(s) — first target used, None/empty
+    means no declared target (target check skipped, not
+    failed).  direction: +1 long / -1 short.  atr: the
+    signal's own ATR at the bar (price units).
+
+    Never raises: any input defect is a refusal with the defect
+    named in ``detail`` (fail closed).
+    """
+    entry_f = _finite(entry)
+    inv_f = _finite(invalidation)
+    atr_f = _finite(atr)
+    try:
+        d = int(direction)
+    except (TypeError, ValueError):
+        d = 0
+    if entry_f is None or inv_f is None or atr_f is None or d not in (1, -1):
+        return GeometryAssessment(
+            refused=True, atr=atr_f,
+            detail="geometry floor: entry/invalidation/atr/direction "
+                   f"not measurable (entry={entry!r}, "
+                   f"invalidation={invalidation!r}, atr={atr!r}, "
+                   f"direction={direction!r}) — fail closed, no order")
+    if atr_f <= 0:
+        return GeometryAssessment(
+            refused=True, atr=atr_f,
+            detail=f"geometry floor: ATR not positive ({atr_f}) — "
+                   "no volatility unit to measure geometry "
+                   "against, no order")
+    inv_signed = (entry_f - inv_f) * d
+    if inv_signed <= 0:
+        return GeometryAssessment(
+            refused=True, atr=atr_f, inv_distance=inv_signed,
+            detail="geometry floor: invalidation is on the wrong "
+                   f"side (entry {entry_f}, invalidation {inv_f}, "
+                   f"direction {d:+d}) — the thesis is already "
+                   "dead, no order")
+    inv_x = inv_signed / atr_f
+    if inv_x < MIN_INVALIDATION_ATR:
+        return GeometryAssessment(
+            refused=True, atr=atr_f, inv_distance=inv_signed,
+            inv_x=inv_x,
+            detail=f"geometry floor: invalidation distance "
+                   f"{inv_signed:.2f} = {inv_x:.2f}x ATR < "
+                   f"{MIN_INVALIDATION_ATR:.2f}x ATR — the stop "
+                   "fits inside noise, no order")
+    tgt_f = _first_target(targets)
+    if tgt_f is None:
+        return GeometryAssessment(
+            refused=False, atr=atr_f, inv_distance=inv_signed,
+            inv_x=inv_x, range_distance=inv_signed,
+            range_x=inv_x,
+            detail=f"geometry ok: invalidation {inv_signed:.2f} "
+                   f"= {inv_x:.2f}x ATR >= "
+                   f"{MIN_INVALIDATION_ATR:.2f}x ATR; no declared "
+                   "target (target check skipped)")
+    tgt_signed = (tgt_f - entry_f) * d
+    if tgt_signed <= 0:
+        return GeometryAssessment(
+            refused=True, atr=atr_f, inv_distance=inv_signed,
+            inv_x=inv_x, tgt_distance=tgt_signed,
+            detail="geometry floor: target does not pay in the "
+                   f"trade direction (entry {entry_f}, target "
+                   f"{tgt_f}, direction {d:+d}) — no order")
+    tgt_x = tgt_signed / atr_f
+    range_x = inv_x + tgt_x
+    if tgt_x < MIN_TARGET_ATR:
+        return GeometryAssessment(
+            refused=True, atr=atr_f, inv_distance=inv_signed,
+            inv_x=inv_x, tgt_distance=tgt_signed, tgt_x=tgt_x,
+            range_distance=inv_signed + tgt_signed,
+            range_x=range_x,
+            detail=f"geometry floor: target distance "
+                   f"{tgt_signed:.2f} = {tgt_x:.2f}x ATR < "
+                   f"{MIN_TARGET_ATR:.2f}x ATR — the target fits "
+                   "inside noise, no order")
+    return GeometryAssessment(
+        refused=False, atr=atr_f, inv_distance=inv_signed,
+        inv_x=inv_x, tgt_distance=tgt_signed, tgt_x=tgt_x,
+        range_distance=inv_signed + tgt_signed, range_x=range_x,
+        detail=f"geometry ok: invalidation {inv_signed:.2f} = "
+               f"{inv_x:.2f}x ATR >= {MIN_INVALIDATION_ATR:.2f}x "
+               f"ATR; target {tgt_signed:.2f} = {tgt_x:.2f}x ATR "
+               f">= {MIN_TARGET_ATR:.2f}x ATR; range "
+               f"{range_x:.2f}x ATR")

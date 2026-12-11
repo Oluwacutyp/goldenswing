@@ -88,6 +88,11 @@ _CODE_TO_CATEGORY = {
     "judgment.abstain": CATEGORY_QUALITY,
     "gate.location": CATEGORY_INVALID_GEOMETRY,
     "gate.instrument": CATEGORY_INVALID_GEOMETRY,
+    # Geometry floor (execution/geometry_floor.py): a setup whose
+    # invalidation or target fits inside normal bar noise — invalid
+    # trade geometry, refused at decision time before it can
+    # become a TAKE.
+    "risk.geometry": CATEGORY_INVALID_GEOMETRY,
     "gate.data": CATEGORY_NOT_EVALUATED,
     "gate.friction": CATEGORY_HARD_RISK,
     "risk.friction": CATEGORY_HARD_RISK,

@@ -230,6 +230,9 @@ from .setup_lifecycle import (SetupLifecycleStore as _SetupStore,
 from .friction_gate import (
     FRICTION_REASON_CODE as _FRICTION_CODE,
     assess_entry_friction as _assess_friction)
+from .geometry_floor import (
+    GEOMETRY_REASON_CODE as _GEOMETRY_CODE,
+    assess_geometry as _assess_geometry)
 from .signal_log import log_signal
 from .command_latency import (ACK_AFTER_S, CommandLatency,
                              ack_text, record_latency,
@@ -18574,6 +18577,75 @@ class MT5Runner:
                     f"mt5: {pb.name} signal below floor with a "
                     "runaway — PullbackWatch armed (§5) and the "
                     "candidate proceeds")
+            # Geometry floor + decision-time friction — HARD
+            # refusals BEFORE the signal is accepted, alerted or
+            # ordered.  The asymmetry floor above is evidence
+            # only; these are invariants.  A setup whose
+            # invalidation or target fits inside normal bar
+            # noise must never become a TAKE (live 2026-12-11
+            # inversion: invalidation 0.91 = 0.07x ATR, target
+            # 6.20 = 0.48x ATR — the whole trade inside one
+            # bar's range, 6.80R an artifact of the tiny stop).
+            # The raw distances are measured here, never the
+            # journey's stop_dist fallback (``or _atr`` masks a
+            # degenerate zero distance as 1 ATR).
+            _geo_atr = float(getattr(sig, "atr", 0.0) or 0.0) or _atr
+            _geo = _assess_geometry(
+                entry=float(sig.entry_ref),
+                invalidation=float(sig.invalidation),
+                targets=getattr(sig, "targets", None),
+                direction=int(sig.direction), atr=_geo_atr)
+            if _geo.refused:
+                stats["refused_geometry"] = stats.get(
+                    "refused_geometry", 0) + 1
+                self.journal.log_note(
+                    f"mt5: {pb.name} signal refused: geometry "
+                    f"floor — {_geo.detail}")
+                _emit_sig(
+                    result="refused",
+                    reason_code=_GEOMETRY_CODE,
+                    reason=_geo.detail,
+                    execution_eligible=False,
+                    order_result="not_attempted",
+                    selected_action="refuse this order attempt — "
+                                    "the stop/target geometry fits "
+                                    "inside noise; the candidate's "
+                                    "lifecycle is untouched beyond "
+                                    "this attempt")
+                continue
+            # Decision-time friction (RULING 6, live tick spread
+            # vs the buffered broker stop): the same check the
+            # order path runs, moved up so a spread blowout
+            # refuses the TAKE instead of only the order.  When
+            # no live tick spread is measurable here the check
+            # is skipped — the order path fails closed on it
+            # instead, so the decision path never refuses every
+            # signal for want of a tick.
+            _stop0 = TickManager.planned_stop(
+                OrderRequest(symbol=self.cfg.symbol,
+                             direction=int(sig.direction),
+                             volume=0.0,
+                             stop_loss=float(sig.invalidation),
+                             atr=_geo_atr))
+            _fric = self._decision_friction_veto(sig, _stop0)
+            if _fric is not None:
+                stats["refused_friction"] = stats.get(
+                    "refused_friction", 0) + 1
+                self.journal.log_note(
+                    f"mt5: {pb.name} signal refused: friction — "
+                    f"{_fric}")
+                _emit_sig(
+                    result="refused",
+                    reason_code=_FRICTION_CODE,
+                    reason=_fric,
+                    execution_eligible=False,
+                    order_result="not_attempted",
+                    selected_action="refuse this order attempt — "
+                                    "spread already eats the "
+                                    "broker stop; the candidate's "
+                                    "lifecycle is untouched beyond "
+                                    "this attempt")
+                continue
             conf, notes = engine.score_live_signal(
                 pb, sig, ctx, hierarchy_verdict=verdict)
             trigger_source = "funding_layer" if (
@@ -20150,6 +20222,55 @@ class MT5Runner:
         return True
 
     # -------------------------------------------------------------- orders
+    def _decision_friction_veto(self, sig, planned_stop: float
+                                ) -> str | None:
+        """Decision-time RULING 6 friction reading (live tick
+        spread vs the buffered broker stop) — the same check the
+        order path runs in ``_entry_friction_veto``, moved up so
+        a spread blowout refuses the TAKE instead of only the
+        order.  Returns the refusal detail when the ratio is
+        over the limit, else None.
+
+        When no live tick spread is measurable here, returns
+        None — the order path fails closed on it instead, so
+        the decision path never refuses every signal for want
+        of a tick (replays / tests / warm start).  Never
+        raises.
+        """
+        tick = self._last_tick or {}
+        spread_price = None
+        bid, ask = tick.get("bid"), tick.get("ask")
+        try:
+            if bid is not None and ask is not None \
+                    and float(ask) > float(bid) > 0:
+                spread_price = float(ask) - float(bid)
+        except (TypeError, ValueError):
+            spread_price = None
+        if spread_price is None:
+            raw = tick.get("spread")
+            try:
+                spread_price = float(raw) \
+                    if raw is not None else None
+            except (TypeError, ValueError):
+                spread_price = None
+        if spread_price is None:
+            return None
+        try:
+            verdict = _assess_friction(
+                entry=float(sig.entry_ref),
+                stop=float(planned_stop),
+                spread_price=spread_price)
+        except Exception:  # noqa: BLE001 — best-effort gate, never raise
+            return None
+        if not verdict.refused or verdict.ratio is None:
+            return None
+        return (f"{_FRICTION_CODE}: {verdict.detail} "
+                f"[spread={verdict.spread_price} "
+                f"stop_distance={verdict.stop_distance} "
+                f"ratio={verdict.ratio} ts={tick.get('time')} "
+                f"symbol={self.cfg.symbol} "
+                f"feed={type(self.feed).__name__}]")
+
     def _entry_friction_veto(self, sig, planned_stop: float,
                              *, point: float | None = None
                              ) -> str | None:
@@ -20808,6 +20929,34 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: {_fric_detail}")
             return
+        # Geometry floor (defense in depth — the decision path
+        # refuses this first, but no order may ever be placed
+        # with noise geometry even if some route reaches the
+        # order path without the decision check): invalidation
+        # >= 0.50x ATR, target >= 1.00x ATR, measured on the
+        # signal's own ATR.  Same helper, same constants as
+        # the decision path — one floor, two enforcement
+        # points, never two definitions.  When the signal
+        # carries no ATR the check is skipped here — the
+        # decision path is the authority and it always has an
+        # ATR basis (frame ATR fallback); the order path must
+        # not refuse a signal the decision path passed for
+        # want of a number it never had.
+        _geo_atr = float(getattr(sig, "atr", 0.0) or 0.0)
+        if _geo_atr > 0:
+            _geo = _assess_geometry(
+                entry=float(sig.entry_ref),
+                invalidation=float(sig.invalidation),
+                targets=getattr(sig, "targets", None),
+                direction=int(sig.direction), atr=_geo_atr)
+            if _geo.refused:
+                stats["gate_geometry"] = stats.get(
+                    "gate_geometry", 0) + 1
+                self._record_blocked(
+                    f"risk_geometry: {_geo.detail}", pb.name)
+                self.journal.log_note(
+                    f"mt5: order refused {pb.name}: {_geo.detail}")
+                return
         if is_layer:
             # Layer size was pre-capped by _try_layer (total risk cap).
             lots = float(layer_lots)
@@ -21543,7 +21692,33 @@ class MT5Runner:
         (_check_risk_guards, upstream in _place_live_order, and
         the decision-stage solvency check) via _open_slot_count
         (held positions + non-layer pendings).  A layer pending
-        still rides on its parent position."""
+        still rides on its parent position.
+
+        Geometry floor (same helper, same constants as the
+        decision path and _place_live_order — one floor, every
+        order-producing path): a pending whose invalidation or
+        target fits inside noise is refused before the broker
+        is touched.  The resting path reaches this function
+        without the decision check, so this is its only floor.
+        When the signal carries no ATR the check is skipped
+        (see _place_live_order for why)."""
+        _geo_atr = float(getattr(sig, "atr", 0.0) or 0.0)
+        if _geo_atr > 0:
+            _geo = _assess_geometry(
+                entry=float(level),
+                invalidation=float(sig.invalidation),
+                targets=([float(request.take_profit)]
+                         if request.take_profit else None),
+                direction=int(sig.direction), atr=_geo_atr)
+            if _geo.refused:
+                stats["gate_geometry"] = stats.get(
+                    "gate_geometry", 0) + 1
+                self._record_blocked(
+                    f"risk_geometry: {_geo.detail}", pb.name)
+                self.journal.log_note(
+                    f"mt5: pending {kind} refused {pb.name}: "
+                    f"{_geo.detail}")
+                return False
         _t0 = time.monotonic()
         try:
             res = self.executor.place_order(request)
