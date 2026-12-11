@@ -35,7 +35,7 @@ TARGET_R = 1.5
 STOP_BUFFER_ATR = 0.25
 #: Maximum hold after entry (dropped, as in the fvg_limit validation).
 MAX_HOLD_BARS = 48
-#: 14-bar mean true range.
+#: Wilder ATR window (canonical: ``goldenswing.live.atr``).
 ATR_N = 14
 #: Historical bar: profit factor reference line for validation maps.
 MIN_PF = 1.10
@@ -44,15 +44,13 @@ MIN_TRADES = 30
 
 
 def atr(high, low, close, i: int, n: int = ATR_N) -> float:
-    """14-bar mean true range at closed bar i (needs i >= n)."""
-    if i < n:
-        return 0.0
-    h = np.asarray(high, dtype=float)
-    l = np.asarray(low, dtype=float)
-    c = np.asarray(close, dtype=float)
-    trs = [max(h[k] - l[k], abs(h[k] - c[k - 1]), abs(l[k] - c[k - 1]))
-           for k in range(i - n + 1, i + 1)]
-    return float(sum(trs) / n)
+    """Wilder ATR(n) at closed bar ``i`` (0.0 when ``i < n - 1``).
+
+    Canonical: ``goldenswing.live.atr.atr_at``.  Convenience only —
+    O(i) per call; the engines hold a :class:`FrameAtr` instead.
+    """
+    from ..live.atr import atr_at as _atr_canonical
+    return _atr_canonical(high, low, close, i, n)
 
 
 def avg_body(close, open_, i: int, n: int = 20) -> float:

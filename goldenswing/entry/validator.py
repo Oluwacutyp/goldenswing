@@ -256,17 +256,13 @@ class POIConfirmation:
 
 
 def _atr14(high, low, close, i: int, n: int = ATR_N) -> float:
-    """n-bar mean true range at closed bar i (needs i >= n).
+    """Wilder ATR(n) at closed bar ``i`` (0.0 when ``i < n - 1``).
 
-    Mirrors playbooks/common.atr exactly (same formula), kept here
-    so this module does not import the playbook package.
+    Canonical: ``goldenswing.live.atr.atr_at``.  Kept here (not
+    importing the playbook package) so this module stays independent.
     """
-    if i < n:
-        return 0.0
-    trs = [max(high[k] - low[k], abs(high[k] - close[k - 1]),
-               abs(low[k] - close[k - 1]))
-           for k in range(i - n + 1, i + 1)]
-    return float(sum(trs) / n)
+    from ..live.atr import atr_at as _atr_canonical
+    return _atr_canonical(high, low, close, i, n)
 
 
 def _confirmed_swings(high, low, up_to: int, n: int = SWING_N,

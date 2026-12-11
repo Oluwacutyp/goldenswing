@@ -85,7 +85,8 @@ from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
 from ..v2_confluence.fvg import FVGTracker
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, atr, simulate_exit)
+from .common import (STOP_BUFFER_ATR, TARGET_R, simulate_exit)
+from ..live.atr import FrameAtr
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -312,6 +313,7 @@ class _Engine:
     FVG-armed -> holding retracement.  One dataclass per sweep."""
 
     def __init__(self) -> None:
+        self._frame_atr = FrameAtr()  # one Wilder ATR series per frame
         self._tracker = FVGTracker(max_age_bars=100)
         self.pending: dict[int, SweepRecord] = {}
 
@@ -321,7 +323,7 @@ class _Engine:
         # rule: skipping a bar would leave a gap in its index stream).
         for _z in self._tracker.on_bar(float(h[t]), float(l[t]), t):
             pass
-        a = atr(h, l, c, t)
+        a = self._frame_atr.at(h, l, c, t)
         if a <= 0:
             return out
         # --- advance pending sweeps (one phase step per bar each).

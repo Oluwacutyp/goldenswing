@@ -76,7 +76,8 @@ from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
 from ..v2_confluence.fvg import FVGTracker
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, atr, simulate_exit)
+from .common import (STOP_BUFFER_ATR, TARGET_R, simulate_exit)
+from ..live.atr import FrameAtr
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -106,6 +107,7 @@ class _Engine:
     """Streaming inversion detector: own zone registry + inversion state."""
 
     def __init__(self) -> None:
+        self._frame_atr = FrameAtr()  # one Wilder ATR series per frame
         self._tracker = FVGTracker(max_age_bars=ZONE_MAX_AGE)
         # formed_idx -> zone record.  Own registry: never depends on
         # the tracker's lifecycle (a broken gap may leave ACTIVE).
@@ -127,7 +129,7 @@ class _Engine:
         for key in list(self.registry):
             if t - self.registry[key]["formed_idx"] > ZONE_MAX_AGE:
                 del self.registry[key]
-        a = atr(h, l, c, t)
+        a = self._frame_atr.at(h, l, c, t)
         if a <= 0:
             return out
         # Inversion / void / retest, in causal order.

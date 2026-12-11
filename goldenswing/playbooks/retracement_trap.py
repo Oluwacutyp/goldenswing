@@ -55,8 +55,8 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, atr, confirmed_swings,
-                     simulate_exit)
+from .common import (STOP_BUFFER_ATR, TARGET_R, confirmed_swings, simulate_exit)
+from ..live.atr import FrameAtr
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -81,6 +81,7 @@ class _Engine:
     """Streaming trap detector: confirmed swings, pending false breaks."""
 
     def __init__(self) -> None:
+        self._frame_atr = FrameAtr()  # one Wilder ATR series per frame
         # Pending false breaks: level, extreme, direction, deadline.
         self.pending: list[dict] = []
         # Consumed swing levels (index of the swing bar) — one trap
@@ -89,7 +90,7 @@ class _Engine:
 
     def process(self, o, h, l, c, t: int, collect: bool) -> list[dict]:
         out: list[dict] = []
-        a = atr(h, l, c, t)
+        a = self._frame_atr.at(h, l, c, t)
         if a <= 0 or t < 2 * SWING_N + 5:
             return out
         # 1) Advance pending extremes with bar t FIRST: the reclaim

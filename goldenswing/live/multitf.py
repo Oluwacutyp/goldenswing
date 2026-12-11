@@ -174,24 +174,25 @@ def get_preset(name: str) -> TimeframeConfig:
 
 # ------------------------------------------------------------- indicators
 def atr14(bars: pd.DataFrame, period: int = 14) -> float:
-    """Wilder's ATR (EWMA smoothing, alpha = 1/period) at the last bar.
+    """Wilder's ATR (textbook seeding) at the last bar.
 
-    Returns 0.0 when the frame is too short to measure.  ATR is
-    CONTEXT only — it sizes gates and buffers, never triggers.
+    Canonical: ``goldenswing.live.atr.atr_series``.  Returns 0.0 when
+    the frame is too short to measure.  ATR is CONTEXT only — it
+    sizes gates and buffers, never triggers.
     """
     if len(bars) < 2:
         return 0.0
     high = bars["high"].to_numpy(dtype=float)
     low = bars["low"].to_numpy(dtype=float)
     close = bars["close"].to_numpy(dtype=float)
-    prev_close = np.concatenate([[close[0]], close[:-1]])
-    tr = np.maximum(high - low,
-                    np.maximum(np.abs(high - prev_close),
-                               np.abs(low - prev_close)))
-    if len(tr) < period:
+    if len(close) < period:
+        prev_close = np.concatenate([[close[0]], close[:-1]])
+        tr = np.maximum(high - low,
+                        np.maximum(np.abs(high - prev_close),
+                                   np.abs(low - prev_close)))
         return float(np.mean(tr))
-    return float(pd.Series(tr).ewm(alpha=1.0 / period, adjust=False,
-                                   min_periods=period).mean().iloc[-1])
+    from .atr import atr_series as _canonical_atr_series
+    return float(_canonical_atr_series(high, low, close, period)[-1])
 
 
 def _as_float(value, bars: pd.DataFrame | None = None) -> float:

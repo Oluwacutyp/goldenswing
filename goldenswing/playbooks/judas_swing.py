@@ -103,7 +103,8 @@ from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, atr, simulate_exit)
+from .common import (STOP_BUFFER_ATR, TARGET_R, simulate_exit)
+from ..live.atr import FrameAtr
 from .killzone_open import (
     LadderDeclaration, absorption_read, declare_nina_ladder,
     simulate_ladder_exit, structural_levels_ahead)
@@ -173,6 +174,7 @@ class _Engine:
     -> displacement -> holding retest of the swept Asia level."""
 
     def __init__(self) -> None:
+        self._frame_atr = FrameAtr()  # one Wilder ATR series per frame
         self.pending: dict[int, SweepRecord] = {}
         self.asia_high: float | None = None
         self.asia_low: float | None = None
@@ -203,7 +205,7 @@ class _Engine:
         elif sess not in ("asia", "london") \
                 and self.asia_session == "london":
             self.asia_session = sess  # London over; frozen range kept
-        a = atr(h, l, c, t)
+        a = self._frame_atr.at(h, l, c, t)
         if a <= 0:
             return out
         # --- advance pending sweeps (one phase step per bar each).

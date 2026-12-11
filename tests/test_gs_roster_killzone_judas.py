@@ -56,14 +56,20 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
     / "OANDA_XAU_USD_H1_20241001_20261012.csv"
 
 # Recorded validation (audit §6/§7, reproduced by
-# scripts/validate_new_playbooks.py at base 8a298b69):
-#   killzone_open: 191 trades, +108.2R, PF 2.23, halves +56.8/+51.4
-#   judas_swing:    98 trades,  +46.2R, PF 1.93, halves +20.6/+25.6
+# scripts/validate_new_playbooks.py at base 8a298b69), RE-MEASURED
+# under the Wilder ATR unification (gs-atr-unify).  Old readings
+# under the simple-mean ATR: killzone_open 191 trades, +108.2R,
+# PF 2.23, halves +56.8/+51.4; judas_swing 98 trades, +46.2R,
+# PF 1.93, halves +20.6/+25.6.  The Wilder ATR is smaller on this
+# window, so the killzone retest tolerance (0.5x ATR) is tighter
+# and 9 candidates no longer pass; the judas sweep gate drops 1.
+#   killzone_open: 182 trades, +107.4R, PF 2.32, halves +52.2/+55.2
+#   judas_swing:    97 trades,  +48.2R, PF 2.01, halves +21.5/+26.7
 RECORDED = {
-    "killzone_open": {"trades": 191, "total_r": 108.2, "pf": 2.23,
-                      "h1": 56.8, "h2": 51.4},
-    "judas_swing": {"trades": 98, "total_r": 46.2, "pf": 1.93,
-                    "h1": 20.6, "h2": 25.6},
+    "killzone_open": {"trades": 182, "total_r": 107.4, "pf": 2.32,
+                      "h1": 52.2, "h2": 55.2},
+    "judas_swing": {"trades": 97, "total_r": 48.2, "pf": 2.01,
+                    "h1": 21.5, "h2": 26.7},
 }
 
 

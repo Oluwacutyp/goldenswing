@@ -63,8 +63,8 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
 from .base import Candidate, EngineContext, Playbook
-from .common import (TARGET_R, atr, avg_body,
-                     confirmed_swings, simulate_exit)
+from .common import (TARGET_R, avg_body, confirmed_swings, simulate_exit)
+from ..live.atr import FrameAtr
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -103,12 +103,13 @@ class _Engine:
     """Streaming OB detector: displacement -> OB -> first retracement."""
 
     def __init__(self) -> None:
+        self._frame_atr = FrameAtr()  # one Wilder ATR series per frame
         # Pending OBs: zone, direction, formed bar, consumed on touch.
         self.pending: list[dict] = []
 
     def process(self, o, h, l, c, t: int, collect: bool) -> list[dict]:
         out: list[dict] = []
-        a = atr(h, l, c, t)
+        a = self._frame_atr.at(h, l, c, t)
         if a <= 0 or t < 2 * SWING_N + 5:
             return out
         # 1) Retracement touch on bar t against pending OBs.

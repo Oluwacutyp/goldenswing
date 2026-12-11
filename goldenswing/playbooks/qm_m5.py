@@ -73,6 +73,8 @@ import numpy as np
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
+from ..live.atr import FrameAtr
+from ..live.atr import atr_at as _atr_canonical
 from .base import Candidate, EngineContext, Playbook
 
 #: M5 trigger swing_n (SCALP config: M5 trigger, swing_n=3).
@@ -144,15 +146,12 @@ M5_PARAMS = QMParams()
 
 def _atr(high: np.ndarray, low: np.ndarray, close: np.ndarray,
          i: int, n: int = ATR_N) -> float:
-    """n-bar mean true range at closed bar i (needs i >= n)."""
-    if i < n:
-        return 0.0
-    trs = [
-        max(high[k] - low[k], abs(high[k] - close[k - 1]),
-            abs(low[k] - close[k - 1]))
-        for k in range(i - n + 1, i + 1)
-    ]
-    return float(sum(trs) / n)
+    """Wilder ATR(n) at closed bar ``i`` (0.0 when ``i < n - 1``).
+
+    Canonical: ``goldenswing.live.atr.atr_at``.  Convenience only —
+    O(i) per call; the engine holds a :class:`FrameAtr` instead.
+    """
+    return _atr_canonical(high, low, close, i, n)
 
 
 @dataclass
@@ -328,6 +327,7 @@ class _QMEngine:
 
     def __init__(self, params: QMParams = M5_PARAMS) -> None:
         self.p = params
+        self._frame_atr = FrameAtr()  # one Wilder ATR series per frame
         self.pivots: list[_Pivot] = []
         self.pending: list[_Triple] = []    # formed, awaiting break
         self.broken: list[_Broken] = []     # broken, awaiting touch
@@ -396,7 +396,7 @@ class _QMEngine:
         """
         out: list[_Touch] = []
         p = self.p
-        atr = _atr(h, l, c, t, p.atr_n)
+        atr = self._frame_atr.at(h, l, c, t, p.atr_n)
         # 1. confirm the pivot at t - swing_n (strictly extreme over
         #    [i-swing_n, i+swing_n] — ties are never pivots).  Pivot
         #    confirmation is price-only: it must NOT wait for the

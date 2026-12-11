@@ -55,7 +55,7 @@ import pandas as pd
 
 from ..features.common import rolling_mean, rolling_std
 from ..features.config import FeatureConfig
-from .atr_regime import atr_series as _atr_series
+from .atr_regime import mean_true_range_series as _atr_series
 from .displacement import DISP_BODY_WICK_MIN
 from .regime import ATR_CONTRACTING
 
@@ -164,7 +164,7 @@ class PreparedFrame:
                 wilder[j] = float(np.mean(tr[:j + 1])) \
                     if j >= 0 else np.nan
         self._atr = wilder
-        series = _atr_series(frame)
+        series = _atr_series(frame)  # legacy mean-TR baseline, held
         self._atr_base = (series.to_numpy(dtype=float)
                           if len(series) == self.n
                           else np.full(self.n, np.nan))

@@ -1,0 +1,169 @@
+"""One ATR for the whole repo: Wilder's ATR(14), the ``ta`` definition.
+
+RULE: in this repo, "ATR" means Wilder's ATR with period 14 — the
+textbook definition (first value = mean of the first 14 true ranges,
+then ``out[i] = (out[i-1]*(n-1) + tr[i])/n``).  It matches the ``ta``
+library's ``AverageTrueRange`` to float noise (max abs diff ~6e-14 on
+the full M15 export; see ``gs-atr-unify-verify/prove/parity_ta.py``).
+
+There used to be a second ruler — a simple 14-bar mean true range
+(``playbooks/qm_m5._atr``, ``playbooks/common.atr``) — which measured
+up to 31% higher than Wilder on the same bars (24.132 vs 18.390 at
+the 2026-12-10 16:30 check bar).  "0.25 ATR stop" and "1.00x ATR
+floor" in different units is a bug factory; the simple-mean is gone
+from every stop-sizing and engine consumer (see
+``gs-atr-unify-verify/LANE_RECORD.md``: the switch was measured
+first — stop sizing + engine gates move by at most 0.028 expectancy,
+inside the pre-declared 0.05 tolerance — while the full switch
+breached it through the H4 level-classification tolerance only).
+Do not add another ATR definition: route through here.
+
+Two uses still run on the OLD simple-mean scale, deliberately, on
+the renamed legacy helpers below (``mean_true_range_*`` — never
+called "ATR"): (1) the volatility-regime baseline
+(``live/atr_regime``) and (2) the H4 level-classification tolerance
+in the levels_qm replay.  Both are unmeasured under Wilder and are
+held pending their own re-calibration — see the record.  The legacy
+helpers exist so those two uses are explicit, not accidental.
+
+Seeding note: the EWM-seeded variant (``out[0] = tr[0]``, as in the
+old ``live/levels.atr`` and ``live/multitf.atr14``) converges to this
+one — the difference is < 3e-3 after bar 100 and < 2e-6 after bar
+200 — but it is NOT identical in the first ~100 bars, so this module
+uses the textbook seeding everywhere for one exact ruler.
+
+Deliberate exception (do not "fix"): ``live/urgency._atr_series``
+keeps a simple moving average on purpose — the velocity ratio
+compares current speed to its own mean, and Wilder would change
+the ratio's meaning.  See its docstring.
+
+``atr_at`` is a convenience for one-off reads (tests, scripts).  It
+costs O(i) per call; code that reads ATR bar after bar must hold a
+:class:`FrameAtr` and call ``.at()`` — O(1) amortized, correct after
+any jump or frame swap.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+ATR_N = 14
+
+
+def true_range(high, low, close) -> np.ndarray:
+    """True range series: max(high-low, |high-prev_close|,
+    |low-prev_close|).  First bar uses its own close as prev_close."""
+    h = np.asarray(high, dtype=float)
+    l = np.asarray(low, dtype=float)
+    c = np.asarray(close, dtype=float)
+    prev = np.empty_like(c)
+    prev[0] = c[0]
+    prev[1:] = c[:-1]
+    return np.maximum(h - l, np.maximum(np.abs(h - prev), np.abs(l - prev)))
+
+
+def _wilder_from_tr(tr: np.ndarray, n: int = ATR_N) -> np.ndarray:
+    """Textbook Wilder smoothing of a true-range series.
+
+    ``out[n-1] = mean(tr[:n])``, then the Wilder recursion.  Bars
+    before ``n-1`` are 0.0 (unmeasured — the repo's convention for
+    "not enough bars", same as the old scalar helpers returned).
+    C-speed via a prepended EWM: the seed element is held fixed as
+    the first EWM value, so the recursion is exactly Wilder's.
+    """
+    out = np.zeros(len(tr), dtype=float)
+    if len(tr) < n:
+        return out
+    seed = float(tr[:n].mean())
+    s = pd.Series(np.concatenate([[seed], tr[n:]]))
+    vals = s.ewm(alpha=1.0 / n, adjust=False).mean().to_numpy(dtype=float)
+    out[n - 1:] = vals
+    return out
+
+
+def atr_series(high, low, close, n: int = ATR_N) -> np.ndarray:
+    """Wilder ATR(n) series over the frame.  Matches ``ta`` exactly."""
+    return _wilder_from_tr(true_range(high, low, close), n)
+
+
+def atr_at(high, low, close, i: int, n: int = ATR_N) -> float:
+    """Wilder ATR(n) at closed bar ``i`` (0.0 when ``i < n - 1``).
+
+    Convenience only — O(i) per call.  Per-bar loops must use
+    :class:`FrameAtr` instead.
+    """
+    if i < n - 1:
+        return 0.0
+    return float(_wilder_from_tr(true_range(high, low, close)[: i + 1], n)[i])
+
+
+# ------------------------------------------------------------------
+# LEGACY scale (NOT ATR) — held uses only, see the module docstring.
+# ------------------------------------------------------------------
+
+def mean_true_range_series(high, low, close, n: int = ATR_N) -> np.ndarray:
+    """Simple ``n``-bar mean true range — the OLD ruler, NOT Wilder ATR.
+
+    Kept ONLY for the two held uses (volatility-regime baseline, H4
+    level-classification tolerance) pending their re-calibration
+    under Wilder.  Never use this for stop sizing, floors, or any
+    other place that says "ATR" — that is ``atr_series``.
+    """
+    tr = true_range(high, low, close)
+    out = np.zeros(len(tr), dtype=float)
+    if len(tr) < n:
+        return out
+    out[n - 1:] = pd.Series(tr).rolling(n).mean().to_numpy(dtype=float)[n - 1:]
+    return out
+
+
+def mean_true_range_at(high, low, close, i: int, n: int = ATR_N) -> float:
+    """Simple ``n``-bar mean true range at closed bar ``i`` (0.0 when
+    ``i < n - 1``).  Legacy scale — see :func:`mean_true_range_series`."""
+    if i < n - 1:
+        return 0.0
+    return float(mean_true_range_series(high, low, close, n)[i])
+
+
+class FrameAtr:
+    """Per-frame Wilder ATR series, computed once and indexed per bar.
+
+    Streaming engines hold one of these and call ``.at(h, l, c, t)``.
+    The series is (re)computed only when the frame changes — detected
+    by length + first/last values, O(1) to check — so a sequential
+    stream pays O(1) amortized per bar and a jump or frame swap stays
+    correct (the series is rebuilt from the new frame).
+    """
+
+    def __init__(self, n: int = ATR_N) -> None:
+        self.n = n
+        self._series: np.ndarray | None = None
+        self._key: tuple | None = None
+
+    def _fingerprint(self, high, low, close) -> tuple:
+        c = np.asarray(close, dtype=float)
+        h = np.asarray(high, dtype=float)
+        l = np.asarray(low, dtype=float)
+        return (len(c), float(c[0]), float(c[-1]),
+                float(h[-1]), float(l[0]))
+
+    def at(self, high, low, close, t: int, n: int | None = None) -> float:
+        """Wilder ATR at closed bar ``t`` (0.0 when ``t`` is too early)."""
+        nn = self.n if n is None else n
+        if t < nn - 1:
+            return 0.0
+        key = self._fingerprint(high, low, close)
+        if self._series is None or self._key != key or nn != self.n:
+            self._series = atr_series(high, low, close, nn)
+            self._key = key
+            self.n = nn
+        series = self._series
+        if t >= len(series):
+            return 0.0
+        return float(series[t])
+
+    def reset(self) -> None:
+        """Drop the cached series (e.g. the engine is being reused)."""
+        self._series = None
+        self._key = None

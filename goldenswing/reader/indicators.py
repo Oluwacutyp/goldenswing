@@ -20,9 +20,16 @@ def true_range(df: pd.DataFrame) -> pd.Series:
 
 
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    """Wilder ATR via causal EWM."""
-    tr = true_range(df)
-    return tr.ewm(alpha=1.0 / period, adjust=False, min_periods=1).mean()
+    """Wilder ATR, textbook seeding.
+
+    Canonical: ``goldenswing.live.atr.atr_series`` (matches ``ta``
+    exactly).  The old causal-EWM seed converged to it; the canonical
+    is kept so every consumer reads one ruler.
+    """
+    from ..live.atr import atr_series as _canonical_atr_series
+    return pd.Series(
+        _canonical_atr_series(df["high"], df["low"], df["close"], period),
+        index=df.index)
 
 
 def ema(values: np.ndarray, period: int) -> np.ndarray:

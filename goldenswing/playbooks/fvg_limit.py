@@ -92,15 +92,13 @@ LADDER_ADOPTED = False
 
 def _atr(high: np.ndarray, low: np.ndarray, close: np.ndarray,
          i: int) -> float:
-    """14-bar mean true range at closed bar i (needs i >= 14)."""
-    if i < ATR_N:
-        return 0.0
-    trs = [
-        max(high[k] - low[k], abs(high[k] - close[k - 1]),
-            abs(low[k] - close[k - 1]))
-        for k in range(i - ATR_N + 1, i + 1)
-    ]
-    return float(sum(trs) / ATR_N)
+    """Wilder ATR(14) at closed bar ``i`` (0.0 when ``i < 13``).
+
+    Canonical: ``goldenswing.live.atr.atr_at``.  Called only when a
+    signal fires (per event, not per bar), so the O(i) scalar is fine.
+    """
+    from ..live.atr import atr_at as _atr_canonical
+    return _atr_canonical(high, low, close, i, ATR_N)
 
 
 def _first_touch_events(high: np.ndarray, low: np.ndarray) -> list:

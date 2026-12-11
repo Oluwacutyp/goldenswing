@@ -47,21 +47,14 @@ class SupportLevel:
 
 
 def atr(df: pd.DataFrame, n: int = ATR_N) -> np.ndarray:
-    """Wilder ATR(n) over the frame's high/low/close."""
-    high = np.asarray(df["high"], dtype=float)
-    low = np.asarray(df["low"], dtype=float)
-    close = np.asarray(df["close"], dtype=float)
-    prev = np.roll(close, 1)
-    prev[0] = close[0]
-    tr = np.maximum(high - low,
-                    np.maximum(np.abs(high - prev),
-                               np.abs(low - prev)))
-    out = np.empty(len(tr), dtype=float)
-    out[0] = tr[0]
-    alpha = 1.0 / n
-    for i in range(1, len(tr)):
-        out[i] = alpha * tr[i] + (1.0 - alpha) * out[i - 1]
-    return out
+    """Wilder ATR(n) over the frame's high/low/close.
+
+    Canonical: ``goldenswing.live.atr.atr_series`` (textbook seeding).
+    The old EWM-seeded loop converged to it (< 3e-3 after bar 100);
+    the canonical is kept so every consumer reads one ruler.
+    """
+    from .atr import atr_series as _canonical_atr_series
+    return _canonical_atr_series(df["high"], df["low"], df["close"], n)
 
 
 def detect_h4_supports(h4_df: pd.DataFrame,

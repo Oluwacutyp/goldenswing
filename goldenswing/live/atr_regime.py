@@ -76,8 +76,16 @@ TIME_STOP_MIN_H1 = 3
 EARLY_BREAKEVEN_R = 0.5
 
 
-def atr_series(frame) -> pd.Series:
-    """Per-bar ATR14 series (true range, 14-bar mean)."""
+def mean_true_range_series(frame) -> pd.Series:
+    """Per-bar mean-true-range series (LEGACY scale, NOT ATR).
+
+    The volatility-regime baseline runs on this scale deliberately:
+    the baseline is a slow median of the series, and switching its
+    ruler under the ratio is unmeasured (see
+    ``gs-atr-unify-verify/LANE_RECORD.md``).  Do not use it for stop
+    sizing or anything that says "ATR" — that is
+    ``goldenswing.live.atr``.  Re-calibrate under Wilder as follow-up.
+    """
     if frame is None or len(frame) < 2:
         return pd.Series(dtype=float)
     h = frame["high"].to_numpy(dtype=float)
@@ -92,7 +100,7 @@ def atr_series(frame) -> pd.Series:
 
 def baseline_atr(h4_frame) -> float:
     """Rolling median H4 ATR14 over the last 100 H4 bars."""
-    s = atr_series(h4_frame).dropna()
+    s = mean_true_range_series(h4_frame).dropna()
     if len(s) == 0:
         return 0.0
     return float(s.tail(BASELINE_BARS).median())

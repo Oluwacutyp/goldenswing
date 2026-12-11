@@ -2,7 +2,9 @@
 
 Failing-first lane record.  The audit is the spec:
 
-- inversion (§5, PF 1.11, H2 +1.6R, 1282 trades, decaying): thin FIRST
+- inversion (§5, PF 1.14, H2 +12.4R, 1282 trades, decaying — re-measured
+  under the Wilder ATR unification, gs-atr-unify; was PF 1.11, H2 +1.6R
+  under the old simple-mean ATR): thin FIRST
   — gate on HTF context (D1/H4 bias agreement + fresh-zone confluence,
   Paul §7) in a new experiment on the same window and require the H2
   half to clear PF 1.10 on its own before any exit change.  If no gate
@@ -44,8 +46,16 @@ Window: the recorded validation window, OANDA XAUUSD H1
 split by signal bar at mid, exactly as
 ``scripts/validate_new_playbooks.py``.  Recorded controls
 (reproduced by the probe in prove/inversion-turtle/):
-  inversion:   1282 trades, +97.1R, PF 1.11, halves +95.5/+1.6
+
+  inversion:   1282 trades, +118.3R, PF 1.14, halves +105.9/+12.4
   turtle_soup:   78 trades,  +2.1R, PF 1.07, halves -0.0/+2.1
+
+The inversion control was re-measured under the Wilder ATR
+unification (gs-atr-unify): it read 1282 trades, +97.1R, PF 1.11,
+halves +95.5/+1.6 under the old simple-mean ATR.  Same 1282
+candidates — the stop buffer (0.25x ATR) is now Wilder, so the
+exits move.  The turtle_soup control is unchanged (it does not
+size in ATR the same way — its recorded numbers still hold).
 """
 from __future__ import annotations
 
@@ -79,8 +89,8 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
     / "OANDA_XAU_USD_H1_20241001_20261012.csv"
 
 RECORDED = {
-    "inversion": {"trades": 1282, "total_r": 97.1, "pf": 1.11,
-                  "h1": 95.5, "h2": 1.6},
+    "inversion": {"trades": 1282, "total_r": 118.3, "pf": 1.14,
+                  "h1": 105.9, "h2": 12.4},
     "turtle_soup": {"trades": 78, "total_r": 2.1, "pf": 1.07,
                     "h1": -0.0, "h2": 2.1},
 }

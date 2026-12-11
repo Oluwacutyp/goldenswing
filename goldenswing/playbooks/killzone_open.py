@@ -88,8 +88,8 @@ from ..live.shared_mechanisms import (
     R_FLOOR, LadderDeclaration, declare_ladder)
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .common import (MAX_HOLD_BARS, STOP_BUFFER_ATR, TARGET_R, atr,
-                     confirmed_swings, simulate_exit)
+from .common import (MAX_HOLD_BARS, STOP_BUFFER_ATR, TARGET_R, confirmed_swings, simulate_exit)
+from ..live.atr import FrameAtr
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -310,6 +310,7 @@ class _Engine:
     """Streaming killzone-open detector: session blocks + armed setups."""
 
     def __init__(self) -> None:
+        self._frame_atr = FrameAtr()  # one Wilder ATR series per frame
         self.block_session: str | None = None
         self.block_high: float = float("-inf")
         self.block_low: float = float("inf")
@@ -339,7 +340,7 @@ class _Engine:
         else:
             self.block_high = max(self.block_high, float(h[t]))
             self.block_low = min(self.block_low, float(l[t]))
-        a = atr(h, l, c, t)
+        a = self._frame_atr.at(h, l, c, t)
         if a <= 0 or self.armed is None:
             return out
         if sess != self.armed["session"]:
