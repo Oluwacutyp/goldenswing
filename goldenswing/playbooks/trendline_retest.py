@@ -3,19 +3,51 @@
 Claim #31 (Element Of Trading Vol V, user-mined PDFs): break of a
 respected trendline -> price spends 2 bars away -> first return touch
 within 12 bars -> enter in the breakout direction, structural stop
-beyond the retest extreme, Phase-2 exits.  +15.40%, PF 1.43, 61 trades,
+beyond the retest extreme.  +15.40%, PF 1.43, 61 trades,
 -0.01 daily-R correlation with the anchor book (experiments/
 TRENDLINE_CLAIMS.md).
 
-Iron rule: the retest scanner and Phase-2 exits are kept exactly as
-tested.  The JeaFx zone-retest kill was deliberately NOT inherited —
-zones and trendlines are different mechanics.  Paper-live in the paper
-loop (live_signal parity-proven); MT5-live only after OOS promotes it
+Iron rule: the retest scanner is kept exactly as tested.  The JeaFx
+zone-retest kill was deliberately NOT inherited — zones and trendlines
+are different mechanics.  Paper-live in the paper loop (live_signal
+parity-proven); MT5-live only after OOS promotes it
 (see CONFLUENCE.md).
+
+ROSTER audit §3 / Group C lane — three changes, all around the
+scanner, never inside it:
+  (a) the trendline read is promoted to the shared verdict:
+      ``trendline_verdict()`` exposes the HL trendline as a
+      first-class structure read (active lines, nearest line, retest
+      signals) built on the SAME private builder; this playbook
+      consumes it, and the private builder stays until the shared
+      read proves identical on the same 61-trade window;
+  (b) exits are the shared S1 Nina ladder (opt-in via
+      ``simulate_signal_v2``, ``ExitConfig(nina_ladder=True)``) in
+      place of v2's partial+trail — TP1 first pool, TP2 next
+      structure, TP3 runner, 1.50R floor on the actual fill (the
+      hot-scalp conservative fallback, NOT a Nina number);
+  (c) the soft regime is gated: no trade when the current bar matches
+      the soft-H1 profile (flat daily bias — see ``SOFT_H1_PROFILE``).
+      Conservative fallback, named as such: the record settles only
+      that H1 was soft (+1.2% vs H2 +14.0%), not why.  OOS must
+      separate regime from window before the gate is trusted.
+The score stays the documented placeholder 60.0, UNCALIBRATED —
+OOS promotion must calibrate it; this lane invents no calibration.
+
+Re-validation on the recorded window (GC=F H1, 11,426 bars,
+2024-10-11 → 2026-10-09): control (v2 partial+trail) 61 trades, PF
+1.43, +15.40% — ladder 57 trades, PF 1.41, +13.68% (H1 PF 1.24 /
++2.38% vs control PF 1.11 / +1.21%; H2 PF 1.50 / +11.03% vs PF 1.62 /
++14.03%) — ladder+gate 56 trades, PF 1.37, +12.30%.  The gate fires
+exactly once on the window (an H1 winner, +1.05R under the control),
+so it cannot be validated as a regime separator on this data.  The
+shared read (``trendline_verdict``) reproduces the private builder's
+67 signals exactly on this window.  See the lane record
+(gs-roster-verify/prove/trendline-sweep/RECORD.md).
 """
 from __future__ import annotations
 
-from ..backtest.harness import simulate_signal_v2
+from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..experiments.trendline_claims import (
     RETEST_REARM_BARS,
@@ -42,6 +74,99 @@ SLEEVE_BASE_SCORE = 60.0
 #: predicate the scanner used, so no legitimate candidate can fail.
 MIN_STOP_ATR, MAX_STOP_ATR = 0.25, 3.5
 
+#: The soft-H1 profile (ROSTER audit §3c) — CONSERVATIVE FALLBACK,
+#: named as such.  The record settles only that the first half of the
+#: recorded window was soft (+1.21%, PF 1.11, 22 trades) against a
+#: strong second half (+14.03%, PF 1.62, 39 trades), not WHY it was
+#: soft.  The one trade-time regime field that differs between the
+#: halves on that window is the daily bias: 3% of H1 bars sit on a
+#: flat daily bias (``daily_bias == 0`` — no daily trend behind the
+#: retest) against 0% of H2 bars; trend mix, vol regime and daily-bias
+#: direction are otherwise indistinguishable between the halves.
+#: So the gate blocks exactly that: a retest with no daily trend
+#: behind it.  It is a fallback, not a measured regime — OOS must
+#: separate regime from window before this gate is trusted as a
+#: regime read.  (Measured on the recorded GC=F window, 11,426 bars.)
+SOFT_H1_PROFILE = "flat daily bias (daily_bias == 0)"
+
+
+def _default_gates() -> GoldenSwingDetector:
+    """The gates-only detector: identical non-score gates to the
+    experiment (daily veto hard, room-to-pool, stop-distance band)."""
+    return GoldenSwingDetector(DetectorConfig(
+        require_sweep_confirmation=True, daily_veto=True))
+
+
+def soft_regime_gate(state) -> tuple[bool, str]:
+    """Does the bar at ``state`` match the soft-H1 profile?
+
+    Returns ``(True, reason)`` when the trade must NOT be taken,
+    ``(False, "")`` otherwise.  Conservative fallback — see
+    ``SOFT_H1_PROFILE``: a flat daily bias is the only trade-time
+    regime field that separates the soft first half from the strong
+    second half on the recorded window.
+    """
+    if getattr(state, "daily_bias", 0) == 0:
+        return True, (
+            f"soft regime ({SOFT_H1_PROFILE}) — no daily trend "
+            f"behind the retest")
+    return False, ""
+
+
+def trendline_verdict(df, states, cfg: FeatureConfig | None = None,
+                      det: GoldenSwingDetector | None = None) -> dict:
+    """The HL trendline read as a shared, first-class verdict object.
+
+    Built on the SAME private machinery the playbook always used —
+    the shadow-anchored streaming builder (``features/trendlines``)
+    plus the batch retest scanner (``experiments/trendline_claims``)
+    — exposed in verdict shape so the verdict and other playbooks can
+    consume the trendline read instead of each owning a private copy.
+    The private builder stays the engine until this read proves
+    identical to it on the same 61-trade window (the equivalence is
+    pinned by ``tests/test_gs_roster_trendline_sweep.py``).
+
+    Returns ``{"asof", "active_lines", "nearest_line",
+    "retest_signals", "n_signals", "n_lines", "source"}`` where each
+    active line carries direction, slope, anchors, touches, its price
+    at ``asof`` and its signed distance in ATR (positive = price above
+    the line).  ``nearest_line`` is the active line closest to price.
+    Wiring this into ``live/hierarchy.py``'s verdict assembly is a
+    coordinator follow-up (that file is outside this lane's ownership);
+    this function is the importable shared read it wires in.
+    """
+    cfg = cfg or FeatureConfig()
+    det = det or _default_gates()
+    line_states = build_lines(df, states, cfg, "shadow")
+    signals = scan_retests(df, states, line_states, det)
+    asof = len(df) - 1
+    atr = states[asof].atr if asof >= 0 else None
+    close = states[asof].close if asof >= 0 else None
+    lines = []
+    for tl in (line_states[asof].active if asof >= 0 else ()):
+        price_at = tl.anchor1_price + tl.slope * (asof - tl.anchor1_index)
+        dist_atr = None
+        if atr and atr > 0 and close is not None:
+            dist_atr = (close - price_at) / atr
+        lines.append({
+            "direction": tl.direction, "slope": tl.slope,
+            "anchor1_index": tl.anchor1_index,
+            "anchor1_price": tl.anchor1_price,
+            "anchor2_index": tl.anchor2_index,
+            "anchor2_price": tl.anchor2_price,
+            "touches": tl.touches, "price_at_asof": price_at,
+            "distance_atr": dist_atr})
+    nearest = None
+    if lines:
+        with_dist = [ln for ln in lines if ln["distance_atr"] is not None]
+        if with_dist:
+            nearest = min(with_dist,
+                          key=lambda ln: abs(ln["distance_atr"]))
+    return {"asof": asof, "active_lines": lines,
+            "nearest_line": nearest, "retest_signals": signals,
+            "n_signals": len(signals), "n_lines": len(lines),
+            "source": "shadow"}
+
 VALIDATED_INSTRUMENTS = ("GC=F", "XAUUSD")
 
 
@@ -61,11 +186,13 @@ class TrendlineRetestPlaybook(Playbook):
     context_description = (
         "Break of a respected trendline (≥1 touch) → price spends 2 bars "
         "away → first return touch within 12 bars (wick reaches the line, "
-        "close holds the breakout side) → structural stop, Phase-2 exits "
-        "(experiments/TRENDLINE_CLAIMS.md). Detector non-score gates apply "
-        "(hard daily veto, room-to-pool, stop band). Validated on XAUUSD "
-        "H1; H1 soft (+1.2%) vs H2 strong (+14.0%) — regime sensitivity "
-        "noted, not a gate."
+        "close holds the breakout side) → structural stop, Nina ladder "
+        "(TP1 first pool, TP2 next structure, TP3 runner; 1.50R floor on "
+        "the fill) (experiments/TRENDLINE_CLAIMS.md). Detector non-score "
+        "gates apply (hard daily veto, room-to-pool, stop band) plus the "
+        "soft-regime gate (no trade on a flat daily bias — conservative "
+        "fallback, see SOFT_H1_PROFILE). Validated on XAUUSD H1; H1 soft "
+        "(+1.2%) vs H2 strong (+14.0%)."
     )
     #: Session-agnostic: 61 trades are too thin for session verdicts and no
     #: cell was decisively bad.
@@ -78,8 +205,7 @@ class TrendlineRetestPlaybook(Playbook):
     def __init__(self) -> None:
         # The gates-only detector: identical non-score gates to the
         # experiment (daily veto hard, room-to-pool, stop-distance band).
-        self._gates = GoldenSwingDetector(DetectorConfig(
-            require_sweep_confirmation=True, daily_veto=True))
+        self._gates = _default_gates()
         self._cfg = FeatureConfig()
         # Live incremental state: the streaming line builder plus the
         # break->retest pending machine from scan_retests.
@@ -163,9 +289,14 @@ class TrendlineRetestPlaybook(Playbook):
                     b["away"] = 0  # hovering: re-arm clock resets
                 continue
             if retest:
-                if collect and _passes_gates(self._gates, s, d, extreme):
+                blocked, _why = soft_regime_gate(s)
+                if collect and not blocked and _passes_gates(
+                        self._gates, s, d, extreme):
                     out.append(_make_signal(s, d, extreme,
                                             "trendline_retest"))
+                # One trade per break, gated or not — a retest in a
+                # soft regime is a spent setup, not a deferred one
+                # (same rule the batch scanner applies to its gates).
                 b["traded"] = True  # one trade per break, gated or not
         return out
 
@@ -203,11 +334,20 @@ class TrendlineRetestPlaybook(Playbook):
         self._pending = [dict(b) for b in state.get("pending", [])]
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
-        line_states = build_lines(ctx.df, ctx.states, self._cfg, "shadow")
-        signals = scan_retests(ctx.df, ctx.states, line_states, self._gates)
+        # The shared verdict read (HL trendline as a first-class
+        # structure read) — same private builder underneath, consumed
+        # here instead of called directly.
+        verdict = trendline_verdict(ctx.df, ctx.states, self._cfg,
+                                    self._gates)
         out: list[Candidate] = []
-        for sig in signals:
-            oc = simulate_signal_v2(ctx.df, sig)
+        for sig in verdict["retest_signals"]:
+            # Soft-regime gate (conservative fallback): a retest with
+            # no daily trend behind it does not trade.
+            blocked, _why = soft_regime_gate(ctx.states[sig.index])
+            if blocked:
+                continue
+            oc = simulate_signal_v2(ctx.df, sig,
+                                    ExitConfig(nina_ladder=True))
             if oc is None:
                 continue
             side = "long" if sig.direction == 1 else "short"
@@ -216,8 +356,8 @@ class TrendlineRetestPlaybook(Playbook):
                 f"of a respected trendline, structural stop "
                 f"{sig.invalidation:.1f} "
                 f"({abs(sig.entry_ref - sig.invalidation) / sig.atr:.2f} "
-                f"ATR), Phase-2 exits (partial at first pool, trail "
-                f"after +1.5R)"
+                f"ATR), Nina ladder (TP1 first pool, TP2 next structure, "
+                f"TP3 runner; 1.50R floor on the fill)"
             )
             out.append(Candidate(
                 playbook=self.name, outcome=oc,
@@ -228,9 +368,10 @@ class TrendlineRetestPlaybook(Playbook):
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
         # Re-verification of the validated context: the scanner's
-        # non-score gates (hard daily veto, stop-distance band).  The
-        # predicates are identical to _passes_gates, so no legitimate
-        # candidate can fail — a failure is a scanner regression.
+        # non-score gates (hard daily veto, stop-distance band) plus
+        # the soft-regime gate.  The predicates are identical to
+        # _passes_gates / soft_regime_gate, so no legitimate candidate
+        # can fail — a failure is a scanner regression.
         if ctx.instrument not in VALIDATED_INSTRUMENTS:
             return False, (
                 f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
@@ -242,6 +383,9 @@ class TrendlineRetestPlaybook(Playbook):
             return False, (
                 f"against completed daily bias ({s.daily_bias:+d}) — the "
                 f"hard veto was bypassed")
+        blocked, why = soft_regime_gate(s)
+        if blocked:
+            return False, f"soft regime gate: {why}"
         atr = signal.atr
         if atr and atr > 0:
             stop_atr = abs(signal.entry_ref - signal.invalidation) / atr

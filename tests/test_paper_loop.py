@@ -16,7 +16,11 @@ from goldenswing.features.trendlines import _Builder
 from goldenswing.feed import ReplayFeed
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.fvg_midline import FVGMidlinePlaybook
-from goldenswing.playbooks.trendline_retest import TrendlineRetestPlaybook
+from goldenswing.playbooks.trendline_retest import (
+    TrendlineRetestPlaybook,
+    soft_regime_gate,
+    trendline_verdict,
+)
 from goldenswing.reader.reader import MarketReader
 
 
@@ -70,8 +74,22 @@ def test_trendline_live_signal_matches_backtest(ctx_of):
     ctx, states = ctx_of
     df = ctx.df
     n = len(df)
-    batch = sorted((_sig_key(c.outcome.signal) for c in
-                    TrendlineRetestPlaybook().candidates(ctx)))
+    # Signal-level parity: live_signal must reproduce the batch SCANNER's
+    # signals.  The batch reference is the raw scanner
+    # (``trendline_verdict``) minus the soft-regime gate — the gate is a
+    # signal-level property applied in both paths.  The Nina ladder's
+    # fill-R floor is NOT a signal property: it is an order-time refusal
+    # (the actual fill collapses R below the 1.50R floor), so
+    # ``candidates()`` — which runs the exit simulation — drops
+    # floor-refused signals that ``live_signal`` still emits.  Comparing
+    # live against ``candidates()`` conflates the signal stage with the
+    # exit stage.  The floor refusal itself is pinned in
+    # tests/test_gs_roster_trendline_sweep.py
+    # (``test_floor_refusal_is_order_time_not_signal``).
+    verdict = trendline_verdict(ctx.df, ctx.states)
+    batch = sorted((
+        _sig_key(s) for s in verdict["retest_signals"]
+        if not soft_regime_gate(ctx.states[s.index])[0]))
     assert len(batch) > 5, "test window needs real signal density"
     pb = TrendlineRetestPlaybook()
     live = []

@@ -40,11 +40,22 @@ PF 0.67, negative in BOTH halves (-56.3 / -78.0).  That is the
 historical MAP, kept as measured: standalone on H1 under the shared
 fixed-exit discipline, OB retracements got run through more often
 than they held — the block alone was not the edge in that frame.
-STATUS: LIVE on the demo (owner directive 2026-10-22).  The map
-reading does not gate execution; forward live-demo performance is
-the verdict.  The practitioner's frame — OB as a POI inside an HTF
-narrative, not a standalone signal — is exactly what the live
-machinery around it (hierarchy, zones, confluence) supplies.
+STATUS: SHADOW (ROSTER S2 Wave-2, audit §11).  Promoted to live demo
+by owner directive 2026-10-22; demoted to shadow on the re-scope
+experiment below.  The chain-gated re-scope (same window, same
+exit) found no variant clearing PF 1.10 on both halves: zone-only
+(OB zone at a session pool / fresh HTF zone, 0.5 ATR POI band)
+385 trades PF 0.70; zone + sweep (3 bars before displacement)
+235 trades PF 0.72; full chain (zone + sweep + FVG formed at/after
+displacement, not filled before the retracement — the narrative
+chain equivalent, displacement + CHoCH/BOS holding by
+construction) 128 trades PF 0.88, H1 +2.1R PF 1.04 / H2 -12.8R
+PF 0.68.  The chain improves PF monotonically but does not clear
+the bar, so per audit §11 the narrative playbook owns OB entries
+now (it already requires the complete chain).  Demoted means scored
+and logged, never in live P&L (Playbook.live = False).  The detector
+is unchanged — the setup still evaluates; only live-book membership
+changed.
 """
 from __future__ import annotations
 
@@ -62,6 +73,11 @@ VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve is validated by R totals, not by scoring (fvg_limit rule).
 SLEEVE_BASE_SCORE = 60.0
+#: SHADOW marker (ROSTER S2 Wave-2, audit §11): the playbook is
+#: demoted — scored and logged, never in live P&L.  The detector is
+#: unchanged; only live-book membership changed.  The narrative
+#: playbook owns OB entries now (complete chain required).
+SHADOW = True
 #: Fractal swing confirmation radius (bars each side).
 SWING_N = 3
 #: Displacement bar: body >= this x ATR14.
@@ -191,9 +207,11 @@ class OrderBlockPlaybook(Playbook):
         "Displacement close-through a swing level; enter on the first "
         "retracement into the last opposing candle (the order block)"
     )
-    live = True  # measured PF 0.67 standalone (the map, in the
-    # docstring); promoted to live demo by owner directive 2026-10-22
-    # for forward testing — the demo decides.
+    #: SHADOW (ROSTER S2 Wave-2, audit §11): the chain-gated OB did
+    #: not clear PF 1.10 on both halves — scored and logged, never in
+    #: live P&L (base.Playbook.live).  The narrative playbook owns
+    #: OB entries now.
+    live = False
     live_threshold = 0.0  # every OB retracement is graded
     context_description = (
         "XAUUSD H1, any session. Entry at the OB near edge; stop beyond "

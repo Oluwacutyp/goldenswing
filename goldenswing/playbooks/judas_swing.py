@@ -52,12 +52,47 @@ different levels, different clocks.
 Exits: shared discipline (common.py) — stop = invalidation +/- 0.25
 ATR, target 1.5R, invalidation exit at close, 48-bar max hold.
 
+ROSTER Wave-1 Group A (audit §7): the fixed 1.5R target is A/B'd
+against the Nina ladder (TP1 first opposing pool/structure >= the
+1.50R floor, TP2 next structure, TP3 open runner, 50/25/25 — the S1
+shared mechanism in ``killzone_open.py``, itself on
+``live.shared_mechanisms.declare_ladder``; no second ladder system).
+The 1.50R floor is the conservative fallback from hot scalp, NOT a
+Paul/Nina number — no record settles one.  The ladder is declared
+at the entry bar from swings confirmed by then; the sweep ->
+trigger -> displacement -> holding-retest chain and the frozen
+levels (entry / stop / invalidation / 1.5R target / ATR) are
+byte-identical — the holding filter is load-bearing (PF 1.93 vs
+0.99 without it).  The absorption read (Paul §7: volume +
+displacement against the swept Asia level on the retest bar) rides
+the setup as scored evidence only — never a gate.  See
+``tests/test_gs_roster_killzone_judas.py`` for the A/B and the
+adoption rule.
+
 VALIDATION (scripts/validate_new_playbooks.py, OANDA XAUUSD H1
 2024-10 -> 2026-10, 11987 bars): 98 trades, 65% win, total R +46.2,
 PF 1.93, avg +0.47R, maxDD -6.5R, positive in BOTH halves (+20.6 /
 +25.6).  PASSES the iron rule cleanly — the holding-retest filter
 is load-bearing: without it (any touch enters) the same structure
 is breakeven (PF 0.99).  Executes.
+
+ROSTER Wave-1 Group A A/B (tests/test_gs_roster_killzone_judas.py,
+same window, halves split at bar 5993): fixed-1.5R control 98
+trades +46.2R PF 1.93 (H1 +20.6 / H2 +25.6); Nina ladder 95 trades
++50.5R PF 1.71 (H1 +27.8 / H2 +22.8 PF 1.65).  Full-window R is
++4.3R better but PF is worse, and OOS (H2) REGRESSES on both total
+R (-2.8R) and PF (-0.49) — so the pre-registered adoption rule
+(OOS must improve on R AND PF) REJECTS the ladder.
+DEFAULT_EXIT_MODE stays "control": the fixed 1.5R exit stands; the
+ladder arm remains available (exit_mode="ladder") for a future
+re-test.  TP1 sits at median 2.65R (p75 3.64R, 36% >= 3R, 0% at
+the 1.50R floor) — the 1-2-bar burst (median hold 1 bar, 85% of
+MFE reached by bar 1) evaporates before the distant pool pays.
+Holding horizon (control arm): median hold 1 bar, p90 4, max 25;
+99% of MFE reached by bar 12; 48-bar max hold KEPT (a shorter
+hold is a follow-up A/B, not this lane's change).  Absorption on
+the window: 75 absorbed / 18 partial / 2 none (scored evidence
+only; calibration out of scope).
 """
 from __future__ import annotations
 
@@ -69,6 +104,9 @@ from ..backtest.harness import Outcome
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
 from .common import (STOP_BUFFER_ATR, TARGET_R, atr, simulate_exit)
+from .killzone_open import (
+    LadderDeclaration, absorption_read, declare_nina_ladder,
+    simulate_ladder_exit, structural_levels_ahead)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -85,6 +123,14 @@ CONFIRM_BARS = 10
 #: Armed window after the confirmation bar (bars): price must
 #: retest the swept Asia level within this, or the setup expires.
 ARMED_BARS = 12
+#: Default exit arm for candidates(): "control" (fixed 1.5R, the
+#: validated exit) or "ladder" (Nina ladder).  Set by the Wave-1
+#: Group A A/B in tests/test_gs_roster_killzone_judas.py — the
+#: ladder is adopted only on OOS improvement (see the test's
+#: pre-registered rule); until then the control stays the default.
+#: Independent of killzone_open's default: each playbook's A/B
+#: decides its own arm.
+DEFAULT_EXIT_MODE = "control"
 
 
 @dataclass
@@ -134,7 +180,7 @@ class _Engine:
         self.frozen_asia: tuple[float, float] | None = None
 
     def process(self, o, h, l, c, t: int, collect: bool,
-                ts=None) -> list[dict]:
+                ts=None, v=None) -> list[dict]:
         out: list[dict] = []
         if ts is None:
             return out
@@ -212,7 +258,7 @@ class _Engine:
                     continue
                 del self.pending[key]
                 if collect:
-                    out.append(self._setup(rec, t))
+                    out.append(self._setup(rec, t, o, h, l, c, v))
         # --- new sweep on bar t: London session only, of the frozen
         # Asia edge (evaluated from the NEXT bar on).
         if sess == "london" and self.frozen_asia is not None:
@@ -254,7 +300,26 @@ class _Engine:
         rec.expiry_bar = t + ARMED_BARS
 
     @staticmethod
-    def _setup(rec: SweepRecord, t: int) -> dict:
+    def _setup(rec: SweepRecord, t: int, o, h, l, c,
+               v=None) -> dict:
+        # Nina ladder, declared at the ENTRY bar from swings
+        # confirmed by then (first opposing pool/structure >= the
+        # 1.50R floor, next structure, open runner).  The frozen
+        # levels (entry / stop / invalidation / 1.5R target / ATR)
+        # and the whole sweep -> trigger -> displacement ->
+        # holding-retest chain are untouched by the declaration.
+        levels = structural_levels_ahead(h, l, float(rec.entry),
+                                         rec.direction, t - 3)
+        ladder = declare_nina_ladder(entry=float(rec.entry),
+                                     stop=float(rec.stop),
+                                     direction=rec.direction,
+                                     levels_ahead=levels)
+        # Absorption read at the swept Asia level (Paul §7): volume
+        # + displacement against the level on the retest bar —
+        # scored evidence only, never a gate.
+        absorption = absorption_read(o, h, l, c, v, t,
+                                     float(rec.sweep_level),
+                                     rec.direction, float(rec.atr))
         return {
             "direction": rec.direction, "entry": float(rec.entry),
             "stop": float(rec.stop),
@@ -267,6 +332,8 @@ class _Engine:
             "trigger_idx": rec.trigger_idx,
             "confirm_idx": rec.confirm_idx,
             "retest_idx": t, "atr": float(rec.atr),
+            "ladder": ladder.journal(),
+            "absorption": absorption,
         }
 
     def to_dict(self) -> dict:
@@ -291,15 +358,22 @@ class _Engine:
         return eng
 
 
-def _to_signal(setup: dict, timestamp) -> GoldenSignal:
+def _to_signal(setup: dict, timestamp, exit_mode: str = "control"
+               ) -> GoldenSignal:
     d = setup["direction"]
+    if exit_mode == "ladder" and setup.get("ladder"):
+        lad = setup["ladder"]
+        targets = [t for t in (lad.get("tp1"), lad.get("tp2"))
+                   if t is not None]
+    else:
+        targets = [setup["target"]]
     sig = GoldenSignal(
         index=setup["retest_idx"], timestamp=timestamp, direction=d,
         score=SLEEVE_BASE_SCORE, kind="judas_swing",
         factors=["judas_swing"],
         entry_zone=(setup["entry"], setup["entry"]),
         entry_ref=setup["entry"], invalidation=setup["invalidation"],
-        targets=[setup["target"]], atr=setup["atr"])
+        targets=targets, atr=setup["atr"])
     sig.live_context = dict(setup)
     return sig
 
@@ -311,6 +385,14 @@ def _arrays(df):
         df["low"].to_numpy(dtype=float),
         df["close"].to_numpy(dtype=float),
     )
+
+
+def _volumes(df):
+    """Volume column as a float array, or None when the frame has
+    none (the absorption read then reports "unavailable")."""
+    if df is None or "volume" not in df.columns:
+        return None
+    return df["volume"].to_numpy(dtype=float)
 
 
 class JudasSwingPlaybook(Playbook):
@@ -327,8 +409,9 @@ class JudasSwingPlaybook(Playbook):
         "XAUUSD H1, sweep in the London session only (retest may run "
         "into later sessions). Entry at the swept Asia level on a "
         "holding retest; stop beyond the sweep extreme +/- 0.25 ATR; "
-        "target 1.5R; invalidation is a close back beyond the sweep "
-        "extreme; 48-bar max hold."
+        "target 1.5R (control arm) or the Nina ladder TP1/TP2/open "
+        "runner (ladder arm — see DEFAULT_EXIT_MODE); invalidation is "
+        "a close back beyond the sweep extreme; 48-bar max hold."
     )
     # The gate's single-session field cannot express "sweep in
     # London, retest anywhere": "any" passes the gate, and
@@ -342,18 +425,41 @@ class JudasSwingPlaybook(Playbook):
         self._processed = -1
 
     # ------------------------------------------------------- batch path
-    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+    def candidates(self, ctx: EngineContext,
+                   exit_mode: str | None = None) -> list[Candidate]:
+        """Batch scan.  ``exit_mode`` selects the exit arm:
+        "control" (fixed 1.5R — the validated exit) or "ladder"
+        (Nina ladder, TP1/TP2/runner).  The default is
+        ``DEFAULT_EXIT_MODE``; the A/B in
+        tests/test_gs_roster_killzone_judas.py compares the arms on
+        the same window and the default follows its rule.  The entry
+        chain (sweep -> trigger -> displacement -> holding retest)
+        is identical in both arms — only the exit differs."""
+        mode = exit_mode or DEFAULT_EXIT_MODE
         o, h, l, c = _arrays(ctx.df)
+        v = _volumes(ctx.df)
         eng = _Engine()
         out: list[Candidate] = []
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True,
-                                     ts=ctx.df.index):
-                sig = _to_signal(setup, ctx.df.index[t])
-                sim = simulate_exit(
-                    setup["direction"], setup["entry"], setup["stop"],
-                    setup["invalidation"], setup["target"],
-                    o, h, l, c, t)
+                                     ts=ctx.df.index, v=v):
+                sig = _to_signal(setup, ctx.df.index[t],
+                                 exit_mode=mode)
+                if mode == "ladder":
+                    lad = LadderDeclaration(
+                        tp1=setup["ladder"].get("tp1"),
+                        tp2=setup["ladder"].get("tp2"),
+                        runner=setup["ladder"].get("runner"),
+                        legs=setup["ladder"].get("legs") or [])
+                    sim = simulate_ladder_exit(
+                        setup["direction"], setup["entry"],
+                        setup["stop"], setup["invalidation"], lad,
+                        o, h, l, c, t)
+                else:
+                    sim = simulate_exit(
+                        setup["direction"], setup["entry"],
+                        setup["stop"], setup["invalidation"],
+                        setup["target"], o, h, l, c, t)
                 if sim is None:
                     continue
                 r, exit_idx, reason = sim
@@ -362,6 +468,10 @@ class JudasSwingPlaybook(Playbook):
                     exit_reason=reason, r_net=r,
                     hold_bars=exit_idx - t)
                 side = "long" if setup["direction"] == 1 else "short"
+                lad = setup["ladder"]
+                ab = setup["absorption"]
+                vol_txt = ("n/a" if ab["volume_ratio"] is None else
+                           f"{ab['volume_ratio']:.2f}x median")
                 thesis = (
                     f"judas_swing {side} (retest bar {t}): swept Asia "
                     f"edge {setup['sweep_level']:.1f} at bar "
@@ -370,7 +480,17 @@ class JudasSwingPlaybook(Playbook):
                     f"{setup['sweep_session']} session), confirmed bar "
                     f"{setup['confirm_idx']}, holding retest entry "
                     f"{setup['entry']:.1f}, stop {setup['stop']:.1f}, "
-                    f"target {setup['target']:.1f} ({TARGET_R}R)")
+                    f"target {setup['target']:.1f} ({TARGET_R}R); "
+                    f"ladder TP1 {lad['tp1']:.1f} "
+                    f"({lad['legs'][0]['r_multiple']:.2f}R, "
+                    f"{lad['legs'][0]['source']}) / TP2 "
+                    f"{lad['tp2']:.1f} "
+                    f"({lad['legs'][1]['r_multiple']:.2f}R, "
+                    f"{lad['legs'][1]['source']}) / runner open; "
+                    f"absorption at the swept level: {ab['read']} "
+                    f"(vol {vol_txt}, "
+                    f"rejection {ab['rejection_atr']:.2f} ATR, "
+                    f"score {ab['score']}); exit arm: {mode}")
                 out.append(Candidate(
                     playbook=self.name, outcome=outcome,
                     base_score=SLEEVE_BASE_SCORE, thesis=thesis,
@@ -411,6 +531,7 @@ class JudasSwingPlaybook(Playbook):
         if df is None or t < 0:
             return []
         o, h, l, c = _arrays(df)
+        v = _volumes(df)
         if t >= len(o):
             return []
         if t <= self._processed:
@@ -418,8 +539,10 @@ class JudasSwingPlaybook(Playbook):
         out: list = []
         for t2 in range(self._processed + 1, t + 1):
             for setup in self._engine.process(
-                    o, h, l, c, t2, collect=(t2 == t), ts=df.index):
-                out.append(_to_signal(setup, df.index[t2]))
+                    o, h, l, c, t2, collect=(t2 == t), ts=df.index,
+                    v=v):
+                out.append(_to_signal(setup, df.index[t2],
+                                      exit_mode=DEFAULT_EXIT_MODE))
         self._processed = t
         return out
 

@@ -9,20 +9,33 @@ Iron rule: the entry AND the fixed-2R exit are kept exactly as tested.
 The opposing-OB exit variant diluted and is NOT ported.  Paper-live in
 the paper loop (live_signal parity-proven); MT5-live only after OOS
 promotes it (see CONFLUENCE.md).
+
+ROSTER Wave-1 (audit §2, prove/fvg/AB_RECORD.md): the fixed-2R exit
+above stays the live control until the NEW ladder A/B adopts the Nina
+ladder (``simulate_ladder_trade`` / ``LADDER_ADOPTED``) — TP1 first
+pool >= the 1.50R floor (conservative fallback from hot scalp, NOT a
+Nina number), TP2 next structure, TP3 open runner.  Fill-R is
+re-measured on the actual fill (``assess_fill_r``) and the trade is
+refused below the floor.  The base score is UNCALIBRATED
+(``SCORE_CALIBRATED = False``) and must not rank against the anchor's
+measured 60 until an OOS calibration exists.
 """
 from __future__ import annotations
 
 import numpy as np
 
+from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..experiments.choch_fvg import (
     CHOCH_FRESH_BARS,
+    COST_PER_OZ,
     FIXED_TP_R,
     FVG_PAIR_BACK_BARS,
     MAX_RISK_ATR,
     MIN_RISK_ATR,
     ORDER_EXPIRY_BARS,
     STOP_BUFFER_ATR,
+    TRADE_HORIZON,
     SleeveFill,
     SleeveSetup,
     _fill_price,
@@ -33,12 +46,228 @@ from ..experiments.choch_fvg import (
     simulate_trade,
 )
 from ..features.common import ohlcv_arrays
+from ..live.shared_mechanisms import R_FLOOR, assess_r_floor, ladder_progress
 from .base import Candidate, EngineContext, Playbook
+from .common import confirmed_swings
+from .fvg_limit import declare_floor_ladder
 
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve was validated without scoring.  OOS promotion must calibrate
 #: it (see CONFLUENCE.md); until then it only ranks sleeve-vs-sleeve.
 SLEEVE_BASE_SCORE = 60.0
+
+#: Score calibration state (roster §2d): False — the 60.0 above is an
+#: UNCALIBRATED placeholder.  It must NOT rank against the anchor's
+#: measured 60 until an OOS calibration exists; the record
+#: (prove/fvg/AB_RECORD.md) says so explicitly.  Flip only with a
+#: calibration study behind it.
+SCORE_CALIBRATED = False
+
+#: Nina-ladder adoption flag (roster §2b).  False until the NEW A/B
+#: (prove/fvg/AB_RECORD.md) shows the ladder beating the fixed-2R
+#: control out-of-sample; the validated entry machine is never
+#: edited in place.  While False, candidates() and the live path
+#: keep the fixed-2R exit exactly as validated.
+LADDER_ADOPTED = False
+
+
+# ------------------------------------------- roster §2b: Nina ladder (NEW
+# experiment — the validated fixed-2R exit is the control and never
+# moves; the ladder is adopted only if the A/B in prove/fvg shows it
+# beating the control out-of-sample)
+def midline_pools(df, states, fill) -> list:
+    """Opposing pools ahead of the fill, causal at the fill bar: the
+    near edges of opposing OBs live in the reader snapshot at the
+    fill bar, plus confirmed swing extremes ahead.  The reader
+    snapshot (capped at the 8 newest OBs) is the causal live set —
+    the full union reconstruction (``_obs_active_at``) is O(states)
+    per fill and is not needed here.
+
+    The opposing-OB variant was already tested and diluted — the
+    pools here are NOT restored blindly as the target: TP1 is the
+    first pool at/above the 1.50R floor (see
+    :func:`declare_midline_ladder`), and the A/B decides.
+    """
+    d = fill.setup.direction
+    entry = fill.entry
+    pools: list[float] = []
+    if states is not None and 0 <= fill.fill_index < len(states):
+        for ob in states[fill.fill_index].active_obs or []:
+            if ob.direction == d:
+                continue  # opposing ("red") only
+            edge = ob.bottom if d == 1 else ob.top
+            if (edge - entry) * d > 0:
+                pools.append(float(edge))
+    arrays = ohlcv_arrays(df)
+    highs, lows = confirmed_swings(
+        arrays["high"], arrays["low"], fill.fill_index, n=3)
+    if d == 1:
+        pools += [float(p) for _, p in highs if p > entry]
+    else:
+        pools += [float(p) for _, p in lows if p < entry]
+    return sorted(set(pools), key=lambda p: (p - entry) * d)
+
+
+def declare_midline_ladder(*, fill: SleeveFill, pools=()):
+    """The S1 Nina ladder for one midline fill, floor-aware: TP1 is
+    the first pool at/above the 1.50R floor (conservative fallback
+    from hot scalp, NOT a Nina number), TP2 the next structure,
+    TP3 the open runner.  One ladder, not a second — this is the
+    shared ``fvg_limit.declare_floor_ladder`` on this fill's
+    geometry."""
+    return declare_floor_ladder(
+        entry=fill.entry, stop=fill.setup.stop,
+        direction=fill.setup.direction, pools=pools)
+
+
+def simulate_ladder_trade(df, fill: SleeveFill, pools=(),
+                          cost: float = COST_PER_OZ) -> tuple:
+    """The ladder exit machine on the VALIDATED entry machine.
+
+    Mirrors :func:`goldenswing.experiments.choch_fvg.simulate_trade`
+    exactly — same-bar stop books -1R, stop wins ties, 72-bar
+    timeout books the close, flat cost in R — with the fixed 2R
+    target replaced by the ladder (50/25/25 via the S1
+    ``ladder_progress`` execution): TP1/TP2 bank at their levels,
+    the runner rides to the stop or the timeout close.  Returns
+    ``(Outcome, metrics)``; ``metrics`` carries MFE/MAE in R,
+    target reach rates and the banked legs.
+    """
+    s = fill.setup
+    d = s.direction
+    entry, stop, risk = fill.entry, s.stop, s.risk
+    n = len(df)
+    low = df["low"].to_numpy(dtype=float)
+    high = df["high"].to_numpy(dtype=float)
+    open_ = df["open"].to_numpy(dtype=float)
+    close = df["close"].to_numpy(dtype=float)
+    ladder = declare_midline_ladder(fill=fill, pools=pools)
+    sig = _to_signal(fill, ladder.tp1)
+    sig.targets = [ladder.tp1, ladder.tp2, ladder.runner]
+    if fill.same_bar_stop:
+        r_net = -1.0 - cost / risk
+        oc = Outcome(signal=sig, entry_index=fill.fill_index,
+                     exit_index=fill.fill_index, exit_reason="stop",
+                     r_net=float(r_net), hold_bars=0)
+        f = fill.fill_index
+        metrics = {"mfe_r": (high[f] - entry) * d / risk,
+                   "mae_r": (low[f] - entry) * d / risk,
+                   "tp1_reached": False, "tp2_reached": False,
+                   "legs_banked": [], "tp1_price": ladder.tp1,
+                   "tp2_price": ladder.tp2,
+                   "runner_price": ladder.runner,
+                   "tp1_r": ladder.legs[0]["r_multiple"],
+                   "tp2_r": ladder.legs[1]["r_multiple"]}
+        return oc, metrics
+
+    f = fill.fill_index
+    last = min(f + TRADE_HORIZON, n - 1)
+    banked: dict[str, float] = {}
+    banked_roles: list[str] = []
+    mfe, mae = 0.0, 0.0
+    exit_price, exit_idx, reason = close[last], last, "timeout"
+    for k in range(f + 1, last + 1):
+        mfe = max(mfe, (high[k] - entry) * d / risk)
+        mae = min(mae, (low[k] - entry) * d / risk)
+        if d == 1:
+            if low[k] <= stop:
+                # Adverse open on a gap through the stop — verbatim
+                # the simulate_trade rule (noqa: FURB136 keeps the
+                # mirror exact; min() would be the same rule).
+                exit_price = stop if open_[k] > stop else open_[k]  # noqa: FURB136
+                exit_idx, reason = k, "stop"
+                break
+        else:
+            if high[k] >= stop:
+                exit_price = stop if open_[k] < stop else open_[k]  # noqa: FURB136
+                exit_idx, reason = k, "stop"
+                break
+        price = high[k] if d == 1 else low[k]
+        prog = ladder_progress(ladder=ladder, direction=d, price=price,
+                               banked=banked_roles, thesis_holds=True)
+        for role, _leg_price, frac in prog["bank"]:
+            leg = next(leg for leg in ladder.legs
+                       if leg["role"] == role)
+            banked[role] = frac * leg["r_multiple"]
+            banked_roles.append(role)
+    if reason == "stop":
+        # Remaining fraction exits at the stop price (adverse open
+        # on a gap through it — the control's rule, per leg).
+        remaining = 1.0 - sum(
+            leg["fraction"] for leg in ladder.legs
+            if leg["role"] in banked)
+        stop_r = d * (exit_price - entry) / risk
+        r_gross = sum(banked.values()) + remaining * stop_r
+    else:
+        # Timeout: every unbanked leg (incl. the runner) books the
+        # timeout close — the control's timeout rule, applied per leg.
+        remaining = 1.0 - sum(
+            leg["fraction"] for leg in ladder.legs
+            if leg["role"] in banked)
+        timeout_r = d * (exit_price - entry) / risk
+        r_gross = sum(banked.values()) + remaining * timeout_r
+    r_net = r_gross - cost / risk
+    oc = Outcome(signal=sig, entry_index=f, exit_index=exit_idx,
+                 exit_reason=reason, r_net=float(r_net),
+                 hold_bars=exit_idx - f)
+    metrics = {"mfe_r": mfe, "mae_r": mae,
+               "tp1_reached": "tp1" in banked,
+               "tp2_reached": "tp2" in banked,
+               "legs_banked": list(banked_roles),
+               "tp1_price": ladder.tp1, "tp2_price": ladder.tp2,
+               "runner_price": ladder.runner,
+               "tp1_r": ladder.legs[0]["r_multiple"],
+               "tp2_r": ladder.legs[1]["r_multiple"]}
+    return oc, metrics
+
+
+# ------------------------------------------- roster §2c: fill-R
+# re-measurement (refuse when the actual fill's R collapses)
+def assess_fill_r(*, fill_entry: float, stop: float, direction: int,
+                  targets, spread: float = 0.0) -> dict:
+    """R on the ACTUAL fill, not the midline (roster §2c): the shared
+    S1 R-floor gate (``live.shared_mechanisms.assess_r_floor``) on
+    the fill price, the structural stop and the planned first
+    target(s).  ``"refuse"`` means the fill collapsed R below the
+    1.50R floor — the trade does not go out at that fill.  The
+    1.50R floor is the conservative fallback from hot scalp, NOT a
+    Nina number.
+
+    Float-boundary note: when TP1 IS the 1.5R fallback rung (no pool
+    clears the floor), the first target's R computes to exactly
+    1.50R — and floating-point cancellation can land it a hair
+    below (1.5 - 1e-16), which the shared gate's strict ``>=``
+    would refuse.  A fill at exactly the floor MEETS the floor, so
+    this wrapper upgrades a refusal within 1e-9 of the floor to a
+    trade, with the reason saying so.  Only a genuinely sub-floor
+    first target refuses.  (Batch evidence: the 10 fills the raw
+    gate refused all had first_net_r == 1.500000 to 6dp — all
+    fallback-rung boundary cases, zero genuine collapses.)
+
+    Honest limit, recorded here and in prove/fvg/AB_RECORD.md: the
+    playbook's own fill price (midline, or the adverse open on a
+    gap) can never sit worse than the midline for a limit order, so
+    this gate is vacuous on the playbook fill itself — it bites on
+    the EXECUTOR's fill (next bar's open), which the playbook does
+    not own.  The A/B record measures that executor gap per trade
+    (live-fill R vs edge R, count below the floor) so the
+    order-time gate can be wired where the fill is known.
+    """
+    result = assess_r_floor(entry_fill=fill_entry, stop=stop,
+                            direction=direction, targets=targets,
+                            spread=spread)
+    if result["decision"] == "refuse" \
+            and result["first_net_r"] >= R_FLOOR - 1e-9:
+        result = dict(result, decision="trade",
+                      planned_target=result["first_target"],
+                      planned_net_r=result["first_net_r"],
+                      reason=(f"r_floor: first target pays "
+                              f"{result['first_net_r']:.2f}R net — "
+                              f"at the {R_FLOOR:.2f}R floor within "
+                              f"float tolerance (fallback rung); "
+                              f"meets the floor"))
+    return result
+
 
 #: Validated context envelope, from the experiment report: the CHoCH
 #: was required fresh (≤24 bars) AT THE SETUP bar and the resting
@@ -97,8 +326,31 @@ class FVGMidlinePlaybook(Playbook):
             if fill is None:
                 continue  # expired or FVG died: cancelled, not a trade
             d = setup.direction
-            target = fill.entry + d * FIXED_TP_R * setup.risk
-            oc = simulate_trade(ctx.df, fill, target)
+            if LADDER_ADOPTED:
+                pools = midline_pools(ctx.df, ctx.states, fill)
+                oc, metrics = simulate_ladder_trade(ctx.df, fill, pools)
+                first_target = metrics["tp1_price"]
+                exit_note = (
+                    f"ladder TP1 {metrics['tp1_price']:.1f} / TP2 "
+                    f"{metrics['tp2_price']:.1f} / runner "
+                    f"{metrics['runner_price']:.1f}")
+            else:
+                target = fill.entry + d * FIXED_TP_R * setup.risk
+                oc = simulate_trade(ctx.df, fill, target)
+                metrics = None
+                first_target = target
+                exit_note = f"fixed 2R target {target:.1f}"
+            # Fill-R re-measurement (roster §2c): refuse when the
+            # actual fill's R to the first target falls below the
+            # 1.50R floor.  Vacuous on the playbook fill by
+            # construction (a limit fill never sits worse than the
+            # midline) — the bite is on the executor's next-open
+            # fill, measured per trade in prove/fvg.
+            floor = assess_fill_r(fill_entry=fill.entry,
+                                  stop=setup.stop, direction=d,
+                                  targets=[first_target])
+            if floor["decision"] == "refuse":
+                continue
             side = "long" if d == 1 else "short"
             thesis = (
                 f"fvg_midline {side} (setup bar {setup.index}, fill bar "
@@ -107,17 +359,22 @@ class FVGMidlinePlaybook(Playbook):
                 f"midline {setup.mid:.1f} (gap {setup.fvg_bottom:.1f}-"
                 f"{setup.fvg_top:.1f}, created bar {setup.fvg_created_at}), "
                 f"stop {setup.stop:.1f} ({setup.risk / setup.atr:.2f} ATR), "
-                f"fixed 2R target {target:.1f}"
+                f"{exit_note}"
             )
+            context = {"setup_index": setup.index,
+                       "fill_index": fill.fill_index,
+                       "mid": setup.mid, "stop": setup.stop,
+                       "risk_atr": setup.risk / setup.atr,
+                       "choch_index": setup.choch_index,
+                       "same_bar_stop": fill.same_bar_stop,
+                       "score_calibrated": SCORE_CALIBRATED,
+                       "fill_r": floor}
+            if metrics is not None:
+                context["ladder_metrics"] = dict(metrics)
             out.append(Candidate(
                 playbook=self.name, outcome=oc,
                 base_score=SLEEVE_BASE_SCORE, thesis=thesis,
-                context={"setup_index": setup.index,
-                         "fill_index": fill.fill_index,
-                         "mid": setup.mid, "stop": setup.stop,
-                         "risk_atr": setup.risk / setup.atr,
-                         "choch_index": setup.choch_index,
-                         "same_bar_stop": fill.same_bar_stop}))
+                context=context))
         return out
 
     def check_live_signal(self, signal, ctx: EngineContext,
@@ -240,11 +497,33 @@ class FVGMidlinePlaybook(Playbook):
                     filled = True
             if filled:
                 if collect:
-                    target = entry + d * FIXED_TP_R * setup.risk
                     fill = SleeveFill(setup=setup, fill_index=t,
                                       entry=entry,
                                       same_bar_stop=same_bar_stop)
-                    sig = _to_signal(fill, target)
+                    if LADDER_ADOPTED:
+                        pools = midline_pools(df, states, fill)
+                        ladder = declare_midline_ladder(fill=fill,
+                                                        pools=pools)
+                        targets = [ladder.tp1, ladder.tp2,
+                                   ladder.runner]
+                        first_target = ladder.tp1
+                    else:
+                        first_target = (
+                            entry + d * FIXED_TP_R * setup.risk)
+                        targets = [first_target]
+                    # Fill-R re-measurement (roster §2c) on the
+                    # actual fill: refuse when R to the first target
+                    # falls below the 1.50R floor.  Vacuous on the
+                    # playbook fill by construction (see
+                    # assess_fill_r) — the executor's next-open fill
+                    # is where it bites, measured in prove/fvg.
+                    floor = assess_fill_r(
+                        fill_entry=entry, stop=setup.stop, direction=d,
+                        targets=[first_target])
+                    if floor["decision"] == "refuse":
+                        continue  # filled but refused: leaves pending
+                    sig = _to_signal(fill, first_target)
+                    sig.targets = targets
                     sig.timestamp = df.index[t]
                     sig.live_context = {
                         "setup_index": setup.index,
@@ -253,6 +532,8 @@ class FVGMidlinePlaybook(Playbook):
                         "risk_atr": setup.risk / setup.atr,
                         "choch_index": setup.choch_index,
                         "same_bar_stop": same_bar_stop,
+                        "score_calibrated": SCORE_CALIBRATED,
+                        "fill_r": floor,
                     }
                     out.append(sig)
                 continue                      # filled: leave pending

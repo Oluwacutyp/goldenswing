@@ -1,24 +1,34 @@
 """Pin the executing-vs-shadow registry and standing rules.
 
-- Executing (18): the full registry in canonical order — the 16
-  H1-roster playbooks in signal-path order (sweep_reversal,
-  fvg_midline, trendline_retest, fvg_limit, inversion,
-  killzone_open, judas_swing, turtle_soup, v_reversal,
-  retracement_trap, order_block, range_sweep_reclaim, range_qm,
-  range_mean_reversion, range_compression_breakout, narrative),
-  then the two native-clock playbooks (qm_m5, qm_d1) — live=True.
+- Executing (22): the registry in canonical order minus the nine
+  ROSTER-demoted playbooks — the 7 live H1-roster playbooks in
+  signal-path order (sweep_reversal, fvg_midline, trendline_retest,
+  fvg_limit, killzone_open, judas_swing, range_sweep_reclaim),
+  then the scheduled families and the two native-clock
+  playbooks (qm_m5, qm_d1) — live=True.
   FUNNEL §3 (2026-10-23): EXECUTE_PLAYBOOK_NAMES is DERIVED from
   the one playbook registry; the four range playbooks were
   missing from the hand-maintained list (14), which made them
   unkillable via Telegram and silently dropped their persisted
   kill entries — the registry derivation is the fix, and this
-  test pins the full 18.
-- Shadow: NONE.  Owner directive 2026-10-22: the whole shadow
-  roster was promoted to live for forward testing on the demo —
-  backtests map where a setup historically worked, they are never
-  a binary kill/adopt gate; forward live-demo performance is the
-  verdict.  This test fails if any playbook silently drops back
-  to shadow (live=False or a non-empty shadow list).
+  test pins the full 22.
+- Shadow (9): inversion, turtle_soup, v_reversal, retracement_trap,
+  order_block — demoted by the ROSTER audit 2026-12-10 after
+  re-scope experiments failed to restore PF >= 1.10 on both halves —
+  plus range_qm and range_mean_reversion (Wave-3: same bar, range
+  exit worse), range_compression_breakout (Wave-3, coordinator
+  judgement: the v2 + new stop + refusal arm clears PF 1.10 on both
+  halves but on n=7 total trades with H2 n=3 — PF on 3 trades is
+  not a measurement of an edge), and narrative (Wave-3: 0 trades on
+  both arms over the full window — the chain never gets past STATE 2,
+  displacement never validates; what would restore it is a
+  chain-machine fix, not an exit change).  The shadow book still
+  grades them, so the demotion is evidence, not a silent drop.  This SUPERSEDES the owner directive
+  2026-10-22 (empty shadow tier; backtests never a binary
+  kill/adopt gate) FOR THESE FIVE ONLY: the audit is the later
+  decision, and the demotion rests on the re-scope experiments,
+  not on a backtest alone.  A playbook leaves execution via the
+  per-playbook kill switch or a ROSTER demotion — never silently.
 - Hard veto stays OFF globally (HARD_VETO_ENABLED is False).
 - AMD missed-manipulation fallback still exists.
 - Session/timeframe mapping still exists (killzones, M15/M30 entry).
@@ -41,10 +51,8 @@ from goldenswing.reader import session_timeframes
 def test_full_roster_executes_and_is_live():
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
-        "inversion", "killzone_open", "judas_swing",
-        "turtle_soup", "v_reversal", "retracement_trap", "order_block",
-        "range_sweep_reclaim", "range_qm", "range_mean_reversion",
-        "range_compression_breakout", "narrative",
+        "killzone_open", "judas_swing",
+        "range_sweep_reclaim",
         # Pass 7a: the volatility-expansion family joins the
         # registry (scheduled shadow route — its playbooks are
         # live=False by design; see tests/test_vol_expansion.py).
@@ -70,21 +78,31 @@ def test_full_roster_executes_and_is_live():
         "qm_m5", "qm_d1")
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
-                InversionPlaybook, KillzoneOpenPlaybook,
-                JudasSwingPlaybook, TurtleSoupPlaybook, VReversalPlaybook,
-                RetracementTrapPlaybook, OrderBlockPlaybook,
-                RangeSweepReclaimPlaybook, RangeQMPlaybook,
-                RangeMeanReversionPlaybook,
-                RangeCompressionBreakoutPlaybook,
-                QMM5Playbook, QMD1Playbook, NarrativePlaybook):
+                KillzoneOpenPlaybook,
+                JudasSwingPlaybook,
+                RangeSweepReclaimPlaybook,
+                QMM5Playbook, QMD1Playbook):
         assert cls.live is True, cls.name
+    # ROSTER-demoted 2026-12-10 (audit): live=False, shadow tier.
+    for cls in (InversionPlaybook, TurtleSoupPlaybook,
+                VReversalPlaybook, RetracementTrapPlaybook,
+                OrderBlockPlaybook, RangeQMPlaybook,
+                RangeMeanReversionPlaybook,
+                RangeCompressionBreakoutPlaybook, NarrativePlaybook):
+        assert cls.live is False, cls.name
 
 
-def test_no_shadow_tier_remains():
-    """The 2026-10-22 directive emptied the shadow tier: nothing is
-    evaluated-but-never-ordered.  A playbook leaves execution via
-    the per-playbook kill switch, never via this list."""
-    assert tuple(SHADOW_PLAYBOOK_NAMES) == ()
+def test_shadow_tier_holds_only_demoted_roster():
+    """The shadow tier holds exactly the five ROSTER-demoted
+    playbooks (audit 2026-12-10 — re-scope experiments failed to
+    restore PF >= 1.10 on both halves).  Nothing else is shadowed:
+    a playbook leaves execution via the per-playbook kill switch
+    or a ROSTER demotion — never silently."""
+    assert tuple(SHADOW_PLAYBOOK_NAMES) == (
+        "inversion", "turtle_soup", "v_reversal",
+        "retracement_trap", "order_block",
+        "range_qm", "range_mean_reversion",
+        "range_compression_breakout", "narrative")
     assert QMM5Playbook.live is True
     assert QMD1Playbook.live is True  # Daily QM: promoted by the directive
 

@@ -38,10 +38,43 @@ different clock.
 Exits: shared discipline (common.py) — stop = invalidation +/- 0.25
 ATR, target 1.5R, invalidation exit at close, 48-bar max hold.
 
+ROSTER Wave-1 Group A (audit §6): the fixed 1.5R target is A/B'd
+against the Nina ladder (``simulate_ladder_exit``): TP1 at the first
+opposing pool/structure at or beyond the 1.50R floor, TP2 at the next
+structure, TP3 an open runner (50/25/25, the S1 shared mechanism —
+``live.shared_mechanisms.declare_ladder``; this lane builds no second
+ladder).  The 1.50R floor is the conservative fallback from hot
+scalp, NOT a Paul/Nina number — no record settles one.  The ladder
+is declared at the entry bar from swings confirmed by then; the
+entry, stop, invalidation and the frozen 1.5R control target are
+untouched.  The absorption read (Paul §7: volume + displacement
+against the broken edge) rides the setup as scored evidence only —
+never a gate.  See ``tests/test_gs_roster_killzone_judas.py`` for
+the A/B and the adoption rule.
+
 VALIDATION (scripts/validate_new_playbooks.py, OANDA XAUUSD H1
 2024-10 -> 2026-10, 11987 bars): 191 trades, 69% win, total R +108.2,
 PF 2.23, avg +0.57R, maxDD -13.1R, positive in BOTH halves (+56.8 /
 +51.4).  PASSES the iron rule cleanly — the strongest new setup.
+
+ROSTER Wave-1 Group A A/B (tests/test_gs_roster_killzone_judas.py,
+same window, halves split at bar 5993): fixed-1.5R control 191
+trades +108.2R PF 2.23 (H1 +56.8 / H2 +51.4); Nina ladder 191
+trades +198.6R PF 2.63 (H1 +167.5 PF 3.60 / H2 +31.1 PF 1.54).
+Full-window improves (+90.5R) but OOS (H2) REGRESSES on both
+total R (-20.3R) and PF (-0.74) — the ladder's H1 blowout does not
+carry to H2, so the pre-registered adoption rule (OOS must improve
+on R AND PF) REJECTS the ladder.  DEFAULT_EXIT_MODE stays
+"control": the fixed 1.5R exit stands; the ladder arm remains
+available (exit_mode="ladder") for a future re-test.  TP1 sits at
+median 2.18R (p75 3.80R, 31% >= 3R) — the 1-2-bar burst (median
+hold 1 bar, 82% of MFE reached by bar 1) evaporates before the
+distant pool pays, and the ladder exits 109/191 trades at
+invalidation.  Holding horizon (control arm): median hold 1 bar,
+p90 2, max 23; 99% of MFE reached by bar 12; 48-bar max hold KEPT
+(a shorter hold is a follow-up A/B, not this lane's change).
+Absorption on the window: 134 absorbed / 48 partial / 9 none
+(scored evidence only; calibration out of scope).
 Executes.
 """
 from __future__ import annotations
@@ -51,9 +84,12 @@ import numpy as np
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
+from ..live.shared_mechanisms import (
+    R_FLOOR, LadderDeclaration, declare_ladder)
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, atr, simulate_exit)
+from .common import (MAX_HOLD_BARS, STOP_BUFFER_ATR, TARGET_R, atr,
+                     confirmed_swings, simulate_exit)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -68,6 +104,206 @@ RETEST_BARS = 6
 RETEST_TOLERANCE_ATR = 0.5
 #: Sessions that arm an open-drive setup (London open, NY open).
 OPEN_SESSIONS = ("london", "overlap")
+#: Default exit arm for candidates(): "control" (fixed 1.5R, the
+#: validated exit) or "ladder" (Nina ladder).  Set by the Wave-1
+#: Group A A/B in tests/test_gs_roster_killzone_judas.py — the
+#: ladder is adopted only on OOS improvement (see the test's
+#: pre-registered rule); until then the control stays the default.
+DEFAULT_EXIT_MODE = "control"
+#: Absorption read: volume lookback (bars before the retest bar)
+#: for the median-volume ratio.
+ABSORPTION_VOLUME_LOOKBACK = 20
+#: Absorption read: the close must sit this far (x ATR) off the
+#: touched extreme to count as displacement against the level —
+#: the repo's own STOP_BUFFER_ATR (0.25), not an invented number.
+ABSORPTION_REJECTION_ATR = STOP_BUFFER_ATR
+
+
+def structural_levels_ahead(high, low, entry: float, direction: int,
+                            up_to: int, lookback: int = 200
+                            ) -> list[float]:
+    """Confirmed swing levels ahead of ``entry``, nearest first.
+
+    Causal: only swings confirmed by bar ``up_to`` (the caller
+    passes ``entry_bar - 3`` — a swing at ``i`` is confirmed once
+    ``i + 3`` bars have closed).  Longs read swing highs above the
+    entry (opposing pools / resistance); shorts read swing lows
+    below it.  Pure function of closed bars — no repainting.
+    """
+    highs, lows = confirmed_swings(high, low, up_to, n=3,
+                                   lookback=lookback)
+    if direction == 1:
+        return sorted(p for (_i, p) in highs if p > entry)
+    return sorted((p for (_i, p) in lows if p < entry), reverse=True)
+
+
+def declare_nina_ladder(*, entry: float, stop: float, direction: int,
+                        levels_ahead=()) -> LadderDeclaration:
+    """Floor-aware Nina ladder declaration, on the S1 shared
+    mechanism (``live.shared_mechanisms.declare_ladder``).
+
+    TP1 is the first opposing pool/structure at or beyond the
+    1.50R floor; TP2 is the next structure beyond TP1 (1.0R step),
+    else the next R rung; TP3 is the open runner.  With no pool
+    clearing the floor, TP1 is the floor rung itself (entry +/-
+    1.50R) — never a sub-floor pool, never the raw S1 1.0R R-rung
+    fallback.  Fractions are the desk's standing 50/25/25.
+
+    The 1.50R floor is the conservative fallback from hot scalp,
+    NOT a Paul/Nina number — no record settles one
+    (``shared_mechanisms.R_FLOOR_NOTE``).
+    """
+    risk = (entry - stop) * direction
+    if risk <= 0:
+        return LadderDeclaration(None, None, None, [])
+    floor_price = entry + direction * R_FLOOR * risk
+    structural = [lv for lv in (levels_ahead or [])
+                  if (lv - entry) * direction >= R_FLOOR * risk]
+    if structural:
+        return declare_ladder(entry=entry, stop=stop,
+                              direction=direction,
+                              structural_levels=structural)
+    return declare_ladder(entry=entry, stop=stop, direction=direction,
+                          targets=[floor_price])
+
+
+def simulate_ladder_exit(direction: int, entry: float, stop: float,
+                         invalidation: float, ladder,
+                         o, h, l, c, start_idx: int,
+                         max_hold: int = MAX_HOLD_BARS
+                         ) -> tuple | None:
+    """Walk-forward Nina-ladder exit machine (ladder semantics).
+
+    Same discipline as ``common.simulate_exit`` (invalidation first
+    — a close through the structural level exits the remainder at
+    that close — then stop; stop wins a same-bar stop+target), with
+    the fixed target replaced by the declared ladder: TP1 banks
+    50% at its level, TP2 banks 25%, the runner (25%) is OPEN — it
+    exits only on an invalidation close, the stop, or the max hold.
+    The runner has no price target; the ladder's runner price is a
+    planning rung, never an exit.
+
+    Returns ``(r_multiple, exit_idx, reason)`` or None when the trade
+    is unresolved after ``max_hold`` bars with NOTHING banked —
+    dropped, never booked, exactly as ``simulate_exit`` drops an
+    unresolved fixed-target trade.  When legs HAVE banked and the
+    runner is still open at the max-hold bar, the runner exits at
+    that bar's close (reason "max_hold") — banked R is real and is
+    never discarded.  The drop rule is what keeps the A/B
+    apples-to-apples: the same entry set, the same drop rule for
+    unbanked trades, only the exit differs.  One asymmetry remains
+    and is honest, not an artifact: a trade that banks the control's
+    1.5R but never reaches TP1 / invalidation / stop within the
+    hold resolves in the control arm and drops in the ladder arm —
+    the ladder held past 1.5R for a further pool and never got
+    there, so the 1.5R is given up.  The A/B measures exactly that
+    trade-off.
+    """
+    risk = (entry - stop) * direction
+    if risk <= 0:
+        return None
+    legs = []
+    if ladder is not None:
+        legs = [leg for leg in (getattr(ladder, "legs", None) or [])
+                if leg.get("role") in ("tp1", "tp2")]
+    if not legs:
+        return None
+    banked_r = 0.0
+    banked_frac = 0.0
+    banked: set[str] = set()
+    n = len(c)
+    last_bar = start_idx + max_hold
+    for k in range(start_idx + 1, min(last_bar + 1, n)):
+        if direction == 1 and c[k] < invalidation:
+            rem = 1.0 - banked_frac
+            return (banked_r + rem * (c[k] - entry) / risk, k,
+                    "invalidation")
+        if direction == -1 and c[k] > invalidation:
+            rem = 1.0 - banked_frac
+            return (banked_r + rem * (entry - c[k]) / risk, k,
+                    "invalidation")
+        if direction == 1 and l[k] <= stop:
+            rem = 1.0 - banked_frac
+            return (banked_r + rem * (stop - entry) / risk, k, "stop")
+        if direction == -1 and h[k] >= stop:
+            rem = 1.0 - banked_frac
+            return (banked_r + rem * (entry - stop) / risk, k, "stop")
+        for leg in legs:
+            role = str(leg.get("role") or "")
+            if role in banked:
+                continue
+            hit = (direction == 1 and h[k] >= float(leg["price"])) \
+                or (direction == -1 and l[k] <= float(leg["price"]))
+            if hit:
+                banked.add(role)
+                frac = float(leg.get("fraction") or 0.0)
+                banked_frac += frac
+                banked_r += frac * float(leg.get("r_multiple") or 0.0)
+        if k == last_bar and banked_frac > 0:
+            # Max hold with legs banked: the open runner exits at
+            # this bar's close (invalidation/stop/legs above already
+            # had precedence on this bar).
+            rem = 1.0 - banked_frac
+            return (banked_r + rem * (c[k] - entry) * direction
+                    / risk, k, "max_hold")
+    return None
+
+
+def absorption_read(o, h, l, c, v, t: int, level: float,
+                    direction: int, atr_value: float) -> dict:
+    """Paul §7 absorption read at a level, on one bar (the retest
+    bar): who is fading the level, and did the level hold?
+
+    - volume_ratio: this bar's volume / median volume of the prior
+      20 bars (>= 1.0 = above-median volume AT the level — sellers
+      hitting into buyers, or the mirror).
+    - rejection_atr: how far the close sits off the touched extreme
+      (long: close - low; short: high - close), in ATR — the
+      displacement back against the level.
+    - body_atr: the bar's body in the fade direction, in ATR.
+    - score: 0-2 (one point for above-median volume, one for a
+      rejection >= 0.25 ATR); "absorbed" at 2, "partial" at 1,
+      "none" at 0.  Without volume the read is "unavailable"
+      (score None) — the read is volume + displacement, and a
+      displacement-only number is not the same read.
+
+    SCORED EVIDENCE ONLY — never a gate, never a veto, never a
+    score change.  The setup fires (or not) on its own chain;
+    this read rides the thesis and the context so the next
+    calibration can weigh it.
+    """
+    a = float(atr_value or 0.0)
+    if a > 0:
+        if direction == 1:
+            rejection = (float(c[t]) - float(l[t])) / a
+        else:
+            rejection = (float(h[t]) - float(c[t])) / a
+        body = (float(c[t]) - float(o[t])) * direction / a
+    else:
+        rejection = 0.0
+        body = 0.0
+    volume_ratio = None
+    if v is not None:
+        vols = [float(x) for x in
+                v[max(0, t - ABSORPTION_VOLUME_LOOKBACK):t]]
+        if len(vols) >= 5:
+            med = float(np.median(vols))
+            if med > 0:
+                volume_ratio = float(v[t]) / med
+    if volume_ratio is None:
+        return {"volume_ratio": None, "rejection_atr": rejection,
+                "body_atr": body, "score": None,
+                "read": "unavailable"}
+    score = 0
+    if volume_ratio >= 1.0:
+        score += 1
+    if rejection >= ABSORPTION_REJECTION_ATR:
+        score += 1
+    read = ("absorbed" if score == 2 else
+            "partial" if score == 1 else "none")
+    return {"volume_ratio": volume_ratio, "rejection_atr": rejection,
+            "body_atr": body, "score": score, "read": read}
+
 
 
 class _Engine:
@@ -80,7 +316,7 @@ class _Engine:
         self.armed: dict | None = None
 
     def process(self, o, h, l, c, t: int, collect: bool,
-                ts=None) -> list[dict]:
+                ts=None, v=None) -> list[dict]:
         out: list[dict] = []
         if ts is None:
             return out
@@ -148,21 +384,22 @@ class _Engine:
         if d == 1 and float(l[t]) <= br["edge"] \
                 and float(l[t]) >= br["edge"] - tol \
                 and float(c[t]) >= br["edge"]:
-            setup = self._setup(arm, a, t)
+            setup = self._setup(arm, a, t, o, h, l, c, v)
             self.armed = None
             if collect:
                 out.append(setup)
         elif d == -1 and float(h[t]) >= br["edge"] \
                 and float(h[t]) <= br["edge"] + tol \
                 and float(c[t]) <= br["edge"]:
-            setup = self._setup(arm, a, t)
+            setup = self._setup(arm, a, t, o, h, l, c, v)
             self.armed = None
             if collect:
                 out.append(setup)
         return out
 
     @staticmethod
-    def _setup(arm: dict, a: float, t: int) -> dict:
+    def _setup(arm: dict, a: float, t: int, o, h, l, c,
+               v=None) -> dict:
         br = arm["breakout"]
         d = br["direction"]
         if d == 1:
@@ -174,6 +411,18 @@ class _Engine:
             invalidation = arm["pullback"]
             stop = invalidation + STOP_BUFFER_ATR * a
         risk = (entry - stop) * d
+        # Nina ladder, declared at the entry bar from swings
+        # confirmed by then (first opposing pool/structure >= the
+        # 1.50R floor, next structure, open runner).  The entry,
+        # stop, invalidation and the frozen 1.5R control target
+        # are untouched by the declaration.
+        levels = structural_levels_ahead(h, l, entry, d, t - 3)
+        ladder = declare_nina_ladder(entry=entry, stop=stop,
+                                     direction=d, levels_ahead=levels)
+        # Absorption read at the broken edge (Paul §7): volume +
+        # displacement against the level on the retest bar — scored
+        # evidence only, never a gate.
+        absorption = absorption_read(o, h, l, c, v, t, entry, d, a)
         return {
             "direction": d, "entry": float(entry), "stop": float(stop),
             "invalidation": float(invalidation),
@@ -181,6 +430,8 @@ class _Engine:
             "session": arm["session"],
             "pre_low": arm["pre_low"], "pre_high": arm["pre_high"],
             "breakout_idx": br["idx"], "retest_idx": t, "atr": a,
+            "ladder": ladder.journal(),
+            "absorption": absorption,
         }
 
     def to_dict(self) -> dict:
@@ -200,15 +451,22 @@ class _Engine:
         return eng
 
 
-def _to_signal(setup: dict, timestamp) -> GoldenSignal:
+def _to_signal(setup: dict, timestamp, exit_mode: str = "control"
+               ) -> GoldenSignal:
     d = setup["direction"]
+    if exit_mode == "ladder" and setup.get("ladder"):
+        lad = setup["ladder"]
+        targets = [t for t in (lad.get("tp1"), lad.get("tp2"))
+                   if t is not None]
+    else:
+        targets = [setup["target"]]
     sig = GoldenSignal(
         index=setup["retest_idx"], timestamp=timestamp, direction=d,
         score=SLEEVE_BASE_SCORE, kind="killzone_open",
         factors=["killzone_open"],
         entry_zone=(setup["entry"], setup["entry"]),
         entry_ref=setup["entry"], invalidation=setup["invalidation"],
-        targets=[setup["target"]], atr=setup["atr"])
+        targets=targets, atr=setup["atr"])
     sig.live_context = dict(setup)
     return sig
 
@@ -220,6 +478,14 @@ def _arrays(df):
         df["low"].to_numpy(dtype=float),
         df["close"].to_numpy(dtype=float),
     )
+
+
+def _volumes(df):
+    """Volume column as a float array, or None when the frame has
+    none (the absorption read then reports "unavailable")."""
+    if df is None or "volume" not in df.columns:
+        return None
+    return df["volume"].to_numpy(dtype=float)
 
 
 class KillzoneOpenPlaybook(Playbook):
@@ -234,8 +500,10 @@ class KillzoneOpenPlaybook(Playbook):
     context_description = (
         "XAUUSD H1, London-open and NY-open (first overlap bar) sessions "
         "only. Entry at the broken pre-range edge; stop beyond the "
-        "pullback extreme +/- 0.25 ATR; target 1.5R; invalidation is a "
-        "close through the pullback extreme; 48-bar max hold."
+        "pullback extreme +/- 0.25 ATR; target 1.5R (control arm) or "
+        "the Nina ladder TP1/TP2/open runner (ladder arm — see "
+        "DEFAULT_EXIT_MODE); invalidation is a close through the "
+        "pullback extreme; 48-bar max hold."
     )
     # The gate's single-session field cannot express two sessions:
     # "any" passes the gate, and check_live_signal enforces
@@ -248,18 +516,40 @@ class KillzoneOpenPlaybook(Playbook):
         self._processed = -1
 
     # ------------------------------------------------------- batch path
-    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+    def candidates(self, ctx: EngineContext,
+                   exit_mode: str | None = None) -> list[Candidate]:
+        """Batch scan.  ``exit_mode`` selects the exit arm:
+        "control" (fixed 1.5R — the validated exit) or "ladder"
+        (Nina ladder, TP1/TP2/runner).  The default is
+        ``DEFAULT_EXIT_MODE``; the A/B in
+        tests/test_gs_roster_killzone_judas.py compares the arms on
+        the same window and the default follows its rule.  The entry
+        set is identical in both arms — only the exit differs."""
+        mode = exit_mode or DEFAULT_EXIT_MODE
         o, h, l, c = _arrays(ctx.df)
+        v = _volumes(ctx.df)
         eng = _Engine()
         out: list[Candidate] = []
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True,
-                                     ts=ctx.df.index):
-                sig = _to_signal(setup, ctx.df.index[t])
-                sim = simulate_exit(
-                    setup["direction"], setup["entry"], setup["stop"],
-                    setup["invalidation"], setup["target"],
-                    o, h, l, c, t)
+                                     ts=ctx.df.index, v=v):
+                sig = _to_signal(setup, ctx.df.index[t],
+                                 exit_mode=mode)
+                if mode == "ladder":
+                    lad = LadderDeclaration(
+                        tp1=setup["ladder"].get("tp1"),
+                        tp2=setup["ladder"].get("tp2"),
+                        runner=setup["ladder"].get("runner"),
+                        legs=setup["ladder"].get("legs") or [])
+                    sim = simulate_ladder_exit(
+                        setup["direction"], setup["entry"],
+                        setup["stop"], setup["invalidation"], lad,
+                        o, h, l, c, t)
+                else:
+                    sim = simulate_exit(
+                        setup["direction"], setup["entry"],
+                        setup["stop"], setup["invalidation"],
+                        setup["target"], o, h, l, c, t)
                 if sim is None:
                     continue
                 r, exit_idx, reason = sim
@@ -268,13 +558,27 @@ class KillzoneOpenPlaybook(Playbook):
                     exit_reason=reason, r_net=r,
                     hold_bars=exit_idx - t)
                 side = "long" if setup["direction"] == 1 else "short"
+                lad = setup["ladder"]
+                ab = setup["absorption"]
+                vol_txt = ("n/a" if ab["volume_ratio"] is None else
+                           f"{ab['volume_ratio']:.2f}x median")
                 thesis = (
                     f"killzone_open {side} ({setup['session']} open, "
                     f"retest bar {t}): pre-range "
                     f"{setup['pre_low']:.1f}-{setup['pre_high']:.1f}, "
                     f"breakout bar {setup['breakout_idx']}, retest entry "
                     f"{setup['entry']:.1f}, stop {setup['stop']:.1f}, "
-                    f"target {setup['target']:.1f} ({TARGET_R}R)")
+                    f"target {setup['target']:.1f} ({TARGET_R}R); "
+                    f"ladder TP1 {lad['tp1']:.1f} "
+                    f"({lad['legs'][0]['r_multiple']:.2f}R, "
+                    f"{lad['legs'][0]['source']}) / TP2 "
+                    f"{lad['tp2']:.1f} "
+                    f"({lad['legs'][1]['r_multiple']:.2f}R, "
+                    f"{lad['legs'][1]['source']}) / runner open; "
+                    f"absorption at the edge: {ab['read']} "
+                    f"(vol {vol_txt}, "
+                    f"rejection {ab['rejection_atr']:.2f} ATR, "
+                    f"score {ab['score']}); exit arm: {mode}")
                 out.append(Candidate(
                     playbook=self.name, outcome=outcome,
                     base_score=SLEEVE_BASE_SCORE, thesis=thesis,
@@ -305,6 +609,7 @@ class KillzoneOpenPlaybook(Playbook):
         if df is None or t < 0:
             return []
         o, h, l, c = _arrays(df)
+        v = _volumes(df)
         if t >= len(o):
             return []
         if t <= self._processed:
@@ -312,8 +617,10 @@ class KillzoneOpenPlaybook(Playbook):
         out: list = []
         for t2 in range(self._processed + 1, t + 1):
             for setup in self._engine.process(
-                    o, h, l, c, t2, collect=(t2 == t), ts=df.index):
-                out.append(_to_signal(setup, df.index[t2]))
+                    o, h, l, c, t2, collect=(t2 == t), ts=df.index,
+                    v=v):
+                out.append(_to_signal(setup, df.index[t2],
+                                      exit_mode=DEFAULT_EXIT_MODE))
         self._processed = t
         return out
 

@@ -41,16 +41,26 @@ batch forward walk, which needs future bars and always failed at the
 live edge. A grazed first touch does NOT consume the zone on the live
 path: the zone stays live until a penetrating touch (the batch path
 keeps first-touch-only grading, as validated).
+
+ROSTER Wave-1 (audit §4, prove/fvg/AB_RECORD.md): the fixed-1.5R
+exit above stays the live control until the NEW ladder A/B adopts the
+Nina ladder (``_simulate_ladder`` / ``LADDER_ADOPTED``).  HTF context
+(``htf_context_score``: fresh zone + trendline + fib-0.5 + POC) rides
+every candidate as a SCORED input, never a veto.  Fill-R on the live
+(next-open) fill vs the edge is re-measured per trade
+(``remeasure_fill_r``) and reported as a per-family metric.
 """
 from __future__ import annotations
 
 import numpy as np
 
+from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
-from ..backtest.harness import Outcome
+from ..live.shared_mechanisms import R_FLOOR, declare_ladder, ladder_progress
 from ..v2_confluence.fvg import FVGTracker, FVGZone
 from .base import Candidate, EngineContext, Playbook
+from .common import confirmed_swings
 
 #: Validated instruments (XAUUSD H1).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -71,6 +81,13 @@ MAX_HOLD_BARS = 48
 #: sleeve was validated by R totals, not by scoring.  OOS promotion must
 #: calibrate it; until then it only ranks sleeve-vs-sleeve.
 SLEEVE_BASE_SCORE = 60.0
+
+#: Nina-ladder adoption flag (roster §4b).  False until the NEW A/B
+#: (prove/fvg/AB_RECORD.md) shows the ladder beating the fixed-1.5R
+#: control out-of-sample; the validated winner is never edited in
+#: place.  While False, candidates() and the live path keep the
+#: fixed-1.5R exit exactly as validated.
+LADDER_ADOPTED = False
 
 
 def _atr(high: np.ndarray, low: np.ndarray, close: np.ndarray,
@@ -196,6 +213,232 @@ def _simulate(zone: FVGZone, touch_idx: int,
     return entry, stop, target, r, exit_idx, reason
 
 
+# ------------------------------------------- roster §4b: Nina ladder (NEW
+# experiment — the validated _simulate above is the control and never
+# moves; the ladder is adopted only if the A/B in prove/fvg shows it
+# beating the fixed-1.5R control out-of-sample)
+def _pools_ahead(h: np.ndarray, l: np.ndarray, up_to: int,
+                 direction: int, entry: float) -> list:
+    """Opposing pools ahead of ``entry``: confirmed swing extremes
+    (fractal n=3) confirmed by bar ``up_to`` — causal, bars <= up_to
+    only.  The first pool is the TP1 candidate, the next is TP2."""
+    highs, lows = confirmed_swings(h, l, up_to, n=3)
+    if direction == 1:
+        pools = [p for _, p in highs if p > entry]
+    else:
+        pools = [p for _, p in lows if p < entry]
+    return sorted(pools, key=lambda p: (p - entry) * direction)
+
+
+def declare_floor_ladder(*, entry: float, stop: float, direction: int,
+                         pools=()):
+    """The S1 Nina ladder (``live.shared_mechanisms.declare_ladder``),
+    floor-aware: TP1 is the first pool at/above the 1.50R floor; when
+    no pool clears the floor, TP1 is the 1.5R rung itself (the
+    validated fixed target as conservative fallback — never a
+    sub-floor pool).  TP2 is the next structure >= TP1 + 1R step,
+    else the next R rung; TP3 is the open runner.  Fractions are the
+    desk's standing 50/25/25.
+
+    The 1.50R floor is the conservative fallback from hot scalp, NOT
+    a Nina number — no record settles one for this setup.
+    """
+    risk = (entry - stop) * direction
+    if risk <= 0:
+        return declare_ladder(entry=entry, stop=stop,
+                              direction=direction)
+    floor_px = entry + direction * R_FLOOR * risk
+    ahead = sorted(
+        (float(p) for p in (pools or [])
+         if (float(p) - entry) * direction > 0),
+        key=lambda p: (p - entry) * direction)
+    at_floor = [p for p in ahead
+                if (p - entry) * direction / risk >= R_FLOOR]
+    targets = at_floor if at_floor else [floor_px]
+    return declare_ladder(entry=entry, stop=stop, direction=direction,
+                          targets=targets)
+
+
+def _simulate_ladder(zone: FVGZone, touch_idx: int,
+                     o: np.ndarray, h: np.ndarray, l: np.ndarray,
+                     c: np.ndarray, pools=None) -> tuple | None:
+    """The ladder exit machine on the VALIDATED fill model.
+
+    Entry/stop/risk come from :func:`_fill` (byte-identical fill:
+    0.10 ATR penetration, first-touch, edge price); invalidation,
+    stop and the 48-bar hold are the control's rules verbatim
+    (invalidation first, stop wins a same-bar stop+target, unresolved
+    legs dropped at the hold — never booked).  Only the target
+    changes: TP1/TP2 bank 50%/25% via the S1 ``ladder_progress``
+    execution; the runner (25%) rides until invalidation, stop, or
+    the hold (dropped at the hold, like the control's unresolved
+    trades).  ``pools`` overrides the confirmed-swing pool list
+    (tests / callers with their own structure read); None builds it
+    causally from bars <= ``touch_idx``.
+
+    Returns ``(entry, stop, r_net, exit_idx, reason, metrics)`` or
+    None when the touch fails the fill model, or when nothing banked
+    and the hold expired (dropped, as the control drops unresolved
+    trades).  ``metrics`` carries MFE/MAE in R, target reach rates
+    and the banked legs — the per-family measurement (roster §4d).
+    """
+    fill = _fill(zone, touch_idx, h, l, c)
+    if fill is None:
+        return None
+    entry, stop, _target, risk = fill
+    d = zone.direction
+    n = len(c)
+    if pools is None:
+        pools = _pools_ahead(h, l, touch_idx, d, entry)
+    ladder = declare_floor_ladder(entry=entry, stop=stop, direction=d,
+                                  pools=pools)
+    banked: dict[str, float] = {}
+    banked_roles: list[str] = []
+    mfe, mae = 0.0, 0.0
+    r_net = exit_idx = reason = None
+    last = min(touch_idx + MAX_HOLD_BARS, n - 1)
+    for k in range(touch_idx + 1, last + 1):
+        mfe = max(mfe, (h[k] - entry) * d / risk)
+        mae = min(mae, (l[k] - entry) * d / risk)
+        banked_r = sum(banked.values())
+        remaining = 1.0 - sum(
+            leg["fraction"] for leg in ladder.legs
+            if leg["role"] in banked)
+        if d == 1 and c[k] < zone.bottom:
+            exit_r = (c[k] - entry) / risk
+            r_net, exit_idx, reason = (
+                banked_r + remaining * exit_r, k, "invalidation")
+            break
+        if d == -1 and c[k] > zone.top:
+            exit_r = (entry - c[k]) / risk
+            r_net, exit_idx, reason = (
+                banked_r + remaining * exit_r, k, "invalidation")
+            break
+        if d == 1 and l[k] <= stop:
+            r_net, exit_idx, reason = (
+                banked_r + remaining * -1.0, k, "stop")
+            break
+        if d == -1 and h[k] >= stop:
+            r_net, exit_idx, reason = (
+                banked_r + remaining * -1.0, k, "stop")
+            break
+        price = h[k] if d == 1 else l[k]
+        prog = ladder_progress(ladder=ladder, direction=d, price=price,
+                               banked=banked_roles, thesis_holds=True)
+        for role, _leg_price, frac in prog["bank"]:
+            leg = next(leg for leg in ladder.legs
+                       if leg["role"] == role)
+            banked[role] = frac * leg["r_multiple"]
+            banked_roles.append(role)
+    if r_net is None:
+        # Hold expiry: banked legs keep their R, unbanked legs are
+        # dropped (never booked) — the control's unresolved rule.
+        if not banked:
+            return None
+        r_net, exit_idx, reason = sum(banked.values()), last, "hold"
+    metrics = {
+        "mfe_r": mfe, "mae_r": mae,
+        "tp1_reached": "tp1" in banked,
+        "tp2_reached": "tp2" in banked,
+        "legs_banked": list(banked_roles),
+        "tp1_price": ladder.tp1, "tp2_price": ladder.tp2,
+        "runner_price": ladder.runner,
+        "tp1_r": ladder.legs[0]["r_multiple"],
+        "tp2_r": ladder.legs[1]["r_multiple"],
+    }
+    return entry, stop, r_net, exit_idx, reason, metrics
+
+
+# ------------------------------------------- roster §4c: HTF context
+# (scored input, NOT a veto — measure first, gate later)
+def htf_context_score(*, zone: FVGZone, touch_idx: int,
+                      o: np.ndarray, h: np.ndarray, l: np.ndarray,
+                      c: np.ndarray, volume=None) -> dict:
+    """Paul-confluence HTF context as a scored input (0..4), never a
+    veto: the caller records the score and trades the setup anyway —
+    gating comes only after the score-vs-R measurement separates.
+
+    Components, all causal (bars <= ``touch_idx``):
+
+    - ``fresh_zone``: the zone formed within 24 bars of the touch
+      (the CHOCH fresh scale — a conservative choice, named as such).
+    - ``trendline``: the zone's near edge sits within 0.25 ATR of
+      the two-point line through the last two confirmed swing lows
+      (long) / highs (short), extended to the touch bar.
+    - ``fib_0.5``: the near edge sits within 0.25 ATR of the 0.5
+      retracement of the last confirmed swing leg (high<->low).
+    - ``poc``: the near edge sits within 0.25 ATR of the volume POC
+      (max-volume close bin over the last 100 bars).  0 when no
+      volume series is supplied — unknown reads 0, never 1.
+
+    The 0.25-ATR tolerance is the repo's stop-buffer scale, taken as
+    the conservative choice; no record settles a tighter one.
+    """
+    a = _atr(h, l, c, touch_idx)
+    tol = 0.25 * a if a > 0 else 0.0
+    d = zone.direction
+    edge = zone.top if d == 1 else zone.bottom
+    comps = {"fresh_zone": 0, "trendline": 0, "fib_0.5": 0, "poc": 0}
+    comps["fresh_zone"] = 1 if (touch_idx - zone.formed_idx) <= 24 else 0
+    highs, lows = confirmed_swings(h, l, touch_idx, n=3)
+    if d == 1 and len(lows) >= 2:
+        (i1, p1), (i2, p2) = lows[-2], lows[-1]
+        if i2 > i1:
+            line = p2 + (p2 - p1) / (i2 - i1) * (touch_idx - i2)
+            comps["trendline"] = 1 if abs(edge - line) <= tol else 0
+    if d == -1 and len(highs) >= 2:
+        (i1, p1), (i2, p2) = highs[-2], highs[-1]
+        if i2 > i1:
+            line = p2 + (p2 - p1) / (i2 - i1) * (touch_idx - i2)
+            comps["trendline"] = 1 if abs(edge - line) <= tol else 0
+    if highs and lows:
+        (_ih, ph), (_il, pl) = highs[-1], lows[-1]
+        fib_half = (ph + pl) / 2.0
+        comps["fib_0.5"] = 1 if abs(edge - fib_half) <= tol else 0
+    if volume is not None and a > 0:
+        v = np.asarray(volume, dtype=float)
+        lo = max(0, touch_idx - 99)
+        closes = c[lo:touch_idx + 1]
+        vols = v[lo:touch_idx + 1]
+        if len(closes) >= 10 and np.isfinite(vols).all() \
+                and vols.sum() > 0:
+            edges = np.linspace(l[lo:touch_idx + 1].min(),
+                                h[lo:touch_idx + 1].max(), 21)
+            idx = np.clip(np.digitize(closes, edges) - 1, 0, 19)
+            sums = np.bincount(idx, weights=vols, minlength=20)
+            poc = (edges[int(np.argmax(sums))]
+                   + edges[int(np.argmax(sums)) + 1]) / 2.0
+            comps["poc"] = 1 if abs(edge - poc) <= tol else 0
+    return {"score": sum(comps.values()), "components": comps}
+
+
+# ------------------------------------------- roster §4d: fill-R
+# re-measurement (per-family metric: fill-R vs edge-R)
+def remeasure_fill_r(*, edge_entry: float, live_fill: float,
+                     stop: float, direction: int, target: float
+                     ) -> dict:
+    """R on the actual live fill vs the edge fill, for one target.
+
+    ``edge_entry`` is the limit edge the batch grades; ``live_fill``
+    is the price the trade actually happens at (next bar's open on
+    the live path — the paper executor fills there, not at the
+    edge).  Both R's are measured on their own risk distance
+    (fill-to-stop), so a worse fill shrinks the reward AND widens
+    the risk.  Pure measurement — the caller journals it; the
+    A/B record (prove/fvg) carries the family aggregates.
+    """
+    d = int(direction)
+    edge_risk = (edge_entry - stop) * d
+    fill_risk = (live_fill - stop) * d
+    edge_r = ((target - edge_entry) * d / edge_risk
+              if edge_risk > 0 else 0.0)
+    fill_r = ((target - live_fill) * d / fill_risk
+              if fill_risk > 0 else 0.0)
+    return {"edge_r": float(edge_r), "fill_r": float(fill_r),
+            "delta_r": float(fill_r - edge_r),
+            "below_floor": bool(fill_r < R_FLOOR)}
+
+
 def _arrays(df):
     return (
         df["open"].to_numpy(dtype=float),
@@ -226,13 +469,34 @@ class FVGLimitPlaybook(Playbook):
     # ------------------------------------------------------- batch path
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         o, h, l, c = _arrays(ctx.df)
+        volume = (ctx.df["volume"].to_numpy(dtype=float)
+                  if "volume" in ctx.df else None)
         out: list[Candidate] = []
         for zone, touch_idx in _first_touch_events(h, l):
-            sim = _simulate(zone, touch_idx, o, h, l, c)
-            if sim is None:
-                continue
-            entry, stop, target, r, exit_idx, reason = sim
+            # HTF context is a SCORED input (roster §4c), never a veto:
+            # recorded on every candidate, gating comes only after the
+            # score-vs-R measurement separates.
+            htf = htf_context_score(zone=zone, touch_idx=touch_idx,
+                                    o=o, h=h, l=l, c=c, volume=volume)
             d = zone.direction
+            if LADDER_ADOPTED:
+                lad = _simulate_ladder(zone, touch_idx, o, h, l, c)
+                if lad is None:
+                    continue
+                entry, stop, r, exit_idx, reason, metrics = lad
+                targets = [metrics["tp1_price"], metrics["tp2_price"],
+                           metrics["runner_price"]]
+                exit_note = (
+                    f"ladder TP1 {targets[0]:.1f} / TP2 "
+                    f"{targets[1]:.1f} / runner {targets[2]:.1f}")
+            else:
+                sim = _simulate(zone, touch_idx, o, h, l, c)
+                if sim is None:
+                    continue
+                entry, stop, target, r, exit_idx, reason = sim
+                targets = [target]
+                metrics = None
+                exit_note = f"target {target:.1f} ({TARGET_R}R)"
             sig = GoldenSignal(
                 index=touch_idx,
                 timestamp=ctx.df.index[touch_idx],
@@ -243,7 +507,7 @@ class FVGLimitPlaybook(Playbook):
                 entry_zone=(entry, entry),
                 entry_ref=entry,
                 invalidation=stop,
-                targets=[target],
+                targets=targets,
                 atr=_atr(h, l, c, touch_idx),
             )
             outcome = Outcome(
@@ -257,18 +521,24 @@ class FVGLimitPlaybook(Playbook):
                 f"edge {entry:.1f} of zone {zone.bottom:.1f}-{zone.top:.1f} "
                 f"(formed bar {zone.formed_idx}), fill required "
                 f">={MIN_FILL_PENETRATION_ATR:.2f} ATR penetration, stop "
-                f"{stop:.1f}, target {target:.1f} ({TARGET_R}R)"
+                f"{stop:.1f}, {exit_note}, HTF context "
+                f"{htf['score']}/4 {htf['components']}"
             )
+            context = {
+                "touch_index": touch_idx,
+                "edge": entry, "stop": stop,
+                "zone_top": zone.top, "zone_bottom": zone.bottom,
+                "zone_formed_idx": zone.formed_idx,
+                "direction": d,
+                "htf_context": htf,
+            }
+            if metrics is not None:
+                context["ladder_metrics"] = {
+                    k: v for k, v in metrics.items()}
             out.append(Candidate(
                 playbook=self.name, outcome=outcome,
                 base_score=SLEEVE_BASE_SCORE, thesis=thesis,
-                context={
-                    "touch_index": touch_idx,
-                    "edge": entry, "stop": stop,
-                    "zone_top": zone.top, "zone_bottom": zone.bottom,
-                    "zone_formed_idx": zone.formed_idx,
-                    "direction": d,
-                }))
+                context=context))
         return out
 
     def check_live_signal(self, signal, ctx: EngineContext,
@@ -324,18 +594,31 @@ class FVGLimitPlaybook(Playbook):
                 continue
             entry, stop, target, _risk = fill
             d = z.direction
+            # HTF context rides the live signal as a scored input
+            # (roster §4c, never a veto; no volume series on the live
+            # path, so the POC component reads 0 — unknown, not 1).
+            htf = htf_context_score(zone=z, touch_idx=t, o=o, h=h,
+                                    l=l, c=c, volume=None)
+            if LADDER_ADOPTED:
+                pools = _pools_ahead(h, l, t, d, entry)
+                ladder = declare_floor_ladder(
+                    entry=entry, stop=stop, direction=d, pools=pools)
+                targets = [ladder.tp1, ladder.tp2, ladder.runner]
+            else:
+                targets = [target]
             sig = GoldenSignal(
                 index=t, timestamp=None, direction=d,
                 score=SLEEVE_BASE_SCORE, kind="fvg_limit",
                 factors=["fvg_first_touch"],
                 entry_zone=(entry, entry), entry_ref=entry,
-                invalidation=stop, targets=[target],
+                invalidation=stop, targets=targets,
                 atr=_atr(h, l, c, t),
             )
             sig.live_context = {
                 "touch_index": t, "edge": entry, "stop": stop,
                 "zone_top": z.top, "zone_bottom": z.bottom,
                 "zone_formed_idx": z.formed_idx, "direction": d,
+                "htf_context": htf,
             }
             out.append(sig)
         return out

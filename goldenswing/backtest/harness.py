@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from ..golden.detector import DetectorConfig, GoldenSignal, GoldenSwingDetector
+from ..live.shared_mechanisms import R_FLOOR, assess_r_floor, declare_ladder
 from ..reader.reader import MarketReader
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1
 
@@ -44,6 +45,11 @@ class Outcome:
     hold_bars: int
     partial_taken: bool = False   # v2: partial exit filled at first pool
     wicked_inv: bool = False      # v2: price crossed the *raw* invalidation
+    ladder: bool = False          # v2-ladder: Nina ladder (opt-in) ran
+    tp1_taken: bool = False       # v2-ladder: TP1 leg banked
+    tp2_taken: bool = False       # v2-ladder: TP2 leg banked
+    tp1_price: float | None = None  # v2-ladder: planned TP1 (floor-checked)
+    tp2_price: float | None = None  # v2-ladder: planned TP2
 
 
 def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
@@ -121,6 +127,22 @@ class ExitConfig:
     - the 72-bar time stop still closes whatever is left.
     R is measured on the *buffered* stop, so 1% risk sizing automatically
     shrinks the position to pay for the wider stop.
+
+    ``nina_ladder`` (opt-in, default False) replaces the partial+trail
+    with the shared S1 Nina ladder (``live/shared_mechanisms.py`` — reused,
+    never re-built here): TP1 at the first pool/structure, TP2 at the next
+    structure at least 1.0R beyond TP1, TP3 an open runner on the same
+    trail; fractions 50/25/25.  Before the ladder is declared, R is
+    re-measured on the ACTUAL fill (the next bar's open — the price the
+    trade happens at, never the signal bar's close) against the 1.50R
+    floor (``R_FLOOR``: the hot-scalp conservative fallback, NOT a
+    Nina number); the trade is refused when no target ahead clears the
+    floor, and the first target is moved to the first clearing target
+    when the nearest pool sits below it.  With no target ahead the
+    floor cannot be measured — per the S1 contract the trade proceeds
+    on the plain R-rung ladder (TP1 +1R, TP2 +2R, runner +3R).
+    Default False on purpose: the ladder is opt-in per playbook, so no
+    other playbook's validated exits change when this flag is added.
     """
 
     horizon: int = HORIZON
@@ -130,11 +152,161 @@ class ExitConfig:
     partial_min_r: float = 1.0
     trail_trigger_r: float = 1.5
     trail_dist_r: float = 1.0
+    nina_ladder: bool = False
+
+
+def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
+                               exits: ExitConfig) -> Outcome | None:
+    """``simulate_signal_v2`` with the shared S1 Nina ladder (opt-in).
+
+    Same entry (next bar's open — the actual fill), same buffered stop,
+    same cost, same 72-bar horizon, same stop-first ordering as v2.
+    What changes is only the exit shape: TP1 banks 50% at the first
+    pool/structure, TP2 banks 25% at the next structure at least 1.0R
+    beyond TP1, and the last 25% is an open runner on v2's trail
+    (``trail_trigger_r`` / ``trail_dist_r`` from the same config).
+
+    Fill-R re-measurement (S1 ``assess_r_floor``, on the actual fill):
+    the trade is refused when no target ahead clears the 1.50R floor,
+    and TP1 moves to the first clearing target when the nearest pool
+    sits below it.  When no target lies ahead at all the floor cannot
+    be measured — per the S1 contract the gate refuses only what it
+    can measure, so the trade proceeds on the plain R-rung ladder
+    ``declare_ladder`` builds when no structural targets exist
+    (TP1 +1R, TP2 +2R, runner +3R).  Refusals are visible as ``None``
+    outcomes, so a re-validation can count them.
+    """
+    t = sig.index
+    n = len(df)
+    if t + 1 >= n:
+        return None
+    open_ = df["open"].to_numpy(dtype=float)
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
+    close = df["close"].to_numpy(dtype=float)
+
+    d = sig.direction
+    entry = open_[t + 1]
+    inv = sig.invalidation
+    buffer = exits.stop_buffer_atr * sig.atr if sig.atr > 0 else 0.0
+    stop0 = inv - d * buffer
+    risk = (entry - stop0) * d
+    if risk <= 0:
+        return None
+
+    # R on the actual fill: refuse when the fill collapses R below the
+    # floor, plan to the first clearing target when the nearest pool is
+    # sub-floor.  (1.50R is the hot-scalp conservative fallback, NOT a
+    # Nina number — see live/shared_mechanisms.R_FLOOR_NOTE.)
+    floor = assess_r_floor(entry_fill=entry, stop=stop0, direction=d,
+                           targets=sig.targets, spread=0.0)
+    if floor["decision"] == "refuse":
+        return None
+    planned_tp1 = floor["planned_target"]
+    if planned_tp1 is None:
+        # No target ahead: the floor cannot be measured, and the S1
+        # contract refuses only what it can measure — proceed on the
+        # plain R-rung ladder (TP1 +1R, TP2 +2R, runner +3R).
+        ladder = declare_ladder(entry=entry, stop=stop0, direction=d,
+                                targets=[])
+    else:
+        # The S1 ladder, declared on the floor-planned TP1: TP1 is the
+        # first target at/above it, TP2 the next structure >= 1.0R
+        # beyond TP1 (else the next R rung), the runner the next beyond
+        # TP2 (else the next R rung).  Fractions are the desk's
+        # standing 50/25/25.
+        ahead = [p for p in sig.targets
+                 if (p - entry) * d >= (planned_tp1 - entry) * d]
+        ladder = declare_ladder(entry=entry, stop=stop0, direction=d,
+                                targets=ahead)
+        if ladder.tp1 is not None and \
+                (ladder.tp1 - entry) * d / risk < R_FLOOR:
+            return None  # declared TP1 must clear the floor on the fill
+    if ladder.tp1 is None or ladder.tp2 is None:
+        return None
+    tp1, tp2 = float(ladder.tp1), float(ladder.tp2)
+    frac1 = float(ladder.legs[0]["fraction"])
+    frac2 = float(ladder.legs[1]["fraction"])
+
+    last = min(t + exits.horizon, n - 1)
+    r_banked = 0.0
+    rest_frac = 1.0
+    tp1_done = tp2_done = False
+    wicked = False
+    best_r = 0.0
+    trail_level: float | None = None
+    exit_price, exit_idx, reason = float(close[last]), last, "timeout"
+
+    for k in range(t + 1, last + 1):
+        # did price cross the raw invalidation this bar? (fact, recorded
+        # regardless of what the buffered stop does with it)
+        if (d == 1 and low[k] < inv) or (d == -1 and high[k] > inv):
+            wicked = True
+        # 1. stops first (conservative, as Phase 1): buffered structural
+        #    stop, tightened by any trailing level set from bars < k.
+        active_stop = stop0
+        stop_is_trail = False
+        if trail_level is not None and (
+                (d == 1 and trail_level > active_stop)
+                or (d == -1 and trail_level < active_stop)):
+            active_stop, stop_is_trail = trail_level, True
+        stop_hit = low[k] <= active_stop if d == 1 else high[k] >= active_stop
+        if stop_hit:
+            # gapped through the stop: take the open, else the stop level
+            exit_price = (min(open_[k], active_stop) if d == 1
+                          else max(open_[k], active_stop))
+            exit_idx = k
+            reason = "trail" if stop_is_trail else "stop"
+            break
+        # 2. TP1 bank (50%), then TP2 bank (25%) — a bar that gaps
+        #    through both levels banks both, in order.
+        if not tp1_done:
+            crossed = high[k] >= tp1 if d == 1 else low[k] <= tp1
+            if crossed:
+                fill = tp1
+                if (d == 1 and open_[k] > tp1) or \
+                        (d == -1 and open_[k] < tp1):
+                    fill = open_[k]  # gapped through: take the open
+                r_banked += frac1 * d * (fill - entry) / risk
+                rest_frac -= frac1
+                tp1_done = True
+        if tp1_done and not tp2_done:
+            crossed = high[k] >= tp2 if d == 1 else low[k] <= tp2
+            if crossed:
+                fill = tp2
+                if (d == 1 and open_[k] > tp2) or \
+                        (d == -1 and open_[k] < tp2):
+                    fill = open_[k]  # gapped through: take the open
+                r_banked += frac2 * d * (fill - entry) / risk
+                rest_frac -= frac2
+                tp2_done = True
+        # 3. update best excursion / trailing level for the NEXT bar —
+        #    the runner (and any unbanked TP2 leg) rides this trail.
+        fav = high[k] if d == 1 else low[k]
+        best_r = max(best_r, d * (fav - entry) / risk)
+        if best_r >= exits.trail_trigger_r:
+            lvl = entry + d * (best_r - exits.trail_dist_r) * risk
+            if trail_level is None or (d == 1 and lvl > trail_level) or \
+                    (d == -1 and lvl < trail_level):
+                trail_level = lvl
+    else:
+        exit_price, exit_idx, reason = float(close[last]), last, "timeout"
+
+    r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
+        - exits.cost / risk
+    return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
+                   exit_reason=reason, r_net=float(r_net),
+                   hold_bars=exit_idx - t, partial_taken=tp1_done,
+                   wicked_inv=wicked, ladder=True,
+                   tp1_taken=tp1_done, tp2_taken=tp2_done,
+                   tp1_price=tp1, tp2_price=tp2)
 
 
 def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
                        exits: ExitConfig | None = None) -> Outcome | None:
     exits = exits or ExitConfig()
+    if exits.nina_ladder:
+        return _simulate_signal_v2_ladder(df, sig, exits)
     t = sig.index
     n = len(df)
     if t + 1 >= n:

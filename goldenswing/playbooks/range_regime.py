@@ -31,39 +31,54 @@ Shared anatomy (all four):
   range recomputed every 24 bars (causal cache) and pre-simulates
   with the standard harness.
 
-Patterns (mutually exclusive on the same bar by construction):
+Patterns (mutually exclusive on the same bar by construction — CLAIM
+REFUTED on the recorded window, Wave-3 Group F): the QM/sweep overlap
+fired on 7 bars and the sweep/mean-reversion overlap on 6 bars, so
+``range_qm`` and ``range_mean_reversion`` now STAND DOWN whenever
+``range_sweep_reclaim`` fires on the same bar (the confirmed sweep is
+the stronger read); pinned by ``test_qm_stands_down_when_sweep_fires_
+same_bar`` / ``test_meanrev_stands_down_when_sweep_fires_same_bar``.
 
 - ``range_sweep_reclaim``: sweep bar wicks BEYOND the edge level and
   closes back INSIDE; confirm bar closes further inside.  Trade
-  back to mid.
+  back to mid.  RANGE EXIT (adopted Wave-3): TP1 mid, TP2 opposite
+  edge, 50/50, no runner — the mid is the trade, not a partial.
 - ``range_qm``: QM head beyond the edge, pullback inside, failed
   retest (lower high / higher low), close through the neckline.
-  Trade to mid.
+  Trade to mid.  DEMOTED Wave-3 (live=False): v2 control PF 1.15
+  full, H1 1.21 / H2 1.09 on the recorded window — cannot clear
+  PF 1.10 on both halves; the range exit is worse on H2.
 - ``range_mean_reversion``: rejection wick INSIDE the edge band
   (touched the band, never exceeded the level) + close back
-  inside.  Trade to mid.  (A wick beyond the level is a sweep,
-  not a mean-reversion touch — the two never double-fire.)
+  inside.  Trade to mid.  DEMOTED Wave-3 (live=False): v2 control
+  PF 0.99 full, H1 0.83 / H2 1.32 — weakest range signal, and the
+  3x wick filter is worse than 2x on the same window.
 - ``range_compression_breakout``: range compressed + entry bar
   CLOSES beyond the edge with displacement.  Trade outward, target
-  the measured move (edge +/- width), stop just inside the edge.
-  Breakouts leave the zone, so the live tick clock arms them on
-  the breakout close (see ``MT5Runner._evaluate_live_tick``) —
-  the touch-arm path cannot carry them, by construction.
+  the measured move (edge +/- width), stop beyond the breakout
+  bar's OPPOSITE extreme + 0.25 ATR (Wave-3 §15b — never inside
+  the edge).  Live exit stays v2; the ladder was measured and
+  rejected (H2 R worse than the v2 control).
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
-from ..backtest.harness import Outcome, simulate_signal_v2
+from ..backtest.harness import COST_PER_OZ, HORIZON, Outcome, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.range import RangeDef, RangeDetector, detect_range
+from ..live.shared_mechanisms import R_FLOOR
 from .base import Candidate, EngineContext, Playbook
 
 STOP_BUFFER_ATR = 0.25
 MIN_SWEEP_ATR = 0.15    # sweep must clear the edge by this much (noise)
 RANGE_RECOMPUTE_BARS = 24  # candidates(): range cache refresh cadence
+# Range-exit trail (runner leg only — the breakout's TP3): same v2
+# trail shape (trigger 1.5R, distance 1.0R).
+RANGE_TRAIL_TRIGGER_R = 1.5
+RANGE_TRAIL_DIST_R = 1.0
 
 
 def _arrays(df):
@@ -85,6 +100,213 @@ def _wick_ratio(o: float, h: float, l: float, c: float,
     return wick / body
 
 
+def attainable_r_to_target(*, entry_fill: float, stop: float,
+                           direction: int, target: float) -> float:
+    """R from the ACTUAL fill to a target, on the traded (buffered) stop.
+
+    The attainable-entry check (§12b/§13b/§14b/§15): a sweep that
+    already reclaimed most of the range leaves <1.50R to the mid and
+    is not a trade — but only where the measurement supports refusing
+    (see ``_RangeBase.enforce_attainable_r``: adopted for the breakout
+    only; for sweep/QM/mean-reversion the 1.50R floor refuses 51%/90%
+    of signals and the refused set is net positive, so the check is
+    measured-and-rejected, not live).  ``R_FLOOR`` is the hot-scalp
+    conservative fallback, not a Paul/Nina number.
+    """
+    risk = (entry_fill - stop) * direction
+    if risk <= 0:
+        return 0.0
+    return direction * (target - entry_fill) / risk
+
+
+def compression_score(*, width_atr: float, displacement_atr: float,
+                      confirm_body_atr: float) -> float:
+    """Breakout score from range width, displacement size and
+    confirmation strength (§15d) — replacing the hardcoded 64.0.
+
+    Components use the family's existing ad-hoc scale (base 60 +
+    ``min(cap, k * x / atr)`` shapes, same as the sibling scores).
+    The width component saturates at ~6x ATR, the MEDIAN range width
+    measured on the recorded validation window — that normalisation
+    is grounded, the weights are NOT calibrated OOS: this score is
+    uncalibrated, same status as the other three range scores, and
+    must not be presented as measured.  Cap 78.0, the family cap.
+    """
+    width_part = min(5.0, 5.0 * width_atr / 6.0)
+    disp_part = min(10.0, 10.0 * displacement_atr)
+    body_part = min(5.0, 5.0 * confirm_body_atr)
+    return min(60.0 + disp_part + width_part + body_part, 78.0)
+
+
+def _breakout_absorption(o, h, l, c, v, t: int, level: float,
+                         direction: int, atr_value: float) -> dict:
+    """Paul §7 absorption read on the breakout bar: volume + the
+    displacement back against the level (same thresholds as the
+    killzone/judas absorption read — volume >= median of the prior
+    20 bars, rejection >= 0.25 ATR).
+
+    SCORED EVIDENCE ONLY — never a gate, never a veto, never a
+    score change.  Without volume the read is "unavailable"
+    (score None): a displacement-only number is not the same read.
+    """
+    a = float(atr_value or 0.0)
+    if a > 0:
+        if direction == 1:
+            rejection = (float(c[t]) - float(l[t])) / a
+        else:
+            rejection = (float(h[t]) - float(c[t])) / a
+        body = (float(c[t]) - float(o[t])) * direction / a
+    else:
+        rejection = 0.0
+        body = 0.0
+    volume_ratio = None
+    if v is not None:
+        vols = [float(x) for x in v[max(0, t - 20):t]]
+        if len(vols) >= 5:
+            med = float(np.median(vols))
+            if med > 0:
+                volume_ratio = float(v[t]) / med
+    points = 0
+    if volume_ratio is not None and volume_ratio >= 1.0:
+        points += 1
+    if rejection >= 0.25:
+        points += 1
+    if volume_ratio is None:
+        read = "unavailable"
+        score = None
+    elif points == 2:
+        read = "absorbed"
+        score = 2
+    elif points == 1:
+        read = "partial"
+        score = 1
+    else:
+        read = "none"
+        score = 0
+    return {"volume_ratio": volume_ratio, "rejection_atr": rejection,
+            "body_atr": body, "score": score, "read": read}
+
+
+def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
+                        tp2_price: float, tp1_price: float | None = None,
+                        runner: bool = False,
+                        frac1: float = 0.5) -> Outcome | None:
+    """The RANGE exit (§12a/§13a/§14a/§15a), inside this file — the
+    shared harness is NOT modified.
+
+    TP1 banks ``frac1`` at the first structural target (the range
+    mid for fades; the 1.50R rung for the breakout, passed in as
+    ``tp1_price``), TP2 banks the rest at the second structural
+    target (the opposite edge for fades; the measured move for the
+    breakout) and CLOSES the trade — runner none, a range trade
+    closes at the opposite edge by definition.  With ``runner=True``
+    (breakout only) TP2 banks 25% and the last 25% rides v2's trail
+    as an open runner (TP3).  Same entry (next bar's open — the
+    actual fill), same buffered stop, same cost, same 72-bar horizon
+    and same stop-first ordering as v2; only the exit shape changes.
+    """
+    t = sig.index
+    n = len(df)
+    if t + 1 >= n:
+        return None
+    open_ = df["open"].to_numpy(dtype=float)
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
+    close = df["close"].to_numpy(dtype=float)
+    d = sig.direction
+    entry = open_[t + 1]
+    stop0 = sig.invalidation - d * STOP_BUFFER_ATR * sig.atr \
+        if sig.atr > 0 else sig.invalidation
+    risk = (entry - stop0) * d
+    if risk <= 0:
+        return None
+    tp1 = float(sig.targets[0]) if tp1_price is None \
+        else float(tp1_price)
+    tp2 = float(tp2_price)
+    if (tp1 - entry) * d <= 0 or (tp2 - entry) * d <= 0:
+        return None
+    last = min(t + HORIZON, n - 1)
+    r_banked = 0.0
+    rest_frac = 1.0
+    tp1_done = tp2_done = False
+    best_r = 0.0
+    trail_level: float | None = None
+    exit_price, exit_idx, reason = float(close[last]), last, "timeout"
+    for k in range(t + 1, last + 1):
+        active_stop = stop0
+        stop_is_trail = False
+        if trail_level is not None and (
+                (d == 1 and trail_level > active_stop)
+                or (d == -1 and trail_level < active_stop)):
+            active_stop, stop_is_trail = trail_level, True
+        stop_hit = low[k] <= active_stop if d == 1 \
+            else high[k] >= active_stop
+        if stop_hit:
+            exit_price = (min(open_[k], active_stop) if d == 1
+                          else max(open_[k], active_stop))
+            exit_idx = k
+            reason = "trail" if stop_is_trail else "stop"
+            break
+        if not tp1_done:
+            crossed = high[k] >= tp1 if d == 1 else low[k] <= tp1
+            if crossed:
+                fill = tp1
+                if (d == 1 and open_[k] > tp1) or \
+                        (d == -1 and open_[k] < tp1):
+                    fill = open_[k]
+                r_banked += frac1 * d * (fill - entry) / risk
+                rest_frac -= frac1
+                tp1_done = True
+        if tp1_done and not tp2_done:
+            crossed = high[k] >= tp2 if d == 1 else low[k] <= tp2
+            if crossed:
+                fill = tp2
+                if (d == 1 and open_[k] > tp2) or \
+                        (d == -1 and open_[k] < tp2):
+                    fill = open_[k]
+                frac2 = (1.0 - frac1) if not runner else 0.25
+                r_banked += frac2 * d * (fill - entry) / risk
+                rest_frac -= frac2
+                tp2_done = True
+                if not runner:
+                    exit_price, exit_idx, reason = fill, k, "target"
+                    break
+        fav = high[k] if d == 1 else low[k]
+        best_r = max(best_r, d * (fav - entry) / risk)
+        if runner and best_r >= RANGE_TRAIL_TRIGGER_R:
+            lvl = entry + d * (best_r - RANGE_TRAIL_DIST_R) * risk
+            if trail_level is None or (d == 1 and lvl > trail_level) \
+                    or (d == -1 and lvl < trail_level):
+                trail_level = lvl
+    else:
+        exit_price, exit_idx, reason = float(close[last]), last, "timeout"
+    r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
+        - COST_PER_OZ / risk
+    return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
+                   exit_reason=reason, r_net=float(r_net),
+                   hold_bars=exit_idx - t, partial_taken=tp1_done,
+                   ladder=True, tp1_taken=tp1_done, tp2_taken=tp2_done,
+                   tp1_price=tp1, tp2_price=tp2)
+
+
+def _sweep_reclaim_fires_at(o, h, l, c, j: int,
+                            range_def: RangeDef) -> bool:
+    """Does the sweep_reclaim detector fire at bar ``j``?  The exact
+    sweep conditions, factored out so QM and mean-reversion can stand
+    down on the same bar (the mutual-exclusion fix, §13d)."""
+    if j < 2:
+        return False
+    atr = range_def.atr
+    s = j - 1
+    short = h[s] > range_def.high + MIN_SWEEP_ATR * atr \
+        and c[s] < range_def.high \
+        and c[j] < c[s] and c[j] < range_def.high
+    long = l[s] < range_def.low - MIN_SWEEP_ATR * atr \
+        and c[s] > range_def.low \
+        and c[j] > c[s] and c[j] > range_def.low
+    return bool(short or long)
+
+
 def _to_signal(*, index, timestamp, direction, score, kind, factors,
                entry_ref, invalidation, targets, atr,
                context: dict) -> GoldenSignal:
@@ -104,6 +326,23 @@ class _RangeBase(Playbook):
     regime_scope = "range"
     session_scope = "any"
     hunting_ground = HuntingGround(excluded=set(), bonuses={})
+    # Wave-3 adoption flags (measured on the recorded window; see the
+    # A/B tests in tests/test_gs_roster_range.py — never hand-set):
+    # - range_exit_live: the range exit (TP1 mid / TP2 opposite edge,
+    #   no runner; breakout: TP1 1.50R rung / TP2 measured move /
+    #   TP3 runner) is the production exit.  Only the sweep adopts
+    #   it (H2 R -6.8 -> +18.1, PF 0.85 -> 1.53, full not worse).
+    #   QM and mean-reversion keep the v2 control (range exit worse
+    #   on H2 for both); the breakout keeps v2 too (ladder H2 R
+    #   worse than control) — its live arm is v2 + the structural
+    #   stop + the attainable-R refusal below.
+    # - enforce_attainable_r: refuse when R from the actual fill to
+    #   the primary target is below the 1.50R floor.  Adopted for
+    #   the breakout only (improves every half); measured-and-
+    #   rejected for sweep/QM/mean-reversion (refuses 51%/90% of
+    #   signals and the refused set is net positive).
+    range_exit_live = False
+    enforce_attainable_r = False
 
     def __init__(self) -> None:
         self._processed = -1  # last bar run through live_signal
@@ -125,7 +364,7 @@ class _RangeBase(Playbook):
 
     # -- detection hook: subclasses implement _detect_at(j) -> signal
     def _detect_at(self, o, h, l, c, j: int, range_def: RangeDef,
-                   ts) -> GoldenSignal | None:
+                   ts, v=None) -> GoldenSignal | None:
         raise NotImplementedError
 
     def _range_upto(self, df, j: int) -> RangeDef | None:
@@ -172,6 +411,8 @@ class _RangeBase(Playbook):
         past ``j``).  Yields ``(j, signal, range_def)``.
         """
         o, h, l, c = _arrays(df)
+        vols = df["volume"].to_numpy(dtype=float) \
+            if "volume" in df.columns else None
         cached: RangeDef | None = None
         cached_at = -1
         for j in range(start, end + 1):
@@ -185,7 +426,8 @@ class _RangeBase(Playbook):
                 cached_at = j
             if cached is None:
                 continue
-            sig = self._detect_at(o, h, l, c, j, cached, df.index[j])
+            sig = self._detect_at(o, h, l, c, j, cached, df.index[j],
+                                  v=vols)
             if sig is not None:
                 yield j, sig, cached
 
@@ -197,13 +439,39 @@ class _RangeBase(Playbook):
         self._processed = t
         return out
 
-    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+    def candidates(self, ctx: EngineContext,
+                   exit_mode: str | None = None) -> list[Candidate]:
+        """Pre-simulated candidates.
+
+        ``exit_mode``: "control" (v2 partial+trail, the base behaviour)
+        or "range" (the range exit).  Default (``None``) is the arm
+        the Wave-3 A/B adopted for this playbook
+        (``range_exit_live``): range for the sweep, control for the
+        other three.  The attainable-R refusal
+        (``enforce_attainable_r``) applies in both modes — it is an
+        entry gate, not an exit variant.
+        """
         df = ctx.df
         if df is None or len(df) < 40:
             return []
+        mode = exit_mode or ("range" if self.range_exit_live else "control")
+        opens = df["open"].to_numpy(dtype=float)
         out: list[Candidate] = []
         for j, sig, cached in self._scan(df, 0, len(df) - 1):
-            oc = simulate_signal_v2(df, sig)
+            if self.enforce_attainable_r:
+                if j + 1 >= len(df):
+                    continue
+                stop0 = sig.invalidation - sig.direction \
+                    * STOP_BUFFER_ATR * sig.atr
+                fill_r = attainable_r_to_target(
+                    entry_fill=float(opens[j + 1]), stop=stop0,
+                    direction=sig.direction, target=sig.targets[0])
+                if fill_r < R_FLOOR:
+                    continue
+            if mode == "range":
+                oc = self._range_outcome(df, sig, cached)
+            else:
+                oc = simulate_signal_v2(df, sig)
             if oc is None:
                 continue
             side = "long" if sig.direction > 0 else "short"
@@ -215,6 +483,28 @@ class _RangeBase(Playbook):
                 context={"range": cached.to_dict(),
                          **dict(sig.live_context or {})}))
         return out
+
+    def _range_outcome(self, df, sig, range_def):
+        """The range exit for one signal (§12a/§13a/§14a/§15a)."""
+        if self.name == "range_compression_breakout":
+            # TP1 = the 1.50R rung on the actual fill, TP2 = the
+            # measured move, TP3 = open runner on v2's trail.
+            d = sig.direction
+            entry = float(df["open"].to_numpy(dtype=float)[sig.index + 1]) \
+                if sig.index + 1 < len(df) else None
+            if entry is None:
+                return None
+            stop0 = sig.invalidation - d * STOP_BUFFER_ATR * sig.atr \
+                if sig.atr > 0 else sig.invalidation
+            risk = (entry - stop0) * d
+            if risk <= 0:
+                return None
+            tp1 = entry + d * R_FLOOR * risk
+            return simulate_range_exit(df, sig, tp2_price=sig.targets[0],
+                                       tp1_price=tp1, runner=True)
+        # Fades: TP1 = mid (sig.targets[0]), TP2 = opposite edge.
+        tp2 = range_def.low if sig.direction < 0 else range_def.high
+        return simulate_range_exit(df, sig, tp2_price=tp2)
 
     def export_state(self) -> dict:
         return {"processed": self._processed}
@@ -237,6 +527,9 @@ class RangeSweepReclaimPlaybook(_RangeBase):
     )
     live = True
     live_threshold = 60.0
+    # Wave-3: the range exit is ADOPTED for this playbook (H2 R
+    # -6.8 -> +18.1, PF 0.85 -> 1.53; full R +9.3 -> +22.7).
+    range_exit_live = True
     context_description = (
         "RANGE regime only (D1 flat + defined range). Sweep bar must "
         "wick beyond the edge level by >= 0.15 ATR and close back "
@@ -244,11 +537,19 @@ class RangeSweepReclaimPlaybook(_RangeBase):
         "sweep extreme + 0.25 ATR; target the range mid."
     )
 
-    def _detect_at(self, o, h, l, c, j, range_def, ts):
+    def _detect_at(self, o, h, l, c, j, range_def, ts, v=None):
         if j < 2:
             return None
         atr = range_def.atr
         s = j - 1  # sweep bar
+        # §12c breakout-contradiction read, as SCORED EVIDENCE first:
+        # a compressed range means the sweep may be the breakout's
+        # first leg, not a fade.  The signal still fires; the factor
+        # rides the thesis/context for the next calibration.  The
+        # block variant was measured and rejected (H2 R worse than
+        # the adopted range-only arm), so there is no block here.
+        factors_extra = ["compressed_range_breakout_contradiction"] \
+            if range_def.compressed else []
         # Short: sweep above the high edge.
         if h[s] > range_def.high + MIN_SWEEP_ATR * atr \
                 and c[s] < range_def.high \
@@ -261,7 +562,7 @@ class RangeSweepReclaimPlaybook(_RangeBase):
                 index=j, timestamp=ts, direction=-1,
                 score=min(score, 78.0), kind=self.name,
                 factors=["range_sweep_reclaim", "sweep_high",
-                         "reclaim"],
+                         "reclaim"] + factors_extra,
                 entry_ref=c[j],
                 invalidation=h[s] + STOP_BUFFER_ATR * atr,
                 targets=[range_def.mid], atr=atr,
@@ -280,7 +581,7 @@ class RangeSweepReclaimPlaybook(_RangeBase):
                 index=j, timestamp=ts, direction=+1,
                 score=min(score, 78.0), kind=self.name,
                 factors=["range_sweep_reclaim", "sweep_low",
-                         "reclaim"],
+                         "reclaim"] + factors_extra,
                 entry_ref=c[j],
                 invalidation=l[s] - STOP_BUFFER_ATR * atr,
                 targets=[range_def.mid], atr=atr,
@@ -295,9 +596,15 @@ class RangeQMPlaybook(_RangeBase):
     description = (
         "Quasimodo at a range edge: head beyond the edge, pullback "
         "inside, failed retest, close through the neckline. Trade "
-        "to mid; stop beyond the head."
+        "to mid; stop beyond the head. "
+        "WAVE-3 VERDICT: DEMOTED to shadow (live=False) — v2 control "
+        "PF 1.15 full, H1 1.21 / H2 1.09 on the recorded window; "
+        "cannot clear PF 1.10 on both halves, and the range exit is "
+        "worse on H2. The QM stands down when a sweep fires on the "
+        "same bar (§13d mutual-exclusion fix)."
     )
-    live = True
+    # Wave-3: DEMOTED to shadow — see the verdict in description.
+    live = False
     live_threshold = 60.0
     context_description = (
         "RANGE regime only (D1 flat + defined range). QM head must "
@@ -306,8 +613,15 @@ class RangeQMPlaybook(_RangeBase):
         "neckline. Stop beyond the head + 0.25 ATR; target mid."
     )
 
-    def _detect_at(self, o, h, l, c, j, range_def, ts):
+    def _detect_at(self, o, h, l, c, j, range_def, ts, v=None):
         atr = range_def.atr
+        # §13d mutual exclusion (PROVED FALSE pre-fix: 7 double-fire
+        # bars on the recorded window): when the sweep_reclaim
+        # detector fires on this bar, the QM stands down — one fires,
+        # the other stands down, and the confirmed sweep is the
+        # stronger read.
+        if _sweep_reclaim_fires_at(o, h, l, c, j, range_def):
+            return None
         # Search the last 20 bars for head -> pullback -> failed
         # retest, with the neckline break closing at j.
         lo = max(0, j - 20)
@@ -332,8 +646,15 @@ class RangeQMPlaybook(_RangeBase):
             if h[p2] < range_def.high - 0.5 * atr:
                 continue  # never tested the edge zone
             if c[j] < neckline:
+                # §13c: score the failed retest by depth (how far
+                # into the edge zone the retest reached) in addition
+                # to head depth.  Weighting is the conservative
+                # fallback, uncalibrated — same status as the
+                # sibling scores, never presented as measured.
+                retest_depth = (h[p2] - range_def.high) / atr
                 score = 62.0 + min(
-                    10.0, 10.0 * (head - range_def.high) / atr)
+                    10.0, 10.0 * (head - range_def.high) / atr) \
+                    + min(5.0, 5.0 * retest_depth)
                 return _to_signal(
                     index=j, timestamp=ts, direction=-1,
                     score=min(score, 76.0), kind=self.name,
@@ -344,6 +665,8 @@ class RangeQMPlaybook(_RangeBase):
                     context={"range": range_def.to_dict(),
                              "head": float(head),
                              "neckline": float(neckline),
+                             "retest_depth_atr": float(retest_depth),
+                             "retest_bar": int(p2),
                              "edge": range_def.high})
         # Long QM at the low edge (mirror).
         for p0 in range(lo, j - 2):
@@ -364,8 +687,10 @@ class RangeQMPlaybook(_RangeBase):
             if l[p2] > range_def.low + 0.5 * atr:
                 continue
             if c[j] > neckline:
+                retest_depth = (range_def.low - l[p2]) / atr
                 score = 62.0 + min(
-                    10.0, 10.0 * (range_def.low - head) / atr)
+                    10.0, 10.0 * (range_def.low - head) / atr) \
+                    + min(5.0, 5.0 * retest_depth)
                 return _to_signal(
                     index=j, timestamp=ts, direction=+1,
                     score=min(score, 76.0), kind=self.name,
@@ -376,6 +701,8 @@ class RangeQMPlaybook(_RangeBase):
                     context={"range": range_def.to_dict(),
                              "head": float(head),
                              "neckline": float(neckline),
+                             "retest_depth_atr": float(retest_depth),
+                             "retest_bar": int(p2),
                              "edge": range_def.low})
         return None
 
@@ -385,10 +712,20 @@ class RangeMeanReversionPlaybook(_RangeBase):
     description = (
         "Rejection wick inside the edge band (touched the band, "
         "never exceeded the level) + close back inside. Trade to "
-        "mid; stop beyond the wick extreme."
+        "mid; stop beyond the wick extreme. "
+        "WAVE-3 VERDICT: DEMOTED to shadow (live=False) — v2 control "
+        "PF 0.99 full, H1 0.83 / H2 1.32 on the recorded window; the "
+        "range exit is worse, and the 3x wick filter is worse than "
+        "2x. Weakest range signal by construction (wick only, no "
+        "sweep, no displacement)."
     )
-    live = True
+    # Wave-3: DEMOTED to shadow — see the verdict in description.
+    live = False
     live_threshold = 60.0
+    # §14c quality-control knob: the wick/body floor.  Default 2.0
+    # (as shipped); the 3x candidate was tested on the same window
+    # and rejected (full R and PF both worse), so 2.0 stays.
+    wick_min_ratio = 2.0
     context_description = (
         "RANGE regime only (D1 flat + defined range). The rejection "
         "bar's extreme must stay inside the edge band (level not "
@@ -397,12 +734,17 @@ class RangeMeanReversionPlaybook(_RangeBase):
         "the wick extreme + 0.25 ATR; target the mid."
     )
 
-    def _detect_at(self, o, h, l, c, j, range_def, ts):
+    def _detect_at(self, o, h, l, c, j, range_def, ts, v=None):
         atr = range_def.atr
+        # Mutual exclusion (§13d, same fix as QM): when the confirmed
+        # sweep fires on this bar, the wick-only signal stands down.
+        if _sweep_reclaim_fires_at(o, h, l, c, j, range_def):
+            return None
         # Short: rejection at the high edge band, bar j.
         if range_def.high - 0.5 * atr <= h[j] <= range_def.high \
                 and c[j] < range_def.high \
-                and _wick_ratio(o[j], h[j], l[j], c[j], -1) >= 2.0:
+                and _wick_ratio(o[j], h[j], l[j], c[j], -1) \
+                >= self.wick_min_ratio:
             wick = h[j] - max(o[j], c[j])
             score = 60.0 + min(8.0, 8.0 * wick / atr)
             return _to_signal(
@@ -417,7 +759,8 @@ class RangeMeanReversionPlaybook(_RangeBase):
         # Long: rejection at the low edge band, bar j.
         if range_def.low <= l[j] <= range_def.low + 0.5 * atr \
                 and c[j] > range_def.low \
-                and _wick_ratio(o[j], h[j], l[j], c[j], +1) >= 2.0:
+                and _wick_ratio(o[j], h[j], l[j], c[j], +1) \
+                >= self.wick_min_ratio:
             wick = min(o[j], c[j]) - l[j]
             score = 60.0 + min(8.0, 8.0 * wick / atr)
             return _to_signal(
@@ -446,19 +789,45 @@ class RangeCompressionBreakoutPlaybook(_RangeBase):
     description = (
         "Compressed range + close beyond the edge with displacement. "
         "Trade outward; target the measured move (edge +/- width); "
-        "stop just inside the edge."
+        "stop beyond the breakout bar's opposite extreme + 0.25 ATR "
+        "(Wave-3 §15b — never inside the edge). Score is computed "
+        "from range width, displacement and confirmation (§15d, "
+        "uncalibrated). Live exit stays v2 with the attainable-R "
+        "refusal to the measured move; the ladder was measured and "
+        "rejected. "
+        "WAVE-3 VERDICT (coordinator, 2026-12-10): DEMOTED to shadow "
+        "(live=False) — the v2 + new stop + refusal arm clears PF "
+        "1.10 on both halves (full +5.7R PF 3.78, H1 4.07 / H2 3.48) "
+        "but on n=7 total trades with H2 n=3: PF on 3 trades is not "
+        "a measurement of an edge, and the H2-R margin over the v2 "
+        "control is 0.1R. The programme's trade-count standard "
+        "(Wave-2 rule: >=30 trades per half) is what makes a PF "
+        "number evidence; 3 trades cannot clear it. The structural "
+        "stop, the refusal, the absorption read and the computed "
+        "score stay in the code and the shadow book grades the "
+        "playbook — it can be re-tested and promoted on a longer "
+        "window, never on this one."
     )
-    live = True
+    # Wave-3: the attainable-R refusal IS adopted for this playbook
+    # (v2 + new stop + refusal: full R +5.7, PF 3.78, H1 4.07 /
+    # H2 3.48 — improves on the v2 control on every half; n=7,
+    # thin, stated in the record).
+    enforce_attainable_r = True
+    # Wave-3 (coordinator): DEMOTED to shadow — see the verdict in
+    # description.  The arm numbers are real but n=3 in H2 cannot
+    # establish an edge.
+    live = False
     live_threshold = 60.0
     context_description = (
         "RANGE regime only (D1 flat + defined range, compressed). "
         "The breakout bar must close beyond the edge by >= 0.25 ATR "
         "with the prior bar inside, and print a fresh 10-bar "
-        "extreme (displacement). Stop just inside the edge; target "
-        "edge +/- width (measured move)."
+        "extreme (displacement). Stop beyond the breakout bar's "
+        "opposite extreme + 0.25 ATR; target edge +/- width "
+        "(measured move)."
     )
 
-    def _detect_at(self, o, h, l, c, j, range_def, ts):
+    def _detect_at(self, o, h, l, c, j, range_def, ts, v=None):
         if not range_def.compressed:
             return None
         if j < 11:
@@ -468,32 +837,57 @@ class RangeCompressionBreakoutPlaybook(_RangeBase):
         if c[j] > range_def.high + STOP_BUFFER_ATR * atr \
                 and c[j - 1] <= range_def.high \
                 and c[j] > float(np.max(h[max(0, j - 10):j])):
+            # §15b: stop beyond the breakout bar's OPPOSITE extreme
+            # + buffer — never 0.25 ATR inside the edge, where the
+            # hunt goes.  Conservative fallback until measured; the
+            # measurement on the recorded window supports it (v2 +
+            # new stop: full R +4.4 / PF 2.32 vs +0.7 / 1.15).
+            absorption = _breakout_absorption(
+                o, h, l, c, v, j, range_def.high, +1, atr)
+            factors = ["range_compression_breakout",
+                       "breakout_high", "displacement"]
+            if absorption["read"] in ("absorbed", "partial"):
+                factors.append(f"absorption_{absorption['read']}")
             return _to_signal(
                 index=j, timestamp=ts, direction=+1,
-                score=64.0, kind=self.name,
-                factors=["range_compression_breakout",
-                         "breakout_high", "displacement"],
+                score=compression_score(
+                    width_atr=range_def.width / atr,
+                    displacement_atr=(c[j] - range_def.high) / atr,
+                    confirm_body_atr=abs(c[j] - o[j]) / atr),
+                kind=self.name,
+                factors=factors,
                 entry_ref=c[j],
-                invalidation=range_def.high - STOP_BUFFER_ATR * atr,
+                invalidation=l[j] - STOP_BUFFER_ATR * atr,
                 targets=[range_def.high + range_def.width],
                 atr=atr,
                 context={"range": range_def.to_dict(),
-                         "edge": range_def.high})
+                         "edge": range_def.high,
+                         "absorption": absorption})
         # Short breakout below the low edge.
         if c[j] < range_def.low - STOP_BUFFER_ATR * atr \
                 and c[j - 1] >= range_def.low \
                 and c[j] < float(np.min(l[max(0, j - 10):j])):
+            absorption = _breakout_absorption(
+                o, h, l, c, v, j, range_def.low, -1, atr)
+            factors = ["range_compression_breakout",
+                       "breakout_low", "displacement"]
+            if absorption["read"] in ("absorbed", "partial"):
+                factors.append(f"absorption_{absorption['read']}")
             return _to_signal(
                 index=j, timestamp=ts, direction=-1,
-                score=64.0, kind=self.name,
-                factors=["range_compression_breakout",
-                         "breakout_low", "displacement"],
+                score=compression_score(
+                    width_atr=range_def.width / atr,
+                    displacement_atr=(range_def.low - c[j]) / atr,
+                    confirm_body_atr=abs(c[j] - o[j]) / atr),
+                kind=self.name,
+                factors=factors,
                 entry_ref=c[j],
-                invalidation=range_def.low + STOP_BUFFER_ATR * atr,
+                invalidation=h[j] + STOP_BUFFER_ATR * atr,
                 targets=[range_def.low - range_def.width],
                 atr=atr,
                 context={"range": range_def.to_dict(),
-                         "edge": range_def.low})
+                         "edge": range_def.low,
+                         "absorption": absorption})
         return None
 
 

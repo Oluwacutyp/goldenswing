@@ -56,6 +56,24 @@ not hold as reliably as a session pool (cf. Judas PF 1.93 on the
 same window).  STATUS: LIVE on the demo (owner directive
 2026-10-22).  The map reading does not gate execution; forward
 live-demo performance is the verdict.
+
+WAVE-2 GROUP D VERDICT (2026-12-10, audit §8 — DEMOTED TO SHADOW):
+the entry-level re-scope experiment on the same window could not
+restore the edge (PF >= 1.10 on both halves, >= 30 trades each —
+pre-registered in tests/test_gs_roster_inversion_turtle.py).
+Primary arm either (rejection-leg FVG at a session pool — frozen
+Asia edge — OR at a fresh HTF zone — H4 swing level within 100
+bars of confirmation, 0.5 ATR tolerance): 28 trades, -6.8R,
+PF 0.47, H1 9 trades -4.4R PF 0.00 / H2 19 trades -2.5R PF 0.71.
+Diagnostics: session-only 19 trades, -5.9R, PF 0.34 (H1 6 trades
+PF 0.00); htf-only 17 trades, -0.9R, PF 0.86 (H1 6 trades PF 0.00
+/ H2 11 trades +1.8R PF 1.44 — H2 alone is not a restoration).
+The level was the failure and re-scoping it made the book worse,
+so per the brief the playbook is DEMOTED (live = False,
+SHADOW = True), not laddered — no ladder was tested, none adopted
+(LADDER_ADOPTED = False).  The score was never calibrated OOS
+(SCORE_CALIBRATED = False); the 2026-10-22 live-demo promotion is
+superseded by this demotion — the demo no longer trades it.
 """
 from __future__ import annotations
 
@@ -85,6 +103,177 @@ CONFIRM_BARS = 10
 #: Armed window after the confirmation bar (bars): price must
 #: retrace into the frozen FVG within this, or the setup expires.
 ARMED_BARS = 12
+#: Level tolerance (x ATR): a rejection-leg FVG "sits at" a session
+#: pool / HTF zone when the pool/zone level lies within this of the
+#: FVG band.  Repo number, not a new one: killzone_open's
+#: RETEST_TOLERANCE_ATR = 0.5.
+LEVEL_TOL_ATR = 0.5
+#: Fresh-HTF-zone window (bars): an H4 swing level counts as fresh
+#: only when available within this many H1 bars of confirmation.
+#: Repo number: the FVG tracker's max age (100 bars).
+HTF_ZONE_FRESH_BARS = 100
+#: Wave-2 Group D (audit §8): the level re-scope below was an
+#: EXPERIMENT, run 2026-12-10 — it did NOT restore the edge, so
+#: the playbook is DEMOTED (live = False, SHADOW = True) and the
+#: re-scope stays an experiment helper, never the live entry.
+#: ``LADDER_ADOPTED`` stays False (no ladder without a restored
+#: edge); ``SCORE_CALIBRATED`` stays False — the placeholder 60.0
+#: was never calibrated OOS and must not rank against the anchor.
+LADDER_ADOPTED = False
+SCORE_CALIBRATED = False
+#: Demotion marker (audit §8 / brief §8): DEMOTED to shadow by
+#: Wave-2 Group D (2026-12-10) — no entry level restored the edge
+#: (see the verdict in the module docstring).  ``live = False`` with
+#: this flag is the repo's existing demotion mechanism (base.py:
+#: "False -> shadow/paper only: scored, logged, never in live
+#: P&L").  The playbook is flagged, never deleted — ``candidates()``
+#: still runs so the shadow book can grade it.
+SHADOW = True
+
+
+def _band_distance(bottom: float, top: float, level: float) -> float:
+    """Distance from a price level to a [bottom, top] band (0 inside)."""
+    if bottom <= level <= top:
+        return 0.0
+    return min(abs(level - top), abs(level - bottom))
+
+
+def asia_pool_context(df) -> tuple[list, list]:
+    """Frozen Asia session pool per H1 bar: (asia_high, asia_low).
+
+    Same shape as judas_swing's Asia bookkeeping: the Asia block's
+    high/low, frozen at the first London bar and carried until the
+    next Asia block starts.  ``None`` before the first freeze.
+    ``session_of`` is the repo's DST-aware session labeller
+    (``reader/session_timeframes.py``).  Pure function of closed
+    bars — no repainting.
+    """
+    from ..reader.session_timeframes import session_of
+
+    h = df["high"].to_numpy(dtype=float)
+    l = df["low"].to_numpy(dtype=float)
+    hi: list = [None] * len(df)
+    lo: list = [None] * len(df)
+    cur_hi: float | None = None
+    cur_lo: float | None = None
+    frozen: tuple[float, float] | None = None
+    asia_session: str | None = None
+    for t in range(len(df)):
+        sess = session_of(df.index[t])[0]
+        if sess == "asia":
+            if asia_session != "asia":
+                cur_hi = float(h[t])
+                cur_lo = float(l[t])
+                asia_session = "asia"
+            else:
+                cur_hi = max(cur_hi, float(h[t]))
+                cur_lo = min(cur_lo, float(l[t]))
+        elif sess == "london" and asia_session == "asia":
+            frozen = (cur_hi, cur_lo)
+            asia_session = "london"
+        elif sess not in ("asia", "london") and asia_session == "london":
+            asia_session = sess  # London over; frozen range kept
+        hi[t], lo[t] = (frozen if frozen is not None else (None, None))
+    return hi, lo
+
+
+def h4_swing_levels(df) -> list[tuple[int, float]]:
+    """Fresh-candidate H4 swing levels: [(h1_idx_available, price)].
+
+    Confirmed fractal swings (n=3) on the resampled H4 frame — the
+    same fractal definition the trap/OB sleeves use on H1
+    (``common.confirmed_swings``).  A swing at H4 bar ``i`` confirms
+    at the close of H4 bar ``i + 3``; it becomes available at the
+    first H1 bar after that close.  The list is causal: a level is
+    only returned once confirmed.  Freshness is judged by the caller
+    (``level_gate``) against the confirmation bar.
+    """
+    import numpy as np
+    import pandas as pd
+
+    h4 = df.resample("4h").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last"})
+    hh = h4["high"].to_numpy(dtype=float)
+    ll = h4["low"].to_numpy(dtype=float)
+    n = 3
+    out: list[tuple[int, float]] = []
+    idx = df.index
+    for i in range(n, len(h4) - n):
+        # Swing high: strictly greater than every other bar in
+        # [i-n, i+n]; swing low is the mirror.
+        if float(hh[i]) > float(np.max(hh[i - n:i])) and \
+                float(hh[i]) > float(np.max(hh[i + 1:i + n + 1])):
+            price = float(hh[i])
+        elif float(ll[i]) < float(np.min(ll[i - n:i])) and \
+                float(ll[i]) < float(np.min(ll[i + 1:i + n + 1])):
+            price = float(ll[i])
+        else:
+            continue
+        # Available at the first H1 bar after the confirming H4 bar
+        # (i + n) closes: its bin end is the next H1 bar's open.
+        end_ts = h4.index[i + n] + pd.Timedelta(hours=4)
+        avail = int(idx.searchsorted(end_ts, side="left"))
+        if avail < len(df):
+            out.append((avail, price))
+    return out
+
+
+def level_gate(setup: dict, asia_high, asia_low,
+               swings: list[tuple[int, float]], *,
+               mode: str = "either", atr: float) -> bool:
+    """Entry-level re-scope gate for one turtle-soup setup (audit §8).
+
+    ``mode``: ``"session"`` (the rejection-leg FVG sits at the frozen
+    Asia pool), ``"htf"`` (it sits at a fresh H4 swing level),
+    ``"either"`` (the audit's wording: session pool OR fresh HTF
+    zone).  "Sits at" means the level lies within ``LEVEL_TOL_ATR``
+    x ATR of the FVG band.  A swing counts as fresh only when
+    available within ``HTF_ZONE_FRESH_BARS`` of confirmation and no
+    later than confirmation.  Missing setup facts fail closed.
+    """
+    try:
+        top = float(setup["fvg_top"])
+        bottom = float(setup["fvg_bottom"])
+        confirm = int(setup["confirm_idx"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    try:
+        a = float(atr)
+    except (TypeError, ValueError):
+        return False
+    if a <= 0 or top < bottom:
+        return False
+    tol = LEVEL_TOL_ATR * a
+
+    def _at_session() -> bool:
+        for level in (asia_high, asia_low):
+            if level is None:
+                continue
+            try:
+                lv = float(level)
+            except (TypeError, ValueError):
+                continue
+            if _band_distance(bottom, top, lv) <= tol:
+                return True
+        return False
+
+    def _at_htf() -> bool:
+        for avail, price in (swings or []):
+            if avail > confirm:
+                continue
+            if confirm - avail > HTF_ZONE_FRESH_BARS:
+                continue
+            if _band_distance(bottom, top, float(price)) <= tol:
+                return True
+        return False
+
+    if mode == "session":
+        return _at_session()
+    if mode == "htf":
+        return _at_htf()
+    if mode == "either":
+        return _at_session() or _at_htf()
+    raise ValueError(f"unknown level_gate mode {mode!r}")
 
 
 @dataclass
@@ -320,9 +509,12 @@ class TurtleSoupPlaybook(Playbook):
         "holding retracement into the rejection-leg FVG — enter at "
         "the FVG near edge"
     )
-    live = True  # measured PF 1.07 standalone (the map, in the
-    # docstring); promoted to live demo by owner directive 2026-10-22
-    # for forward testing — the demo decides.
+    live = False  # DEMOTED to shadow, Wave-2 Group D 2026-12-10
+    # (audit §8): no re-scoped level restored the edge — the primary
+    # either arm (session pool OR fresh HTF zone) is 28 trades,
+    # -6.8R, PF 0.47 (H1 9 trades, -4.4R, PF 0.00 / H2 19 trades,
+    # -2.5R, PF 0.71); session-only -5.9R PF 0.34, htf-only -0.9R
+    # PF 0.86.  Shadow: scored/logged, never in live P&L.
     live_threshold = 0.0  # every holding retracement is graded
     context_description = (
         "XAUUSD H1, any session. Entry at the rejection-leg FVG near "

@@ -47,6 +47,22 @@ PF 1.11, maxDD -45.3R.  PASSES the iron rule mechanically (PF >=
 trade per 9 bars), and fading.  Executes with the standard gate;
 treat as the weakest live sleeve and re-validate on the next window
 before trusting it further.
+
+WAVE-2 GROUP D VERDICT (2026-12-10, audit §5 — DEMOTED TO SHADOW):
+the HTF-context experiment on the same window could not restore H2
+(PF >= 1.10 on both halves, >= 30 trades each — pre-registered in
+tests/test_gs_roster_inversion_turtle.py).  Primary arm htf_fresh
+(D1+H4 bias agreement + inversion within 24 bars of formation):
+313 trades, +21.7R, PF 1.10, H1 +22.8R PF 1.22 / H2 -1.1R PF 0.99.
+Diagnostics: htf-only 388 trades, +31.3R, PF 1.12, H2 -9.9R PF 0.93;
+fresh-only 1036 trades, +79.1R, PF 1.11, H2 +13.1R PF 1.04; d1-only
+569 trades, +24.3R, PF 1.06, H2 -10.9R PF 0.95.  Every gated arm
+still fails H2, so per the brief the playbook is DEMOTED (live =
+False, SHADOW = True), not laddered — no ladder was tested, none
+adopted (LADDER_ADOPTED = False).  Per-family measurement on the
+control (family_measurement): mean MFE 1.80R, mean MAE 0.80R,
+target reach 66.3% at 1.0R / 55.4% at 1.5R, median hold 1 bar.
+The score was never calibrated OOS (SCORE_CALIBRATED = False).
 """
 from __future__ import annotations
 
@@ -66,6 +82,28 @@ VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
 SLEEVE_BASE_SCORE = 60.0
 #: Zone lifetime after formation (bars) — the tracker's max age.
 ZONE_MAX_AGE = 100
+#: HTF-gate freshness (bars): an inversion counts as "fresh-zone"
+#: confluence only when it fires within this many bars of the FVG's
+#: formation.  Repo number, not a new one: fvg_midline's
+#: CHOCH_FRESH_BARS = 24.
+HTF_FRESH_BARS = 24
+#: Wave-2 Group D (audit §5): the HTF gate below was an EXPERIMENT,
+#: run 2026-12-10 — it did NOT restore H2, so the playbook is
+#: DEMOTED (live = False, SHADOW = True) and the gate stays an
+#: experiment helper, never the live entry.  ``LADDER_ADOPTED``
+#: stays False (no ladder without a restored edge);
+#: ``SCORE_CALIBRATED`` stays False — the placeholder 60.0 was
+#: never calibrated OOS and must not rank against the anchor.
+LADDER_ADOPTED = False
+SCORE_CALIBRATED = False
+#: Demotion marker (audit §5 / brief §7): DEMOTED to shadow by
+#: Wave-2 Group D (2026-12-10) — no HTF gate restored H2 (see the
+#: verdict in the module docstring).  ``live = False`` with this
+#: flag is the repo's existing demotion mechanism (base.py:
+#: "False -> shadow/paper only: scored, logged, never in live
+#: P&L").  The playbook is flagged, never deleted — ``candidates()``
+#: still runs so the shadow book can grade it.
+SHADOW = True
 
 
 class _Engine:
@@ -192,13 +230,149 @@ def _arrays(df):
     )
 
 
+def _htf_bias_series(df, rule: str) -> np.ndarray:
+    """Causal HTF bias aligned to the H1 frame: +1 / -1 / 0.
+
+    Bias is the sign of (last completed HTF close - its 20-bar SMA).
+    Only COMPLETED HTF bars are used: the bias series is shifted by
+    one HTF bar, so the HTF bar containing H1 bar ``t`` (still open
+    at ``t``) never informs the bias at ``t``.  Bars before the SMA
+    is warm read 0 (no bias), never a forced direction.  Pure
+    function of closed bars — no repainting.
+    """
+    closes = df["close"].resample(rule).last()
+    # Calendar gaps (weekends: no H1 bars) resample to NaN HTF closes;
+    # a single NaN poisons every 20-bar SMA window it sits in, so the
+    # bias would read 0 forever.  Drop empty HTF bars first: the SMA
+    # runs over the last 20 TRADING bars of that timeframe.
+    closes = closes.dropna()
+    sma = closes.rolling(20).mean()
+    bias = (closes - sma).apply(
+        lambda x: 1 if x > 0 else (-1 if x < 0 else 0))
+    bias = bias.shift(1)  # completed bars only
+    aligned = bias.reindex(df.index, method="ffill")
+    return aligned.fillna(0).to_numpy(dtype=int)
+
+
+def htf_bias_context(df) -> tuple[np.ndarray, np.ndarray]:
+    """(D1 bias, H4 bias) per H1 bar, causal (see ``_htf_bias_series``).
+
+    D1/H4 bias agreement with the trade direction is the HTF-context
+    half of the audit §5 gate (Paul §7); the H4 clock is the repo's
+    bias clock (``reader/session_timeframes.py``: "bias_tf = H4
+    always").  The 20-bar SMA is the plain trend read — no record
+    settles a bias lookback for this sleeve, so the conservative
+    standard window is used and named as such.
+    """
+    return (_htf_bias_series(df, "1D"), _htf_bias_series(df, "4h"))
+
+
+def htf_gate(setup: dict, d1_bias: int, h4_bias: int,
+             *, mode: str = "htf_fresh") -> bool:
+    """HTF-context gate for one inversion setup (audit §5).
+
+    ``mode``: ``"htf"`` (D1 and H4 bias agree with the direction),
+    ``"d1"`` (D1 agrees), ``"fresh"`` (inversion within
+    ``HTF_FRESH_BARS`` of the zone's formation), ``"htf_fresh"``
+    (both — the audit's gate).  Missing setup facts fail closed
+    (no gate, no trade).  A zero bias (SMA not warm) never agrees.
+    """
+    try:
+        d = int(setup["direction"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if d not in (1, -1):
+        return False
+    if mode == "htf":
+        return int(d1_bias) == d and int(h4_bias) == d
+    if mode == "d1":
+        return int(d1_bias) == d
+    try:
+        formed = int(setup["zone_formed_idx"])
+        inv = int(setup["inversion_idx"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    fresh = 0 <= inv - formed <= HTF_FRESH_BARS
+    if mode == "fresh":
+        return fresh
+    if mode == "htf_fresh":
+        return fresh and int(d1_bias) == d and int(h4_bias) == d
+    raise ValueError(f"unknown htf_gate mode {mode!r}")
+
+
+def family_measurement(df, candidates: list) -> dict:
+    """Per-family measurement (audit §5c): MFE/MAE + target reach.
+
+    For each resolved candidate, MFE/MAE are the max favourable /
+    adverse excursions in R between entry and exit (risk from the
+    candidate's own entry/stop), and target reach is the share of
+    trades whose MFE reached 1.0R / 1.5R.  The next decay is caught
+    by this measurement, not by a trader noticing H2 went flat.
+    """
+    import numpy as np
+
+    _, h, l, c = _arrays(df)
+    mfes: list[float] = []
+    maes: list[float] = []
+    holds: list[int] = []
+    reach_1r = 0
+    reach_1_5r = 0
+    for cand in candidates:
+        s = cand.context
+        try:
+            entry = float(s["entry"])
+            stop = float(s["stop"])
+            d = int(s["direction"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        risk = (entry - stop) * d
+        if risk <= 0:
+            continue
+        t = int(cand.entry_index)
+        e = int(cand.exit_index)
+        if e <= t or e >= len(c):
+            continue
+        seg_h = h[t + 1:e + 1]
+        seg_l = l[t + 1:e + 1]
+        if d == 1:
+            mfe = (float(np.max(seg_h)) - entry) / risk
+            mae = (entry - float(np.min(seg_l))) / risk
+        else:
+            mfe = (entry - float(np.min(seg_l))) / risk
+            mae = (float(np.max(seg_h)) - entry) / risk
+        mfes.append(mfe)
+        maes.append(mae)
+        holds.append(e - t)
+        if mfe >= 1.0:
+            reach_1r += 1
+        if mfe >= 1.5:
+            reach_1_5r += 1
+    n = len(mfes)
+    return {
+        "trades": n,
+        "mean_mfe_r": float(np.mean(mfes)) if n else 0.0,
+        "median_mfe_r": float(np.median(mfes)) if n else 0.0,
+        "mean_mae_r": float(np.mean(maes)) if n else 0.0,
+        "median_mae_r": float(np.median(maes)) if n else 0.0,
+        "target_reach_1r": reach_1r / n if n else 0.0,
+        "target_reach_1_5r": reach_1_5r / n if n else 0.0,
+        "mean_hold_bars": float(np.mean(holds)) if n else 0.0,
+        "median_hold_bars": float(np.median(holds)) if n else 0.0,
+    }
+
+
 class InversionPlaybook(Playbook):
     name = "inversion"
     description = (
         "Broken FVG flips support <-> resistance; enter on the first "
         "retest of the inverted gap"
     )
-    live = True  # validated: PF 1.11, +97.1R (marginal, decaying — see docstring)
+    live = False  # DEMOTED to shadow, Wave-2 Group D 2026-12-10
+    # (audit §5): no HTF gate restored H2 — the primary htf_fresh
+    # arm is 313 trades, +21.7R, PF 1.10 full but H2 -1.1R PF 0.99
+    # (H1 +22.8R PF 1.22); htf-only H2 -9.9R PF 0.93; fresh-only H2
+    # +13.1R PF 1.04; d1-only H2 -10.9R PF 0.95.  Control H2 was
+    # +1.6R PF 1.00.  Shadow: scored/logged, never in live P&L.
     live_threshold = 0.0  # every inversion retest is graded
     context_description = (
         "XAUUSD H1, any session. Entry at the inverted gap's near edge; "

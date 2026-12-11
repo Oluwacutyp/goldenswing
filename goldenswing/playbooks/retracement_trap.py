@@ -30,11 +30,23 @@ VALIDATION (scripts/validate_new_playbooks.py, OANDA XAUUSD H1
 PF 0.84, negative in BOTH halves (-14.8 / -33.9).  That is the
 historical MAP, kept as measured: standalone on H1 under the shared
 fixed-exit discipline, false-breakout traps resolved into the break
-more often than they reversed.  STATUS: LIVE on the demo (owner
-directive 2026-10-22).  The map reading does not gate execution;
-forward live-demo performance is the verdict — the live question is
-the trap as a trigger inside structure (HTF confluence, session
-extremes), which the standalone frame never measured.
+more often than they reversed.  STATUS: SHADOW (ROSTER S2 Wave-2,
+audit §10).  Promoted to live demo by owner directive 2026-10-22;
+demoted to shadow on the re-scope experiment below.  The re-scope
+(same window, same exit) found no variant clearing PF 1.10 on both
+halves: zone-only (swing level at a session pool / fresh HTF zone,
+0.5 ATR POI band, 3-bar window) 305 trades PF 0.86, H1 PF 0.85 /
+H2 PF 0.88; zone + 5-bar reclaim window (conservative fallback)
+367 trades PF 0.86; zone + displacement filter (a break WITH
+displacement is a real break, not a trap) 199 trades PF 0.86;
+zone + 5-bar + displacement filter 234 trades PF 0.86; window-only
+5-bar 525 trades PF 0.83; displacement-filter-only 282 trades
+PF 0.80.  The zone gate is loose on gold H1 (305/434 pass — the
+session pools sit within 0.5 ATR of most swing levels) and the
+fresh-H4 leg carries almost nothing (0 of 305 via H4 alone);
+neither leg moves PF.  Demoted means scored and logged, never in
+live P&L (Playbook.live = False).  The detector is unchanged — the
+setup still evaluates; only live-book membership changed.
 """
 from __future__ import annotations
 
@@ -52,6 +64,10 @@ VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve is validated by R totals, not by scoring (fvg_limit rule).
 SLEEVE_BASE_SCORE = 60.0
+#: SHADOW marker (ROSTER S2 Wave-2, audit §10): the playbook is
+#: demoted — scored and logged, never in live P&L.  The detector is
+#: unchanged; only live-book membership changed.
+SHADOW = True
 #: Fractal swing confirmation radius (bars each side).
 SWING_N = 3
 #: A false break must close beyond the level by this x ATR.
@@ -187,9 +203,10 @@ class RetracementTrapPlaybook(Playbook):
         "False breakdown/breakout (CLOSE beyond a confirmed swing level) "
         "that fails within 3 bars — enter on the reclaim close"
     )
-    live = True  # measured PF 0.84 standalone (the map, in the
-    # docstring); promoted to live demo by owner directive 2026-10-22
-    # for forward testing — the demo decides.
+    #: SHADOW (ROSTER S2 Wave-2, audit §10): no re-scope variant
+    #: cleared PF 1.10 on both halves — scored and logged, never in
+    #: live P&L (base.Playbook.live).
+    live = False
     live_threshold = 0.0  # every trap failure is graded
     context_description = (
         "XAUUSD H1, any session. Entry is the reclaim close; stop is the "

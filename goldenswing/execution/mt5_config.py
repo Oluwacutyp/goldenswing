@@ -39,29 +39,43 @@ import os
 import tempfile
 from pathlib import Path
 
-#: Playbooks the engine may ORDER from (validated set).
-#: Executing playbooks: evaluated AND eligible to order (subject to
-#: the per-playbook kill switch and every live gate — hierarchy,
-#: confluence floors, regime, news).  Owner directive 2026-10-22:
-#: the whole roster executes on the demo; backtests map where a
-#: setup historically worked, they never gate this list.  Forward
-#: live-demo performance is the verdict.
-#:
 #: FUNNEL PATCH §3: these lists are DERIVED from the one playbook
 #: registry (``playbook_registry.PLAYBOOK_REGISTRY``) — the runner's
 #: roster, the native-clock routes and this manageable set can no
-#: longer drift apart.  The registry carries all 18 playbooks,
+#: longer drift apart.  The registry carries all 31 playbooks,
 #: including the four range playbooks an earlier hand-maintained
 #: copy of this list silently omitted (they could not be killed
 #: via /set at all, and _clean dropped their persisted kill
 #: entries without a trace).
 from .playbook_registry import PLAYBOOK_NAMES as _REGISTRY_NAMES
+from .playbook_registry import ROSTER_SPECS as _ROSTER_SPECS
 
-EXECUTE_PLAYBOOK_NAMES: tuple[str, ...] = _REGISTRY_NAMES
-#: Shadow playbooks: evaluated + logged, never ordered.  EMPTY since
-#: the owner directive of 2026-10-22 (the roster is live; a playbook
-#: leaves execution via the kill switch, not a shadow tier).
-SHADOW_PLAYBOOK_NAMES: tuple[str, ...] = ()
+#: Shadow playbooks: evaluated + logged, never ordered.  DERIVED
+#: from the one playbook registry: a trigger-path roster playbook
+#: whose class carries live=False.  ROSTER audit 2026-12-10 demoted
+#: five (inversion, turtle_soup, v_reversal, retracement_trap,
+#: order_block) after re-scope experiments failed to restore
+#: PF >= 1.10 on both halves — the shadow book still grades them,
+#: so the demotion is evidence, not a silent drop.  This supersedes
+#: the 2026-10-22 directive's empty shadow list FOR THESE FIVE
+#: ONLY; the directive's rule (a playbook leaves execution via
+#: evidence, never silently) still holds.  Scheduled-route families
+#: keep their own live posture and are never shadowed by this
+#: derivation.
+SHADOW_PLAYBOOK_NAMES: tuple[str, ...] = tuple(
+    s.name for s in _ROSTER_SPECS if not s.playbook_class.live)
+#: Playbooks the engine may ORDER from (validated set): every
+#: registered playbook NOT in the shadow tier.  Executing playbooks
+#: are evaluated AND eligible to order (subject to the per-playbook
+#: kill switch and every live gate — hierarchy, confluence floors,
+#: regime, news).  Owner directive 2026-10-22: the whole roster
+#: executes on the demo; backtests map where a setup historically
+#: worked, they never gate this list — superseded for the five
+#: ROSTER-demoted playbooks above, whose demotion rests on the
+#: re-scope experiments, not on a backtest alone.  Forward live-demo
+#: performance remains the verdict for everything still executing.
+EXECUTE_PLAYBOOK_NAMES: tuple[str, ...] = tuple(
+    n for n in _REGISTRY_NAMES if n not in SHADOW_PLAYBOOK_NAMES)
 ALL_PLAYBOOK_NAMES: tuple[str, ...] = (
     EXECUTE_PLAYBOOK_NAMES + SHADOW_PLAYBOOK_NAMES)
 

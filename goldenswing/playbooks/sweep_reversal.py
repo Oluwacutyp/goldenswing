@@ -1,13 +1,33 @@
 """SweepReversalPlaybook — the anchor core (Phase 9).
 
 The Phase-2 detector, unchanged: sweep -> displacement + CHoCH/BOS
-confirmation, daily-bias veto, scored with Combo A + AOC families,
-Phase-2 swing exits.  This playbook IS the live book; its machinery is
-byte-identical to the validated anchor (+28.92%, 199 trades, PF 1.25).
+confirmation, daily-bias veto, scored with Combo A + AOC families.
+This playbook IS the live book; its machinery is byte-identical to
+the validated anchor (+28.92%, 199 trades, PF 1.25) — score 60,
+detector gates and hunting ground are FROZEN (see below).
+
+Exits are the shared S1 Nina ladder, opted into via
+``simulate_signal_v2`` (``ExitConfig(nina_ladder=True)``): TP1 at the
+first pool/structure, TP2 at the next structure, TP3 an open runner,
+with the 1.50R floor re-measured on the actual fill (the hot-scalp
+conservative fallback, NOT a Nina number).  The ladder is opt-in per
+playbook — v2's default (partial+trail) is unchanged for every other
+caller.  ROSTER audit §1 / Group C lane.
+
+Re-validation on the recorded window (GC=F H1, 11,426 bars,
+2024-10-11 → 2026-10-09; same signal set, same config, same code):
+control (v2 partial+trail) 260 trades, PF 1.20, +31.40% — ladder 255
+trades, PF 1.10, +13.21% (H1 PF 0.99 / −2.07% vs control PF 1.10 /
++6.87%; H2 PF 1.23 / +15.60% vs PF 1.30 / +22.94%).  The ladder
+UNDERPERFORMS the control here: the floor refuses the setup's best
+bucket (first pool tight / no pool ahead: +12.1R at PF 1.41 under the
+control) — for a trail-based exit the first pool is not the trade.
+Adoption is NOT decided by this lane; see the lane record
+(gs-roster-verify/prove/trendline-sweep/RECORD.md).
 """
 from __future__ import annotations
 
-from ..backtest.harness import simulate_signal_v2
+from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..backtest.validation import COMBO_A
 from ..contextmap import HuntingGround
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
@@ -79,7 +99,11 @@ class SweepReversalPlaybook(Playbook):
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         out: list[Candidate] = []
         for sig in self.detector.scan(ctx.states):
-            oc = simulate_signal_v2(ctx.df, sig)
+            # Nina ladder, opted in: the detector, score 60 and hunting
+            # ground are untouched — only the exit shape changes, and
+            # the floor can refuse a signal whose fill collapses R.
+            oc = simulate_signal_v2(ctx.df, sig,
+                                    ExitConfig(nina_ladder=True))
             if oc is None:
                 continue
             thesis = (
@@ -97,7 +121,9 @@ class SweepReversalPlaybook(Playbook):
     def live_signal(self, states: list, t: int, df=None) -> list:
         """Incremental detector evaluation at bar ``t`` — no
         pre-simulation.  The live executor manages the position with
-        the playbook's Phase-2 exit policy."""
+        the playbook's exit policy (the Nina ladder — see the module
+        docstring; the executor-side wiring of ``ExitConfig`` is a
+        coordinator follow-up, the batch path already runs it)."""
         if t < 0 or t >= len(states):
             return []
         sig = self.detector.evaluate(states[t])
