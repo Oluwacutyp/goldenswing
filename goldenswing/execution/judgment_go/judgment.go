@@ -485,6 +485,7 @@ type structure struct {
 	adrPct                *float64
 	situation             json.RawMessage // nil when absent
 	marketContext         json.RawMessage // nil when absent
+	census                json.RawMessage // the census contribution, always present
 	anchor                json.RawMessage // nil when absent (hand-built)
 	entryLevel            *float64
 	stopLevel             *float64
@@ -538,6 +539,129 @@ func chartBars(bars []Bar) []chartBar {
 		})
 	}
 	return out
+}
+
+// ------------------------------------------------------------ census reads
+//
+// Census evidence -> judgment reads, by measurement — the Go port
+// of goldenswing/execution/census_reads.py.  Same inputs, same
+// reads, same contribution block, same reason strings: the Python
+// rung is the reference and this rung must reproduce its verdicts
+// exactly.  See census_reads.py for the measurement (levels n=100
+// + inversion confirmation n=250) and the pre-declared rule.
+//
+// Two families earned a read (one read each — the two sides of a
+// family are one binary variable, never two votes):
+// premium/discount (direction = allowed_direction) and the
+// named-candle taxonomy (direction = the most recent
+// non-zero-direction named pattern in the 10-bar window).
+
+const (
+	censusReadPremiumDiscount = "census_premium_discount"
+	censusReadTaxonomy        = "census_taxonomy"
+)
+
+// censusRecordedOnly is the recorded-only block: the families that
+// earned no weight, with the measured reason.  Key order matches
+// the Python RECORDED_ONLY_REASONS dict (chart_patterns,
+// breaker_blocks, mitigation_blocks, relative_strength, engulfing)
+// — the strict-mode JSON comparison is order-sensitive.
+func censusRecordedOnly() oj {
+	return oj{
+		{"chart_patterns", "no weight earned — active patterns do not move expectancy (levels: active-for shift -0.34R, wrong direction)"},
+		{"breaker_blocks", "no weight earned — merged with mitigation (co-occurrence > 0.7 both ways); the merged read failed confirmation"},
+		{"mitigation_blocks", "no weight earned — failed confirmation (levels -0.44R, inversions +0.16R, reversed)"},
+		{"relative_strength", "not measurable — no DXY peer in the replay population"},
+		{"engulfing", "no weight earned — too rare (levels: for n=3) and the against read moved the wrong way (+0.24R)"},
+	}
+}
+
+// censusReads nets one census snapshot into judgment reads.
+// Returns the reads (premium/discount first, taxonomy second) and
+// the contribution block.  census is nil when the evidence carried
+// no census at all.
+func censusReads(census map[string]any) ([]read, oj) {
+	recordedOnly := censusRecordedOnly()
+	if census == nil || len(census) == 0 {
+		return nil, oj{
+			{"status", "absent"},
+			{"voted", []any{}},
+			{"recorded_only", recordedOnly},
+		}
+	}
+	if status, _ := get(census, "status").(string); status != "recorded" {
+		reason, _ := get(census, "reason").(string)
+		if reason == "" {
+			reason = "census unavailable"
+		}
+		return nil, oj{
+			{"status", "not_recorded"},
+			{"reason", reason},
+			{"voted", []any{}},
+			{"recorded_only", recordedOnly},
+		}
+	}
+	var reads []read
+	voted := []any{}
+	if pd := getMap(census, "premium_discount"); pd != nil {
+		if allowed, err := pyInt(get(pd, "allowed_direction")); err == nil && (allowed == 1 || allowed == -1) {
+			zone, _ := get(pd, "zone").(string)
+			if zone == "" {
+				zone = "?"
+			}
+			eqTxt := "?"
+			if eq, ok := fnum(get(pd, "eq")); ok {
+				eqTxt = fmt.Sprintf("%.1f", eq)
+			}
+			side := "shorts"
+			if allowed == 1 {
+				side = "longs"
+			}
+			reads = append(reads, read{censusReadPremiumDiscount, allowed,
+				fmt.Sprintf("%s (EQ %s) — %s only", zone, eqTxt, side)})
+			voted = append(voted, "premium_discount")
+		}
+	}
+	if candles := getMap(census, "candles"); candles != nil {
+		if tax, ok := get(candles, "taxonomy").([]any); ok {
+			bestDir := 0
+			bestName := ""
+			bestAgo := 0
+			found := false
+			for _, raw := range tax {
+				pm, _ := raw.(map[string]any)
+				if pm == nil {
+					continue
+				}
+				d, err := pyInt(get(pm, "direction"))
+				if err != nil || (d != 1 && d != -1) {
+					continue
+				}
+				ago, err := pyInt(get(pm, "bars_ago"))
+				if err != nil {
+					continue
+				}
+				if !found || ago < bestAgo {
+					found = true
+					bestDir, bestAgo = d, ago
+					bestName, _ = get(pm, "name").(string)
+					if bestName == "" {
+						bestName = "pattern"
+					}
+				}
+			}
+			if found {
+				reads = append(reads, read{censusReadTaxonomy, bestDir,
+					fmt.Sprintf("%s %d bar(s) ago", bestName, bestAgo)})
+				voted = append(voted, "taxonomy")
+			}
+		}
+	}
+	return reads, oj{
+		{"status", "recorded"},
+		{"voted", voted},
+		{"recorded_only", recordedOnly},
+	}
 }
 
 func measureDecisionStructure(req *Request) (*structure, error) {
@@ -791,6 +915,15 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 		note := strOr(get(conf, "note"), "confluence votes")
 		reads = append(reads, read{"confluence", cd, note})
 	}
+	// Census evidence (owner order, P1): the wired census
+	// snapshot netted by measurement (censusReads above — the
+	// port of execution/census_reads.py).  The reads join
+	// `reads` like the reader's aggregates do; the verdict
+	// mechanics are unchanged: census is evidence, never a
+	// veto, never an override.
+	censusReads, censusBlock := censusReads(getMap(evidence, "census"))
+	reads = append(reads, censusReads...)
+	st.census = ojBytes(censusBlock)
 	// The market-context record (audit P1): the snapshot
 	// digest + which relationships were used / ignored /
 	// irrelevant for THIS judgment, with the reason, + which
@@ -1369,17 +1502,17 @@ func marketContextSummary(mcRaw json.RawMessage) oj {
 // ------------------------------------------------------------ the verdict
 
 type verdict struct {
-	decision       string
-	direction      int
-	expectedR      *float64
-	confidence     float64
+	decision        string
+	direction       int
+	expectedR       *float64
+	confidence      float64
 	confidenceBasis string
 	expectedRBasis  string
-	marketState    oj
-	structure      *structure
-	reason         string
-	reasonCategory int
-	floorResult    oj // nil when the decision carries none
+	marketState     oj
+	structure       *structure
+	reason          string
+	reasonCategory  int
+	floorResult     oj // nil when the decision carries none
 }
 
 func verdictFromStructure(st *structure, candidate map[string]any, decision map[string]any) (*verdict, error) {
@@ -1457,7 +1590,7 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 			expectedR: expectedR, confidence: confidence,
 			confidenceBasis: confidenceBasis,
 			expectedRBasis:  expectedRBasis,
-			marketState: marketState, structure: st,
+			marketState:     marketState, structure: st,
 			reason: reason, reasonCategory: category,
 		}
 	}
@@ -1481,7 +1614,8 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	// of ALL measured reads (the count floor and the
 	// confidence share read the whole evidence base).
 	isContext := func(name string) bool {
-		return name == "tf_agreement" || name == "htf_bias"
+		return name == "tf_agreement" || name == "htf_bias" ||
+			name == censusReadPremiumDiscount || name == censusReadTaxonomy
 	}
 	var votingReads []read
 	for _, r := range st.reads {
@@ -1752,6 +1886,9 @@ func (st *structure) toOJ() oj {
 	if st.marketContext != nil {
 		out = append(out, ojPair{"market_context", st.marketContext})
 	}
+	if st.census != nil {
+		out = append(out, ojPair{"census", st.census})
+	}
 	return out
 }
 
@@ -1859,6 +1996,7 @@ func decodeStructure(raw json.RawMessage) (*structure, error) {
 	}
 	st.situation = rawSub(raw, "situation")
 	st.marketContext = rawSub(raw, "market_context")
+	st.census = rawSub(raw, "census")
 	st.anchor = rawSub(raw, "anchor")
 	st.chartReads = rawSub(raw, "chart_reads")
 	st.tfAgreement = rawSub(raw, "tf_agreement")

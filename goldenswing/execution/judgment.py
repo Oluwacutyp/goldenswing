@@ -75,9 +75,14 @@ doctrine):
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
+from .census_reads import (
+    CENSUS_READ_NAMES,
+)
+from .census_reads import (
+    census_reads as _census_reads,
+)
 from .funnel import (
     CATEGORY_DIRECTION,
     CATEGORY_INVALID_GEOMETRY,
@@ -174,7 +179,8 @@ _STRUCTURE_TFS = ("D1", "H4", "H1")
 #: cross-timeframe agreement and the D1+H4 bias.  For a reversal
 #: candidate they are evidence, never votes against — the
 #: reversal's premise IS disagreement with recent structure.
-_CONTEXT_READ_NAMES = ("tf_agreement", "htf_bias")
+_CONTEXT_READ_NAMES = ("tf_agreement", "htf_bias",
+                       *CENSUS_READ_NAMES)
 
 
 def _tf_agreement_votes(tf_agreement) -> bool:
@@ -307,6 +313,10 @@ class DecisionStructure:
     # then, and the chart is absent with them, never invented.
     bars: list = field(default_factory=list)
     chart_tf: str | None = None
+    # The census contribution (execution/census_reads.py): which
+    # census families voted as reads and which stayed recorded-only
+    # and why.  None when the evidence carried no census at all.
+    census: dict | None = None
     reads: list = field(default_factory=list)
 
     def reads_for(self, direction: int) -> list:
@@ -359,6 +369,10 @@ class DecisionStructure:
             # The market-context snapshot + usage record (audit
             # P1): the context the judgment actually read.
             out["market_context"] = self.market_context
+        if self.census:
+            # The census contribution (P1): which census families
+            # voted as reads and which stayed recorded-only and why.
+            out["census"] = self.census
         return out
 
 
@@ -683,6 +697,22 @@ def measure_decision_structure(*, candidate: dict,
         reads.append(("confluence", int(conf_dir),
                       str(confluence.get("note") or
                           "confluence votes")))
+    # Census evidence (owner order, P1): the wired census snapshot
+    # netted by measurement (execution/census_reads.py) — two
+    # families earned a read (premium/discount, named-candle
+    # taxonomy); the rest ride the contribution as recorded-only.
+    # The reads join `reads` like the reader's aggregates do;
+    # the verdict mechanics are unchanged: census is evidence,
+    # never a veto, never an override — it cannot substitute for
+    # the reaction gate and cannot rescue a floor-refused
+    # candidate.  Census reads are CONTEXT reads (see
+    # _CONTEXT_READ_NAMES): for a reversal candidate, a census
+    # read against the candidate stays on the record as evidence
+    # but does not vote.
+    census_reads, census_block = _census_reads(
+        evidence.get("census"), direction)
+    reads.extend(census_reads)
+    structure.census = census_block
     structure.reads = reads
     # The market-context record (audit P1): the snapshot digest
     # + which relationships were used / ignored / irrelevant for

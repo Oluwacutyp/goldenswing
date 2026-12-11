@@ -32,8 +32,8 @@ from goldenswing.execution import journal_audit
 from goldenswing.execution.assessment_render import (
     freshness_lines, render_assessment, trigger_decision_lines)
 from goldenswing.execution.evidence_map import (
-    CENSUS_EVIDENCE_ONLY, PLAYBOOK_EVIDENCE, SHARED_DECISION_INPUTS,
-    SHARED_MANAGEMENT_ONLY, evidence_map)
+    CENSUS_DECISION, CENSUS_EVIDENCE_ONLY, PLAYBOOK_EVIDENCE,
+    SHARED_DECISION_INPUTS, SHARED_MANAGEMENT_ONLY, evidence_map)
 from goldenswing.execution.playbook_registry import PLAYBOOK_NAMES
 from goldenswing.playbooks.inversion import InversionPlaybook
 from goldenswing.playbooks.range_regime import (
@@ -345,11 +345,22 @@ def test_evidence_map_covers_registry_exactly():
 def test_evidence_map_census_is_evidence_only_by_construction():
     m = evidence_map()
     assert m["census_evidence_only"] == list(CENSUS_EVIDENCE_ONLY)
+    assert m["census_decision"] == list(CENSUS_DECISION)
     assert m["shared_decision_inputs"] == list(SHARED_DECISION_INPUTS)
     assert "funding events" in " ".join(SHARED_MANAGEMENT_ONLY)
     for family in CENSUS_EVIDENCE_ONLY:
         assert not any(family in line
                        for line in SHARED_DECISION_INPUTS)
+    # The two decision families are exactly the census families
+    # that earned a read by measurement (census_reads.py); the
+    # split is exhaustive — every wired family is either a
+    # decision input or recorded-only, never both, never neither.
+    assert set(CENSUS_DECISION).isdisjoint(CENSUS_EVIDENCE_ONLY)
+    assert set(CENSUS_DECISION) | set(CENSUS_EVIDENCE_ONLY) == {
+        "chart_patterns", "premium_discount", "breaker_blocks",
+        "mitigation_blocks", "relative_strength", "engulfing",
+        "named_candlestick_taxonomy",
+    }
 
 
 def test_evidence_map_uncertain_flags_stated_not_resolved():

@@ -288,8 +288,10 @@ def _context_section(title: str, block, absent_label: str) -> list[str]:
 
 def _census_table(record: dict) -> list[str]:
     """The wired census evidence (live/census_evidence.py) as a
-    table: family | reading.  Recorded evidence only; the table
-    never claims decision weight for it.  A family with no read
+    table: family | reading.  Premium/discount and named candles
+    carry one judgment read each (measured —
+    execution/census_reads.py); the other families are recorded
+    evidence only, and their rows say so.  A family with no read
     gets one explicit unavailable row, never a silent gap."""
     from .clarity import mono_table
     ev = record.get("evidence") or {}
@@ -309,12 +311,13 @@ def _census_table(record: dict) -> list[str]:
             side = ("long" if (p.get("direction") or 0) > 0
                     else "short")
             bits.append(
-                f"{p.get('kind')} ({side}, {p.get('status')}), "
+                f"{p.get('kind')} ({side}, {p.get('status') or 'active'}), "
                 f"neckline {_fmt_price(p.get('neckline'))}, "
                 f"target {_fmt_price(p.get('target'))}")
-        rows.append(["chart patterns", "; ".join(bits)])
+        rows.append(["chart patterns",
+                     "; ".join(bits) + " · recorded only"])
     else:
-        rows.append(["chart patterns", "none active"])
+        rows.append(["chart patterns", "none active · recorded only"])
     if cp.get("event"):
         ev_p = cp["event"]
         rows.append(["chart pattern event",
@@ -322,11 +325,16 @@ def _census_table(record: dict) -> list[str]:
                       "this bar")])
     pd_read = census.get("premium_discount") or {}
     if pd_read.get("status") == "recorded":
+        allowed = pd_read.get("allowed_direction")
+        detail = pd_read.get("detail") or (
+            "shorts only" if (allowed or 0) < 0 else
+            "longs only" if (allowed or 0) > 0 else "either side")
         rows.append(["premium/discount",
                      (f"{pd_read.get('zone')} — "
-                      f"{pd_read.get('detail')} · OTE "
+                      f"{detail} · OTE "
                       f"{_fmt_price(pd_read.get('ote_low'))}–"
-                      f"{_fmt_price(pd_read.get('ote_high'))}")])
+                      f"{_fmt_price(pd_read.get('ote_high'))} "
+                      "· one judgment read")])
     else:
         rows.append(["premium/discount",
                      ("unavailable — "
@@ -369,12 +377,15 @@ def _census_table(record: dict) -> list[str]:
             if isinstance(p.get("direction"), int) else
             f"{p.get('name')} ({p.get('bars_ago')} bar(s) ago)"
             for p in tax)
-        rows.append(["named candles", bits])
+        rows.append(["named candles",
+                     (f"{bits} · most recent non-zero pattern: "
+                      "one judgment read")])
     else:
         rows.append(["named candles", "none in the last 10 bars"])
-    head = ["Wired census evidence (recorded, no decision "
-            f"weight; frame {census.get('frame')}, bar "
-            f"{census.get('bar_ts')}):"]
+    head = [("Wired census evidence (premium/discount + named "
+             "candles: one judgment read each; the rest recorded "
+             f"only; frame {census.get('frame')}, bar "
+             f"{census.get('bar_ts')}):")]
     return head + mono_table(["family", "reading"], rows)
 
 

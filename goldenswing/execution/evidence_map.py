@@ -8,13 +8,17 @@ not from feature lists or marketing names.
 
 Two rules the whole map rests on:
 
-1. CENSUS IS NEVER A DECISION INPUT.  The wired census
-   families (chart patterns, premium/discount, breaker /
+1. CENSUS IS A DECISION INPUT ONLY WHERE MEASURED.  The wired
+   census families (chart patterns, premium/discount, breaker /
    mitigation blocks, relative strength, engulfing, named
    candle taxonomy) are recorded by `_census_for_record` on
-   live evaluations only, rendered as "recorded, no decision
-   weight", and read by no decision code.  A census family
-   appearing on an assessment is groundwork, not integration.
+   live evaluations only.  Two families carry one judgment read
+   each by measurement (execution/census_reads.py — the levels
+   n=100 + inversion n=250 populations: premium/discount and
+   the named-candle taxonomy); the rest are recorded evidence
+   only, and their markers say so with the measured reason.
+   A census family appearing on an assessment is groundwork,
+   not integration, until the measurement earns it a read.
    Legacy SMC is partially integrated in exactly the sense
    the marker says: breaker + mitigation blocks are recorded
    from live/patterns.py helpers, while the structure /
@@ -40,15 +44,23 @@ state the open question instead of resolving it by guess.
 """
 from __future__ import annotations
 
+#: Census families that carry a judgment read by measurement
+#: (execution/census_reads.py — levels n=100 + inversion n=250):
+#: premium/discount (one read, direction = allowed_direction)
+#: and the named-candle taxonomy (one read, direction = the most
+#: recent non-zero-direction named pattern in the 10-bar window).
+CENSUS_DECISION = (
+    "premium_discount",
+    "named_candlestick_taxonomy",
+)
+
 #: Census families: recorded evidence only, on every playbook.
 CENSUS_EVIDENCE_ONLY = (
     "chart_patterns",
-    "premium_discount",
     "breaker_blocks",
     "mitigation_blocks",
     "relative_strength",
     "engulfing",
-    "named_candlestick_taxonomy",
 )
 
 #: What the shared h1_trigger path adds beyond the detector
@@ -61,6 +73,12 @@ SHARED_DECISION_INPUTS = (
     "journey/zone context (zone behind the setup, magnet, "
     "journey geometry)",
     "structural D1 bias — weighed as evidence, NEVER a veto",
+    ("census premium/discount — one judgment read (direction = "
+     "allowed direction; measured levels +0.32R, inversions "
+     "+0.11R)"),
+    ("census named-candle taxonomy — one judgment read (most "
+     "recent non-zero-direction pattern; measured levels +0.39R, "
+     "inversions +0.37R)"),
     "order-path invariants OUTSIDE any model: friction gate, "
     "margin, RiskPool, max drawdown / positions / losses",
 )
@@ -726,11 +744,12 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
 
 
 def evidence_map() -> dict:
-    """The full map: shared inputs, census (evidence-only),
-    and one row per registered playbook."""
+    """The full map: shared inputs, census (decision families +
+    evidence-only families), and one row per registered playbook."""
     return {
         "shared_decision_inputs": list(SHARED_DECISION_INPUTS),
         "shared_management_only": list(SHARED_MANAGEMENT_ONLY),
+        "census_decision": list(CENSUS_DECISION),
         "census_evidence_only": list(CENSUS_EVIDENCE_ONLY),
         "playbooks": {name: dict(row)
                       for name, row in PLAYBOOK_EVIDENCE.items()},

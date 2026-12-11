@@ -25,11 +25,14 @@ the funnel evaluation record as ``evidence["census"]``:
   patterns (hammer / doji family / engulfing-by-name / …).
 
 This is RECORDED EVIDENCE, surfaced truthfully in assessments.
-It carries NO decision weight: promotion of any detector to
-the decision path is the owner's shadow-first/promotion gate,
-not this consumer's business.  Every section degrades to an
-explicit ``unavailable`` with its reason — never zeros, never
-invented values.
+Two families carry a judgment read by measurement
+(execution/census_reads.py: premium/discount and the named-candle
+taxonomy — one read each, direction as measured); the rest carry
+no decision weight, and their markers say so with the measured
+reason.  Promotion of any further detector to the decision path
+is the owner's measurement gate, not this consumer's business.
+Every section degrades to an explicit ``unavailable`` with its
+reason — never zeros, never invented values.
 """
 from __future__ import annotations
 
@@ -237,8 +240,10 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
         "frame": tf,
         "bar_ts": str(frame.index[-1]),
         "basis": "detector reads on the frame as held at emit "
-                 "time; recorded evidence only — no decision "
-                 "weight",
+                 "time; premium/discount + named-candle taxonomy "
+                 "carry one judgment read each "
+                 "(execution/census_reads.py, measured); the rest "
+                 "is recorded evidence only",
         "chart_patterns": chart_patterns_snapshot(frame, cfg),
         "premium_discount": premium_discount_snapshot(frame),
         "breaker_blocks": breakers,

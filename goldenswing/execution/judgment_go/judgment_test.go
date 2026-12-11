@@ -183,7 +183,7 @@ func TestVerdictReversalAndHTF(t *testing.T) {
 		st := &structure{
 			phase: "reversal", displacement: "strong",
 			displacementDirection: -1,
-			acceptance: "accepted", acceptanceDirection: 1,
+			acceptance:            "accepted", acceptanceDirection: 1,
 			acceptanceCloses: 2, followThrough: "held",
 			followThroughDir: 1, tfAgreement: c.tfAg,
 			reads: c.reads,
@@ -229,5 +229,105 @@ func TestVerdictReversalAndHTF(t *testing.T) {
 	if strings.Contains(vd.reason, "structure reads SHORT") {
 		t.Errorf("live case: reason %q still claims a structure direction",
 			vd.reason)
+	}
+}
+
+func census2115() map[string]any {
+	// The owner's Dec-11 21:15 UTC card census, verbatim: inv
+	// H&S LONG active vs premium "shorts only" vs two H&S
+	// SHORT broken.  The design nets it to TWO SHORT reads.
+	return map[string]any{
+		"status": "recorded",
+		"chart_patterns": map[string]any{
+			"status": "recorded",
+			"active": []any{
+				map[string]any{"kind": "head_shoulders", "direction": float64(-1), "status": "broken", "neckline": 3769.70, "target": 3736.30},
+				map[string]any{"kind": "double_bottom", "direction": float64(1), "status": "broken", "neckline": 3658.57, "target": 3675.87},
+				map[string]any{"kind": "head_shoulders", "direction": float64(-1), "status": "broken", "neckline": 3707.33, "target": 3674.51},
+				map[string]any{"kind": "inv_head_shoulders", "direction": float64(1), "status": "active", "neckline": 3733.88, "target": 3784.44},
+			},
+		},
+		"premium_discount": map[string]any{
+			"status": "recorded", "zone": "premium", "eq": 3718.5,
+			"allowed_direction": float64(-1),
+			"detail":            "EQ 3718.5, price 3726.1 in premium (shorts only)",
+		},
+		"breaker_blocks":    map[string]any{"status": "recorded", "count": float64(4)},
+		"mitigation_blocks": map[string]any{"status": "recorded", "count": float64(2)},
+		"relative_strength": map[string]any{"status": "unavailable"},
+		"candles": map[string]any{
+			"engulfing": map[string]any{"direction": float64(0)},
+			"taxonomy": []any{
+				map[string]any{"name": "evening_star", "direction": float64(-1), "bars_ago": float64(9)},
+				map[string]any{"name": "dragonfly_doji", "direction": float64(1), "bars_ago": float64(8)},
+				map[string]any{"name": "piercing_line", "direction": float64(1), "bars_ago": float64(6)},
+				map[string]any{"name": "gravestone_doji", "direction": float64(-1), "bars_ago": float64(3)},
+				map[string]any{"name": "doji", "direction": float64(0), "bars_ago": float64(0)},
+			},
+		},
+	}
+}
+
+func TestCensusReads2115NetsTwoShort(t *testing.T) {
+	reads, block := censusReads(census2115())
+	if len(reads) != 2 {
+		t.Fatalf("2115 census: %d reads, want 2: %+v", len(reads), reads)
+	}
+	if reads[0].name != censusReadPremiumDiscount || reads[0].direction != -1 {
+		t.Errorf("read[0] = %+v, want census_premium_discount -1", reads[0])
+	}
+	if reads[0].note != "premium (EQ 3718.5) — shorts only" {
+		t.Errorf("read[0] note = %q, want the premium note", reads[0].note)
+	}
+	if reads[1].name != censusReadTaxonomy || reads[1].direction != -1 {
+		t.Errorf("read[1] = %+v, want census_taxonomy -1", reads[1])
+	}
+	if reads[1].note != "gravestone_doji 3 bar(s) ago" {
+		t.Errorf("read[1] note = %q, want the gravestone note", reads[1].note)
+	}
+	// The contribution block: recorded, both families voted.
+	bs := ojBytes(block)
+	var decoded map[string]any
+	if err := json.Unmarshal(bs, &decoded); err != nil {
+		t.Fatalf("census block unmarshal: %v", err)
+	}
+	if decoded["status"] != "recorded" {
+		t.Errorf("block status = %v, want recorded", decoded["status"])
+	}
+	voted, _ := decoded["voted"].([]any)
+	if len(voted) != 2 || voted[0] != "premium_discount" || voted[1] != "taxonomy" {
+		t.Errorf("block voted = %v, want [premium_discount taxonomy]", voted)
+	}
+	ro, _ := decoded["recorded_only"].(map[string]any)
+	for _, fam := range []string{"chart_patterns", "breaker_blocks", "mitigation_blocks", "relative_strength", "engulfing"} {
+		if _, ok := ro[fam]; !ok {
+			t.Errorf("block recorded_only lacks %s", fam)
+		}
+	}
+}
+
+func TestCensusReadsAbsentAndComplements(t *testing.T) {
+	reads, block := censusReads(nil)
+	if len(reads) != 0 {
+		t.Errorf("nil census: %d reads, want 0", len(reads))
+	}
+	bs := ojBytes(block)
+	if !strings.Contains(string(bs), `"status":"absent"`) {
+		t.Errorf("nil census block = %s, want status absent", bs)
+	}
+	discount := map[string]any{
+		"status": "recorded",
+		"premium_discount": map[string]any{
+			"status": "recorded", "zone": "discount", "eq": 4137.0,
+			"allowed_direction": float64(1),
+		},
+		"candles": map[string]any{"taxonomy": []any{}},
+	}
+	reads, _ = censusReads(discount)
+	if len(reads) != 1 || reads[0].direction != 1 {
+		t.Errorf("discount census: %+v, want one LONG read", reads)
+	}
+	if reads[0].note != "discount (EQ 4137.0) — longs only" {
+		t.Errorf("discount note = %q", reads[0].note)
 	}
 }

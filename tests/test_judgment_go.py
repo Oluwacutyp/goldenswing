@@ -255,6 +255,37 @@ def test_reversal_and_htf_match():
     _assert_same(py, go)
 
 
+def test_census_reads_match():
+    """Census evidence -> judgment (owner order, P1): the Dec-11
+    21:15 card's census nets to two SHORT reads against a LONG
+    candidate on BOTH rungs — same decisions, same reasons, same
+    journal bytes (including the census block on the structure).
+    A reversal LONG with the same census takes: the census reads
+    against it stay on the record as evidence but do not vote."""
+    import test_census_reads as cr
+
+    up = core._frame([3900.0] * 17 + [3901.0, 3903.0, 3905.0])
+    ev = core._evidence()
+    ev["census"] = cr._census_2115()
+    py, go = _judge_both(frames={"H1": up}, entry_tf="H1",
+                         evidence=ev)
+    assert py["decision"] == "take"
+    assert [r["name"] for r in py["structure"]["reads"]] == [
+        "displacement", "acceptance", "follow_through",
+        "htf_bias", "census_premium_discount", "census_taxonomy"]
+    assert py["structure"]["census"]["voted"] == [
+        "premium_discount", "taxonomy"]
+    assert "census_premium_discount" in py["reason"]
+    _assert_same(py, go)
+    # Reversal LONG, same census: the two SHORT census reads do
+    # not vote — take on the reaction + HTF reads alone.
+    cand = core._candidate(reversal=True)
+    py, go = _judge_both(candidate=cand, frames={"H1": up},
+                         entry_tf="H1", evidence=ev)
+    assert py["decision"] == "take"
+    _assert_same(py, go)
+
+
 def test_fuzz_matches():
     """Seeded random cases across the whole verdict surface —
     both rungs must agree on every one."""
