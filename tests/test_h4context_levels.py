@@ -29,13 +29,13 @@ from goldenswing.playbooks.levels_h4 import LevelsH4SupBuyPlaybook
 # ------------------------------------------------------- synthetic frames
 
 
-def _synthetic_frames(*, broken: bool = False):
+def _synthetic_frames(*, broken: bool = False, broken_bar: int = 30):
     """H4 (60 bars) + M15 (960 bars) with a confirmed swing-low
     support at 3660 (H4 bar 20, first seen bar 23), an H4 test at
     bar 40 (low 3660.3, close above), and M15 touches at bar 648
     (inside H4 bar 40's window — before bar 40 closes) and bar
-    660 (after bar 40 closes).  ``broken``: H4 bar 30 closes
-    below the level, breaking it."""
+    660 (after bar 40 closes).  ``broken``: H4 bar ``broken_bar``
+    closes below the level, breaking it."""
     idx_h4 = pd.date_range("2026-12-01", periods=60, freq="4h",
                            tz="UTC")
     closes = np.array([3720 - 3 * i for i in range(17)] + [
@@ -53,9 +53,9 @@ def _synthetic_frames(*, broken: bool = False):
     closes[40] = 3670
     highs[40] = 3675
     if broken:
-        lows[30] = 3650.0
-        closes[30] = 3655.0
-        highs[30] = 3658.0
+        lows[broken_bar] = 3650.0
+        closes[broken_bar] = 3655.0
+        highs[broken_bar] = 3658.0
     h4 = pd.DataFrame({"open": closes, "high": highs, "low": lows,
                        "close": closes}, index=idx_h4)
     idx_m15 = pd.date_range("2026-12-01", periods=960, freq="15min",
@@ -93,14 +93,65 @@ def _context_of(cand):
         "h4_level") or {}
 
 
+def _confirming_touch(m: int):
+    """A fabricated bullish QM touch confirming the H4 level 3660
+    (the route fix requires QM confirmation; the smooth synthetic
+    frames carry no real QM pattern — the engine integration is
+    proven in tests/test_route_fix_levels_h4.py, which builds a
+    real pattern.  Here the touch isolates the context attachment:
+    QM level = the H4 level, head 3655, neckline 3670, ATR 2.0,
+    so the signal enters at 3660, stops at 3654.50, targets 3670
+    (1.82R from the level)."""
+    from goldenswing.playbooks.qm_m5 import _Touch
+    return _Touch(direction=+1, touch_index=m, qm_level=3660.0,
+                  head=3655.0, neckline=3670.0, break_index=m - 8,
+                  p0_index=m - 30, p1_index=m - 20, p2_index=m - 10,
+                  atr=2.0)
+
+
+def _signal_at(h4, m15, m: int):
+    """The playbook's signal at M15 bar m, with the fabricated
+    confirming touch (None when a gate refuses it)."""
+    from goldenswing.live import levels as _lv
+    from goldenswing.live.trend_momentum import last_formation_bar
+    pb = LevelsH4SupBuyPlaybook()
+    pb.set_formation(h4, "H4")
+    prep = _lv.PreparedLevels(h4)
+    atr_m15 = _lv.atr(m15, 14)
+    h4_atr = _lv.atr(h4)
+    f_idx = last_formation_bar(m15, m, h4, formation_tf="H4",
+                               trigger_tf="M15")
+    return pb._detect_at(prep, m15, m, f_idx, atr_m15, h4_atr,
+                         [_confirming_touch(m)])
+
+
+def _level_ctx(h4, m15, m: int):
+    """The level context at M15 bar m, computed directly (for the
+    broken-level record, which the validity gate now refuses as a
+    signal)."""
+    from goldenswing.live import levels as _lv
+    from goldenswing.live.trend_momentum import last_formation_bar
+    pb = LevelsH4SupBuyPlaybook()
+    pb.set_formation(h4, "H4")
+    prep = _lv.PreparedLevels(h4)
+    atr_m15 = _lv.atr(m15, 14)
+    h4_atr = _lv.atr(h4)
+    f_idx = last_formation_bar(m15, m, h4, formation_tf="H4",
+                               trigger_tf="M15")
+    low = float(m15["low"].iloc[m])
+    level = prep.nearest_support(low, f_idx)
+    return pb._level_context(prep, level, m15, m, f_idx, atr_m15,
+                             h4_atr)
+
+
 # ------------------------------------------------------- Part A: playbook
 
 
 def test_level_context_attaches_on_touch():
     h4, m15 = _synthetic_frames()
-    cands = _candidates(h4, m15)
-    assert cands, "no candidate on the synthetic frames"
-    ctx = _context_of(cands[0])
+    sig = _signal_at(h4, m15, 648)
+    assert sig is not None, "no signal on the synthetic frames"
+    ctx = sig.live_context["h4_level"]
     assert ctx, "signal carries no h4_level context"
     assert ctx["level_price"] == 3660.0
     assert ctx["swing_low_bar_idx"] == 20
@@ -119,8 +170,12 @@ def test_level_context_attaches_on_touch():
     assert ctx["approach"].startswith(
         "price descended into the level from above")
     assert "closed above the level at 3662.00" in ctx["relationship"]
-    assert "entry 3662.00" in ctx["trade"]
-    assert "1.5R" in ctx["trade"] and "2.0R" in ctx["trade"]
+    # The fixed construction: entry at the level (3660), stop
+    # beyond the QM head, target the neckline — no fixed 1.5R/2.0R.
+    assert "entry 3660.00" in ctx["trade"]
+    assert "TP 3670.00" in ctx["trade"]
+    assert "the neckline" in ctx["trade"]
+    assert "1.5R" not in ctx["trade"] and "2.0R" not in ctx["trade"]
 
 
 def test_level_context_counts_h4_tests_causally():
@@ -129,9 +184,8 @@ def test_level_context_counts_h4_tests_causally():
     40 closed) counts the bar-40 test — the record never counts
     a test from a bar that had not closed at the touch."""
     h4, m15 = _synthetic_frames()
-    cands = _candidates(h4, m15)
-    assert len(cands) == 2, f"expected 2 touches, got {len(cands)}"
-    first, second = _context_of(cands[0]), _context_of(cands[1])
+    first = _signal_at(h4, m15, 648).live_context["h4_level"]
+    second = _signal_at(h4, m15, 660).live_context["h4_level"]
     assert first["tests"] == 0
     assert first["last_test_idx"] is None
     assert first["freshness"] == "fresh — never tested since formation"
@@ -143,12 +197,28 @@ def test_level_context_counts_h4_tests_causally():
 
 
 def test_level_context_marks_broken_level():
-    h4, m15 = _synthetic_frames(broken=True)
-    cands = _candidates(h4, m15)
-    assert cands, "no candidate on the broken-level frames"
-    ctx = _context_of(cands[0])
+    # The break is at H4 bar 39 — the asking bar for the M15
+    # touch at 648 — so the level is broken there and the validity
+    # gate refuses the signal.
+    h4, m15 = _synthetic_frames(broken=True, broken_bar=39)
+    assert _signal_at(h4, m15, 648) is None
+    ctx = _level_ctx(h4, m15, 648)
     assert ctx["valid"] is False
     assert "broken" in ctx["validity"]
+    assert "2026-12-07 12:00:00" in ctx["validity"]  # H4 bar 39
+
+
+def test_level_context_marks_reclaimed_level():
+    # The old broken frame (break at H4 bar 30) reclaims at bar
+    # 31 and holds above it — under the reclaim state machine the
+    # level is valid again by the asking bar, and the signal fires.
+    h4, m15 = _synthetic_frames(broken=True)
+    sig = _signal_at(h4, m15, 648)
+    assert sig is not None, "reclaimed level should fire"
+    ctx = sig.live_context["h4_level"]
+    assert ctx["valid"] is True
+    assert ctx["level_state"] == "reclaimed"
+    assert "reclaimed" in ctx["validity"]
     assert "2026-12-06 00:00:00" in ctx["validity"]  # H4 bar 30
 
 
@@ -188,7 +258,7 @@ def test_real_breakdown_shape_is_top_level_components():
 
 def test_structure_block_is_flat_and_sourced():
     h4, m15 = _synthetic_frames()
-    ctx = _context_of(_candidates(h4, m15)[0])
+    ctx = _signal_at(h4, m15, 648).live_context["h4_level"]
     block = _desk_h4_structure_block(ctx)
     assert block["h4_support_price"] == 3660.0
     assert "2026-12-04 08:00:00" in block["h4_swing_low_bar"]
@@ -206,7 +276,7 @@ def test_structure_block_is_flat_and_sourced():
         "none of the last 20 M15 bars")
     assert "descended" in block["m15_approach"]
     assert "confirms the H4 support" in block["relationship"]
-    assert "entry 3662.00" in block["trade"]
+    assert "entry 3660.00" in block["trade"]
 
 
 def test_structure_block_degrades_on_malformed_context():
@@ -220,7 +290,7 @@ def test_structure_block_degrades_on_malformed_context():
 
 def test_supporting_names_source_bars():
     h4, m15 = _synthetic_frames()
-    ctx = _context_of(_candidates(h4, m15)[0])
+    ctx = _signal_at(h4, m15, 648).live_context["h4_level"]
     items = _desk_h4_supporting(ctx)
     assert len(items) == 2
     assert "H4 support 3660.00 held" in items[0]
