@@ -1094,7 +1094,8 @@ def verdict_from_structure(structure: DecisionStructure,
 def evaluate_judgment(*, candidate: dict, decision: dict | None,
                       evidence: dict | None, context: dict | None,
                       frames: dict | None = None,
-                      entry_tf: str | None = None) -> dict:
+                      entry_tf: str | None = None,
+                      reader: dict | None = None) -> dict:
     """One judgment for one evaluated candidate — the code
     verdict, the judgment, always.  Pure: same measured
     structure in, same verdict out.  The returned block is
@@ -1106,11 +1107,22 @@ def evaluate_judgment(*, candidate: dict, decision: dict | None,
     scenarios competing on the structure's reads.  ``frames``
     is the live path's bars; without them the reaction reads
     are absent and the verdict reads the funnel's measured
-    structure only."""
+    structure only.  ``reader`` is the Paul reader's
+    measurement for this candidate — it rides the
+    measurement, exactly as the strict-mode reference
+    builds it; dropping it would silently read the
+    snapshot's aggregates instead.  None means the reader
+    did not run: the measurement then reads the snapshot's
+    aggregates when one exists, else absent — the designed
+    degradation (native routes never get a reader; the
+    reader can be off), and the verdict records which source
+    fed each aggregate (``tf_agreement_source`` /
+    ``confluence_source`` on the market-context block), so
+    a reader-less verdict never claims a reader read it."""
     structure = measure_decision_structure(
         candidate=candidate, evidence=evidence,
         context=context, frames=frames, entry_tf=entry_tf,
-        decision=decision)
+        decision=decision, reader=reader)
     verdict = verdict_from_structure(structure, candidate)
     # The gate stack's floor result rides the record as
     # evidence (the Asymmetry score it measured, the floor

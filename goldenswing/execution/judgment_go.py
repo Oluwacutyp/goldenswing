@@ -298,8 +298,9 @@ def evaluate_judgment_rung(*, candidate, decision, evidence,
             entry_tf=entry_tf, reader=reader)
         # The Python reference, measured the same way (the
         # reader rides the measurement — evaluate_judgment
-        # itself takes no reader, so the reference is built
-        # from the same two calls the runner makes).
+        # takes the reader through to measure_decision_structure,
+        # so the reference is built from the same two calls
+        # the runner makes).
         from .judgment import measure_decision_structure, verdict_from_structure
         structure = measure_decision_structure(
             candidate=candidate, evidence=evidence,
@@ -327,4 +328,5 @@ def evaluate_judgment_rung(*, candidate, decision, evidence,
             pass
     return evaluate_judgment(
         candidate=candidate, decision=decision, evidence=evidence,
-        context=context, frames=frames, entry_tf=entry_tf)
+        context=context, frames=frames, entry_tf=entry_tf,
+        reader=reader)
