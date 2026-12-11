@@ -63,7 +63,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, atr, avg_body,
+from .common import (TARGET_R, atr, avg_body,
                      confirmed_swings, simulate_exit)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -76,6 +76,17 @@ SLEEVE_BASE_SCORE = 60.0
 #: detector is unchanged; the narrative playbook owns OB entries
 #: now (complete chain required).  The playbook is LIVE
 #: (no-shadow owner order 2026-12-10).
+#: OB broker-stop volatility buffer (ATR multiples).  Calibrated
+#: from the measured reclaim-sweep distribution on real H1 data
+#: (prove/ob_measurement.json, 173 setups, 2025-12-01/2026-12-10):
+#: sweeps past invalidation that RECLAIM run to 0.21 ATR (p90
+#: 0.204); the Dec 2-3, 2026 case sweep ran 0.228 ATR.  0.30 covers
+#: the distribution's upper end with margin.  It is NOT tuned to
+#: the Dec 3 trade — the trade is one point in the distribution,
+#: and the buffer is set from the distribution, not from it.
+#: The shared STOP_BUFFER_ATR (0.25) is left alone: other
+#: playbooks keep their own measured buffer.
+OB_STOP_BUFFER_ATR = 0.30
 #: Fractal swing confirmation radius (bars each side).
 SWING_N = 3
 #: Displacement bar: body >= this x ATR14.
@@ -151,11 +162,17 @@ class _Engine:
         d = ob["direction"]
         if d == 1:
             entry = ob["top"]
-            stop = ob["bottom"] - STOP_BUFFER_ATR * a
+            # Broker stop: structural invalidation (the OB far edge)
+            # PLUS the calibrated volatility buffer — never the raw
+            # far edge, never a thinner buffer.  (Owner case
+            # 2026-12-11: a ~0.10 ATR buffer put the stop inside
+            # the sweep zone; the 0.30 ATR buffer keeps it outside
+            # the measured reclaim-sweep distribution.)
+            stop = ob["bottom"] - OB_STOP_BUFFER_ATR * a
             invalidation = ob["bottom"]
         else:
             entry = ob["bottom"]
-            stop = ob["top"] + STOP_BUFFER_ATR * a
+            stop = ob["top"] + OB_STOP_BUFFER_ATR * a
             invalidation = ob["top"]
         risk = (entry - stop) * d
         return {
@@ -183,8 +200,15 @@ def _to_signal(setup: dict, timestamp) -> GoldenSignal:
         index=setup["retest_idx"], timestamp=timestamp, direction=d,
         score=SLEEVE_BASE_SCORE, kind="order_block",
         factors=["order_block"],
-        entry_zone=(setup["entry"], setup["entry"]),
+        # The zone is the FULL OB rectangle (bottom, top) — never
+        # a point at the entry.  (Owner case 2026-12-11: the alert
+        # showed "Zone 3,658.5-3,658.5" because entry_zone was
+        # (entry, entry).)
+        entry_zone=(setup["ob_bottom"], setup["ob_top"]),
         entry_ref=setup["entry"], invalidation=setup["invalidation"],
+        # The buffered broker stop is a SEPARATE object from the
+        # structural invalidation — the alert shows both.
+        broker_stop=setup["stop"],
         targets=[setup["target"]], atr=setup["atr"])
     sig.live_context = dict(setup)
     return sig
@@ -209,6 +233,16 @@ class OrderBlockPlaybook(Playbook):
     #: did not clear PF 1.10 on both halves — the chain fix is the
     #: open work.  The narrative playbook owns OB entries now.
     live = True
+    #: First-touch execution, DECLARED: the playbook enters on the
+    #: first retracement into the OB, without waiting for a lower-TF
+    #: confirmation.  Declaration alone does NOT earn the
+    #: immediate-entry fallback — the reader also requires
+    #: VALIDATION (measured expectancy > 0 for the cell, see
+    #: goldenswing/execution/conviction.py).  The Dec 2025-2026
+    #: measurement does NOT validate it (overall expectancy
+    #: -0.338R; only asian/d1_up is positive), so an OB setup with
+    #: no lower-TF confirmation currently WAITS FOR CONFIRMATION.
+    first_touch_execution = True
     live_threshold = 0.0  # every OB retracement is graded
     context_description = (
         "XAUUSD H1, any session. Entry at the OB near edge; stop beyond "

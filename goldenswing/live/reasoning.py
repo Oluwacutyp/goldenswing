@@ -134,16 +134,50 @@ def build_reasoning(pb_name: str, sig, verdict: dict | None,
         verdict = verdict or {}
         direction = int(getattr(sig, "direction", 0) or 0)
         side = "LONG" if direction > 0 else "SHORT"
-        score = float(getattr(sig, "score", 0.0) or 0.0)
         entry = float(getattr(sig, "entry_ref", 0.0) or 0.0)
-        stop = float(getattr(sig, "invalidation", 0.0) or 0.0)
+        invalidation = float(getattr(sig, "invalidation", 0.0) or 0.0)
+        broker_stop = float(getattr(sig, "broker_stop", 0.0) or 0.0)
         targets = [float(t) for t in (getattr(sig, "targets", [])
                                        or [])]
         rr = _risk_reward(sig)
+        # Conviction is CALIBRATED (per playbook/session/regime),
+        # never the placeholder sleeve score.  (Owner case
+        # 2026-12-11.)  Session from the verdict; regime from the
+        # D1 bias.  An unmeasured playbook says "unmeasured", never
+        # a made-up score.
+        _sess = verdict.get("session") or {}
+        _sess_name = (_sess.get("session")
+                      if isinstance(_sess, dict) else _sess) or "unknown"
+        _bias = verdict.get("bias_d1")
+        _regime = ("d1_up" if _bias in (1, "bullish", "up") else
+                   "d1_down" if _bias in (-1, "bearish", "down") else
+                   "d1_flat")
+        _conv = None
+        try:
+            from ..execution.conviction import conviction_for
+            _conv = conviction_for(str(pb_name), str(_sess_name),
+                                   _regime)
+        except Exception:  # noqa: BLE001 — unmeasured on failure
+            _conv = None
+        if _conv is not None:
+            score = float(_conv["score"])
+            conv_note = (f" ({_conv['source']}, n={_conv['n']}, "
+                         f"exp {_conv['expectancy']:+.2f}R)")
+        else:
+            score = float(getattr(sig, "score", 0.0) or 0.0)
+            conv_note = " (unmeasured)"
         lines = [f"Why {side} ({confidence_label(score)} conviction, "
-                 f"score {score:.0f}):"]
-        lines.append(f"• {pb_name} at the POI — entry {entry:,.1f}, "
-                     f"stop {stop:,.1f}"
+                 f"score {score:.0f}{conv_note}):"]
+        # Entry, invalidation and broker stop are SEPARATE objects
+        # — never collapsed into one "stop".  (Owner case
+        # 2026-12-11: the alert showed the invalidation as "stop"
+        # and hid the buffered broker stop entirely.)
+        _stop_part = (f", invalidation {invalidation:,.1f}, "
+                      f"broker stop {broker_stop:,.1f}"
+                      if broker_stop else
+                      f", stop {invalidation:,.1f}")
+        lines.append(f"• {pb_name} at the POI — entry {entry:,.1f}"
+                     f"{_stop_part}"
                      + (f", target {targets[0]:,.1f}"
                         if targets else "")
                      + (f" ({rr:.2f}R)" if rr is not None else ""))

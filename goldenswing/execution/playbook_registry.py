@@ -39,7 +39,9 @@ from ..playbooks import (AuctionLVNTraversalPlaybook,
                          MeanReversionExtensionFadePlaybook,
                          MeanReversionFailedContinuationPlaybook,
                          NarrativePlaybook,
-                         OrderBlockPlaybook, QMD1Playbook, QMM5Playbook,
+                         LevelsH4SupBuyPlaybook, OrderBlockPlaybook,
+                         QMD1Playbook, QMM15DailyPlaybook,
+                         QMM15Playbook, QMM5Playbook,
                          RangeCompressionBreakoutPlaybook,
                          RangeMeanReversionPlaybook, RangeQMPlaybook,
                          RangeSweepReclaimPlaybook,
@@ -447,6 +449,17 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # the H1 roster — feeding them H1 bars was the qm_m5 defect.
     PlaybookSpec("qm_m5", QMM5Playbook, "M5", ROUTE_NATIVE,
                  management_horizon="scalp"),
+    # Consolidated desk (owner order 2026-12-11): the reference
+    # bot's QM M15, M15 QM Daily and Levels H4 SUP Buy M15.  All
+    # LIVE on the demo (no-shadow order 2026-12-10) — unmeasured,
+    # forward live-demo performance is the measurement.
+    PlaybookSpec("qm_m15", QMM15Playbook, "M15", ROUTE_NATIVE,
+                 management_horizon="scalp"),
+    PlaybookSpec("qm_m15_daily", QMM15DailyPlaybook, "M15",
+                 ROUTE_NATIVE, management_horizon="intraday"),
+    PlaybookSpec("levels_h4_sup_buy", LevelsH4SupBuyPlaybook,
+                 "H4", ROUTE_NATIVE, trigger_tf="M15",
+                 management_horizon="intraday"),
     PlaybookSpec("qm_d1", QMD1Playbook, "D1", ROUTE_NATIVE,
                  management_horizon="swing"),
 )

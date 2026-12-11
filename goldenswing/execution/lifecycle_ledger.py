@@ -72,7 +72,7 @@ STAGES = ("evaluated", "candidate", "accepted", "rejected",
 EXTRA_ROUTES = ("hot_scalp", "desk_swing", "desk_intraday",
                 "desk_scalp")
 
-#: Every row the report carries: 31 registry playbooks + 4.
+#: Every row the report carries: 34 registry playbooks + 4.
 ALL_ROUTES = tuple(PLAYBOOK_NAMES) + EXTRA_ROUTES
 
 #: Analytical-only evaluation sources (never live decisions).

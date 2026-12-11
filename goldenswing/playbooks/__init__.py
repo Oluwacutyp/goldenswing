@@ -20,7 +20,10 @@ from .judas_swing import JudasSwingPlaybook
 from .killzone_open import KillzoneOpenPlaybook
 from .narrative import NarrativePlaybook
 from .order_block import OrderBlockPlaybook
+from .levels_h4 import LevelsH4SupBuyPlaybook
 from .qm_d1 import QMD1Playbook
+from .qm_m15 import QMM15Playbook
+from .qm_m15_daily import QMM15DailyPlaybook
 from .qm_m5 import QMM5Playbook
 from .range_regime import (
     RANGE_PLAYBOOKS,
@@ -75,7 +78,10 @@ __all__ = [
     "FVGMidlinePlaybook",
     "FVGLimitPlaybook",
     "TrendlineRetestPlaybook",
+    "LevelsH4SupBuyPlaybook",
     "QMD1Playbook",
+    "QMM15DailyPlaybook",
+    "QMM15Playbook",
     "QMM5Playbook",
     "RANGE_PLAYBOOKS",
     "RangeSweepReclaimPlaybook",

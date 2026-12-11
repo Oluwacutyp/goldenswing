@@ -30,14 +30,14 @@ from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.live.zones import StructuralZone
 
 
-def test_all_31_playbooks_live_and_executable(tmp_path):
-    """No shadow tier: EXECUTE is all 31, every class live=True."""
+def test_all_34_playbooks_live_and_executable(tmp_path):
+    """No shadow tier: EXECUTE is all 34, every class live=True."""
     assert not hasattr(mt5_config, "SHADOW_PLAYBOOK_NAMES"), \
         "the shadow tier must not exist, under any name"
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == tuple(
         s.name for s in PLAYBOOK_REGISTRY), \
-        "EXECUTE must be the whole registry — all 31"
-    assert len(EXECUTE_PLAYBOOK_NAMES) == 31
+        "EXECUTE must be the whole registry — all 34"
+    assert len(EXECUTE_PLAYBOOK_NAMES) == 34
     for spec in PLAYBOOK_REGISTRY:
         assert spec.playbook_class.live is True, \
             f"{spec.name} is not live"

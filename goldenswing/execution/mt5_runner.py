@@ -191,8 +191,11 @@ from ..reader.session_timeframes import (
     compose as _compose_session, session_of)
 from ..playbooks import (FVGLimitPlaybook, FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
-                         KillzoneOpenPlaybook, NarrativePlaybook,
-                         OrderBlockPlaybook, QMD1Playbook, QMM5Playbook,
+                         KillzoneOpenPlaybook,
+                         LevelsH4SupBuyPlaybook, NarrativePlaybook,
+                         OrderBlockPlaybook, QMD1Playbook,
+                         QMM15DailyPlaybook, QMM15Playbook,
+                         QMM5Playbook,
                          RangeCompressionBreakoutPlaybook,
                          RangeMeanReversionPlaybook, RangeQMPlaybook,
                          RangeSweepReclaimPlaybook,
@@ -260,6 +263,9 @@ from .playbook_registry import (FLOOR_AUTHORITY as _FLOOR_AUTHORITY,
                                 _policy_params_for,
                                 spec_for as _spec_for,
                                 trigger_tf_of as _trigger_tf_of)
+from .consolidated_desk import (ConsolidatedDesk, DeskProposal,
+                               TradeLifecycle)
+from ..playbooks.qm_m15_daily import d1_bias_from_frame
 from .risk import RiskConfig, RiskGuards
 from .tick_manager import (DEFAULT_TIME_EXIT_BARS, TickAction, TickConfig,
                           TickManager, sl_level_valid)
@@ -1771,6 +1777,18 @@ class MT5Runner:
             self.cfg.risk_state_path,
             RiskConfig(max_total_risk_pct=0.0),
             kill_switch_path=self.cfg.kill_switch_path)
+        # Consolidated desk (owner order 2026-12-11): one
+        # trading intelligence over all playbooks.  Every
+        # order passes through its evaluation at the shared
+        # order boundary (_place_live_order); every lifecycle
+        # stage is notified.  One desk instance for the run:
+        # its active set IS the conflict state, so it must
+        # not be rebuilt per order.
+        self._desk = ConsolidatedDesk()
+        # alert_id -> TradeLifecycle for desk-proposed trades
+        # (keyed by alert_id at order time, advanced at fill /
+        # TP1 / breakeven / TP2 / close).
+        self._desk_lifecycles: dict[str, TradeLifecycle] = {}
         if self.guards.legacy_halt_voided:
             self.journal.log_note(
                 "risk guards: legacy peak-era halt voided at load "
@@ -1823,6 +1841,15 @@ class MT5Runner:
         self._qm_m5_last_logged: int = -1
         self._qm_m5_last_touch: dict | None = None
         self._qm_m5_disabled_noted: bool = False
+        # Consolidated desk (owner order 2026-12-11): the
+        # reference bot's M15 strategies — dedupe cursors +
+        # kill-switch latches, same shape as qm_m5's.
+        self._qm_m15_last_logged: int = -1
+        self._qm_m15_daily_last_logged: int = -1
+        self._levels_h4_last_logged: int = -1
+        self._qm_m15_disabled_noted: bool = False
+        self._qm_m15_daily_disabled_noted: bool = False
+        self._levels_h4_disabled_noted: bool = False
         # Journal-derived restart idempotency (afresh: no sidecar,
         # no marks) — the set of instance keys this engine has
         # already routed, derived from the journal's own
@@ -4300,9 +4327,53 @@ class MT5Runner:
         agreement = reader.tf_agreement(reads, int(direction))
         confluence = reader.confluence_read(
             reads, direction=int(direction), zone=zone)
+        # First-touch: the playbook's declaration + the measurement's
+        # validation.  The reader only grants the immediate-entry
+        # fallback when BOTH hold; otherwise a missing lower-TF
+        # confirmation means WAIT FOR CONFIRMATION.  (Owner case
+        # 2026-12-11.)  Session from the evaluation clock's UTC
+        # hour; regime from the D1 EMA(20) slope when a D1 frame
+        # is on the stack, else "unknown" (the conviction fallback
+        # chain handles it).
+        _declared = False
+        try:
+            from .playbook_registry import spec_for as _spec_for
+            _spec = _spec_for(str(playbook))
+            _cls = getattr(_spec, "playbook_class", None)
+            _declared = bool(
+                getattr(_cls, "first_touch_execution", False))
+        except Exception:  # noqa: BLE001 — no registry entry
+            _declared = False
+        _session = "unknown"
+        _regime = "unknown"
+        try:
+            _now = self._evaluation_now()
+            _h = int(_now.hour)
+            _session = ("asian" if 0 <= _h < 7 else
+                        "london" if 7 <= _h < 12 else
+                        "new_york" if 12 <= _h < 17 else "late_ny")
+            _d1 = (self._stack.frames.get("D1")
+                   if self._stack is not None else None)
+            if _d1 is not None and len(_d1) >= 23:
+                _ema = _d1["close"].ewm(span=20,
+                                        adjust=False).mean()
+                _slope = float(_ema.iloc[-1] - _ema.iloc[-4])
+                _regime = ("d1_up" if _slope > 0 else
+                           "d1_down" if _slope < 0 else "d1_flat")
+        except Exception:  # noqa: BLE001 — session/regime best-effort
+            pass
+        _validated = False
+        try:
+            from .conviction import first_touch_validated as _ftv
+            _validated = bool(
+                _ftv(str(playbook), _session, _regime))
+        except Exception:  # noqa: BLE001 — unvalidated on failure
+            _validated = False
         entry_source = reader.entry_source_decision(
             {"setup_id": str(alert_id), "playbook": str(playbook),
-             "birth_tf": str(birth_tf), "direction": int(direction)},
+             "birth_tf": str(birth_tf), "direction": int(direction),
+             "first_touch_declared": _declared,
+             "first_touch_validated": _validated},
             reads, confluence)
         validity = reader.validity_for(
             {"setup_id": str(alert_id), "playbook": str(playbook),
@@ -7228,6 +7299,23 @@ class MT5Runner:
             self._warmup_step("qm_m5", self._run_qm_m5,
                               self._stack.frames.get("M5"), stats,
                               source="warmup_scan")
+            # Consolidated desk (owner order 2026-12-11): the
+            # reference bot's M15 strategies evaluate once at
+            # warm start too (warmup_scan stamps them
+            # observation-only, like qm_m5/qm_d1).
+            self._warmup_step("qm_m15", self._run_qm_m15,
+                              self._stack.frames.get("M15"), stats,
+                              source="warmup_scan")
+            self._warmup_step("qm_m15_daily",
+                              self._run_qm_m15_daily,
+                              self._stack.frames.get("M15"),
+                              self._stack.frames.get("D1"), stats,
+                              source="warmup_scan")
+            self._warmup_step("levels_h4_sup_buy",
+                              self._run_levels_h4,
+                              self._stack.frames.get("M15"),
+                              self._stack.frames.get("H4"), stats,
+                              source="warmup_scan")
             # Phase 2 (P0-3): the scheduled roster evaluations run
             # once at warm start too — every playbook's evaluation
             # (or its honest not_eligible reason) is on record from
@@ -7621,7 +7709,7 @@ class MT5Runner:
                         continue
                     self._sl_stood_down.discard(
                         (ticket, action.reason, level))
-                    res = self.executor.modify_sl(ticket, level)
+                    res = self._guarded_modify_sl(ticket, level)
                     if res.ok:
                         self.tick_manager.apply(ticket, action)
                         # A13: the pool's base layer rolls with the
@@ -7653,6 +7741,18 @@ class MT5Runner:
                                 f"MT5 BREAKEVEN {pb} ticket {ticket}: "
                                 f"SL -> entry {action.level:.2f} — "
                                 f"risk off, trade is now free")
+                            # Consolidated desk: breakeven is
+                            # the lifecycle's BREAKEVEN step
+                            # (it may precede TP1 — an earned
+                            # breakeven on a funding event).
+                            try:
+                                _lc = self._desk_lifecycles.get(
+                                    str(pos.alert_id)) \
+                                    if pos is not None else None
+                                if _lc is not None:
+                                    _lc.advance("breakeven")
+                            except Exception:
+                                pass
                             # P3 (J): the BE event joins the
                             # structured record, WITH its earning
                             # evidence (funding kind / tp1 banked /
@@ -7761,6 +7861,22 @@ class MT5Runner:
                             f"MT5 PARTIAL {pb} ticket {ticket}: banked "
                             f"{action.volume} lots @ {price:.2f} "
                             f"(remainder rides)")
+                        # Consolidated desk: a partial banks
+                        # TP1 (the first) or TP2 (a second
+                        # partial after TP1) — the lifecycle
+                        # step for the banked target.
+                        try:
+                            _lc = self._desk_lifecycles.get(
+                                str(pos.alert_id)) \
+                                if pos is not None else None
+                            if _lc is not None:
+                                _hit_tp1 = any(
+                                    n.state == "TP1" for n in
+                                    _lc.notifications)
+                                _lc.advance(
+                                    "tp2" if _hit_tp1 else "tp1")
+                        except Exception:
+                            pass
                     else:
                         self.journal.log_note(
                             f"mt5 tick: ticket {ticket} partial FAILED: "
@@ -8414,6 +8530,57 @@ class MT5Runner:
                 f"{exc}")
         return leg
 
+    @staticmethod
+    def _stop_is_widening(*, direction: int, entry: float,
+                          old_stop: float, new_stop: float) -> bool:
+        """Is a stop modification WIDENING the risk?
+
+        A stop may only move TOWARD the entry (tighter — breakeven,
+        trailing), never further away.  Widening is the distance
+        from the entry growing: for a long the stop moving down,
+        for a short the stop moving up.  (Owner case 2026-12-11
+        ruling (d): never move the stop further away after being
+        stopped out — and never widen it at all.  A re-entry after
+        a stop-out is a NEW trade with its own stop, never a
+        widened old one.)
+        """
+        return (abs(float(entry) - float(new_stop))
+                > abs(float(entry) - float(old_stop)))
+
+    def _guarded_modify_sl(self, ticket: int, level: float):
+        """modify_sl that refuses to widen the stop.
+
+        The broker SL for a tracked position may only move toward
+        the entry (tighter).  A widening modification is refused
+        here, before the executor is called — the broker never sees
+        it, the position keeps its old stop, and the refusal is
+        journaled.  Untracked tickets (no position) pass through:
+        there is no stop to widen.  (Owner case 2026-12-11 ruling
+        (d).)
+        """
+        try:
+            pos = self.tick_manager.position(int(ticket))
+            current = self.tick_manager.effective_stop(int(ticket))
+        except Exception:  # noqa: BLE001 — no guard without a position
+            pos, current = None, None
+        if pos is not None and current is not None:
+            if self._stop_is_widening(
+                    direction=int(pos.direction),
+                    entry=float(pos.entry_price),
+                    old_stop=float(current),
+                    new_stop=float(level)):
+                self.journal.log_note(
+                    f"mt5: stop widening REFUSED for ticket {ticket}: "
+                    f"proposed {float(level):.2f} is further from "
+                    f"entry {float(pos.entry_price):.2f} than the "
+                    f"current stop {float(current):.2f} — the stop "
+                    f"never moves away (owner case 2026-12-11)")
+                from .executor import OrderResult
+                return OrderResult(
+                    False, ticket=int(ticket),
+                    message="stop widening refused")
+        return self.executor.modify_sl(int(ticket), float(level))
+
     def _record_close(self, ticket: int, price: float, reason: str,
                       stats: dict) -> None:
         pos = self.tick_manager.position(ticket)
@@ -8524,6 +8691,22 @@ class MT5Runner:
         self.journal.log_note(
             f"mt5 close: ticket {ticket} {display} at {price:.2f} "
             f"({total_r:+.2f}R)")
+        # Consolidated desk: the trade CLOSES — the
+        # lifecycle's last step (the outcome is recorded
+        # against the strategy AND the risk class) and the
+        # desk releases it from the active set so later
+        # proposals are not conflicted against a dead trade.
+        try:
+            _pb_close = self._playbook_from_alert_id(
+                pos.alert_id) if pos is not None else ""
+            if _pb_close:
+                self._desk.close_active(_pb_close)
+            _lc = self._desk_lifecycles.pop(
+                str(pos.alert_id), None) if pos is not None else None
+            if _lc is not None:
+                _lc.advance("closed", r=float(total_r))
+        except Exception:
+            pass  # a lifecycle failure never breaks a close
         # Telegram follow-up — the disciplined caller's update: every
         # close is reported, wins AND losses, with the R and the
         # reason (a loss is never silently journalled).
@@ -8730,7 +8913,13 @@ class MT5Runner:
                 f"mt5 desks: desk stats hook failed "
                 f"for {_desk_pb}: {_desk_exc}")
         self.tick_manager.remove(ticket)
-        stats["reconciled_closed"] += 1
+        # The stats bag is a counter bag — a caller may pass a bare
+        # dict (the acceptance cycle passes {}); a missing key
+        # means 0, never a crash in the close path.  (Exposed by
+        # the consolidated-desk M15 routes, which open positions
+        # during the acceptance cycle where none opened before.)
+        stats["reconciled_closed"] = \
+            stats.get("reconciled_closed", 0) + 1
 
     def _maybe_friday_close(self, tick: dict, stats: dict) -> None:
         """Friday-close action "close": at/after the Friday hour, close
@@ -9551,6 +9740,18 @@ class MT5Runner:
             if tf == "D1":
                 self._run_qm_d1(
                     self._stack.frames.get("D1"), stats)
+            if tf == "M15":
+                # Consolidated desk (owner order 2026-12-11):
+                # the reference bot's M15 strategies evaluate
+                # on the REAL M15 frame at every M15 close.
+                self._run_qm_m15(self._stack.frames.get("M15"),
+                                 stats)
+                self._run_qm_m15_daily(
+                    self._stack.frames.get("M15"),
+                    self._stack.frames.get("D1"), stats)
+                self._run_levels_h4(
+                    self._stack.frames.get("M15"),
+                    self._stack.frames.get("H4"), stats)
             if tf == "H1":
                 h1_accepted += accepted
         # Phase 2b — the derived owned frames (audit P4): H2 from
@@ -12933,7 +13134,7 @@ class MT5Runner:
                         from .tick_manager import TickAction as _TA
                         _act = _TA("modify_sl", level=float(_trail),
                                    reason="reader_trail")
-                        _res = self.executor.modify_sl(
+                        _res = self._guarded_modify_sl(
                             int(ticket), float(_trail))
                         if _res.ok:
                             self.tick_manager.apply(int(ticket), _act)
@@ -13114,7 +13315,7 @@ class MT5Runner:
             from .tick_manager import TickAction as _TA
             act = _TA("modify_sl", level=float(pos.entry_price),
                       reason="breakeven")
-            res = self.executor.modify_sl(int(ticket),
+            res = self._guarded_modify_sl(int(ticket),
                                           float(pos.entry_price))
             if res.ok:
                 self.tick_manager.apply(int(ticket), act)
@@ -18602,6 +18803,49 @@ class MT5Runner:
                 entry=float(sig.entry_ref),
                 stop=float(sig.invalidation), zone_d=zone_d,
                 alert_id=alert_id, birth_tf=_birth_tf)
+            # ---- Reader entry-source gate (owner case 2026-12-11) --
+            # A missing lower-TF confirmation means WAIT FOR
+            # CONFIRMATION, not immediate entry — unless the
+            # strategy declared first-touch execution AND the
+            # measurement validates it.  A "wait" defers this fire
+            # (the setup is re-evaluated on the next fire, its
+            # lifecycle untouched, mirroring the manipulation and
+            # confirmation deferrals above); it never deletes the
+            # setup from the engine's awareness.  A missing reader
+            # (reader_data None) proceeds as before — the gate only
+            # bites when the reader actually measured "wait".
+            if reader_data is not None:
+                _entry_source = (reader_data.get("entry_source")
+                                 or {})
+                if _entry_source.get("decision") == "wait":
+                    _wait_why = str(
+                        _entry_source.get("reason") or
+                        "no lower TF confirms")
+                    self._record_blocked(
+                        f"reader_wait: {_wait_why}", pb.name)
+                    self.journal.log_note(
+                        f"mt5: {pb.name} signal waits for "
+                        f"confirmation [{eval_clock}]: {_wait_why}")
+                    log_signal(
+                        self.journal, signal_id=alert_id,
+                        playbook=pb.name,
+                        direction=int(sig.direction),
+                        score=float(sig.score),
+                        decision="wait_for_confirmation",
+                        reason=_wait_why,
+                        confluence=float(conf),
+                        bar_ts=frame.index[t] if t < len(frame) else None,
+                        entry=float(sig.entry_ref),
+                        stop=float(sig.invalidation),
+                        targets=_targets_as_prices(getattr(sig, "targets", None)),
+                        factors=list(notes),
+                        context=self._decision_context())
+                    _emit_sig(result="refused",
+                              reason_code="path.wait_for_confirmation",
+                              reason=_wait_why,
+                              execution_eligible=True,
+                              order_result="not_attempted")
+                    continue
             # ---- Judgment Core authority (promotion, owner
             # decision 2026-11-05) ------------------------------
             # The candidate has passed this route's own gates and
@@ -19398,7 +19642,7 @@ class MT5Runner:
                 f"(step 13)")
         elif eff is not None and ((d == 1 and level > eff)
                                   or (d == -1 and level < eff)):
-            res = self.executor.modify_sl(ticket, level)
+            res = self._guarded_modify_sl(ticket, level)
             if res.ok:
                 self.tick_manager.apply(
                     ticket, TickAction("modify_sl", level=level,
@@ -20045,6 +20289,154 @@ class MT5Runner:
         # "live" / "closed_expected" are not feed failures.
         return False, ""
 
+    def _desk_evaluate_order(self, pb, sig, *, verdict=None,
+                             score=None, signal_ctx=None):
+        """Consolidated-desk evaluation for one order attempt.
+
+        Builds the DeskProposal from the signal + the verdict's
+        HTF context and evaluates it on the run's desk.  Returns
+        the DeskDecision (PROPOSE / REJECT / ABSORBED /
+        CONFLICT_LOST / HOLD).  The desk records every decision
+        in its ledger either way — a HIGH-risk opportunity is
+        proposed, never deleted; only hard facts refuse it.
+        """
+        try:
+            entry = float(sig.entry_ref)
+            # The proposal's stop is the BROKER stop (the actual
+            # money at risk) when the signal carries one, else the
+            # structural invalidation.  (Owner case 2026-12-11:
+            # the broker stop sits beyond invalidation + buffer —
+            # the desk's risk distance must measure to it, not to
+            # the raw invalidation.)
+            inval = float(sig.invalidation)
+            broker_stop = float(
+                getattr(sig, "broker_stop", 0.0) or 0.0) or inval
+            stop = broker_stop
+            targets = [float(t) for t in (getattr(sig, "targets", None)
+                                          or [])]
+            direction = int(sig.direction)
+            if score is not None:
+                conf = float(getattr(score, "total", 0.0) or 0.0)
+            else:
+                conf = float(getattr(sig, "score", 0.0) or 0.0)
+            # HTF agreement: the verdict's D1/H4 bias vs the
+            # direction.  No verdict or no bias = no evidence
+            # either way (the desk's default is "agrees" — an
+            # absent bias must not manufacture a HIGH factor).
+            htf_agrees = True
+            if isinstance(verdict, dict):
+                biases = [int(verdict.get("bias_d1", 0) or 0),
+                          int(verdict.get("bias_h4", 0) or 0)]
+                known = [b for b in biases if b != 0]
+                if known and all(b != direction for b in known):
+                    htf_agrees = False
+            # First test vs retest: the signal's own factors/tags
+            # name a retest when it is one.
+            factors = [str(f).lower() for f in
+                       (getattr(sig, "factors", None) or [])]
+            lc = dict(getattr(sig, "live_context", None) or {})
+            tags = [str(t).lower() for t in (lc.get("tags") or [])]
+            is_first = not any("retest" in f for f in factors) \
+                and not any("retest" in t for t in tags)
+            # Opposing zone: the nearest opposing structural zone
+            # graded by live/opposing.py (GREEN/YELLOW/RED).
+            opposing = "GREEN"
+            try:
+                opp = self._opposing_dict(direction)
+                if opp and str(opp.get("tier") or ""):
+                    opposing = str(opp.get("tier")).upper()
+            except Exception:
+                opposing = "GREEN"
+            # Killzone: the engine's own session read.
+            in_kz = True
+            try:
+                now = self._evaluation_now()
+                in_kz = bool(_ev_session_label(now).get("in_killzone"))
+            except Exception:
+                in_kz = True
+            # Consecutive losses (RiskGuards) + open positions.
+            streak = 0
+            try:
+                streak = int((self.guards.state() or {}).get(
+                    "consecutive_losses", 0) or 0)
+            except Exception:
+                streak = 0
+            open_n = 0
+            try:
+                for _t in self.tick_manager.tickets():
+                    _p = self.tick_manager.position(_t)
+                    if _p is not None and not getattr(
+                            _p, "closed", False):
+                        open_n += 1
+            except Exception:
+                open_n = 0
+            # The invalidation RULE: a trade with a real stop is
+            # invalidated by a close beyond the STRUCTURAL level
+            # (not the broker stop — the broker stop is further
+            # out, by the buffer).  A missing or degenerate stop
+            # means NO invalidation rule — the desk's hard
+            # rejection (unacceptable regardless of score).
+            if inval <= 0 or abs(entry - inval) <= 0:
+                invalidation = ""
+            else:
+                invalidation = f"close beyond {inval:.2f}"
+            # Unified-assessment inputs: session from the
+            # evaluation clock, regime from the verdict's D1 bias,
+            # confluence pieces from the signal's factors, and the
+            # playbook's first-touch declaration.  (The lower-TF
+            # confirmation state is not measured on the desk-native
+            # routes — the reader measures it on the H1 signal
+            # path, where the "wait" gate lives.)
+            _session = "unknown"
+            _regime = "unknown"
+            try:
+                _h = int(self._evaluation_now().hour)
+                _session = ("asian" if 0 <= _h < 7 else
+                            "london" if 7 <= _h < 12 else
+                            "new_york" if 12 <= _h < 17 else "late_ny")
+                if isinstance(verdict, dict):
+                    _b1 = int(verdict.get("bias_d1", 0) or 0)
+                    _regime = ("d1_up" if _b1 > 0 else
+                               "d1_down" if _b1 < 0 else "d1_flat")
+            except Exception:  # noqa: BLE001, S110 — assessment inputs; unknown is a valid input
+                pass  # best-effort; unknown is a valid input
+            _first_touch = False
+            try:
+                from .playbook_registry import spec_for as _spec_for
+                _spec = _spec_for(str(getattr(pb, "name", "")))
+                _first_touch = bool(getattr(
+                    getattr(_spec, "playbook_class", None),
+                    "first_touch_execution", False))
+            except Exception:  # noqa: BLE001 — not declared
+                _first_touch = False
+            proposal = DeskProposal(
+                playbook=str(getattr(pb, "name", "unknown")),
+                direction=direction, entry=entry, stop=stop,
+                tp1=float(targets[0]) if targets else entry,
+                tp2=float(targets[1]) if len(targets) > 1 else None,
+                tp3=float(targets[2]) if len(targets) > 2 else None,
+                score=conf, htf_agrees=htf_agrees,
+                is_first_test=is_first, opposing_zone=opposing,
+                in_killzone=in_kz, consecutive_losses=streak,
+                open_positions=open_n, invalidation=invalidation,
+                invalidation_level=inval, session=_session,
+                regime=_regime,
+                confluence_pieces=[str(f) for f in factors],
+                first_touch_declared=_first_touch)
+            return self._desk.evaluate(proposal)
+        except Exception as _desk_exc:  # noqa: BLE001
+            # A desk failure must never refuse an order by itself
+            # — the order path's own hard checks still apply.
+            # Journal it and let the order proceed undesking.
+            try:
+                self.journal.log_note(
+                    f"mt5 desk: evaluation failed "
+                    f"({type(_desk_exc).__name__}: {_desk_exc}) — "
+                    f"order proceeds without a desk verdict")
+            except Exception:  # noqa: BLE001, S110 — desk evaluation is best-effort; order proceeds without a verdict
+                pass
+            return None
+
     def _place_live_order(self, pb, sig, stats: dict,
                           verdict: dict | None = None,
                           entry_bar: int | None = None,
@@ -20133,6 +20525,60 @@ class MT5Runner:
                 f"{_degraded_reason} (feed.stale) — no submission "
                 "while degraded")
             return
+        # Consolidated desk (owner order 2026-12-11): every
+        # order passes through the desk's evaluation at this
+        # shared boundary — the one place every route passes
+        # through, so no playbook can bypass it.  A HIGH-risk
+        # opportunity is PROPOSED (never deleted); only hard
+        # facts refuse it (no invalidation rule, position
+        # cap) or absorb/hold it (overlap / conflict — the
+        # opportunity stays recorded in the ledger either
+        # way).  Layers skip it: a layer is part of an
+        # already-desked trade, not a new opportunity.
+        if not is_layer:
+            _desk_decision = self._desk_evaluate_order(
+                pb, sig, verdict=verdict, score=score,
+                signal_ctx=signal_ctx)
+            if _desk_decision is not None \
+                    and _desk_decision.decision != "PROPOSE":
+                # The refusal rides the signal too, so the
+                # calling route's funnel record names the exact
+                # desk verdict (not just "refused in order path").
+                sig.desk_decision = _desk_decision.decision
+                sig.desk_reason = _desk_decision.reason
+                sig.desk_risk_class = _desk_decision.risk.risk_class
+                self._record_blocked(
+                    f"desk {_desk_decision.decision.lower()}: "
+                    f"{_desk_decision.reason} "
+                    f"(risk {_desk_decision.risk.risk_class})",
+                    pb.name)
+                self.journal.log_note(
+                    f"mt5: order refused {pb.name}: desk "
+                    f"{_desk_decision.decision.lower()} — "
+                    f"{_desk_decision.reason} "
+                    f"(risk {_desk_decision.risk.risk_class})")
+                return
+            if _desk_decision is not None:
+                # The risk class rides the signal (the
+                # route's funnel record + alert read it) and
+                # the parked signal ctx (the fill path
+                # carries it into the position ctx, so later
+                # conflicts resolve against it).
+                sig.desk_risk_class = (
+                    _desk_decision.risk.risk_class)
+                sig.desk_decision = _desk_decision.decision
+                if signal_ctx is not None:
+                    signal_ctx["desk_risk_class"] = (
+                        _desk_decision.risk.risk_class)
+                # The lifecycle starts here: SETUP (found)
+                # -> CONFIRMED (desk proposed).  ACTIVATED
+                # follows at the fill; TP1 / BREAKEVEN / TP2
+                # / CLOSED follow the tick manager's actions.
+                _lc = TradeLifecycle(_desk_decision)
+                _lc.advance("setup")
+                _lc.advance("confirmed")
+                _lc_id = (f"MT5-{pb.name}-{sig.index}")
+                self._desk_lifecycles[_lc_id] = _lc
         # Survey finding 4.3: the judgment thesis lifecycle is
         # EVIDENCE at the shared order boundary, never a refusal
         # (owner ruling 2026-11-04 set the lifecycle up; 4.3
@@ -20845,12 +21291,23 @@ class MT5Runner:
                                management_policy_id=str(
                                    _mgmt.get("management_policy_id")
                                    or ""),
-                               ladder_tiers=self._ladder_tiers_for(
-                                   request.alert_id,
-                                   fallback=(getattr(
-                                       sig, "management", None)
-                                       or {}).get("ladder")),
                                **_narr_kwargs)
+        # Consolidated desk: the fill ACTIVATES the trade —
+        # the lifecycle's third step, and the alert that
+        # says the trade is live.
+        try:
+            _lc = self._desk_lifecycles.get(
+                str(request.alert_id))
+            if _lc is not None:
+                _note = _lc.advance("activated")
+                self._send_alert(
+                    f"GOLD · "
+                    f"{'BUY' if int(sig.direction) > 0 else 'SELL'} "
+                    f"— {_lc.risk_class} RISK — {pb.name} — "
+                    f"ACTIVATED @ {fill:.2f} "
+                    f"(ticket {int(res.ticket)})")
+        except Exception:  # noqa: BLE001, S110 — a lifecycle failure never breaks a fill
+            pass  # a lifecycle failure never breaks a fill
         if _narr_state is not None:
             self._narrative_states[int(res.ticket)] = _narr_state
         # A13: open the position's RiskPool ledger on the fill.
@@ -24037,7 +24494,7 @@ class MT5Runner:
             try:
                 observed["session_bucket"] = \
                     session_of(last_bar_ts)[0]
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 — session bucket is best-effort
                 pass
         inferred: dict = {}
         if setup.get("regime") is not None:
@@ -24579,6 +25036,418 @@ class MT5Runner:
             self._book_mirror_scan_residue(
                 key=prov["instance_key"], name=name, spec=spec,
                 sig=sig, prov=prov, source=source, code=_disp_code)
+
+    # ------------------------------------------- consolidated desk
+    # (owner order 2026-12-11): the reference bot's M15 strategies,
+    # each on its own native clock, evaluated through the shared
+    # desk executor below.  One generic route, three thin wrappers:
+    # the loop (kill switch, frame, warmup window, pending guards,
+    # candidate scan, dedupe, eligibility, provenance) is identical
+    # for all three — only the playbook configuration differs
+    # (D1 bias for qm_m15_daily, H4 formation for levels_h4).
+
+    def _run_desk_native(self, name: str, pb, frame, clock: str,
+                         stats: dict | None = None, *,
+                         source: str = _lifecycle.SOURCE_LIVE_CLOSE,
+                         cursor_attr: str, disabled_attr: str,
+                         style_key: str = "intraday") -> list[dict]:
+        """One native-clock route for a consolidated-desk playbook.
+
+        Mirrors the native-clock precedent (:meth:`_run_qm_m5`):
+        the playbook evaluates on its REAL frame at warm start and
+        on every close of its clock (see :meth:`_refresh_bars`);
+        each fresh candidate (deduped by the cursor + the durable
+        routed-instances set) goes through
+        :meth:`_execute_consolidated_candidate`, and every evaluation —
+        including no-touch closes — writes its funnel record.
+        Kill switch: ``/set playbook.<name> off``.
+        """
+        stats = stats if stats is not None else {}
+        if name in (self.cfg.disabled_playbooks or ()):
+            if not getattr(self, disabled_attr):
+                setattr(self, disabled_attr, True)
+                self._emit_eval(
+                    playbook=name,
+                    evaluation_clock=f"{clock.lower()}_close",
+                    intended_tf=clock,
+                    last_bar_ts=(frame.index[-1]
+                                 if frame is not None and len(frame)
+                                 else None),
+                    outcome="not_eligible",
+                    reason_code="path.kill_switch",
+                    reason="disabled via /set kill switch — "
+                           "not evaluated")
+            return []
+        setattr(self, disabled_attr, False)
+        try:
+            if frame is None or len(frame) < 30:
+                self._emit_eval(
+                    playbook=name,
+                    evaluation_clock=f"{clock.lower()}_close",
+                    intended_tf=clock, outcome="not_eligible",
+                    reason_code="gate.data",
+                    reason=f"{clock} frame unavailable or shorter "
+                           f"than 30 bars — not evaluated")
+                return []
+            # Warmup window (the qm_m5 lesson, 2026-12-08): a
+            # warmup scan only needs the recent window; live
+            # closes use the full frame.  Instance keys are
+            # timestamps, so the durable seen set still dedups
+            # across restarts.
+            if source == "warmup_scan" and len(frame) > _QM_WARMUP_BARS:
+                _n_full = len(frame)
+                frame = frame.iloc[-_QM_WARMUP_BARS:]
+                print(f"MT5 startup: warmup {name} scanning last "
+                      f"{len(frame)} of {_n_full} {clock} bars…",
+                      flush=True)
+            self._check_native_pendings(clock, stats)
+            last_bar_ts = frame.index[-1]
+            now_ref = None
+            if self._last_tick and \
+                    self._last_tick.get("time") is not None:
+                try:
+                    now_ref = pd.Timestamp(self._last_tick["time"])
+                except Exception:
+                    now_ref = None
+            if now_ref is None:
+                now_ref = pd.Timestamp.now(tz="UTC")
+            if now_ref.tzinfo is None:
+                now_ref = now_ref.tz_localize("UTC")
+            _tf_min = {"M15": 15, "M5": 5, "H1": 60, "H4": 240,
+                       "D1": 1440}.get(clock, 15)
+            last_close = last_bar_ts + pd.Timedelta(minutes=_tf_min)
+            freshness_s = max(
+                0.0, (now_ref - last_close).total_seconds())
+            ctx = EngineContext(df=frame, states=[], years=0.0,
+                                instrument=self.cfg.symbol)
+            out: list[dict] = []
+            last_index = len(frame) - 1
+            cursor = int(getattr(self, cursor_attr))
+            for cand in pb.candidates(ctx):
+                if cand.signal_index <= cursor:
+                    continue  # already evaluated on an earlier scan
+                try:
+                    sig = cand.outcome.signal
+                    sig.execution_intent = execution_intent_for(
+                        name, sig)
+                    lc = dict(getattr(sig, "live_context", None) or {})
+                    level = lc.get("qm_level")
+                    key = _lifecycle.instance_key(
+                        name, pattern_ts=frame.index[cand.signal_index],
+                        direction=int(cand.direction),
+                        level=(float(level) if level is not None
+                               else float(sig.entry_ref)))
+                    if key in self._routed_instances_get():
+                        self.journal.log_note(
+                            f"mt5 {name} touch "
+                            f"{frame.index[cand.signal_index]} — "
+                            f"already routed (instance {key}); "
+                            "skipping, never re-routed")
+                        cursor = max(cursor, int(cand.signal_index))
+                        setattr(self, cursor_attr, cursor)
+                        continue
+                    touch_age = last_index - int(cand.signal_index)
+                    _p0 = lc.get("p0_index")
+                    formation_ts = (
+                        frame.index[int(_p0)]
+                        if _p0 is not None
+                        and 0 <= int(_p0) < len(frame) else None)
+                    eligible, elig_code, _elig_reason = \
+                        _lifecycle.assess_eligibility(
+                            source=source, touch_age_bars=touch_age,
+                            validity_window_bars=(
+                                _lifecycle.QM_VALIDITY_WINDOW_BARS))
+                    prov = _lifecycle.provenance_block(
+                        key=key, formation_ts=formation_ts,
+                        touch_ts=frame.index[cand.signal_index],
+                        created_ts=now_ref,
+                        evaluated_bar_ts=frame.index[-1],
+                        evaluation_ts=now_ref, source=source,
+                        touch_age_bars=touch_age,
+                        validity_window_bars=(
+                            _lifecycle.QM_VALIDITY_WINDOW_BARS),
+                        eligible=eligible, eligibility_code=elig_code)
+                    sig.execution_eligible = bool(
+                        prov.get("execution_eligible", True))
+                    if not prov.get("execution_eligible", True):
+                        sig.ineligible_reason_code = str(
+                            prov.get("eligibility_code")
+                            or "path.warmup_ineligible")
+                    out.append({"direction": int(cand.direction),
+                                "touch_ts":
+                                    frame.index[cand.signal_index],
+                                "touch_index": int(cand.signal_index),
+                                "r_net": float(cand.outcome.r_net),
+                                "exit_reason":
+                                    cand.outcome.exit_reason})
+                    cursor = max(cursor, int(cand.signal_index))
+                    setattr(self, cursor_attr, cursor)
+                    self._execute_consolidated_candidate(
+                        pb, sig, frame, stats, name=name, clock=clock,
+                        style_key=style_key, source=source,
+                        last_bar_ts=last_bar_ts,
+                        freshness_s=freshness_s, provenance=prov)
+                except Exception as _cand_exc:  # noqa: BLE001
+                    # One candidate's failure never wipes the
+                    # touches already collected and never aborts
+                    # the remaining candidates — the failure is
+                    # journalled and the next close retries it.
+                    self.journal.log_note(
+                        f"mt5 {name} candidate "
+                        f"{cand.signal_index} failed "
+                        f"({type(_cand_exc).__name__}: {_cand_exc}) "
+                        f"— skipped, next {clock} close retries")
+                    cursor = max(cursor, int(cand.signal_index))
+                    setattr(self, cursor_attr, cursor)
+                    continue
+            return out
+        except Exception as _route_exc:  # noqa: BLE001
+            # A route SETUP failure never breaks the tick loop —
+            # the failure is journalled and the next close retries.
+            self.journal.log_note(
+                f"mt5 {name} route failed "
+                f"({type(_route_exc).__name__}: {_route_exc}) — "
+                f"next {clock} close retries")
+            return []
+
+    def _run_qm_m15(self, m15_df, stats: dict | None = None, *,
+                    source: str = _lifecycle.SOURCE_LIVE_CLOSE
+                    ) -> list[dict]:
+        """qm_m15 REAL order path on its own M15 clock (the
+        reference bot's QM M15 — consolidated desk, owner order
+        2026-12-11).  The shared QM engine on M15 params; the
+        route is the generic desk-native route above."""
+        return self._run_desk_native(
+            "qm_m15", QMM15Playbook(), m15_df, "M15", stats,
+            source=source, cursor_attr="_qm_m15_last_logged",
+            disabled_attr="_qm_m15_disabled_noted",
+            style_key="scalp")
+
+    def _run_qm_m15_daily(self, m15_df, d1_df,
+                          stats: dict | None = None, *,
+                          source: str = _lifecycle.SOURCE_LIVE_CLOSE
+                          ) -> list[dict]:
+        """qm_m15_daily REAL order path: M15 Quasimodo with the
+        daily bias (the reference bot's M15 QM Daily —
+        consolidated desk, owner order 2026-12-11).  The D1
+        EMA(100) slope over the last 3 completed days is read
+        from the REAL D1 frame and set on the playbook before
+        the M15 scan; flat/unknown bias means no trade."""
+        pb = QMM15DailyPlaybook()
+        try:
+            pb.set_d1_bias(d1_bias_from_frame(d1_df))
+        except Exception:
+            pb.set_d1_bias(0)
+        return self._run_desk_native(
+            "qm_m15_daily", pb, m15_df, "M15", stats,
+            source=source, cursor_attr="_qm_m15_daily_last_logged",
+            disabled_attr="_qm_m15_daily_disabled_noted",
+            style_key="intraday")
+
+    def _run_levels_h4(self, m15_df, h4_df,
+                       stats: dict | None = None, *,
+                       source: str = _lifecycle.SOURCE_LIVE_CLOSE
+                       ) -> list[dict]:
+        """levels_h4_sup_buy REAL order path: H4 support bought
+        on the M15 hold (the reference bot's Levels H4 SUP Buy
+        M15 — consolidated desk, owner order 2026-12-11).  The
+        REAL H4 frame is threaded into the playbook via
+        set_formation; the scan runs on the REAL M15 frame."""
+        pb = LevelsH4SupBuyPlaybook()
+        try:
+            pb.set_formation(h4_df, "H4")
+        except Exception:  # noqa: BLE001, S110 — formation is best-effort
+            pass
+        return self._run_desk_native(
+            "levels_h4_sup_buy", pb, m15_df, "M15", stats,
+            source=source, cursor_attr="_levels_h4_last_logged",
+            disabled_attr="_levels_h4_disabled_noted",
+            style_key="intraday")
+
+    def _execute_consolidated_candidate(self, pb, sig, df, stats, *,
+                                name: str, clock: str,
+                                style_key: str = "intraday",
+                                source: str = _lifecycle.SOURCE_LIVE_CLOSE,
+                                last_bar_ts=None, freshness_s: float = 0.0,
+                                provenance: dict | None = None
+                                ) -> str | None:
+        """One fresh consolidated-desk candidate through the
+        judgment-shaped decision step and the shared order path.
+
+        The candidate is NOT routed through the roster's layered
+        veto chain.  Instead: the Asymmetry Score is computed on
+        the candidate's own clock, HTF context is attached as
+        weighed evidence (never a veto), and the candidate is
+        handed to the SHARED order path (_place_live_order) —
+        where the desk evaluates it (risk class, overlap /
+        conflict, hard rejections) at the one boundary every
+        order passes through.  The desk's verdict rides the
+        funnel record and the alert: the risk class is on every
+        signal, and a desk refusal names its exact reason.
+        Returns the order path's reason code (None on a clean
+        fill/placement).
+        """
+        direction = int(sig.direction)
+        entry = float(sig.entry_ref)
+        stop = float(sig.invalidation)
+        targets = [float(t) for t in (getattr(sig, "targets", None)
+                                      or [])]
+        atr_v = float(sig.atr or 0.0)
+        alert_id = f"MT5-{name}-{sig.index}"
+        lc = dict(getattr(sig, "live_context", None) or {})
+        _prov_eligible = bool((provenance or {}).get(
+            "execution_eligible", True))
+        sig.execution_eligible = _prov_eligible
+        if not _prov_eligible:
+            sig.ineligible_reason_code = str(
+                (provenance or {}).get("eligibility_code")
+                or "path.warmup_ineligible")
+        if not _prov_eligible:
+            self.journal.log_note(
+                f"mt5: {name} touch {sig.index} ineligible "
+                f"({sig.ineligible_reason_code}) — observation "
+                "only, order path skipped")
+            return str(sig.ineligible_reason_code)
+        if provenance and provenance.get("instance_key"):
+            sig.setup_key = str(provenance["instance_key"])
+            sig.trigger_key = (
+                f"{provenance['instance_key']}@"
+                f"{provenance.get('pattern_touch_ts') or last_bar_ts}")
+        sig.management = management_block_for(name, sig)
+        _src = (provenance or {}).get("source")
+        setup = self._live_setup or {}
+        verdict = {
+            "bias_d1": int(setup.get("bias_d1", 0) or 0),
+            "bias_h4": int(setup.get("bias_h4", 0) or 0),
+            "h4_context": str(setup.get("h4_context", "") or ""),
+            "regime": str(setup.get("regime", "trend") or "trend"),
+            "direction": direction, "zone": None,
+            "major_zone": None, "trigger": name,
+            "entry_clock": clock, "amd_phase": "unknown",
+            name: {"status": name}, "volume": {},
+            "dxy_corr": (self._dxy.state.corr
+                         if self._dxy is not None
+                         and self._dxy.state is not None else None),
+        }
+        score = self._score_for(
+            direction=direction, verdict=verdict, price=entry,
+            zone_d=None, atr=atr_v, style_key=style_key,
+            playbook=name)
+        breakdown = dict(score.breakdown())
+        breakdown["frame_tf"] = clock
+        breakdown["trigger_tf"] = clock
+        breakdown["clock_reason"] = (
+            f"{name} native {clock} route (consolidated desk)")
+        if self._posture is not None:
+            breakdown["posture"] = self._posture.name
+        evidence = {
+            "route": f"{name}_native",
+            "factors": list(getattr(sig, "factors", None) or []),
+            "tags": list(lc.get("tags") or []),
+            "htf_bias_d1": verdict["bias_d1"],
+            "htf_bias_h4": verdict["bias_h4"],
+            "regime": verdict["regime"],
+        }
+        factors = list(getattr(sig, "factors", None) or [])
+        log_signal(
+            self.journal, signal_id=alert_id, playbook=name,
+            direction=direction, score=float(score.total),
+            decision="accepted",
+            reason=(f"{name} {clock} candidate: "
+                    f"{'; '.join(factors) if factors else 'no factors'}"),
+            bar_ts=last_bar_ts, entry=entry, stop=stop,
+            targets=targets, factors=factors,
+            score_breakdown=breakdown, trigger_source=name,
+            context=self._decision_context(
+                {"route": f"{name}_native", "evidence": evidence}))
+        self._last_scores[name] = breakdown
+        self._last_score = breakdown
+        sig_ctx = {
+            "playbook": name, "style_key": style_key,
+            "style_bucket": ("MICRO_SCALP"
+                             if style_key == "scalp" else "INTRADAY"),
+            "family": _posture_mod.family_of(
+                name, str(getattr(pb, "regime_scope", "") or "")),
+            "floor": 0.0, "floor_path": f"{name.upper()} (no floor)",
+            "path": f"{name.upper()}_NATIVE", "route": f"{name}_native",
+            "entry_total": float(score.total), "zone_d": None,
+            "clock_tf": clock, "defended_stop": stop,
+            "evidence": evidence,
+        }
+        pre = self._order_snapshot(stats)
+        holding = bool(self.tick_manager.tickets())
+        if holding:
+            self._try_layer(pb, sig, stats, verdict=verdict,
+                            entry_bar=None, score=score,
+                            funding=None, zone_d=None)
+        else:
+            self._place_live_order(
+                pb, sig, stats, verdict=verdict, entry_bar=None,
+                score=score, zone_d=None, funding=None,
+                signal_ctx=sig_ctx)
+        _ores, _ocode = self._order_outcome(stats, pre,
+                                            holding=holding)
+        # The desk's verdict (set by the shared order boundary):
+        # the risk class is on every signal, and a desk refusal
+        # names its exact reason on the record + the alert.
+        desk_class = str(getattr(sig, "desk_risk_class", "unknown")
+                         or "unknown")
+        desk_dec = str(getattr(sig, "desk_decision", "unknown")
+                       or "unknown")
+        desk_reason = str(getattr(sig, "desk_reason", "")
+                          or "")
+        if desk_dec == "PROPOSE":
+            reason = (f"desk {desk_class} RISK — {name} {clock} "
+                      f"candidate proposed; order outcome: {_ores}")
+        elif desk_dec != "unknown":
+            reason = (f"desk {desk_dec.lower()} "
+                      f"({desk_class} RISK): {desk_reason}; order "
+                      f"outcome: {_ores}")
+        else:
+            reason = (f"{name} {clock} candidate; order outcome: "
+                      f"{_ores}")
+        _rec = self._emit_eval(
+            playbook=name, evaluation_clock=f"{clock.lower()}_close",
+            intended_tf=clock, actual_input_tf=clock,
+            last_bar_ts=last_bar_ts, data_freshness_s=freshness_s,
+            outcome="candidate_emitted",
+            reason=reason,
+            candidate={"direction": direction, "entry": entry,
+                       "stop": stop, "targets": targets,
+                       "score": float(score.total),
+                       "desk_risk_class": desk_class,
+                       "desk_decision": desk_dec},
+            decision={
+                "result": "accepted"
+                if desk_dec in ("PROPOSE", "unknown") else "refused",
+                "reason_code": _ocode,
+                "reason": reason,
+                "execution_eligible": True, "order_result": _ores,
+                "reasoning_mode": "standalone",
+                "selected_action": "submit to the shared order "
+                                   "path (desk-evaluated at the "
+                                   "boundary)",
+                "rejected_alternatives": [
+                    ("wait for a generic H1 trigger — rejected: "
+                    "the desk routes are independently clocked by "
+                    "contract; the H1 trigger is not this "
+                    "playbook's entry condition"),
+                    ("abstain on HTF disagreement — rejected: HTF "
+                    "context is weighed evidence on this route, "
+                    "not a veto (gates-vs-scores law)"),
+                ],
+                **_verdict_blocks(
+                    analytical="qualified",
+                    eligible=_ores in (
+                        "filled", "placed_pending", "layer_filled",
+                        "layer_pending", "layer_no_order"),
+                    execution_code=_ocode, outcome=_ores)},
+            evidence={**evidence, "desk_risk_class": desk_class,
+                      "desk_decision": desk_dec},
+            source=_src,
+            precomputed_judgment=None)
+        self._announce_assessment(_rec)
+        return _ocode
 
     def _run_roster_close_evals(self, stats: dict | None = None,
                                 *, source: str) -> None:
@@ -26521,7 +27390,7 @@ class MT5Runner:
                                 "sl": getattr(ly, "sl", 0),
                                 "playbook": getattr(ly, "playbook", ""),
                             })
-                    except Exception:
+                    except Exception:  # noqa: BLE001 — layers read is best-effort
                         layers = []
                     live_positions.append({
                         "ticket": ticket,
@@ -26534,7 +27403,7 @@ class MT5Runner:
                         "playbook": "",
                         "layers": layers,
                     })
-        except Exception:
+        except Exception:  # noqa: BLE001 — live positions read is best-effort
             live_positions = []
         h1 = self._stack.frames.get("H1") if self._stack else None
         last_bar = None
@@ -26580,7 +27449,7 @@ class MT5Runner:
         out: dict = {"ok": False, "error": "account read unavailable"}
         try:
             state = self.feed.account_state()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — account read failure surfaced as error
             out["error"] = f"account read failed: {exc}"
             return out
         if not isinstance(state, dict) or state.get("balance") is None \
@@ -26594,7 +27463,7 @@ class MT5Runner:
         try:
             guards_state = self.guards.state or {}
             limit = float(self.guards.cfg.max_drawdown_pct)
-        except Exception:
+        except Exception:  # noqa: BLE001 — guards read is best-effort
             guards_state = {}
         peak = guards_state.get("peak_balance")
         day_start = guards_state.get("day_start_balance")
@@ -26730,7 +27599,7 @@ class MT5Runner:
         if markup is not getattr(result, "reply_markup", None):
             try:
                 result = _dc_replace(result, reply_markup=markup)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 — markup replace is best-effort
                 pass
         # Straight to the split send (no command): the page view
         # already failed for this exact result, retrying it here
@@ -26774,7 +27643,7 @@ class MT5Runner:
                 elif result.text is not None:
                     failure = self._reply_result_text(
                         sender, result, command=command)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — reply failure surfaced as message
                 failure = f"command reply failed: {exc}"
             if failure:
                 self.journal.log_note(f"mt5: {failure}")
@@ -26888,7 +27757,7 @@ class MT5Runner:
                 sender.send_text(f"⚠️ {failure}", silent=True)
             else:
                 sender.send(f"⚠️ {failure}")
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — sender failure is best-effort
             pass
 
     def _tg_api(self, method: str, payload: dict) -> dict:
@@ -26938,7 +27807,7 @@ class MT5Runner:
                  "--data", _json.dumps(payload)],
                 capture_output=True, text=True, timeout=40)
             return _json.loads(proc.stdout or "{}")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — transport failure surfaced as error dict
             # Transport failure, surfaced as an error dict — never
             # {} (see the docstring): a {} would read as success
             # with no updates to a caller that only checks .get().
@@ -26962,14 +27831,14 @@ class MT5Runner:
         gets the honest 'polling disabled' warning instead of a
         silent dead poller.
         """
-        if self.senders:
-            if any(getattr(s, "mode", "live") != "outbox"
-                   for s in self.senders):
-                return True
+        if self.senders and any(
+                getattr(s, "mode", "live") != "outbox"
+                for s in self.senders):
+            return True
         if os.environ.get("GS_TELEGRAM_BOT_TOKEN"):
             return True
-        for cand in ("~/workspace/custom-connectors/"
-                     "custom.legacy-telegram/bin/tg-call",
+        for cand in (("~/workspace/custom-connectors/"
+                      "custom.legacy-telegram/bin/tg-call"),
                      "~/workspace/skills/telegram/bin/tg-call"):
             if os.path.isfile(os.path.expanduser(cand)):
                 return True
@@ -27847,7 +28716,7 @@ class MT5Runner:
                 "getUpdates",
                 {"offset": self._tg_offset,
                  "timeout": 25 if long_poll else 0})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — poll transport failure surfaced as error dict
             res = {"ok": False, "error_code": "transport",
                    "description": f"transport failure: {exc}"}
         err = self._tg_poll_error(res)
@@ -27902,7 +28771,7 @@ class MT5Runner:
                 continue
             try:
                 self._dispatch_command_with_ack(upd, ctx, router)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — command dispatch logs and continues
                 self.journal.log_note(
                     f"mt5: command dispatch failed: {exc}")
                 continue
@@ -27932,7 +28801,7 @@ class MT5Runner:
                 self._tg_api("answerCallbackQuery",
                              {"callback_query_id": query_id,
                               "text": (text or "")[:200]})
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 — callback ack is best-effort
                 pass
 
         if not is_owner_callback(upd, router.owner_chat_id,
@@ -28119,7 +28988,7 @@ class MT5Runner:
                 _answer("refreshed")
                 return
             _answer("unknown button")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — callback handler logs and continues
             self.journal.log_note(
                 f"mt5: callback handling failed: {exc}")
             _answer("button failed — try the command again")

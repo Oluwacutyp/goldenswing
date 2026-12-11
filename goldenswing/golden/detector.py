@@ -67,6 +67,12 @@ class GoldenSignal:
     entry_zone: tuple[float, float] = (0.0, 0.0)
     entry_ref: float = 0.0          # close at signal bar
     invalidation: float = 0.0
+    #: Buffered broker stop — invalidation PLUS the volatility
+    #: buffer (order_block case, owner 2026-12-11).  The broker
+    #: stop is a SEPARATE object from the structural invalidation:
+    #: the alert must show both, never collapse them into one
+    #: "stop".  0.0 means "not set" (older signals predate it).
+    broker_stop: float = 0.0
     targets: list[float] = field(default_factory=list)  # liquidity pools ahead
     atr: float = 0.0                # ATR at the signal bar
     sweep_index: int | None = None  # bar of the sweep (sweep_reversal only)

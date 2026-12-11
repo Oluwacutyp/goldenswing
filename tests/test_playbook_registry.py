@@ -56,7 +56,7 @@ from goldenswing.reader import session_timeframes
 
 
 def test_full_roster_executes_and_is_live():
-    """All 31 registered playbooks execute and are live — no
+    """All 34 registered playbooks execute and are live — no
     shadow tier (owner order 2026-12-10)."""
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
@@ -85,7 +85,10 @@ def test_full_roster_executes_and_is_live():
         # (see tests/test_session_range.py).
         "session_opening_breakout", "session_opening_failure",
         "session_drive_reversal", "session_asia_sweep",
-        "qm_m5", "qm_d1")
+        # Desk lane: three new strategies join the registry
+        # (see tests/test_gs_desk.py).
+        "qm_m5", "qm_m15", "qm_m15_daily",
+        "levels_h4_sup_buy", "qm_d1")
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
                 KillzoneOpenPlaybook,

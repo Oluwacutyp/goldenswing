@@ -301,21 +301,39 @@ class TFReader:
 
     # --------------------------------------------------- descent routing
     def descent_route(self, birth_tf: str, reads: dict, *,
-                      direction: int, confluence: dict) -> tuple:
+                      direction: int, confluence: dict,
+                      first_touch_declared: bool = False,
+                      first_touch_validated: bool = False) -> tuple:
         """Route a setup born on ``birth_tf`` to its entry hunt.
 
         Walks the descent targets slowest-first and takes the
         first TF whose read CONFIRMS at the confluence zone —
         displacement weak/strong in the direction with acceptance
         accepted or forming on that TF.  When no lower TF
-        confirms, the setup's own entry is used.  Returns
-        (hunt_tf, decision, reason) where decision is "hunt" or
-        "setup".
+        confirms, the setup WAITS FOR CONFIRMATION — it does NOT
+        fall back to the setup's own entry.  The immediate-entry
+        fallback is available ONLY when the originating strategy
+        explicitly declares first-touch execution AND that
+        declaration is validated (measured expectancy > 0 for the
+        cell — see goldenswing/execution/conviction.py).
+        (Owner case 2026-12-11: the old default — "no lower TF
+        confirms, use the entry from the setup itself" — entered
+        the Dec 2-3 OB long without confirmation and was swept.)
+        One exception: when NO lower TF could be read at all
+        (absent frames — a partial stack), the reader has no
+        measurement, so there is nothing to wait for; the setup's
+        own entry is used (degraded-data fallback, never a block
+        on missing data).  "Wait" means the reads exist and none
+        confirms.
+        Returns (hunt_tf, decision, reason) where decision is
+        "hunt", "setup" or "wait".
         """
+        saw_read = False
         for hunt_tf in DESCENT.get(birth_tf, ()):
             read = reads.get(hunt_tf)
             if read is None:
                 continue
+            saw_read = True
             if read.bias not in (0, direction):
                 continue
             if read.displacement in ("weak", "strong") \
@@ -326,24 +344,41 @@ class TFReader:
                          f"zone ({read.displacement} displacement, "
                          f"{read.acceptance} acceptance) — hunt "
                          f"down from {birth_tf}"))
-        return (birth_tf, "setup",
+        if not saw_read:
+            return (birth_tf, "setup",
+                    ("no lower TF readable at the confluence zone "
+                     "(absent frames) — use the entry from the "
+                     "setup itself"))
+        if first_touch_declared and first_touch_validated:
+            return (birth_tf, "setup",
+                    ("first-touch execution declared and validated "
+                     "for this strategy — use the entry from the "
+                     "setup itself"))
+        return (birth_tf, "wait",
                 ("no lower TF confirms at the confluence zone — "
-                 "use the entry from the setup itself"))
+                 "WAIT FOR CONFIRMATION (first-touch execution "
+                 "neither declared nor validated)"))
 
     def entry_source_decision(self, setup: dict, reads: dict,
                               confluence: dict) -> dict:
         """Per-setup entry-source decision, journaled.
 
         ``setup`` carries birth_tf (default H1), direction, and
-        its id/playbook.  The decision names the hunt TF (or the
-        setup's own TF), the reason, and the TFs that agreed —
-        a journaled field, never a silent branch.
+        its id/playbook — plus ``first_touch_declared`` and
+        ``first_touch_validated`` (the strategy's declaration and
+        its measurement).  The decision names the hunt TF (or the
+        setup's own TF, or "wait"), the reason, and the TFs that
+        agreed — a journaled field, never a silent branch.
         """
         birth_tf = str(setup.get("birth_tf") or "H1")
         direction = int(setup.get("direction") or 0)
         hunt_tf, decision, reason = self.descent_route(
             birth_tf, reads, direction=direction,
-            confluence=confluence)
+            confluence=confluence,
+            first_touch_declared=bool(
+                setup.get("first_touch_declared")),
+            first_touch_validated=bool(
+                setup.get("first_touch_validated")))
         return {
             "setup_id": setup.get("setup_id"),
             "playbook": setup.get("playbook"),

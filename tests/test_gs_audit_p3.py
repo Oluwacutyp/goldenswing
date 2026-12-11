@@ -576,16 +576,34 @@ def _drive_p3_cycle():
     runner._refresh_bars(tick40, stats)
     runner._run_desks(["H2"], stats, tick40)
     orders = list(runner.executor.orders)
-    assert len(orders) == 1, f"expected one desk order, got {orders}"
-    order = orders[0]
+    # The cycle now legitimately places a second order: the
+    # consolidated-desk Levels H4 SUP Buy route (live since the
+    # desk lane) fires on an M15 close inside the cycle and its
+    # market order fills.  The golden is about the desk_swing
+    # order, so select it by alert id.
+    swing = [o for o in orders
+             if str(o.get("alert_id") or "").startswith(
+                 "MT5-desk_swing")]
+    assert len(swing) == 1, (
+        f"expected one desk_swing order, got {orders}")
+    order = swing[0]
     # The SIGNAL chart call: no suffix, no fill — the planned
-    # lifecycle the alert path builds the chart from.
+    # lifecycle the alert path builds the chart from.  Select it
+    # by the desk_swing order's alert id: the cycle now also
+    # carries the consolidated-desk Levels fill chart (its own
+    # alert id), and the bare first-match / captured[0] fallback
+    # would pick the Levels signal instead of the desk_swing one.
     assert captured, "the cycle never called _build_chart"
     call = next(
         (c for c in captured
-         if not c["kw"].get("suffix")
+         if (c["kw"].get("alert_id") or "") == order["alert_id"]
+         and not c["kw"].get("suffix")
          and c["kw"].get("fill_price") is None),
-        captured[0])
+        next(
+            (c for c in captured
+             if (c["kw"].get("alert_id") or "")
+             == order["alert_id"]),
+            captured[0]))
     sig, verdict = call["sig"], call["verdict"]
     # Mirror _build_chart's trio path exactly, through the
     # runner's own builders — no hand-built studies.

@@ -660,6 +660,52 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                      "inside validity window)",
         "notes": "",
     },
+    # Consolidated desk (owner order 2026-12-11): the reference
+    # bot's QM M15, M15 QM Daily and Levels H4 SUP Buy M15.
+    # UNVALIDATED — no backtest, no win rate; forward live-demo
+    # performance is the measurement.
+    "qm_m15": {
+        "route": "native M15",
+        "detector": "M15 closed bars only (the shared QM engine, "
+                    "M15 params); QM head/neckline/level, break of "
+                    "structure, retracement, resting limit at the "
+                    "POI; validity window 1 bar; source must be "
+                    "live_close to reach the order path",
+        "authority": "native M15 order path (live_close source, "
+                     "inside validity window)",
+        "notes": "UNVALIDATED (consolidated desk 2026-12-11): no "
+                 "backtest, no win rate — forward live-demo "
+                 "performance is the measurement.",
+    },
+    "qm_m15_daily": {
+        "route": "native M15",
+        "detector": "M15 closed bars only (the shared QM engine, "
+                    "M15 params) + the D1 EMA(100) slope over the "
+                    "last 3 completed days, which must agree with "
+                    "the M15 direction; flat/unknown daily bias "
+                    "means no trade; validity window 1 bar; source "
+                    "must be live_close to reach the order path",
+        "authority": "native M15 order path (live_close source, "
+                     "inside validity window)",
+        "notes": "UNVALIDATED (consolidated desk 2026-12-11): no "
+                 "backtest, no win rate — forward live-demo "
+                 "performance is the measurement.",
+    },
+    "levels_h4_sup_buy": {
+        "route": "native M15",
+        "detector": "H4 confirmed swing-low support (swing_n=3) "
+                    "+ M15 closed bars only: an M15 bar that "
+                    "touches the H4 level within 0.05 ATR and "
+                    "closes above it (a hold); a close below the "
+                    "level is a broken level, not a trade; longs "
+                    "only; source must be live_close to reach the "
+                    "order path",
+        "authority": "native M15 order path (live_close source, "
+                     "inside validity window)",
+        "notes": "UNVALIDATED (consolidated desk 2026-12-11): no "
+                 "backtest, no win rate — forward live-demo "
+                 "performance is the measurement.",
+    },
     "qm_d1": {
         "route": "native D1",
         "detector": "D1 closed bars; same QM structure as "

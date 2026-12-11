@@ -1,0 +1,876 @@
+"""Consolidated trading desk — one trading intelligence (owner order
+2026-12-10/11).
+
+The owner follows a Telegram bot ("GOLDHUNTER API | BLACK LABEL")
+that consolidates MANY strategies (QM M5, QM D1, and more) into one
+trading operation: no emotion, and every trade carries a risk level
+(big / medium / low risk).  GoldenSwing becomes that: ONE desk that
+evaluates every playbook's opportunities, resolves overlaps and
+conflicts, classifies each trade's risk, and follows each trade
+through its lifecycle — while every playbook keeps its own identity
+and methodology.
+
+Three rules govern this module (owner orders, standing):
+- NO SHADOW, NO DEMOTIONS.  The desk never turns a playbook off.
+  A failing playbook is fixed, not ruled off.  There is no shadow
+  tier here under any name.
+- CONFIDENCE IS NOT RISK.  The playbook score is never a risk
+  input.  A high-score signal can still be HIGH risk.
+- RISK CLASSIFICATION IS NOT A RESTRICTION.  A HIGH-risk trade is
+  proposed with its class and handling — recorded, never deleted.
+  Only HARD reasons reject a trade (no invalidation, position cap,
+  friction, halt, market closed).
+
+Risk criteria — every factor is GROUNDED, never invented:
+- 1.50R first-target floor: the program's own floor (hot-scalp fix,
+  owner-ordered) AND the modal first target across real projects
+  (RLC T1 1.5R, FvgGold 1.5 — REAL_TRADER_EVIDENCE.md Part D #2).
+- Multi-timeframe confirmation is standard (FvgGold H1 EMA filters
+  M15; Gold Trend Breakout Lite D1 EMA(100) filters H1; RLC 1H/4H
+  filters 5m — Part D #7).
+- First test of a level is the best test; retests degrade (POC
+  bounce first-test-only; FvgGold freshness — Part D #12).
+- Session/killzone windows are standard (FvgGold London 07:00-10:00,
+  overlap 12:00-16:00 GMT — Part D #6).
+- Consecutive-loss halt after 2 losses is standard (order-flow —
+  Part D #8).  GoldenSwing's hard halt stays 6; the desk only
+  raises the risk class at 2, it never halts.
+- Opposing-zone GREEN/YELLOW/RED is GoldenSwing's own measured
+  grading (live/opposing.py).
+- Max positions 3 is the hard invariant; open positions >= 2 is
+  concentration against that cap.
+Where a criterion is NOT grounded, this module says so and does
+not enforce it.  See LANE_RECORD.md for what is NOT known.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+# ---------------------------------------------------------------- risk classes
+
+RISK_LOW = "LOW"
+RISK_MEDIUM = "MEDIUM"
+RISK_HIGH = "HIGH"
+RISK_CLASSES = (RISK_LOW, RISK_MEDIUM, RISK_HIGH)
+
+#: The 1.50R floor — the program's own floor (hot-scalp geometry fix,
+#: owner-ordered) and the modal first target across real projects
+#: (RLC T1 1.5R, FvgGold 1.5 — REAL_TRADER_EVIDENCE.md Part D #2).
+R_FLOOR = 1.5
+
+#: Consecutive losses at which the desk raises the risk class.
+#: Grounded: the order-flow 2-loss halt is standard (Part D #8).
+#: GoldenSwing's hard halt stays 6 — the desk never halts.
+LOSING_STREAK_AT = 2
+
+#: Open positions at which the desk raises the risk class
+#: (concentration against the hard max-positions-3 cap).
+CONCENTRATION_AT = 2
+
+#: Max positions — the hard invariant (never moved by this module).
+MAX_POSITIONS = 3
+
+
+# ------------------------------------------------------- reference mapping
+
+#: The six strategies of the reference bot ("GOLDHUNTER API |
+#: BLACK LABEL"), preserved by exact name.  "COVERED" = an existing
+#: GoldenSwing playbook does this job.  "BUILT" = this lane built it.
+#: "OPEN" = the reference trader's actual rules are NOT known —
+#: never guessed, never invented; the lane records the gap.
+REFERENCE_STRATEGIES: dict[str, dict] = {
+    "LS Retest H1": {
+        "status": "COVERED",
+        "goldenswing": "sweep_reversal",
+        "note": ("Liquidity-sweep retest on H1: price sweeps liquidity "
+                 "then retests the level.  sweep_reversal is the "
+                 "existing sweep playbook (the ROSTER anchor); its "
+                 "own retest confirmation is the sweep-reversal "
+                 "mechanism.  Gap: the reference bot's exact retest "
+                 "confirmation rule is not known — recorded open "
+                 "for the fix lanes, not guessed."),
+    },
+    "QM M15/D1": {
+        "status": "BUILT",
+        "goldenswing": "qm_m15, qm_d1",
+        "note": ("Quasimodo on M15 and D1.  qm_d1 already existed; "
+                 "qm_m15 is built by this lane (shared QM engine, "
+                 "M15 calendar-structural expiries)."),
+    },
+    "Levels H4 SUP Buy M15": {
+        "status": "BUILT",
+        "goldenswing": "levels_h4_sup_buy",
+        "note": ("H4 support levels, buy entry on M15.  Built by "
+                 "this lane: H4 swing-low support detection "
+                 "(live/levels.py) + M15 hold confirmation."),
+    },
+    "M15 QM Daily": {
+        "status": "BUILT",
+        "goldenswing": "qm_m15_daily",
+        "note": ("M15 Quasimodo with a daily bias: the D1 EMA(100) "
+                 "slope over the last 3 days must agree with the "
+                 "M15 direction (grounded in Gold Trend Breakout "
+                 "Lite — REAL_TRADER_EVIDENCE.md A4)."),
+    },
+    "B2 M15 LS": {
+        "status": "OPEN",
+        "goldenswing": None,
+        "note": ("Rules not known — what 'B2' means is unknown, "
+                 "and the reference trader's actual B2 rules are "
+                 "needed before this can be built.  Never guessed."),
+    },
+    "Donde H1": {
+        "status": "OPEN",
+        "goldenswing": None,
+        "note": ("Rules not known — what 'Donde' means is unknown, "
+                 "and the reference trader's actual Donde rules are "
+                 "needed before this can be built.  Never guessed."),
+    },
+}
+
+
+# ------------------------------------------------------------- proposal
+
+@dataclass
+class DeskProposal:
+    """One trade opportunity, as the desk sees it.  The playbook
+    keeps its identity (``playbook``); the desk adds the unified
+    view: entry / stop / TP1-TP3, the measurable risk inputs, and
+    the invalidation rule whose break kills the thesis."""
+    playbook: str
+    direction: int  # +1 long, -1 short
+    entry: float
+    stop: float
+    tp1: float
+    tp2: float | None = None
+    tp3: float | None = None
+    score: float = 0.0  # playbook confidence — NEVER a risk input
+    # Measurable risk inputs (each grounded — see module docstring).
+    htf_agrees: bool = True
+    is_first_test: bool = True
+    opposing_zone: str = "GREEN"  # GREEN / YELLOW / RED (opposing.py)
+    attainable_r: float | None = None  # expected fill R, if assessed
+    in_killzone: bool = True
+    consecutive_losses: int = 0
+    open_positions: int = 0
+    invalidation: str = ""
+    #: The structural invalidation LEVEL (a price), for the
+    #: unified assessment.  0.0 when unknown.
+    invalidation_level: float = 0.0
+    # Unified-assessment inputs (opportunity_assessment.py).  The
+    # runner fills these from the verdict + the reader; a proposal
+    # built without them is "unmeasured" — the assessment then
+    # returns "ready" (proceed), never a block on missing data.
+    session: str = "unknown"
+    regime: str = "unknown"
+    confluence_pieces: list[str] = field(default_factory=list)
+    lower_tf_confirmed: bool = False
+    lower_tf_measured: bool = False
+    first_touch_declared: bool = False
+
+    @property
+    def risk_distance(self) -> float:
+        """The trade's R unit: |entry - stop|."""
+        return abs(self.entry - self.stop)
+
+    def tp1_r(self) -> float:
+        """TP1 expressed in R (0.0 when the stop is degenerate)."""
+        if self.risk_distance <= 0:
+            return 0.0
+        return (self.tp1 - self.entry) * self.direction / self.risk_distance
+
+
+@dataclass
+class RiskAssessment:
+    """The desk's risk class for one proposal, with the named
+    factors that produced it.  Every factor names its grounded
+    source in the module docstring — no factor is invented."""
+    risk_class: str
+    factors: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
+    """Classify one proposal LOW / MEDIUM / HIGH.
+
+    The class is the WORST factor present (a HIGH factor beats any
+    number of MEDIUM ones).  Confidence (``proposal.score``) is
+    never consulted — a strong signal can still be HIGH risk.
+    """
+    high: list[str] = []
+    medium: list[str] = []
+    # HIGH factors (each grounded — see module docstring).
+    if not proposal.htf_agrees:
+        high.append("htf_disagrees")
+    if not proposal.is_first_test:
+        high.append("retest")
+    if str(proposal.opposing_zone).upper() == "RED":
+        high.append("opposing_red")
+    if proposal.attainable_r is not None and proposal.attainable_r < R_FLOOR:
+        high.append("fill_below_floor")
+    if proposal.tp1_r() < R_FLOOR:
+        high.append("tp1_below_floor")
+    # MEDIUM factors (each grounded — see module docstring).
+    if not proposal.in_killzone:
+        medium.append("outside_killzone")
+    if proposal.consecutive_losses >= LOSING_STREAK_AT:
+        medium.append("losing_streak")
+    if proposal.open_positions >= CONCENTRATION_AT:
+        medium.append("concentration")
+    if str(proposal.opposing_zone).upper() == "YELLOW":
+        medium.append("opposing_yellow")
+    if high:
+        return RiskAssessment(
+            RISK_HIGH, high,
+            "HIGH risk: " + ", ".join(high))
+    if medium:
+        return RiskAssessment(
+            RISK_MEDIUM, medium,
+            "MEDIUM risk: " + ", ".join(medium))
+    return RiskAssessment(RISK_LOW, [], "LOW risk: no risk factor present")
+
+
+def size_for_trade(*, balance: float, risk_pct: float,
+                   entry: float, stop: float) -> float:
+    """Position size from account exposure and stop distance ONLY.
+
+    size = (balance * risk_pct) / |entry - stop|.  The risk class
+    does NOT enter the size formula — sizing is separate from
+    classification (owner brief).  Grounded: volatility-based
+    sizing is standard (Turtle 1% per 1N — Part D #9).
+    Returns 0.0 for a degenerate stop.
+    """
+    dist = abs(entry - stop)
+    if dist <= 0 or balance <= 0 or risk_pct <= 0:
+        return 0.0
+    return (balance * risk_pct) / dist
+
+
+# ------------------------------------------------------------- decisions
+
+@dataclass
+class DeskDecision:
+    """One desk verdict on one proposal."""
+    decision: str  # PROPOSE / REJECT / ABSORBED / CONFLICT_LOST / HOLD
+    reason: str
+    risk: RiskAssessment
+    proposal: DeskProposal
+    # The desk's ledger, so a lifecycle built from this decision
+    # records its outcome against the same ledger.
+    ledger: OpportunityLedger | None = None
+    # The unified opportunity assessment (conviction, evidence,
+    # entry decision) — the single contract every path calls.
+    # None when the assessment was not run (older callers).
+    assessment: object = None
+
+
+@dataclass
+class LedgerEntry:
+    """One recorded opportunity — every evaluated proposal lands
+    here, whatever the desk decided.  Nothing is deleted from the
+    engine's awareness (owner clarification 2026-12-11)."""
+    proposal: DeskProposal
+    decision: str
+    reason: str
+    risk_class: str
+    reviewed: bool = False
+    review_verdict: str | None = None
+
+
+@dataclass
+class TradeOutcome:
+    """One closed trade, recorded against its strategy AND its
+    risk class (the lifecycle's final step)."""
+    playbook: str
+    risk_class: str
+    r: float
+    result: str  # "win" / "loss" / "breakeven"
+
+
+@dataclass
+class MissedReview:
+    """Retrospective verdict on one rejected/unexecuted opportunity:
+    MISSED (price reached TP1 without touching the stop — the
+    rejection cost money) or JUSTIFIED (price hit the stop first,
+    or never reached TP1)."""
+    playbook: str
+    verdict: str  # "MISSED" / "JUSTIFIED"
+    reason: str
+
+
+class OpportunityLedger:
+    """Every opportunity the desk evaluates, recorded — proposed,
+    rejected, absorbed, held, conflict-lost, closed.  The ledger
+    is the desk's memory: coverage, participation, expectancy,
+    and missed-opportunity review are all computed from it, never
+    from a win rate alone (a high win rate from abstaining is
+    useless — owner clarification 2026-12-11)."""
+
+    def __init__(self) -> None:
+        self._entries: list[LedgerEntry] = []
+        self._outcomes: list[TradeOutcome] = []
+
+    def record(self, proposal: DeskProposal, decision: str,
+               reason: str, risk_class: str) -> LedgerEntry:
+        entry = LedgerEntry(proposal, decision, reason, risk_class)
+        self._entries.append(entry)
+        return entry
+
+    def record_outcome(self, playbook: str, risk_class: str,
+                       r: float) -> TradeOutcome:
+        result = "win" if r > 0 else ("loss" if r < 0 else "breakeven")
+        outcome = TradeOutcome(playbook, risk_class, r, result)
+        self._outcomes.append(outcome)
+        return outcome
+
+    # -- views ------------------------------------------------------
+    def entries(self) -> list[LedgerEntry]:
+        return list(self._entries)
+
+    def absorbed(self) -> list[LedgerEntry]:
+        return [e for e in self._entries if e.decision == "ABSORBED"]
+
+    def held(self) -> list[LedgerEntry]:
+        return [e for e in self._entries if e.decision == "HOLD"]
+
+    def rejected(self) -> list[LedgerEntry]:
+        return [e for e in self._entries if e.decision == "REJECT"]
+
+    def outcomes(self) -> list[TradeOutcome]:
+        return list(self._outcomes)
+
+    # -- measurement -------------------------------------------------
+    def stats(self) -> dict:
+        """Coverage, participation and expectancy — measured from
+        recorded opportunities, not from win rate alone."""
+        evaluated = len(self._entries)
+        proposed = sum(1 for e in self._entries
+                       if e.decision == "PROPOSE")
+        rejected = sum(1 for e in self._entries
+                       if e.decision == "REJECT")
+        outcomes = self._outcomes
+        expectancy = (sum(o.r for o in outcomes) / len(outcomes)
+                      if outcomes else 0.0)
+        wins = sum(1 for o in outcomes if o.result == "win")
+        return {
+            "evaluated": evaluated,
+            "proposed": proposed,
+            "rejected": rejected,
+            "absorbed": sum(1 for e in self._entries
+                            if e.decision == "ABSORBED"),
+            "held": sum(1 for e in self._entries
+                        if e.decision == "HOLD"),
+            "participation_rate": (proposed / evaluated
+                                   if evaluated else 0.0),
+            "expectancy": expectancy,
+            "win_rate": (wins / len(outcomes) if outcomes else 0.0),
+            "closed": len(outcomes),
+        }
+
+    def review_missed(self, highs: list[float],
+                      lows: list[float]) -> list[MissedReview]:
+        """Retrospective review of rejected/unexecuted opportunities
+        against what price did afterwards.
+
+        ``highs``/``lows`` are the bars after the opportunity, in
+        order.  For each unreviewed rejected/unexecuted entry: if
+        price reached TP1 before touching the stop, the rejection
+        was a MISS; if it touched the stop first (or never reached
+        TP1), the rejection was JUSTIFIED.  Only unreviewed entries
+        are reviewed; reviewed ones keep their verdict.
+        """
+        reviews: list[MissedReview] = []
+        for entry in self._entries:
+            if entry.reviewed:
+                continue
+            if entry.decision not in (
+                    "REJECT", "ABSORBED", "HOLD", "CONFLICT_LOST"):
+                continue
+            p = entry.proposal
+            verdict = "JUSTIFIED"
+            reason = "price never reached TP1"
+            for hi, lo in zip(highs, lows):
+                if p.direction > 0:
+                    if lo <= p.stop:
+                        verdict = "JUSTIFIED"
+                        reason = "price hit the stop first"
+                        break
+                    if hi >= p.tp1:
+                        verdict = "MISSED"
+                        reason = "price reached TP1 without touching the stop"
+                        break
+                else:
+                    if hi >= p.stop:
+                        verdict = "JUSTIFIED"
+                        reason = "price hit the stop first"
+                        break
+                    if lo <= p.tp1:
+                        verdict = "MISSED"
+                        reason = "price reached TP1 without touching the stop"
+                        break
+            entry.reviewed = True
+            entry.review_verdict = verdict
+            reviews.append(MissedReview(p.playbook, verdict, reason))
+        return reviews
+
+
+class ConsolidatedDesk:
+    """The consolidated desk: one trading intelligence over all
+    playbooks.  Every playbook keeps its identity; the desk
+    evaluates each proposal, resolves overlaps and conflicts, and
+    decides which opportunities deserve capital — with the risk
+    class on every proposal and every rejection recorded.
+
+    The desk evaluates CONTINUOUSLY across all sessions: it is
+    never blind to a valid opportunity because it is waiting on
+    one particular strategy or timeframe (owner clarification
+    2026-12-11).  It holds no session or timeframe state that
+    would gate evaluation — every proposal is evaluated when it
+    arrives, whatever the session.
+    """
+
+    def __init__(self) -> None:
+        self.ledger = OpportunityLedger()
+        # Active (proposed, not yet closed) proposals, for conflict
+        # resolution.  Keyed by playbook name.
+        self._active: dict[str, DeskProposal] = {}
+
+    def _overlaps(self, a: DeskProposal, b: DeskProposal) -> bool:
+        """Two proposals overlap when their entries sit within one
+        risk distance of each other — the same level band."""
+        band = max(a.risk_distance, b.risk_distance)
+        return abs(a.entry - b.entry) <= band
+
+    def evaluate(self, proposal: DeskProposal) -> DeskDecision:
+        """Evaluate one proposal.  Returns PROPOSE, REJECT,
+        ABSORBED, CONFLICT_LOST or HOLD — with the reason recorded
+        in the ledger either way."""
+        risk = classify_trade_risk(proposal)
+        # The unified opportunity assessment (the single contract):
+        # calibrated conviction, deduplicated evidence, and the
+        # entry decision.  It never overrides a hard rejection —
+        # it runs after them — and a "wait" holds the proposal
+        # (the setup waits for confirmation; it is not deleted).
+        assessment = None
+        try:
+            from .opportunity_assessment import assess_opportunity
+            assessment = assess_opportunity(
+                playbook=proposal.playbook,
+                direction=proposal.direction,
+                entry=proposal.entry,
+                invalidation=proposal.invalidation_level,
+                broker_stop=proposal.stop,
+                targets=[proposal.tp1] + [
+                    t for t in (proposal.tp2, proposal.tp3)
+                    if t is not None],
+                session=proposal.session, regime=proposal.regime,
+                confluence_pieces=proposal.confluence_pieces,
+                first_touch_declared=proposal.first_touch_declared,
+                lower_tf_confirmed=proposal.lower_tf_confirmed,
+                lower_tf_measured=proposal.lower_tf_measured,
+                risk_class=risk.risk_class,
+                risk_reasons=list(risk.factors))
+        except Exception:  # noqa: BLE001 — no assessment, no block
+            assessment = None
+        # HARD rejections only (never the risk class — a HIGH-risk
+        # trade is proposed, never deleted).
+        if not (proposal.invalidation or "").strip():
+            decision = DeskDecision(
+                "REJECT",
+                "no invalidation rule — unacceptable regardless of score",
+                risk, proposal, ledger=self.ledger)
+            self.ledger.record(proposal, "REJECT", decision.reason,
+                               risk.risk_class)
+            return decision
+        if proposal.open_positions >= MAX_POSITIONS:
+            decision = DeskDecision(
+                "REJECT",
+                f"position cap reached ({MAX_POSITIONS})",
+                risk, proposal, ledger=self.ledger)
+            self.ledger.record(proposal, "REJECT", decision.reason,
+                               risk.risk_class)
+            return decision
+        # The unified assessment's entry decision: a "wait" holds
+        # the proposal (the setup waits for confirmation — it is
+        # recorded, not deleted, and re-evaluated when the next
+        # proposal arrives).  Only when the lower TFs were actually
+        # measured; an unmeasured assessment returns "ready".
+        if (assessment is not None
+                and assessment.entry_decision
+                == "wait_for_confirmation"):
+            decision = DeskDecision(
+                "HOLD",
+                "waiting for lower-TF confirmation at the zone",
+                risk, proposal, ledger=self.ledger,
+                assessment=assessment)
+            self.ledger.record(proposal, "HOLD", decision.reason,
+                               risk.risk_class)
+            return decision
+        # Conflict resolution against active proposals.
+        for name, active in list(self._active.items()):
+            if not self._overlaps(proposal, active):
+                continue
+            active_risk = classify_trade_risk(active)
+            if proposal.direction == active.direction:
+                # Same direction, same level: the better risk class
+                # wins; the worse one is absorbed (recorded, not
+                # deleted, not traded).
+                if _risk_rank(risk.risk_class) > _risk_rank(
+                        active_risk.risk_class):
+                    decision = DeskDecision(
+                        "ABSORBED",
+                        f"same-direction overlap with {name} "
+                        f"({active_risk.risk_class} beats "
+                        f"{risk.risk_class})",
+                        risk, proposal, ledger=self.ledger)
+                    self.ledger.record(
+                        proposal, "ABSORBED", decision.reason,
+                        risk.risk_class)
+                    return decision
+                break
+            # Opposite direction, same level: better risk wins;
+            # equal risk holds the newcomer (the desk does not
+            # flip a coin — the first proposal stands).
+            if _risk_rank(risk.risk_class) > _risk_rank(
+                    active_risk.risk_class):
+                decision = DeskDecision(
+                    "CONFLICT_LOST",
+                    f"opposite-direction conflict with {name} "
+                    f"({active_risk.risk_class} beats "
+                    f"{risk.risk_class})",
+                    risk, proposal, ledger=self.ledger)
+                self.ledger.record(
+                    proposal, "CONFLICT_LOST", decision.reason,
+                    risk.risk_class)
+                return decision
+            if _risk_rank(risk.risk_class) == _risk_rank(
+                    active_risk.risk_class):
+                decision = DeskDecision(
+                    "HOLD",
+                    f"opposite-direction conflict with {name} at "
+                    f"equal risk ({risk.risk_class}) — held for review",
+                    risk, proposal, ledger=self.ledger)
+                self.ledger.record(proposal, "HOLD", decision.reason,
+                                   risk.risk_class)
+                return decision
+            break
+        # Proposed: record it active for future conflict checks.
+        self._active[proposal.playbook] = proposal
+        decision = DeskDecision("PROPOSE", risk.reason, risk, proposal,
+                              ledger=self.ledger,
+                              assessment=assessment)
+        self.ledger.record(proposal, "PROPOSE", decision.reason,
+                           risk.risk_class)
+        return decision
+
+    def close_active(self, playbook: str) -> None:
+        """A proposed trade closed (or was cancelled): it leaves
+        the active set so later proposals are not conflicted
+        against a dead trade."""
+        self._active.pop(playbook, None)
+
+
+def _risk_rank(risk_class: str) -> int:
+    """LOW is best (0), HIGH is worst (2) — for conflict comparison."""
+    return {"LOW": 0, "MEDIUM": 1, "HIGH": 2}.get(
+        str(risk_class).upper(), 2)
+
+
+# ------------------------------------------------------------- lifecycle
+
+_LIFECYCLE_ORDER = ("SETUP", "CONFIRMED", "ACTIVATED", "TP1",
+                    "BREAKEVEN", "TP2", "CLOSED")
+
+#: Allowed transitions (state -> next states).  CLOSED is reachable
+#: from ACTIVATED (stop-out without TP1), TP1, BREAKEVEN and TP2 —
+#: a trade that never reaches TP1 still closes and is recorded.
+#: TP1 and BREAKEVEN can arrive in either order: TP1 banks first
+#: and breakeven follows, or breakeven is EARNED first (a funding /
+#: structure event arms it before price reaches TP1) and TP1 banks
+#: after.  The lifecycle orders the steps as they HAPPEN — it never
+#: invents a TP1 that did not bank.
+_LIFECYCLE_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "START": ("SETUP",),
+    "SETUP": ("CONFIRMED",),
+    "CONFIRMED": ("ACTIVATED",),
+    "ACTIVATED": ("TP1", "BREAKEVEN", "CLOSED"),
+    "TP1": ("BREAKEVEN", "TP2", "CLOSED"),
+    "BREAKEVEN": ("TP1", "TP2", "CLOSED"),
+    "TP2": ("CLOSED",),
+    "CLOSED": (),
+}
+
+
+@dataclass
+class LifecycleNotification:
+    """One lifecycle notification, in firing order.  The runner
+    sends these via the existing _send_alert path; the desk only
+    orders them (the desk never sends Telegram itself)."""
+    state: str
+    text: str
+    playbook: str
+    risk_class: str
+
+
+class TradeLifecycle:
+    """One trade's lifecycle: SETUP -> CONFIRMED -> ACTIVATED ->
+    TP1 -> BREAKEVEN -> TP2 -> CLOSED.  Decisions follow the
+    strategy's predefined policy — never revenge, never FOMO, never
+    attachment to a prediction.  The final step records the outcome
+    against the originating strategy AND the risk class."""
+
+    def __init__(self, decision: DeskDecision,
+                 ledger: OpportunityLedger | None = None) -> None:
+        self.decision = decision
+        self.proposal = decision.proposal
+        self.risk_class = decision.risk.risk_class
+        self._ledger = ledger if ledger is not None else decision.ledger
+        self.state = "START"
+        self.notifications: list[LifecycleNotification] = []
+
+    def advance(self, event: str,
+                r: float | None = None) -> LifecycleNotification:
+        """Advance the lifecycle by one event.  Out-of-order events
+        raise ValueError — the lifecycle never skips a step and
+        never goes backwards."""
+        nxt = event.upper()
+        allowed = _LIFECYCLE_TRANSITIONS.get(self.state, ())
+        if nxt not in allowed:
+            raise ValueError(
+                f"lifecycle: cannot go {self.state} -> {nxt} "
+                f"(allowed: {allowed})")
+        self.state = nxt
+        text = (
+            f"GOLD · {'BUY' if self.proposal.direction > 0 else 'SELL'} "
+            f"— {self.risk_class} RISK — {self.proposal.playbook} — "
+            f"{nxt}")
+        note = LifecycleNotification(
+            nxt, text, self.proposal.playbook, self.risk_class)
+        self.notifications.append(note)
+        if nxt == "CLOSED" and self._ledger is not None \
+                and r is not None:
+            self._ledger.record_outcome(
+                self.proposal.playbook, self.risk_class, r)
+        return note
+
+
+# ------------------------------------------------------- setup lifecycle
+#: Setup states (owner case 2026-12-11).  A setup is a PRE-trade
+#: opportunity; its lifecycle is separate from a trade's lifecycle
+#: (TradeLifecycle, above).  The states:
+#:   READY — the setup is live and may be entered.
+#:   WAIT_FOR_CONFIRMATION — no lower-TF confirmation yet; the
+#:     setup waits (it never enters on the setup's own entry).
+#:   WAIT_FOR_RECLAIM — price swept past invalidation intraday
+#:     but no H1 close has gone through it yet; the setup waits to
+#:     see whether price reclaims (back to READY) or closes
+#:     through (INVALIDATED).
+#:   INVALIDATED — an H1 close went through the far edge.  The
+#:     setup is DEAD, never resurrected — a later recovery to the
+#:     old target does not revive it.
+#:   RE_ENTRY_CANDIDATE — after invalidation, price reclaimed and
+#:     formed a NEW sweep+reclaim setup.  It is a separate
+#:     candidate with its own entry/stop/risk (its own setup_id).
+#:   EXPIRED — the setup aged out without firing.
+SETUP_STATES = ("READY", "WAIT_FOR_CONFIRMATION", "WAIT_FOR_RECLAIM",
+                "INVALIDATED", "RE_ENTRY_CANDIDATE", "EXPIRED")
+
+
+class SetupLifecycle:
+    """One setup's lifecycle (pre-trade), per the owner case.
+
+    The Dec 2-3, 2026 OB long: entry 3,658.5, invalidation
+    3,645.63 (the OB far edge), broker stop 3,643.7, target
+    3,690.4.  Price swept to 3,641.33, H1 candles closed below the
+    stop, then recovered to 3,690.5.  The rulings, enforced here:
+
+    (b) an H1 close through the far edge INVALIDATES the setup —
+        the original trade is dead, never resurrected because
+        price eventually hit the old target;
+    (c) the recovery is a SEPARATE re-entry candidate (sweep +
+        reclaim) with its own entry, stop and risk;
+    (d) the booked trade outcome is fixed at the exit (stop /
+        invalidation / target) — a later recovery never rewrites
+        it.
+    """
+
+    def __init__(self, *, setup_id: str, playbook: str,
+                 direction: int, entry: float, invalidation: float,
+                 broker_stop: float, target: float,
+                 ob_top: float, ob_bottom: float,
+                 atr: float = 0.0,
+                 initial_state: str = "READY",
+                 max_age_bars: int = 100) -> None:
+        self.setup_id = setup_id
+        self.playbook = playbook
+        self.direction = int(direction)
+        self.entry = float(entry)
+        self.invalidation = float(invalidation)
+        self.broker_stop = float(broker_stop)
+        self.target = float(target)
+        self.ob_top = float(ob_top)
+        self.ob_bottom = float(ob_bottom)
+        self.atr = float(atr)
+        self.state = initial_state
+        self.max_age_bars = int(max_age_bars)
+        self._age = 0
+        self._sweep_low: float | None = None
+        self._sweep_high: float | None = None
+        self._booked: dict | None = None
+
+    # ---------------------------------------------------------- helpers
+    def _through_invalidation(self, price: float) -> bool:
+        if self.direction == 1:
+            return price < self.invalidation
+        return price > self.invalidation
+
+    def _past_invalidation(self, bar: dict) -> bool:
+        if self.direction == 1:
+            return float(bar["low"]) < self.invalidation
+        return float(bar["high"]) > self.invalidation
+
+    def _reclaimed(self, bar: dict) -> bool:
+        if self.direction == 1:
+            return float(bar["close"]) >= self.invalidation
+        return float(bar["close"]) <= self.invalidation
+
+    def _track_sweep(self, bar: dict) -> None:
+        """Record the deepest sweep past invalidation (for the
+        reclaim candidate's stop).  Runs even after INVALIDATED."""
+        if self.direction == 1:
+            low = float(bar["low"])
+            if low < self.invalidation:
+                self._sweep_low = (low if self._sweep_low is None
+                                   else min(self._sweep_low, low))
+        else:
+            high = float(bar["high"])
+            if high > self.invalidation:
+                self._sweep_high = (high if self._sweep_high is None
+                                    else max(self._sweep_high, high))
+
+    # ---------------------------------------------------------- driving
+    def on_bar(self, bar: dict) -> str:
+        """Drive the setup through one H1 bar; return the state.
+
+        An H1 close through the far edge INVALIDATES the setup —
+        terminally.  An intraday sweep past invalidation that does
+        NOT close through puts the setup in WAIT_FOR_RECLAIM.  A
+        reclaim close (back inside) returns it to READY.  Ageing
+        past max_age_bars without firing EXPIRES it.
+        """
+        if self.state == "INVALIDATED":
+            # Terminal — never resurrected.  But keep tracking the
+            # sweep extreme: the reclaim candidate's stop sits below
+            # the deepest sweep, and the sweep keeps running after
+            # the invalidation close.
+            self._track_sweep(bar)
+            return "INVALIDATED"
+        self._age += 1
+        close = float(bar["close"])
+        if self._through_invalidation(close):
+            self._track_sweep(bar)
+            self.state = "INVALIDATED"
+            return self.state
+        if self._past_invalidation(bar):
+            self._track_sweep(bar)
+            # Swept intraday but the close held inside: wait to see
+            # whether price reclaims or closes through.
+            if self.state in ("READY", "WAIT_FOR_RECLAIM"):
+                self.state = "WAIT_FOR_RECLAIM"
+            return self.state
+        if self.state == "WAIT_FOR_RECLAIM" and self._reclaimed(bar):
+            self.state = "READY"
+            return self.state
+        if self._age > self.max_age_bars:
+            self.state = "EXPIRED"
+            return self.state
+        return self.state
+
+    # ---------------------------------------------------------- reclaim
+    def reclaim_candidate(self, bar: dict) -> dict | None:
+        """The sweep+reclaim re-entry candidate, if one exists.
+
+        Only after INVALIDATED, when the given bar reclaims (closes
+        back inside the invalidation level): the recovery is a
+        SEPARATE candidate with its own entry/stop/risk — never the
+        original trade coming back to life.  The original setup
+        stays INVALIDATED.  Returns None when there is no reclaim.
+        """
+        if self.state != "INVALIDATED":
+            return None
+        if not self._reclaimed(bar):
+            return None
+        if self.direction == 1:
+            entry = float(bar["close"])
+            sweep = (self._sweep_low if self._sweep_low is not None
+                     else float(bar["low"]))
+            buffer = 0.30 * self.atr if self.atr > 0 else 1.0
+            stop = sweep - buffer
+        else:
+            entry = float(bar["close"])
+            sweep = (self._sweep_high if self._sweep_high is not None
+                     else float(bar["high"]))
+            buffer = 0.30 * self.atr if self.atr > 0 else 1.0
+            stop = sweep + buffer
+        return {
+            "setup_id": f"{self.setup_id}-reclaim",
+            "kind": "sweep_reclaim",
+            "playbook": self.playbook,
+            "direction": self.direction,
+            "entry": entry,
+            "stop": stop,
+            "invalidation": self.invalidation,
+            "target": self.target,
+            "sweep_extreme": sweep,
+        }
+
+    # ---------------------------------------------------------- outcome
+    def trade_outcome(self, bars: list[dict]) -> dict:
+        """Book the first-touch trade's outcome over ``bars``.
+
+        Live broker semantics: the broker stop fires INTRADAY
+        (the low touches it) before the bar closes, so the stop is
+        checked first; then a close through invalidation; then the
+        target.  The outcome is booked once — a later recovery to
+        the old target never rewrites it (ruling (b)/(d)).
+        Returns {"reason": "stop"|"invalidation"|"target"|"open",
+        "r": float}.
+        """
+        if self._booked is not None:
+            return dict(self._booked)
+        risk = (self.entry - self.broker_stop) * self.direction
+        if risk <= 0:
+            return {"reason": "open", "r": 0.0}
+        for bar in bars:
+            low = float(bar["low"])
+            high = float(bar["high"])
+            close = float(bar["close"])
+            if self.direction == 1:
+                if low <= self.broker_stop:
+                    self._booked = {"reason": "stop", "r": -1.0}
+                    return dict(self._booked)
+                if close < self.invalidation:
+                    self._booked = {
+                        "reason": "invalidation",
+                        "r": (close - self.entry) / risk}
+                    return dict(self._booked)
+                if high >= self.target:
+                    self._booked = {
+                        "reason": "target",
+                        "r": (self.target - self.entry) / risk}
+                    return dict(self._booked)
+            else:
+                if high >= self.broker_stop:
+                    self._booked = {"reason": "stop", "r": -1.0}
+                    return dict(self._booked)
+                if close > self.invalidation:
+                    self._booked = {
+                        "reason": "invalidation",
+                        "r": (self.entry - close) / risk}
+                    return dict(self._booked)
+                if low <= self.target:
+                    self._booked = {
+                        "reason": "target",
+                        "r": (self.entry - self.target) / risk}
+                    return dict(self._booked)
+        return {"reason": "open", "r": 0.0}
