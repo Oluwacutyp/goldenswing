@@ -435,8 +435,19 @@ def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
     lc = dict(getattr(signal, "live_context", None) or {}
               or ctx_d.get("live_context") or {})
     # 1. Explicit anchor, stamped by the route.
+    # Slice S4 (audit §3(f)/§4(f)): the stamp's third
+    # home is the signal's live_context itself — family
+    # slices stamp ``reentry_anchor`` on the signal
+    # context (which becomes live_context), and the
+    # resolver read only the ctx dict and the signal
+    # attribute, so a stamped anchor fell through to the
+    # entry zone (precedence 6) instead of winning as
+    # precedence 1 means it to.  The explicit stamp wins
+    # wherever it lives; the VOL stamp is the resolved
+    # coil anchor itself, so VOL's outcome is unchanged.
     for src in (ctx_d.get("reentry_anchor"),
-                getattr(signal, "reentry_anchor", None)):
+                getattr(signal, "reentry_anchor", None),
+                lc.get("reentry_anchor")):
         if isinstance(src, dict) and src.get("top") is not None \
                 and src.get("bottom") is not None:
             anchor = _anchor_from_band(

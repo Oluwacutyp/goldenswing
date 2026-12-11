@@ -315,6 +315,17 @@ STUDY_KINDS: dict = {
     "atr_band": StudyKind("atr_band", "price", "entry",
                           "ATR band"),
     "vwap": StudyKind("vwap", "price", "entry", "VWAP"),
+    # Slice S4 (audit §3(j)/§4(j)): the trend family's own
+    # geometry study — the impulse origin/extreme, defended
+    # swing and turn swing (pullback) / the broken swing and
+    # origin (acceleration) drawn from the signal's
+    # live_context on the formation clock.  Levels studies
+    # (study_levels) take their levels from the spec's
+    # params; the levels are injected by
+    # charts/engine.py:build_entry_study.
+    "trend_geometry": StudyKind(
+        "trend_geometry", "price", "formation",
+        "Trend geometry"),
     "ao": StudyKind("ao", "sub", "entry", "Awesome Oscillator"),
 }
 

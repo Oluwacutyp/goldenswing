@@ -739,6 +739,15 @@ def acceleration_at(prep_f: PreparedFrame, j: int) -> dict | None:
         if atr is None:
             continue
         entry = float(prep_f.c[j])
+        # Slice S4 (audit §4(b)): the ladder is named in the
+        # signal — TP1 is the leg's measured projection, TP2
+        # the projection extended by one more leg (entry +
+        # 2x leg, the measured-move continuation, using the
+        # leg already measured — no new number).  TP3 is the
+        # open runner (the harness ladder's trail); the
+        # runner lives while velocity stays >= 80th
+        # percentile and momentum stays sustained — the
+        # negation of the playbook's own invalidation terms.
         return {
             "direction": d, "bar": int(j),
             "velocity": float(v_now),
@@ -750,7 +759,8 @@ def acceleration_at(prep_f: PreparedFrame, j: int) -> dict | None:
             "leg": leg,
             "entry": entry,
             "stop": float(s_price - d * STOP_BUFFER_ATR * atr),
-            "targets": [float(entry + d * leg)],
+            "targets": [float(entry + d * leg),
+                        float(entry + d * 2.0 * leg)],
             "atr": float(atr),
         }
     return None

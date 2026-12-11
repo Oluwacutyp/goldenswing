@@ -200,7 +200,14 @@ class TestStudyRegistry:
         for name in atr_families:
             spec = spec_for(name)
             assert spec is not None, f"{name} missing"
-            assert spec.chart_studies == ("atr_band",), (
+            # Slice S4 (audit §3(j)/§4(j)): the trend family
+            # declares its own geometry study alongside the
+            # ATR band (the band stays, as a volatility-
+            # context overlay only) — so the pin is
+            # membership, not the exact tuple: the band is
+            # declared and drawn, whatever else the family
+            # declares for its own geometry.
+            assert "atr_band" in spec.chart_studies, (
                 f"{name} measures ATR but declares "
                 f"{spec.chart_studies}")
         # The declared band resolves and draws on a real frame.

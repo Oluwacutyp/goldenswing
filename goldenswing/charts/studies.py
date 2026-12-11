@@ -100,6 +100,31 @@ def study_series(frame, kind: str, params: dict | None = None
                   + frame["low"].astype(float)) / 2.0
         ao = _sma(median, 5) - _sma(median, 34)
         return {"ao": ao.to_numpy(dtype=float)}
+    if kind == "trend_geometry":
+        # Slice S4 (audit §3(j)/§4(j)): the trend family's
+        # own geometry — the impulse origin/extreme,
+        # defended swing and turn swing (pullback) / the
+        # broken swing and origin (acceleration).  The
+        # levels ride the spec's params (injected by
+        # charts/engine.py:build_entry_study from the
+        # signal's live_context); the study draws them as
+        # flat lines over the formation frame.  No levels
+        # means no geometry to draw — uncomputable, never
+        # invented (a level read from the wrong signal
+        # would be a lie on the chart).
+        levels = params.get("levels")
+        if not isinstance(levels, dict) or not levels:
+            return None
+        out = {}
+        for name, price in levels.items():
+            try:
+                p = float(price)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(p):
+                continue
+            out[str(name)] = np.full(len(frame), p)
+        return out or None
     if kind == "ema_pair":
         fast = close.ewm(span=int(params.get("fast", 9)),
                          adjust=False).mean()

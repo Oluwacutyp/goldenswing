@@ -1713,6 +1713,41 @@ def build_context_study(h1, *, entry: float, verdict,
         bias_h4=int(v.get("bias_h4", 0) or 0), htf_levels=htf)
 
 
+def _trend_geometry_levels(ctx: dict) -> dict:
+    """The trend family's geometry as chart levels, from
+    the signal's live_context (Slice S4, audit §3(j)/
+    §4(j)).  Pullback: impulse origin/extreme, defended
+    swing, turn swing.  Acceleration: impulse origin,
+    broken swing.  {} when the signal carries no trend
+    geometry — the study is then uncomputable, never
+    invented."""
+    if not isinstance(ctx, dict):
+        return {}
+    levels: dict[str, float] = {}
+
+    def _put(name, value):
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            return
+        if np.isfinite(price):  # NaN / inf is not a level
+            levels[name] = price
+
+    if ctx.get("hypothesis") == "impulse_pullback":
+        imp = ctx.get("impulse") or {}
+        pb = ctx.get("pullback") or {}
+        turn = ctx.get("turn") or {}
+        _put("Impulse origin", imp.get("origin_price"))
+        _put("Impulse extreme", imp.get("extreme_price"))
+        _put("Defended swing", pb.get("extreme_price"))
+        _put("Turn swing", turn.get("swing_price"))
+    elif ctx.get("hypothesis") == "momentum_acceleration":
+        acc = ctx.get("acceleration") or {}
+        _put("Impulse origin", acc.get("origin_price"))
+        _put("Broken swing", acc.get("broken_swing"))
+    return levels
+
+
 def build_entry_study(*, sig, verdict, qm_pattern=None,
                       playbook: str = "", declared_studies=(),
                       clocks=None):
@@ -1762,6 +1797,28 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
         if clocks is not None:
             spec = resolve_study_specs([spec], clocks)[0]
         studies.append(spec)
+    # Slice S4 (audit §3(j)/§4(j)): the trend_geometry
+    # study draws the family's own geometry from the
+    # signal's live_context — the impulse origin/extreme,
+    # defended swing and turn swing (pullback) / the
+    # broken swing and origin (acceleration) — as flat
+    # levels on the formation clock.  The levels ride
+    # the spec's params; the study reads them from there
+    # (charts/studies.py:study_series).  No geometry in
+    # the signal means no levels — the study is then
+    # uncomputable and the renderers say so, never a
+    # level from the wrong signal.
+    if any(s.kind == "trend_geometry" for s in studies):
+        levels = _trend_geometry_levels(
+            getattr(sig, "live_context", None) or {})
+        if levels:
+            from dataclasses import replace as _replace_spec
+            studies = [
+                _replace_spec(
+                    s, params={**(s.params or {}),
+                               "levels": levels})
+                if s.kind == "trend_geometry" else s
+                for s in studies]
     reasons: list[str] = []
     if v.get("trigger"):
         reasons.append(f"trigger: {v['trigger']}")

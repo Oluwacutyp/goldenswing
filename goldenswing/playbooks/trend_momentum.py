@@ -55,15 +55,25 @@ order).
 """
 from __future__ import annotations
 
-from ..backtest.harness import simulate_signal_v2
+from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live import multitf
 from ..live import trend_momentum as _tm
 from ..live.regime import classify_regime
+from ..live.shared_mechanisms import (
+    assess_r_floor,
+    declare_ladder,
+)
 from .base import Candidate, EngineContext, Playbook
 
 FAMILY = "trend_momentum"
+
+#: Expected hold, in management bars: one validity
+#: window (audit §3(d)/§4(d) — the progress expectation
+#: is the validity window itself, 16 bars on the
+#: management clock, the S1 shared hold's own window).
+EXPECTED_HOLD_BARS = 16
 
 #: Bedrock structure phases that count as trend-phased
 #: (live/relationships.py's own TREND_PHASES — one
@@ -97,6 +107,19 @@ class _TrendMomentumBase(Playbook):
     hunting_ground = HuntingGround(excluded=set(), bonuses={})
     live = True  # LIVE on demo (owner order 2026-11-25).
     live_threshold = 60.0
+
+    #: Which exit the playbook's candidates use by default
+    #: (Slice S4, audit §3(b)/§4(b)).  "control" is
+    #: ``simulate_signal_v2`` as today; "ladder" is the
+    #: same with ``ExitConfig(nina_ladder=True)`` — the
+    #: 1.50R floor on the actual fill plus the named
+    #: structural ladder.  The default follows the
+    #: pre-registered A/B (adopt the ladder iff OOS (H2)
+    #: improves on BOTH total R and PF, and the full
+    #: window does not regress on total R).  Recorded in
+    #: tests/test_gs_trend.py; the default is set from the
+    #: A/B verdict there.
+    default_exit_mode = "control"
 
     def __init__(self) -> None:
         self._processed = -1  # last TRIGGER bar scanned
@@ -299,18 +322,47 @@ class _TrendMomentumBase(Playbook):
         self._processed = t
         return out
 
-    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+    def candidates(self, ctx: EngineContext,
+                   exit_mode: str | None = None) -> list[Candidate]:
         """The research path: ctx.df is the TRIGGER frame
         and the formation frame must be threaded via
         set_formation (the family is a two-clock detector;
-        unthreaded, it honestly produces nothing)."""
+        unthreaded, it honestly produces nothing).
+
+        ``exit_mode`` selects the exit arm (Slice S4,
+        audit §3(a)/§4(a), §3(b)/§4(b)):
+
+        - "control" (default): ``simulate_signal_v2`` as
+          today — the partial+trail exit.
+        - "ladder": the S1 Nina ladder
+          (``simulate_signal_v2`` with
+          ``ExitConfig(nina_ladder=True)``) — the 1.50R
+          floor on the actual fill (refuse when no
+          structural target clears it) plus the named
+          structural ladder (TP1/TP2 at the family's own
+          targets, the runner on v2's trail).
+
+        The default is ``default_exit_mode``; the A/B in
+        tests/test_gs_trend.py compares the arms on the
+        same windows and the default follows its rule.
+        The entry set is identical in both arms — only
+        the exit differs (the ladder may refuse sub-floor
+        setups and drop unresolved ones; it never invents
+        a trade)."""
         df = ctx.df
         if df is None or len(df) < 30 \
                 or self._formation_frame is None:
             return []
+        mode = exit_mode or self.default_exit_mode
+        if mode not in ("control", "ladder"):
+            raise ValueError(
+                f"unknown exit_mode {mode!r} (want 'control' "
+                "or 'ladder')")
+        exits = (ExitConfig(nina_ladder=True)
+                 if mode == "ladder" else None)
         out: list[Candidate] = []
         for m, sig in self._scan(df, 0, len(df) - 1):
-            oc = simulate_signal_v2(df, sig)
+            oc = simulate_signal_v2(df, sig, exits=exits)
             if oc is None:
                 continue
             side = "long" if sig.direction > 0 else "short"
@@ -319,7 +371,8 @@ class _TrendMomentumBase(Playbook):
                 base_score=float(sig.score),
                 thesis=(f"{self.name} {side} @ "
                         f"{sig.entry_ref:.1f} (bar {m}): "
-                        f"{'; '.join(sig.factors)}"),
+                        f"{'; '.join(sig.factors)}; "
+                        f"exit arm: {mode}"),
                 context=dict(sig.live_context or {})))
         return out
 
@@ -332,9 +385,27 @@ class _TrendMomentumBase(Playbook):
     # -- shared signal construction ---------------------------
 
     def _context(self, *, hypothesis, trend_state, terms,
-                 extra) -> dict:
+                 extra, direction) -> dict:
         formation_tf = self._formation_tf
         trigger_tf = self._trigger_tf
+        # Slice S4 (audit §3(d)/§4(d)): the void level is the
+        # thesis level the setup expires against — a
+        # formation close beyond the impulse origin voids
+        # the pullback thesis; a formation close back
+        # beyond the broken swing voids the acceleration.
+        # The setup itself lapses at the shared 6-bar
+        # validity window (no new number); the void is the
+        # earlier exit.
+        if hypothesis == "impulse_pullback":
+            void_level = float(
+                extra["impulse"]["origin_price"])
+            void_note = (f"a {formation_tf} close beyond the "
+                         "impulse origin voids it earlier")
+        else:
+            void_level = float(
+                extra["acceleration"]["broken_swing"])
+            void_note = (f"a {formation_tf} close back beyond "
+                         "the broken swing voids it earlier")
         ctx = {
             "family": FAMILY,
             "hypothesis": hypothesis,
@@ -357,6 +428,21 @@ class _TrendMomentumBase(Playbook):
                 "trigger_tf": trigger_tf,
                 "entry_tf": trigger_tf,
                 "management_tf": formation_tf},
+            # Slice S4 (audit §3(d)/§4(d)): the holding
+            # horizon is a property of the setup — the
+            # formation clock's horizon (intraday
+            # H4-formed, swing D1-formed) — and the
+            # expected hold is one validity window (16
+            # management bars), the progress expectation
+            # the hold policy judges against.
+            "holding_horizon": self._horizon,
+            "expected_hold_bars": EXPECTED_HOLD_BARS,
+            "setup_expiry": {
+                "condition": ("the setup lapses at the "
+                              "shared 6-bar validity window; "
+                              f"{void_note}"),
+                "void_level": void_level,
+                "void_side": int(direction)},
             "trend_state": dict(trend_state),
             "situation_id": trend_state.get("situation_id"),
             "invalidation_terms": list(terms),
@@ -477,7 +563,36 @@ class TrendImpulsePullbackPlaybook(_TrendMomentumBase):
         }
         context = self._context(
             hypothesis="impulse_pullback", trend_state=corr,
-            terms=terms, extra=extra)
+            terms=terms, extra=extra, direction=d)
+        # Slice S4 (audit §3(a)/(b)/(c)/(f)): the R-floor
+        # assessment on the entry reference rides the
+        # signal (the harness re-measures it on the
+        # actual fill at order time; the fill
+        # re-measurement is the Group C follow-up); the
+        # ladder is named (TP1 = impulse extreme, TP2 =
+        # extreme + leg, TP3 = the open runner while the
+        # trend state holds); the re-entry zone is the
+        # defended-swing / impulse-origin band, stamped
+        # explicitly so the S1 shared anchor resolves it
+        # (precedence 1) and the shared hold can judge it.
+        context["r_floor"] = assess_r_floor(
+            entry_fill=geo["entry"], stop=geo["stop"],
+            direction=d, targets=geo["targets"], spread=0.0)
+        context["ladder"] = declare_ladder(
+            entry=geo["entry"], stop=geo["stop"], direction=d,
+            targets=geo["targets"]).journal()
+        context["runner_rule"] = (
+            "the runner rides while the trend state holds: "
+            "the formation still trend-phased with its bias "
+            "in the trade's direction and no formation close "
+            "crossed the defended swing")
+        context["reentry_anchor"] = {
+            "top": max(float(imp["origin_price"]),
+                       float(pb["extreme_price"])),
+            "bottom": min(float(imp["origin_price"]),
+                          float(pb["extreme_price"])),
+            "tf": self._formation_tf,
+            "kind": "trend_pullback_band"}
         zone = (min(pb["extreme_price"], turn["swing_price"]),
                 max(pb["extreme_price"], turn["swing_price"]))
         return self._signal(
@@ -493,6 +608,42 @@ class TrendImpulsePullbackPlaybook(_TrendMomentumBase):
 
 class TrendMomentumAccelerationPlaybook(_TrendMomentumBase):
     name = "trend_momentum_acceleration"
+    # Slice S4 (audit §4): DEMOTED to shadow (live=False)
+    # 2026-12-11 — the D1-formed (swing) instance cannot
+    # clear PF 1.10 on both halves after re-scoping: H2 PF
+    # 0.24 (control) / 0.34 (ladder) on n=9, R -5.65 / -4.92
+    # (recorded OANDA window, 2024-10-01 -> 2026-10-11);
+    # the ladder (the re-scope) improves it but does not
+    # restore it.  The H4-formed (intraday, home clock)
+    # instance DOES clear on both halves (H1 PF 1.18, H2 PF
+    # 1.85 on the ladder, 74 trades, R +13.88) and adopts
+    # the ladder — but the live runner trades BOTH
+    # formation clocks for a live class and there is no
+    # per-clock gate, so keeping the class live would keep
+    # the losing swing instance trading live.  Flagged, not
+    # deleted: the fix path is the D1 swing re-scope (the
+    # velocity gate + a trend-phase/regime filter for the
+    # swing clock — the H2 failure is the parabolic-top /
+    # sharp-reversal mode, where a momentum-continuation
+    # entry at the top gets stopped on the reversal).  When
+    # the D1 re-scope clears the gate, the class returns to
+    # live with the ladder as its default (adopted below).
+    # NOTE: the SHADOW derivation in mt5_config.py is
+    # ROSTER-only, so this demotion rides the class flag
+    # (read by confluence.py + runner.py) and does NOT
+    # appear in SHADOW_PLAYBOOK_NAMES — the parent must
+    # verify the engine stops ordering acceleration setups
+    # after the pull, and the /status shadow list needs a
+    # scheduled-family extension (follow-up).
+    live = False
+    # Slice S4 (audit §4(b)): the ladder is adopted — the
+    # pre-registered A/B (tests/test_gs_trend.py) adopts it
+    # on BOTH formation clocks (H4: H2 R 9.00 -> 10.20, H2
+    # PF 1.72 -> 1.85, full R 12.15 -> 13.88; D1: H2 R
+    # -5.65 -> -4.92, H2 PF 0.24 -> 0.34, full R -1.71 ->
+    # -0.95).  The default is the adopted arm, so the class
+    # returns to live on the ladder.
+    default_exit_mode = "ladder"
     description = (
         "Trend momentum acceleration: inside an established "
         "trend state (formation TF trend-phased, the "
@@ -574,7 +725,38 @@ class TrendMomentumAccelerationPlaybook(_TrendMomentumBase):
         }
         context = self._context(
             hypothesis="momentum_acceleration",
-            trend_state=corr, terms=terms, extra=extra)
+            trend_state=corr, terms=terms, extra=extra,
+            direction=d)
+        # Slice S4 (audit §4(a)/(b)/(c)/(f)): the R-floor
+        # assessment on the entry reference rides the
+        # signal (the harness re-measures it on the
+        # actual fill at order time; the fill
+        # re-measurement is the Group C follow-up); the
+        # ladder is named (TP1 = the leg projection, TP2
+        # = the projection extended by one more leg, TP3
+        # = the open runner while velocity stays >= 80th
+        # percentile and momentum stays sustained); the
+        # re-entry zone is the leg — the broken-swing /
+        # origin band — stamped explicitly so the S1
+        # shared anchor resolves it (precedence 1) and
+        # the shared hold can judge it.
+        context["r_floor"] = assess_r_floor(
+            entry_fill=acc["entry"], stop=acc["stop"],
+            direction=d, targets=acc["targets"], spread=0.0)
+        context["ladder"] = declare_ladder(
+            entry=acc["entry"], stop=acc["stop"], direction=d,
+            targets=acc["targets"]).journal()
+        context["runner_rule"] = (
+            "the runner rides while velocity stays at or "
+            "above the 80th percentile and formation "
+            "momentum stays sustained")
+        context["reentry_anchor"] = {
+            "top": max(float(acc["origin"]["price"]),
+                       float(broken)),
+            "bottom": min(float(acc["origin"]["price"]),
+                          float(broken)),
+            "tf": self._formation_tf,
+            "kind": "trend_leg_band"}
         zone = (min(broken, acc["entry"]),
                 max(broken, acc["entry"]))
         return self._signal(

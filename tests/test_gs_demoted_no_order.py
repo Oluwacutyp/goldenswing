@@ -22,7 +22,6 @@ order, on every route.
 """
 from __future__ import annotations
 
-import importlib
 import json
 from types import SimpleNamespace
 
@@ -37,11 +36,14 @@ from goldenswing.execution.mt5_config import (
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.live.zones import StructuralZone
 
-# The 9 ROSTER-demoted playbooks on this base (live=False).
+# The 9 ROSTER-demoted playbooks on this base (live=False),
+# plus the TREND S4 demotion (trend_momentum_acceleration,
+# live=False — D1 swing edge unrestorable).
 DEMOTED = ("inversion", "turtle_soup", "v_reversal",
            "retracement_trap", "order_block",
            "range_qm", "range_mean_reversion",
-           "range_compression_breakout", "narrative")
+           "range_compression_breakout", "narrative",
+           "trend_momentum_acceleration")
 
 
 def _signal_drive(tmp_path, name):
@@ -89,25 +91,19 @@ def _signal_drive(tmp_path, name):
 def test_shadow_derivation_covers_all_families(monkeypatch):
     """A non-ROSTER live=False class lands in the shadow tier.
 
-    Simulates the TREND S4 demotion
-    (trend_momentum_acceleration) before it ships: the
-    ROSTER-only derivation misses it, so it would stay
-    executable while /playbooks called it live."""
+    The TREND S4 demotion (trend_momentum_acceleration) is
+    real on this base — the class carries live=False and the
+    wiring must put it in SHADOW, not leave it executable
+    while /playbooks called it live.
+    """
     from goldenswing.execution import mt5_config
     from goldenswing.playbooks.trend_momentum import TrendMomentumAccelerationPlaybook
-    assert TrendMomentumAccelerationPlaybook.live is True
-    monkeypatch.setattr(
-        TrendMomentumAccelerationPlaybook, "live", False)
-    importlib.reload(mt5_config)
-    try:
-        assert ("trend_momentum_acceleration"
-                in mt5_config.SHADOW_PLAYBOOK_NAMES)
-        assert ("trend_momentum_acceleration"
-                not in mt5_config.EXECUTE_PLAYBOOK_NAMES)
-    finally:
-        monkeypatch.undo()
-        importlib.reload(mt5_config)
-    # And the real tier is exactly the 9 demoted playbooks.
+    assert TrendMomentumAccelerationPlaybook.live is False
+    assert ("trend_momentum_acceleration"
+            in mt5_config.SHADOW_PLAYBOOK_NAMES)
+    assert ("trend_momentum_acceleration"
+            not in mt5_config.EXECUTE_PLAYBOOK_NAMES)
+    # And the real tier is exactly the 10 demoted playbooks.
     assert tuple(mt5_config.SHADOW_PLAYBOOK_NAMES) == tuple(DEMOTED)
 
 

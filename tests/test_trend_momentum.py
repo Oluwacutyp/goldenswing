@@ -360,14 +360,16 @@ def test_acceleration_core_read():
         tm.VELOCITY_PERCENTILE
     assert acc["velocity"] > 0
     # Entry at the confirming formation close; stop back
-    # beyond the broken swing; target the leg's measured
-    # projection.
+    # beyond the broken swing; targets the leg's measured
+    # projection (TP1), then the projection extended by
+    # one more leg (TP2 — Slice S4, audit §4(b)).
     assert acc["entry"] == pytest.approx(float(
         h4["close"].iloc[120]))
     assert acc["stop"] < acc["broken_swing"]["price"] \
         < acc["entry"]
     assert acc["targets"] == [pytest.approx(
-        acc["entry"] + acc["leg"])]
+        acc["entry"] + acc["leg"]),
+        pytest.approx(acc["entry"] + 2.0 * acc["leg"])]
     assert acc["momentum"]["state"] == "sustained"
 
 
@@ -591,7 +593,15 @@ def test_registry_partition_and_posture():
         # separate (though on the trigger path since
         # origination, owner order 2026-11-25).
         assert spec not in ROSTER_SPECS
-        assert spec.playbook_class.live is True
+    # Slice S4: the pullback stays live (clears PF 1.10 on
+    # both halves, both clocks, both arms); the
+    # acceleration is demoted to shadow (its D1-formed
+    # swing instance cannot clear PF 1.10 on H2 on either
+    # arm — PF 0.24 control / 0.34 ladder, n=9 — and the
+    # ladder does not restore it; flagged, not deleted,
+    # fix path in the class comment + tests/test_gs_trend.py).
+    assert TrendImpulsePullbackPlaybook.live is True
+    assert TrendMomentumAccelerationPlaybook.live is False
     assert {s.name for s in ROSTER_SPECS} | {
         s.name for s in NATIVE_SPECS} | {
         s.name for s in VOL_SPECS} | {

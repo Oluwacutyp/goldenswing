@@ -330,19 +330,29 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # declares "swing" on its own signal (the additive
     # declared-horizon read in management_block_for / the
     # book), so its management resolves to the swing policy.
-    # chart_studies is empty by declaration: the family
-    # reads structure and velocity, never an indicator
-    # overlay — phase by structure, never an EMA read.
+    # chart_studies (Slice S4, audit §3(j)/§4(j)): the
+    # family's own geometry study "trend_geometry" — the
+    # impulse origin/extreme, defended swing and turn
+    # swing (pullback) / the broken swing and origin
+    # (acceleration) drawn from the signal's live_context
+    # on the formation clock — alongside the ATR band as
+    # a volatility-context overlay only.  The earlier
+    # comment here claimed chart_studies is empty by
+    # declaration; it never was — the specs declared
+    # ("atr_band",) — and the claim was wrong in the
+    # other direction too: the family DID need a study
+    # for its own geometry, which is what trend_geometry
+    # is.
     PlaybookSpec("trend_impulse_pullback",
                  TrendImpulsePullbackPlaybook,
                  "H4", ROUTE_TREND_MOMENTUM, trigger_tf="H1",
                  entry_thesis="market",
-                 chart_studies=("atr_band",)),
+                 chart_studies=("trend_geometry", "atr_band")),
     PlaybookSpec("trend_momentum_acceleration",
                  TrendMomentumAccelerationPlaybook,
                  "H4", ROUTE_TREND_MOMENTUM, trigger_tf="H1",
                  entry_thesis="market",
-                 chart_studies=("atr_band",)),
+                 chart_studies=("trend_geometry", "atr_band")),
     # Auction / value family (MarketSituation Pass 7c, SPEC
     # §6.3): the developing value area defined on its
     # formation clock (H1 — the day's bars; native_tf is
