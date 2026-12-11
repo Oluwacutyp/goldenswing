@@ -52,16 +52,21 @@ def test_confidence_label_bands():
 def test_reasoning_derives_every_line_from_signal_and_verdict():
     text = build_reasoning("fvg_midline", _sig(), _verdict(),
                            alignment_label="Golden Swing")
-    assert "Why LONG (High conviction, score 80)" in text
+    # The header carries the calibrated/unmeasured conviction
+    # note after the score (the note predates the clarity pass;
+    # the old pin without it never matched the real header).
+    assert "Why LONG (High conviction, score 80 (unmeasured))" in text
     assert "fvg_midline at the POI — entry 2,000.0, stop 1,990.0, " \
         "target 2,030.0 (3.00R)" in text
-    assert "Zone 1,990.0–2,010.0 · trigger: FVG tap" in text
-    assert "Bias: D1 bullish / H4 bullish" in text
+    # Grouped lines (clarity pass): Setup / Context / Why-it-fired,
+    # lowercase labels.
+    assert "zone 1,990.0–2,010.0 · trigger: FVG tap" in text
+    assert "bias: D1 bullish / H4 bullish" in text
     assert "AMD phase: accumulation (confidence 0.70)" in text
-    assert "Volume ratio: 1.50x 20-bar mean" in text
-    assert "Alignment: Golden Swing" in text
-    assert "Session: london" in text
-    assert "Urgency: 78/100" in text
+    assert "volume ratio: 1.50x 20-bar mean" in text
+    assert "alignment: Golden Swing" in text
+    assert "session: london" in text
+    assert "urgency: 78/100" in text
     assert "DXY correlation -0.85 (strong inverse — gold tailwind)" \
         in text
     assert "FVG tap" in text
@@ -78,7 +83,7 @@ def test_reasoning_dxy_toxic_positive_and_short():
 def test_reasoning_missing_fields_drop_lines_never_crash():
     text = build_reasoning("fvg_midline", _sig(), None)
     assert "Why LONG" in text
-    assert "Bias: D1 n/a / H4 n/a" in text
+    assert "bias: D1 n/a / H4 n/a" in text
     assert "DXY" not in text
     assert "Zone" not in text
 

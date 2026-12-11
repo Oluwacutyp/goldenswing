@@ -404,7 +404,9 @@ def test_terminal_refusal_promoted_and_reconciles(tmp_path):
         + slot["no_order"] + slot["unresolved"]
         + slot["shelf"]) == 1
     line = runner.funnel_line()
-    assert "refused 1" in line and "ineligible 0" in line
+    # The funnel's verdict/reconcile lines phrase it "N refused"
+    # now (clarity pass), not "refused N".
+    assert "1 refused" in line and "0 ineligible" in line
 
 
 def test_contradictory_evidence_weighed_and_truthful(tmp_path):

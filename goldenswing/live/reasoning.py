@@ -168,6 +168,13 @@ def build_reasoning(pb_name: str, sig, verdict: dict | None,
             conv_note = " (unmeasured)"
         lines = [f"Why {side} ({confidence_label(score)} conviction, "
                  f"score {score:.0f}{conv_note}):"]
+        # Grouped, not one flat list: the trade itself, the
+        # market around it, then what fired it (clarity pass,
+        # owner 2026-12-11 — a non-technical person reads the
+        # groups, not a wall of bullets).
+        setup: list[str] = []
+        context: list[str] = []
+        fired: list[str] = []
         # Entry, invalidation and broker stop are SEPARATE objects
         # — never collapsed into one "stop".  (Owner case
         # 2026-12-11: the alert showed the invalidation as "stop"
@@ -176,46 +183,54 @@ def build_reasoning(pb_name: str, sig, verdict: dict | None,
                       f"broker stop {broker_stop:,.1f}"
                       if broker_stop else
                       f", stop {invalidation:,.1f}")
-        lines.append(f"• {pb_name} at the POI — entry {entry:,.1f}"
+        setup.append(f"{pb_name} at the POI — entry {entry:,.1f}"
                      f"{_stop_part}"
                      + (f", target {targets[0]:,.1f}"
                         if targets else "")
                      + (f" ({rr:.2f}R)" if rr is not None else ""))
         zone = verdict.get("zone") or {}
         if zone:
-            lines.append(f"• Zone {float(zone.get('bottom', 0.0)):,.1f}"
+            setup.append(f"zone {float(zone.get('bottom', 0.0)):,.1f}"
                          f"–{float(zone.get('top', 0.0)):,.1f}"
                          + (f" · trigger: {verdict['trigger']}"
                             if verdict.get("trigger") else ""))
-        lines.append(f"• Bias: D1 {_bias_txt(verdict.get('bias_d1'))}"
-                     f" / H4 {_bias_txt(verdict.get('bias_h4'))}")
+        context.append(f"bias: D1 {_bias_txt(verdict.get('bias_d1'))}"
+                       f" / H4 {_bias_txt(verdict.get('bias_h4'))}")
         if verdict.get("amd_phase"):
             conf = verdict.get("amd_confidence")
-            lines.append("• AMD phase: "
-                         f"{verdict['amd_phase']}"
-                         + (f" (confidence {float(conf):.2f})"
-                            if conf is not None else ""))
+            context.append("AMD phase: "
+                           f"{verdict['amd_phase']}"
+                           + (f" (confidence {float(conf):.2f})"
+                              if conf is not None else ""))
         volume = verdict.get("volume") or {}
         if volume.get("volume_ratio") is not None:
-            lines.append("• Volume ratio: "
-                         f"{float(volume['volume_ratio']):.2f}x "
-                         f"20-bar mean")
+            context.append("volume ratio: "
+                           f"{float(volume['volume_ratio']):.2f}x "
+                           f"20-bar mean")
         if alignment_label:
-            lines.append(f"• Alignment: {alignment_label}")
+            context.append(f"alignment: {alignment_label}")
         session = verdict.get("session") or {}
         sess_name = session.get("session") \
             if isinstance(session, dict) else session
         if sess_name:
-            lines.append(f"• Session: {sess_name}")
+            context.append(f"session: {sess_name}")
         if verdict.get("urgency") is not None:
-            lines.append(f"• Urgency: "
-                         f"{float(verdict['urgency']):.0f}/100")
+            context.append(f"urgency: "
+                           f"{float(verdict['urgency']):.0f}/100")
         dxy = _dxy_line(verdict.get("dxy_corr"))
         if dxy:
-            lines.append(f"• {dxy}")
+            context.append(dxy)
         factors = list(getattr(sig, "factors", []) or [])
         for f in factors:
-            lines.append(f"• {f}")
+            fired.append(str(f))
+        for heading, group in (("Setup", setup),
+                               ("Context", context),
+                               ("Why it fired", fired)):
+            if not group:
+                continue
+            lines.append(f"{heading}:")
+            for item in group:
+                lines.append(f"  • {item}")
         return "\n".join(lines)
     except Exception:
         # Fallback: the signal alone, never an empty reasoning.

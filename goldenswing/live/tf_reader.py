@@ -173,10 +173,22 @@ class TFReader:
         agree: list[str] = []
         conflict: list[str] = []
         absent: list[str] = []
+        neutral: list[str] = []
+        missing: list[str] = []
         votes: dict[int, int] = {1: 0, -1: 0}
         for tf in READER_TFS:
             read = reads.get(tf)
-            if read is None or read.bias == 0:
+            if read is None:
+                # No frame for this TF, or its read failed — the
+                # TF is missing, not merely neutral.
+                missing.append(tf)
+                absent.append(tf)
+                continue
+            if read.bias == 0:
+                # Read fine, but no direction measured — the TF
+                # is flat/neutral.  NOT missing: its bars are
+                # there, they just vote nothing.
+                neutral.append(tf)
                 absent.append(tf)
                 continue
             votes[read.bias] = votes.get(read.bias, 0) + 1
@@ -191,12 +203,15 @@ class TFReader:
             majority = -1
         return {
             "agree": agree, "conflict": conflict, "absent": absent,
+            "neutral": neutral, "missing": missing,
             "majority": majority,
             "note": (f"{len(agree)} TFs agree ({','.join(agree) or 'none'}), "
                      f"{len(conflict)} conflict "
                      f"({','.join(conflict) or 'none'}), "
-                     f"{len(absent)} absent "
-                     f"({','.join(absent) or 'none'})"),
+                     f"{len(neutral)} no direction "
+                     f"({','.join(neutral) or 'none'} — read, flat), "
+                     f"{len(missing)} missing "
+                     f"({','.join(missing) or 'none'} — no data)"),
         }
 
     # ------------------------------------------------------- confluence

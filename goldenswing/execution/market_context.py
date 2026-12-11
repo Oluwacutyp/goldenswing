@@ -332,11 +332,22 @@ def _snapshot_tf_agreement(per_tf: dict,
     agree: list[str] = []
     conflict: list[str] = []
     absent: list[str] = []
+    neutral: list[str] = []
+    missing: list[str] = []
     votes = {1: 0, -1: 0}
     for tf in SITUATION_TFS:
         digest = per_tf.get(tf)
         bias = _bias_of(digest)
         if bias is None:
+            if digest is None:
+                # No state at all for this TF — genuinely
+                # missing, not merely flat.
+                missing.append(tf)
+            else:
+                # State present, but no direction measured —
+                # the TF is flat/neutral.  Its bars are there;
+                # they just vote nothing.
+                neutral.append(tf)
             absent.append(tf)
             continue
         votes[bias] += 1
@@ -352,15 +363,20 @@ def _snapshot_tf_agreement(per_tf: dict,
                 f"({','.join(agree) or 'none'}), "
                 f"{len(conflict)} conflict "
                 f"({','.join(conflict) or 'none'}), "
-                f"{len(absent)} absent "
-                f"({','.join(absent) or 'none'})")
+                f"{len(neutral)} no direction "
+                f"({','.join(neutral) or 'none'} — read, flat), "
+                f"{len(missing)} missing "
+                f"({','.join(missing) or 'none'} — no data)")
     else:
         note = ("no candidate direction — majority only: "
                 f"{votes[1]} up, {votes[-1]} down, "
-                f"{len(absent)} absent "
-                f"({','.join(absent) or 'none'})")
+                f"{len(neutral)} no direction "
+                f"({','.join(neutral) or 'none'} — read, flat), "
+                f"{len(missing)} missing "
+                f"({','.join(missing) or 'none'} — no data)")
     return {"agree": agree, "conflict": conflict,
-            "absent": absent, "majority": majority, "note": note}
+            "absent": absent, "neutral": neutral,
+            "missing": missing, "majority": majority, "note": note}
 
 
 def _relationship_bearing(rel: dict, direction) -> int | None:

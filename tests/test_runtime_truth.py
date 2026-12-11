@@ -225,11 +225,15 @@ def test_runner_funnel_line_names_ineligible_reasons(tmp_path):
                           decision=rec["decision"],
                           reason_code=rec["reason_code"])
     line = runner.funnel_line()
-    assert "ineligible reasons: path.warmup_ineligible ×31" in line
-    assert "ineligible reasons: gate.data ×10" in line
-    assert ("reconcile: candidates 41 = submitted 0 + "
-            "risk-refused 0 + ineligible 41 + no-order 0 + "
-            "unresolved 0") in line
+    # Ineligible reasons ride the per-row lines (clarity pass):
+    # "<playbook> ineligible ×N — <plain words> (<code>)".
+    assert "qm_m5 ineligible ×31" in line
+    assert "path.warmup_ineligible" in line
+    assert "qm_d1 ineligible ×10" in line
+    assert "gate.data" in line
+    assert ("reconcile: 41 candidates = 0 ordered + 0 refused + "
+            "41 ineligible + 0 no new order + "
+            "0 open (no decision) + 0 waiting") in line
     totals = runner.funnel_totals()
     assert totals["candidates"] == 41
     assert totals["ineligible"] == 41

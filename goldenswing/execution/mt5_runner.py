@@ -2497,6 +2497,12 @@ class MT5Runner:
         # A restart resets the counters; the journal keeps the notes.
         self._blocked_leg_counts: dict[str, int] = {}
         self._blocked_last: str = ""
+        # Structured last-blocked detail (clarity pass): the
+        # playbook, the leg and the FULL reason, untruncated —
+        # the /status blocked-legs table renders from this so the
+        # reason is never cut mid-sentence (the string above
+        # stays for backward compatibility).
+        self._blocked_last_detail: dict | None = None
         self._blocked_total: int = 0
         # Lane 29 — the last broker refusal this run: the counter
         # delta in stats is what _order_outcome observes, this
@@ -2646,6 +2652,11 @@ class MT5Runner:
         if reason.startswith("hierarchy:"):
             parts = reason.split(":")
             leg = parts[1] if len(parts) > 1 and parts[1] else "hierarchy"
+        elif reason.startswith("judgment"):
+            # The judgment core's abstention is its own leg —
+            # it used to land in "other", which told the owner
+            # nothing about what blocked the trade.
+            leg = "judgment_core"
         elif "manipulation" in reason:
             leg = "manipulation_filter"
         elif reason.startswith("paused"):
@@ -2688,6 +2699,8 @@ class MT5Runner:
         self._blocked_total += 1
         self._blocked_last = \
             f"{playbook or '?'}: {reason}"[:200]
+        self._blocked_last_detail = {
+            "playbook": playbook, "leg": leg, "reason": reason}
 
     def _record_broker_refusal(self, stats: dict,
                                res, *,
@@ -2926,6 +2939,7 @@ class MT5Runner:
         """Snapshot for /status: why no trades."""
         return {"legs": dict(self._blocked_leg_counts),
                 "last": self._blocked_last,
+                "last_detail": self._blocked_last_detail,
                 "total": self._blocked_total,
                 "manipulation_blocked": self._manipulation_blocked,
                 "confirmation_blocked": self._confirmation_blocked,
@@ -4255,7 +4269,8 @@ class MT5Runner:
                 "evaluations": 0, "no_setup": 0, "candidates": 0,
                 "refused": 0, "ordered": 0, "ineligible": 0,
                 "no_order": 0, "unresolved": 0, "shelf": 0,
-                "ineligible_codes": {}, "qualified": 0})
+                "ineligible_codes": {}, "refusal_codes": {},
+                "qualified": 0})
             slot["evaluations"] += 1
             if outcome == "no_setup":
                 slot["no_setup"] += 1
@@ -4275,6 +4290,14 @@ class MT5Runner:
                     if code:
                         self._funnel_refusals[code] = \
                             self._funnel_refusals.get(code, 0) + 1
+                        # Per-playbook refusal codes, like the
+                        # ineligible codes below: a refused row in
+                        # the funnel table carries its reason
+                        # (clarity pass — the code used to live
+                        # only in the run aggregate, so a refused
+                        # row could not say why).
+                        codes = slot["refusal_codes"]
+                        codes[code] = codes.get(code, 0) + 1
                 elif bucket == "ordered":
                     slot["ordered"] += 1
                 elif bucket == "ineligible":
@@ -7217,10 +7240,18 @@ class MT5Runner:
         return totals
 
     def funnel_line(self) -> str:
-        """The /status funnel section: provenance + the armed
-        plan's last disposition + per-playbook evaluation counts
-        with top refusal codes.  Guarded like the other *_line
-        surfaces (old runners lack it)."""
+        """The /status funnel section as a phone-width table.
+
+        Verdict first (what happened this run, in plain words),
+        then one table for the playbooks that have something to
+        say (a candidate, an order, a refusal, a wait or an open
+        outcome), then the collapsed no-setup line, then the
+        reconcile line.  Every number is the same as before —
+        only the arrangement changed (clarity pass, owner
+        2026-12-11: raw figure dumps do not read like a table
+        to a human).  Guarded like the other *_line surfaces
+        (old runners lack it)."""
+        from .clarity import mono_table, plain_reason
         lines = [
             f"run `{self._run_id}` · build `{self._build_commit()}`"
             f" · config `{self._config_fingerprint()}`"]
@@ -7238,63 +7269,132 @@ class MT5Runner:
             lines.append("evaluations: none recorded yet this run "
                          "(playbooks evaluate on their clocks — "
                          "a zero here is a fact, see the journal)")
+            return "\n".join(lines)
+        totals = self.funnel_totals()
+        # --- verdict first -----------------------------------
+        # Phase 2: ONE reconciling view — candidates must equal
+        # ordered + refused + ineligible + no-order + shelf +
+        # unresolved (unresolved is a defect signal, never
+        # silently absorbed).
+        n_cand = totals["candidates"]
+        if n_cand == 0:
+            lines.append("Verdict: no candidates this run — "
+                         "nothing got far enough to trade.")
+        elif totals["ordered"] == 0:
+            lines.append("Verdict: nothing traded this run.")
+        else:
+            lines.append(
+                f"Verdict: {totals['ordered']} order(s) placed "
+                f"this run.")
+        lines.append(
+            f"{n_cand} candidate(s) — {totals['ordered']} ordered "
+            f"· {totals['refused']} refused · "
+            f"{totals['ineligible']} ineligible · "
+            f"{totals['shelf']} waiting for a trigger · "
+            f"{totals['unresolved']} open, no decision yet")
+        # --- the table: only rows with something to say ------
+        interesting: list[str] = []
+        quiet: list[str] = []
         for name in sorted(self._funnel_counts):
             c = self._funnel_counts[name]
-            # Phase 2: ONE reconciling view — candidates must
-            # equal ordered + refused + ineligible + no-order +
-            # shelf (+ unresolved, printed when nonzero: it is a
-            # defect signal, never silently absorbed).
-            line = (
-                f"  `{name}`: eval {c['evaluations']} · "
-                f"no-setup {c['no_setup']} · "
-                f"candidates {c['candidates']} · "
-                f"ordered {c['ordered']} · "
-                f"refused {c['refused']} · "
-                f"ineligible {c.get('ineligible', 0)}")
-            if c.get("shelf"):
-                line += f" · shelf {c['shelf']}"
-            if c.get("no_order"):
-                line += f" · no-order {c['no_order']}"
-            if c.get("unresolved"):
-                line += f" · UNRESOLVED {c['unresolved']}"
-            lines.append(line)
-            # Runtime Truth item 2: the ineligible count carries
-            # its reason codes inline — a bare "ineligible N"
-            # beside an empty blocked-legs list was the EC2
-            # discrepancy this pass closes.
-            codes = c.get("ineligible_codes") or {}
-            if codes:
-                top = sorted(codes.items(),
-                             key=lambda kv: -kv[1])[:3]
-                lines.append(
-                    "    ineligible reasons: " + " · ".join(
-                        f"{code} ×{n}" for code, n in top))
+            if (c["candidates"] or c["ordered"] or c["refused"]
+                    or c.get("ineligible", 0) or c.get("shelf")
+                    or c.get("unresolved") or c.get("no_order")):
+                interesting.append(name)
+            else:
+                quiet.append(name)
+        if interesting:
+            rows = []
+            for name in interesting:
+                c = self._funnel_counts[name]
+                rows.append([name, str(c["evaluations"]),
+                             str(c["candidates"]),
+                             str(c["ordered"]),
+                             str(c["refused"])])
+            lines.append("")
+            lines.extend(mono_table(
+                ["playbook", "eval", "cand", "ord", "ref"],
+                rows, align=["l", "r", "r", "r", "r"]))
+            # --- what each outcome means, with reasons --------
+            for name in interesting:
+                c = self._funnel_counts[name]
+                for codes, verb in (
+                        (c.get("refusal_codes") or {}, "refused"),
+                        (c.get("ineligible_codes") or {},
+                         "ineligible")):
+                    if not codes:
+                        continue
+                    top = sorted(codes.items(),
+                                 key=lambda kv: -kv[1])[:2]
+                    for code, n in top:
+                        lines.append(
+                            f"  ↳ {name} {verb} ×{n} — "
+                            f"{plain_reason(code)} ({code})")
+                if c.get("shelf"):
+                    lines.append(
+                        f"  ↳ {name} waiting ×{c['shelf']} — setup "
+                        f"armed, trigger not fired yet (waiting, "
+                        f"not a rejection)")
+                if c.get("no_order"):
+                    lines.append(
+                        f"  ↳ {name} no new order "
+                        f"×{c['no_order']} — the signal layered "
+                        f"onto an open position instead of placing "
+                        f"a new order")
+                if c.get("unresolved"):
+                    lines.append(
+                        f"  ↳ {name} open ×{c['unresolved']} — a "
+                        f"candidate was produced but no decision "
+                        f"was recorded for it (still open, or its "
+                        f"outcome was lost — treat as a defect "
+                        f"signal, not a quiet pass)")
+            # --- run-wide top refusals (kept from the old output):
+            # the same codes as the per-row lines above, rolled
+            # up across playbooks — codes only here, their
+            # meanings are on the per-row lines.
+            if self._funnel_refusals:
+                top = sorted(self._funnel_refusals.items(),
+                             key=lambda kv: -kv[1])[:5]
+                lines.append("top refusals (run-wide): " + " · ".join(
+                    f"{code} ×{n}" for code, n in top))
+        # --- collapsed: rows with nothing to say --------------
+        if quiet:
+            lines.append("")
+            lines.append(
+                f"No setup — {len(quiet)} playbook(s) evaluated, "
+                f"nothing to trade: " + ", ".join(quiet))
+            # A row whose evaluations mostly ended in other
+            # outcomes (not eligible, or an evaluation error)
+            # says so instead of hiding behind its eval count.
+            for name in quiet:
+                c = self._funnel_counts[name]
+                other = (c["evaluations"] - c["no_setup"]
+                         - c["candidates"])
+                if other > 0:
+                    lines.append(
+                        f"  ↳ {name}: evaluated "
+                        f"{c['evaluations']}× but only "
+                        f"{c['no_setup']} no-setup and "
+                        f"{c['candidates']} candidate(s) — the "
+                        f"other {other} ended as not-eligible or "
+                        f"an evaluation error (see the journal)")
         _not_evaluated = [s.name for s in PLAYBOOK_REGISTRY
                           if s.name not in self._funnel_counts]
         if _not_evaluated:
             lines.append(
                 "not evaluated this run: "
                 + ", ".join(f"`{n}`" for n in _not_evaluated))
-        if self._funnel_refusals:
-            top = sorted(self._funnel_refusals.items(),
-                         key=lambda kv: -kv[1])[:5]
-            lines.append("top refusals: " + " · ".join(
-                f"{code} ×{n}" for code, n in top))
-        # Runtime Truth item 2: the run-level reconciliation —
-        # candidates must equal the sum of the terminal buckets,
-        # printed in the directive's classes (submitted =
-        # ordered, risk-refused = refused) with the analytical
-        # qualified count beside them, never blended in.
-        totals = self.funnel_totals()
-        if totals["candidates"]:
+        # --- reconcile (same numbers, plain words) -------------
+        if n_cand:
             lines.append(
-                f"reconcile: candidates {totals['candidates']} = "
-                f"submitted {totals['ordered']} + risk-refused "
-                f"{totals['refused']} + ineligible "
-                f"{totals['ineligible']} + no-order "
-                f"{totals['no_order']} + unresolved "
-                f"{totals['unresolved']} · analytically qualified "
-                f"{totals['qualified']}")
+                f"reconcile: {n_cand} candidates = "
+                f"{totals['ordered']} ordered + "
+                f"{totals['refused']} refused + "
+                f"{totals['ineligible']} ineligible + "
+                f"{totals['no_order']} no new order + "
+                f"{totals['unresolved']} open (no decision) + "
+                f"{totals['shelf']} waiting · "
+                f"{totals['qualified']} analytically qualified")
         return "\n".join(lines)
 
     # -------------------------------------------- deterministic engine
@@ -12634,6 +12734,62 @@ class MT5Runner:
         market_txt = "OPEN" if market_open else "CLOSED (weekly close)"
         return (f"freshness (market {market_txt}, bar times UTC "
                 f"convention): " + " · ".join(parts))
+
+    def feed_table(self) -> str:
+        """Per-TF feed as a table for /status (clarity pass,
+        owner 2026-12-11): timeframe | last bar | bars |
+        freshness.  Same computations as stack_line +
+        freshness_line (same formulas, same numbers) — only
+        the layout changes, so the two old lines stay as they
+        are and this is the readable one."""
+        from datetime import datetime, timezone
+
+        from ..execution.clarity import mono_table
+        from ..live.market_hours import xauusd_market_open
+
+        if self._stack is None:
+            return "Feed: no stack"
+        now = datetime.now(timezone.utc)
+        market_open = xauusd_market_open(now)
+        intervals = {"D1": 1440, "H4": 240, "H2": 120, "H1": 60,
+                     "M15": 15, "M30": 30, "M5": 5, "M3": 3, "M1": 1}
+        rows = []
+        for tf in ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+                   "M3", "M1"):
+            frame = self._stack.frames.get(tf)
+            if frame is None or len(frame) == 0:
+                rows.append([tf, "—", "0", "UNKNOWN"])
+                continue
+            last = frame.index[-1]
+            last_txt = f"{last:%m-%d %H:%M}"
+            try:
+                last_utc = last.tz_localize("UTC") \
+                    if last.tzinfo is None else last.tz_convert("UTC")
+                age_min = (now - last_utc.to_pydatetime()
+                           ).total_seconds() / 60
+            except Exception:  # noqa: BLE001 — stale-data surface
+                rows.append([tf, last_txt, str(len(frame)),
+                             "UNKNOWN"])
+                continue
+            if age_min < 60:
+                age_txt = f"{age_min:.0f}m"
+            elif age_min < 2880:
+                age_txt = f"{age_min / 60:.1f}h"
+            else:
+                age_txt = f"{age_min / 1440:.1f}d"
+            if not market_open:
+                state = "CLOSED"
+            elif age_min <= 2 * intervals[tf] + 5:
+                state = "fresh"
+            else:
+                state = "STALE"
+            rows.append([tf, last_txt, str(len(frame)),
+                         f"{age_txt} {state}"])
+        market_txt = "OPEN" if market_open else "CLOSED (weekly close)"
+        head = [f"Feed (market {market_txt}, bar times UTC):"]
+        return "\n".join(head + mono_table(
+            ["timeframe", "last bar", "bars", "freshness"], rows,
+            align=["l", "l", "r", "l"]))
 
     def poll_line(self) -> str:
         """Command-poller health for /status (lane-gs-pollfix).
@@ -19593,11 +19749,20 @@ class MT5Runner:
                 if reader_page is not None:
                     _reader_lines += (
                         f"\nchart: {reader_page.name}")
+            # Signal card (clarity pass, owner 2026-12-11):
+            # verdict first, then the key numbers as an aligned
+            # table — a non-technical person reads the verdict
+            # and the table, not a figure dump.  Numbers identical.
+            from ..execution.clarity import kv_lines
+            _side = "LONG" if sig.direction > 0 else "SHORT"
+            _card = [f"✅ TAKE — {pb.name} {_side}"]
+            _card.extend(kv_lines([
+                ("entry", f"{sig.entry_ref:,.1f}"),
+                ("stop", f"{sig.invalidation:,.1f}"),
+                ("confidence", f"{conf:.0f}"),
+            ]))
             self._send_alert(
-                f"MT5 [{tag}] {pb.name} "
-                f"{'+' if sig.direction > 0 else '-'}1 "
-                f"entry~{sig.entry_ref:.1f} stop~{sig.invalidation:.1f} "
-                f"conf={conf:.0f} — TAKE"
+                "\n".join(_card)
                 + (f"\n\n{reasoning}" if reasoning else "")
                 + _reader_lines,
                 chart_pngs=pngs, html_path=view_path)

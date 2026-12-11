@@ -89,8 +89,10 @@ def test_trigger_candidate_carries_full_assessment_objects(
     assert "Market structure:" in text
     assert "Market structure: not produced" not in text
     assert "Competing scenarios:" in text
+    # The capability markers are one Coverage line now (clarity
+    # pass), not a "Capability markers" section.
     assert "not produced" not in text.split(
-        "Competing scenarios:")[1].split("Capability")[0]
+        "Competing scenarios:")[1].split("Coverage:")[0]
     assert "Selected action:" in text
     assert "Rejected alternative:" in text
     # Decision invariance: terminal fields are the pre-burn-down
@@ -238,8 +240,13 @@ def test_sweep_candidate_observed_objects(tmp_path):
     assert "fvg_midline_signal" in \
         a["independent_evidence_groups"]
     text = rec["assessment_text"]
-    assert "Independent evidence groups" in text
-    assert "take the +1 fvg_midline setup at 2000.00" in text
+    # Evidence is grouped by independent group now (clarity pass):
+    # one "Evidence —" header, groups as headings, + / − marks.
+    assert "Evidence — each group is ONE event" in text
+    # The scenario rides a table now and a long scenario wraps,
+    # so its pieces are checked separately, not as one string.
+    assert "take the +1 fvg_midline setup" in text
+    assert "at 2000.00" in text
 
 
 def test_sweep_candidate_range_live_objects(tmp_path):

@@ -243,6 +243,21 @@ def _kv_lines(block: dict, skip=("status", "note")) -> list[str]:
         if key in skip or value is None:
             continue
         if isinstance(value, dict):
+            # A nested read with its own plain-words note (the
+            # tf_agreement note: agree / conflict / no-direction
+            # — read, flat / missing — no data) renders as the
+            # note, not a k=v dump — the note IS the read, and
+            # it says plainly why a TF counts as absent.  The
+            # majority vote is not in the note, so it rides
+            # beside it (same number as before, only arranged).
+            note = value.get("note")
+            if isinstance(note, str) and note:
+                extra = ""
+                if value.get("majority") is not None:
+                    extra = (" · majority "
+                             f"{_fmt_num(value['majority'])}")
+                lines.append(f"  {key}: {note}{extra}")
+                continue
             inner = ", ".join(
                 f"{k}={_fmt_num(v)}" for k, v in value.items()
                 if v is not None)
@@ -271,13 +286,12 @@ def _context_section(title: str, block, absent_label: str) -> list[str]:
     return [f"{title}:"] + lines
 
 
-def _census_section(record: dict) -> list[str]:
-    """The wired census evidence (live/census_evidence.py) the
-    record carries in its evidence block: the previously
-    unwired detector families, printed as the recorded reads
-    they are — or one explicit not-recorded line when the
-    record carries no snapshot.  Recorded evidence only; the
-    section never claims decision weight for it."""
+def _census_table(record: dict) -> list[str]:
+    """The wired census evidence (live/census_evidence.py) as a
+    table: family | reading.  Recorded evidence only; the table
+    never claims decision weight for it.  A family with no read
+    gets one explicit unavailable row, never a silent gap."""
+    from .clarity import mono_table
     ev = record.get("evidence") or {}
     census = ev.get("census") if isinstance(ev, dict) else None
     if not isinstance(census, dict):
@@ -286,9 +300,7 @@ def _census_section(record: dict) -> list[str]:
     if census.get("status") != "recorded":
         reason = census.get("reason") or "unavailable"
         return [f"Wired census evidence: not recorded — {reason}"]
-    lines = ["Wired census evidence (recorded, no decision "
-             f"weight; frame {census.get('frame')}, bar "
-             f"{census.get('bar_ts')}):"]
+    rows: list[list[str]] = []
     cp = census.get("chart_patterns") or {}
     active = cp.get("active") or []
     if active:
@@ -297,57 +309,58 @@ def _census_section(record: dict) -> list[str]:
             side = ("long" if (p.get("direction") or 0) > 0
                     else "short")
             bits.append(
-                f"{p.get('kind')} ({side}, {p.get('status')}, "
+                f"{p.get('kind')} ({side}, {p.get('status')}), "
                 f"neckline {_fmt_price(p.get('neckline'))}, "
-                f"target {_fmt_price(p.get('target'))})")
-        lines.append("  chart patterns: " + "; ".join(bits))
+                f"target {_fmt_price(p.get('target'))}")
+        rows.append(["chart patterns", "; ".join(bits)])
     else:
-        lines.append("  chart patterns: none active")
+        rows.append(["chart patterns", "none active"])
     if cp.get("event"):
         ev_p = cp["event"]
-        lines.append(f"  chart pattern event this bar: "
-                     f"{ev_p.get('kind')} ({ev_p.get('status')})")
+        rows.append(["chart pattern event",
+                     (f"{ev_p.get('kind')} ({ev_p.get('status')}) "
+                      "this bar")])
     pd_read = census.get("premium_discount") or {}
     if pd_read.get("status") == "recorded":
-        lines.append(
-            f"  premium/discount: {pd_read.get('zone')} — "
-            f"{pd_read.get('detail')} · OTE "
-            f"{_fmt_price(pd_read.get('ote_low'))}–"
-            f"{_fmt_price(pd_read.get('ote_high'))}")
+        rows.append(["premium/discount",
+                     (f"{pd_read.get('zone')} — "
+                      f"{pd_read.get('detail')} · OTE "
+                      f"{_fmt_price(pd_read.get('ote_low'))}–"
+                      f"{_fmt_price(pd_read.get('ote_high'))}")])
     else:
-        lines.append(
-            "  premium/discount: unavailable — "
-            f"{pd_read.get('reason') or 'no read'}")
+        rows.append(["premium/discount",
+                     ("unavailable — "
+                      f"{pd_read.get('reason') or 'no read'}")])
     for key, label in (("breaker_blocks", "breaker blocks"),
                        ("mitigation_blocks", "mitigation blocks")):
         blk = census.get(key) or {}
         freshest = blk.get("freshest") or []
-        bit = f"  {label}: {blk.get('count', 0)}"
+        bit = f"{blk.get('count', 0)}"
         if freshest:
             f0 = freshest[0]
             bit += (f" (freshest: {f0.get('kind')} "
                     f"{_fmt_price(f0.get('bottom'))}–"
                     f"{_fmt_price(f0.get('top'))}, bar "
                     f"{f0.get('bar_ts')})")
-        lines.append(bit)
+        rows.append([label, bit])
     rs = census.get("relative_strength") or {}
     if rs.get("status") == "recorded":
         dol = rs.get("dollar") or {}
-        lines.append(
-            "  relative strength (H1 vs DXY): trend "
-            f"{dol.get('trend')}, percentile "
-            f"{_fmt_num(dol.get('percentile'))}, ratio "
-            f"{_fmt_num(dol.get('ratio'))} · silver: no live "
-            "feed (unavailable)")
+        rows.append(["relative strength",
+                     ("H1 vs DXY: trend "
+                      f"{dol.get('trend')}, percentile "
+                      f"{_fmt_num(dol.get('percentile'))}, ratio "
+                      f"{_fmt_num(dol.get('ratio'))} · silver: no "
+                      "live feed (unavailable)")])
     else:
-        lines.append(
-            "  relative strength: unavailable — "
-            f"{rs.get('reason') or 'no peer read'}")
+        rows.append(["relative strength",
+                     ("unavailable — "
+                      f"{rs.get('reason') or 'no peer read'}")])
     candles = census.get("candles") or {}
     eng = candles.get("engulfing") or {}
-    lines.append(
-        "  engulfing (last two bars): direction "
-        f"{eng.get('direction')}")
+    rows.append(["engulfing",
+                 (f"direction {eng.get('direction')} "
+                  "(last two bars)")])
     tax = candles.get("taxonomy") or []
     if tax:
         bits = ", ".join(
@@ -356,28 +369,75 @@ def _census_section(record: dict) -> list[str]:
             if isinstance(p.get("direction"), int) else
             f"{p.get('name')} ({p.get('bars_ago')} bar(s) ago)"
             for p in tax)
-        lines.append(f"  named candles: {bits}")
+        rows.append(["named candles", bits])
     else:
-        lines.append("  named candles: none in the last "
-                     "10 bars")
-    return lines
+        rows.append(["named candles", "none in the last 10 bars"])
+    head = ["Wired census evidence (recorded, no decision "
+            f"weight; frame {census.get('frame')}, bar "
+            f"{census.get('bar_ts')}):"]
+    return head + mono_table(["family", "reading"], rows)
 
 
-def _evidence_section(title: str, items: list[dict]) -> list[str]:
-    """Itemized evidence for one stance: each item carries its
-    detector and source-bar timestamp; items sharing a
-    correlation group are tagged with it (one event, not
-    stacked confirmations)."""
+#: Capability-marker names in plain words for the coverage line.
+_MARKER_LABELS = {
+    "named_candlestick_taxonomy": "named candles",
+    "premium_discount": "premium/discount",
+    "legacy_smc_block": "blocks",
+    "chart_patterns": "chart patterns",
+    "relative_strength": "relative strength",
+    "engulfing": "engulfing",
+    "data_freshness": "data freshness",
+}
+
+
+def _coverage_line(markers: dict) -> str:
+    """One compact coverage line for the capability markers.
+
+    The markers restate the census facts above (one sentence
+    each); the line keeps every fact — yes / partial / no per
+    capability — without the second wall of text."""
+    bits = []
+    for name, text in markers.items():
+        label = _MARKER_LABELS.get(name, str(name))
+        low = str(text or "").lower()
+        if "partial" in low:
+            status = "partial"
+        elif ("unavailable" in low or "not_recorded" in low
+                or "not recorded" in low):
+            status = "no"
+        else:
+            status = "yes"
+        bits.append(f"{label} {status}")
+    return " · ".join(bits)
+
+
+def _grouped_evidence_section(items: list[dict],
+                              groups) -> list[str]:
+    """Evidence grouped by independent group: one heading per
+    group, items marked + (for the trade) or − (against it).
+    Items with no group go under "ungrouped".  The detector and
+    source bar ride each item (provenance, never dropped)."""
     if not items:
-        return [f"{title}:", "  ➖ none recorded"]
-    lines = [f"{title}:"]
+        return ["Evidence:", "  ➖ none recorded"]
+    by_group: dict = {}
     for it in items:
-        group = it.get("evidence_group")
-        tag = f"[{group}] " if group else ""
-        det = it.get("detector") or "detector not recorded"
-        ts = it.get("source_bar_ts") or "bar ts not recorded"
-        lines.append(f"  • {tag}{it.get('item')} "
-                     f"({det}, bar {ts})")
+        by_group.setdefault(it.get("evidence_group"), []).append(it)
+    order = [str(g) for g in (groups or [])]
+    keys = [g for g in order if g in by_group]
+    keys += [g for g in by_group if g not in keys and g is not None]
+    if None in by_group:
+        keys.append(None)
+    lines = [("Evidence — each group is ONE event (its items do "
+              "not stack as separate confirmations). + counts for "
+              "the trade, − counts against it:")]
+    for key in keys:
+        lines.append(f"  {key or 'ungrouped'}:")
+        for it in by_group[key]:
+            mark = "+" if it.get("stance") == "supporting" else "−"
+            det = it.get("detector") or "detector not recorded"
+            ts = it.get("source_bar_ts") or "bar ts not recorded"
+            lines.append(f"    {mark} {it.get('item')} "
+                         f"({det}, bar {ts})")
     return lines
 
 
@@ -463,6 +523,11 @@ def render_assessment(record: dict, *,
         return "\n".join(lines)
 
     # --- verdict + plain-language reason ----------------------
+    # Verdict first, as a table: what happened, the geometry,
+    # and what the order did — a non-technical reader gets the
+    # whole decision from the first lines (clarity pass, owner
+    # 2026-12-11: raw figure dumps do not read like a table).
+    from .clarity import explain_code, kv_lines, plain_reason
     verdict = str(assessment.get("verdict") or "no-setup")
     if shadow and verdict == "signal":
         # Belt and braces: a judgment record's derived verdict
@@ -476,57 +541,72 @@ def render_assessment(record: dict, *,
         or rec.get("reason_text") or dec.get("reason") \
         or rec.get("reason") or "no reason recorded"
     lines.append(f"Reason: {reason_text}")
-    if rec.get("reason_code") or dec.get("reason_code"):
-        lines.append(
-            f"Reason code: "
-            f"{dec.get('reason_code') or rec.get('reason_code')}")
+    reason_code = dec.get("reason_code") or rec.get("reason_code")
+    if reason_code:
+        lines.append(f"Reason code: {explain_code(reason_code)}")
 
-    # --- candidate geometry ------------------------------------
+    # --- candidate geometry: a table, not a sentence -----------
     if isinstance(cand, dict) and cand.get("direction") is not None:
         side = "LONG" if int(cand["direction"]) > 0 else "SHORT"
-        parts = [f"Candidate: {side}"]
+        pairs = [("side", side)]
         if cand.get("entry") is not None:
-            parts.append(f"entry {_fmt_price(cand['entry'])}")
+            pairs.append(("entry", _fmt_price(cand["entry"])))
         if cand.get("stop") is not None:
-            parts.append(
-                f"invalidation (stop) {_fmt_price(cand['stop'])}")
+            pairs.append(("stop (invalidation)",
+                          _fmt_price(cand["stop"])))
         targets = cand.get("targets") or []
         if targets:
-            parts.append("targets " + ", ".join(
-                _fmt_price(t) for t in targets))
-        lines.append(" · ".join(parts))
-        score_bits = []
+            pairs.append(("target", _fmt_price(targets[0])))
+            for i, t in enumerate(targets[1:], start=2):
+                pairs.append((f"target {i}", _fmt_price(t)))
         if cand.get("asymmetry_score") is not None:
-            score_bits.append(
-                f"asymmetry score "
-                f"{_fmt_num(cand['asymmetry_score'])}")
+            pairs.append(("asymmetry score",
+                          _fmt_num(cand["asymmetry_score"])))
         if cand.get("sleeve_base_score") is not None:
-            score_bits.append(
-                f"sleeve base "
-                f"{_fmt_num(cand['sleeve_base_score'])} "
-                f"(ranking placeholder, never a floor)")
-        if not score_bits and cand.get("score") is not None:
-            score_bits.append(f"score {_fmt_num(cand['score'])}")
-        if score_bits:
-            lines.append("Scores: " + " · ".join(score_bits))
+            # The sleeve base is a ranking placeholder, never a
+            # floor — the qualifier rides the value (it wraps
+            # onto a continuation line in the table).
+            pairs.append(("sleeve base",
+                          _fmt_num(cand["sleeve_base_score"])
+                          + " (ranking placeholder, never a floor)"))
+        elif cand.get("score") is not None:
+            pairs.append(("score", _fmt_num(cand["score"])))
+        lines.extend(kv_lines(pairs))
 
-    # --- the two verdict layers --------------------------------
+    # --- the two verdict layers, in plain words ----------------
     av = dec.get("analytical_verdict") or {}
     ex = dec.get("execution") or {}
     if av or ex:
         layer = []
         if av:
             layer.append(
-                f"analytical verdict: {av.get('verdict', '?')}"
+                f"strategy: {av.get('verdict', '?')}"
                 + (f" ({av['reason_code']})"
                    if av.get("reason_code") else ""))
         if ex:
-            layer.append(
-                f"execution: "
-                f"{'eligible' if ex.get('eligible') else 'refused'}"
-                f" — {ex.get('outcome', 'not_attempted')}"
-                + (f" ({ex['reason_code']})"
-                   if ex.get("reason_code") else ""))
+            outcome = str(ex.get("outcome") or "not_attempted")
+            code = ex.get("reason_code")
+            # Order-path results that mean an order exists at the
+            # broker — re-derived locally from
+            # funnel.ORDERED_RESULTS (assessment_render stays
+            # self-contained; see audit_validation.py).
+            _placed = ("filled", "placed_pending", "layer_filled",
+                       "layer_pending")
+            _refused = ("refused_in_order_path", "rejected")
+            if ex.get("eligible") and outcome in _placed:
+                layer.append(f"order: placed ({outcome})")
+            elif outcome == "not_attempted":
+                layer.append("order: not attempted")
+            elif code:
+                layer.append(
+                    f"order: refused — {plain_reason(code)} "
+                    f"({code})")
+            elif outcome in _refused:
+                layer.append(f"order: refused ({outcome})")
+            else:
+                # An outcome this renderer does not classify is
+                # printed verbatim, never claimed as a refusal.
+                layer.append(f"order: {outcome}")
         lines.append(" · ".join(layer))
     elif dec:
         lines.append(
@@ -557,58 +637,62 @@ def render_assessment(record: dict, *,
     # --- observed levels the record carries (QM geometry) -------
     observed = ev.get("observed") if isinstance(ev, dict) else None
     if isinstance(observed, dict):
-        level_bits = []
+        pairs = []
         for key, label in (("qm_level", "QM level"),
                            ("head", "head"),
                            ("neckline", "neckline")):
             if observed.get(key) is not None:
-                level_bits.append(
-                    f"{label} {_fmt_price(observed[key])}")
-        if level_bits:
-            lines.append("Levels: " + " · ".join(level_bits))
+                pairs.append((label, _fmt_price(observed[key])))
+        if pairs:
+            lines.append("Levels:")
+            lines.extend(kv_lines(pairs))
 
-    # --- evidence: supporting vs contradictory, grouped ---------
+    # --- evidence: grouped by independent group -----------------
+    # Each group is ONE event — its items do not stack as
+    # separate confirmations.  + counts for the trade, − counts
+    # against it (clarity pass).
     lines.append("")
     items = assessment.get("evidence_items") or []
-    supporting = [i for i in items
-                  if i.get("stance") == "supporting"]
-    contradictory = [i for i in items
-                     if i.get("stance") == "contradictory"]
     if not items:
         # Fall back to the flat lists (older record shapes):
         # still the record's own evidence, detector/ts marked
         # as not recorded rather than invented.
+        _sup: list[dict] = []
+        _con: list[dict] = []
         for text in assessment.get("supporting_evidence") or []:
-            supporting.append({"item": text, "stance": "supporting",
-                               "detector": None,
-                               "source_bar_ts": None,
-                               "evidence_group": None})
+            _sup.append({"item": text, "stance": "supporting",
+                         "detector": None, "source_bar_ts": None,
+                         "evidence_group": None})
         for text in assessment.get("contradictory_evidence") or []:
-            contradictory.append(
-                {"item": text, "stance": "contradictory",
-                 "detector": None, "source_bar_ts": None,
-                 "evidence_group": None})
-    groups = assessment.get("independent_evidence_groups")
-    if groups:
-        lines.append("Independent evidence groups (correlated "
-                     "items inside one group are ONE event, not "
-                     "stacked confirmations): "
-                     + ", ".join(str(g) for g in groups))
-    lines += _evidence_section("Supporting evidence", supporting)
-    lines += _evidence_section("Contradictory evidence",
-                               contradictory)
+            _con.append({"item": text, "stance": "contradictory",
+                         "detector": None, "source_bar_ts": None,
+                         "evidence_group": None})
+        items = _sup + _con
+    lines += _grouped_evidence_section(
+        items, assessment.get("independent_evidence_groups"))
 
-    # --- competing scenarios -------------------------------------
+    # --- competing scenarios: a table, not a list ---------------
+    # Scenario | status, with the rejection reason on its own
+    # line underneath (clarity pass).
+    from .clarity import mono_table
     lines.append("")
     scenarios = assessment.get("competing_scenarios")
     if isinstance(scenarios, list) and scenarios:
         lines.append("Competing scenarios:")
+        rows: list[list[str]] = []
+        reasons: list[str] = []
         for s in scenarios:
             if isinstance(s, dict):
-                lines.append(f"  • {s.get('scenario', '?')} — "
-                             f"{s.get('status', '?')}")
+                scen = str(s.get("scenario") or "?")
+                status = str(s.get("status") or "?")
+                head, _, tail = status.partition(" — ")
+                rows.append([scen, head.strip() or "?"])
+                if tail.strip():
+                    reasons.append(f"  ↳ {scen}: {tail.strip()}")
             else:
-                lines.append(f"  • {s}")
+                rows.append([str(s), "?"])
+        lines.extend(mono_table(["scenario", "status"], rows))
+        lines.extend(reasons)
     elif isinstance(scenarios, dict):
         note = scenarios.get("note") or \
             "this route produces no competing scenarios"
@@ -623,20 +707,22 @@ def render_assessment(record: dict, *,
     for alt in dec.get("rejected_alternatives") or []:
         lines.append(f"Rejected alternative: {alt}")
     if dec.get("floor_authority"):
-        lines.append(f"Floor authority: {dec['floor_authority']}")
+        lines.append(
+            "Floors used (which score floor decided this): "
+            f"{dec['floor_authority']}")
 
-    # --- wired census evidence (census-wiring pass) -------------
+    # --- wired census evidence: a table --------------------------
     lines.append("")
-    lines += _census_section(rec)
+    lines += _census_table(rec)
 
-    # --- capability markers: explicit, never omitted --------------
+    # --- capability markers, merged into one coverage line -------
+    # The markers restate the census facts above (one sentence
+    # each); a compact coverage line keeps every fact without
+    # the second wall of text.
     lines.append("")
     markers = assessment.get("capability_markers") or {}
     if markers:
-        lines.append("Capability markers (census facts):")
-        for name, text in markers.items():
-            lines.append(f"  • {name}: {text}")
+        lines.append("Coverage: " + _coverage_line(markers))
     else:
-        lines.append("Capability markers: none recorded on this "
-                     "record")
+        lines.append("Coverage: none recorded on this record")
     return "\n".join(lines)

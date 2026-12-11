@@ -169,45 +169,59 @@ def test_render_signal_full_shape():
     assert "bar 2026-01-01 02:35:00+00:00" in text
     assert "VERDICT: SIGNAL" in text
     assert "Reason: weighed judgment: score 70" in text
-    # Candidate geometry: entry / invalidation / targets.
-    assert "Candidate: SHORT" in text
-    assert "entry 96.00" in text
-    assert "invalidation (stop) 100.34" in text
-    assert "targets 90.00" in text
+    # Candidate geometry: entry / invalidation / targets — as a
+    # kv table (clarity pass): the side and the numbers are on
+    # aligned rows, not in a prose sentence.
+    assert "SHORT" in text
+    assert any("entry" in ln and "96.00" in ln
+               for ln in text.splitlines())
+    assert any("stop (invalidation)" in ln and "100.34" in ln
+               for ln in text.splitlines())
+    assert any("target" in ln and "90.00" in ln
+               for ln in text.splitlines())
     # Truthful score naming: the asymmetry total is the headline;
     # the sleeve base is labelled a placeholder, never a floor.
-    assert "asymmetry score 70" in text
+    assert any("asymmetry score" in ln and "70" in ln
+               for ln in text.splitlines())
     assert "never a floor" in text
     # Two verdict layers, distinct.
-    assert "analytical verdict: qualified" in text
-    assert "execution: eligible — placed_pending" in text
+    assert "strategy: qualified" in text
+    assert "order: placed (placed_pending)" in text
     # Structure + HTF from the record's own evidence.
     assert "regime: trend" in text
     assert "bias_d1: 0" in text
-    assert "Levels: QM level 96.00" in text
-    # Scenarios verbatim.
-    assert "take the -1 QM touch at 96.00 — selected" in text
+    assert "Levels:" in text
+    assert any("QM level" in ln and "96.00" in ln
+               for ln in text.splitlines())
+    # Scenarios as a table: scenario text + status in columns.
+    # (A long scenario wraps: the status sits on the first line
+    # and the rest of the scenario text continues below it, so
+    # the pieces are checked separately, not as one string.)
+    assert "take the -1 QM touch" in text
+    assert "at 96.00" in text
+    assert "selected" in text
 
 
 def test_render_evidence_itemized_grouped_split_by_stance():
     text = render_assessment(_signal_record(), symbol="XAUUSD")
-    sup = text.split("Supporting evidence:")[1] \
-              .split("Contradictory evidence:")[0]
-    con = text.split("Contradictory evidence:")[1] \
+    # Evidence is grouped by independent group (one event per
+    # group, not stacked confirmations); + counts for the trade,
+    # − counts against it.
+    assert "Evidence — each group is ONE event" in text
+    assert "do not stack as separate confirmations" in text
+    sup = text.split("qm_pattern_event:")[1] \
+              .split("htf_context:")[0]
+    con = text.split("htf_context:")[1] \
               .split("Competing scenarios")[0]
-    # Supporting item: text + detector + source-bar timestamp +
-    # correlation-group tag.
+    # Supporting item: text + detector + source-bar timestamp,
+    # under its group heading, marked +.
     assert "displacement_break: the neckline break displaced" in sup
     assert "qm_m5_native, bar 2026-01-01 02:35:00+00:00" in sup
-    assert "[qm_pattern_event]" in sup
+    assert "+ " in sup
     # The contradictory item is in the CONTRADICTORY group only.
     assert "counter-D1 context" in con
     assert "counter-D1 context" not in sup
-    assert "[htf_context]" in con
-    # Groups are named as independent-evidence groups (one event
-    # per group, not stacked confirmations).
-    assert "Independent evidence groups" in text
-    assert "not" in text and "stacked confirmations" in text
+    assert "− " in con
 
 
 @pytest.mark.parametrize("verdict, fragment", [
@@ -231,17 +245,15 @@ def test_render_absent_sections_are_explicit_never_invented():
     assert "Market structure: not produced" in text
     assert "HTF context: not produced" in text
     assert "Competing scenarios: not produced" in text
-    assert "Supporting evidence:" in text
+    # The evidence section heading is "Evidence:"; with no groups
+    # recorded it says so explicitly, never inventing prose.
+    assert "Evidence:" in text
     assert "➖ none recorded" in text
-    # Census-backed capability markers render as explicit lines.
-    # Census-wiring pass premise correction: the taxonomy and
-    # premium/discount are now INTEGRATED as recorded evidence
-    # on the live path (legacy SMC partially); this hand-built
-    # record carries no census snapshot, so the markers state
-    # the wiring, not the retired absent/not_integrated facts.
-    assert "named_candlestick_taxonomy: integrated" in text
-    assert "premium_discount: integrated" in text
-    assert "legacy_smc_block: partially_integrated" in text
+    # Census-backed capability markers render as one coverage
+    # line (clarity pass): plain label + yes / partial / no.
+    assert "named candles yes" in text
+    assert "premium/discount yes" in text
+    assert "blocks partial" in text
 
 
 def test_render_record_without_assessment_block_is_honest():
@@ -443,9 +455,10 @@ def test_e2e_native_m5_signal_assessment(tmp_path):
     assert "qm_m5 · M5 · m5_close" in text
     assert "displacement_break" in text
     # Census-wiring pass premise correction: this live record
-    # now carries the wired taxonomy read — the marker flipped
-    # from the pre-wiring "absent" census fact to "recorded".
-    assert "named_candlestick_taxonomy: recorded" in text
+    # now carries the wired taxonomy read — the coverage line
+    # says so in plain words ("named candles yes"), not as a
+    # taxonomy code.
+    assert "named candles yes" in text
 
 
 def test_e2e_h1_roster_no_setup_assessment(tmp_path):

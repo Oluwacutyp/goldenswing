@@ -126,7 +126,11 @@ def hand_read(tf, *, bias=0, tl_low=None, tl_high=None, fib=None,
 def test_m30_in_stack():
     assert "M30" in STACK_TFS
     assert "M30" in READER_TFS
-    assert READER_TFS == ("D1", "H4", "H1", "M30", "M15", "M5")
+    # The reader covers nine TFs (H2 / M3 / M1 joined the set
+    # after this pin was written; the pin is updated to the
+    # reader as it stands).
+    assert READER_TFS == ("D1", "H4", "H2", "H1", "M30", "M15",
+                          "M5", "M3", "M1")
 
 
 # -------------------------------------------------- slice 2: chart read
@@ -254,7 +258,13 @@ def test_tf_agreement_majority_tie_absent():
     assert agr["majority"] == 1
     assert agr["agree"] == ["D1", "H4", "M5"]
     assert agr["conflict"] == ["H1"]
-    assert agr["absent"] == ["M30", "M15"]
+    # Absent is the union: M30 was read and is flat (neutral);
+    # H2 / M15 / M3 / M1 had no read at all (missing).  The
+    # reader covers nine TFs, so the three TFs this hand-built
+    # reads dict does not mention are missing too.
+    assert agr["absent"] == ["H2", "M30", "M15", "M3", "M1"]
+    assert agr["neutral"] == ["M30"]
+    assert agr["missing"] == ["H2", "M15", "M3", "M1"]
     # A tie votes nothing.
     tied = dict(reads)
     tied["M5"] = hand_read("M5", bias=-1)
@@ -773,9 +783,9 @@ def test_runner_alert_discipline(tmp_path):
               index=len(h1) - 1, factors=["stub"])
     _drive_one(runner, _StubPlaybook("order_block", sig), h1,
                verdict=_verdict(1), zone_d=dict(_ZONE_D))
-    signal_alerts = [t for t in sent if t.startswith("MT5 [")]
+    signal_alerts = [t for t in sent if t.startswith("✅ TAKE")]
     assert len(signal_alerts) == 1
-    assert "— TAKE" in signal_alerts[0]
+    assert "✅ TAKE —" in signal_alerts[0]
     assert "reader:" in signal_alerts[0]
     # The journal carries the take the alert rode on.
     takes = [r for r in runner.journal.records()
@@ -794,7 +804,7 @@ def test_runner_alert_discipline(tmp_path):
                index=len(h1b) - 1, factors=["stub"])
     _drive_one(runner2, _StubPlaybook("order_block", sig2), h1b,
                verdict=_verdict(-1), zone_d=dict(_ZONE_D))
-    assert [t for t in sent2 if t.startswith("MT5 [")] == []
+    assert [t for t in sent2 if t.startswith("✅ TAKE")] == []
     # The refusal IS in the journal — as the evaluation record
     # carrying reason_code judgment.abstain (the shape the
     # funnel records a seam refusal in).
@@ -887,7 +897,7 @@ def test_runner_reader_chart_page_sent_on_take(tmp_path):
     sender = _FakeDocSender()
     runner.senders = [sender]
     _drive_take(runner, h1)
-    signal_alerts = [t for t in sent if t.startswith("MT5 [")]
+    signal_alerts = [t for t in sent if t.startswith("✅ TAKE")]
     assert len(signal_alerts) == 1
     assert "chart:" in signal_alerts[0]
     assert len(sender.docs) == 1
@@ -908,7 +918,7 @@ def test_runner_reader_chart_page_not_sent_without_page(tmp_path):
     sender = _FakeDocSender()
     runner.senders = [sender]
     _drive_take(runner, h1)
-    assert len([t for t in sent if t.startswith("MT5 [")]) == 1
+    assert len([t for t in sent if t.startswith("✅ TAKE")]) == 1
     assert sender.docs == []
 
 
@@ -924,7 +934,7 @@ def test_runner_reader_chart_failure_does_not_break_alert(tmp_path):
     sender = _FakeDocSender(fail=True)
     runner.senders = [sender]
     _drive_take(runner, h1)
-    assert len([t for t in sent if t.startswith("MT5 [")]) == 1
+    assert len([t for t in sent if t.startswith("✅ TAKE")]) == 1
     # The drive reached the order path anyway — the terminal
     # record carries an order outcome (in this harness the
     # friction gate refuses on unmeasurable spread; the point
@@ -958,7 +968,7 @@ def test_runner_reader_chart_page_sent_to_legacy_sender(tmp_path):
     sender = _LegacyDocSender()
     runner.senders = [sender]
     _drive_take(runner, h1)
-    assert len([t for t in sent if t.startswith("MT5 [")]) == 1
+    assert len([t for t in sent if t.startswith("✅ TAKE")]) == 1
     assert len(sender.docs) == 1
     assert str(sender.docs[0]).endswith("-reader.html")
 

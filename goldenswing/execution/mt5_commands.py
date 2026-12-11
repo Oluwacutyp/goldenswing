@@ -552,6 +552,37 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
     else:
         lines = [fmt_section("📊", "MT5 ENGINE STATUS")
                  + f" — {_glyph} {_word}", ""]
+    # Verdict line on top (clarity pass, owner 2026-12-11): the
+    # hub says plainly what happened this run before any
+    # section.  Guarded — old runners lack funnel_totals.
+    if not details and ctrl is not None:
+        _ftot = getattr(ctrl, "funnel_totals", None)
+        if callable(_ftot):
+            try:
+                _t = _ftot() or {}
+            except Exception:  # noqa: BLE001 — guarded surface
+                _t = {}
+            if _t:
+                _c = int(_t.get("candidates") or 0)
+                _o = int(_t.get("ordered") or 0)
+                _r = int(_t.get("refused") or 0)
+                _i = int(_t.get("ineligible") or 0)
+                _u = int(_t.get("unresolved") or 0)
+                if _o > 0:
+                    lines.append(
+                        f"Verdict: {_o} trade(s) placed — "
+                        f"{_c} candidates, {_r} refused, "
+                        f"{_i} ineligible, {_u} unresolved")
+                elif _c > 0:
+                    lines.append(
+                        f"Verdict: nothing traded — {_c} "
+                        f"candidates, 0 ordered, {_r} refused, "
+                        f"{_i} ineligible, {_u} unresolved")
+                else:
+                    lines.append(
+                        "Verdict: nothing traded — no candidates "
+                        "this run")
+                lines.append("")
     if not details:
         # Feed — reconciled with the Health section below from ONE
         # source (Runtime Truth item 1): the runner's feed_truth()
@@ -566,19 +597,22 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             tick_state=_truth.get("tick_state"),
             tick_age_s=_truth.get("tick_age_s")))
         if ctrl is not None:
-            # Per-TF last closed bars (guarded — old runners lack it).
-            # The old /status showed only the H1 last bar, which read
-            # as "feed is H1-only": the stack carries all six TFs.
-            stack_line = getattr(ctrl, "stack_line", None)
-            if callable(stack_line):
-                lines.append(stack_line())
-            # Per-TF freshness (guarded — old runners lack it): age of
-            # each TF's last closed bar vs the engine clock, judged
-            # against the XAUUSD calendar. "Feed OK" (terminal
-            # connected) must never again stand in for fresh data.
-            freshness_line = getattr(ctrl, "freshness_line", None)
-            if callable(freshness_line):
-                lines.append(freshness_line())
+            # Per-TF feed as a table (clarity pass, owner
+            # 2026-12-11): timeframe | last bar | bars |
+            # freshness — the same numbers as the old per-TF
+            # lines, in a form that scans.  Guarded — old
+            # runners lack feed_table; they fall back to the
+            # old stack/freshness lines.
+            feed_table = getattr(ctrl, "feed_table", None)
+            if callable(feed_table):
+                lines.append(feed_table())
+            else:
+                stack_line = getattr(ctrl, "stack_line", None)
+                if callable(stack_line):
+                    lines.append(stack_line())
+                freshness_line = getattr(ctrl, "freshness_line", None)
+                if callable(freshness_line):
+                    lines.append(freshness_line())
         lines.append("")
         # Engine state — the state word carries weight.
         lines.append(fmt_section("⚙️", "Engine"))
@@ -629,16 +663,20 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
                 lines.append(scan_note)
             lines.append("today (UTC): unknown — trade journal unreadable")
         else:
+            from .clarity import kv_lines
             day_r = sum(t["r_net"] for t in todays)
             day_pnl = sum(t["pnl_money"] for t in todays)
-            lines.append(f"today (UTC): **{len(todays)}** closed, "
-                         f"**{fmt_r(day_r)}** (**{fmt_pnl(day_pnl)}**)")
+            pairs = [("closed trades", str(len(todays))),
+                     ("day result",
+                      f"{fmt_r(day_r)} ({fmt_pnl(day_pnl)})")]
             if opens:
                 last_open = max(opens, key=lambda r: r.get("ts") or "")
-                lines.append(f"last signal: {last_open.get('playbook', '?')} "
-                             f"{last_open.get('ts', '?')}")
+                pairs.append(("last signal",
+                              (f"{last_open.get('playbook', '?')} "
+                               f"{last_open.get('ts', '?')}")))
             else:
-                lines.append("last signal: none journaled yet")
+                pairs.append(("last signal", "none journaled yet"))
+            lines.extend(kv_lines(pairs))
         lines.append("")
         # Live setup: armed / not-armed + why.  Guarded — old runners
         # lack it.  This is the answer to "why no trades" when no
@@ -857,20 +895,63 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             f"`pending_expiry=`{fmt_code(cfg.get('pending_expiry_bars'))} bars")
         lines.append("")
     # Why no trades: blocked-leg stats + per-playbook signal counts.
+    # Clarity pass (owner 2026-12-11): verdict first in plain
+    # words, then a small table of blocked legs, then the last
+    # blocked setup with its reason explained — a bare
+    # "other: 1" and a 200-char jargon string do not say why.
     if ctrl is not None:
         stats = ctrl.blocked_stats()
         lines.append(fmt_section("🚫", "why no trades — blocked legs:"))
-        legs = stats.get("legs") or {}
-        if not legs and not stats.get("manipulation_blocked"):
+        legs = dict(stats.get("legs") or {})
+        if stats.get("manipulation_blocked"):
+            legs["manipulation_filter"] = \
+                legs.get("manipulation_filter", 0) \
+                + stats["manipulation_blocked"]
+        total = stats.get("total") or 0
+        if not legs:
             lines.append(f"  {fmt_none()} (nothing blocked yet — "
                          f"see Live Setup above for why no trigger "
                          f"has fired)")
-        for leg, count in sorted(legs.items(), key=lambda kv: -kv[1]):
-            lines.append(f"  ⛔ `{leg}`: {count}")
-        if stats.get("manipulation_blocked"):
-            lines.append(f"  ⛔ `manipulation_filter`: "
-                         f"{stats['manipulation_blocked']}")
-        lines.append(f"  last blocked: {stats.get('last') or '(none)'}")
+        else:
+            from .clarity import leg_plain, mono_table
+            top = sorted(legs.items(), key=lambda kv: -kv[1])
+            top_leg = top[0][0]
+            lines.append(
+                f"Verdict: {total} setup(s) blocked — no trade "
+                f"was placed, most by {leg_plain(top_leg)}.")
+            lines.append("")
+            lines.extend(mono_table(
+                ["blocked by", "count"],
+                [[leg_plain(leg), str(n)] for leg, n in top],
+                align=["l", "r"]))
+            detail = stats.get("last_detail") or {}
+            last_reason = detail.get("reason") \
+                or stats.get("last") or ""
+            last_pb = detail.get("playbook")
+            last_leg = detail.get("leg")
+            if last_reason:
+                lines.append("")
+                lines.append(
+                    "Last blocked"
+                    + (f" — {last_pb}" if last_pb else "") + ":")
+                if last_leg == "judgment_core":
+                    lines.append(
+                        "  the judgment core refused to decide — "
+                        "it abstained. Its word is final at the "
+                        "order point: under active authority the "
+                        "core's verdict governs, so this attempt "
+                        "is dead and no order was placed. The "
+                        "setup can re-arm on a later bar, but "
+                        "this attempt will not trade.")
+                else:
+                    lines.append(
+                        f"  blocked by {leg_plain(last_leg)}.")
+                lines.append(f"  reason: {last_reason}")
+                lines.append(
+                    "  (no direction = the timeframe was read and "
+                    "is flat — its bars are there, they just point "
+                    "nowhere. missing = no data at all for that "
+                    "timeframe.)")
         # Runtime Truth item 2: when the order path blocked
         # nothing but the funnel shows candidates ending earlier,
         # SAY SO here — the EC2 status showed "31/31 + 10/10

@@ -237,7 +237,9 @@ def test_status_format_bold_state_and_numbers(tmp_path, monkeypatch):
     html = hub["text"]
     assert "<b>📊 MT5 ENGINE STATUS" in html  # header bold
     assert "<b>RUNNING</b>" in html           # state word bold
-    assert "<b>0</b> closed" in html          # key number bold
+    # Today is a kv table now (clarity pass): the key numbers ride
+    # aligned monospace rows, not bold prose.
+    assert "<code>closed trades  0</code>" in html
     assert "<b>none</b>" in html              # setup verdict bold
     # The Feed section rides in the hub message itself now — no tap
     # needed to see it formatted.
