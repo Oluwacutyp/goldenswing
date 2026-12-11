@@ -189,6 +189,72 @@ def test_reader_aggregates_match():
     _assert_same(py, go)
 
 
+def test_reversal_and_htf_match():
+    """The judgment-veto fix (owner case 2026-12-11): a TF
+    agreement with the HTFs all absent does not vote, and for
+    a reversal candidate context reads against it are
+    evidence, never votes. Both rungs must agree on all four
+    shapes — the Go rung reads `reversal` from the candidate
+    JSON, the Python rung from the candidate dict."""
+    up = core._frame([3900.0] * 17 + [3901.0, 3903.0, 3905.0])
+    down = core._frame([3900.0] * 17 + [3899.0, 3897.0, 3895.0])
+    tf_absent = {"agree": [], "conflict": ["M30", "M15", "M5"],
+                 "absent": ["D1", "H4", "H1"], "majority": -1,
+                 "note": "0 TFs agree (none), 3 conflict "
+                         "(M30,M15,M5), 3 absent (D1,H4,H1)"}
+    tf_htf = {"agree": [],
+              "conflict": ["D1", "H4", "M30", "M15", "M5"],
+              "absent": ["H1"], "majority": -1,
+              "note": "0 TFs agree (none), 5 conflict "
+                      "(D1,H4,M30,M15,M5), 1 absent (H1)"}
+    # 1. Reversal with a rejection that answered + HTFs
+    # absent: the agreement does not vote — take.
+    cand = core._candidate(reversal=True)
+    reader = {"chart_reads": {}, "tf_agreement": tf_absent,
+              "confluence": {}}
+    py, go = _judge_both(candidate=cand, frames={"H1": up},
+                         entry_tf="H1", reader=reader)
+    assert py["decision"] == "take"
+    _assert_same(py, go)
+    # 2. Reversal with a rejection + HTFs present and
+    # against: the agreement votes but is evidence, never a
+    # vote, for a reversal — take.
+    reader = {"chart_reads": {}, "tf_agreement": tf_htf,
+              "confluence": {}}
+    py, go = _judge_both(candidate=cand, frames={"H1": up},
+                         entry_tf="H1", reader=reader)
+    assert py["decision"] == "take"
+    _assert_same(py, go)
+    # 3. Reversal with ONLY the HTF-absent agreement (the
+    # live case's shape — D1/H4 biases absent too, so no
+    # htf_bias read joins): no measured direction, and the
+    # reason names the missing HTF read.
+    reader = {"chart_reads": {}, "tf_agreement": tf_absent,
+              "confluence": {}}
+    ev = core._evidence(
+        observed={"entry": 3900.0, "stop": 3890.0,
+                  "stop_dist": 10.0, "bias_d1": None,
+                  "bias_h4": None, "session_bucket": "overlap"})
+    py, go = _judge_both(candidate=cand, evidence=ev,
+                         frames=None, entry_tf="H1",
+                         reader=reader)
+    assert py["decision"] == "abstain"
+    assert py["reason_category"] == 6
+    assert "TF agreement did not vote" in py["reason"]
+    assert "structure reads SHORT" not in py["reason"]
+    _assert_same(py, go)
+    # 4. Continuation with the leg + HTF agreement SHORT:
+    # the genuine against-structure veto is preserved.
+    cand = core._candidate(reversal=False)
+    reader = {"chart_reads": {}, "tf_agreement": tf_htf,
+              "confluence": {}}
+    py, go = _judge_both(candidate=cand, frames={"H1": down},
+                         entry_tf="H1", reader=reader)
+    assert py["decision"] == "abstain"
+    assert py["reason_category"] == 5
+    _assert_same(py, go)
+
+
 def test_fuzz_matches():
     """Seeded random cases across the whole verdict surface —
     both rungs must agree on every one."""

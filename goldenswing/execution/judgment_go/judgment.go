@@ -778,10 +778,15 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	if len(conf) == 0 && mc != nil {
 		conf = getMap(mc, "confluence")
 	}
-	if maj, err := pyInt(get(tfAg, "majority")); err == nil && (maj == 1 || maj == -1) {
+	if maj, err := pyInt(get(tfAg, "majority")); err == nil && (maj == 1 || maj == -1) && tfAgreementVotes(tfAg) {
 		note := strOr(get(tfAg, "note"), "TF majority agrees")
 		reads = append(reads, read{"tf_agreement", maj, note})
 	}
+	// A majority with the HTFs all absent does not vote (see
+	// tfAgreementVotes): the agreement still rides the
+	// structure for the journal, but no read joins `reads` —
+	// the verdict cannot claim a structure direction from
+	// lower TFs alone.
 	if cd, err := pyInt(get(conf, "direction")); err == nil && (cd == 1 || cd == -1) {
 		note := strOr(get(conf, "note"), "confluence votes")
 		reads = append(reads, read{"confluence", cd, note})
@@ -805,6 +810,36 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	}
 	st.reads = reads
 	return st, nil
+}
+
+func tfAgreementVotes(tfAg map[string]any) bool {
+	// Whether the TF agreement votes: at least one of the
+	// structure timeframes (D1/H4/H1) measured a bias. A
+	// majority computed from the lower TFs alone, with the
+	// HTFs all absent, is not a structure read — it does not
+	// vote, and the verdict says so instead of claiming a
+	// structure direction.
+	voted := map[string]bool{}
+	for _, key := range []string{"agree", "conflict"} {
+		switch list := tfAg[key].(type) {
+		case []any:
+			for _, v := range list {
+				if s, ok := v.(string); ok {
+					voted[s] = true
+				}
+			}
+		case []string:
+			for _, s := range list {
+				voted[s] = true
+			}
+		}
+	}
+	for _, tf := range []string{"D1", "H4", "H1"} {
+		if voted[tf] {
+			return true
+		}
+	}
+	return false
 }
 
 func biasOf(v any) *int {
@@ -1352,6 +1387,12 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	if err != nil {
 		return nil, err
 	}
+	// A reversal candidate (PlaybookSpec.reversal, carried on
+	// the candidate by the runner): the trade is entered
+	// BECAUSE price turned at the zone/level, so disagreement
+	// with recent structure is the premise, not evidence
+	// against it.
+	reversal, _ := get(candidate, "reversal").(bool)
 	// The entry and stop come from the CANDIDATE, exactly
 	// like the Python verdict_from_structure — the
 	// structure's own entry_level/stop_level are a record
@@ -1430,9 +1471,34 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 			"absent — no target or room measured; not a calibrated expectation"), nil
 	}
 
-	// 2. The scenarios compete on the evidence.
-	longSupport := len(st.readsFor(1))
-	shortSupport := len(st.readsFor(-1))
+	// 2. The scenarios compete on the evidence. For a
+	// reversal candidate the voting reads exclude context
+	// reads against the candidate (tf_agreement / htf_bias):
+	// they stay on the record as evidence but do not decide
+	// the verdict, because the reversal's premise IS
+	// disagreement with recent structure. Context reads FOR
+	// the candidate still count. `present` stays the count
+	// of ALL measured reads (the count floor and the
+	// confidence share read the whole evidence base).
+	isContext := func(name string) bool {
+		return name == "tf_agreement" || name == "htf_bias"
+	}
+	var votingReads []read
+	for _, r := range st.reads {
+		if reversal && isContext(r.name) && r.direction == -direction {
+			continue
+		}
+		votingReads = append(votingReads, r)
+	}
+	longSupport := 0
+	shortSupport := 0
+	for _, r := range votingReads {
+		if r.direction == 1 {
+			longSupport++
+		} else if r.direction == -1 {
+			shortSupport++
+		}
+	}
 	present := len(st.reads)
 	supported := 0
 	switch {
@@ -1441,10 +1507,27 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	case shortSupport > longSupport:
 		supported = -1
 	}
+	// Whether the TF agreement had a majority that did NOT
+	// vote because the HTFs are all absent: the verdict
+	// names the missing structure read instead of claiming
+	// a direction from it.
+	tfNoVoteHTF := false
+	if tfAgRaw := st.tfAgreement; tfAgRaw != nil {
+		var tfAg map[string]any
+		if err := json.Unmarshal(tfAgRaw, &tfAg); err == nil {
+			if maj, err := pyInt(get(tfAg, "majority")); err == nil && (maj == 1 || maj == -1) && !tfAgreementVotes(tfAg) {
+				tfNoVoteHTF = true
+			}
+		}
+	}
+	tfHTFNote := ""
+	if tfNoVoteHTF {
+		tfHTFNote = " — TF agreement did not vote: D1/H4/H1 all absent (no measured bias), so there is no structure read"
+	}
 	tieBroken := false
 	if supported == 0 && present > 0 {
 		var forReads, againstReads []read
-		for _, r := range st.reads {
+		for _, r := range votingReads {
 			if r.direction == direction {
 				forReads = append(forReads, r)
 			} else if r.direction == -direction {
@@ -1529,7 +1612,12 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 
 	if supported == 0 && present == 0 {
 		return block("abstain", catRegime,
-			"no measured direction ("+readsText+") — no reads measured; the evidence supports neither side and there is no trade to take",
+			"no measured direction ("+readsText+") — no reads measured; the evidence supports neither side and there is no trade to take"+tfHTFNote,
+			supported, expectedR, confidence, confidenceBasis, expectedRBasis), nil
+	}
+	if reversal && supported == 0 && len(votingReads) == 0 {
+		return block("abstain", catQuality,
+			"no voting evidence for a reversal ("+readsText+") — the only measured reads are context disagreement and the reaction at the level has not answered; a reversal needs its rejection at the zone to confirm it"+tfHTFNote,
 			supported, expectedR, confidence, confidenceBasis, expectedRBasis), nil
 	}
 	if supported == 0 {

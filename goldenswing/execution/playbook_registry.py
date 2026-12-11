@@ -240,6 +240,22 @@ class PlaybookSpec:
     #: per playbook later, by setting this flag — never by
     #: special-casing the judgment.
     anchor_independent: bool = False
+    #: A REVERSAL playbook (owner case 2026-12-11): True when the
+    #: playbook's own definition is a reversal at a zone/level —
+    #: the trade is entered BECAUSE price turned there (FVG
+    #: inversion retest, V capitulation reclaim, failed
+    #: breakout / sweep then reclaim, false-break trap,
+    #: Quasimodo, mean reversion to the value).  For such a
+    #: playbook, disagreement with recent structure is the
+    #: premise, not evidence against it — so the judgment's
+    #: context reads against it (TF agreement / HTF bias) are
+    #: evidence, never votes.  Default False: a continuation
+    #: or pullback playbook's recent structure agrees with its
+    #: trade, so structure disagreement still vetoes it.
+    #: Declaration discipline: declare ONLY where the
+    #: playbook's own definition states the turn at the level
+    #: is the entry — never by name alone.
+    reversal: bool = False
     #: MarketSituation Pass 2 (SPEC §4.4 / §8.4): the chart
     #: studies this family declares for its chart clocks —
     #: METADATA ONLY in this pass; the consumer is the chart
@@ -262,7 +278,7 @@ class PlaybookSpec:
 #: routes.
 PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     PlaybookSpec("sweep_reversal", SweepReversalPlaybook, "H1",
-                 ROUTE_H1_ROSTER),
+                 ROUTE_H1_ROSTER, reversal=True),
     PlaybookSpec("fvg_midline", FVGMidlinePlaybook, "H1",
                  ROUTE_H1_ROSTER),
     PlaybookSpec("trendline_retest", TrendlineRetestPlaybook, "H1",
@@ -270,17 +286,18 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     PlaybookSpec("fvg_limit", FVGLimitPlaybook, "H1",
                  ROUTE_H1_ROSTER),
     PlaybookSpec("inversion", InversionPlaybook, "H1",
-                 ROUTE_H1_ROSTER),
+                 ROUTE_H1_ROSTER, reversal=True),
     PlaybookSpec("killzone_open", KillzoneOpenPlaybook, "H1",
                  ROUTE_H1_ROSTER),
     PlaybookSpec("judas_swing", JudasSwingPlaybook, "H1",
-                 ROUTE_H1_ROSTER),
+                 ROUTE_H1_ROSTER, reversal=True),
     PlaybookSpec("turtle_soup", TurtleSoupPlaybook, "H1",
-                 ROUTE_H1_ROSTER),
+                 ROUTE_H1_ROSTER, reversal=True),
     PlaybookSpec("v_reversal", VReversalPlaybook, "H1",
-                 ROUTE_H1_ROSTER, entry_thesis="market"),
+                 ROUTE_H1_ROSTER, entry_thesis="market",
+                 reversal=True),
     PlaybookSpec("retracement_trap", RetracementTrapPlaybook, "H1",
-                 ROUTE_H1_ROSTER),
+                 ROUTE_H1_ROSTER, reversal=True),
     PlaybookSpec("order_block", OrderBlockPlaybook, "H1",
                  ROUTE_H1_ROSTER),
     # Range family (§G contract): scenarios GENERATE on H4
@@ -289,13 +306,13 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # 2026-11-25/27); trigger-path membership is retained.
     PlaybookSpec("range_sweep_reclaim", RangeSweepReclaimPlaybook,
                  "H4", ROUTE_RANGE_H4_H1, refinement_tf="H1", trigger_tf="H1",
-                 chart_studies=("atr_band",)),
+                 chart_studies=("atr_band",), reversal=True),
     PlaybookSpec("range_qm", RangeQMPlaybook,
                  "H4", ROUTE_RANGE_H4_H1, refinement_tf="H1", trigger_tf="H1",
-                 chart_studies=("atr_band",)),
+                 chart_studies=("atr_band",), reversal=True),
     PlaybookSpec("range_mean_reversion", RangeMeanReversionPlaybook,
                  "H4", ROUTE_RANGE_H4_H1, refinement_tf="H1", trigger_tf="H1",
-                 chart_studies=("atr_band",)),
+                 chart_studies=("atr_band",), reversal=True),
     PlaybookSpec("range_compression_breakout",
                  RangeCompressionBreakoutPlaybook,
                  "H4", ROUTE_RANGE_H4_H1, refinement_tf="H1", trigger_tf="H1",
@@ -402,12 +419,12 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  MeanReversionExtensionFadePlaybook,
                  "H1", ROUTE_MEAN_REVERSION, trigger_tf="M15",
                  entry_thesis="market",
-                 chart_studies=("volume_profile",)),
+                 chart_studies=("volume_profile",), reversal=True),
     PlaybookSpec("mean_reversion_failed_continuation",
                  MeanReversionFailedContinuationPlaybook,
                  "H1", ROUTE_MEAN_REVERSION, trigger_tf="M15",
                  entry_thesis="market",
-                 chart_studies=("volume_profile",)),
+                 chart_studies=("volume_profile",), reversal=True),
     # Session / opening range family (MarketSituation Pass
     # 7e, SPEC §6.5): the day's session facts defined on the
     # formation clock (H1 — the day object's own clock;
@@ -439,7 +456,7 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  SessionDriveReversalPlaybook,
                  "H1", ROUTE_SESSION_RANGE, trigger_tf="M15",
                  entry_thesis="market",
-                 chart_studies=("atr_band",)),
+                 chart_studies=("atr_band",), reversal=True),
     PlaybookSpec("session_asia_sweep",
                  SessionAsiaSweepPlaybook,
                  "H1", ROUTE_SESSION_RANGE, trigger_tf="M15",
@@ -449,22 +466,23 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # their own frames (M5 closes / D1 closes).  They are NOT in
     # the H1 roster — feeding them H1 bars was the qm_m5 defect.
     PlaybookSpec("qm_m5", QMM5Playbook, "M5", ROUTE_NATIVE,
-                 management_horizon="scalp"),
+                 management_horizon="scalp", reversal=True),
     # Consolidated desk (owner order 2026-12-11): the reference
     # bot's QM M15, M15 QM Daily and Levels H4 SUP Buy M15.  All
     # LIVE on the demo (no-shadow order 2026-12-10) — unmeasured,
     # forward live-demo performance is the measurement.
     PlaybookSpec("qm_m15", QMM15Playbook, "M15", ROUTE_NATIVE,
-                 management_horizon="scalp"),
+                 management_horizon="scalp", reversal=True),
     PlaybookSpec("qm_m15_daily", QMM15DailyPlaybook, "M15",
-                 ROUTE_NATIVE, management_horizon="intraday"),
+                 ROUTE_NATIVE, management_horizon="intraday",
+                 reversal=True),
     PlaybookSpec("levels_h4_sup_buy", LevelsH4SupBuyPlaybook,
                  "H4", ROUTE_NATIVE, trigger_tf="M15",
-                 management_horizon="intraday"),
+                 management_horizon="intraday", reversal=True),
     PlaybookSpec("qm_d1", QMD1Playbook, "D1", ROUTE_NATIVE,
-                 management_horizon="swing"),
+                 management_horizon="swing", reversal=True),
     PlaybookSpec("levels_qm", LevelsQMPlaybook, "M15", ROUTE_NATIVE,
-                 management_horizon="intraday"),
+                 management_horizon="intraday", reversal=True),
 )
 
 _BY_NAME: dict[str, PlaybookSpec] = {s.name: s

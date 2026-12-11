@@ -4074,8 +4074,30 @@ class MT5Runner:
         drafts a plain-words explanation of a verdict already
         decided, never the decision — and the live order path
         never consults it.  There is no brain fallback, no
-        brain note: the record is the verdict + its evidence."""
+        brain note: the record is the verdict + its evidence.
+        The candidate carries the playbook's REVERSAL
+        declaration (PlaybookSpec.reversal, resolved here from
+        the registry): both verdict rungs (Go + Python) read
+        the same flag from the same candidate input — the Go
+        rung cannot call the Python registry.  Unknown or
+        unregistered playbooks read False (continuation)."""
         from .judgment_go import evaluate_judgment_rung
+        # The reversal flag rides the candidate (never a
+        # separate parameter): the candidate is the verdict's
+        # input on both rungs, and the Go rung receives it as
+        # JSON.  A copy — the caller's candidate is journaled
+        # verbatim and must not gain a key here.
+        try:
+            from .playbook_registry import spec_for as _spec_for
+            _spec = _spec_for(str(playbook)) if playbook else None
+            _reversal = bool(getattr(_spec, "reversal", False)) \
+                if _spec is not None else False
+        except Exception:  # noqa: BLE001 — unknown playbook
+            # reads as a continuation, never a raise into the
+            # order path
+            _reversal = False
+        candidate = dict(candidate or {})
+        candidate["reversal"] = _reversal
         feed_block, judgment_evidence = self._forecast_feed_for(
             candidate=candidate, evidence=evidence,
             intended_tf=intended_tf, eval_now=eval_now)

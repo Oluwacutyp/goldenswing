@@ -165,6 +165,31 @@ def _bias_alignment(observed: dict, direction: int) -> tuple[int, bool]:
     return align, d1_opposed
 
 
+#: The timeframes that define structure for a TF-agreement read.
+#: A majority computed without any of these is a lower-TF
+#: majority, not a structure read.
+_STRUCTURE_TFS = ("D1", "H4", "H1")
+
+#: Reads that are CONTEXT, not the trade's own evidence: the
+#: cross-timeframe agreement and the D1+H4 bias.  For a reversal
+#: candidate they are evidence, never votes against — the
+#: reversal's premise IS disagreement with recent structure.
+_CONTEXT_READ_NAMES = ("tf_agreement", "htf_bias")
+
+
+def _tf_agreement_votes(tf_agreement) -> bool:
+    """Whether the TF agreement votes: at least one of the
+    structure timeframes (D1/H4/H1) measured a bias.  A majority
+    computed from the lower TFs alone, with the HTFs all absent,
+    is not a structure read — it does not vote, and the verdict
+    says so instead of claiming a structure direction."""
+    if not isinstance(tf_agreement, dict):
+        return False
+    voted = set(tf_agreement.get("agree") or []) \
+        | set(tf_agreement.get("conflict") or [])
+    return any(tf in voted for tf in _STRUCTURE_TFS)
+
+
 # ------------------------------------------------------------ the measurement
 #: How many recent entry-clock candles ride the chart read.
 #: A presentation window, not a decision input — the verdict
@@ -644,10 +669,15 @@ def measure_decision_structure(*, candidate: dict,
     structure.tf_agreement = dict(tf_agreement)
     structure.confluence = dict(confluence)
     majority = tf_agreement.get("majority")
-    if majority in (1, -1):
+    if majority in (1, -1) and _tf_agreement_votes(tf_agreement):
         reads.append(("tf_agreement", int(majority),
                       str(tf_agreement.get("note") or
                           "TF majority agrees")))
+    # A majority with the HTFs all absent does not vote (see
+    # _tf_agreement_votes): the agreement still rides the
+    # structure for the journal, but no read joins `reads` —
+    # the verdict cannot claim a structure direction from
+    # lower TFs alone.
     conf_dir = confluence.get("direction")
     if conf_dir in (1, -1):
         reads.append(("confluence", int(conf_dir),
@@ -702,7 +732,15 @@ def verdict_from_structure(structure: DecisionStructure,
        floor, not a threshold on any one read).  The 26
        Nov case is the proof it must be support, not
        unanimity: the evidence supported LONG 3-to-2 and the
-       verdict followed LONG.
+       verdict followed LONG.  Two guards on the comparison:
+       a TF-agreement majority with the HTFs (D1/H4/H1) all
+       absent does not vote at all (it is not a structure
+       read); and for a reversal candidate (``reversal`` on
+       the candidate) context reads against it (tf_agreement
+       / htf_bias) are evidence, never votes — the reversal's
+       premise IS disagreement with recent structure, so
+       they cannot veto it, while reaction and confluence
+       reads still count for and against.
     3. Evidence evaluation: the decision follows the
        supported scenario — but only when the candle sequence
        has answered at the level (a reaction read for the
@@ -727,6 +765,11 @@ def verdict_from_structure(structure: DecisionStructure,
     """
     candidate = candidate or {}
     direction = int(candidate.get("direction") or 0)
+    # A reversal candidate (PlaybookSpec.reversal, carried on the
+    # candidate by the runner): the trade is entered BECAUSE price
+    # turned at the zone/level, so disagreement with recent
+    # structure is the premise, not evidence against it.
+    reversal = bool(candidate.get("reversal"))
     entry = _f(candidate.get("entry"))
     stop = _f(candidate.get("stop"))
     if entry is not None and stop is not None:
@@ -831,9 +874,24 @@ def verdict_from_structure(structure: DecisionStructure,
         }
 
     # 2. The scenarios compete on the evidence: each
-    # scenario's support is the reads favouring it.
-    long_support = len(structure.reads_for(1))
-    short_support = len(structure.reads_for(-1))
+    # scenario's support is the reads favouring it.  For a
+    # reversal candidate the voting reads exclude context
+    # reads against the candidate (tf_agreement / htf_bias):
+    # they stay on the record as evidence — the reason still
+    # shows them — but they do not decide the verdict, because
+    # the reversal's premise IS disagreement with recent
+    # structure.  Context reads FOR the candidate still count.
+    # `present` stays the count of ALL measured reads (the
+    # count floor and the confidence share read the whole
+    # evidence base, not just the voting reads).
+    def _voting(read):
+        name, d, _note = read
+        return not (reversal and name in _CONTEXT_READ_NAMES
+                    and d == -direction)
+
+    voting_reads = [r for r in structure.reads if _voting(r)]
+    long_support = len([r for r in voting_reads if r[1] == 1])
+    short_support = len([r for r in voting_reads if r[1] == -1])
     present = len(structure.reads)
     if long_support > short_support:
         supported = 1
@@ -841,6 +899,19 @@ def verdict_from_structure(structure: DecisionStructure,
         supported = -1
     else:
         supported = 0
+    # Whether the TF agreement had a majority that did NOT
+    # vote because the HTFs are all absent (see
+    # _tf_agreement_votes): the verdict names the missing
+    # structure read instead of claiming a direction from it.
+    _tf_ag = structure.tf_agreement or {}
+    _tf_majority = _tf_ag.get("majority")
+    _tf_no_vote_htf = (
+        _tf_majority in (1, -1)
+        and not _tf_agreement_votes(_tf_ag))
+    _tf_htf_note = (
+        " — TF agreement did not vote: D1/H4/H1 all absent "
+        "(no measured bias), so there is no structure read"
+        if _tf_no_vote_htf else "")
     # Tie-break (lane 28): the reads split evenly, but the split
     # is reaction-for vs context-against — the candle sequence
     # answered for the candidate and only the HTF bias dissents.
@@ -854,9 +925,9 @@ def verdict_from_structure(structure: DecisionStructure,
     # exactly this shape, all (follow_through, htf_bias) 1-1.
     tie_broken_by_reaction = False
     if supported == 0 and present > 0:
-        for_reads = [r for r in structure.reads
+        for_reads = [r for r in voting_reads
                      if r[1] == direction]
-        against_reads = [r for r in structure.reads
+        against_reads = [r for r in voting_reads
                          if r[1] == -direction]
         reaction_for = [r for r in for_reads if r[0] in (
             "displacement", "acceptance", "follow_through")]
@@ -942,13 +1013,30 @@ def verdict_from_structure(structure: DecisionStructure,
         }
 
     # The evidence supports neither side — there is no
-    # scenario to follow.
+    # scenario to follow.  When the TF agreement had a
+    # majority that did not vote (HTFs all absent), the reason
+    # names the missing structure read instead of claiming a
+    # direction from it.
     if supported == 0 and present == 0:
         return _block(
             "abstain", CATEGORY_REGIME,
             f"no measured direction ({reads_text}) — no reads "
             f"measured; the evidence supports neither side and "
-            f"there is no trade to take")
+            f"there is no trade to take{_tf_htf_note}")
+    # A reversal with no voting evidence: the only measured
+    # reads are context disagreement, and the reaction at the
+    # level has not answered.  The reversal's confirmation is
+    # its rejection at the zone — without it there is nothing
+    # to take on, and the context disagreement alone never
+    # vetoes a reversal.
+    if reversal and supported == 0 and not voting_reads:
+        return _block(
+            "abstain", CATEGORY_QUALITY,
+            f"no voting evidence for a reversal ({reads_text}) "
+            f"— the only measured reads are context "
+            f"disagreement and the reaction at the level has "
+            f"not answered; a reversal needs its rejection at "
+            f"the zone to confirm it{_tf_htf_note}")
     # The evidence supports both sides equally — the
     # scenarios conflict, and a conflict is a wait.
     if supported == 0:

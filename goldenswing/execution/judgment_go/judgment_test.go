@@ -123,3 +123,111 @@ func barsJSON(bars []Bar) string {
 	raw, _ := json.Marshal(bars)
 	return string(raw)
 }
+
+// The judgment-veto fix (owner case 2026-12-11): a TF
+// agreement with the HTFs (D1/H4/H1) all absent does not vote,
+// and for a reversal candidate context reads against it are
+// evidence, never votes. Pinned here at the verdict level so
+// a regression shows on the Go rung first.
+func TestVerdictReversalAndHTF(t *testing.T) {
+	tfLive := json.RawMessage(`{"agree": [], "conflict": ["M30","M15","M5"], "absent": ["D1","H4","H1"], "majority": -1, "note": "0 TFs agree (none), 3 conflict (M30,M15,M5), 3 absent (D1,H4,H1)"}`)
+	tfHTF := json.RawMessage(`{"agree": [], "conflict": ["D1","H4","M30","M15","M5"], "absent": ["H1"], "majority": -1, "note": "0 TFs agree (none), 5 conflict (D1,H4,M30,M15,M5), 1 absent (H1)"}`)
+	rejection := []read{
+		{"displacement", -1, "strong 1.2 ATR"},
+		{"acceptance", 1, "2/2 closes beyond the level"},
+		{"follow_through", 1, "leg held (retraced 0.25)"},
+	}
+	mkCand := func(reversal bool) map[string]any {
+		return map[string]any{
+			"direction": float64(1), "entry": 3683.44,
+			"stop": 3682.53, "targets": []any{3689.64},
+			"asymmetry_score": 35.34, "reversal": reversal,
+		}
+	}
+	cases := []struct {
+		name       string
+		reads      []read
+		tfAg       json.RawMessage
+		reversal   bool
+		wantDec    string
+		wantCat    int
+		wantSubstr string
+	}{
+		{"reversal with rejection, HTFs absent",
+			append(append([]read{}, rejection...),
+				read{"tf_agreement", -1, "0 TFs agree (none), 3 conflict (M30,M15,M5), 3 absent (D1,H4,H1)"}),
+			tfLive, true, "take", catQuality, ""},
+		{"reversal with rejection, HTFs present and against",
+			append(append([]read{}, rejection...),
+				read{"tf_agreement", -1, "0 TFs agree (none), 5 conflict (D1,H4,M30,M15,M5), 1 absent (H1)"}),
+			tfHTF, true, "take", catQuality, ""},
+		{"continuation with rejection, HTFs present and against",
+			append(append([]read{}, rejection...),
+				read{"tf_agreement", -1, "0 TFs agree (none), 5 conflict (D1,H4,M30,M15,M5), 1 absent (H1)"}),
+			tfHTF, false, "abstain", catRegime, "split evenly"},
+		{"reversal, only context against, HTFs absent",
+			[]read{{"tf_agreement", -1, "0 TFs agree (none), 3 conflict (M30,M15,M5), 3 absent (D1,H4,H1)"}},
+			tfLive, true, "abstain", catQuality,
+			"no voting evidence for a reversal"},
+		{"reversal, only context against, HTFs present",
+			[]read{{"tf_agreement", -1, "0 TFs agree (none), 5 conflict (D1,H4,M30,M15,M5), 1 absent (H1)"}},
+			tfHTF, true, "abstain", catQuality,
+			"no voting evidence for a reversal"},
+		{"continuation, leg + HTF agreement SHORT",
+			[]read{{"displacement", -1, "strong 1.2 ATR"},
+				{"tf_agreement", -1, "0 TFs agree (none), 5 conflict (D1,H4,M30,M15,M5), 1 absent (H1)"}},
+			tfHTF, false, "abstain", catDirection,
+			"fights the measured direction"},
+	}
+	for _, c := range cases {
+		st := &structure{
+			phase: "reversal", displacement: "strong",
+			displacementDirection: -1,
+			acceptance: "accepted", acceptanceDirection: 1,
+			acceptanceCloses: 2, followThrough: "held",
+			followThroughDir: 1, tfAgreement: c.tfAg,
+			reads: c.reads,
+		}
+		vd, err := verdictFromStructure(st, mkCand(c.reversal),
+			map[string]any{})
+		if err != nil {
+			t.Fatalf("%s: verdict error: %v", c.name, err)
+		}
+		if vd.decision != c.wantDec {
+			t.Errorf("%s: decision = %q, want %q (reason: %s)",
+				c.name, vd.decision, c.wantDec, vd.reason)
+		}
+		if vd.reasonCategory != c.wantCat {
+			t.Errorf("%s: category = %d, want %d (reason: %s)",
+				c.name, vd.reasonCategory, c.wantCat, vd.reason)
+		}
+		if c.wantSubstr != "" && !strings.Contains(vd.reason, c.wantSubstr) {
+			t.Errorf("%s: reason %q lacks %q",
+				c.name, vd.reason, c.wantSubstr)
+		}
+	}
+	// The live case as recorded: the measure gates the
+	// HTF-absent agreement out, so no read joins `reads` at
+	// all — the verdict names the missing structure read
+	// instead of claiming a direction from it.
+	st := &structure{
+		phase: "trend", tfAgreement: tfLive,
+		reads: []read{},
+	}
+	vd, err := verdictFromStructure(st, mkCand(true), map[string]any{})
+	if err != nil {
+		t.Fatalf("live case: verdict error: %v", err)
+	}
+	if vd.decision != "abstain" || vd.reasonCategory != catRegime {
+		t.Errorf("live case: decision=%q category=%d, want abstain/%d",
+			vd.decision, vd.reasonCategory, catRegime)
+	}
+	if !strings.Contains(vd.reason,
+		"TF agreement did not vote: D1/H4/H1 all absent") {
+		t.Errorf("live case: reason %q lacks the HTF note", vd.reason)
+	}
+	if strings.Contains(vd.reason, "structure reads SHORT") {
+		t.Errorf("live case: reason %q still claims a structure direction",
+			vd.reason)
+	}
+}
