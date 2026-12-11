@@ -236,6 +236,7 @@ from .mt5_commands import (mt5_back_keyboard, mt5_confirm_keyboard,
                            mt5_control_keyboard, mt5_nav_keyboard,
                            mt5_router, parse_mt5_callback)
 from .mt5_config import (LiveConfigStore, dropped_monthly_target,
+                         SHADOW_PLAYBOOK_NAMES,
                          unknown_disabled_names)
 from .playbook_registry import (FLOOR_AUTHORITY as _FLOOR_AUTHORITY,
                                 MANAGEMENT_HORIZONS as
@@ -408,16 +409,19 @@ class MT5RunnerConfig:
     # still overrides the CAP, never the live fraction.
     risk_pct: float = 0.02
     magic: int = 260101
-    # A14 UNSHADOW (owner addendum 2026-10-21): the shadow tier is
-    # abolished on the MT5 path — a log-only signal can never be
-    # confirmed, and the demo engine IS the shadow.  None = ALL
-    # playbooks evaluated on the H1 path execute through the same
-    # decision flow (score floors, RiskPool, hard lines).  An
-    # explicit tuple remains possible as a config override.
-    # Capital protection is NOT this list: it is the RiskPool
-    # ceiling + StyleBook per-style caps + the RiskGuards
-    # max-drawdown halt (spec §11 A14).  The per-playbook kill switch is
-    # ``disabled_playbooks`` below (default: all enabled).
+    # Shadow tier (ROSTER S2 / TREND S4 demotions, superseding
+    # the A14 UNSHADOW addendum 2026-10-21): a playbook whose
+    # class carries live=False is graded but never orders —
+    # _executes() returns False for it whatever this tuple says.
+    # None = every evaluated playbook executes EXCEPT the shadow
+    # tier, through the same decision flow (score floors,
+    # RiskPool, hard lines).  An explicit tuple remains possible
+    # as a config override (it narrows, never reinstates a
+    # shadow playbook).  Capital protection is NOT this list: it
+    # is the RiskPool ceiling + StyleBook per-style caps + the
+    # RiskGuards max-drawdown halt (spec §11 A14).  The
+    # per-playbook kill switch is ``disabled_playbooks`` below
+    # (default: all enabled).
     execute_playbooks: tuple | None = None
     min_score: float = 60.0
     # --- Confluence rework (spec v2, arrival pass) ------------------
@@ -2251,14 +2255,16 @@ class MT5Runner:
     def _get_playbooks(self) -> list:
         """Every playbook the H1-clocked signal path knows.
 
-        A14 (owner addendum 2026-10-21): there is no shadow tier
-        on this path any more.  Every playbook here is evaluated
-        AND eligible to execute through the same decision flow
-        (Asymmetry Score floors, RiskPool, hard lines) — see
-        :meth:`_executes`.  The only opt-out is the per-playbook
-        kill switch (``disabled_playbooks``).  Capital protection
-        is the RiskPool ceiling + StyleBook caps + RiskGuards
-        daily cap, not a log-only tier.
+        Shadow tier (ROSTER S2 / TREND S4 demotions): every
+        playbook here is evaluated, but a playbook whose class
+        carries live=False is graded only — it never orders (see
+        :meth:`_executes`, which returns False for a shadow name,
+        and the shared order boundary in
+        :meth:`_place_live_order`, which refuses it).  The
+        opt-outs are the shadow tier (evidence demotion) and the
+        per-playbook kill switch (``disabled_playbooks``).
+        Capital protection is the RiskPool ceiling + StyleBook
+        caps + RiskGuards daily cap, not a log-only tier.
 
         Native-clock playbooks are deliberately NOT here: the H1
         path drives ``live_signal`` with H1 bars, and running M5
@@ -16468,11 +16474,19 @@ class MT5Runner:
 
     # --------------------------------------- rework decision helpers
     def _executes(self, pb_name: str) -> bool:
-        """A14: is this playbook eligible to execute on the MT5
-        path?  Default (execute_playbooks None) = every evaluated
-        playbook.  An explicit config tuple narrows it; the
-        disabled list is the kill switch and is checked by the
-        caller before evaluation."""
+        """Is this playbook eligible to execute on the MT5 path?
+
+        Shadow tier (ROSTER S2 / TREND S4 demotions): a playbook
+        whose class carries live=False is evaluated + logged but
+        NEVER orders — the shadow gate is absolute and wins over
+        an explicit execute_playbooks tuple (re-promotion, not a
+        tuple entry, is the way back).  Otherwise the default
+        (execute_playbooks None) = every evaluated playbook; an
+        explicit config tuple narrows it; the disabled list is the
+        kill switch and is checked by the caller before evaluation.
+        """
+        if pb_name in SHADOW_PLAYBOOK_NAMES:
+            return False
         if self.cfg.execute_playbooks is None:
             return True
         return pb_name in self.cfg.execute_playbooks
@@ -20109,6 +20123,25 @@ class MT5Runner:
                 f"execution-ineligible stamp ({_code}) — "
                 "warmup / ineligible candidate never submitted")
             return
+        # Demotion wiring (ROSTER S2 / TREND S4): a shadow
+        # playbook's signal must never reach broker submission.
+        # The _executes gate upstream is the decision label;
+        # this is the enforcement — the refusal lives here, at
+        # the one boundary every order route passes through, so
+        # no playbook or caller can bypass it (a future route
+        # that forgets to check _executes still cannot order a
+        # demoted playbook).  The shadow tier grades but never
+        # orders; the refusal is recorded with its reason,
+        # never silent.
+        if pb.name in SHADOW_PLAYBOOK_NAMES:
+            self._record_blocked(
+                f"shadow playbook ({pb.name}) — demoted to shadow, "
+                "graded but never ordered",
+                pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: shadow playbook — "
+                "demoted, never submitted")
+            return
         # Audit P0 — degraded state blocks execution on feed loss
         # (fail-closed, not a warning).  A stale tick / no tick
         # while the market is open or unknown means the engine is
@@ -23276,6 +23309,22 @@ class MT5Runner:
                 reason="disabled via /set kill switch — "
                        "not evaluated")
             return []
+        # Execute-list gate (demotion wiring, like _run_qm_m5):
+        # a shadow qm_d1 is evaluated + recorded, never ordered.
+        # The native D1 route had no such gate at all — without
+        # it a future qm_d1 demotion would still order.
+        if not self._executes("qm_d1"):
+            self._emit_eval(
+                playbook="qm_d1", evaluation_clock="d1_close",
+                intended_tf="D1",
+                last_bar_ts=(d1_df.index[-1]
+                             if d1_df is not None and len(d1_df)
+                             else None),
+                outcome="not_eligible",
+                reason_code="path.execute_list",
+                reason="shadow playbook — demoted, evaluated + "
+                       "logged, never ordered")
+            return []
         try:
             if d1_df is None or len(d1_df) < 30:
                 self._emit_eval(
@@ -26250,14 +26299,17 @@ class MT5Runner:
             # and the startup ping NEVER fired on a default config
             # (the EC2 startup-ping bug: silent, no crash).  None
             # now resolves to the roster names, exactly as _executes
-            # treats it; an explicit tuple still narrows it.
+            # treats it; an explicit tuple still narrows it.  The
+            # list is filtered by _executes, so a shadow playbook
+            # is never listed as executing (demotion wiring).
             if self.cfg.execute_playbooks is None:
                 _executing_names = [pb.name
                                     for pb in self._get_playbooks()]
             else:
                 _executing_names = list(self.cfg.execute_playbooks)
             executing = [p for p in _executing_names
-                         if p not in self.cfg.disabled_playbooks]
+                         if self._executes(p)
+                         and p not in self.cfg.disabled_playbooks]
             state = "PAUSED" if self.cfg.paused else "RUNNING"
             polling = ("ON (this engine owns getUpdates)"
                        if self.cfg.poll_commands else

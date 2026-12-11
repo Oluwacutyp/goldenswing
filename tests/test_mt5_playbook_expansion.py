@@ -1,12 +1,15 @@
 """MT5 playbook expansion: live routes + new real-trader setups.
 
-A14 (rework, owner addendum 2026-10-21): every playbook the
-runner evaluates is eligible to execute through the same
-decision flow (Asymmetry Score floors, RiskPool, hard lines);
-the demo engine IS live — no shadow tier remains (owner order
-2026-11-25/27).  ``execute_playbooks`` defaults to None (=
-all evaluated); an explicit tuple remains the owner's
-narrowing override, and ``disabled_playbooks`` is the
+Demotion wiring (ROSTER S2 / TREND S4): every playbook the
+runner evaluates is graded, but a playbook whose class carries
+live=False is shadow — evaluated + logged, never ordered (see
+tests/test_gs_demoted_no_order.py).  The A14 doctrine this file
+originally pinned ("no shadow tier remains; the demo engine is
+live") is superseded by the evidence demotions: the shadow tier
+is back, as a grading tier, and _executes() is False for it.
+``execute_playbooks`` defaults to None (= every evaluated
+playbook MINUS the shadow tier); an explicit tuple remains the
+owner's narrowing override, and ``disabled_playbooks`` is the
 per-playbook kill switch.  The anchor (sweep_reversal +
 fvg_limit) and each new setup get their tests here: signal
 fires on the right structure, does not fire on chop, no
@@ -18,6 +21,8 @@ from types import SimpleNamespace
 
 import pandas as pd
 
+from goldenswing.execution.mt5_config import (
+    EXECUTE_PLAYBOOK_NAMES, SHADOW_PLAYBOOK_NAMES)
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.execution.playbook_registry import (
     AUCTION_SPECS, REVERSION_SPECS, ROSTER_SPECS, SESSION_SPECS,
@@ -95,9 +100,15 @@ def test_mt5_execute_set_defaults_to_all_evaluated(tmp_path):
         s.name for s in ROSTER_SPECS + VOL_SPECS + TREND_SPECS
         + AUCTION_SPECS + REVERSION_SPECS + SESSION_SPECS}
     # Evaluated set == execute set under the default config —
-    # including the playbooks the old tier kept back
-    # (turtle_soup, v_reversal, retracement_trap, order_block).
-    assert all(runner._executes(name) for name in evaluated)
+    # MINUS the shadow tier (demotion wiring): a demoted
+    # playbook is still evaluated + graded, but never orders.
+    # (turtle_soup, v_reversal, retracement_trap, order_block
+    # and the other ROSTER-demoted playbooks are in the
+    # evaluated set and NOT in the execute set.)
+    assert all(runner._executes(name)
+               for name in EXECUTE_PLAYBOOK_NAMES)
+    assert all(not runner._executes(name)
+               for name in SHADOW_PLAYBOOK_NAMES)
     assert runner._executes("qm_m5") and runner._executes("qm_d1")
     # An explicit tuple narrows execution to exactly its members;
     # evaluation is unaffected (the kill switch is separate).
@@ -111,18 +122,28 @@ def test_mt5_execute_set_defaults_to_all_evaluated(tmp_path):
     # set): the promoted anchor + sleeves are live-capable…
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
-                InversionPlaybook, KillzoneOpenPlaybook,
+                KillzoneOpenPlaybook,
                 JudasSwingPlaybook):
         assert cls.live is True
-    # Range playbooks are live AND regime-scoped (never in trend).
+    # ...and the ROSTER-demoted playbook is not: inversion was
+    # demoted to shadow (live=False) by the ROSTER S2 audit —
+    # the old pin asserting it live is stale (it failed on
+    # pristine ea1bd979 for exactly this reason).
+    assert InversionPlaybook.live is False
+    # Range playbooks are regime-scoped (never in trend) — but only
+    # the adopted ladder (range_sweep_reclaim) is still live: the
+    # ROSTER S2 audit demoted range_qm, range_mean_reversion and
+    # range_compression_breakout to shadow (live=False).
     from goldenswing.playbooks.range_regime import (
         RangeCompressionBreakoutPlaybook, RangeMeanReversionPlaybook,
         RangeQMPlaybook, RangeSweepReclaimPlaybook)
-    for cls in (RangeSweepReclaimPlaybook, RangeQMPlaybook,
-                RangeMeanReversionPlaybook):
-        assert cls.live is True
+    assert RangeSweepReclaimPlaybook.live is True
+    assert RangeSweepReclaimPlaybook.regime_scope == "range"
+    for cls in (RangeQMPlaybook, RangeMeanReversionPlaybook):
+        assert cls.live is False
         assert cls.regime_scope == "range"
     # The compression-breakout playbook is the boundary playbook:
-    # it trades the breakout moment itself (scope "both").
-    assert RangeCompressionBreakoutPlaybook.live is True
+    # it trades the breakout moment itself (scope "both") — demoted
+    # to shadow by the ROSTER S2 audit.
+    assert RangeCompressionBreakoutPlaybook.live is False
     assert RangeCompressionBreakoutPlaybook.regime_scope == "both"
