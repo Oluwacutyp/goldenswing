@@ -18,13 +18,15 @@ inside the pre-declared 0.05 tolerance — while the full switch
 breached it through the H4 level-classification tolerance only).
 Do not add another ATR definition: route through here.
 
-Two uses still run on the OLD simple-mean scale, deliberately, on
+Two uses ran on the OLD simple-mean scale, deliberately, on
 the renamed legacy helpers below (``mean_true_range_*`` — never
 called "ATR"): (1) the volatility-regime baseline
 (``live/atr_regime``) and (2) the H4 level-classification tolerance
-in the levels_qm replay.  Both are unmeasured under Wilder and are
-held pending their own re-calibration — see the record.  The legacy
-helpers exist so those two uses are explicit, not accidental.
+in the levels_qm replay.  Both were re-calibrated under Wilder
+2026-12-11 (see ``gs-atr-recalib-verify/LANE_RECORD.md``) and no
+live code uses the legacy scale anymore.  The legacy helpers remain
+ONLY so the ATR unification lane's historical replay scripts stay
+runnable — never call them from live code.
 
 Seeding note: the EWM-seeded variant (``out[0] = tr[0]``, as in the
 old ``live/levels.atr`` and ``live/multitf.atr14``) converges to this
@@ -105,10 +107,14 @@ def atr_at(high, low, close, i: int, n: int = ATR_N) -> float:
 def mean_true_range_series(high, low, close, n: int = ATR_N) -> np.ndarray:
     """Simple ``n``-bar mean true range — the OLD ruler, NOT Wilder ATR.
 
-    Kept ONLY for the two held uses (volatility-regime baseline, H4
-    level-classification tolerance) pending their re-calibration
-    under Wilder.  Never use this for stop sizing, floors, or any
-    other place that says "ATR" — that is ``atr_series``.
+    No live code uses this anymore: the two held uses (volatility-
+    regime baseline, H4 level-classification tolerance) were
+    re-calibrated under Wilder 2026-12-11 (see
+    ``gs-atr-recalib-verify/LANE_RECORD.md``).  Kept ONLY so the ATR
+    unification lane's historical replay scripts stay runnable
+    (``gs-atr-unify-verify/prove/replay_post_switch.py`` imports
+    ``mean_true_range_at``).  Never use this for stop sizing, floors,
+    or any other place that says "ATR" — that is ``atr_series``.
     """
     tr = true_range(high, low, close)
     out = np.zeros(len(tr), dtype=float)

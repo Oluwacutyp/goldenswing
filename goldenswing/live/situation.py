@@ -156,7 +156,7 @@ from ..features.divergence import rsi_wilder as _rsi_wilder
 from . import multitf
 from . import relationships as _relationships
 from .atr_regime import atr_regime as _atr_regime
-from .atr_regime import mean_true_range_series as _atr_series
+from .atr_regime import wilder_atr_series as _atr_series
 from .candle_taxonomy import patterns_at as _candle_patterns_at
 from .displacement import DISP_BODY_WICK_MIN, DISP_MIN_ATR
 from .hierarchy import NINE_TFS, _pending_swings
@@ -628,7 +628,7 @@ def build_tf_state(tf: str, frame: pd.DataFrame | None, *,
     if atr is not None:
         state["volatility"]["atr"] = atr
         try:
-            series = _atr_series(frame).dropna()  # legacy mean-TR baseline, held
+            series = _atr_series(frame).dropna()  # Wilder baseline (one ruler)
             baseline = (float(series.tail(100).median())
                         if len(series) else 0.0)
         except Exception:  # noqa: BLE001

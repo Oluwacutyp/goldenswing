@@ -8,11 +8,15 @@ The channel strategy, cracked on real MT5 data (M15 + H4,
   M15 QM alone (bullish, first-touch, stop head - 0.25 ATR, neckline
   target, hold 16): n=100, win 58.0%, +26.42R net of spread
   (+55.67R gross), PF 1.51, exp 0.264.
-  QM level within 0.5 H4-ATR of a recent CONFIRMED H4 swing low
+  QM level within 0.48 H4-ATR of a recent CONFIRMED H4 swing low
   ("at_level"): n=22, win 68.2%, +9.44R net (+15.98R gross),
   PF 2.06, exp 0.429 — the H4 component adds +63% expectancy
   per trade net, positive in both halves (H1 0.185, H2 0.569),
-  Asia 6/7 wins.
+  Asia 6/7 wins.  (Original measurement on the 2025-12-01 ->
+  2026-12-10 export at the 0.5 legacy tolerance.  Re-calibrated
+  under Wilder 2026-12-11, fresh export to 2026-12-11: tolerance
+  0.48, at_level n=21, win 66.7%, exp 0.692; +structure n=10,
+  exp 1.099 — see gs-atr-recalib-verify/LANE_RECORD.md.)
   After-reclaim (variant 4) does NOT add value at the default stop
   (exp 0.078 < baseline 0.264 net) — it is evidence, never a gate.
   Variant C (sweep AND reclaim) fires only 3 times in 10 months —
@@ -27,7 +31,7 @@ test_qm_m5.py (price' = 200 - price, high/low swapped): head low
 level 104 (bar 23) -> close above the neckline (bar 27) ->
 retracement touch of 104 (bar 31) -> neckline target 111 (bar 34).
 The H4 frame carries one confirmed swing low at 103.8 (bar 17),
-0.2 from the QM level — inside the 0.5 H4-ATR tolerance.
+0.2 from the QM level — inside the 0.48 H4-ATR tolerance.
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ import pytest
 
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.levels_qm import (
+    LEVEL_TOL_ATR,
     M15_PARAMS,
     LevelsQMPlaybook,
     h4_level_context,
@@ -171,7 +176,7 @@ def test_h4_level_found_at_touch_time():
     assert ctx is not None
     assert ctx.level_price == pytest.approx(103.8)
     assert ctx.level_dist_atr == pytest.approx(0.2 / ctx.atr_h4, rel=0.05)
-    assert ctx.level_dist_atr <= 0.5
+    assert ctx.level_dist_atr <= LEVEL_TOL_ATR
     assert ctx.level_bar == 17
 
 
@@ -194,7 +199,7 @@ def test_h4_level_none_when_too_far():
     h4 = _h4(H4_FAR_LEVEL)
     cutoff = pd.Timestamp("2026-06-01 07:45", tz="UTC")
     ctx = h4_level_context(h4, cutoff, qm_level=104.0)
-    assert ctx is None or ctx.level_dist_atr > 0.5
+    assert ctx is None or ctx.level_dist_atr > LEVEL_TOL_ATR
 
 
 # ------------------------------------------------------------- clean fires
@@ -217,7 +222,7 @@ def test_clean_levels_qm_fires():
     assert c.context["qm_level"] == pytest.approx(104.0)
     assert c.context["break_index"] == 27
     assert c.context["h4_level"] == pytest.approx(103.8)
-    assert c.context["h4_level_dist_atr"] <= 0.5
+    assert c.context["h4_level_dist_atr"] <= LEVEL_TOL_ATR
     assert "at_level" in c.context["tags"]
 
 

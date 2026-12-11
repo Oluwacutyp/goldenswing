@@ -38,12 +38,12 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
     # the intelligence package must not pull the live package's
     # import graph into every reader import.
     from ..live.atr_regime import atr_regime
-    from ..live.atr_regime import mean_true_range_series as atr_series
+    from ..live.atr_regime import wilder_atr_series as atr_series
     from ..live.regime import ATR_CONTRACTING, classify_regime
 
     per_tf: dict[str, dict] = {}
     for tf, frame in frames.items():
-        series = atr_series(frame).dropna()  # legacy mean-TR baseline, held
+        series = atr_series(frame).dropna()  # Wilder, current + baseline (one ruler)
         baseline = (float(series.tail(100).median())
                     if len(series) else 0.0)
         atr = float(series.iloc[-1]) if len(series) else 0.0

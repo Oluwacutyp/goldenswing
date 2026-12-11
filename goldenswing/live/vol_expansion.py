@@ -55,7 +55,7 @@ import pandas as pd
 
 from ..features.common import rolling_mean, rolling_std
 from ..features.config import FeatureConfig
-from .atr_regime import mean_true_range_series as _atr_series
+from .atr_regime import wilder_atr_series as _atr_series
 from .displacement import DISP_BODY_WICK_MIN
 from .regime import ATR_CONTRACTING
 
@@ -145,9 +145,12 @@ class PreparedFrame:
         # ATR (EWMA alpha=1/14, adjust=False, min_periods=
         # period; its too-short fallback is the plain TR
         # mean) evaluated causally per bar, and the ratio's
-        # baseline series is atr_regime.atr_series
+        # baseline series is atr_regime.wilder_atr_series
         # (verbatim), whose trailing-100 median at each bar
-        # is the denominator build_tf_state divides by.
+        # is the denominator build_tf_state divides by.  Both
+        # halves are Wilder now (one ruler, re-calibrated
+        # 2026-12-11): the numerator was always Wilder; the
+        # denominator switched from the legacy mean-TR series.
         prev_c = np.concatenate(([self.c[0]], self.c[:-1])) \
             if self.n else np.zeros(0)
         tr = np.maximum(
@@ -164,7 +167,7 @@ class PreparedFrame:
                 wilder[j] = float(np.mean(tr[:j + 1])) \
                     if j >= 0 else np.nan
         self._atr = wilder
-        series = _atr_series(frame)  # legacy mean-TR baseline, held
+        series = _atr_series(frame)  # Wilder baseline (one ruler)
         self._atr_base = (series.to_numpy(dtype=float)
                           if len(series) == self.n
                           else np.full(self.n, np.nan))

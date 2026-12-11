@@ -63,6 +63,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from .atr import atr_series as _wilder_atr_series
+
 NORMAL_MAX = 1.25
 ELEVATED_MAX = 1.5
 HIGH_MAX = 2.0
@@ -76,31 +78,30 @@ TIME_STOP_MIN_H1 = 3
 EARLY_BREAKEVEN_R = 0.5
 
 
-def mean_true_range_series(frame) -> pd.Series:
-    """Per-bar mean-true-range series (LEGACY scale, NOT ATR).
+def wilder_atr_series(frame) -> pd.Series:
+    """Per-bar Wilder ATR(14) series — the ONE ruler for the regime
+    baseline (re-calibrated 2026-12-11, see
+    ``gs-atr-recalib-verify/LANE_RECORD.md``: the Wilder/legacy
+    baseline medians agree to ~1-3%, regime labels agree 94-97%
+    at unchanged thresholds, so the switch is safe).
 
-    The volatility-regime baseline runs on this scale deliberately:
-    the baseline is a slow median of the series, and switching its
-    ruler under the ratio is unmeasured (see
-    ``gs-atr-unify-verify/LANE_RECORD.md``).  Do not use it for stop
-    sizing or anything that says "ATR" — that is
-    ``goldenswing.live.atr``.  Re-calibrate under Wilder as follow-up.
+    Same contract as the old legacy series: bars before ``ATR_PERIOD
+    - 1`` are NaN (unmeasured), so consumers' ``.dropna()`` keeps
+    working exactly as before.
     """
     if frame is None or len(frame) < 2:
         return pd.Series(dtype=float)
     h = frame["high"].to_numpy(dtype=float)
     l = frame["low"].to_numpy(dtype=float)
     c = frame["close"].to_numpy(dtype=float)
-    prev_c = np.concatenate(([c[0]], c[:-1]))
-    tr = np.maximum(h - l, np.maximum(np.abs(h - prev_c),
-                                      np.abs(l - prev_c)))
-    return pd.Series(tr, index=frame.index).rolling(
-        ATR_PERIOD).mean()
+    out = _wilder_atr_series(h, l, c)
+    out[:ATR_PERIOD - 1] = np.nan
+    return pd.Series(out, index=frame.index)
 
 
 def baseline_atr(h4_frame) -> float:
-    """Rolling median H4 ATR14 over the last 100 H4 bars."""
-    s = mean_true_range_series(h4_frame).dropna()
+    """Rolling median H4 ATR14 over the last 100 H4 bars (Wilder)."""
+    s = wilder_atr_series(h4_frame).dropna()
     if len(s) == 0:
         return 0.0
     return float(s.tail(BASELINE_BARS).median())

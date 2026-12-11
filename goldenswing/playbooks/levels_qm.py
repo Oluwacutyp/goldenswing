@@ -17,7 +17,9 @@ gate handles costs at order time):
 
 1. H4 LEVELS: fractal swing lows (swing_n=3) on H4 bars closed
    before the touch, within the last 20 H4 bars.  The QM level must
-   sit within 0.5 H4-ATR(14) of the nearest such swing low.
+   sit within 0.48 H4-ATR(14) of the nearest such swing low
+   (re-calibrated under Wilder 2026-12-11; was 0.5 on the legacy
+   mean-TR ruler).
    A second definition also works: the previous DAY low (n=24,
    exp 0.538 net) — recorded as a hierarchy rung, not this
    playbook's gate.  Equal lows fired NEVER (n=0) under the
@@ -119,8 +121,11 @@ SWING_N_H4 = 3
 ATR_N_H4 = 14
 #: Recent H4 swing lows considered (last 20 H4 bars ~= 3.3 days).
 LEVEL_LOOKBACK_H4 = 20
-#: "At level" tolerance in H4 ATR (measured: 0.5).
-LEVEL_TOL_ATR = 0.5
+#: "At level" tolerance in H4 ATR — 0.48, re-calibrated under Wilder
+#: 2026-12-11 (see gs-atr-recalib-verify/LANE_RECORD.md): 0.48
+#: reproduces the legacy-0.5 population (n=21 vs 22, Jaccard 0.955,
+#: exp 0.692 vs 0.696; +structure byte-identical n=10, exp 1.099).
+LEVEL_TOL_ATR = 0.48
 #: H4 bars for the break-then-reclaim evidence tag.
 RECLAIM_LOOKBACK_H4 = 10
 #: Base score is a documented placeholder, NOT a measured score —
