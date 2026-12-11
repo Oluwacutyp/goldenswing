@@ -145,6 +145,13 @@ class DeskProposal:
     tp2: float | None = None
     tp3: float | None = None
     score: float = 0.0  # playbook confidence — NEVER a risk input
+    #: The AsymmetryScore total (live/asymmetry.py) when the runner
+    #: computed one for this candidate — the calibration variable
+    #: (execution/conviction.py).  None when the proposal carries
+    #: only the playbook's constant base score (60.0 for the QM /
+    #: levels / inversion families), which cannot be calibrated —
+    #: the desk then attaches no conviction (unscored).
+    asym_score: float | None = None
     # Measurable risk inputs (each grounded — see module docstring).
     htf_agrees: bool = True
     is_first_test: bool = True
@@ -262,6 +269,13 @@ class DeskDecision:
     # entry decision) — the single contract every path calls.
     # None when the assessment was not run (older callers).
     assessment: object = None
+    # The score-bin calibrated conviction (execution/conviction.py
+    # ConvictionResult) for the proposal's AsymmetryScore — the
+    # win rate this playbook's history actually delivered in that
+    # score bin.  None when no AsymmetryScore was computed
+    # (unscored).  Reported only: conviction NEVER gates — it
+    # never rejects, blocks, or changes an entry.
+    conviction: object = None
 
 
 @dataclass
@@ -441,11 +455,27 @@ class ConsolidatedDesk:
         band = max(a.risk_distance, b.risk_distance)
         return abs(a.entry - b.entry) <= band
 
-    def evaluate(self, proposal: DeskProposal) -> DeskDecision:
+    def evaluate(self, proposal: DeskProposal,
+                 conviction_mode: str = "fixed") -> DeskDecision:
         """Evaluate one proposal.  Returns PROPOSE, REJECT,
         ABSORBED, CONFLICT_LOST or HOLD — with the reason recorded
         in the ledger either way."""
         risk = classify_trade_risk(proposal)
+        # Score-bin calibrated conviction (P2, 2026-12-11): what
+        # win rate this playbook's history actually delivered in
+        # the candidate's AsymmetryScore bin.  Computed once, it
+        # rides every decision below — including rejections, so a
+        # refused candidate still carries its measured conviction
+        # for the record.  None when the proposal carries no
+        # AsymmetryScore (unscored).  NEVER a gate.
+        conviction = None
+        try:
+            from .conviction import calibrated_conviction
+            conviction = calibrated_conviction(
+                proposal.playbook, proposal.asym_score,
+                mode=conviction_mode)
+        except Exception:  # noqa: BLE001 — no conviction, no block
+            conviction = None
         # The unified opportunity assessment (the single contract):
         # calibrated conviction, deduplicated evidence, and the
         # entry decision.  It never overrides a hard rejection —
@@ -478,7 +508,8 @@ class ConsolidatedDesk:
             decision = DeskDecision(
                 "REJECT",
                 "no invalidation rule — unacceptable regardless of score",
-                risk, proposal, ledger=self.ledger)
+                risk, proposal, ledger=self.ledger,
+                conviction=conviction)
             self.ledger.record(proposal, "REJECT", decision.reason,
                                risk.risk_class)
             return decision
@@ -486,7 +517,8 @@ class ConsolidatedDesk:
             decision = DeskDecision(
                 "REJECT",
                 f"position cap reached ({MAX_POSITIONS})",
-                risk, proposal, ledger=self.ledger)
+                risk, proposal, ledger=self.ledger,
+                conviction=conviction)
             self.ledger.record(proposal, "REJECT", decision.reason,
                                risk.risk_class)
             return decision
@@ -502,7 +534,7 @@ class ConsolidatedDesk:
                 "HOLD",
                 "waiting for lower-TF confirmation at the zone",
                 risk, proposal, ledger=self.ledger,
-                assessment=assessment)
+                assessment=assessment, conviction=conviction)
             self.ledger.record(proposal, "HOLD", decision.reason,
                                risk.risk_class)
             return decision
@@ -522,7 +554,8 @@ class ConsolidatedDesk:
                         f"same-direction overlap with {name} "
                         f"({active_risk.risk_class} beats "
                         f"{risk.risk_class})",
-                        risk, proposal, ledger=self.ledger)
+                        risk, proposal, ledger=self.ledger,
+                        conviction=conviction)
                     self.ledger.record(
                         proposal, "ABSORBED", decision.reason,
                         risk.risk_class)
@@ -538,7 +571,8 @@ class ConsolidatedDesk:
                     f"opposite-direction conflict with {name} "
                     f"({active_risk.risk_class} beats "
                     f"{risk.risk_class})",
-                    risk, proposal, ledger=self.ledger)
+                    risk, proposal, ledger=self.ledger,
+                    conviction=conviction)
                 self.ledger.record(
                     proposal, "CONFLICT_LOST", decision.reason,
                     risk.risk_class)
@@ -549,7 +583,8 @@ class ConsolidatedDesk:
                     "HOLD",
                     f"opposite-direction conflict with {name} at "
                     f"equal risk ({risk.risk_class}) — held for review",
-                    risk, proposal, ledger=self.ledger)
+                    risk, proposal, ledger=self.ledger,
+                    conviction=conviction)
                 self.ledger.record(proposal, "HOLD", decision.reason,
                                    risk.risk_class)
                 return decision
@@ -558,7 +593,8 @@ class ConsolidatedDesk:
         self._active[proposal.playbook] = proposal
         decision = DeskDecision("PROPOSE", risk.reason, risk, proposal,
                               ledger=self.ledger,
-                              assessment=assessment)
+                              assessment=assessment,
+                              conviction=conviction)
         self.ledger.record(proposal, "PROPOSE", decision.reason,
                            risk.risk_class)
         return decision

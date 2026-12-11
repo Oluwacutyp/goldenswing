@@ -44,9 +44,39 @@ rows are ``~/workspace/gs-desk-verify/prove/ob_measurement.json``.
 Overall: win 0.33, expectancy -0.338R — the playbook loses on
 average, and only ONE cell (asian / d1_up, +0.226R) is positive.
 That is what the alert must now say.
+
+Score-bin calibration (P2, 2026-12-11)
+--------------------------------------
+A SECOND rung, on a different axis: ``calibrated_conviction``
+asks, for one candidate's AsymmetryScore total, what win rate
+this playbook's history actually delivered in that score bin.
+The first rung answers "how much edge does this (playbook,
+session, regime) cell have"; this rung answers "does this
+playbook's score predict its outcome".  Both are measurements,
+both are reported, neither gates anything.
+
+Measured on the 2026-12-11 MT5 export (M15 through Dec-11 20:45
+UTC), net of the corrected $0.24/trade spread; record
+``~/workspace/gs-conviction-verify/LANE_RECORD.md``.  Bins are
+quartiles of each strategy's own score distribution; the
+calibration formula is ``conviction_bin = (n_bin*win_bin +
+N0*win_overall) / (n_bin + N0)`` with N0 = 25, and a bin with
+n < 20 is UNCALIBRATED.  Holdout gate (house shape): chronological
+last 30%; the measured table goes live only if it beats the raw
+score on BOTH Brier score and top-minus-bottom quartile
+expectancy separation.  **Result 2026-12-11: ONE strategy passes
+— inversion** (Brier 0.2486 vs 0.2636, separation +0.398 vs
++0.359; the 48-bar-hold sensitivity passes too, 0.2487 vs 0.2637
+and +0.368 vs +0.339).  The other four measured strategies FAIL
+and ship the FIXED table (multiplier 1.0, conviction =
+score/100), even in ``"calibrated"`` mode.  The measured values
+stay in the tables as evidence, not as live weights, for the
+gate-failed strategies.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 #: Minimum samples for a cell to stand on its own; below this the
 #: session marginal (then the playbook overall) is used.
@@ -144,3 +174,278 @@ def first_touch_validated(playbook: str, session: str,
     if c is None:
         return False
     return c["expectancy"] > 0
+
+
+# -------------------------------------------------------------
+# Score-bin calibration (P2, 2026-12-11) — see module docstring.
+# -------------------------------------------------------------
+
+#: Shrinkage strength (pre-declared): a bin's win rate is pulled
+#: toward the strategy overall with N0 = 25 pseudo-observations.
+CONVICTION_N0 = 25
+#: A bin with fewer than this many setups is UNCALIBRATED.
+CONVICTION_MIN_BIN_N = 20
+
+#: Measured per-strategy per-score-quartile tables.  Each entry:
+#: the strategy overall, the quartile edges of its own score
+#: distribution, the measured bin values, and the holdout-gate
+#: evidence.  Four measured strategies FAILED the gate on
+#: 2026-12-11 — see ``gate_passed: False`` + ``gate`` — so their
+#: live behaviour is the fixed table; the measured numbers are
+#: the evidence for why.  ``"inversion"`` PASSED (see its entry)
+#: and its measured table is live in ``"calibrated"`` mode.
+MEASURED_TABLES: dict[str, dict] = {
+    "levels_h4_sup_buy": {
+        "n": 2147,
+        "overall_win": 0.3721,
+        "overall_exp": -0.1069,
+        "overall_pf": 0.829,
+        "mean_score": 37.85,
+        "edges": [32.50, 37.68, 43.20],
+        "bins": {
+            "Q1": {"n": 537, "win": 0.3203, "exp": -0.2413,
+                   "pf": 0.648, "mean_score": 28.16,
+                   "conv": 0.3226, "mult": 0.8669,
+                   "status": "calibrated"},
+            "Q2": {"n": 535, "win": 0.3589, "exp": -0.1368,
+                   "pf": 0.787, "mean_score": 35.16,
+                   "conv": 0.3595, "mult": 0.9659,
+                   "status": "calibrated"},
+            "Q3": {"n": 538, "win": 0.4108, "exp": -0.0135,
+                   "pf": 0.977, "mean_score": 40.46,
+                   "conv": 0.4091, "mult": 1.0992,
+                   "status": "calibrated"},
+            "Q4": {"n": 537, "win": 0.3985, "exp": -0.0362,
+                   "pf": 0.939, "mean_score": 47.60,
+                   "conv": 0.3973, "mult": 1.0677,
+                   "status": "calibrated"},
+        },
+        "gate_passed": False,
+        "gate": {"brier_cal": 0.2281, "brier_raw": 0.2297,
+                 "sep_cal": 0.094, "sep_raw": 0.164,
+                 "verdict": ("Brier WIN (barely) but separation "
+                             "LOSE — holdout gate FAIL")},
+    },
+    "qm_m15": {
+        "n": 100,
+        "overall_win": 0.5800,
+        "overall_exp": 0.5274,
+        "overall_pf": 2.288,
+        "mean_score": 41.16,
+        "edges": [36.76, 40.80, 45.56],
+        "bins": {
+            "Q1": {"n": 25, "win": 0.4000, "exp": 0.0486,
+                   "pf": 1.083, "mean_score": 32.65,
+                   "conv": 0.4900, "mult": 0.8448,
+                   "status": "calibrated"},
+            "Q2": {"n": 25, "win": 0.6800, "exp": 0.7534,
+                   "pf": 3.641, "mean_score": 39.15,
+                   "conv": 0.6300, "mult": 1.0862,
+                   "status": "calibrated"},
+            "Q3": {"n": 25, "win": 0.5600, "exp": 0.5567,
+                   "pf": 2.253, "mean_score": 43.39,
+                   "conv": 0.5700, "mult": 0.9828,
+                   "status": "calibrated"},
+            "Q4": {"n": 25, "win": 0.6800, "exp": 0.7511,
+                   "pf": 3.317, "mean_score": 49.46,
+                   "conv": 0.6300, "mult": 1.0862,
+                   "status": "calibrated"},
+        },
+        "gate_passed": False,
+        "gate": {"brier_cal": 0.2751, "brier_raw": 0.2568,
+                 "sep_cal": 2.858, "sep_raw": 0.872,
+                 "verdict": ("Brier LOSE (holdout n=30) though "
+                             "separation WIN — holdout gate FAIL")},
+    },
+    "levels_qm": {
+        "n": 22,
+        "overall_win": 0.6818,
+        "overall_exp": 0.6965,
+        "overall_pf": 3.131,
+        "mean_score": 40.10,
+        "edges": [36.74, 39.90, 43.33],
+        "bins": {
+            "Q1": {"n": 6, "win": 0.6667, "exp": 0.8636,
+                   "pf": 3.523, "mean_score": 34.24,
+                   "conv": 0.6818, "mult": 1.0000,
+                   "status": "flat (no separation)"},
+            "Q2": {"n": 5, "win": 0.8000, "exp": 0.9494,
+                   "pf": 5.559, "mean_score": 38.82,
+                   "conv": 0.6818, "mult": 1.0000,
+                   "status": "flat (no separation)"},
+            "Q3": {"n": 5, "win": 0.6000, "exp": 0.4804,
+                   "pf": 2.174, "mean_score": 41.40,
+                   "conv": 0.6818, "mult": 1.0000,
+                   "status": "flat (no separation)"},
+            "Q4": {"n": 6, "win": 0.6667, "exp": 0.4986,
+                   "pf": 2.461, "mean_score": 45.96,
+                   "conv": 0.6818, "mult": 1.0000,
+                   "status": "flat (no separation)"},
+        },
+        "gate_passed": False,
+        "gate": {"brier_cal": 0.2063, "brier_raw": 0.3256,
+                 "sep_cal": -0.667, "sep_raw": 0.223,
+                 "verdict": ("flat table: Q4 win 0.667 <= Q1 win "
+                             "0.667 and every bin n<20; gate FAIL")},
+    },
+    "qm_m15_daily": {
+        "n": 42,
+        "overall_win": 0.6190,
+        "overall_exp": 0.7070,
+        "overall_pf": 2.816,
+        "mean_score": 45.46,
+        "edges": [42.26, 45.35, 48.60],
+        "bins": {
+            "Q1": {"n": 11, "win": 0.7273, "exp": 1.3496,
+                   "pf": 5.786, "mean_score": 39.06,
+                   "conv": 0.6190, "mult": 1.0000,
+                   "status": "flat (no separation)"},
+            "Q2": {"n": 10, "win": 0.5000, "exp": 0.4116,
+                   "pf": 1.800, "mean_score": 43.96,
+                   "conv": 0.6190, "mult": 1.0000,
+                   "status": "flat (no separation)"},
+            "Q3": {"n": 10, "win": 0.6000, "exp": 0.2762,
+                   "pf": 1.681, "mean_score": 47.00,
+                   "conv": 0.6190, "mult": 1.0000,
+                   "status": "flat (no separation)"},
+            "Q4": {"n": 11, "win": 0.6364, "exp": 0.7244,
+                   "pf": 2.970, "mean_score": 51.81,
+                   "conv": 0.6190, "mult": 1.0000,
+                   "status": "flat (no separation)"},
+        },
+        "gate_passed": False,
+        "gate": {"brier_cal": 0.2367, "brier_raw": 0.2820,
+                 "sep_cal": 0.000, "sep_raw": 1.268,
+                 "verdict": ("flat table: Q1 win 0.727 is the "
+                             "HIGHEST (score inverted in this "
+                             "subset) and every bin n<20; gate FAIL")},
+    },
+    "inversion": {
+        "n": 2680,
+        "overall_win": 0.5216,
+        "overall_exp": 0.2560,
+        "overall_pf": 1.538,
+        "mean_score": 41.35,
+        "edges": [36.84, 41.01, 45.72],
+        "bins": {
+            "Q1": {"n": 670, "win": 0.4537, "exp": 0.0986,
+                   "pf": 1.182, "mean_score": 32.90,
+                   "conv": 0.4562, "mult": 0.8745,
+                   "status": "calibrated"},
+            "Q2": {"n": 670, "win": 0.5269, "exp": 0.2622,
+                   "pf": 1.548, "mean_score": 38.89,
+                   "conv": 0.5267, "mult": 1.0097,
+                   "status": "calibrated"},
+            "Q3": {"n": 670, "win": 0.5373, "exp": 0.2881,
+                   "pf": 1.628, "mean_score": 43.23,
+                   "conv": 0.5367, "mult": 1.0290,
+                   "status": "calibrated"},
+            "Q4": {"n": 670, "win": 0.5687, "exp": 0.3751,
+                   "pf": 1.890, "mean_score": 50.37,
+                   "conv": 0.5670, "mult": 1.0869,
+                   "status": "calibrated"},
+        },
+        "gate_passed": True,
+        "gate": {"brier_cal": 0.2486, "brier_raw": 0.2636,
+                 "sep_cal": 0.398, "sep_raw": 0.359,
+                 "verdict": ("Brier WIN and separation WIN — "
+                             "holdout gate PASS; 48-bar-hold "
+                             "sensitivity also passes (0.2487 vs "
+                             "0.2637, +0.368 vs +0.339)")},
+    },
+}
+
+
+@dataclass(frozen=True)
+class ConvictionResult:
+    """One candidate's score-bin calibrated conviction.
+
+    ``conviction`` is the calibrated win-rate estimate for the
+    candidate's score bin (a probability in [0, 1]);
+    ``multiplier`` is conviction / strategy overall win rate
+    (1.0 when the table is fixed or the bin uncalibrated).
+    ``status`` names why this value was returned — never a bare
+    number.  ``n`` is the bin's measured setup count (0 when the
+    playbook has no measured table).
+    """
+    playbook: str
+    score: float
+    conviction: float
+    multiplier: float
+    bin_label: str
+    n: int
+    status: str
+
+    def as_dict(self) -> dict:
+        return {
+            "playbook": self.playbook,
+            "score": round(self.score, 3),
+            "conviction": round(self.conviction, 4),
+            "multiplier": round(self.multiplier, 4),
+            "bin": self.bin_label,
+            "n": self.n,
+            "status": self.status,
+        }
+
+
+def _score_bin_label(score: float, edges: list[float]) -> str:
+    b = 0
+    while b < 3 and score >= edges[b]:
+        b += 1
+    return f"Q{b + 1}"
+
+
+def calibrated_conviction(playbook: str, score: float | None, *,
+                          mode: str = "fixed") -> ConvictionResult | None:
+    """Score-bin calibrated conviction for one candidate.
+
+    ``mode="fixed"`` (default) is the uncalibrated passthrough:
+    conviction = score/100, multiplier 1.0.  ``mode="calibrated"``
+    applies the measured table — but ONLY for a strategy whose
+    holdout gate passed (``gate_passed``); a gate-failed strategy
+    still returns the fixed passthrough with the gate verdict in
+    its status, so a failed calibration can never go live by
+    flipping the config.  Returns None when ``score`` is None
+    (no AsymmetryScore was computed for this candidate — the
+    caller attaches nothing).  Conviction NEVER gates: it is a
+    reported measurement, never a rejection or an entry change.
+    """
+    if score is None:
+        return None
+    score = float(score)
+    table = MEASURED_TABLES.get(str(playbook))
+    if table is None:
+        return ConvictionResult(
+            playbook=str(playbook), score=score,
+            conviction=score / 100.0, multiplier=1.0,
+            bin_label="unmeasured", n=0,
+            status="fixed — no measured table for this playbook")
+    label = _score_bin_label(score, table["edges"])
+    bin_row = table["bins"][label]
+    if mode != "calibrated" or not table.get("gate_passed"):
+        if mode == "calibrated" and not table.get("gate_passed"):
+            why = str(table.get("gate", {}).get(
+                "verdict", "holdout gate FAIL"))
+            status = f"fixed — measured table held: {why}"
+        else:
+            status = ("fixed — uncalibrated passthrough "
+                      "(conviction = score/100)")
+        return ConvictionResult(
+            playbook=str(playbook), score=score,
+            conviction=score / 100.0, multiplier=1.0,
+            bin_label=label, n=int(bin_row["n"]), status=status)
+    # Calibrated mode, gate passed: the measured bin value — with
+    # the small-n rule still applied (n < 20 -> overall win rate).
+    if int(bin_row["n"]) < CONVICTION_MIN_BIN_N:
+        return ConvictionResult(
+            playbook=str(playbook), score=score,
+            conviction=float(table["overall_win"]), multiplier=1.0,
+            bin_label=label, n=int(bin_row["n"]),
+            status=f"uncalibrated — bin {label} n={bin_row['n']} < "
+                   f"{CONVICTION_MIN_BIN_N}")
+    return ConvictionResult(
+        playbook=str(playbook), score=score,
+        conviction=float(bin_row["conv"]),
+        multiplier=float(bin_row["mult"]),
+        bin_label=label, n=int(bin_row["n"]),
+        status=str(bin_row["status"]))

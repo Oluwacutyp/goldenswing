@@ -565,6 +565,17 @@ class MT5RunnerConfig:
     # field is kept so old configs still parse; it prices
     # nothing.
     judgment_priors: str = "calibrated"
+    # SCORE-BIN CONVICTION (P2, 2026-12-11; execution/conviction.py):
+    # "fixed" (default) is the uncalibrated passthrough (conviction
+    # = score/100, multiplier 1.0).  "calibrated" applies the
+    # measured per-strategy per-score-bin table — but ONLY for a
+    # strategy whose holdout gate passed; a gate-failed strategy
+    # still returns the fixed passthrough.  Conviction NEVER gates:
+    # it is reported on the assessment, never a rejection or an
+    # entry change.  As measured 2026-12-11 only inversion passes
+    # the gate; every other measured strategy behaves as "fixed"
+    # even in "calibrated" mode.
+    conviction: str = "fixed"
     # PER-ROUTE authority overrides (completion-02): INERT
     # since the rework (2026-11-27).  The resolution it fed
     # (_judgment_route_resolution) is deleted with the
@@ -1866,6 +1877,32 @@ def _score_explanation(*, breakdown: dict | None,
             f"decision — it did not cross a threshold, because "
             f"there is none on this route.")
     flipped = bool(bd.get("flipped"))
+    # Score-bin calibrated conviction (P2, 2026-12-11): what win
+    # rate this playbook's history actually delivered in this
+    # score's bin — one plain-words line, never a gate.  The
+    # conviction rides the breakdown (attached by the runner at
+    # every breakdown site); when it is absent the line says so
+    # rather than inventing a number.
+    _conv = bd.get("conviction") or {}
+    if isinstance(_conv, dict) and _conv.get("conviction") is not None:
+        try:
+            _cv = float(_conv.get("conviction"))
+            _cm = float(_conv.get("multiplier", 1.0))
+            _cb = str(_conv.get("bin", "?"))
+            _cn = int(_conv.get("n", 0) or 0)
+            _cs = str(_conv.get("status", "") or "")
+            conviction_line = (
+                f"Calibrated conviction {_cv:.2f} "
+                f"(score bin {_cb}, {_cn} setups measured"
+                + (f", multiplier {_cm:.2f}" if _cm != 1.0 else "")
+                + f") — {_cs}. It reports what this strategy's "
+                f"scores have delivered; it does not gate the trade.")
+        except (TypeError, ValueError):
+            conviction_line = ("Calibrated conviction unmeasured for "
+                               "this score — no history to read it from.")
+    else:
+        conviction_line = ("Calibrated conviction unmeasured for this "
+                           "score — no history to read it from.")
     qualification = (
         f"predicate fired ({playbook or 'desk route'}) + geometry "
         f"floor {'passed' if geo.get('passed') is True else 'refused' if geo.get('passed') is False else 'unmeasured'} "
@@ -1882,6 +1919,7 @@ def _score_explanation(*, breakdown: dict | None,
         "contributed": contributed,
         "missing": missing,
         "flipped": flipped,
+        "conviction": conviction_line,
         "desk": {"risk_class": str(desk_risk_class),
                  "reason": str(desk_reason or ""),
                  "decision": str(desk_decision)},
@@ -17863,6 +17901,45 @@ class MT5Runner:
             score = own
         return score
 
+    def _conviction_mode(self) -> str:
+        """Score-bin conviction mode from config (P2, 2026-12-11).
+
+        ``"fixed"`` (default) is the uncalibrated passthrough
+        (conviction = score/100, multiplier 1.0).
+        ``"calibrated"`` applies the measured table — but only for
+        a strategy whose holdout gate passed; a gate-failed
+        strategy still returns the fixed passthrough (see
+        execution/conviction.py).  Any other value reads as fixed.
+        """
+        try:
+            mode = str(getattr(self.cfg, "conviction", "fixed")
+                       or "fixed").strip().lower()
+        except Exception:  # noqa: BLE001 — unconfigured is fixed
+            mode = "fixed"
+        return mode if mode in ("fixed", "calibrated") else "fixed"
+
+    def _attach_conviction(self, breakdown: dict, playbook: str,
+                           total: float) -> dict:
+        """Attach the score-bin calibrated conviction to a score
+        breakdown, in place (P2, 2026-12-11).
+
+        The conviction rides ``breakdown["conviction"]``, so every
+        consumer of the breakdown — the candidate record's
+        ``score_breakdown``, the funnel log, the score explanation
+        — carries it without further threading.  A failure here
+        must never refuse a candidate: the breakdown keeps its
+        score and the conviction is simply absent.
+        """
+        try:
+            from .conviction import calibrated_conviction
+            result = calibrated_conviction(
+                playbook, float(total), mode=self._conviction_mode())
+            if result is not None:
+                breakdown["conviction"] = result.as_dict()
+        except Exception:  # noqa: BLE001, S110 — no conviction, no block
+            pass
+        return breakdown
+
     def _clock_for_signal(self, style_key: str, frames: dict):
         """The S12 floated clock for one style: volatility regime
         from the H4 ATR baseline + per-TF structure clarity."""
@@ -18880,6 +18957,8 @@ class MT5Runner:
                 price=float(sig.entry_ref), zone_d=zone_d,
                 atr=_atr, style_key=style_key, playbook=pb.name)
             breakdown = score.breakdown()
+            self._attach_conviction(breakdown, pb.name,
+                                    float(score.total))
             if self._last_clock is not None:
                 breakdown["frame_tf"] = self._last_clock.score_tf
                 breakdown["trigger_tf"] = self._last_clock.trigger_tf
@@ -21452,7 +21531,9 @@ class MT5Runner:
                 tp1=float(targets[0]) if targets else entry,
                 tp2=float(targets[1]) if len(targets) > 1 else None,
                 tp3=float(targets[2]) if len(targets) > 2 else None,
-                score=conf, htf_agrees=htf_agrees,
+                score=conf, asym_score=(
+                    float(conf) if score is not None else None),
+                htf_agrees=htf_agrees,
                 is_first_test=is_first, opposing_zone=opposing,
                 in_killzone=in_kz, consecutive_losses=streak,
                 open_positions=open_n, invalidation=invalidation,
@@ -21460,7 +21541,8 @@ class MT5Runner:
                 regime=_regime,
                 confluence_pieces=[str(f) for f in factors],
                 first_touch_declared=_first_touch)
-            return self._desk.evaluate(proposal)
+            return self._desk.evaluate(
+                proposal, conviction_mode=self._conviction_mode())
         except Exception as _desk_exc:  # noqa: BLE001
             # A desk failure must never refuse an order by itself
             # — the order path's own hard checks still apply.
@@ -24375,6 +24457,8 @@ class MT5Runner:
             zone_d=None, atr=atr_m5, style_key="scalp",
             playbook="qm_m5")
         breakdown = dict(score.breakdown())
+        self._attach_conviction(breakdown, "qm_m5",
+                                float(score.total))
         # The score was computed FOR this candidate on its own
         # clock — the breakdown must not claim the H1 clock float.
         breakdown["frame_tf"] = "M5"
@@ -25280,6 +25364,8 @@ class MT5Runner:
             zone_d=None, atr=atr_d1, style_key="qm_d1",
             playbook="qm_d1")
         breakdown = dict(score.breakdown())
+        self._attach_conviction(breakdown, "qm_d1",
+                                float(score.total))
         if self._last_clock is not None:
             breakdown["frame_tf"] = self._last_clock.score_tf
             breakdown["trigger_tf"] = self._last_clock.trigger_tf
@@ -26505,6 +26591,7 @@ class MT5Runner:
             zone_d=None, atr=atr_v, style_key=style_key,
             playbook=name)
         breakdown = dict(score.breakdown())
+        self._attach_conviction(breakdown, name, float(score.total))
         breakdown["frame_tf"] = clock
         breakdown["trigger_tf"] = clock
         breakdown["clock_reason"] = (
@@ -26664,6 +26751,7 @@ class MT5Runner:
                        "stop": stop, "targets": targets,
                        "score": float(score.total),
                        "score_breakdown": breakdown,
+                       "conviction": breakdown.get("conviction"),
                        "desk_risk_class": desk_class,
                        "desk_decision": desk_dec},
             decision={
