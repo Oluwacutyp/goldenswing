@@ -123,7 +123,11 @@ class Playbook(abc.ABC):
     #: human description of the setup this playbook fishes for
     description: str = ""
     #: True -> candidates may enter the live P&L book.
-    #: False -> shadow/paper only: scored, logged, never in live P&L.
+    #: False -> not live: scored, logged, never in live P&L.
+    #: (There is NO shadow tier — owner order 2026-12-10.
+    #: Every registered playbook carries live=True; a playbook
+    #: is live and trading, or it is being fixed while staying
+    #: live.)
     live: bool = False
     #: Regime this playbook may fire in: "trend" (D1 bias != 0),
     #: "range" (D1 flat + defined range), or "both".  Enforced by

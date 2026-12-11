@@ -597,14 +597,16 @@ class RangeQMPlaybook(_RangeBase):
         "Quasimodo at a range edge: head beyond the edge, pullback "
         "inside, failed retest, close through the neckline. Trade "
         "to mid; stop beyond the head. "
-        "WAVE-3 VERDICT: DEMOTED to shadow (live=False) — v2 control "
-        "PF 1.15 full, H1 1.21 / H2 1.09 on the recorded window; "
-        "cannot clear PF 1.10 on both halves, and the range exit is "
-        "worse on H2. The QM stands down when a sweep fires on the "
-        "same bar (§13d mutual-exclusion fix)."
+        "WAVE-3 VERDICT: v2 control PF 1.15 full, H1 1.21 / H2 1.09 "
+        "on the recorded window; cannot clear PF 1.10 on both "
+        "halves, and the range exit is worse on H2 — the H2 fix "
+        "is the open work, and the playbook is LIVE (no-shadow "
+        "owner order 2026-12-10). The QM stands down when a sweep "
+        "fires on the same bar (§13d mutual-exclusion fix)."
     )
-    # Wave-3: DEMOTED to shadow — see the verdict in description.
-    live = False
+    # Wave-3: LIVE (no-shadow owner order 2026-12-10) — see the
+    # verdict in description.
+    live = True
     live_threshold = 60.0
     context_description = (
         "RANGE regime only (D1 flat + defined range). QM head must "
@@ -713,14 +715,16 @@ class RangeMeanReversionPlaybook(_RangeBase):
         "Rejection wick inside the edge band (touched the band, "
         "never exceeded the level) + close back inside. Trade to "
         "mid; stop beyond the wick extreme. "
-        "WAVE-3 VERDICT: DEMOTED to shadow (live=False) — v2 control "
-        "PF 0.99 full, H1 0.83 / H2 1.32 on the recorded window; the "
-        "range exit is worse, and the 3x wick filter is worse than "
-        "2x. Weakest range signal by construction (wick only, no "
-        "sweep, no displacement)."
+        "WAVE-3 VERDICT: v2 control PF 0.99 full, H1 0.83 / H2 1.32 "
+        "on the recorded window; the range exit is worse, and the "
+        "3x wick filter is worse than 2x — the exit fix is the open "
+        "work, and the playbook is LIVE (no-shadow owner order "
+        "2026-12-10). Weakest range signal by construction (wick "
+        "only, no sweep, no displacement)."
     )
-    # Wave-3: DEMOTED to shadow — see the verdict in description.
-    live = False
+    # Wave-3: LIVE (no-shadow owner order 2026-12-10) — see the
+    # verdict in description.
+    live = True
     live_threshold = 60.0
     # §14c quality-control knob: the wick/body floor.  Default 2.0
     # (as shipped); the 3x candidate was tested on the same window
@@ -795,28 +799,28 @@ class RangeCompressionBreakoutPlaybook(_RangeBase):
         "uncalibrated). Live exit stays v2 with the attainable-R "
         "refusal to the measured move; the ladder was measured and "
         "rejected. "
-        "WAVE-3 VERDICT (coordinator, 2026-12-10): DEMOTED to shadow "
-        "(live=False) — the v2 + new stop + refusal arm clears PF "
-        "1.10 on both halves (full +5.7R PF 3.78, H1 4.07 / H2 3.48) "
-        "but on n=7 total trades with H2 n=3: PF on 3 trades is not "
-        "a measurement of an edge, and the H2-R margin over the v2 "
-        "control is 0.1R. The programme's trade-count standard "
-        "(Wave-2 rule: >=30 trades per half) is what makes a PF "
-        "number evidence; 3 trades cannot clear it. The structural "
-        "stop, the refusal, the absorption read and the computed "
-        "score stay in the code and the shadow book grades the "
-        "playbook — it can be re-tested and promoted on a longer "
-        "window, never on this one."
+        "WAVE-3 VERDICT (coordinator, 2026-12-10): the v2 + new "
+        "stop + refusal arm clears PF 1.10 on both halves (full "
+        "+5.7R PF 3.78, H1 4.07 / H2 3.48) but on n=7 total trades "
+        "with H2 n=3: PF on 3 trades is not a measurement of an "
+        "edge, and the H2-R margin over the v2 control is 0.1R. "
+        "The programme's trade-count standard (Wave-2 rule: >=30 "
+        "trades per half) is what makes a PF number evidence; "
+        "3 trades cannot clear it. The structural stop, the "
+        "refusal, the absorption read and the computed score stay "
+        "in the code — the playbook is LIVE (no-shadow owner order "
+        "2026-12-10) and can be re-tested on a longer window, "
+        "never on this one."
     )
     # Wave-3: the attainable-R refusal IS adopted for this playbook
     # (v2 + new stop + refusal: full R +5.7, PF 3.78, H1 4.07 /
     # H2 3.48 — improves on the v2 control on every half; n=7,
     # thin, stated in the record).
     enforce_attainable_r = True
-    # Wave-3 (coordinator): DEMOTED to shadow — see the verdict in
-    # description.  The arm numbers are real but n=3 in H2 cannot
-    # establish an edge.
-    live = False
+    # Wave-3 (coordinator): LIVE (no-shadow owner order
+    # 2026-12-10) — see the verdict in description.  The arm
+    # numbers are real but n=3 in H2 cannot establish an edge.
+    live = True
     live_threshold = 60.0
     context_description = (
         "RANGE regime only (D1 flat + defined range, compressed). "

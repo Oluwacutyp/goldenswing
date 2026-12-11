@@ -608,8 +608,7 @@ class TrendImpulsePullbackPlaybook(_TrendMomentumBase):
 
 class TrendMomentumAccelerationPlaybook(_TrendMomentumBase):
     name = "trend_momentum_acceleration"
-    # Slice S4 (audit §4): DEMOTED to shadow (live=False)
-    # 2026-12-11 — the D1-formed (swing) instance cannot
+    # Slice S4 (audit §4): the D1-formed (swing) instance cannot
     # clear PF 1.10 on both halves after re-scoping: H2 PF
     # 0.24 (control) / 0.34 (ladder) on n=9, R -5.65 / -4.92
     # (recorded OANDA window, 2024-10-01 -> 2026-10-11);
@@ -619,30 +618,23 @@ class TrendMomentumAccelerationPlaybook(_TrendMomentumBase):
     # 1.85 on the ladder, 74 trades, R +13.88) and adopts
     # the ladder — but the live runner trades BOTH
     # formation clocks for a live class and there is no
-    # per-clock gate, so keeping the class live would keep
-    # the losing swing instance trading live.  Flagged, not
-    # deleted: the fix path is the D1 swing re-scope (the
-    # velocity gate + a trend-phase/regime filter for the
-    # swing clock — the H2 failure is the parabolic-top /
+    # per-clock gate, so the losing swing instance trades
+    # live too.  The class is LIVE (no-shadow owner order
+    # 2026-12-10: no playbook is turned off for failing a
+    # bar; a failing playbook is fixed, not ruled off) —
+    # the fix path is the D1 swing re-scope (the velocity
+    # gate + a trend-phase/regime filter for the swing
+    # clock — the H2 failure is the parabolic-top /
     # sharp-reversal mode, where a momentum-continuation
-    # entry at the top gets stopped on the reversal).  When
-    # the D1 re-scope clears the gate, the class returns to
-    # live with the ladder as its default (adopted below).
-    # NOTE: the SHADOW derivation in mt5_config.py is
-    # ROSTER-only, so this demotion rides the class flag
-    # (read by confluence.py + runner.py) and does NOT
-    # appear in SHADOW_PLAYBOOK_NAMES — the parent must
-    # verify the engine stops ordering acceleration setups
-    # after the pull, and the /status shadow list needs a
-    # scheduled-family extension (follow-up).
-    live = False
+    # entry at the top gets stopped on the reversal).
+    live = True
     # Slice S4 (audit §4(b)): the ladder is adopted — the
     # pre-registered A/B (tests/test_gs_trend.py) adopts it
     # on BOTH formation clocks (H4: H2 R 9.00 -> 10.20, H2
     # PF 1.72 -> 1.85, full R 12.15 -> 13.88; D1: H2 R
     # -5.65 -> -4.92, H2 PF 0.24 -> 0.34, full R -1.71 ->
-    # -0.95).  The default is the adopted arm, so the class
-    # returns to live on the ladder.
+    # -0.95).  The default is the adopted arm; the class is
+    # live on the ladder.
     default_exit_mode = "ladder"
     description = (
         "Trend momentum acceleration: inside an established "

@@ -29,19 +29,17 @@ VALIDATION (scripts/validate_new_playbooks.py, OANDA XAUUSD H1
 PF 0.68, negative in BOTH halves (-18.6 / -20.8).  That is the
 historical MAP, kept as measured: standalone on H1 under the shared
 fixed-exit discipline, capitulation spikes reclaimed, then failed.
-STATUS: SHADOW (ROSTER S2 Wave-2, audit §9).  Promoted to live demo
-by owner directive 2026-10-22; demoted to shadow on the re-scope
-experiment below.  The re-scope (same window, same exit) found no
-variant clearing PF 1.10 on both halves with >= 30 trades:
+STATUS: LIVE (no-shadow owner order 2026-12-10).  Promoted to live
+demo by owner directive 2026-10-22; the re-scope experiment below
+found no variant clearing PF 1.10 on both halves with >= 30 trades:
 zone-only (spike extreme at a session pool / fresh HTF zone, 0.5 ATR
 POI band) 51 trades PF 0.65, H1 PF 0.46 / H2 PF 1.06; zone +
 displacement (reclaim bar body >= 1.0 ATR and >= 1.5x avg body)
 5 trades PF 1.00; zone + displacement + attainable-entry (R to the
 first pool >= 1.50R floor) 0 trades — all 5 refused, R to first pool
-0.05-0.48R; zone + attainable 2 trades.  Demoted means scored and
-logged, never in live P&L (Playbook.live = False).  The detector is
-unchanged — the setup still evaluates; only live-book membership
-changed.
+0.05-0.48R; zone + attainable 2 trades.  The re-scope is still the
+open fix work — a failing playbook is fixed, not ruled off.  The
+detector is unchanged — the setup still evaluates.
 """
 from __future__ import annotations
 
@@ -59,10 +57,10 @@ VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve is validated by R totals, not by scoring (fvg_limit rule).
 SLEEVE_BASE_SCORE = 60.0
-#: SHADOW marker (ROSTER S2 Wave-2, audit §9): the playbook is
-#: demoted — scored and logged, never in live P&L.  The detector is
-#: unchanged; only live-book membership changed.
-SHADOW = True
+#: ROSTER S2 Wave-2, audit §9: no re-scope variant cleared
+#: PF 1.10 on both halves — the re-scope is the open fix work.
+#: The detector is unchanged; the playbook is LIVE (no-shadow
+#: owner order 2026-12-10).
 #: Fresh-low lookback for the spike (bars).
 FRESH_LOW_BARS = 20
 #: Reclaim window after the spike bar (bars, inclusive of the spike bar).
@@ -182,10 +180,10 @@ class VReversalPlaybook(Playbook):
         "Capitulation spike (fresh low/high + rejection wick) + reclaim "
         "of the spike midpoint within 3 bars; enter on the reclaim close"
     )
-    #: SHADOW (ROSTER S2 Wave-2, audit §9): no re-scope variant
-    #: cleared PF 1.10 on both halves — scored and logged, never in
-    #: live P&L (base.Playbook.live).
-    live = False
+    #: LIVE (no-shadow owner order 2026-12-10): no re-scope
+    #: variant cleared PF 1.10 on both halves — the re-scope is
+    #: the open fix work.
+    live = True
     live_threshold = 0.0  # every reclaim is graded
     context_description = (
         "XAUUSD H1, any session. Entry is the reclaim close; stop is the "

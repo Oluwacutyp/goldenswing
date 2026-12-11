@@ -345,15 +345,15 @@ def test_score_uncalibrated_marker():
     assert SCORE_CALIBRATED is False
 
 
-def test_demoted_to_shadow_zero_entry_window():
-    """§16b demotion: the chain fired ZERO times on the full
-    recorded validation window (11,987 bars, 0 trades on both
-    arms — see ``prove/narrative/ab_narrative.json``), so it
-    clears PF 1.10 on neither half and is DEMOTED: live off,
-    SHADOW on, ladder unadopted.  ``candidates()`` still runs so
-    the shadow book can grade it.
+def test_zero_entry_window_still_live():
+    """§16b: the chain fired ZERO times on the full recorded
+    validation window (11,987 bars, 0 trades on both arms —
+    see ``prove/narrative/ab_narrative.json``), so it clears
+    PF 1.10 on neither half and the ladder is unadopted.
+    ``candidates()`` still runs.  The playbook is LIVE
+    (no-shadow owner order 2026-12-10) while the STATE 3
+    machine fix runs — a failing playbook is fixed, not
+    ruled off.
     """
-    from goldenswing.playbooks.narrative import SHADOW
-    assert PB.live is False
-    assert SHADOW is True
+    assert PB.live is True
     assert LADDER_ADOPTED is False

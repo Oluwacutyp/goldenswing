@@ -529,19 +529,17 @@ def test_pullback_stays_live_control_default():
         == "control"
 
 
-def test_acceleration_demoted_to_shadow_ladder_default():
-    """The acceleration is demoted to shadow: its D1-formed
-    (swing) instance cannot clear PF 1.10 on H2 on either
-    arm (PF 0.24 control / 0.34 ladder, n=9, R -5.65 /
-    -4.92) and the ladder does not restore it.  Flagged,
-    not deleted — fix path: the D1 swing re-scope (the
-    velocity gate + a trend-phase/regime filter for the
-    swing clock; the H2 failure is the parabolic-top /
-    sharp-reversal mode).  The H4-formed instance DOES
-    clear (H1 PF 1.18 / H2 PF 1.85 ladder) and adopts the
-    ladder, which is the default when the class returns
-    to live."""
-    assert TrendMomentumAccelerationPlaybook.live is False
+def test_acceleration_live_ladder_default():
+    """The acceleration is LIVE (no-shadow owner order 2026-12-10):
+    its D1-formed (swing) instance cannot clear PF 1.10 on H2 on
+    either arm (PF 0.24 control / 0.34 ladder, n=9, R -5.65 /
+    -4.92) and the ladder does not restore it — the D1 swing
+    re-scope is the open fix work (the velocity gate + a
+    trend-phase/regime filter for the swing clock; the H2
+    failure is the parabolic-top / sharp-reversal mode).  The
+    H4-formed instance DOES clear (H1 PF 1.18 / H2 PF 1.85
+    ladder) and adopts the ladder, which is the default."""
+    assert TrendMomentumAccelerationPlaybook.live is True
     assert TrendMomentumAccelerationPlaybook.default_exit_mode \
         == "ladder"
 

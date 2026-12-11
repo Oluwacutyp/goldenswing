@@ -27,8 +27,7 @@ import pytest
 
 from goldenswing.confluence import ConfluenceEngine
 from goldenswing.execution.learning import TradeJournal
-from goldenswing.execution.mt5_config import (
-    EXECUTE_PLAYBOOK_NAMES, SHADOW_PLAYBOOK_NAMES)
+from goldenswing.execution.mt5_config import EXECUTE_PLAYBOOK_NAMES
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.execution.risk import RiskGuards
 from goldenswing.golden.detector import playbook_of
@@ -287,10 +286,10 @@ def test_confluence_live_book_not_shadow():
     assert len(rep.live_outcomes) == 1  # the candidate books live
 
 
-def test_qm_d1_is_executing_in_config_not_shadow():
+def test_qm_d1_is_executing_in_config():
     """Owner directive 2026-10-22: qm_d1 executes — the roster of
-    record lists it as executing, never shadow."""
-    assert "qm_d1" not in SHADOW_PLAYBOOK_NAMES
+    record lists it as executing.  There is no shadow tier
+    (owner order 2026-12-10)."""
     assert "qm_d1" in EXECUTE_PLAYBOOK_NAMES
     assert QMD1Playbook.live is True
 

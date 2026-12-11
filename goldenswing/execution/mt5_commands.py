@@ -46,7 +46,7 @@ from ..alerts.commands import (CommandContext, CommandResult,
                                last_journal_manifest,
                                next_button_rows,
                                write_journal_slice)
-from .mt5_config import (EXECUTE_PLAYBOOK_NAMES, SHADOW_PLAYBOOK_NAMES,
+from .mt5_config import (EXECUTE_PLAYBOOK_NAMES,
                         describe_change, parse_set)
 
 #: name -> (description, handler).  Populated by @mt5_command.
@@ -486,7 +486,7 @@ def _mt5_menu(ctx: CommandContext, args: list[str]) -> CommandResult:
         reply_markup=MENU_KEYBOARD)
 
 
-@mt5_command("/playbooks", "per-playbook state: executing vs shadow, on/off, signal counts")
+@mt5_command("/playbooks", "per-playbook state: executing, on/off, signal counts")
 def _mt5_playbooks(ctx: CommandContext, args: list[str]) -> CommandResult:
     ctrl = _control(ctx)
     enabled: dict[str, bool] = {}
@@ -495,18 +495,12 @@ def _mt5_playbooks(ctx: CommandContext, args: list[str]) -> CommandResult:
         enabled = (ctrl.get_live_config().get("playbooks") or {})
         counts = (ctrl.blocked_stats().get("signal_counts") or {})
     lines = [fmt_section("🎯", "MT5 PLAYBOOKS"),
-             "executing = may order · shadow = evaluated + logged, "
-             "never ordered", ""]
+             "all 31 playbooks are live and executing — there is "
+             "no shadow tier (owner order 2026-12-10)", ""]
     for name in EXECUTE_PLAYBOOK_NAMES:
         on = enabled.get(name, True)
         mark = "✅" if on else "⏸️"
         lines.append(f"  {mark} {name}: executing, "
-                     f"{'on' if on else 'off'}, "
-                     f"signals {counts.get(name, 0)}")
-    for name in SHADOW_PLAYBOOK_NAMES:
-        on = enabled.get(name, True)
-        mark = "✅" if on else "⏸️"
-        lines.append(f"  {mark} {name}: shadow, "
                      f"{'on' if on else 'off'}, "
                      f"signals {counts.get(name, 0)}")
     lines += ["", "Toggle with `/set playbook.<name> on/off` "

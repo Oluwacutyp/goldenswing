@@ -57,9 +57,9 @@ same window).  STATUS: LIVE on the demo (owner directive
 2026-10-22).  The map reading does not gate execution; forward
 live-demo performance is the verdict.
 
-WAVE-2 GROUP D VERDICT (2026-12-10, audit §8 — DEMOTED TO SHADOW):
-the entry-level re-scope experiment on the same window could not
-restore the edge (PF >= 1.10 on both halves, >= 30 trades each —
+WAVE-2 GROUP D VERDICT (2026-12-10, audit §8): the entry-level
+re-scope experiment on the same window could not restore the
+edge (PF >= 1.10 on both halves, >= 30 trades each —
 pre-registered in tests/test_gs_roster_inversion_turtle.py).
 Primary arm either (rejection-leg FVG at a session pool — frozen
 Asia edge — OR at a fresh HTF zone — H4 swing level within 100
@@ -68,12 +68,13 @@ PF 0.47, H1 9 trades -4.4R PF 0.00 / H2 19 trades -2.5R PF 0.71.
 Diagnostics: session-only 19 trades, -5.9R, PF 0.34 (H1 6 trades
 PF 0.00); htf-only 17 trades, -0.9R, PF 0.86 (H1 6 trades PF 0.00
 / H2 11 trades +1.8R PF 1.44 — H2 alone is not a restoration).
-The level was the failure and re-scoping it made the book worse,
-so per the brief the playbook is DEMOTED (live = False,
-SHADOW = True), not laddered — no ladder was tested, none adopted
+The level was the failure and re-scoping it made the book worse
+— the level re-scope is still the open fix work — but the
+playbook is LIVE (no-shadow owner order 2026-12-10: no playbook
+is turned off for failing a bar; a failing playbook is fixed,
+not ruled off), not laddered — no ladder was tested, none adopted
 (LADDER_ADOPTED = False).  The score was never calibrated OOS
-(SCORE_CALIBRATED = False); the 2026-10-22 live-demo promotion is
-superseded by this demotion — the demo no longer trades it.
+(SCORE_CALIBRATED = False).
 """
 from __future__ import annotations
 
@@ -114,21 +115,14 @@ LEVEL_TOL_ATR = 0.5
 HTF_ZONE_FRESH_BARS = 100
 #: Wave-2 Group D (audit §8): the level re-scope below was an
 #: EXPERIMENT, run 2026-12-10 — it did NOT restore the edge, so
-#: the playbook is DEMOTED (live = False, SHADOW = True) and the
-#: re-scope stays an experiment helper, never the live entry.
+#: the re-scope stays an experiment helper, never the live entry.
 #: ``LADDER_ADOPTED`` stays False (no ladder without a restored
 #: edge); ``SCORE_CALIBRATED`` stays False — the placeholder 60.0
 #: was never calibrated OOS and must not rank against the anchor.
+#: The playbook stays LIVE (no-shadow owner order 2026-12-10)
+#: while the level fix work runs.
 LADDER_ADOPTED = False
 SCORE_CALIBRATED = False
-#: Demotion marker (audit §8 / brief §8): DEMOTED to shadow by
-#: Wave-2 Group D (2026-12-10) — no entry level restored the edge
-#: (see the verdict in the module docstring).  ``live = False`` with
-#: this flag is the repo's existing demotion mechanism (base.py:
-#: "False -> shadow/paper only: scored, logged, never in live
-#: P&L").  The playbook is flagged, never deleted — ``candidates()``
-#: still runs so the shadow book can grade it.
-SHADOW = True
 
 
 def _band_distance(bottom: float, top: float, level: float) -> float:
@@ -509,12 +503,13 @@ class TurtleSoupPlaybook(Playbook):
         "holding retracement into the rejection-leg FVG — enter at "
         "the FVG near edge"
     )
-    live = False  # DEMOTED to shadow, Wave-2 Group D 2026-12-10
-    # (audit §8): no re-scoped level restored the edge — the primary
-    # either arm (session pool OR fresh HTF zone) is 28 trades,
-    # -6.8R, PF 0.47 (H1 9 trades, -4.4R, PF 0.00 / H2 19 trades,
+    live = True  # LIVE (no-shadow owner order 2026-12-10): no
+    # re-scoped level restored the edge — the primary either arm
+    # (session pool OR fresh HTF zone) is 28 trades, -6.8R,
+    # PF 0.47 (H1 9 trades, -4.4R, PF 0.00 / H2 19 trades,
     # -2.5R, PF 0.71); session-only -5.9R PF 0.34, htf-only -0.9R
-    # PF 0.86.  Shadow: scored/logged, never in live P&L.
+    # PF 0.86.  The level fix is open work; the playbook trades
+    # live while it runs.
     live_threshold = 0.0  # every holding retracement is graded
     context_description = (
         "XAUUSD H1, any session. Entry at the rejection-leg FVG near "

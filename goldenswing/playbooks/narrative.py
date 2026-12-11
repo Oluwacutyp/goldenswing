@@ -20,22 +20,23 @@ the chain.  The old docstring's "can still arm on its swings"
 degradation is removed: it never fires, it is refused.
 
 ROSTER Wave-3 Group G verdict (audit §16, measured 2026-12-10):
-DEMOTED to shadow (``live = False``, ``SHADOW = True``).  The chain
-was wired through its own STATE 5 ladder and run over the full
-recorded validation window (vendored OANDA XAUUSD H1 2024-10-01 ->
-2026-10-11, 11,987 bars; H4/D1 resampled from the feed, no M15/M5
-available): it reached ENTRY ZERO times — 0 trades on both arms,
-+0.0R, PF undefined on both halves — so it cannot clear the PF 1.10
-bar on either half, and the ladder was NOT adopted (no evidence
-either way; ``LADDER_ADOPTED`` stays False).  The machine arms
-(757 APPROACH bars) and sweeps (6,605 SWEEP bars) but NEVER validates
-displacement — states 3/4/5 were never visited in 11,947 scanned
-bars.  The wiring (ladder, degraded refusal, chain-strength score)
-stays in place and ``candidates()`` still runs so the shadow book can
-grade it; the playbook is flagged, never deleted.  What would restore
-it is a chain that actually completes on real frames — that is a
-machine fix (STATE 3 displacement on the entry frame), not an exit
-change — and any restore must re-measure on this same window first.
+the chain was wired through its own STATE 5 ladder and run over
+the full recorded validation window (vendored OANDA XAUUSD H1
+2024-10-01 -> 2026-10-11, 11,987 bars; H4/D1 resampled from the
+feed, no M15/M5 available): it reached ENTRY ZERO times — 0 trades
+on both arms, +0.0R, PF undefined on both halves — so it cannot
+clear the PF 1.10 bar on either half, and the ladder was NOT
+adopted (no evidence either way; ``LADDER_ADOPTED`` stays False).
+The machine arms (757 APPROACH bars) and sweeps (6,605 SWEEP bars)
+but NEVER validates displacement — states 3/4/5 were never visited
+in 11,947 scanned bars.  The wiring (ladder, degraded refusal,
+chain-strength score) stays in place and ``candidates()`` still
+runs.  What would restore it is a chain that actually completes on
+real frames — that is a machine fix (STATE 3 displacement on the
+entry frame), not an exit change — and any restore must re-measure
+on this same window first.  The playbook is LIVE (no-shadow owner
+order 2026-12-10: no playbook is turned off for failing a bar;
+a failing playbook is fixed, not ruled off).
 """
 
 from __future__ import annotations
@@ -68,18 +69,13 @@ SCORE_CALIBRATED = False
 #: v2 exit exactly as shipped.
 LADDER_ADOPTED = False
 
-#: Demotion marker (audit §16 / brief §13): DEMOTED to shadow by
-#: Wave-3 Group G (2026-12-10) — the chain reached ENTRY zero times
-#: on the full recorded validation window (see the verdict in the
+#: ROSTER §16 / brief §13: the chain reached ENTRY zero times on
+#: the full recorded validation window (see the verdict in the
 #: module docstring), so it clears PF 1.10 on neither half.
-#: ``live = False`` with this flag is the repo's existing demotion
-#: mechanism (base.py: "False -> shadow/paper only: scored, logged,
-#: never in live P&L").  The playbook is flagged, never deleted —
-#: ``candidates()`` still runs so the shadow book can grade it.
 #: ``LADDER_ADOPTED`` stays False (no ladder without a measured
 #: edge); ``SCORE_CALIBRATED`` stays False (no score-vs-R rows exist
-#: to calibrate on).
-SHADOW = True
+#: to calibrate on).  The playbook stays LIVE (no-shadow owner
+#: order 2026-12-10) while the STATE 3 machine fix runs.
 
 #: Default exit arm while the ladder is unadopted.
 DEFAULT_EXIT_MODE = "control"
@@ -369,7 +365,9 @@ class NarrativePlaybook(Playbook):
     description = ("Full institutional chain: HTF zone -> liquidity "
                    "sweep -> displacement -> CHoCH/BOS + FVG -> "
                    "entry at FVG/OB/breaker/mitigation block.")
-    live = False  # DEMOTED to shadow, Wave-3 Group G 2026-12-10
+    live = True  # LIVE (no-shadow owner order 2026-12-10): the
+    # chain reached ENTRY zero times on the validation window —
+    # the STATE 3 machine fix is the open work.
     regime_scope = "both"
     requires_narrative_chain = True
     live_threshold = MIN_CHAIN_SCORE

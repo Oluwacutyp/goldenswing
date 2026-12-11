@@ -594,14 +594,15 @@ def test_registry_partition_and_posture():
         # origination, owner order 2026-11-25).
         assert spec not in ROSTER_SPECS
     # Slice S4: the pullback stays live (clears PF 1.10 on
-    # both halves, both clocks, both arms); the
-    # acceleration is demoted to shadow (its D1-formed
-    # swing instance cannot clear PF 1.10 on H2 on either
-    # arm — PF 0.24 control / 0.34 ladder, n=9 — and the
-    # ladder does not restore it; flagged, not deleted,
-    # fix path in the class comment + tests/test_gs_trend.py).
+    # both halves, both clocks, both arms); the acceleration
+    # is LIVE too (no-shadow owner order 2026-12-10) — its
+    # D1-formed swing instance cannot clear PF 1.10 on H2 on
+    # either arm (PF 0.24 control / 0.34 ladder, n=9) and the
+    # ladder does not restore it; the D1 swing re-scope is the
+    # open fix work (see the class comment +
+    # tests/test_gs_trend.py).
     assert TrendImpulsePullbackPlaybook.live is True
-    assert TrendMomentumAccelerationPlaybook.live is False
+    assert TrendMomentumAccelerationPlaybook.live is True
     assert {s.name for s in ROSTER_SPECS} | {
         s.name for s in NATIVE_SPECS} | {
         s.name for s in VOL_SPECS} | {

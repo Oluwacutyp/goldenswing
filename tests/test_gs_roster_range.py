@@ -416,7 +416,7 @@ def test_ab_sweep_refusal_and_compression_block_rejected():
         rng_arm["full"]["total_r"], abs=1e-9)
 
 
-def test_ab_qm_range_exit_rejected_and_demoted():
+def test_ab_qm_range_exit_rejected_and_not_restored():
     df = _load_oanda()
     h4f = _h4(df)
     mid = len(df) // 2
@@ -429,12 +429,13 @@ def test_ab_qm_range_exit_rejected_and_demoted():
     assert default["full"]["total_r"] == pytest.approx(
         control["full"]["total_r"], abs=1e-9)
     # After the range exit, QM cannot clear PF 1.10 on both halves on
-    # its live (v2 control) arm -> demoted to shadow.
+    # its live (v2 control) arm — the H2 fix is the open work, and
+    # the playbook stays LIVE (no-shadow owner order 2026-12-10).
     assert control["h2"]["pf"] < 1.10
-    assert RangeQMPlaybook.live is False
+    assert RangeQMPlaybook.live is True
 
 
-def test_ab_meanrev_range_exit_and_wick3x_rejected_and_demoted():
+def test_ab_meanrev_range_exit_and_wick3x_rejected_and_not_restored():
     df = _load_oanda()
     h4f = _h4(df)
     mid = len(df) // 2
@@ -456,19 +457,21 @@ def test_ab_meanrev_range_exit_and_wick3x_rejected_and_demoted():
           f"H2 PF={wick3['h2']['pf']:.2f}")
     assert wick3["full"]["total_r"] < control["full"]["total_r"]
     assert wick3["full"]["pf"] < control["full"]["pf"]
-    # Cannot clear PF 1.10 on both halves on its live arm -> demoted.
+    # Cannot clear PF 1.10 on both halves on its live arm — the
+    # exit fix is the open work, and the playbook stays LIVE
+    # (no-shadow owner order 2026-12-10).
     assert control["h1"]["pf"] < 1.10
-    assert RangeMeanReversionPlaybook.live is False
+    assert RangeMeanReversionPlaybook.live is True
 
 
 def test_ab_breakout_ladder_rejected_stop_and_refusal_adopted():
     """Breakout: the ladder fails the adoption rule vs the v2 control
     (H2 R worse), but the structural stop + fill-R refusal package
-    passes it on the numbers — and the playbook is STILL DEMOTED
-    (coordinator, 2026-12-10): the live arm is v2 + new stop +
+    passes it on the numbers — and the playbook is STILL LIVE
+    (no-shadow owner order 2026-12-10): the live arm is v2 + new stop +
     refusal on n=7 total trades with H2 n=3, so PF 3.48 on 3 trades
     is not a measurement of an edge, and the H2-R margin over the
-    v2 control is 0.1R.  The arm numbers below are real and stay
+    v2 control is 0.1R.  The longer-window re-test is the open work.  The arm numbers below are real and stay
     pinned; the adoption decision is what changes — a PF number
     needs trades behind it (Wave-2 rule: >=30 per half)."""
     df = _load_oanda()
@@ -525,10 +528,10 @@ def test_ab_breakout_ladder_rejected_stop_and_refusal_adopted():
     assert live["full"]["total_r"] >= control["full"]["total_r"]
     assert live["h1"]["pf"] >= 1.10 and live["h2"]["pf"] >= 1.10
     # ... but the arm is n=7 with H2 n=3: the PF numbers are real
-    # yet carry no evidence weight, so the playbook demotes to
-    # shadow (coordinator judgement — see the class verdict).  The
-    # stop, refusal, absorption read and computed score stay in the
-    # code and the shadow book grades it.
+    # yet carry no evidence weight — the longer-window re-test is
+    # the open work, and the playbook stays LIVE (no-shadow owner
+    # order 2026-12-10).  The stop, refusal, absorption read and
+    # computed score stay in the code.
     assert live["full"]["trades"] == 7
     assert live["h2"]["trades"] == 3
-    assert RangeCompressionBreakoutPlaybook.live is False
+    assert RangeCompressionBreakoutPlaybook.live is True

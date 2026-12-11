@@ -48,21 +48,24 @@ trade per 9 bars), and fading.  Executes with the standard gate;
 treat as the weakest live sleeve and re-validate on the next window
 before trusting it further.
 
-WAVE-2 GROUP D VERDICT (2026-12-10, audit §5 — DEMOTED TO SHADOW):
-the HTF-context experiment on the same window could not restore H2
-(PF >= 1.10 on both halves, >= 30 trades each — pre-registered in
+WAVE-2 GROUP D VERDICT (2026-12-10, audit §5): the HTF-context
+experiment on the same window could not restore H2 (PF >= 1.10 on
+both halves, >= 30 trades each — pre-registered in
 tests/test_gs_roster_inversion_turtle.py).  Primary arm htf_fresh
 (D1+H4 bias agreement + inversion within 24 bars of formation):
 313 trades, +21.7R, PF 1.10, H1 +22.8R PF 1.22 / H2 -1.1R PF 0.99.
 Diagnostics: htf-only 388 trades, +31.3R, PF 1.12, H2 -9.9R PF 0.93;
 fresh-only 1036 trades, +79.1R, PF 1.11, H2 +13.1R PF 1.04; d1-only
 569 trades, +24.3R, PF 1.06, H2 -10.9R PF 0.95.  Every gated arm
-still fails H2, so per the brief the playbook is DEMOTED (live =
-False, SHADOW = True), not laddered — no ladder was tested, none
-adopted (LADDER_ADOPTED = False).  Per-family measurement on the
-control (family_measurement): mean MFE 1.80R, mean MAE 0.80R,
-target reach 66.3% at 1.0R / 55.4% at 1.5R, median hold 1 bar.
-The score was never calibrated OOS (SCORE_CALIBRATED = False).
+still fails H2 — the edge is thin and fading, and the HTF-gate fix
+is still the open work — but the playbook is LIVE (no-shadow owner
+order 2026-12-10: no playbook is turned off for failing a bar;
+a failing playbook is fixed, not ruled off), not laddered — no
+ladder was tested, none adopted (LADDER_ADOPTED = False).
+Per-family measurement on the control (family_measurement): mean
+MFE 1.80R, mean MAE 0.80R, target reach 66.3% at 1.0R / 55.4% at
+1.5R, median hold 1 bar.  The score was never calibrated OOS
+(SCORE_CALIBRATED = False).
 """
 from __future__ import annotations
 
@@ -88,22 +91,15 @@ ZONE_MAX_AGE = 100
 #: CHOCH_FRESH_BARS = 24.
 HTF_FRESH_BARS = 24
 #: Wave-2 Group D (audit §5): the HTF gate below was an EXPERIMENT,
-#: run 2026-12-10 — it did NOT restore H2, so the playbook is
-#: DEMOTED (live = False, SHADOW = True) and the gate stays an
+#: run 2026-12-10 — it did NOT restore H2, so the gate stays an
 #: experiment helper, never the live entry.  ``LADDER_ADOPTED``
 #: stays False (no ladder without a restored edge);
 #: ``SCORE_CALIBRATED`` stays False — the placeholder 60.0 was
 #: never calibrated OOS and must not rank against the anchor.
+#: The playbook stays LIVE (no-shadow owner order 2026-12-10)
+#: while the HTF-gate fix work runs.
 LADDER_ADOPTED = False
 SCORE_CALIBRATED = False
-#: Demotion marker (audit §5 / brief §7): DEMOTED to shadow by
-#: Wave-2 Group D (2026-12-10) — no HTF gate restored H2 (see the
-#: verdict in the module docstring).  ``live = False`` with this
-#: flag is the repo's existing demotion mechanism (base.py:
-#: "False -> shadow/paper only: scored, logged, never in live
-#: P&L").  The playbook is flagged, never deleted — ``candidates()``
-#: still runs so the shadow book can grade it.
-SHADOW = True
 
 
 class _Engine:
@@ -367,12 +363,13 @@ class InversionPlaybook(Playbook):
         "Broken FVG flips support <-> resistance; enter on the first "
         "retest of the inverted gap"
     )
-    live = False  # DEMOTED to shadow, Wave-2 Group D 2026-12-10
-    # (audit §5): no HTF gate restored H2 — the primary htf_fresh
-    # arm is 313 trades, +21.7R, PF 1.10 full but H2 -1.1R PF 0.99
+    live = True  # LIVE (no-shadow owner order 2026-12-10): the
+    # HTF gate did not restore H2 — the primary htf_fresh arm is
+    # 313 trades, +21.7R, PF 1.10 full but H2 -1.1R PF 0.99
     # (H1 +22.8R PF 1.22); htf-only H2 -9.9R PF 0.93; fresh-only H2
     # +13.1R PF 1.04; d1-only H2 -10.9R PF 0.95.  Control H2 was
-    # +1.6R PF 1.00.  Shadow: scored/logged, never in live P&L.
+    # +1.6R PF 1.00.  The fix work (HTF gate) is open; the
+    # playbook trades live while it runs.
     live_threshold = 0.0  # every inversion retest is graded
     context_description = (
         "XAUUSD H1, any session. Entry at the inverted gap's near edge; "

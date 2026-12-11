@@ -2,11 +2,11 @@
 
 Failing-first tests for the ROSTER S2 Wave-2 re-scope experiments:
 
-  (a) DEMOTION — no re-scope variant clears the adoption bar (both
-      halves PF >= 1.10 with >= 30 trades) on the recorded window, so
-      all three playbooks demote to shadow: ``live is False`` with a
-      module-level ``SHADOW`` marker.  The detectors are NOT deleted:
-      shadow still scores them (``confluence.py`` shadow book).
+  (a) NO RESTORATION — no re-scope variant clears the adoption bar
+      (both halves PF >= 1.10 with >= 30 trades) on the recorded
+      window.  The edges are unrestored — and the playbooks stay
+      LIVE (no-shadow owner order 2026-12-10: a failing playbook
+      is fixed, not ruled off).  The detectors are NOT deleted.
   (b) CONTROL REPRODUCTION — each playbook's standalone candidates()
       on the recorded OANDA XAUUSD H1 window (2024-10 -> 2026-10,
       11,987 bars) reproduce the audit's failing numbers exactly
@@ -16,15 +16,15 @@ Failing-first tests for the ROSTER S2 Wave-2 re-scope experiments:
       (experiment.py: zone, zone+displacement, attainable-entry,
       5-bar reclaim window, displacement filter, narrative-chain
       gating) stays under the bar on the same window.
-  (d) SHADOW PARITY — synthetic frames: each detector still fires
-      after the demotion (the setup still evaluates; only the live
-      book membership changed).
+  (d) LIVE PARITY — synthetic frames: each detector still fires
+      while live (the setup still evaluates; the playbook trades
+      live while its fix work runs).
 
 Window tests need the recorded OANDA window
 ``data/OANDA_XAU_USD_H1_20241001_20261012.csv`` and the prove-only
 experiment module ``gs-roster-verify/prove/failing-three/
 experiment.py``; when either is absent the window tests SKIP and the
-synthetic + demotion tests still run.
+synthetic + live tests still run.
 """
 from __future__ import annotations
 
@@ -102,23 +102,26 @@ def _window_bundle():
 
 
 # --------------------------------------------------------------------------
-# (a) Demotion pins — FAILING-FIRST: these failed on the old code
-# (live=True) and pass only after the demotion lands.
+# (a) No-restoration pins: the experiments found no variant
+# clearing the bar — the edges are unrestored, and the playbooks
+# stay LIVE (no-shadow owner order 2026-12-10).
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("cls", [VReversalPlaybook,
                                  RetracementTrapPlaybook,
                                  OrderBlockPlaybook])
-def test_demoted_to_shadow(cls):
-    assert cls.live is False, (
-        f"{cls.name} is still live: the Wave-2 experiment found no "
-        "re-scope variant clearing PF 1.10 on both halves")
-    # Module-level SHADOW flag (the demotion marker, per the brief).
-    assert getattr(sys.modules[cls.__module__], "SHADOW", False) is True
+def test_not_restored_but_still_live(cls):
+    assert cls.live is True, (
+        f"{cls.name} is not live: no-shadow means no shadow — "
+        "the Wave-2 experiment found no re-scope variant "
+        "clearing PF 1.10 on both halves, and the fix work is "
+        "open, but the playbook trades live while it runs")
+    # No module-level SHADOW flag exists anymore.
+    assert not hasattr(sys.modules[cls.__module__], "SHADOW")
 
 
 # --------------------------------------------------------------------------
-# (d) Shadow parity — synthetic frames (ATR ~2 from the flat seed bars).
+# (d) Live parity — synthetic frames (ATR ~2 from the flat seed bars).
 # --------------------------------------------------------------------------
 
 def _v_frame():
@@ -170,16 +173,16 @@ def _ob_frame():
     (RetracementTrapPlaybook, _trap_frame()),
     (OrderBlockPlaybook, _ob_frame()),
 ])
-def test_detector_still_fires_in_shadow(cls, frame):
-    """Demotion deletes nothing: the setup still evaluates and its
-    candidates still carry a simulated outcome (the shadow book
-    scores them)."""
+def test_detector_still_fires_while_live(cls, frame):
+    """Live deletes nothing: the setup still evaluates and its
+    candidates still carry a simulated outcome — and the
+    playbook enters the live book."""
     ctx = EngineContext(df=frame, states=[], years=0.01,
                         instrument="XAUUSD")
     cands = cls().candidates(ctx)
     assert len(cands) >= 1, f"{cls.name} detector went silent"
     assert cands[0].outcome.r_net is not None
-    assert cls.live is False  # and it no longer enters the live book
+    assert cls.live is True  # and it enters the live book
 
 
 # --------------------------------------------------------------------------
@@ -226,7 +229,7 @@ def test_no_v_reversal_variant_clears_the_bar():
     for name, var in exp.v_variants(bundle["v_reversal"],
                                     bundle["zx"]).items():
         assert not exp.clears_bar(var, bundle["mid"]), (
-            f"{name} clears the bar — the demotion is wrong: "
+            f"{name} clears the bar — the verdict is wrong: "
             f"{len(var)} trades")
 
 
@@ -241,7 +244,7 @@ def test_no_trap_variant_clears_the_bar():
                                     bundle["retracement_trap_5"],
                                     bundle["zx"]).items():
         assert not exp.clears_bar(var, bundle["mid"]), (
-            f"{name} clears the bar — the demotion is wrong: "
+            f"{name} clears the bar — the verdict is wrong: "
             f"{len(var)} trades")
 
 
@@ -255,5 +258,5 @@ def test_no_order_block_variant_clears_the_bar():
     for name, var in exp.o_variants(bundle["order_block"],
                                     bundle["zx"]).items():
         assert not exp.clears_bar(var, bundle["mid"]), (
-            f"{name} clears the bar — the demotion is wrong: "
+            f"{name} clears the bar — the verdict is wrong: "
             f"{len(var)} trades")

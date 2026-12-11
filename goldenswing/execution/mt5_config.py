@@ -48,41 +48,22 @@ from pathlib import Path
 #: via /set at all, and _clean dropped their persisted kill
 #: entries without a trace).
 from .playbook_registry import PLAYBOOK_NAMES as _REGISTRY_NAMES
-from .playbook_registry import PLAYBOOK_REGISTRY as _REGISTRY
 
-#: Shadow playbooks: evaluated + logged, never ordered.  DERIVED
-#: from the one playbook registry: ANY playbook whose class
-#: carries live=False, whatever family it belongs to (ROSTER,
-#: range, VOL, TREND, AUCTION, REVERSION, SESSION, NATIVE).
-#: ROSTER audit 2026-12-10 demoted nine (inversion, turtle_soup,
-#: v_reversal, retracement_trap, order_block, range_qm,
-#: range_mean_reversion, range_compression_breakout, narrative)
-#: after re-scope experiments failed to restore PF >= 1.10 on
-#: both halves — a TREND demotion lands in the same tier when it
-#: ships, the same way.  The shadow book still grades them, so
-#: the demotion is evidence, not a silent drop.  This supersedes
-#: the 2026-10-22 directive's empty shadow list FOR THESE
-#: DEMOTIONS ONLY; the directive's rule (a playbook leaves
-#: execution via evidence, never silently) still holds.  This
-#: derivation is the single source of truth for the tier: the
-#: runner's _executes() gate and the shared order boundary both
-#: read it, so a demoted playbook is graded but can never order.
-SHADOW_PLAYBOOK_NAMES: tuple[str, ...] = tuple(
-    s.name for s in _REGISTRY if not s.playbook_class.live)
-#: Playbooks the engine may ORDER from (validated set): every
-#: registered playbook NOT in the shadow tier.  Executing playbooks
-#: are evaluated AND eligible to order (subject to the per-playbook
-#: kill switch and every live gate — hierarchy, confluence floors,
-#: regime, news).  Owner directive 2026-10-22: the whole roster
-#: executes on the demo; backtests map where a setup historically
-#: worked, they never gate this list — superseded for the nine
-#: ROSTER-demoted playbooks above, whose demotion rests on the
-#: re-scope experiments, not on a backtest alone.  Forward live-demo
-#: performance remains the verdict for everything still executing.
-EXECUTE_PLAYBOOK_NAMES: tuple[str, ...] = tuple(
-    n for n in _REGISTRY_NAMES if n not in SHADOW_PLAYBOOK_NAMES)
-ALL_PLAYBOOK_NAMES: tuple[str, ...] = (
-    EXECUTE_PLAYBOOK_NAMES + SHADOW_PLAYBOOK_NAMES)
+#: Playbooks the engine may ORDER from: every registered
+#: playbook.  There is NO shadow tier (owner order 2026-12-10:
+#: no shadow means no shadow, under any name — not a grading
+#: tier, not a holding pen, not "flagged off").  A playbook is
+#: live and trading, or it is being fixed while staying live.
+#: The only off-switch is the manual per-playbook kill switch
+#: (``disabled_playbooks``), an operator control, not a tier.
+#: Owner directive 2026-10-22: the whole roster executes on the
+#: demo; backtests map where a setup historically worked, they
+#: never gate this list.  Forward live-demo performance remains
+#: the verdict.  Executing playbooks are evaluated AND eligible
+#: to order (subject to the per-playbook kill switch and every
+#: live gate — hierarchy, confluence floors, regime, news).
+EXECUTE_PLAYBOOK_NAMES: tuple[str, ...] = tuple(_REGISTRY_NAMES)
+ALL_PLAYBOOK_NAMES: tuple[str, ...] = tuple(_REGISTRY_NAMES)
 
 MAX_LAYERS_MIN = 0
 MAX_LAYERS_MAX = 3

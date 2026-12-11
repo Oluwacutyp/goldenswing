@@ -6,13 +6,15 @@ Failing-first lane record.  The audit is the spec:
   — gate on HTF context (D1/H4 bias agreement + fresh-zone confluence,
   Paul §7) in a new experiment on the same window and require the H2
   half to clear PF 1.10 on its own before any exit change.  If no gate
-  restores H2, DEMOTE to shadow.  Ladder only after the edge is
+  restores H2, the HTF-gate fix stays open work — no demotion (owner
+  order 2026-12-10: no shadow).  Ladder only after the edge is
   restored.  Add per-family measurement (MFE/MAE, target reach rates).
 - turtle_soup (§8, PF 1.07, 78 trades, marginal): do NOT ladder a
   PF-1.07 edge.  First re-scope the entry level in a new experiment:
   require the rejection-leg FVG to sit at a session pool (Asia edge)
   or a fresh HTF zone (Paul confluence); if no level restores
-  PF >= 1.10 with >= 30 trades on both halves, DEMOTE to shadow.
+  PF >= 1.10 with >= 30 trades on both halves, the level fix stays
+  open work — no demotion (owner order 2026-12-10: no shadow).
   Only on a restored edge, test the Nina ladder against fixed 1.5R.
   Calibrate the score OOS or keep it out of live ranking.
 
@@ -27,17 +29,15 @@ Pre-registered rules (written before the experiment numbers were seen):
   pool OR fresh HTF zone, exactly the audit's wording) clears
   PF >= 1.10 on BOTH halves with >= 30 trades on each half.  The
   ``session``-only and ``htf``-only arms are diagnostic only.
-- DEMOTION: a playbook that is not restored is demoted to shadow by
-  the repo's existing mechanism — ``Playbook.live = False`` (base.py:
-  "False -> shadow/paper only: scored, logged, never in live P&L")
-  plus a module-level ``SHADOW = True`` marker.  The playbook is
-  flagged, not deleted: ``candidates()`` still runs so the shadow
-  book can grade it.
+- NO DEMOTION (owner order 2026-12-10: no shadow means no shadow):
+  a playbook whose edge is not restored stays LIVE while its fix
+  work runs — it is not turned off for failing a bar.  The
+  restoration verdicts above still describe the EDGE (whether
+  the re-scope restored it), not the posture.
 - LADDER: no ladder is tested or adopted unless the edge is restored
   first (``LADDER_ADOPTED`` stays False otherwise).
 - SCORE: the placeholder 60.0 is NOT calibrated OOS in this lane, so
-  a demoted playbook's score stays out of live ranking by demotion
-  itself (``SCORE_CALIBRATED = False``).
+  the scores stay uncalibrated (``SCORE_CALIBRATED = False``).
 
 Window: the recorded validation window, OANDA XAUUSD H1
 2024-10-01 -> 2026-10-11, 11987 bars (``data/`` in-tree).  Halves
@@ -65,11 +65,9 @@ from goldenswing.playbooks.inversion import (
 from goldenswing.playbooks.inversion import (
     LADDER_ADOPTED as INV_LADDER_ADOPTED,
 )
-from goldenswing.playbooks.inversion import SHADOW as INV_SHADOW
 from goldenswing.playbooks.turtle_soup import (
     LADDER_ADOPTED as TS_LADDER_ADOPTED,
 )
-from goldenswing.playbooks.turtle_soup import SHADOW as TS_SHADOW
 from goldenswing.playbooks.turtle_soup import (
     TurtleSoupPlaybook,
     asia_pool_context,
@@ -190,12 +188,15 @@ def test_inversion_htf_gate_experiment():
         assert arm["full"]["trades"] < 1282, mode
         assert arm["full"]["trades"] >= 0
     # Pre-registered decision: only the primary arm (htf_fresh) can
-    # restore the playbook, and only if it clears the bar on both
-    # halves.  The live flag must match that decision exactly.
+    # restore the edge, and only if it clears the bar on both
+    # halves.  The experiment did NOT restore it (restored is
+    # False) — but the live flag no longer follows the experiment:
+    # no-shadow owner order 2026-12-10, the playbook is live
+    # while the HTF-gate fix work runs.
     restored = _restored(arms["htf_fresh"])
     print(f"\ninversion primary arm htf_fresh restored={restored}")
-    assert InversionPlaybook.live is restored
-    assert INV_SHADOW is (not restored)
+    assert restored is False
+    assert InversionPlaybook.live is True
 
 
 def test_inversion_htf_bias_is_causal_and_directional():
@@ -271,14 +272,14 @@ def test_inversion_no_ladder_without_restored_edge():
         assert INV_LADDER_ADOPTED is False
 
 
-def test_inversion_demoted_playbook_still_grades_in_shadow():
-    # Demotion flags, never deletes: candidates() still runs so the
-    # shadow book can score and log the playbook.
+def test_inversion_live_playbook_still_grades():
+    # Live, never deleted: candidates() still runs and the
+    # playbook is live while the HTF-gate fix work runs
+    # (no-shadow owner order 2026-12-10).
     df = _load_oanda()
     cands = InversionPlaybook().candidates(_ctx(df))
     assert len(cands) == 1282
-    if INV_SHADOW:
-        assert InversionPlaybook.live is False
+    assert InversionPlaybook.live is True
 
 
 # ----------------------------------------------------------------------
@@ -309,12 +310,16 @@ def test_turtle_level_rescope_experiment():
     for mode, arm in arms.items():
         assert arm["full"]["trades"] < 78, mode
     # Pre-registered decision: only the primary arm (either) can
-    # restore the playbook, and only if it clears the bar on both
-    # halves with >= 30 trades each.
+    # restore the edge, and only if it clears the bar on both
+    # halves with >= 30 trades each.  The experiment did NOT
+    # restore it (restored is False) — but the live flag no
+    # longer follows the experiment: no-shadow owner order
+    # 2026-12-10, the playbook is live while the level fix
+    # work runs.
     restored = _restored(arms["either"])
     print(f"\nturtle_soup primary arm either restored={restored}")
-    assert TurtleSoupPlaybook.live is restored
-    assert TS_SHADOW is (not restored)
+    assert restored is False
+    assert TurtleSoupPlaybook.live is True
 
 
 def test_turtle_asia_pool_context_is_real():
@@ -383,22 +388,22 @@ def test_turtle_no_ladder_without_restored_edge():
         assert TS_LADDER_ADOPTED is False
 
 
-def test_turtle_demoted_playbook_still_grades_in_shadow():
+def test_turtle_live_playbook_still_grades():
     df = _load_oanda()
     cands = TurtleSoupPlaybook().candidates(_ctx(df))
     assert len(cands) == 78
-    if TS_SHADOW:
-        assert TurtleSoupPlaybook.live is False
+    assert TurtleSoupPlaybook.live is True
 
 
 # ----------------------------------------------------------------------
-# Shared: score stays uncalibrated (out of live ranking by demotion)
+# Shared: score stays uncalibrated
 # ----------------------------------------------------------------------
 def test_scores_not_calibrated_oos():
     # Neither placeholder 60.0 was calibrated OOS in this lane; the
     # audit (§5/§8) requires calibration or exclusion from live
-    # ranking.  Demotion excludes them; if a playbook were restored
-    # its score would still need a calibration record before ranking.
+    # ranking.  The scores stay uncalibrated; if a playbook's edge
+    # were restored its score would still need a calibration record
+    # before ranking.
     from goldenswing.playbooks.inversion import SCORE_CALIBRATED as inv_cal
     from goldenswing.playbooks.turtle_soup import (
         SCORE_CALIBRATED as ts_cal,

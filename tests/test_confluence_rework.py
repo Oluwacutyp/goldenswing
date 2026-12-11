@@ -17,8 +17,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from goldenswing.execution.mt5_config import (
-    EXECUTE_PLAYBOOK_NAMES, SHADOW_PLAYBOOK_NAMES)
+from goldenswing.execution.mt5_config import EXECUTE_PLAYBOOK_NAMES
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.execution.risk import gold_spec
 from goldenswing.live.asymmetry import ScoreContext, score_asymmetry
@@ -599,28 +598,22 @@ def test_narrative_fill_plan_built_when_chain_not_in_entry(tmp_path):
     assert "tp1" in kwargs["narrative_plan"]
 
 
-def test_shadow_playbooks_are_graded_not_executed_by_default(tmp_path):
-    """Demotion wiring (ROSTER S2 / TREND S4): the A14 claim
-    that no playbook is log-only by default is superseded —
-    a demoted playbook IS log-only (graded, never ordered) by
-    default.  The evaluated set still includes every trigger-path
-    playbook; the execute set is the evaluated set MINUS the
-    shadow tier."""
+def test_all_playbooks_execute_by_default(tmp_path):
+    """No shadow tier (owner order 2026-12-10): every evaluated
+    playbook executes by default.  The evaluated set is the
+    execute set (config default: no explicit execute_playbooks
+    tuple)."""
     runner = _runner(tmp_path)
     names = {pb.name for pb in runner._get_playbooks()}
     assert names  # the H1 path evaluates a real roster
-    # Execute set == evaluated set MINUS the shadow tier
-    # (config default: no explicit execute_playbooks tuple).
+    # Execute set == evaluated set (no shadow tier).
     assert runner.cfg.execute_playbooks is None
     for name in names:
-        assert runner._executes(name) == (
-            name in EXECUTE_PLAYBOOK_NAMES), \
-            f"{name} execute-eligibility disagrees with the tier"
-    assert SHADOW_PLAYBOOK_NAMES  # the tier is real, not empty
-    for name in SHADOW_PLAYBOOK_NAMES:
-        assert not runner._executes(name), \
-            f"{name} is shadow but still execute-eligible"
-    # The kill switch narrows EVALUATION, not execution tier:
+        assert runner._executes(name), \
+            f"{name} is evaluated but not execute-eligible"
+        assert name in EXECUTE_PLAYBOOK_NAMES, \
+            f"{name} is evaluated but not in the execute set"
+    # The kill switch narrows EVALUATION, not execution:
     # a disabled playbook is skipped before evaluation.
     runner2 = _runner(tmp_path, disabled_playbooks=("qm_m5",))
     assert "qm_m5" in (runner2.cfg.disabled_playbooks or ())

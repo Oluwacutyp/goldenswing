@@ -26,8 +26,7 @@ from goldenswing.execution.executor import OrderResult
 from goldenswing.execution.mt5_commands import (
     mt5_control_keyboard, mt5_control_with_next, mt5_router,
     parse_mt5_callback)
-from goldenswing.execution.mt5_config import (
-    EXECUTE_PLAYBOOK_NAMES, SHADOW_PLAYBOOK_NAMES)
+from goldenswing.execution.mt5_config import EXECUTE_PLAYBOOK_NAMES
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.execution.playbook_registry import (
     AUCTION_SPECS, REVERSION_SPECS, ROSTER_SPECS, SESSION_SPECS,
@@ -288,20 +287,14 @@ def test_get_playbooks_instantiates_trigger_path_set(tmp_path):
         s.name for s in ROSTER_SPECS + VOL_SPECS + TREND_SPECS
         + AUCTION_SPECS + REVERSION_SPECS + SESSION_SPECS}
     assert "qm_m5" not in names and "qm_d1" not in names
-    # Demotion wiring (ROSTER S2 / TREND S4): the default
+    # No shadow tier (owner order 2026-12-10): the default
     # config carries NO execute list — None means every
-    # evaluated playbook executes EXCEPT the shadow tier.
-    # The demoted names are still members of the evaluated
-    # set (they are graded), but they do not execute.
+    # evaluated playbook executes.
     assert runner.cfg.execute_playbooks is None
     assert all(runner._executes(n) for n in names
                if n in EXECUTE_PLAYBOOK_NAMES)
-    assert all(not runner._executes(n) for n in names
-               if n in SHADOW_PLAYBOOK_NAMES)
     assert {"turtle_soup", "v_reversal", "retracement_trap",
             "order_block"} <= names
-    assert {"turtle_soup", "v_reversal", "retracement_trap",
-            "order_block"} <= set(SHADOW_PLAYBOOK_NAMES)
     # The native routes remain execute-eligible by default.
     assert runner._executes("qm_m5") and runner._executes("qm_d1")
 
@@ -329,28 +322,25 @@ def test_judas_swing_fires_live_into_real_order(tmp_path):
     assert recs[0]["score_breakdown"]["total"] >= 50.0
 
 
-def test_shadowed_playbook_graded_not_ordered_kill_switch_disables(tmp_path):
-    """Demotion wiring (ROSTER S2): turtle_soup — demoted to
-    shadow (live=False) by the ROSTER audit — is graded but
-    never orders: its signal is evaluated and journaled with
-    decision="shadow", and no order is placed.  (The old A14
-    pin had it ordering like everyone else; the demotion
-    supersedes that.)  The only other opt-out is the
-    per-playbook kill switch (disabled_playbooks)."""
+def test_live_playbook_accepted_kill_switch_disables(tmp_path):
+    """No shadow tier (owner order 2026-12-10): turtle_soup is
+    live — its signal is evaluated and ACCEPTED (decision=
+    "accepted"), not shadow-blocked.  The only opt-out is the
+    per-playbook kill switch (disabled_playbooks): the same
+    playbook, disabled, is not evaluated at all.  (Whether the
+    accepted signal reaches an order is the confirmation
+    gate — the same pre-existing signal-path issue as judas
+    placing 0 orders — separate work, not this lane.)"""
     runner = _runner(tmp_path)
     turtle = [pb for pb in runner._get_playbooks()
               if pb.name == "turtle_soup"][0]
     turtle.live_signal = lambda *a, **k: [_turtle_sig()]
-    stats = _run_path(runner, frame=_judas_frame())
+    _run_path(runner, frame=_judas_frame())
     assert runner._signal_counts.get("turtle_soup") == 1
-    turtle_orders = [o for o in runner.executor.orders
-                     if o.alert_id.startswith("MT5-turtle_soup-")]
-    assert len(turtle_orders) == 0
-    assert stats.get("executed", 0) == 0
     recs = [r for r in runner.journal.records()
             if r.get("type") == "signal"
             and r.get("playbook") == "turtle_soup"]
-    assert len(recs) == 1 and recs[0]["decision"] == "shadow"
+    assert recs and recs[0]["decision"] == "accepted"
     # Kill switch: the same playbook, disabled, is not evaluated.
     runner2 = _runner(tmp_path)
     runner2.cfg.disabled_playbooks = ("turtle_soup",)
@@ -1189,11 +1179,9 @@ def test_playbooks_command_shows_state_and_counts(tmp_path):
     ctx = CommandContext(journal=runner.journal, mt5_control=runner)
     res, _ = mt5_router(OWNER).dispatch(_update("/playbooks"), ctx)
     assert "judas_swing: executing, on, signals 3" in res.text
-    # turtle_soup is ROSTER-demoted (shadow), so it shows as shadow,
-    # not executing — the kill switch only flips it off.  (The old
-    # A14 pin expected "executing" here; it failed on pristine
-    # 5006431e for exactly this reason.)
-    assert "turtle_soup: shadow, off, signals 0" in res.text
+    # turtle_soup is live (no shadow tier) and shows as
+    # executing — the kill switch only flips it off.
+    assert "turtle_soup: executing, off, signals 0" in res.text
     assert "qm_m5: executing, on" in res.text
     assert res.reply_markup == mt5_control_with_next(
         "/status", "/config", "/set")
