@@ -110,6 +110,117 @@ class LevelsH4SupBuyPlaybook(Playbook):
 
     # -- detection ---------------------------------------------
 
+    def _level_context(self, prep: _lv.PreparedLevels,
+                       level: _lv.SupportLevel,
+                       df: pd.DataFrame, m: int, f_idx: int,
+                       atr_m15: np.ndarray) -> dict:
+        """Structured H4 + M15 context for the level the touch bar
+        held — the assessment record's evidence, computed from the
+        real frames, never asserted.
+
+        Every count is CAUSAL to the asking H4 bar ``f_idx``: the
+        H4 tests, the last test and the validity read count only
+        H4 bars closed by ``f_idx`` (the level's own ``tests``
+        counts the whole threaded frame, which in a replay runs
+        past the touch — the record must not).  Every claim names
+        its source bar (H4 / M15 timestamps inline).  A piece
+        that cannot be measured is recorded as unmeasured, never
+        invented.
+        """
+        h4 = prep.frame
+
+        def _ts(idx: int) -> str:
+            return str(df.index[idx])
+
+        def _hts(idx: int) -> str:
+            return str(h4.index[idx])
+
+        atr = float(atr_m15[m]) if m < len(atr_m15) else 0.0
+        tol_m15 = TOUCH_TOL_ATR * atr if atr > 0 else 0.0
+        low = float(df["low"].iloc[m])
+        close = float(df["close"].iloc[m])
+        # --- H4: causal tests / last test / validity -----------
+        h4_lows = np.asarray(h4["low"], dtype=float)
+        h4_closes = np.asarray(h4["close"], dtype=float)
+        h4_atr = _lv.atr(h4)
+        tol_h4 = _lv.TOUCH_TOL_ATR * float(h4_atr[level.bar_idx]) \
+            if level.bar_idx < len(h4_atr) \
+            and float(h4_atr[level.bar_idx]) > 0 else 0.0
+        tests = 0
+        last_test = -1
+        broken_at = -1
+        for j in range(level.first_seen, f_idx + 1):
+            if h4_lows[j] <= level.price + tol_h4 \
+                    and h4_closes[j] > level.price:
+                tests += 1
+                last_test = j
+            if broken_at < 0 and h4_closes[j] < level.price:
+                broken_at = j
+        if tests > 0:
+            bars_since = int(f_idx - last_test)
+            last_test_ts = _hts(last_test)
+            fresh = (f"last tested {bars_since} H4 bar(s) ago "
+                     f"({last_test_ts})")
+        else:
+            bars_since = None
+            last_test_ts = None
+            fresh = "fresh — never tested since formation"
+        if broken_at >= 0:
+            valid = False
+            validity = ("broken — an H4 close went below the level "
+                        f"at {_hts(broken_at)} (H4 bar {broken_at})")
+        else:
+            valid = True
+            validity = ("intact — no H4 close below the level since "
+                        f"formation ({_hts(level.first_seen)})")
+        # --- M15: the approach into the level ------------------
+        swept = low < level.price
+        sweep_depth = (level.price - low) if swept else 0.0
+        sweep_atr = (sweep_depth / atr) if swept and atr > 0 else 0.0
+        prior: list[int] = []
+        for k in range(max(0, m - 20), m):
+            if float(df["low"].iloc[k]) <= level.price + tol_m15 \
+                    and float(df["close"].iloc[k]) > level.price:
+                prior.append(int(k))
+        if m >= 3:
+            descended = all(
+                float(df["close"].iloc[k]) > level.price
+                for k in range(m - 3, m))
+        else:
+            descended = False
+        approach = ("price descended into the level from above "
+                    "(the 3 closes before the touch bar were all "
+                    "above it)" if descended else
+                    "price was already around the level in the "
+                    "bars before the touch bar")
+        return {
+            "level_price": float(level.price),
+            "swing_low_bar_idx": int(level.bar_idx),
+            "swing_low_bar_ts": _hts(level.bar_idx),
+            "first_seen_idx": int(level.first_seen),
+            "first_seen_ts": _hts(level.first_seen),
+            "construction": ("confirmed swing low — lowest low, "
+                             "3 bars each side"),
+            "tests": int(tests),
+            "last_test_idx": (int(last_test)
+                              if last_test >= 0 else None),
+            "last_test_ts": last_test_ts,
+            "bars_since_last_test": bars_since,
+            "freshness": fresh,
+            "valid": bool(valid),
+            "validity": validity,
+            "touch_bar_idx": int(m),
+            "touch_bar_ts": _ts(m),
+            "touch_low": float(low),
+            "touch_close": float(close),
+            "swept_below": bool(swept),
+            "sweep_depth": float(sweep_depth),
+            "sweep_depth_atr": float(sweep_atr),
+            "prior_m15_touches": len(prior),
+            "prior_m15_touch_bars": prior,
+            "approach": approach,
+        }
+
     def _detect_at(self, prep: _lv.PreparedLevels,
                    df: pd.DataFrame, m: int,
                    f_idx: int,
@@ -150,7 +261,7 @@ class LevelsH4SupBuyPlaybook(Playbook):
         tp1 = entry + 1.5 * risk
         tp2 = entry + 2.0 * risk
         ts = df.index[m] if hasattr(df.index[m], "isoformat") else m
-        return GoldenSignal(
+        sig = GoldenSignal(
             index=m, timestamp=ts, direction=+1,
             score=BASE_SCORE, kind="levels_h4_sup_buy",
             factors=[
@@ -166,6 +277,29 @@ class LevelsH4SupBuyPlaybook(Playbook):
             targets=[tp1, tp2],
             atr=atr,
         )
+        # Structured H4 + M15 context for the assessment record
+        # (owner order 2026-12-11): the level's construction,
+        # tests, freshness and validity from the real H4 frame,
+        # the M15 approach into the level, and the relationship
+        # between the two — every claim computed here from the
+        # frames, with its source bar named.
+        ctx = self._level_context(prep, level, df, m, f_idx, atr_m15)
+        inv_x = (entry - stop) / atr if atr > 0 else 0.0
+        ctx["relationship"] = (
+            "M15 hold confirms the H4 support — the touch bar "
+            f"closed above the level at {close:.2f} after touching "
+            f"it" + ("; it swept below the level first, a rejection "
+                     "that strengthens the confirmation"
+                     if ctx["swept_below"] else
+                     "; no sweep below the level, the low held "
+                     "above it"))
+        ctx["trade"] = (
+            f"H4 support with {ctx['tests']} prior H4 hold(s) "
+            f"({ctx['freshness']}) + M15 hold at the level; entry "
+            f"{entry:.2f}, stop {stop:.2f} ({inv_x:.2f}x ATR), "
+            f"TP1 {tp1:.2f} (1.5R), TP2 {tp2:.2f} (2.0R)")
+        sig.live_context = {"h4_level": ctx}
+        return sig
 
     def _scan(self, df, start: int, end: int):
         """Yield (m, signal) for trigger bars start..end.

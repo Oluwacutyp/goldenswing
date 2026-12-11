@@ -1587,6 +1587,307 @@ _LIVE_PAGE_CACHE_TTL_S = 30.0
 _QM_WARMUP_BARS = 1000
 
 
+#: Plain-words reads for the Asymmetry Score's six components
+#: (live/asymmetry.py): what each component measures, in the
+#: owner's vocabulary.  Fixed strings — the numbers come from the
+#: breakdown; the words name what was measured, never a verdict.
+_SCORE_COMPONENT_READS = {
+    "structure": ("structure integrity — spacing, frequency and "
+                  "defense of the defended-side pivots on the "
+                  "scoring frame (geometric mean; one dead "
+                  "sub-score zeroes it)"),
+    "efficiency": ("leg efficiency — directional progress per unit "
+                   "of travel on the current leg, plus body "
+                   "dominance of the leg's bars"),
+    "pullback": ("pullback / arrival character — how price arrived "
+                 "at the level: an impulsive arrival scores, a "
+                 "stair-step grind does not; away from a zone, a "
+                 "shallow corrective pullback scores"),
+    "location": ("location — position in the dealing range, zone "
+                 "context, and room to the next opposing level"),
+    "session": ("session — killzone / session quality and volume "
+                "character (a scalar on aggression, never a "
+                "gate)"),
+    "macro": ("macro — D1/H4 bias alignment with the trade "
+              "direction, plus DXY colour (opposing biases bleed "
+              "it toward zero, never veto)"),
+}
+_SCORE_COMPONENT_ORDER = ("structure", "efficiency", "pullback",
+                          "location", "session", "macro")
+
+#: Plain-words reads for the score breakdown's flags (the reason
+#: a component scored what it did).  An unknown flag renders as
+#: its own name — never an invented reason.
+_SCORE_FLAG_READS = {
+    "structure_no_data": "no data on the scoring frame",
+    "structure_no_pivots": "no defended-side pivots on the "
+                           "scoring frame",
+    "structure_flip": ("the defended pivot flipped — a "
+                       "break-shaped close ran through it"),
+    "defense_untested": "no pivot tested yet",
+    "efficiency_no_data": "no data on the scoring frame",
+    "pullback_no_data": "no data on the scoring frame",
+    "pullback_deep": "the counter-move ran too deep (over 62% of "
+                     "the impulse)",
+    "pullback_impulsive": "the counter-move was impulsive",
+    "arrival_stairstep": "the arrival was a stair-step grind",
+    "arrival_impulsive": "the arrival was impulsive",
+    "zone_used_up": "the zone is used up",
+    "draw_unmeasured": "no opposing magnet measured — open road",
+    "volume_unmeasured": "volume unmeasured",
+    "adr_spent": "most of the day's range already consumed",
+}
+
+
+def _score_flag_read(flag: str) -> str:
+    """One breakdown flag in plain words (unknown flags render
+    as their own name — never an invented reason)."""
+    return _SCORE_FLAG_READS.get(str(flag), f"flag: {flag}")
+
+
+def _desk_h4_structure_block(ctx: dict) -> dict:
+    """Flat H4 + M15 structure facts for the assessment record,
+    from the playbook's structured level context (one line per
+    fact in the current renderer — the record layer, not layout).
+    Total: never raises on a malformed context; a missing value
+    renders as unmeasured, never invented."""
+    ctx = ctx or {}
+
+    def _num(key, default=0.0):
+        try:
+            return float(ctx.get(key, default))
+        except (TypeError, ValueError):
+            return float(default)
+
+    def _txt(key, default="unmeasured"):
+        v = ctx.get(key)
+        return str(v) if v is not None else default
+
+    tests = ctx.get("tests")
+    try:
+        tests_n = int(tests) if tests is not None else 0
+    except (TypeError, ValueError):
+        tests_n = 0
+    last_test_ts = ctx.get("last_test_ts")
+    last_test_idx = ctx.get("last_test_idx")
+    if last_test_ts is not None:
+        last_test = (f"{last_test_ts} (H4 bar {last_test_idx})"
+                     if last_test_idx is not None
+                     else str(last_test_ts))
+    else:
+        last_test = "never tested since formation"
+    swept = bool(ctx.get("swept_below"))
+    if swept:
+        sweep = (f"swept below the level to "
+                 f"{_num('touch_low'):.2f} "
+                 f"(depth {_num('sweep_depth'):.2f}, "
+                 f"{_num('sweep_depth_atr'):.2f}x ATR) then closed "
+                 f"above — rejection")
+    else:
+        sweep = "no sweep — low held above the level"
+    prior_n = ctx.get("prior_m15_touches")
+    try:
+        prior_n = int(prior_n) if prior_n is not None else 0
+    except (TypeError, ValueError):
+        prior_n = 0
+    prior_bars = ctx.get("prior_m15_touch_bars") or []
+    if prior_n:
+        prior = (f"{prior_n} of the last 20 M15 bars touched and "
+                 f"held (bars {', '.join(str(b) for b in prior_bars)})")
+    else:
+        prior = "none of the last 20 M15 bars touched the level " \
+                "before this bar"
+    return {
+        "h4_support_price": _num("level_price"),
+        "h4_swing_low_bar": (
+            f"{_txt('swing_low_bar_ts')} "
+            f"(H4 bar {ctx.get('swing_low_bar_idx')})"),
+        "h4_level_first_seen": (
+            f"{_txt('first_seen_ts')} "
+            f"(H4 bar {ctx.get('first_seen_idx')})"),
+        "h4_level_construction": _txt("construction"),
+        "h4_level_tests": tests_n,
+        "h4_last_test": last_test,
+        "h4_level_freshness": _txt("freshness"),
+        "h4_level_valid": _txt("validity"),
+        "m15_touch_bar": (
+            f"{_txt('touch_bar_ts')} "
+            f"(M15 bar {ctx.get('touch_bar_idx')})"),
+        "m15_touch": (f"low {_num('touch_low'):.2f} touched the "
+                      f"level, closed above at "
+                      f"{_num('touch_close'):.2f}"),
+        "m15_sweep": sweep,
+        "m15_prior_touches": prior,
+        "m15_approach": _txt("approach"),
+        "relationship": _txt("relationship"),
+        "trade": _txt("trade"),
+    }
+
+
+def _desk_h4_supporting(ctx: dict) -> list[str]:
+    """The two hold facts as itemized supporting evidence (the
+    H4 support held; the M15 bar touched it and closed above).
+    Each names its source bar — the H4 swing bar and the M15
+    touch bar — in the text itself."""
+    ctx = ctx or {}
+
+    def _num(key, default=0.0):
+        try:
+            return float(ctx.get(key, default))
+        except (TypeError, ValueError):
+            return float(default)
+
+    price = _num("level_price")
+    tests = ctx.get("tests")
+    try:
+        tests_n = int(tests) if tests is not None else 0
+    except (TypeError, ValueError):
+        tests_n = 0
+    items = [
+        (f"H4 support {price:.2f} held — confirmed swing low, "
+         f"H4 bar {ctx.get('swing_low_bar_ts', 'unmeasured')} "
+         f"({tests_n} prior H4 test(s))"),
+        (f"M15 bar {ctx.get('touch_bar_ts', 'unmeasured')} touched "
+         f"the level and closed above at "
+         f"{_num('touch_close'):.2f}"
+         + (f" after sweeping below to {_num('touch_low'):.2f}"
+            if ctx.get("swept_below") else "")),
+    ]
+    return items
+
+
+def _score_explanation(*, breakdown: dict | None,
+                       desk_risk_class: str = "unknown",
+                       desk_reason: str = "",
+                       desk_decision: str = "unknown",
+                       geometry=None, atr: float = 0.0,
+                       playbook: str = "") -> dict:
+    """Why a desk candidate qualified with its score, in plain
+    words (owner order 2026-12-11).  Pure: no state, no I/O.
+
+    The honest headline first: the score does NOT gate on the
+    consolidated-desk route — there is no score floor (floor
+    0.0).  The candidate qualified because the playbook's
+    predicate fired, the geometry passed its floor, and the
+    desk proposed it.  The score is the measurement, not the
+    reason it qualified.  Every component's points ride with
+    the plain-words read of what it measured, from the
+    breakdown's own subs + flags — nothing is asserted that
+    the breakdown does not show.
+    """
+    bd = breakdown or {}
+    total = 0.0
+    try:
+        total = round(float(bd.get("total", 0.0) or 0.0), 2)
+    except (TypeError, ValueError):
+        total = 0.0
+    comps = bd.get("components") or {}
+    if not comps:
+        # breakdown()'s real shape (live/asymmetry.py): the six
+        # components ride as TOP-LEVEL keys of the breakdown
+        # dict (total / direction / flipped / structure / ...),
+        # not under a "components" key.  Read them there.
+        comps = {name: bd.get(name) for name in _SCORE_COMPONENT_ORDER
+                 if isinstance(bd.get(name), dict)}
+    components = []
+    contributed: list[str] = []
+    missing: list[str] = []
+    max_total = 0.0
+    for name in _SCORE_COMPONENT_ORDER:
+        comp = comps.get(name) or {}
+        try:
+            pts = round(float(comp.get("points", 0.0) or 0.0), 2)
+        except (TypeError, ValueError):
+            pts = 0.0
+        try:
+            mx = float(comp.get("max", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            mx = 0.0
+        max_total += mx
+        subs = comp.get("subs") or {}
+        flags = [str(f) for f in (comp.get("flags") or [])]
+        entry = {
+            "name": name, "points": pts, "max": mx,
+            "read": _SCORE_COMPONENT_READS.get(name, name),
+            "subs": {str(k): v for k, v in subs.items()},
+            "flags": flags,
+        }
+        components.append(entry)
+        if pts > 0:
+            contributed.append(f"{name} {pts:.2f}/{mx:.2f}")
+        else:
+            why = (_score_flag_read(flags[0]) if flags
+                   else "no points from its sub-reads")
+            missing.append(f"{name} 0.00/{mx:.2f} — {why}")
+    if max_total <= 0:
+        max_total = 100.0
+    # --- geometry floor (the same measurement the order path
+    # enforces): passed / refused / unmeasured, never assumed.
+    if geometry is None:
+        geo = {"passed": None,
+               "detail": "geometry floor not measured — no ATR on "
+                         "the signal, so the floor did not run"}
+    else:
+        geo = {"passed": not bool(getattr(geometry, "refused", True)),
+               "invalidation_atr": getattr(geometry, "inv_x", None),
+               "target_atr": getattr(geometry, "tgt_x", None),
+               "detail": str(getattr(geometry, "detail", "") or "")}
+    if desk_decision == "PROPOSE":
+        if geo.get("passed") is True:
+            headline = (
+                f"Qualified — the playbook's predicate fired, the "
+                f"geometry passed its floor, and the desk proposed "
+                f"it at {desk_risk_class} risk. The score {total:.2f} "
+                f"did not cross a threshold — there is none on this "
+                f"route; it measures the setup's asymmetry.")
+        elif geo.get("passed") is False:
+            headline = (
+                f"The strategy layer qualified the setup and the "
+                f"desk proposed it at {desk_risk_class} risk, but "
+                f"the geometry floor refused it ({geo.get('detail')}) "
+                f"— no order. The score {total:.2f} did not cross a "
+                f"threshold — there is none on this route; it is "
+                f"the measurement, not the decision.")
+        else:
+            headline = (
+                f"Qualified — the playbook's predicate fired and the "
+                f"desk proposed it at {desk_risk_class} risk. The "
+                f"geometry floor did not run (no ATR on the signal). "
+                f"The score {total:.2f} did not cross a threshold — "
+                f"there is none on this route.")
+    else:
+        headline = (
+            f"The strategy layer qualified the setup but the desk "
+            f"did not propose it: {desk_decision}"
+            + (f" — {desk_reason}" if desk_reason else "")
+            + f". The score {total:.2f} is the measurement, not the "
+            f"decision — it did not cross a threshold, because "
+            f"there is none on this route.")
+    flipped = bool(bd.get("flipped"))
+    qualification = (
+        f"predicate fired ({playbook or 'desk route'}) + geometry "
+        f"floor {'passed' if geo.get('passed') is True else 'refused' if geo.get('passed') is False else 'unmeasured'} "
+        f"+ desk {desk_decision} ({desk_risk_class}) — no score "
+        f"floor on this route (floor 0.0)")
+    return {
+        "headline": headline,
+        "total": total, "max": max_total,
+        "floor": 0.0,
+        "floor_note": ("no score floor on the consolidated-desk "
+                       "route — the score measures the setup, it "
+                       "does not gate it"),
+        "components": components,
+        "contributed": contributed,
+        "missing": missing,
+        "flipped": flipped,
+        "desk": {"risk_class": str(desk_risk_class),
+                 "reason": str(desk_reason or ""),
+                 "decision": str(desk_decision)},
+        "geometry": geo,
+        "qualification": qualification,
+    }
+
+
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
 
@@ -20962,6 +21263,13 @@ class MT5Runner:
                 sig.desk_risk_class = (
                     _desk_decision.risk.risk_class)
                 sig.desk_decision = _desk_decision.decision
+                # The reason rides too (H4-context lane,
+                # owner order 2026-12-11): the refusal branch
+                # above already copies it, but a PROPOSE left
+                # it empty — and the score explanation's desk
+                # reasoning is blank on every proposal without
+                # it.  Same value, same source, both branches.
+                sig.desk_reason = _desk_decision.reason
                 if signal_ctx is not None:
                     signal_ctx["desk_risk_class"] = (
                         _desk_decision.risk.risk_class)
@@ -25822,6 +26130,39 @@ class MT5Runner:
             "htf_bias_h4": verdict["bias_h4"],
             "regime": verdict["regime"],
         }
+        # H4 context + M15 structure (owner order 2026-12-11):
+        # a signal that carries its structured level context
+        # (levels_h4_sup_buy today) records it here, so the
+        # assessment shows the H4 level and the M15 approach
+        # instead of "not produced".  Keyed on the signal
+        # carrying the context, never on the playbook name —
+        # routes whose signals carry none are byte-identical.
+        _h4_ctx = lc.get("h4_level")
+        if isinstance(_h4_ctx, dict):
+            evidence["structure"] = _desk_h4_structure_block(_h4_ctx)
+            evidence["supporting"] = _desk_h4_supporting(_h4_ctx)
+            evidence["inferred"] = {"regime": verdict["regime"]}
+
+            def _bias_word(_b):
+                try:
+                    _b = int(_b)
+                except (TypeError, ValueError):
+                    return "flat (no measured bias)"
+                return {1: "long (+1)", -1: "short (-1)",
+                        0: "flat (no measured bias)"}.get(
+                            _b, "flat (no measured bias)")
+
+            evidence["observed"] = {
+                "bias_d1": _bias_word(verdict["bias_d1"]),
+                "bias_h4": _bias_word(verdict["bias_h4"])}
+            if provenance:
+                # The provenance block (age vs validity window,
+                # touch bar) rides the evidence so the assessment's
+                # evidence items carry the touch bar as source
+                # timestamp and the freshness section renders the
+                # age — the record's own facts, already built by
+                # the route.
+                evidence["provenance"] = dict(provenance)
         factors = list(getattr(sig, "factors", None) or [])
         log_signal(
             self.journal, signal_id=alert_id, playbook=name,
@@ -25870,6 +26211,26 @@ class MT5Runner:
                        or "unknown")
         desk_reason = str(getattr(sig, "desk_reason", "")
                           or "")
+        # Score explanation (owner order 2026-12-11): why the
+        # candidate qualified with its score, in plain words.
+        # The geometry reading uses the same floor helper the
+        # order path enforces, so the statement matches the
+        # enforced floor; without an ATR the floor never ran
+        # (the order path's own rule — never assumed).
+        _geo = None
+        if atr_v > 0:
+            try:
+                _geo = _assess_geometry(
+                    entry=entry, invalidation=stop,
+                    targets=(targets or None),
+                    direction=direction, atr=atr_v)
+            except Exception:  # noqa: BLE001 — an unmeasurable
+                # geometry is unmeasured, never a refused order
+                _geo = None
+        _score_expl = _score_explanation(
+            breakdown=breakdown, desk_risk_class=desk_class,
+            desk_reason=desk_reason, desk_decision=desk_dec,
+            geometry=_geo, atr=atr_v, playbook=name)
         # The broker refusal's own message (live ask/bid +
         # pending price) rides the reason when this attempt was
         # refused by the broker — the assessment can show WHY.
@@ -25894,6 +26255,7 @@ class MT5Runner:
             candidate={"direction": direction, "entry": entry,
                        "stop": stop, "targets": targets,
                        "score": float(score.total),
+                       "score_breakdown": breakdown,
                        "desk_risk_class": desk_class,
                        "desk_decision": desk_dec},
             decision={
@@ -25923,6 +26285,7 @@ class MT5Runner:
                     execution_code=_ocode, outcome=_ores)},
             evidence={**evidence, "desk_risk_class": desk_class,
                       "desk_decision": desk_dec},
+            assessment={"score_explanation": _score_expl},
             source=_src,
             precomputed_judgment=None)
         self._announce_assessment(_rec)
