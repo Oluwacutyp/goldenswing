@@ -55,17 +55,40 @@ order).
 """
 from __future__ import annotations
 
-from ..backtest.harness import simulate_signal_v2
+from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live import auction_value as _av
 from ..live import developing_value as _dv
+from ..live import trend_momentum as _tm
+from ..live.shared_mechanisms import (
+    assess_r_floor,
+    declare_ladder,
+)
 from .base import Candidate, EngineContext, Playbook
 
 FAMILY = "auction_value"
 
 FORMATION_TF = "H1"
 TRIGGER_TF = "M15"
+
+#: Expected hold is one validity window (16 management bars) —
+#: the progress expectation the hold policy judges against.
+#: Slice S5 (audit §1(e)/§2/§3(e)).  Provenance: the family's
+#: EXISTING staleness number (live/auction_value.py:140) — not
+#: a Paul/Nina number, and not a bar; it is declared on the
+#: signal context (expected_hold_bars), never enforced as a
+#: refusal.
+EXPECTED_HOLD_BARS = 16
+
+#: LVN fast expiry (audit §3(c)): the traversal thesis is fast —
+#: stale if the far shelf is not reached within 8 M15 bars
+#: (2 hours) after entry.  Conservative-fallback — PROVISIONAL,
+#: not a Paul/Nina number, declared only and never enforced,
+#: to be replaced by the family's measured traversal-duration
+#: distribution.  (Owner correction 2026-12-11: a
+#: conservative-fallback number is never a rule to enforce.)
+LVN_FAST_EXPIRY_BARS = 8
 
 
 def _ts(frame, k):
@@ -100,6 +123,13 @@ class _AuctionValueBase(Playbook):
     hunting_ground = HuntingGround(excluded=set(), bonuses={})
     live = True  # LIVE on demo (owner order 2026-11-25).
     live_threshold = 60.0
+    # Slice S5 (audit §1(a)/§2/§3(a)): the production exit arm.
+    # "control" is the v2 partial+trail exit; "ladder" is the S1
+    # Nina ladder (1.50R floor on the actual fill + the named
+    # structural ladder).  The A/B in tests/test_gs_auction.py
+    # compares the arms on the same window and the default follows
+    # its rule, per playbook.
+    default_exit_mode = "control"
 
     def __init__(self) -> None:
         self._processed = -1  # last TRIGGER bar scanned
@@ -110,6 +140,11 @@ class _AuctionValueBase(Playbook):
         self._formation_tf = FORMATION_TF
         self._formation_frame = None
         self._situation = None
+        # The trend family's momentum read (audit §1(d)/§2(d):
+        # contradicting evidence) needs a trend PreparedFrame
+        # on the formation frame — built once per formation
+        # frame, lazily, only when a signal fires.
+        self._trend_prep = None
 
     # -- threading (the set_h4_frame idiom) -------------------
 
@@ -120,6 +155,9 @@ class _AuctionValueBase(Playbook):
         if tf:
             self._formation_tf = str(tf)
         self._formation_frame = frame
+        # A new formation frame invalidates the cached trend
+        # momentum read (it is a read ON that frame).
+        self._trend_prep = None
 
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot (a
@@ -137,6 +175,42 @@ class _AuctionValueBase(Playbook):
         family's sequences are day-bound by
         construction)."""
         return "intraday"
+
+    # -- contradicting evidence (audit §1(d)/§2(d)/§3) ----------
+
+    def _momentum_at(self, bar: int, direction: int) -> dict:
+        """The trend family's sustained/decaying/absorbed read
+        at formation bar ``bar`` in ``direction`` — the
+        contradicting-evidence leg the audit asks for (the
+        sibling reversion family already imports this read).
+        Recorded as evidence, never a gate: no threshold is
+        invented here, and the family's shadow book measures
+        it before any gate is set from it."""
+        if self._formation_frame is None:
+            return {"state": "decaying", "net_atr": None,
+                    "efficiency": None,
+                    "direction": int(direction)}
+        if self._trend_prep is None:
+            self._trend_prep = _tm.PreparedFrame(
+                self._formation_frame)
+        mom = self._trend_prep.momentum_at(int(bar),
+                                           int(direction)) or {}
+        return {"state": mom.get("state", "decaying"),
+                "net_atr": mom.get("net_atr"),
+                "efficiency": mom.get("efficiency"),
+                "direction": int(direction)}
+
+    def _value_anchor(self, state) -> dict | None:
+        """The value area band (VAH/VAL) as the setup's
+        re-entry anchor — the zone this family offers,
+        stamped explicitly so the S1 shared anchor resolves
+        it (precedence 1) and the shared hold can judge it."""
+        if not state or state.get("status") != "ok":
+            return None
+        return {"top": float(state["vah"]),
+                "bottom": float(state["val"]),
+                "tf": self._formation_tf,
+                "kind": "value_area"}
 
     # -- situation reads ---------------------------------------
 
@@ -270,18 +344,47 @@ class _AuctionValueBase(Playbook):
         self._processed = t
         return out
 
-    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+    def candidates(self, ctx: EngineContext,
+                   exit_mode: str | None = None) -> list[Candidate]:
         """The research path: ctx.df is the TRIGGER frame
         and the formation frame must be threaded via
         set_formation (the family is a two-clock detector;
-        unthreaded, it honestly produces nothing)."""
+        unthreaded, it honestly produces nothing).
+
+        ``exit_mode`` selects the exit arm (Slice S5,
+        audit §1(a)/§2/§3(a)):
+
+        - "control" (default): ``simulate_signal_v2`` as
+          today — the partial+trail exit.
+        - "ladder": the S1 Nina ladder
+          (``simulate_signal_v2`` with
+          ``ExitConfig(nina_ladder=True)``) — the 1.50R
+          floor on the actual fill (refuse when no
+          structural target clears it) plus the named
+          structural ladder (TP1/TP2 at the family's own
+          targets, the runner on v2's trail).
+
+        The default is ``default_exit_mode``; the A/B in
+        tests/test_gs_auction.py compares the arms on the
+        same window and the default follows its rule.
+        The entry set is identical in both arms — only
+        the exit differs (the ladder may refuse sub-floor
+        setups and drop unresolved ones; it never invents
+        a trade)."""
         df = ctx.df
         if df is None or len(df) < 30 \
                 or self._formation_frame is None:
             return []
+        mode = exit_mode or self.default_exit_mode
+        if mode not in ("control", "ladder"):
+            raise ValueError(
+                f"unknown exit_mode {mode!r} (want 'control' "
+                "or 'ladder')")
+        exits = (ExitConfig(nina_ladder=True)
+                 if mode == "ladder" else None)
         out: list[Candidate] = []
         for m, sig in self._scan(df, 0, len(df) - 1):
-            oc = simulate_signal_v2(df, sig)
+            oc = simulate_signal_v2(df, sig, exits=exits)
             if oc is None:
                 continue
             side = "long" if sig.direction > 0 else "short"
@@ -290,7 +393,8 @@ class _AuctionValueBase(Playbook):
                 base_score=float(sig.score),
                 thesis=(f"{self.name} {side} @ "
                         f"{sig.entry_ref:.1f} (bar {m}): "
-                        f"{'; '.join(sig.factors)}"),
+                        f"{'; '.join(sig.factors)}; "
+                        f"exit arm: {mode}"),
                 context=dict(sig.live_context or {})))
         return out
 
@@ -324,6 +428,15 @@ class _AuctionValueBase(Playbook):
             # because that family's horizon VARIES per
             # instance; this one's cannot).
             "management_context_timeframe": formation_tf,
+            "management_horizon": self._horizon,
+            # Slice S5 (audit §1(e)/§2/§3(e)): the holding
+            # horizon is a property of the setup — intraday
+            # for every instance of this family — and the
+            # expected hold is one validity window (16
+            # management bars), the progress expectation the
+            # hold policy judges against.
+            "holding_horizon": self._horizon,
+            "expected_hold_bars": EXPECTED_HOLD_BARS,
             "scenario_clocks": {
                 "formation_tf": formation_tf,
                 "refinement_tf": None,
@@ -362,6 +475,30 @@ class _AuctionValueBase(Playbook):
 
 class AuctionValueAcceptancePlaybook(_AuctionValueBase):
     name = "auction_value_acceptance"
+    # Slice S5 verdict (OANDA H1/M15, 2024-10-01 ->
+    # 2026-10-12, halves by signal bar): STAYS LIVE on
+    # the ladder, adopted by the pre-registered rule
+    # (H2 R -0.70 vs -18.69, H2 PF 0.98 vs 0.74, full
+    # R +5.25 vs -19.55).  PF is reported as measured
+    # data, not enforced as a bar (owner correction
+    # 2026-12-11: the demotion rule is gone — no
+    # playbook is turned off for failing a bar).  What
+    # is NOT known: what makes this playbook
+    # profitable.  The dip gate and the momentum gate
+    # were both tried and measured (dip: ladder+no-dip
+    # H1 PF 1.38 / H2 PF 1.23; momentum: PF 0.81) but
+    # neither ships — both rules came from the lane's
+    # own view of trading, not from a Paul/Nina
+    # record.  The fix for the remaining gap (ladder
+    # H2 PF 0.98) must come from real trader evidence
+    # (Paul's value-area reads, Nina's calls), not
+    # from my head.  The 1.50R floor and the 0.5/0.25/
+    # 0.25 banking are the audit's conservative-
+    # fallbacks (hot-scalp standard / desk's own
+    # ladder, NOT Paul/Nina) — provisional, kept as
+    # the S1 shared mechanism and justified here by
+    # the A/B measurement, not by a trader record.
+    default_exit_mode = "ladder"
     description = (
         "Auction value acceptance: price probes beyond "
         "the developing value area and is ACCEPTED — at "
@@ -445,15 +582,24 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
         # is behind the entry the move is spent and there
         # is no signal (an honest abstention, not a stale
         # target list).
+        # Slice S5 (audit §1(b)): the signal names the whole
+        # ladder — the first level (zone or 1x height), the
+        # second (2x height or next zone), and the runner
+        # (the 3x height projection the code already computes
+        # but used to discard).  The shared declare_ladder
+        # names TP1/TP2/runner from these levels with its
+        # 1.0R step rule; the harness ladder arm re-declares
+        # the same way, so research, management and order
+        # all bank the same levels.
         projections = [edge + d * k * height
                        for k in (1.0, 2.0, 3.0)]
         projections = [t for t in projections
                        if (t - entry) * d > 0]
         if zone is not None:
-            targets = [zone] + projections[:1]
+            targets = [zone] + projections
             target_source = "situation_zone"
         else:
-            targets = projections[:2]
+            targets = projections
             target_source = "measured_projection"
         if not targets:
             return None
@@ -471,6 +617,32 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
             "entry read",
         ]
         state = prep.value_at(acc_bar)
+        # Slice S5 (audit §1(a)/(b)/(c)): the R-floor
+        # assessment on the entry reference rides the signal
+        # (the harness re-measures it on the actual fill at
+        # order time); the ladder is named; the re-entry zone
+        # is the value area band, stamped explicitly so the
+        # S1 shared anchor resolves it (precedence 1).
+        ladder = declare_ladder(entry=entry, stop=stop,
+                                direction=d, targets=targets)
+        # Slice S5 (audit §1(d)): contradicting evidence —
+        # the H1 momentum state at the acceptance bar, and
+        # whether the retest bar dipped back inside value
+        # intrabar (its range crossed the probed edge while
+        # its close held outside it).  Evidence ONLY, never
+        # a gate: the audit prescribes "record as evidence
+        # first, gate only after the family's shadow book
+        # measures it", and the shadow book has not measured
+        # it.  (Owner correction 2026-12-11: a dip gate was
+        # tried in this lane and measured on the A/B window
+        # — ladder+no-dip H1 PF 1.38 / H2 PF 1.23 — but it
+        # is NOT enforced: the rule came from the lane's
+        # own view of trading, not from a Paul/Nina record,
+        # and filling the gap with my own judgment only
+        # makes the system worse.  The measurement stays
+        # in the lane record; the gate does not ship.)
+        dipped_inside = (lows[m] < edge if d > 0
+                         else highs[m] > edge)
         context = self._context(
             hypothesis="value_acceptance", seq=seq,
             state=state, terms=terms,
@@ -484,7 +656,32 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
                     "bar_ts": _ts(df, m),
                     "edge": edge,
                     "tolerance": tol},
-                "target_source": target_source})
+                "target_source": target_source,
+                "r_floor": assess_r_floor(
+                    entry_fill=entry, stop=stop, direction=d,
+                    targets=targets, spread=0.0),
+                "ladder": ladder.journal(),
+                "runner_rule": (
+                    "the runner rides while the acceptance "
+                    "thesis holds: the formation still closes "
+                    "outside the probed edge with the POC "
+                    "migrating toward the probe — an H1 close "
+                    "back inside with the POC no longer "
+                    "migrating ends it"),
+                "reentry_anchor": self._value_anchor(state),
+                "contradicting": {
+                    "momentum": self._momentum_at(acc_bar, d),
+                    "retest_dipped_inside_intrabar":
+                        bool(dipped_inside)},
+                "setup_expiry": {
+                    "condition": (
+                        f"a {self._formation_tf} close back "
+                        f"inside the probed edge {edge:.2f} "
+                        "with the POC no longer migrating "
+                        "voids it earlier"),
+                    "void_level": edge,
+                    "void_side": "long" if d > 0 else "short",
+                }})
         return self._signal(
             index=m, timestamp=df.index[m], direction=d,
             score=score,
@@ -499,6 +696,27 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
 
 class AuctionValueRejectionPlaybook(_AuctionValueBase):
     name = "auction_value_rejection"
+    # Slice S5 verdict (OANDA H1/M15, 2024-10-01 ->
+    # 2026-10-12, halves by signal bar): STAYS LIVE on
+    # control — the ladder is NOT adopted (the full
+    # window regresses, R -15.36 vs -6.14) and the
+    # playbook is NOT demoted.  Owner correction
+    # 2026-12-11: the demotion rule is gone — no
+    # playbook is turned off for failing a bar; a
+    # failing playbook is fixed, and the fix comes
+    # from real trader evidence, not from my head.
+    # Measured (reported, not a bar): control H1 PF
+    # 0.92 / H2 PF 0.93; ladder H1 PF 0.25 / H2 PF
+    # 1.12.  Re-scopes tried and measured (none
+    # ships): ladder+momentum-not-sustained (H1 PF
+    # 0.55), ladder+extreme-not-retested (H1 PF 0.27),
+    # control+momentum-not-sustained (H2 PF 0.87),
+    # control+extreme-not-retested (PF 0.91 both).
+    # What is NOT known: what makes this rotation
+    # profitable.  The 80% rule (audit §2(d)) is still
+    # unmeasured, and the fix path needs Paul/Nina
+    # evidence on the probe itself — I do not have it,
+    # and I do not invent it.
     description = (
         "Auction value rejection (the failed auction): a "
         "probe beyond the developing value area is "
@@ -560,10 +778,29 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
         # Rotation: against the probe's direction — POC
         # first, then the opposite edge of the probed
         # value.
+        # Slice S5 (audit §2(a) — fix first, it is a
+        # correctness gap, not a tuning choice): the
+        # reversion family's _targets filter verbatim — keep
+        # only levels strictly beyond the entry in the fade
+        # direction; a target the entry has already passed
+        # is consumed, not a target.  When POC itself is
+        # behind the entry the rotation already ran without
+        # us and there is no signal.
         poc = float(state["poc"])
         far_edge = float(seq["ref"]["val"] if d > 0
                          else seq["ref"]["vah"])
-        targets = [poc, far_edge]
+        targets = [t for t in (poc, far_edge)
+                   if (t - entry) * -d > 0]
+        if poc not in targets:
+            return None
+        # Slice S5 (audit §2(c)): the runner is the next
+        # situation zone beyond the opposite edge in the
+        # fade direction when the snapshot threads one —
+        # else no structural runner, stated in the ladder
+        # declaration's sources.
+        runner_zone = self._next_zone(far_edge, -d)
+        if runner_zone is not None:
+            targets = targets + [runner_zone]
         score = 63.0 + (4.0 if _av.body_dominated(
             float(df["open"].iloc[m]),
             float(df["high"].iloc[m]),
@@ -574,6 +811,24 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
             "re-accepted the probe's ground; the rotation "
             "thesis is dead (thesis exit, Pass 6 plan)",
         ]
+        # Slice S5 (audit §2(b)/(c)): the R-floor assessment
+        # on the entry reference rides the signal; the ladder
+        # is named (TP1 = POC, TP2 = opposite edge, runner =
+        # the next zone beyond it when threaded); the re-entry
+        # zone is the value area band, stamped explicitly.
+        ladder = declare_ladder(entry=entry, stop=stop,
+                                direction=-d, targets=targets)
+        # Slice S5 (audit §2(d)): contradicting evidence —
+        # the momentum state at the rejection bar in the
+        # PROBE direction (sustained probe momentum
+        # contradicts the fade), and whether the probe
+        # extreme was re-tested intrabar (the entry bar's
+        # range reached the extreme).  Evidence first, gate
+        # only after measurement.
+        highs = df["high"].to_numpy(dtype=float)
+        lows = df["low"].to_numpy(dtype=float)
+        extreme_retested = (highs[m] >= extreme if d > 0
+                            else lows[m] <= extreme)
         context = self._context(
             hypothesis="value_rejection_rotation", seq=seq,
             state=state, terms=terms,
@@ -585,11 +840,34 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
                 "rotation": {
                     "first_target": "poc",
                     "second_target": "opposite_edge",
+                    "runner_zone": runner_zone,
                     "completion_rate": "stated hypothesis "
                                        "— validated by "
                                        "this family's "
                                        "shadow book, "
-                                       "never assumed"}})
+                                       "never assumed"},
+                "r_floor": assess_r_floor(
+                    entry_fill=entry, stop=stop, direction=-d,
+                    targets=targets, spread=0.0),
+                "ladder": ladder.journal(),
+                "runner_rule": (
+                    "the runner rides while the rotation "
+                    "thesis holds — an H1 close beyond the "
+                    "probe extreme ends it (the auction "
+                    "re-accepted the probe's ground)"),
+                "reentry_anchor": self._value_anchor(state),
+                "contradicting": {
+                    "momentum": self._momentum_at(rej_bar, d),
+                    "probe_extreme_retested_intrabar":
+                        bool(extreme_retested)},
+                "setup_expiry": {
+                    "condition": (
+                        f"a {self._formation_tf} close beyond "
+                        f"the probe extreme {extreme:.2f} "
+                        "voids it earlier"),
+                    "void_level": extreme,
+                    "void_side": "long" if d > 0 else "short",
+                }})
         return self._signal(
             index=m, timestamp=df.index[m], direction=-d,
             score=score,
@@ -604,6 +882,31 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
 
 class AuctionLVNTraversalPlaybook(_AuctionValueBase):
     name = "auction_lvn_traversal"
+    # Slice S5 verdict (OANDA H1/M15, 2024-10-01 ->
+    # 2026-10-12, halves by signal bar): STAYS LIVE on
+    # the ladder, adopted by the pre-registered rule
+    # (H2 R +7.27 vs -8.46, H2 PF 1.22 vs 0.90, full
+    # R -17.66 vs -36.12), and NOT demoted.  Owner
+    # correction 2026-12-11: the demotion rule is gone
+    # — no playbook is turned off for failing a bar;
+    # a failing playbook is fixed, and the fix comes
+    # from real trader evidence, not from my head.
+    # Measured (reported, not a bar): control H1 PF
+    # 0.69 / H2 PF 0.90; ladder H1 PF 0.30 / H2 PF
+    # 1.22.  Re-scopes tried and measured (none ships):
+    # ladder+momentum-sustained (n=2 total — the read
+    # almost never fires for traversals), ladder+frac
+    # <0.5 (H1 PF 0.27), control+momentum-sustained
+    # (PF 0.55), control+frac<0.5 (PF 0.67).  What is
+    # NOT known: what makes this traversal profitable.
+    # The fix path needs Paul/Nina evidence plus the
+    # family's measured traversal-duration distribution
+    # (the 8-M15-bar fast expiry is the audit's
+    # conservative-fallback — provisional, declared
+    # only, never enforced — to be replaced by that
+    # measurement).  I do not have the trader evidence,
+    # and I do not invent it.
+    default_exit_mode = "ladder"
     description = (
         "Auction LVN traversal: price enters a low-volume "
         "node between two high-volume shelves (the "
@@ -659,6 +962,24 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
         far = float(lvn["above_hvn"] if d > 0
                     else lvn["below_hvn"])
         stop = near - d * _av.STOP_BUFFER_ATR * atr_f
+        # Slice S5 (audit §3(b)): TP1 = far shelf; TP2 = the
+        # next HVN shelf beyond the far shelf when the
+        # developing profile carries one; the runner is the
+        # next situation zone beyond TP2 when threaded.  When
+        # no further shelf/zone exists the signal carries TP1
+        # only and says so — no invented level.
+        state = cross["value"]
+        hvns = [float(v) for v in state.get("hvns") or []]
+        beyond = [v for v in hvns if (v - far) * d > 0]
+        next_hvn = min(beyond, key=lambda v: (v - far) * d) \
+            if beyond else None
+        tp2_level = next_hvn if next_hvn is not None else far
+        runner_zone = self._next_zone(tp2_level, d)
+        targets = [far]
+        if next_hvn is not None:
+            targets.append(next_hvn)
+        if runner_zone is not None:
+            targets.append(runner_zone)
         score = 62.0 + (4.0 if _av.body_dominated(
             float(df["open"].iloc[m]),
             float(df["high"].iloc[m]),
@@ -669,7 +990,31 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
             "the traversal at its near node (thesis "
             "exit, Pass 6 plan)",
         ]
-        state = cross["value"]
+        # Slice S5 (audit §3(a)/(b)/(d)): the R-floor
+        # assessment on the entry reference rides the signal;
+        # the ladder is named (TP1 = far shelf, TP2 = next
+        # shelf, runner = next zone — R rungs where no
+        # structural level exists, stated in the
+        # declaration's sources); the shelf-strength evidence
+        # rides the context; the re-entry zone is the value
+        # area band, stamped explicitly.
+        ladder = declare_ladder(entry=entry, stop=stop,
+                                direction=d, targets=targets)
+        near_share = float(lvn["below_hvn_share"] if d > 0
+                           else lvn["above_hvn_share"])
+        far_share = float(lvn["above_hvn_share"] if d > 0
+                          else lvn["below_hvn_share"])
+        # How far into the node the entry close already sits
+        # (0 = at the near edge, 1 = at the far edge): the
+        # traversal is partly consumed at the fill when this
+        # is high — evidence, never a gate.
+        span = float(lvn["high"] - lvn["low"])
+        if span > 0:
+            frac = ((entry - lvn["low"]) / span if d > 0
+                    else (lvn["high"] - entry) / span)
+        else:
+            frac = 0.0
+        frac = min(max(float(frac), 0.0), 1.0)
         context = self._context(
             hypothesis="lvn_traversal",
             seq={"probe_ts": _ts(df, m), "extreme_price":
@@ -685,7 +1030,40 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
                         "low": lvn["low"],
                         "high": lvn["high"],
                         "near_hvn": near,
-                        "far_hvn": far}})
+                        "far_hvn": far,
+                        "next_hvn": next_hvn,
+                        "runner_zone": runner_zone},
+                "shelf_strength": {
+                    "near_hvn": near,
+                    "far_hvn": far,
+                    "near_share": near_share,
+                    "far_share": far_share,
+                    "basis": "fraction of POC-bin volume"},
+                "r_floor": assess_r_floor(
+                    entry_fill=entry, stop=stop, direction=d,
+                    targets=targets, spread=0.0),
+                "ladder": ladder.journal(),
+                "runner_rule": (
+                    "the runner rides while the traversal "
+                    "thesis holds — an M15 close back beyond "
+                    "the near shelf ends it (the node rejected "
+                    "the traversal)"),
+                "reentry_anchor": self._value_anchor(state),
+                "contradicting": {
+                    "momentum": self._momentum_at(f_idx, d),
+                    "close_into_node_frac": frac},
+                "setup_expiry": {
+                    "condition": (
+                        "the traversal thesis is fast — stale "
+                        "if the far shelf is not reached within "
+                        f"{LVN_FAST_EXPIRY_BARS} M15 bars "
+                        "(2 hours) after entry; "
+                        "conservative-fallback — provisional, "
+                        "declared only and never enforced, to "
+                        "be replaced by the family's measured "
+                        "traversal-duration distribution"),
+                    "max_trigger_bars": LVN_FAST_EXPIRY_BARS,
+                }})
         return self._signal(
             index=m, timestamp=df.index[m], direction=d,
             score=score,
@@ -693,7 +1071,7 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
                      "thin_value_node", "shelf_to_shelf"],
             entry_ref=entry,
             entry_zone=(lvn["low"], lvn["high"]),
-            invalidation=stop, targets=[far],
+            invalidation=stop, targets=targets,
             atr=atr_f, context=context)
 
 

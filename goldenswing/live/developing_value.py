@@ -196,12 +196,21 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
         if not below or not above:
             continue
         s, e, _v = runs[k]
+        # Slice S5 (audit §3(d)): the flanking shelves'
+        # volume shares (fraction of the POC bin's volume)
+        # ride the node — the traversal's shelf-strength
+        # evidence, already computed here, never re-derived
+        # downstream.
         lvns.append({
             "price": _price(k),
             "low": float(edges[s]),
             "high": float(edges[e + 1]),
             "below_hvn": _price(below[-1]),
             "above_hvn": _price(above[0]),
+            "below_hvn_share": float(
+                runs[below[-1]][2] / poc_vol) if poc_vol else 0.0,
+            "above_hvn_share": float(
+                runs[above[0]][2] / poc_vol) if poc_vol else 0.0,
         })
     return {"hvns": hvns, "lvns": lvns}
 
