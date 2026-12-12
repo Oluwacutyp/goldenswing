@@ -144,11 +144,18 @@ class MT5Forecaster:
     _last_error: str | None = field(default=None, repr=False)
 
     def _load_bundle(self) -> tuple[dict | None, str]:
-        import joblib
-
         path = Path(self.bundle_path)
         if not path.exists():
             return None, f"no forecaster bundle at {path}"
+        try:
+            import joblib
+        except ImportError:
+            # Missing optional dependency, not a broken bundle:
+            # the forecast reports unavailable and the engine
+            # keeps running on the detector (same shape as
+            # ForecasterScorer / MultiHorizonScorer.try_load).
+            return None, ("bundle exists but joblib is not installed "
+                          "on this host — forecast unavailable")
         mtime = path.stat().st_mtime
         if self._bundle is not None and self._bundle_mtime == mtime:
             return self._bundle, "bundle cached"

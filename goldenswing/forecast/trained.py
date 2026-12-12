@@ -433,7 +433,14 @@ def train_trained(frames: dict, out_path: str | Path, *,
     are sliced to it before anything is computed.  Raises
     ValueError on failed data-quality gates — the caller records
     the reason and the previous artifact stays untouched."""
-    import joblib
+    try:
+        import joblib
+    except ImportError:
+        # Training genuinely cannot run without joblib; the
+        # caller records the failure and the previous artifact
+        # stays live — same shape as any other training failure.
+        raise ValueError(
+            "cannot train F2: joblib is not installed on this host")
 
     frames = _slice_frames(frames, through)
     h1 = frames.get("H1")
@@ -857,11 +864,19 @@ class TrainedOutlook:
         self._note = "not loaded"
 
     def artifact(self) -> tuple[dict | None, str]:
-        import joblib
-
         if not self.path.exists():
             self._artifact, self._mtime = None, None
             self._note = f"no trained artifact at {self.path}"
+            return None, self._note
+        try:
+            import joblib
+        except ImportError:
+            # Missing optional dependency, not a broken artifact:
+            # F2 reports unavailable and F1 keeps answering.
+            self._artifact, self._mtime = None, None
+            self._note = ("trained artifact exists but joblib is not "
+                          "installed on this host — trained outlook "
+                          "unavailable")
             return None, self._note
         mtime = self.path.stat().st_mtime
         if self._artifact is not None and self._mtime == mtime:

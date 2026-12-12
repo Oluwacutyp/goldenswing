@@ -437,7 +437,14 @@ def train_from_frames(frames: dict, out_path: str | Path, *,
 
     ``as_of`` is the decision instant; when given, any frame bar
     after it is refused (audit P5 look-ahead guard)."""
-    import joblib
+    try:
+        import joblib
+    except ImportError:
+        # Training genuinely cannot run without joblib; the
+        # caller records the failure and the old bundle stays
+        # live — same shape as any other training failure.
+        raise ValueError(
+            "cannot train: joblib is not installed on this host")
 
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
@@ -694,8 +701,6 @@ def bundle_accrual(bundle_path: str | Path, h1,
     again.  Omitted, the bundle loads from ``bundle_path`` as
     before; explicitly None means no bundle (same accrual as a
     missing file, without touching the path)."""
-    import joblib
-
     acc: dict = {
         "new_bars": None, "threshold": MIN_NEW_BARS_RETRAIN,
         "trained_through": None, "due": True, "cause": None,
@@ -705,6 +710,17 @@ def bundle_accrual(bundle_path: str | Path, h1,
         if not path.exists():
             acc.update(cause="no_bundle",
                        reason=f"no forecaster bundle at {path}")
+            return acc
+        try:
+            import joblib
+        except ImportError:
+            # Missing optional dependency, not a bad bundle: the
+            # accrual is unknown, retraining is due, and the
+            # reason says why — never a raise out of /status.
+            acc.update(
+                cause="unavailable",
+                reason=("bundle exists but joblib is not installed "
+                        "on this host — forecast unavailable"))
             return acc
         try:
             bundle = joblib.load(path)

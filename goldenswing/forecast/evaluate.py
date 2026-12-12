@@ -8,7 +8,12 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import precision_score, recall_score, roc_auc_score
+
+#: scikit-learn is an optional dependency of this evaluation-only
+#: module: it is imported inside the functions that need it, so
+#: importing ``evaluate`` (and ``horizons``, which imports it)
+#: never kills a host without sklearn.  A call without sklearn
+#: raises ImportError at the call, with the missing module named.
 
 THRESHOLDS = (0.5, 0.6, 0.7)
 
@@ -18,6 +23,8 @@ def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
     """AUC per model / ensemble / detector-score baseline, per
     direction.  ``det_signed`` is the detector's signed score series
     (score x direction) aligned positionally with ``probs``."""
+    from sklearn.metrics import roc_auc_score
+
     rows = []
     idx = probs.index
     for dname, ycol in (("up", "y_up"), ("dn", "y_dn")):
@@ -43,6 +50,8 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
                   thresholds: tuple[float, ...] = THRESHOLDS
                   ) -> pd.DataFrame:
     """Precision / recall / alert count at probability thresholds."""
+    from sklearn.metrics import precision_score, recall_score
+
     idx = probs.index
     y = labels[ycol].loc[idx].to_numpy(dtype=float)
     p = probs[column].to_numpy(dtype=float)
