@@ -131,6 +131,23 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
             session = _session_of_hour(int(timestamp.hour))
         except Exception:  # noqa: BLE001 - no timestamp, no session read
             session = None
+    # Candlestick evidence at the touch bar (measured QM
+    # weights, live/candle_evidence.py): hammer/shooting-star/
+    # engulfing/harami aligned argue for; marubozu through the
+    # quasi level argues against.  Evidence, never a gate.
+    if 0 <= ti < len(c):
+        try:
+            from ..live.candle_evidence import qm_candle_evidence
+            from ..live.candle_taxonomy import patterns_at
+            atr_proxy = float(np.mean([
+                max(h[k] - l[k], abs(h[k] - c[k - 1]),
+                    abs(l[k] - c[k - 1]))
+                for k in range(max(1, ti - 13), ti + 1)])) \
+                if ti >= 1 else 0.0
+            ev.update(qm_candle_evidence(
+                patterns_at(o, h, l, c, atr_proxy, ti), d))
+        except Exception:  # noqa: BLE001,S110 — evidence abstains
+            pass
     if session in ("overlap", "asia"):
         ev["session_overlap_asia"] = WEIGHTS["session_overlap_asia"]
     elif session in ("ny", "london"):

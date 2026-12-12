@@ -753,6 +753,32 @@ def _absorption(ctx: dict):
 
 
 @register_producer
+def _candle_patterns(ctx: dict):
+    """Candlestick evidence on the entry clock, per-timeframe
+    measured weights (live/candle_evidence.py): earners argue
+    for, inverts argue against, noise is absent.  Never a
+    gate — one weighted read among the producers."""
+    frames = ctx.get("frames") or {}
+    tf = str(ctx.get("entry_tf") or "")
+    frame = frames.get(tf) or {}
+    o, h = _arr(frame, "open"), _arr(frame, "high")
+    low, c = _arr(frame, "low"), _arr(frame, "close")
+    if not o or not h or not low or not c or len(c) < 6:
+        return None
+    try:
+        from ..live.candle_evidence import candle_value
+        from ..live.candle_taxonomy import patterns_at
+        pats = patterns_at(o, h, low, c,
+                           float(ctx.get("atr") or 0.0), len(c) - 1)
+        val, detail = candle_value(tf, pats, int(ctx["direction"]))
+    except Exception:  # noqa: BLE001 — read abstains on failure
+        return None
+    if not detail:
+        return None
+    return Evidence("candle_patterns", val, f"{tf}: {detail}")
+
+
+@register_producer
 def _age(ctx: dict):
     """Age is evidence with value exactly zero, forever.
     Recorded so the journal shows time-in-force; it never

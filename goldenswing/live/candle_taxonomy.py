@@ -43,6 +43,14 @@ context-map study the definitions were mined for):
   the first bar's close, and a confirming bar closing past
   the first body's midpoint.
 
+Sheet completion (2026-12-12 candle reference, measured as
+conviction evidence per timeframe — see
+``live/candle_evidence.py``): spinning tops, marubozu, harami,
+kicker, tweezer top/bottom, morning/evening doji star, three
+white soldiers / black crows, engulfing sandwich, abandoned
+baby, rising/falling three methods.  Gap conditions are
+stated against prior closes (continuous-market adaptation).
+
 Causality: a pattern completing at bar ``t`` is a function of
 bars <= t only (trend context uses bars < t).  The truncation
 property is test-pinned.
@@ -68,6 +76,16 @@ PATTERN_NAMES = (
     "bullish_engulfing", "bearish_engulfing",
     "piercing_line", "dark_cloud_cover",
     "morning_star", "evening_star",
+    "spinning_top_bullish", "spinning_top_bearish",
+    "marubozu_bullish", "marubozu_bearish",
+    "bullish_harami", "bearish_harami",
+    "bullish_kicker", "bearish_kicker",
+    "tweezer_bottom", "tweezer_top",
+    "morning_doji_star", "evening_doji_star",
+    "three_white_soldiers", "three_black_crows",
+    "bullish_engulfing_sandwich", "bearish_engulfing_sandwich",
+    "bullish_abandoned_baby", "bearish_abandoned_baby",
+    "rising_three_methods", "falling_three_methods",
 )
 
 # Doji subtype wick shares (fractions of the bar's range).
@@ -174,6 +192,139 @@ def patterns_at(o, h, l, c, atr_v: float, i: int) -> list[tuple[str, int]]:
             elif b0 > 0 and c[i - 1] > c[i - 2] and body < 0 \
                     and c[i] < mid0:
                 out.append(("evening_star", -1))
+
+    out.extend(_sheet_patterns(o, h, l, c, atr_v, i, out))
+    return out
+
+
+def _sheet_patterns(o, h, l, c, atr_v, i, existing):
+    """Reference-sheet patterns completing at bar ``i``.
+    Causal; names already emitted for this bar are not
+    duplicated in a second guise (kicker suppresses the plain
+    engulfing name it contains)."""
+    out = []
+    names = {n for n, _ in existing}
+    rng = h[i] - l[i]
+    body = c[i] - o[i]
+    abody = abs(body)
+    upper = h[i] - max(o[i], c[i])
+    lower = min(o[i], c[i]) - l[i]
+    b_prev = c[i - 1] - o[i - 1]
+    rng_prev = h[i - 1] - l[i - 1]
+    strong_prev = rng_prev > 0 and abs(b_prev) >= 0.5 * rng_prev
+
+    # --- single: marubozu / spinning top ----------------------
+    if abody >= 0.90 * rng and (atr_v <= 0 or abody >= 0.8 * atr_v):
+        out.append(("marubozu_bullish" if body > 0
+                    else "marubozu_bearish", 1 if body > 0 else -1))
+    elif not names & {"doji", "dragonfly_doji", "gravestone_doji",
+                      "long_legged_doji", "hammer", "hanging_man",
+                      "inverted_hammer", "shooting_star",
+                      "pin_bar_bullish", "pin_bar_bearish"} \
+            and 0.10 * rng < abody <= 0.30 * rng \
+            and upper >= 0.25 * rng and lower >= 0.25 * rng \
+            and (atr_v <= 0 or rng >= 0.4 * atr_v):
+        out.append(("spinning_top_bullish" if body > 0
+                    else "spinning_top_bearish",
+                    1 if body > 0 else -1))
+
+    # --- double: harami / kicker / tweezer --------------------
+    if strong_prev:
+        lo_prev = min(o[i - 1], c[i - 1])
+        hi_prev = max(o[i - 1], c[i - 1])
+        inside = lo_prev <= min(o[i], c[i]) \
+            and max(o[i], c[i]) <= hi_prev
+        if inside and abody <= 0.5 * abs(b_prev) and body != 0:
+            if b_prev < 0 and body > 0:
+                out.append(("bullish_harami", 1))
+            elif b_prev > 0 and body < 0:
+                out.append(("bearish_harami", -1))
+        # Kicker: opens beyond the prior OPEN against the prior
+        # body and closes strong the other way.
+        if abody >= 0.8 * abs(b_prev) and abody >= 0.6 * rng:
+            if b_prev < 0 and body > 0 and o[i] >= o[i - 1]:
+                out.append(("bullish_kicker", 1))
+            elif b_prev > 0 and body < 0 and o[i] <= o[i - 1]:
+                out.append(("bearish_kicker", -1))
+    tol = 0.05 * atr_v if atr_v > 0 else 0.02 * rng
+    trend = _trend_before(c, i)
+    if abs(l[i] - l[i - 1]) <= tol and trend < 0 \
+            and c[i] > l[i] + 0.5 * rng:
+        out.append(("tweezer_bottom", 1))
+    if abs(h[i] - h[i - 1]) <= tol and trend > 0 \
+            and c[i] < h[i] - 0.5 * rng:
+        out.append(("tweezer_top", -1))
+
+    if i >= 2:
+        b0 = c[i - 2] - o[i - 2]
+        rng0 = h[i - 2] - l[i - 2]
+        b1 = c[i - 1] - o[i - 1]
+        rng1 = h[i - 1] - l[i - 1]
+        strong0 = rng0 > 0 and abs(b0) >= 0.5 * rng0
+        mid0 = (o[i - 2] + c[i - 2]) / 2.0
+        star_doji = rng1 > 0 and abs(b1) <= 0.10 * rng1
+        # --- doji star / abandoned baby -----------------------
+        if strong0 and star_doji:
+            gap = 0.1 * atr_v if atr_v > 0 else 0.0
+            if b0 < 0 and c[i - 1] < c[i - 2] and body > 0 \
+                    and c[i] > mid0:
+                baby = c[i - 1] < c[i - 2] - gap and o[i] > c[i - 1]
+                out.append(("bullish_abandoned_baby" if baby
+                            else "morning_doji_star", 1))
+            elif b0 > 0 and c[i - 1] > c[i - 2] and body < 0 \
+                    and c[i] < mid0:
+                baby = c[i - 1] > c[i - 2] + gap and o[i] < c[i - 1]
+                out.append(("bearish_abandoned_baby" if baby
+                            else "evening_doji_star", -1))
+        # --- three soldiers / crows ---------------------------
+        bodies = [b0, b1, body]
+        ranges = [rng0, rng1, rng]
+        if all(r > 0 for r in ranges):
+            if all(b >= 0.5 * r for b, r in zip(bodies, ranges)) \
+                    and c[i - 2] < c[i - 1] < c[i] \
+                    and o[i - 2] < o[i - 1] < o[i] \
+                    and o[i - 1] < c[i - 2] and o[i] < c[i - 1]:
+                out.append(("three_white_soldiers", 1))
+            if all(-b >= 0.5 * r for b, r in zip(bodies, ranges)) \
+                    and c[i - 2] > c[i - 1] > c[i] \
+                    and o[i - 2] > o[i - 1] > o[i] \
+                    and o[i - 1] > c[i - 2] and o[i] > c[i - 1]:
+                out.append(("three_black_crows", -1))
+        # --- engulfing sandwich -------------------------------
+        # Outer bars share a colour and the third engulfs the
+        # middle opposite bar yet closes beyond the first
+        # bar's close: the middle move was absorbed.
+        if strong0 and b1 != 0 and body != 0 \
+                and (b1 > 0) != (b0 > 0) and (body > 0) == (b0 > 0) \
+                and abs(body) >= abs(b1):
+            if b0 < 0 and c[i] > c[i - 2]:
+                out.append(("bullish_engulfing_sandwich", 1))
+            elif b0 > 0 and c[i] < c[i - 2]:
+                out.append(("bearish_engulfing_sandwich", -1))
+
+    # --- rising / falling three methods (5 bars) --------------
+    if i >= 4:
+        b_first = c[i - 4] - o[i - 4]
+        rng_first = h[i - 4] - l[i - 4]
+        mids = [c[i - k] - o[i - k] for k in (3, 2, 1)]
+        contained = all(
+            l[i - 4] <= min(o[i - k], c[i - k])
+            and max(o[i - k], c[i - k]) <= h[i - 4]
+            for k in (3, 2, 1))
+        if rng_first > 0 and abs(b_first) >= 0.6 * rng_first \
+                and contained and body != 0 \
+                and (body > 0) == (b_first > 0) \
+                and all((m > 0) != (b_first > 0) or m == 0
+                        for m in mids) \
+                and abs(body) >= 0.5 * rng:
+            if b_first > 0 and c[i] > c[i - 4]:
+                out.append(("rising_three_methods", 1))
+            elif b_first < 0 and c[i] < c[i - 4]:
+                out.append(("falling_three_methods", -1))
+    # Kicker contains engulfing: one name for the event.
+    if any(n.endswith("_kicker") for n, _ in out):
+        existing[:] = [(n, d) for n, d in existing
+                       if not n.endswith("_engulfing")]
     return out
 
 

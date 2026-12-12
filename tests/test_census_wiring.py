@@ -138,12 +138,16 @@ def test_taxonomy_engulfing_by_name():
     rows += [(100.0, 100.6, 97.4, 98.0),      # bearish bar
              (97.6, 101.2, 97.4, 100.8)]      # engulfs it upward
     df = _frame(rows)
-    assert _names_at(df, len(df) - 1) == ["bullish_engulfing"]
+    # Sheet completion (2026-12-12): the same event is also a
+    # tweezer bottom (equal lows after decline) — both names.
+    assert _names_at(df, len(df) - 1) == [
+        "bullish_engulfing", "tweezer_bottom"]
     rows = _drift(10, 100.0, 0.0)
     rows += [(100.0, 102.6, 99.4, 102.0),     # bullish bar
              (102.4, 102.6, 98.8, 99.2)]      # engulfs it downward
     df = _frame(rows)
-    assert _names_at(df, len(df) - 1) == ["bearish_engulfing"]
+    assert _names_at(df, len(df) - 1) == [
+        "bearish_engulfing", "tweezer_top"]
 
 
 def test_taxonomy_piercing_and_dark_cloud():
