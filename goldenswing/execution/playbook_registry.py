@@ -44,7 +44,8 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          DoubleTopPlaybook,
                          AuctionValueAcceptancePlaybook,
                          AuctionValueRejectionPlaybook,
-                         FVGEdgeM15Playbook, FVGLimitPlaybook,
+                         FVGEdgeM15Playbook, FVGLimitH4Playbook,
+                         FVGLimitPlaybook,
                          FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
                          KillzoneOpenPlaybook,
@@ -644,6 +645,12 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  BreakerMidpointH1Playbook,
                  "H1", ROUTE_NATIVE,
                  management_horizon="intraday", reversal=True),
+    # Weakest lane 2026-12-12: fvg_limit earns only on H4
+    # (+0.077R n=79 halves +0.006/+0.147 gate-passing;
+    # H1/M15 negative).  Registry 64 -> 65.
+    PlaybookSpec("fvg_limit_h4", FVGLimitH4Playbook,
+                 "H4", ROUTE_NATIVE,
+                 management_horizon="intraday"),
 )
 
 _BY_NAME: dict[str, PlaybookSpec] = {s.name: s

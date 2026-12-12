@@ -507,7 +507,7 @@ class FVGLimitPlaybook(Playbook):
                 timestamp=ctx.df.index[touch_idx],
                 direction=d,
                 score=SLEEVE_BASE_SCORE,
-                kind="fvg_limit",
+                kind=self.name,
                 factors=["fvg_first_touch"],
                 entry_zone=(entry, entry),
                 entry_ref=entry,
@@ -613,7 +613,7 @@ class FVGLimitPlaybook(Playbook):
                 targets = [target]
             sig = GoldenSignal(
                 index=t, timestamp=None, direction=d,
-                score=SLEEVE_BASE_SCORE, kind="fvg_limit",
+                score=SLEEVE_BASE_SCORE, kind=self.name,
                 factors=["fvg_first_touch"],
                 entry_zone=(entry, entry), entry_ref=entry,
                 invalidation=stop, targets=targets,
@@ -672,3 +672,23 @@ class FVGLimitPlaybook(Playbook):
             self._tracker = FVGTracker.from_dict(tracker_state)
         else:
             self._tracker = FVGTracker(max_age_bars=100)
+
+
+class FVGLimitH4Playbook(FVGLimitPlaybook):
+    """H4-clock fvg_limit (weakest lane 2026-12-12).
+
+    Multi-TF measurement on the real MT5 export, gate-passing:
+    H1 -0.034R n=252, M15 -0.007R n=894, H4 +0.077R n=79,
+    halves +0.006/+0.147 — the gap-touch mechanism earns only
+    on the H4 clock (thin first half named).  Exact same
+    detector/fill/exit pipeline on H4 bars.
+    """
+
+    name = "fvg_limit_h4"
+    description = (
+        "Limit at the H4 FVG near edge on first touch, "
+        "0.10 ATR penetration fill model, 0.25 ATR stop, "
+        "1.5R target (H4 clock earner, weakest lane)")
+    context_description = (
+        "XAUUSD H4, any session. Same first-touch limit "
+        "pipeline as fvg_limit, measured earning only on H4.")

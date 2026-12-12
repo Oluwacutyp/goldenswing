@@ -970,6 +970,15 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "Registered 2026-12-12 (patterns-mtf lane). "
                  "+0.392R PF 1.97 n=15 both halves +; thin sample caveat.",
     },
+    "fvg_limit_h4": {
+        "route": "fvg_limit_h4_native",
+        "detector": "H4 FVG first touch, limit at near edge, "
+                    "0.10 ATR penetration fill",
+        "authority": "desk-native H4 route",
+        "notes": "Registered 2026-12-12 (weakest lane). "
+                 "+0.077R n=79 halves +0.006/+0.147 "
+                 "gate-passing; H1/M15 shapes negative.",
+    },
     "trend_breakout_hold": {
         "route": "trend_breakout_hold_native",
         "detector": "D1/H4 trend conviction >= 2.5, H1 BOS "

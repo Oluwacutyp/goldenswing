@@ -202,7 +202,8 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          BreakerMidpointM15Playbook,
                          BreakerSeqPlaybook, DiamondDnPlaybook,
                          DoubleTopPlaybook,
-                         FVGEdgeM15Playbook, FVGLimitPlaybook,
+                         FVGEdgeM15Playbook, FVGLimitH4Playbook,
+                         FVGLimitPlaybook,
                          FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
                          KillzoneOpenPlaybook, KijunBouncePlaybook,
@@ -28717,6 +28718,7 @@ class MT5Runner:
         "breaker_midpoint_m15": (BreakerMidpointM15Playbook,
                                  "M15"),
         "breaker_midpoint_h1": (BreakerMidpointH1Playbook, "H1"),
+        "fvg_limit_h4": (FVGLimitH4Playbook, "H4"),
     }
 
     def _run_earner(self, name, stats: dict | None = None, *,

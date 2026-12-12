@@ -1,0 +1,216 @@
+"""Predeclared variant replay for weakest playbooks (weakest lane).
+
+Declared BEFORE measuring (compose/sequence/conviction/multi-TF,
+SOUL.md S10). Subjects: retracement_trap, v_reversal, fvg_limit
+(gate-passing audit: -0.154 n=218 / -0.158 n=80 / -0.034 n=252).
+Prior dead variants (zone gate, displacement filter, reclaim
+window) are NOT re-run. New angles only:
+  base          gate-passing r_net as audited
+  target1R/2R   exit geometry (fixed 1.5R may amputate/overreach)
+  htf_aligned   H4 EMA200 agrees with direction (trend join)
+  htf_counter   H4 EMA200 opposes (exhaustion against trend)
+  session       London/NY hours 07-21 UTC
+  confirm_close SEQUENCE: close beyond entry-bar extreme within
+                3 bars, enter at that close (structure after setup)
+  retest_mid    deep midpoint limit (entry/invalidation midpoint,
+                24-bar fill window, invalidation close kills) —
+                the geometry that rescued order_block
+  long_only / short_only  asymmetry check
+Stop-first, $0.24 spread as spread/risk, halves reported.
+Wire rule: expectancy > 0 AND both halves > 0 AND n >= 30.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from goldenswing.execution.friction_gate import assess_entry_friction
+from goldenswing.execution.geometry_floor import assess_geometry
+from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
+from goldenswing.playbooks import ob_definitions as obd
+from goldenswing.playbooks.base import EngineContext
+from goldenswing.reader.reader import MarketReader
+
+SPREAD = 0.24
+NAMES = {"retracement_trap", "v_reversal", "fvg_limit"}
+
+
+def summ(rs):
+    rs = [float(r) for r in rs if r is not None]
+    if not rs:
+        return {"n": 0}
+    h = len(rs) // 2
+    return {"n": len(rs), "exp": round(float(np.mean(rs)), 4),
+            "total": round(float(np.sum(rs)), 2),
+            "h1": round(float(np.mean(rs[:h])), 4) if h else None,
+            "h2": round(float(np.mean(rs[h:])), 4) if h else None}
+
+
+def simulate(direction, entry, stop, inval, target_r, h, l, c, start,
+             max_hold=96):
+    risk = (entry - stop) * direction
+    if risk <= 0:
+        return None
+    target = entry + direction * target_r * risk
+    for k in range(start + 1, min(start + max_hold + 1, len(c))):
+        if direction == 1 and c[k] < inval:
+            return (c[k] - entry) / risk - SPREAD / risk
+        if direction == -1 and c[k] > inval:
+            return (entry - c[k]) / risk - SPREAD / risk
+        if direction == 1:
+            if l[k] <= stop:
+                return -1.0 - SPREAD / risk
+            if h[k] >= target:
+                return target_r - SPREAD / risk
+        else:
+            if h[k] >= stop:
+                return -1.0 - SPREAD / risk
+            if l[k] <= target:
+                return target_r - SPREAD / risk
+    return None
+
+
+def main():
+    raw = {tf: obd.load(tf) for tf in ("M15", "H1", "H4", "D1")}
+    frames = {tf: df.set_index(pd.DatetimeIndex(df["time"]))
+              for tf, df in raw.items()}
+    h1 = frames["H1"]
+    _o, h, l, c = [h1[x].to_numpy(float)
+                   for x in ("open", "high", "low", "close")]
+    times = h1.index
+    h4 = frames["H4"].copy()
+    h4["ema200"] = h4["close"].ewm(span=200, adjust=False).mean()
+    states = MarketReader().read(h1)
+    months = (raw["M15"]["time"].iloc[-1]
+              - raw["M15"]["time"].iloc[0]).days / 30.44
+    out = {}
+    for spec in PLAYBOOK_REGISTRY:
+        if spec.name not in NAMES:
+            continue
+        pb = spec.playbook_class()
+        ctx = EngineContext(df=h1, states=states, years=months / 12,
+                            instrument="XAUUSD")
+        cands = pb.candidates(ctx)
+        keys = ("base", "target1R", "target2R", "htf_aligned",
+                "htf_counter", "session", "confirm_close",
+                "retest_mid", "long_only", "short_only")
+        V = {k: [] for k in keys}
+        for cand in cands:
+            sig = cand.outcome.signal
+            try:
+                ok, _ = pb.check_context(cand, ctx)
+            except Exception:  # noqa: BLE001
+                ok = False
+            entry = sig.entry_ref or (
+                sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
+            geo = assess_geometry(
+                entry=entry, invalidation=sig.invalidation,
+                targets=sig.targets, direction=sig.direction,
+                atr=sig.atr)
+            fric = assess_entry_friction(
+                entry=entry, stop=sig.broker_stop or sig.invalidation,
+                spread_price=SPREAD)
+            if not (ok and cand.base_score >= pb.live_threshold
+                    and not geo.refused
+                    and not getattr(fric, "refused", False)):
+                continue
+            idx = cand.entry_index
+            d = sig.direction
+            stop = sig.broker_stop or sig.invalidation
+            inval = sig.invalidation
+            V["base"].append(cand.r_net)
+            V["target1R"].append(
+                simulate(d, entry, stop, inval, 1.0, h, l, c, idx))
+            V["target2R"].append(
+                simulate(d, entry, stop, inval, 2.0, h, l, c, idx))
+            t = times[idx]
+            h4row = h4[h4.index <= t]
+            if len(h4row):
+                aligned = ((h4row["close"].iloc[-1]
+                            > h4row["ema200"].iloc[-1]) == (d == 1))
+                V["htf_aligned" if aligned
+                  else "htf_counter"].append(cand.r_net)
+            if 7 <= t.hour < 21:
+                V["session"].append(cand.r_net)
+            V["long_only" if d == 1 else "short_only"].append(
+                cand.r_net)
+            for k in range(idx + 1, min(idx + 4, len(c))):
+                if (d == 1 and c[k] > h[idx]) or \
+                        (d == -1 and c[k] < l[idx]):
+                    V["confirm_close"].append(
+                        simulate(d, c[k], stop, inval, 1.5,
+                                 h, l, c, k))
+                    break
+            mid = (entry + inval) / 2
+            for k in range(idx + 1, min(idx + 25, len(c))):
+                if (d == 1 and c[k] < inval) or \
+                        (d == -1 and c[k] > inval):
+                    break
+                if (d == 1 and l[k] <= mid) or \
+                        (d == -1 and h[k] >= mid):
+                    V["retest_mid"].append(
+                        simulate(d, mid, stop, inval, 1.5, h, l, c, k))
+                    break
+        out[spec.name] = {k: summ(v) for k, v in V.items()}
+        print(spec.name, json.dumps(out[spec.name]), flush=True)
+    Path("/home/hatch/workspace/gs-weakest-verify/variants.json") \
+        .write_text(json.dumps(out, indent=2))
+
+
+
+
+def main_multitf():
+    """Predeclared round 2 (declared before measuring): same three
+    detectors on M15 and H4 frames, gate-passing, base shape only.
+    Owner multi-TF rule: single-TF verdict is artifact until proven.
+    """
+    raw = {tf: obd.load(tf) for tf in ("M15", "H4")}
+    months = (raw["M15"]["time"].iloc[-1]
+              - raw["M15"]["time"].iloc[0]).days / 30.44
+    out = {}
+    for tf, df0 in raw.items():
+        df = df0.set_index(pd.DatetimeIndex(df0["time"]))
+        states = MarketReader().read(df)
+        for spec in PLAYBOOK_REGISTRY:
+            if spec.name not in NAMES:
+                continue
+            pb = spec.playbook_class()
+            ctx = EngineContext(df=df, states=states,
+                                years=months / 12,
+                                instrument="XAUUSD")
+            rs = []
+            for cand in pb.candidates(ctx):
+                sig = cand.outcome.signal
+                try:
+                    ok, _ = pb.check_context(cand, ctx)
+                except Exception:  # noqa: BLE001
+                    ok = False
+                entry = sig.entry_ref or (
+                    sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
+                geo = assess_geometry(
+                    entry=entry, invalidation=sig.invalidation,
+                    targets=sig.targets, direction=sig.direction,
+                    atr=sig.atr)
+                fric = assess_entry_friction(
+                    entry=entry,
+                    stop=sig.broker_stop or sig.invalidation,
+                    spread_price=SPREAD)
+                if ok and cand.base_score >= pb.live_threshold \
+                        and not geo.refused \
+                        and not getattr(fric, "refused", False):
+                    rs.append(cand.r_net)
+            out[f"{spec.name}@{tf}"] = summ(rs)
+            print(tf, spec.name, json.dumps(out[f"{spec.name}@{tf}"]),
+                  flush=True)
+    Path("/home/hatch/workspace/gs-weakest-verify/multitf.json") \
+        .write_text(json.dumps(out, indent=2))
+
+
+if __name__ == "__main__":
+    import sys as _s
+    main_multitf() if len(_s.argv)>1 and _s.argv[1]=="multitf" else main()

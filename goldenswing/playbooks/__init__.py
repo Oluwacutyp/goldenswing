@@ -14,7 +14,7 @@ another is a new experiment, not a refactor.
 from .base import (Candidate, EngineContext, Playbook, PlaybookVerdict,
                    evaluate_all_playbooks, snapshot_trigger_context)
 from .fvg_edge_m15 import FVGEdgeM15Playbook
-from .fvg_limit import FVGLimitPlaybook
+from .fvg_limit import FVGLimitH4Playbook, FVGLimitPlaybook
 from .fvg_midline import FVGMidlinePlaybook
 from .inversion import InversionPlaybook
 from .judas_swing import JudasSwingPlaybook
@@ -108,7 +108,7 @@ __all__ = [
     "TurtleSoupPlaybook",
     "FVGEdgeM15Playbook",
     "FVGMidlinePlaybook",
-    "FVGLimitPlaybook",
+    "FVGLimitH4Playbook", "FVGLimitPlaybook",
     "TrendlineRetestPlaybook",
     "LevelsH4SupBuyPlaybook",
     "QMD1Playbook",
