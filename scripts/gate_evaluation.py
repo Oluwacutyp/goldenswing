@@ -21,9 +21,14 @@ What it measures:
   purge; AUC up and down on the holdout (horizon 24).
 - calibration: 10-bin ECE of the holdout up-probabilities.
 - friction: signals the holdout model fires (max(p_up, p_dn)
-  >= 0.60) that fall inside the tick-spread coverage; the live
-  friction limit (spread / stop > 0.10 refuses) applied with
-  stop = 1.0x ATR; the surviving set's hit rate.
+  >= 0.60), each measured against a real spread for its
+  execution hour — tick medians where harvested, MT5 bar
+  spreads (points, validated equal to tick medians on every
+  overlapping hour) filling the rest, so file availability
+  cannot silently drop fired signals; the live friction limit
+  (spread / stop > 0.10 refuses) applied with stop = 1.0x ATR;
+  the surviving set's hit rate. Fired / covered / dropped
+  counts are printed and recorded, never silent.
 - stability: the holdout split into 3 chronological chunks;
   each chunk must clear AUC 0.55 (the weaker direction governs).
 
@@ -52,6 +57,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from goldenswing.backtest.mtf12 import resample_bars
 from goldenswing.forecast import governance
 from goldenswing.forecast import mtf as mtf_mod
+from goldenswing.forecast.friction import (
+    load_bar_spreads,
+    measure_friction,
+    merge_spread_coverage,
+)
 from goldenswing.forecast.governance import (
     anchored_split,
     evaluate_gates,
@@ -92,6 +102,13 @@ TICK_FILES_DEFAULT = [
     HARVEST_DIR / "mt5_ticks_20261016.csv",
 ]
 TICK_DEFAULT = TICK_FILES_DEFAULT[0]
+# Real per-bar spreads for every hour (forecast friction lane):
+# tick files alone covered 65 of the 440 holdout hours and the
+# gate counted 8 of 51 fired signals. Bar spread / 1000 equals
+# the tick-median spread exactly on all 65 overlapping hours.
+BAR_SPREAD_DEFAULT = Path(
+    "/home/hatch/workspace/gs-mt5-export-20261211/"
+    "mt5-H1-20251201-20261211.csv")
 OUT_DEFAULT = Path(
     "/home/hatch/workspace/gs-audit-p5-verify/prove/gate_verdict.json")
 
@@ -152,6 +169,8 @@ def main() -> int:
     ap.add_argument("--m1-dir", type=Path, default=M1_DIR_DEFAULT)
     ap.add_argument("--tick-file", type=Path, action="append",
                     default=TICK_FILES_DEFAULT)
+    ap.add_argument("--bar-spread-file", type=Path,
+                    default=BAR_SPREAD_DEFAULT)
     ap.add_argument("--out", type=Path, default=OUT_DEFAULT)
     args = ap.parse_args()
 
@@ -294,43 +313,41 @@ def main() -> int:
                      np.concatenate([y_up_h, y_dn_h]),
                      np.concatenate([p_up_raw, p_dn_raw]))}
 
-    # ---- friction: fired signals inside tick-spread coverage
-    spreads = _load_tick_spreads(args.tick_file)
-    print(f"tick-spread coverage: {len(spreads)} H1 hours "
+    # ---- friction: every fired signal against a real spread
+    tick_spreads = _load_tick_spreads(args.tick_file)
+    bar_spreads = (load_bar_spreads(args.bar_spread_file)
+                   if args.bar_spread_file.exists()
+                   else pd.Series(dtype=float))
+    if not len(bar_spreads):
+        print(f"bar-spread file missing (skipped): "
+              f"{args.bar_spread_file}")
+    spreads = merge_spread_coverage(tick_spreads, bar_spreads)
+    print(f"spread coverage: {len(spreads)} H1 hours "
           f"({spreads.index.min() if len(spreads) else '-'} .. "
-          f"{spreads.index.max() if len(spreads) else '-'})")
+          f"{spreads.index.max() if len(spreads) else '-'}; "
+          f"{len(tick_spreads)} tick-median hours, "
+          f"{len(bar_spreads)} bar-spread hours)")
     atr_x = atr.reindex(X.index)
-    fired = np.maximum(p_up_raw, p_dn_raw) >= SIGNAL_THRESHOLD
-    n_signals = 0
-    n_refused = 0
-    hits = 0
-    for i, pos in enumerate(hold_pos):
-        if not fired[i]:
-            continue
-        hour = X.index[pos]
-        if hour not in spreads.index:
-            continue  # no real spread measured for this hour
-        spread = float(spreads.loc[hour])
-        stop = float(atr_x.iloc[pos])
-        if stop <= 0:
-            continue
-        n_signals += 1
-        if spread / stop > governance.GATES.friction_max_ratio:
-            n_refused += 1
-            continue
-        direction_up = p_up_raw[i] >= p_dn_raw[i]
-        hit = (y_up_h[i] == 1.0) if direction_up else (y_dn_h[i] == 1.0)
-        hits += int(hit)
-    surviving = n_signals - n_refused
-    friction = {"n_signals": n_signals, "n_refused": n_refused,
-                "hit_rate": (hits / surviving) if surviving else None}
-    print(f"friction: {n_signals} fired signals with tick coverage, "
-          f"{n_refused} refused, surviving hit rate "
-          f"{friction['hit_rate']}")
+    friction = measure_friction(
+        X.index[hold_mask], p_up_raw, p_dn_raw, y_up_h, y_dn_h,
+        atr_x.to_numpy(dtype=float)[hold_mask], spreads,
+        threshold=SIGNAL_THRESHOLD)
+    print(f"friction: {friction['n_fired']} fired, "
+          f"{friction['n_signals']} with spread coverage, "
+          f"{friction['n_dropped_no_coverage']} dropped for no "
+          f"coverage, {friction['n_refused']} refused, surviving "
+          f"hit rate {friction['hit_rate']}")
 
     verdict = evaluate_gates(system="forecast-mtf-v1", oos=oos,
                              calibration=calibration, friction=friction,
                              stability=stability)
+    verdict["friction_coverage"] = {
+        "n_fired": friction["n_fired"],
+        "n_dropped_no_coverage": friction["n_dropped_no_coverage"],
+        "tick_median_hours": len(tick_spreads),
+        "bar_spread_hours": len(bar_spreads),
+        "merged_hours": len(spreads),
+    }
     verdict["look_ahead_guard"] = "refused" if guard_ok else "FAILED"
     verdict["rows"] = {"mtf_usable": len(X),
                        "labelled": int(known.sum()),
