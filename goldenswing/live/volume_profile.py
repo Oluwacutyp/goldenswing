@@ -29,7 +29,8 @@ MIN_BARS = 10
 
 def volume_profile(frame: pd.DataFrame | None, *,
                    bins: int = PROFILE_BINS,
-                   va_pct: float = VALUE_AREA_PCT) -> dict:
+                   va_pct: float = VALUE_AREA_PCT,
+                   window: int | None = None) -> dict:
     """POC / VAH / VAL / high-low nodes for ``frame``.
 
     Returns a dict with ``poc``, ``vah``, ``val`` (None when
@@ -41,6 +42,10 @@ def volume_profile(frame: pd.DataFrame | None, *,
              "status": "no_data"}
     if frame is None or len(frame) < MIN_BARS:
         return {**empty, "status": "insufficient bars"}
+    if window is not None and window > 0 and len(frame) > window:
+        # A current read profiles recent bars only; the full
+        # history's POC is a year-old level, identical across TFs.
+        frame = frame.iloc[-window:]
     try:
         if not {"high", "low", "volume"}.issubset(frame.columns):
             return {**empty, "status": "missing columns"}

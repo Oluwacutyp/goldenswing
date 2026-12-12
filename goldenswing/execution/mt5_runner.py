@@ -24141,7 +24141,7 @@ class MT5Runner:
             _urgency = urgency_score(
                 price, session=_session,
                 zone=(verdict or {}).get("zone"), frame=_h1)
-            _profile = volume_profile(_h1)
+            _profile = volume_profile(_h1, window=200)
         except Exception:
             _urgency, _profile = None, None
         # Step 15: the candidate's DECLARED execution intent steers
@@ -30910,7 +30910,8 @@ class MT5Runner:
                         res = sender.send_document(
                             html_path,
                             caption="Signal view — open in a browser, "
-                                    "switch timeframes")
+                                    "switch timeframes",
+                            mirror=_mirror)
                     except TypeError:
                         # Legacy sender without caption support.
                         res = sender.send_document(html_path)
@@ -30945,7 +30946,7 @@ class MT5Runner:
                         reader_page,
                         caption="Reader chart — Paul-shaped: bars + "
                                 "fib + trendlines + levels + volume "
-                                "+ RSI")
+                                "+ RSI", mirror=True)
                 except TypeError:
                     # Legacy sender without caption support.
                     res = sender.send_document(reader_page)

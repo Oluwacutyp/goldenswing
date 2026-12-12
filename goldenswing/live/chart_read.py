@@ -174,7 +174,7 @@ def read_chart(frame, *, tf: str, direction: int = 0,
             ote_band = (by_frac[OTE_BAND[0]], by_frac[OTE_BAND[1]])
     # POC / value area on this TF.
     try:
-        prof = volume_profile(frame)
+        prof = volume_profile(frame, window=200)
     except Exception:  # noqa: BLE001 — no volume profile
         # means no POC, never an invented one
         prof = {"poc": None, "vah": None, "val": None}
