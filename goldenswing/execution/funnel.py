@@ -345,8 +345,10 @@ ASSESSMENT_CAPABILITY_MARKERS = {
     "legacy_smc_block":
         "partially_integrated — live/patterns.py breaker/"
         "mitigation helpers are consumed on the live path as "
-        "recorded evidence (no decision weight — the merged "
-        "read failed confirmation); the structure/order-block/FVG "
+        "recorded evidence (no decision weight — re-measured "
+        "2026-12-12 with the corrected breaker definition: "
+        "breaker below the 0.10R bar on levels, mitigation "
+        "failed confirmation); the structure/order-block/FVG "
         "helpers remain unconsumed legacy duplicates (the live "
         "SMC evidence comes from the playbooks and "
         "live/zones.py); no census snapshot on this record",
@@ -416,7 +418,9 @@ def _census_markers(census: dict) -> dict:
         "order-block/FVG helpers remain unconsumed legacy "
         "duplicates (live SMC evidence comes from the "
         "playbooks and live/zones.py); recorded only, no "
-        "decision weight (the merged read failed confirmation)")
+        "decision weight (re-measured 2026-12-12, corrected "
+        "breaker definition: breaker below the 0.10R bar on "
+        "levels, mitigation failed confirmation)")
     cp = census.get("chart_patterns") or {}
     active = cp.get("active") or []
     kinds = ", ".join(

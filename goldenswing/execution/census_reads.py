@@ -34,16 +34,29 @@ What did not (stays recorded-only, with the reason):
 - chart patterns: active patterns FOR the trade HURT on levels
   (shift -0.34R, n=32, wrong direction); broken-against earned
   on levels (-0.17R) but REVERSED on confirmation (+0.25R).
-- breaker blocks: originally merged into mitigation
-  (co-occurrence 0.74 / 0.79) and the merged read failed
-  confirmation — but that measurement ran on an inverted
-  breaker definition in live/patterns.py (close beyond the band
-  in the OB's own direction).  Definition corrected 2026-12-12;
-  zone-hold measurement (gs-ob-breaker-verify) shows breaker
-  holds beating OB holds at M15/H1/H4, but census-population
-  earning has not been re-measured with the corrected
-  definition, so it stays recorded-only until it is.
-- mitigation blocks: levels -0.44R but inversions +0.16R, reversed.
+- breaker blocks: the original measurement merged breaker into
+  mitigation (co-occurrence 0.74 / 0.79) and the merged read
+  failed confirmation — but it ran on an inverted breaker
+  definition in live/patterns.py (close beyond the band in the
+  OB's own direction), so that verdict was void.  Definition
+  corrected 2026-12-12 (62c4fdf) and RE-MEASURED the same day on
+  both populations, breaker and mitigation separately
+  (gs-census-breaker-verify): breaker-for levels shift -0.03R
+  (n 67/32, wrong direction), breaker-against -0.04R (n 60/39,
+  right direction but below the 0.10R bar); inversions
+  breaker-against -0.21R (n 135/115, same sign — confirmation
+  cannot rescue a fact the selector population did not earn).
+  Co-occurrence under the corrected definition no longer merges
+  them (breaker-against x mitigation-against 0.80 / 0.64 on
+  levels, not > 0.7 both ways).  Zone-hold measurement
+  (gs-ob-breaker-verify) still shows breaker holds beating OB
+  holds at M15/H1/H4 — that is a different question from a
+  census vote, and the vote is not earned.
+- mitigation blocks: re-measured 2026-12-12 separately —
+  mitigation-against earns on levels (-0.35R, n 75/24) but
+  REVERSES on inversions (+0.11R, n 182/68); mitigation-for
+  moves the wrong way on levels (-0.23R).  Failed confirmation,
+  recorded-only.
 - engulfing: too rare (for n=3) and the against read moved the
   wrong way (+0.24R).
 - premium/discount OTE: n=1 — unmeasurable.
@@ -76,13 +89,14 @@ RECORDED_ONLY_REASONS = {
         "no weight earned — active patterns do not move expectancy "
         "(levels: active-for shift -0.34R, wrong direction)"),
     "breaker_blocks": (
-        "no weight earned yet — definition corrected 2026-12-12 "
-        "(polarity was inverted); breaker holds beat OB holds "
-        "in the zone test, census-population earning not yet "
-        "re-measured with the corrected definition"),
+        "no weight earned — re-measured 2026-12-12 with the "
+        "corrected definition (polarity was inverted): levels "
+        "for -0.03R (wrong direction), against -0.04R (below "
+        "the 0.10R bar); inversions against -0.21R"),
     "mitigation_blocks": (
-        "no weight earned — failed confirmation (levels -0.44R, "
-        "inversions +0.16R, reversed)"),
+        "no weight earned — failed confirmation (levels "
+        "against -0.35R, inversions +0.11R, reversed; "
+        "re-measured 2026-12-12)"),
     "relative_strength": (
         "not measurable — no DXY peer in the replay population"),
     "engulfing": (

@@ -217,6 +217,28 @@ def test_broken_and_active_patterns_never_vote():
     assert "chart_patterns" in block["recorded_only"]
 
 
+def test_breaker_and_mitigation_never_vote_corrected_definition():
+    """Re-measured 2026-12-12 with the corrected breaker
+    definition (62c4fdf; the original merged verdict ran on an
+    inverted polarity and is void): breaker-for levels -0.03R
+    (wrong direction), breaker-against -0.04R (below the 0.10R
+    bar), mitigation-against -0.35R on levels but +0.11R on
+    inversions (reversed).  Neither family earns a read; the
+    recorded-only reasons carry the corrected numbers, never
+    the void "merged / not yet re-measured" verdict."""
+    reads, block = census_reads(_census_2115(), 1)
+    names = [r[0] for r in reads]
+    assert not any("breaker" in n or "mitigation" in n
+                   for n in names)
+    brk = block["recorded_only"]["breaker_blocks"]
+    mit = block["recorded_only"]["mitigation_blocks"]
+    assert "re-measured 2026-12-12" in brk
+    assert "-0.03R" in brk and "-0.04R" in brk
+    assert "not yet" not in brk
+    assert "-0.35R" in mit and "+0.11R" in mit
+    assert "merged" not in brk and "merged" not in mit
+
+
 def test_census_read_names_are_context_reads():
     """The two census reads are context reads (reversal rule) —
     the constant is the single source of truth for both rungs."""

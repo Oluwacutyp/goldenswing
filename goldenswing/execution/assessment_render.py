@@ -353,7 +353,7 @@ def _census_table(record: dict) -> list[str]:
                     f"{_fmt_price(f0.get('bottom'))}–"
                     f"{_fmt_price(f0.get('top'))}, bar "
                     f"{f0.get('bar_ts')})")
-        rows.append([label, bit])
+        rows.append([label, bit + " · recorded only"])
     rs = census.get("relative_strength") or {}
     if rs.get("status") == "recorded":
         dol = rs.get("dollar") or {}
