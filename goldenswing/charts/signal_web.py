@@ -486,6 +486,32 @@ details.ev-row summary b{font-family:var(--font-num)}
 .ev-detail{padding:4px 0 6px 14px;font-size:13px;color:var(--hud-muted)}
 .ev-detail p{margin:4px 0}.ev-detail b{color:var(--hud-text)}
 ul.ev-list{margin:6px 0 12px;padding-left:18px;font-size:13px;color:var(--hud-muted)}
+
+/* Coverage: KPI strip (21st KPI Stat Card shape) + Tremor CategoryBar
+   (share of candidates) + Tremor Tracker (one cell per session, day
+   order, blind cells named) + Tremor DeltaBar (total R from zero). */
+.cov-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
+.cov-kpi{border:1px solid var(--hud-border);border-radius:10px;padding:10px 12px;background:var(--hud-panel-2)}
+.cov-kpi .lbl{font-size:12px;color:var(--hud-muted)}
+.cov-kpi .val{font-family:var(--font-num);font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+.cov-kpi .note{font-size:12px;color:var(--hud-muted)}
+.cov-kpi.blind .val{color:var(--hud-gold)}
+.catbar{display:flex;height:14px;border-radius:99px;overflow:hidden;background:var(--hud-panel-2);margin:6px 0 8px}
+.catbar i{display:block;height:100%}
+.catlegend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12px;color:var(--hud-muted);margin-bottom:14px}
+.catlegend b{color:var(--hud-text);font-family:var(--font-num);font-weight:600}
+.catlegend .dot{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px}
+.tracker{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:8px;margin:12px 0 14px}
+.tracker .cell{border:1px solid var(--hud-border);border-radius:10px;padding:9px 11px;background:var(--hud-panel-2)}
+.tracker .cell .name{font-size:12px;color:var(--hud-muted)}
+.tracker .cell .n{font-family:var(--font-num);font-size:18px;font-weight:700;font-variant-numeric:tabular-nums}
+.tracker .cell .sub{font-size:12px;color:var(--hud-muted)}
+.tracker .cell.blind{border-style:dashed;background:transparent}
+.tracker .cell.blind .n{color:var(--hud-gold);font-size:14px;font-family:var(--font-body)}
+.deltabar{position:relative;height:8px;border-radius:99px;background:var(--hud-panel-2);min-width:90px}
+.deltabar::before{content:"";position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--hud-border)}
+.deltabar i{position:absolute;top:0;height:100%;border-radius:99px}
+td .share{color:var(--hud-muted);font-size:12px}
 /* Chart shell. */
 .tfbar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 10px}
 button.tf,button.flt{border:1px solid var(--hud-border);border-radius:999px;padding:7px 14px;font-size:13px;
@@ -623,7 +649,7 @@ footer b{color:var(--hud-text)}
   Performance Stats Bento — @wrapcoders, 21st.dev (verdict hero) ·
   MAHORAGA trading HUD — DeepWiki design reference (12-column grid, status hub) ·
   Tremor KPI cards + BarList — Apache-2.0 (blocks MIT) · shadcn/ui Card + Badge + Table — MIT ·
-  Mobbin dashboard patterns (verdict first, no wall of KPIs) · Audit Log — @skovhm, 21st.dev (expandable evidence rows) · Data Table — @aadixc0de, 21st.dev (status badges).<br>
+  Mobbin dashboard patterns (verdict first, no wall of KPIs) · Tremor CategoryBar + Tracker + DeltaBar (coverage share, session strip, total-R bars) · KPI Stat Card — @emiralbayrak038, 21st.dev (coverage KPI strip) · Audit Log — @skovhm, 21st.dev (expandable evidence rows) · Data Table — @aadixc0de, 21st.dev (status badges).<br>
   <b>Data:</b> %%DATA_LINE%% Numbers are unchanged from the playbook's own outcome records; display rounds to 2 decimals.
   The fib is anchored on the last H1 swings; session levels are measured on H1's own bars. Volume here is MT5 tick volume — activity, not traded contracts.
 </footer>
@@ -875,27 +901,145 @@ def _reader_section(model: dict) -> str:
         f"<tbody>{''.join(rows)}</tbody></table></div>{as_of}")
 
 
+_SESSION_COLORS = {
+    "asia": "#38bdf8", "london": "#f0b90b",
+    "overlap": "#a78bfa", "newyork": "#34c487",
+    "off": "#9aa3b2", "unknown": "#64748b",
+}
+
+
 def _coverage_section(model: dict) -> str:
-    """Session coverage in this surface's own HUD language:
-    verdict first (serif), then only the sessions with something
-    to say; absent sessions collapse into one named line."""
+    """Session coverage, design-first (round 5): verdict first
+    (serif), a KPI strip, a Tremor CategoryBar of candidate
+    share, a Tremor Tracker strip in day order (blind sessions
+    named in place), then the exact table with a DeltaBar for
+    total R. Presentation only — every number is the model's,
+    unchanged; shares/widths are proportions of those numbers.
+    Only present sessions get table rows; absent sessions
+    collapse into the tracker cells + one named line."""
     cov = model.get("coverage")
     if not cov:
         return ('<p class="reader-verdict">Coverage: no '
                 'measurement on this page.</p>')
+    sessions = cov.get("sessions") or []
+    present = [s for s in sessions if s.get("present")]
+    absent = cov.get("absent_sessions") or []
+    total = sum(s["candidates"] for s in sessions)
+    finished = sum(s["finished"] for s in sessions)
+    canonical = [s for s in sessions
+                 if s["session"] in _SESSION_COLORS
+                 and s["session"] != "unknown"]
+    present_canonical = sum(1 for s in canonical
+                            if s.get("present"))
+    verdict = (f'<p class="reader-verdict">'
+               f"{html.escape(cov.get('verdict_line') or '')}</p>")
+
+    # Tracker: every canonical session in day order, blind named.
+    cells = []
+    for s in canonical:
+        name = html.escape(s["plain"])
+        if s.get("present"):
+            share = (100.0 * s["candidates"] / total
+                     if total else 0.0)
+            cells.append(
+                f'<div class="cell" style="border-top:3px solid '
+                f'{_SESSION_COLORS[s["session"]]}">'
+                f'<div class="name">{name}</div>'
+                f'<div class="n">{s["candidates"]}</div>'
+                f'<div class="sub">candidates · {share:.0f}% '
+                f'of the route</div></div>')
+        else:
+            cells.append(
+                f'<div class="cell blind"><div class="name">'
+                f'{name}</div><div class="n">blind</div>'
+                f'<div class="sub">no candidate constructed'
+                f'</div></div>')
+    tracker = ""
+    if cells:
+        blind_names = ", ".join(
+            html.escape(s["plain"]) for s in canonical
+            if not s.get("present"))
+        label = (f"Session tracker: {present_canonical} of "
+                 f"{len(canonical)} sessions have candidates"
+                 + (f"; blind in {blind_names}" if blind_names
+                    else ""))
+        tracker = (f'<div class="tracker" role="img" '
+                   f'aria-label="{label}">'
+                   + "".join(cells) + "</div>")
+    if not present:
+        return verdict + tracker
+
+    blind_note = ("none — every session fires" if not absent
+                  else "named below, not hidden")
+    kpis = (
+        '<div class="cov-kpis">'
+        f'<div class="cov-kpi"><div class="lbl">Sessions '
+        f'with candidates</div><div class="val">'
+        f'{present_canonical} of {len(canonical)}</div>'
+        f'<div class="note">in day order below</div></div>'
+        f'<div class="cov-kpi"><div class="lbl">Candidates'
+        f'</div><div class="val">{total}</div>'
+        f'<div class="note">constructed by this route</div>'
+        f'</div>'
+        f'<div class="cov-kpi"><div class="lbl">Finished'
+        f'</div><div class="val">{finished}</div>'
+        f'<div class="note">closed, so R is real</div></div>'
+        f'<div class="cov-kpi{" blind" if absent else ""}">'
+        f'<div class="lbl">Blind sessions</div>'
+        f'<div class="val">{len(absent)}</div>'
+        f'<div class="note">{blind_note}</div></div></div>')
+
+    # CategoryBar: share of candidates, present sessions only.
+    segs, legend = [], []
+    for s in present:
+        share = 100.0 * s["candidates"] / total if total else 0.0
+        color = _SESSION_COLORS.get(s["session"], "#9aa3b2")
+        segs.append(
+            f'<i style="width:{share:.1f}%;background:{color}" '
+            f'title="{html.escape(s["plain"])}: '
+            f'{s["candidates"]} ({share:.0f}%)"></i>')
+        legend.append(
+            f'<span><span class="dot" style="background:'
+            f'{color}"></span>{html.escape(s["plain"])} '
+            f'<b>{s["candidates"]} · {share:.0f}%</b></span>')
+    catbar = (
+        '<div class="mut">Where the candidates come from — '
+        'share of all candidates</div>'
+        '<div class="catbar" role="img" aria-label="Candidate '
+        'share by session">' + "".join(segs) + "</div>"
+        '<div class="catlegend">' + "".join(legend) + "</div>")
+
+    # Exact table; DeltaBar scales to the largest |total R|.
+    max_abs = max((abs(s["total_r"]) for s in present),
+                  default=0.0) or 1.0
     rows = []
-    for s in cov.get("sessions") or []:
-        if not s.get("present"):
-            continue
+    for s in present:
         exp = s.get("expectancy")
         cls = "up" if (exp or 0) >= 0 else "dn"
+        share = 100.0 * s["candidates"] / total if total else 0.0
+        width = 50.0 * abs(s["total_r"]) / max_abs
+        side = "left:50%" if s["total_r"] >= 0 else \
+            "right:50%"
+        bar_color = "var(--hud-up)" if s["total_r"] >= 0 \
+            else "var(--hud-dn)"
         rows.append(
             f"<tr><td>{html.escape(s['plain'])}</td>"
-            f"<td>{s['candidates']}</td>"
+            f"<td>{s['candidates']} "
+            f"<span class=\"share\">({share:.0f}%)</span></td>"
             f"<td>{s['finished']}</td>"
+            f'<td><div class="deltabar" role="img" '
+            f'aria-label="total {s["total_r"]:+.2f}R">'
+            f'<i style="{side};width:{width:.1f}%;'
+            f'background:{bar_color}"></i></div></td>'
             f"<td class=\"{cls}\">{s['total_r']:+.2f}R</td>"
-            f"<td>{'—' if exp is None else f'{exp:+.2f}R'}</td></tr>")
-    absent = cov.get("absent_sessions") or []
+            f"<td>{'—' if exp is None else f'{exp:+.2f}R'}</td>"
+            f"</tr>")
+    table = (
+        '<div class="tblwrap"><table class="reader"><thead><tr>'
+        "<th>Session</th><th>Candidates</th><th>Finished</th>"
+        "<th>Total R, from zero</th><th>Total</th>"
+        "<th>Per trade</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table></div>")
     absent_line = ""
     if absent:
         from ..execution.coverage_depth import SESSION_PLAIN
@@ -904,16 +1048,7 @@ def _coverage_section(model: dict) -> str:
             + html.escape(", ".join(
                 SESSION_PLAIN.get(s, s) for s in absent))
             + " — blind there on this replay.</p>")
-    table = ""
-    if rows:
-        table = (
-            '<div class="tblwrap"><table class="reader"><thead><tr>'
-            "<th>Session</th><th>Candidates</th><th>Finished</th>"
-            "<th>Total</th><th>Per trade</th></tr></thead>"
-            f"<tbody>{''.join(rows)}</tbody></table></div>")
-    return (f'<p class="reader-verdict">'
-            f"{html.escape(cov.get('verdict_line') or '')}</p>"
-            f"{table}{absent_line}")
+    return verdict + kpis + catbar + tracker + table + absent_line
 
 
 def build_signal_web_page(model: dict) -> str:
