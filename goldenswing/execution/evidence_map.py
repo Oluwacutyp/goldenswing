@@ -997,6 +997,43 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "+0.107R; no broker TP / ladder — organ "
                  "owns exit.",
     },
+    "ob_midpoint_m15": {
+        "route": "ob_midpoint_m15_native",
+        "detector": "M15 OB midpoint limit, validity score >= 4 "
+                    "of 7, target max(2R, next liquidity pool)",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12. Score>=4 liquidity_max "
+                 "+0.569R PF 2.15 n=178 both halves positive; "
+                 "ungated +0.481 n=313. Placebo: mechanism is "
+                 "displacement + deep geometry, not zone magic.",
+    },
+    "ob_midpoint_h1": {
+        "route": "ob_midpoint_h1_native",
+        "detector": "H1 OB midpoint limit, validity score >= 4 "
+                    "of 7, target max(2R, next liquidity pool)",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12. Score>=4 liquidity_max "
+                 "+0.967R PF 3.73 n=46 both halves positive; "
+                 "ungated +0.865 n=78.",
+    },
+    "breaker_midpoint_m15": {
+        "route": "breaker_midpoint_m15_native",
+        "detector": "M15 breaker midpoint limit, validity score "
+                    ">= 4 of 7, target max(2R, next liquidity)",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12. Score>=4 liquidity_max "
+                 "+0.576R PF 2.19 n=243 both halves positive; "
+                 "ungated +0.467 n=417.",
+    },
+    "breaker_midpoint_h1": {
+        "route": "breaker_midpoint_h1_native",
+        "detector": "H1 breaker midpoint limit, validity score "
+                    ">= 4 of 7, target max(2R, next liquidity)",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12. Score>=4 liquidity_max "
+                 "+0.310R PF 1.55 n=70 both halves positive; "
+                 "ungated +0.286 n=115.",
+    },
 }
 
 

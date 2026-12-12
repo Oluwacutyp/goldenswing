@@ -37,7 +37,7 @@ def test_all_registered_playbooks_live_and_executable(tmp_path):
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == tuple(
         s.name for s in PLAYBOOK_REGISTRY), \
         "EXECUTE must be the whole registry — all 43"
-    assert len(EXECUTE_PLAYBOOK_NAMES) == 60
+    assert len(EXECUTE_PLAYBOOK_NAMES) == 64
     for spec in PLAYBOOK_REGISTRY:
         assert spec.playbook_class.live is True, \
             f"{spec.name} is not live"

@@ -233,8 +233,28 @@ def _m5_confirm(m5, ts_from, d, top, bottom):
     return None
 
 
+def _next_liquidity(df, entry_bar, entry_price, d):
+    """First confirmed swing extreme beyond entry in trade
+    direction, known at entry bar (swing i known at i+SWING_N).
+    None when no such pool exists in the frame."""
+    cache = _DF_CACHE.get(("swings", id(df)))
+    if cache is None:
+        h = df["high"].to_numpy(float)
+        lo = df["low"].to_numpy(float)
+        cache = confirmed_swings(h, lo)
+        _DF_CACHE[("swings", id(df))] = cache
+    highs, lows = cache
+    pool = highs if d > 0 else lows
+    cands = [px for i, px in pool
+             if i + SWING_N <= entry_bar
+             and (px > entry_price if d > 0 else px < entry_price)]
+    if not cands:
+        return None
+    return float(min(cands) if d > 0 else max(cands))
+
+
 def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
-                   m5=None, horizon=400):
+                   m5=None, horizon=400, target_mode="fixed"):
     """Sequence: return to zone -> entry variant -> stop/target.
 
     Touch counted per distinct visit (enter zone, leave, re-enter).
@@ -292,6 +312,14 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
     if risk <= 0:
         return None
     target = entry_price + d * rr * risk
+    if target_mode in ("liquidity", "liquidity_max"):
+        pool = _next_liquidity(df, entry_bar, entry_price, d)
+        if pool is not None:
+            if target_mode == "liquidity":
+                target = pool
+            else:  # friend's minimum 1:2, extend to pool beyond
+                target = (max(target, pool) if d > 0
+                          else min(target, pool))
     cost = SPREAD / risk
     r = None
     exit_bar = min(len(df), entry_bar + horizon)
@@ -303,16 +331,18 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
             if lo[k] <= stop:
                 r = -1.0 - cost; break
             if h[k] >= target:
-                r = rr - cost; break
+                r = (target - entry_price) / risk - cost; break
         else:
             if h[k] >= stop:
                 r = -1.0 - cost; break
             if lo[k] <= target:
-                r = rr - cost; break
+                r = (entry_price - target) / risk - cost; break
     if r is None:  # horizon mark-to-market, labelled in record
         r = d * (c[exit_bar - 1] - entry_price) / risk - cost
     return {"r": float(r), "touch": touch, "entry_bar": entry_bar,
-            "exit_bar": int(exit_at), "risk": float(risk)}
+            "exit_bar": int(exit_at), "risk": float(risk),
+            "entry": float(entry_price), "stop": float(stop),
+            "target": float(target)}
 
 
 def breaker_setups(df, ob_setups):
@@ -379,14 +409,16 @@ def stats(rs):
             "win": round(float((a > 0).mean()), 3)}
 
 
-def evaluate(df, setups, *, entry_mode="proximal", m5=None, rr=2.0):
+def evaluate(df, setups, *, entry_mode="proximal", m5=None, rr=2.0,
+             target_mode="fixed"):
     """Non-overlap trades with per-trade evidence + touch count."""
     trades = []
     busy_until = -1
     for s in sorted(setups, key=lambda x: x["formed"]):
         if s["formed"] <= busy_until:
             continue
-        res = simulate_setup(df, s, entry_mode=entry_mode, m5=m5, rr=rr)
+        res = simulate_setup(df, s, entry_mode=entry_mode, m5=m5,
+                             rr=rr, target_mode=target_mode)
         if not res or res.get("r") is None:
             continue
         ev = dict(s["evidence"])
@@ -394,7 +426,12 @@ def evaluate(df, setups, *, entry_mode="proximal", m5=None, rr=2.0):
         trades.append({"bar": res["entry_bar"], "r": res["r"],
                        "touch": res["touch"], "evidence": ev,
                        "score": sum(ev[k] for k in CRITERIA),
-                       "direction": s["direction"]})
+                       "direction": s["direction"],
+                       "entry": res["entry"], "stop": res["stop"],
+                       "target": res["target"],
+                       "formed": s["formed"],
+                       "zone": (s["bottom"], s["top"]),
+                       "setup": s})
         busy_until = res.get("exit_bar", res["entry_bar"])
     return trades
 

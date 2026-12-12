@@ -85,7 +85,7 @@ def _eval_record(*, playbook, outcome="no_setup", source=None,
 def test_ledger_covers_all_35_routes_even_with_no_records():
     ledger = build_ledger([], registered_names=ALL_ROUTES)
     assert sorted(ledger["by_route"]) == sorted(ALL_ROUTES)
-    assert len(ALL_ROUTES) == 64  # 60 registry playbooks + 4 extra routes (hot_scalp + 3 v0.3 desks)
+    assert len(ALL_ROUTES) == 68  # 64 registry playbooks + 4 extra routes (hot_scalp + 3 v0.3 desks)
     assert set(PLAYBOOK_NAMES) <= set(ALL_ROUTES)
     for extra in ("hot_scalp", "desk_swing", "desk_intraday",
                   "desk_scalp"):

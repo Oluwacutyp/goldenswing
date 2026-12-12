@@ -22,7 +22,7 @@ NAMES = ("trend_breakout_hold", "trend_combined_choch",
 
 
 def test_trend_earners_registered_native():
-    assert len(PLAYBOOK_NAMES) == 60
+    assert len(PLAYBOOK_NAMES) == 64
     for name in NAMES:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE

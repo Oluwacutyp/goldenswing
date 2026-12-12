@@ -688,3 +688,185 @@ RectangleDnH4Playbook = _mtf_class(
     "H4 rectangle breakdown short, ungated (H4 bias halves not "
     "comparable, verdict rests on ungated); rectangle-up "
     "measured weak, never produced", short_only=True)
+class _ObMidpointBase(_EarnerBase):
+    """OB/breaker midpoint limit, validity score >= 4 of 7.
+
+    Exact measured pipeline (ob_definitions lane + liquidity
+    target variant measured at registration): formation ->
+    return to zone -> midpoint limit fill, stop beyond extreme
+    +0.25 ATR, target = max(2R, next confirmed liquidity pool)
+    (pure-liquidity target measured worse; liquidity_max improved
+    3 of 4 shapes, identical on the 4th), score>=4 improves
+    expectancy on all four shapes vs ungated.  Placebo honesty
+    from the lane record: mechanism is displacement direction +
+    deep midpoint geometry, not zone magic.
+    """
+    target_r = 2.0
+    timeout = 400
+    kind = ""
+    min_score = 4
+
+    def _triggers(self, scan):
+        from .ob_definitions import (
+            _bias_at,
+            breaker_setups,
+            evaluate,
+            find_setups,
+            htf_bias_series,
+        )
+        htf = self._h1 if self._scan_tf == "M15" else self._h4
+        obs = find_setups(scan, htf)
+        if self.kind == "breaker":
+            setups = breaker_setups(scan, obs)
+            times, bias = htf_bias_series(htf)
+            scan_times = scan["time"].to_numpy()
+            for b in setups:
+                b["evidence"]["htf_align"] = int(
+                    _bias_at(times, bias, scan_times[b["formed"]])
+                    == b["direction"])
+        else:
+            setups = obs
+        trades = evaluate(scan, setups, entry_mode="midpoint",
+                          target_mode="liquidity_max")
+        self._ob_setups = {t["bar"]: t["setup"] for t in trades
+                           if t["score"] >= self.min_score}
+        pairs = []
+        for t in trades:
+            if t["score"] < self.min_score:
+                continue
+            pairs.append((Trigger(
+                self.name, int(t["bar"]), int(t["direction"]),
+                float(t["entry"]), float(t["stop"]),
+                float(t["target"]),
+                (float(t["zone"][0]), float(t["zone"][1]))),
+                {"trigger": f"{self.kind}_midpoint",
+                 "score": int(t["score"]),
+                 "criteria": {k: int(v) for k, v
+                              in t["evidence"].items()},
+                 "touch": int(t["touch"]),
+                 "zone": [float(t["zone"][0]),
+                          float(t["zone"][1])],
+                 "target_mode": "liquidity_max"}))
+        return pairs
+
+    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        # r_net from the exact measured simulate (entry bar can
+        # stop out; 400-bar horizon), not the unified next-bar one.
+        out = super().candidates(ctx)
+        frame = _norm(ctx.df)
+        offset = max(0, len(frame) - SCAN_BARS)
+        from .ob_definitions import simulate_setup
+        for cand in out:
+            if cand.outcome.exit_reason == "open":
+                continue
+            setup = dict(getattr(self, "_ob_setups", {}).get(
+                cand.signal_index - offset) or {})
+            if not setup:
+                continue
+            setup["formed"] = int(setup["formed"]) + offset
+            setup["ob_bar"] = int(setup["ob_bar"]) + offset
+            res = simulate_setup(
+                frame, setup, entry_mode="midpoint",
+                target_mode="liquidity_max")
+            if res and res.get("r") is not None:
+                cand.outcome.r_net = float(res["r"])
+                cand.outcome.exit_index = int(res["exit_bar"])
+                cand.outcome.hold_bars = (
+                    cand.outcome.exit_index - cand.signal_index)
+        return out
+
+    def check_live_signal(self, signal, ctx: EngineContext,
+                          context: dict | None = None
+                          ) -> tuple[bool, str]:
+        c = context or getattr(signal, "live_context", None) or {}
+        need = ("entry", "stop", "target", "direction", self.name)
+        missing = [k for k in need if k not in c]
+        if missing:
+            return False, f"missing setup facts: {missing}"
+        d = int(c["direction"])
+        if d not in (1, -1):
+            return False, f"direction must be +/-1, got {d}"
+        entry, stop, target = (float(c["entry"]), float(c["stop"]),
+                               float(c["target"]))
+        risk = (entry - stop) * d
+        if risk <= 0:
+            return False, f"stop on the wrong side (risk {risk:.4f})"
+        if (target - entry) * d < 2.0 * risk - 1e-6 * risk:
+            return False, (
+                f"target distance {(target - entry) * d:.4f} below "
+                f"2R minimum — liquidity_max measured shape")
+        return self._check_evidence(c[self.name] or {}, d)
+
+    def _check_evidence(self, ev, d):
+        if ev.get("trigger") != f"{self.kind}_midpoint":
+            return False, (f"trigger {ev.get('trigger')!r} != "
+                           f"{self.kind}_midpoint")
+        if int(ev.get("score") or 0) < self.min_score:
+            return False, (f"validity score {ev.get('score')} below "
+                           f"{self.min_score} — measured shape")
+        return True, ""
+
+
+class ObMidpointM15Playbook(_ObMidpointBase):
+    name = "ob_midpoint_m15"
+    _scan_tf = "M15"
+    kind = "ob"
+    measured = ("midpoint score>=4 liquidity_max +0.569R PF 2.15 "
+                "n=178 both halves + (ob-definitions lane; "
+                "ungated +0.481 n=313)")
+    description = ("M15 order block midpoint limit: displacement "
+                   "close beyond swing, return to zone, limit at "
+                   "50%, validity score >= 4 of 7, stop beyond "
+                   "extreme +0.25ATR, target max(2R, next "
+                   "liquidity pool)")
+    context_description = (
+        "M15 entries, any session. Needs threaded H1 frame for "
+        "HTF alignment evidence; without frames it produces "
+        "nothing.")
+
+
+class ObMidpointH1Playbook(_ObMidpointBase):
+    name = "ob_midpoint_h1"
+    _scan_tf = "H1"
+    kind = "ob"
+    measured = ("midpoint score>=4 liquidity_max +0.967R PF 3.73 "
+                "n=46 both halves + (ob-definitions lane; "
+                "ungated +0.865 n=78)")
+    description = ("H1 order block midpoint limit, validity "
+                   "score >= 4 of 7, stop beyond extreme "
+                   "+0.25ATR, target max(2R, next liquidity pool)")
+    context_description = (
+        "H1 entries, any session. Needs threaded H4 frame for "
+        "HTF alignment evidence; without frames it produces "
+        "nothing.")
+
+
+class BreakerMidpointM15Playbook(_ObMidpointBase):
+    name = "breaker_midpoint_m15"
+    _scan_tf = "M15"
+    kind = "breaker"
+    measured = ("midpoint score>=4 liquidity_max +0.576R PF 2.19 "
+                "n=243 both halves + (ob-definitions lane; "
+                "ungated +0.467 n=417)")
+    description = ("M15 breaker midpoint limit: failed OB flipped "
+                   "by MSS close, retrace to zone midpoint, "
+                   "validity score >= 4 of 7, target max(2R, "
+                   "next liquidity pool)")
+    context_description = (
+        "M15 entries, any session. Needs threaded H1 frame; "
+        "without frames it produces nothing.")
+
+
+class BreakerMidpointH1Playbook(_ObMidpointBase):
+    name = "breaker_midpoint_h1"
+    _scan_tf = "H1"
+    kind = "breaker"
+    measured = ("midpoint score>=4 liquidity_max +0.310R PF 1.55 "
+                "n=70 both halves + (ob-definitions lane; "
+                "ungated +0.286 n=115)")
+    description = ("H1 breaker midpoint limit, validity score "
+                   ">= 4 of 7, target max(2R, next liquidity "
+                   "pool)")
+    context_description = (
+        "H1 entries, any session. Needs threaded H4 frame; "
+        "without frames it produces nothing.")
