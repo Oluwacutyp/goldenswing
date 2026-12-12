@@ -109,7 +109,7 @@ from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
 from .common import (FLOOR_MIN_INVALIDATION_ATR, MAX_HOLD_BARS,
                      STOP_BUFFER_ATR, TARGET_R, confirmed_swings,
-                     floor_aware_invalidation, simulate_exit)
+                     SPREAD, floor_aware_invalidation, simulate_exit)
 from ..live.atr import FrameAtr
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -236,21 +236,20 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     banked: set[str] = set()
     n = len(c)
     last_bar = start_idx + max_hold
+    cost_r = SPREAD / risk
     for k in range(start_idx + 1, min(last_bar + 1, n)):
-        if direction == 1 and c[k] < invalidation:
-            rem = 1.0 - banked_frac
-            return (banked_r + rem * (c[k] - entry) / risk, k,
-                    "invalidation")
-        if direction == -1 and c[k] > invalidation:
-            rem = 1.0 - banked_frac
-            return (banked_r + rem * (entry - c[k]) / risk, k,
-                    "invalidation")
+        # intrabar stop first (gap fills at open); invalidation
+        # close is bar-end knowledge, checked after legs below.
         if direction == 1 and l[k] <= stop:
             rem = 1.0 - banked_frac
-            return (banked_r + rem * (stop - entry) / risk, k, "stop")
+            fill = min(float(o[k]), stop)
+            return (banked_r + rem * (fill - entry) / risk
+                    - cost_r, k, "stop")
         if direction == -1 and h[k] >= stop:
             rem = 1.0 - banked_frac
-            return (banked_r + rem * (entry - stop) / risk, k, "stop")
+            fill = max(float(o[k]), stop)
+            return (banked_r + rem * (entry - fill) / risk
+                    - cost_r, k, "stop")
         for leg in legs:
             role = str(leg.get("role") or "")
             if role in banked:
@@ -262,13 +261,18 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
                 frac = float(leg.get("fraction") or 0.0)
                 banked_frac += frac
                 banked_r += frac * float(leg.get("r_multiple") or 0.0)
+        if (direction == 1 and c[k] < invalidation) or \
+                (direction == -1 and c[k] > invalidation):
+            rem = 1.0 - banked_frac
+            return (banked_r + rem * (c[k] - entry) * direction
+                    / risk - cost_r, k, "invalidation")
         if k == last_bar and banked_frac > 0:
             # Max hold with legs banked: the open runner exits at
             # this bar's close (invalidation/stop/legs above already
             # had precedence on this bar).
             rem = 1.0 - banked_frac
             return (banked_r + rem * (c[k] - entry) * direction
-                    / risk, k, "max_hold")
+                    / risk - cost_r, k, "max_hold")
     return None
 
 

@@ -80,11 +80,16 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
 # mostly never traded live (floor-refused), so the live-relevant
 # comparison is the MT5 floor-passing subset (+0.331R n=18) vs
 # repaired (+0.395R n=189).
+# Replay-parity re-measure 2026-12-12: intrabar stop/target in
+# time order before the invalidation close, gap fills at open,
+# spread/risk charged.  Invalidation-first was stealing
+# intrabar targets: killzone 180.3 -> 200.2R, judas 48.2 ->
+# 77.5R, both net of spread.
 RECORDED = {
-    "killzone_open": {"trades": 371, "total_r": 180.3, "pf": 2.12,
-                      "h1": 87.3, "h2": 93.1},
-    "judas_swing": {"trades": 97, "total_r": 48.2, "pf": 2.01,
-                    "h1": 21.5, "h2": 26.7},
+    "killzone_open": {"trades": 371, "total_r": 200.2, "pf": 2.40,
+                      "h1": 98.7, "h2": 101.5},
+    "judas_swing": {"trades": 97, "total_r": 77.5, "pf": 3.30,
+                    "h1": 43.0, "h2": 34.4},
 }
 
 
@@ -267,10 +272,10 @@ def test_killzone_ladder_tp1_is_first_opposing_pool():
     assert "ladder" in ctx, "ladder declaration missing from context"
     assert ctx["ladder"]["tp1"] == pytest.approx(105.82, abs=0.01)
     assert ctx["ladder"]["legs"][0]["r_multiple"] >= R_FLOOR
-    # TP1 hit at bar 18, runner exits on the invalidation close
-    # at bar 19: banked 0.5 x 1.5R plus the runner's loss.
-    assert cands[0].outcome.exit_reason == "invalidation"
-    assert cands[0].outcome.r_net == pytest.approx(0.26, abs=0.02)
+    # TP1 hit at bar 18; bar 19 trades through the stop intrabar
+    # before its invalidation close — stop is the time-true exit.
+    assert cands[0].outcome.exit_reason == "stop"
+    assert cands[0].outcome.r_net == pytest.approx(0.17, abs=0.02)  # net of spread/risk (replay parity)
 
 
 def test_killzone_control_still_fixed_1p5r():
@@ -280,7 +285,7 @@ def test_killzone_control_still_fixed_1p5r():
     pb = KillzoneOpenPlaybook()
     cands = pb.candidates(_ctx(df), exit_mode="control")
     assert len(cands) == 1
-    assert cands[0].outcome.r_net == pytest.approx(TARGET_R)
+    assert 1.3 < cands[0].outcome.r_net < TARGET_R  # 1.5R net of spread
     assert cands[0].outcome.exit_reason == "target"
     assert cands[0].context["entry"] == pytest.approx(102.0)
     # Repaired structural invalidation (pre-range low);
@@ -301,7 +306,7 @@ def test_judas_ladder_tp1_is_first_opposing_pool():
     assert "ladder" in ctx, "ladder declaration missing from context"
     assert ctx["ladder"]["tp1"] == pytest.approx(96.5)
     assert ctx["ladder"]["legs"][0]["r_multiple"] >= R_FLOOR
-    assert cands[0].outcome.exit_reason == "invalidation"
+    assert cands[0].outcome.exit_reason == "stop"  # intrabar, pre-close
 
 
 def test_judas_control_still_fixed_1p5r():
@@ -309,7 +314,7 @@ def test_judas_control_still_fixed_1p5r():
     pb = JudasSwingPlaybook()
     cands = pb.candidates(_ctx(df), exit_mode="control")
     assert len(cands) == 1
-    assert cands[0].outcome.r_net == pytest.approx(TARGET_R)
+    assert 1.3 < cands[0].outcome.r_net < TARGET_R  # 1.5R net of spread
     assert cands[0].outcome.exit_reason == "target"
 
 
@@ -353,7 +358,7 @@ def test_simulate_ladder_exit_banks_legs_and_drops_unresolved():
     r, exit_idx, reason = sim
     assert exit_idx == 4 and reason == "invalidation"
     # 0.5*1.5 + 0.25*2.5 + 0.25*(97.5-100) = 0.75+0.625-0.625
-    assert r == pytest.approx(0.75)
+    assert r == pytest.approx(0.51)  # 0.75 gross - 0.24 spread/risk
     # Same frame, no invalidation: legs banked, runner open at the
     # max-hold bar (1+48=49) -> exits at that bar's close, booked.
     c2 = np.full(60, 102.6)
@@ -370,7 +375,7 @@ def test_simulate_ladder_exit_banks_legs_and_drops_unresolved():
     r2, exit_idx2, reason2 = sim2
     assert exit_idx2 == 49 and reason2 == "max_hold"
     # 0.5*1.5 + 0.25*2.5 + 0.25*(102.6-100) = 0.75+0.625+0.65
-    assert r2 == pytest.approx(2.025)
+    assert r2 == pytest.approx(1.785)  # 2.025 gross - spread
     # Nothing banked, no invalidation/stop within the hold: dropped.
     c3 = np.full(60, 100.0)
     h3 = np.full(60, 100.0)

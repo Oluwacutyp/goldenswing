@@ -63,37 +63,55 @@ def avg_body(close, open_, i: int, n: int = 20) -> float:
     return float(np.abs(c[lo:i] - o[lo:i]).mean()) if i > lo else 0.0
 
 
+#: Median live spread, XAUUSDm (measured; scripts' SPREAD).
+#: Bars are bid: entry pays ask, exit receives bid, so every
+#: replayed outcome carries SPREAD/risk — live parity.
+SPREAD = 0.24
+
+
 def simulate_exit(direction: int, entry: float, stop: float,
                   invalidation: float, target: float,
                   o, h, l, c, start_idx: int,
-                  max_hold: int = MAX_HOLD_BARS) -> tuple | None:
-    """Walk-forward exit machine (fvg_limit semantics, verbatim).
+                  max_hold: int = MAX_HOLD_BARS,
+                  spread: float = SPREAD) -> tuple | None:
+    """Walk-forward exit machine (fvg_limit semantics).
 
-    From the bar AFTER ``start_idx``: invalidation first (a close
-    through the structural level exits at that close), then stop,
-    then target (stop wins a same-bar stop+target, as in fvg_limit).
-    Returns ``(r_multiple, exit_idx, reason)`` or None when the trade
-    is unresolved after ``max_hold`` bars (dropped, never booked).
+    From the bar AFTER ``start_idx``, in time order within
+    each bar: intrabar stop/target first (stop wins a
+    same-bar stop+target; a gap through either fills at the
+    open), then the invalidation close (known only at bar
+    end, so it never pre-empts an intrabar exit).  Every
+    outcome is charged ``spread``/risk.  Returns
+    ``(r_multiple, exit_idx, reason)`` or None when the
+    trade is unresolved after ``max_hold`` bars (dropped,
+    never booked).
     """
     risk = (entry - stop) * direction
     if risk <= 0:
         return None
+    cost_r = spread / risk
     n = len(c)
     for k in range(start_idx + 1, min(start_idx + max_hold + 1, n)):
-        if direction == 1 and c[k] < invalidation:
-            return (c[k] - entry) / risk, k, "invalidation"
-        if direction == -1 and c[k] > invalidation:
-            return (entry - c[k]) / risk, k, "invalidation"
         if direction == 1:
             if l[k] <= stop:
-                return (stop - entry) / risk, k, "stop"
+                fill = min(float(o[k]), stop)
+                return (fill - entry) / risk - cost_r, k, "stop"
             if h[k] >= target:
-                return TARGET_R, k, "target"
+                fill = max(float(o[k]), target)
+                return (fill - entry) / risk - cost_r, k, "target"
+            if c[k] < invalidation:
+                return (c[k] - entry) / risk - cost_r, k, \
+                    "invalidation"
         else:
             if h[k] >= stop:
-                return (entry - stop) / risk, k, "stop"
+                fill = max(float(o[k]), stop)
+                return (entry - fill) / risk - cost_r, k, "stop"
             if l[k] <= target:
-                return TARGET_R, k, "target"
+                fill = min(float(o[k]), target)
+                return (entry - fill) / risk - cost_r, k, "target"
+            if c[k] > invalidation:
+                return (entry - c[k]) / risk - cost_r, k, \
+                    "invalidation"
     return None
 
 
