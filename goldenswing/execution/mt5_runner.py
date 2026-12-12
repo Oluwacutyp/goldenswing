@@ -14622,7 +14622,40 @@ class MT5Runner:
                              float(zone["top"]))
             except (KeyError, TypeError, ValueError):
                 zone_pair = None
+        # Volatility evidence inputs, computed from the entry
+        # clock's own bars: current Wilder ATR vs its trailing
+        # mean, and the recent signed move in ATRs.  Without
+        # these the volatility producer abstained on every live
+        # re-judgment (audit 2026-12-12).
+        atr_ratio = None
+        recent_move_atr = 0.0
+        try:
+            _f = frames.get(entry_tf) or frames.get("H1") or {}
+            _h = [float(x) for x in (_f.get("high") or [])]
+            _l = [float(x) for x in (_f.get("low") or [])]
+            _c = [float(x) for x in (_f.get("close") or [])]
+            if len(_c) >= 40:
+                _trs = [max(_h[i] - _l[i],
+                            abs(_h[i] - _c[i - 1]),
+                            abs(_l[i] - _c[i - 1]))
+                        for i in range(1, len(_c))]
+                def _wilder(vals, n=14):
+                    a = sum(vals[:n]) / n
+                    for v in vals[n:]:
+                        a = (a * (n - 1) + v) / n
+                    return a
+                _cur = _wilder(_trs[-60:])
+                _base = _wilder(_trs[-160:-60]) \
+                    if len(_trs) >= 160 else _cur
+                if _cur > 0 and _base > 0:
+                    atr_ratio = _cur / _base
+                    recent_move_atr = ((_c[-1] - _c[-6]) / _cur
+                                       if len(_c) >= 6 else 0.0)
+        except Exception:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+            atr_ratio = None
         ctx = {
+            "atr_ratio": atr_ratio,
+            "recent_move_atr": recent_move_atr,
             "direction": int(direction), "level": float(level),
             "invalidation": float(invalidation),
             "zone": zone_pair, "target": target,

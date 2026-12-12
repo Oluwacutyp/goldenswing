@@ -162,6 +162,8 @@ class EvidenceWeights:
     outcomes: int = 0
 
     def weight(self, name: str) -> float:
+        if name == "age":
+            return 0.0  # time never argues, whatever persisted
         return float(self.weights.get(name, 1.0))
 
     def learn(self, evidence: list, *, conviction: float,
@@ -201,8 +203,9 @@ class EvidenceWeights:
         w = dict(DEFAULT_WEIGHTS)
         for k, v in (d.get("weights") or {}).items():
             try:
-                w[str(k)] = max(WEIGHT_MIN,
-                                min(WEIGHT_MAX, float(v)))
+                w[str(k)] = (0.0 if str(k) == "age" else
+                             max(WEIGHT_MIN,
+                                 min(WEIGHT_MAX, float(v))))
             except (TypeError, ValueError):
                 continue
         return cls(weights=w,

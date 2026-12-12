@@ -155,3 +155,20 @@ def test_limit_displacement_toward_level_supports():
         if e.name == "opposing_displacement"]
     assert limit_ev[0].value > 0
     assert stop_ev[0].value < 0
+
+
+def test_age_weight_stays_zero_after_persist_roundtrip():
+    from goldenswing.execution.validity import EvidenceWeights
+    w = EvidenceWeights.from_dict(
+        {"weights": {"age": 0.0}, "outcomes": 3})
+    assert w.weight("age") == 0.0
+
+
+def test_volatility_producer_fed_by_runner_ctx():
+    # _validity_ctx must supply atr_ratio/recent_move_atr or the
+    # volatility producer abstains on every live re-judgment.
+    import inspect
+
+    from goldenswing.execution import mt5_runner
+    src = inspect.getsource(mt5_runner.MT5Runner._validity_ctx)
+    assert "atr_ratio" in src and "recent_move_atr" in src
