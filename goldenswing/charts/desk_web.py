@@ -1,0 +1,147 @@
+"""Desk web: the consolidated desk's web home.
+
+The desk measured itself (coverage, participation, expectancy by
+risk class and playbook, missed vs justified rejections — the
+durable ledger) but a human could only see it as a PNG card or
+Telegram lines. This page is that measurement as a surface:
+verdict first, KPI strip, risk-class and playbook tables with
+only rows that have something to say, missed/justified verdicts.
+
+Design provenance (DESIGN-FIRST — hunted 2026-12-12, patterns
+adapted to vanilla HTML/CSS, offline, no network):
+- Shakuro, Financial Data & Analytics SaaS Dashboard, Dribbble
+  (https://dribbble.com/shots/25933160-Financial-Data-Analytics-SaaS-Dashboard-UI-UX-Design)
+  — hierarchy and scanning speed, calm supporting structure,
+  restrained gain/loss colour, no aggressive contrast.
+- Finhub Agency, Prop Firm Trader Dashboard, Dribbble
+  (https://dribbble.com/shots/26965214-Prop-Firm-Trader-Dashboard)
+  — risk/progress/rules where the eyes go first; "traders don't
+  need more data, they need clear signals."
+- Finance Dashboard Workspace, @wrapcoders, 21st.dev
+  (https://21st.dev/@wrapcoders/components/finance-dashboard-workspace)
+  — max-width workspace in a rounded bordered frame, KPI cards.
+- Mobbin dashboard patterns (https://mobbin.com/blog/
+  what-good-dashboard-design-looks-like) — lead with what to
+  care about, no wall of KPIs, zero rows collapsed.
+
+Per-surface font: this page speaks grotesque-sans (Sora / Inter
+stack) with tabular numerals — distinct from the signal web's
+serif display, the signal page's Roboto Mono terminal and the
+live terminal's IBM Plex Mono.
+
+Data contract: ``render_desk_web`` takes the desk ledger's own
+``stats()`` dict and nothing else. Numbers are never re-derived;
+display rounds, full precision rides in the embedded JSON. A
+split with no closed trades is omitted, never an empty table.
+Expectancy with no closes says so plainly, never 0.00R dressed
+as a result.
+"""
+from __future__ import annotations
+
+import html
+import json
+
+_CSS = """
+:root{--bg:#0b0e13;--panel:#12161f;--edge:#232a38;--text:#e8ecf3;
+--muted:#8b94a7;--up:#2fbf71;--down:#e5484d;--amber:#f5b544;
+--font-display:"Sora","Inter","Segoe UI",system-ui,sans-serif;
+--font-num:"Sora","Inter",system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+font-family:var(--font-display);font-size:14px;line-height:1.45}
+.wrap{max-width:1080px;margin:0 auto;padding:20px 16px 40px}
+.frame{border:1px solid var(--edge);border-radius:16px;
+background:var(--panel);padding:20px}
+.brand{font-size:12px;letter-spacing:.18em;color:var(--amber);
+font-weight:700}
+.verdict{font-size:40px;line-height:1.05;font-weight:800;margin:6px 0}
+.sub{color:var(--muted)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+gap:12px;margin:18px 0}
+.kpi{border:1px solid var(--edge);border-radius:12px;padding:12px}
+.kpi .lab{font-size:11px;letter-spacing:.12em;color:var(--muted);
+text-transform:uppercase}
+.kpi .val{font-family:var(--font-num);font-size:24px;font-weight:700;
+font-variant-numeric:tabular-nums;margin-top:2px}
+.up{color:var(--up)}.down{color:var(--down)}
+h2{font-size:17px;margin:22px 0 8px}
+table{width:100%;border-collapse:collapse}
+th,td{padding:7px 8px;border-bottom:1px solid var(--edge);
+text-align:right;font-variant-numeric:tabular-nums}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--muted);font-size:11px;letter-spacing:.1em;
+text-transform:uppercase}
+.foot{color:var(--muted);font-size:12px;margin-top:20px}
+"""
+
+
+def _cls(v: float) -> str:
+    return "up" if v > 0 else "down" if v < 0 else ""
+
+
+def _split_table(title: str, split: dict) -> str:
+    rows = [(k, v) for k, v in sorted(split.items())
+            if v.get("closed")]
+    if not rows:
+        return ""
+    body = "".join(
+        f"<tr><td>{html.escape(str(k))}</td>"
+        f"<td>{v['closed']}</td>"
+        f"<td class='{_cls(v['expectancy'])}'>"
+        f"{v['expectancy']:+.3f}R</td>"
+        f"<td>{v['win_rate']:.0%}</td></tr>"
+        for k, v in rows)
+    return (f"<h2>{html.escape(title)}</h2><table><tr><th>Name</th>"
+            f"<th>Closed</th><th>Expectancy</th><th>Win rate</th>"
+            f"</tr>{body}</table>")
+
+
+def render_desk_web(stats: dict, *, day: str = "") -> str:
+    """One self-contained HTML page from the desk ledger stats."""
+    closed = int(stats.get("closed") or 0)
+    exp = float(stats.get("expectancy") or 0.0)
+    if closed:
+        verdict = (f"Desk expectancy {exp:+.3f}R "
+                   f"over {closed} closed")
+        vcls = _cls(exp)
+    else:
+        verdict = "No closed trades yet — desk is measuring"
+        vcls = ""
+    evaluated = int(stats.get("evaluated") or 0)
+    proposed = int(stats.get("proposed") or 0)
+    part = float(stats.get("participation_rate") or 0.0)
+    missed = int(stats.get("missed") or 0)
+    justified = int(stats.get("justified") or 0)
+    kpis = [
+        ("Evaluated", f"{evaluated}"),
+        ("Proposed", f"{proposed}"),
+        ("Participation", f"{part:.0%}"),
+        ("Closed", f"{closed}"),
+        ("Missed", f"{missed}"),
+        ("Justified", f"{justified}"),
+    ]
+    kpi_html = "".join(
+        f"<div class='kpi'><div class='lab'>{lab}</div>"
+        f"<div class='val'>{val}</div></div>"
+        for lab, val in kpis)
+    tables = (
+        _split_table("Expectancy by risk class",
+                     stats.get("by_risk_class") or {})
+        + _split_table("Expectancy by playbook",
+                       stats.get("by_playbook") or {}))
+    payload = html.escape(json.dumps(stats, sort_keys=True))
+    day_line = f" · {html.escape(day)}" if day else ""
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GoldenSwing Desk</title><style>{_CSS}</style></head>
+<body><div class="wrap"><div class="frame">
+<div class="brand">GOLDENSWING · DESK{day_line}</div>
+<div class="verdict {vcls}">{html.escape(verdict)}</div>
+<div class="sub">Coverage and expectancy from the desk ledger —
+what was evaluated, what was taken, what was missed.</div>
+<div class="kpis">{kpi_html}</div>
+{tables}
+<div class="foot">Powered by Peacethefirst · ledger numbers,
+never re-derived · <span hidden id="stats">{payload}</span></div>
+</div></div></body></html>"""

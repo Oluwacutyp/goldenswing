@@ -1584,8 +1584,27 @@ def _desk_day_stats(ctx: CommandContext):
                       "drawdown) to save / post")
 def _mt5_desk(ctx: CommandContext, args: list[str]) -> CommandResult:
     from ..charts.desk import render_desk_card_cached
+    if args == ["web"]:
+        ctrl = ctx.mt5_control
+        desk = getattr(ctrl, "_desk", None)
+        if desk is None:
+            return CommandResult(
+                text="desk web needs the live desk ledger.")
+        from ..charts.desk_web import render_desk_web
+        out_dir = (Path(ctx.reports_dir) if ctx.reports_dir
+                   else Path.cwd())
+        out_dir.mkdir(parents=True, exist_ok=True)
+        page = out_dir / "goldenswing-desk.html"
+        page.write_text(render_desk_web(desk.ledger.stats()),
+                        encoding="utf-8")
+        return CommandResult(
+            document=page,
+            caption="📊 desk web — coverage, expectancy by "
+                    "risk class and playbook, missed vs justified",
+            reply_markup=fmt_next_keyboard("/desk", "/status",
+                                           "/report"))
     if args:
-        return CommandResult(text="usage: /desk")
+        return CommandResult(text="usage: /desk [web]")
     stats, _today = _desk_day_stats(ctx)
     if stats is None:
         return CommandResult(text="no journal attached.")
