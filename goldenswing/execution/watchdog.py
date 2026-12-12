@@ -162,7 +162,7 @@ class FeedWatchdog:
             try:
                 p = Path(self.cfg.deadman_outbox)
                 p.parent.mkdir(parents=True, exist_ok=True)
-                with p.open("a") as f:
+                with p.open("a", encoding="utf-8", errors="replace") as f:
                     f.write(f"{datetime.now(timezone.utc).isoformat()} "
                             f"{text}\n")
             except Exception:

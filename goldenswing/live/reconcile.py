@@ -522,7 +522,7 @@ def run_reconnection_sequence(journal_path: str,
             tmp = tracker_state_path + ".tmp"
             os.makedirs(os.path.dirname(os.path.abspath(tracker_state_path)),
                         exist_ok=True)
-            with open(tmp, "w") as f:
+            with open(tmp, "w", encoding="utf-8", errors="replace") as f:
                 json.dump(tracker.to_dict(), f)
                 f.flush()
                 os.fsync(f.fileno())

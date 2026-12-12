@@ -200,7 +200,7 @@ class TickLogger:
         if day not in self._tails:
             self._seed_tail(day, path)
         new_file = not path.exists() or path.stat().st_size == 0
-        self._fh = path.open("a", newline="")
+        self._fh = path.open("a", newline="", encoding="utf-8", errors="replace")
         self._writer = csv.writer(self._fh)
         if new_file:
             self._writer.writerow(TICK_CSV_COLUMNS)

@@ -446,7 +446,7 @@ def append_trade_to_journal(journal_path: str, r_multiple: float,
         record["seq"] = seq
         if not record["trade_id"]:
             record["trade_id"] = f"t-{seq}"
-        with open(journal_path, "a") as f:
+        with open(journal_path, "a", encoding="utf-8", errors="replace") as f:
             f.write(json.dumps(record) + "\n")
             f.flush()
             os.fsync(f.fileno())
@@ -463,7 +463,7 @@ def write_snapshot(snapshot_path: str, live: "LiveStats", journal_seq: int) -> N
     """
     tmp = snapshot_path + ".tmp"
     os.makedirs(os.path.dirname(os.path.abspath(snapshot_path)), exist_ok=True)
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8", errors="replace") as f:
         json.dump({
             "schema_v": SNAPSHOT_SCHEMA_VERSION,
             "journal_seq": journal_seq,
@@ -641,7 +641,7 @@ class DivergenceMonitor:
 
     def _save_segment_streaks(self, streaks: dict) -> None:
         tmp = self._segment_streak_path() + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8", errors="replace") as f:
             json.dump(streaks, f)
         os.replace(tmp, self._segment_streak_path())
 
@@ -714,7 +714,7 @@ class DivergenceMonitor:
         return self.check_segmented(result, baseline, name)
 
     def _log(self, checks: list[Check], live: LiveStats):
-        with open(self.history_path, "a") as f:
+        with open(self.history_path, "a", encoding="utf-8", errors="replace") as f:
             f.write(json.dumps({
                 "trades": live.trades,
                 "checks": [{k: getattr(c, k) for k in
@@ -848,7 +848,7 @@ class RecoveryController:
         return RecoveryState()
 
     def _save(self):
-        with open(self.state_path, "w") as f:
+        with open(self.state_path, "w", encoding="utf-8", errors="replace") as f:
             json.dump(self.state.to_dict(), f)
 
     def _now(self) -> str:

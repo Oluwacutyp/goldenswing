@@ -347,7 +347,7 @@ class AnchorStore:
         # Append-only: open in append mode, write one line, fsync. Never
         # rewrite the file — a rewrite would destroy the tamper evidence
         # that verify_chain() relies on.
-        with open(self.log_path, "a") as f:
+        with open(self.log_path, "a", encoding="utf-8", errors="replace") as f:
             f.write(json.dumps(record) + "\n")
             f.flush()
             os.fsync(f.fileno())
@@ -437,7 +437,7 @@ class AnchorPublisher:
         out_dir = os.path.join(self.base_dir, provider_name)
         os.makedirs(out_dir, exist_ok=True)
         path = os.path.join(out_dir, "epochs.jsonl")
-        with open(path, "a") as f:
+        with open(path, "a", encoding="utf-8", errors="replace") as f:
             f.write(json.dumps(record) + "\n")
             f.flush()
             os.fsync(f.fileno())

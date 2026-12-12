@@ -30,7 +30,21 @@ Stdlib only: the supervisor imports this module and must never
 import engine code.  All PowerShell goes through an injectable
 runner so logic is testable off-Windows.
 """
-from __future__ import annotations
+from __future__ import annotations  # noqa: I001 console guard imports precede this block
+
+
+
+
+# cp1252 console guard (2026-12-12 emoji crash): before any print.
+import contextlib as _contextlib
+import os as _os
+import sys as _sys
+
+_os.environ.setdefault("PYTHONUTF8", "1")
+_os.environ.setdefault("PYTHONIOENCODING", "utf-8:replace")
+for _stream in (_sys.stdout, _sys.stderr):
+    with _contextlib.suppress(Exception):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 import getpass
 import os

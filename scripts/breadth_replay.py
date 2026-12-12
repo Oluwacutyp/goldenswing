@@ -90,7 +90,7 @@ def main():
          [(k, results["structure"][k]) for k in
           ("GATE_none_all", "GATE_aligned_only")])
 
-    with open("/tmp/breadth_results.json", "w") as f:
+    with open("/tmp/breadth_results.json", "w", encoding="utf-8", errors="replace") as f:
         json.dump(results, f, indent=1, default=str)
     print("\nJSON /tmp/breadth_results.json")
 

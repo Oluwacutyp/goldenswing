@@ -144,12 +144,12 @@ class GapTracker:
 
     def _save(self):
         tmp = self.state_path + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8", errors="replace") as f:
             json.dump(self._state, f)
         os.replace(tmp, self.state_path)
 
     def _log(self, event: GapEvent):
-        with open(self.gap_path, "a") as f:
+        with open(self.gap_path, "a", encoding="utf-8", errors="replace") as f:
             f.write(json.dumps({
                 "kind": event.kind, "started_at": event.started_at,
                 "ended_at": event.ended_at,

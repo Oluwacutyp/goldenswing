@@ -149,7 +149,7 @@ def journal_transaction(journal_path: str, blocking: bool = True):
                     h[1] -= 1
         return
 
-    f = open(lock_path, "w")
+    f = open(lock_path, "w", encoding="utf-8", errors="replace")
     try:
         if not _lock_exclusive(f, blocking):
             f.close()
@@ -276,7 +276,7 @@ def append_journal_record(journal_path: str, record: dict) -> int:
     with journal_transaction(journal_path):
         seq = _journal_length(journal_path) + 1
         record["seq"] = seq
-        with open(journal_path, "a") as f:
+        with open(journal_path, "a", encoding="utf-8", errors="replace") as f:
             f.write(json.dumps(record) + "\n")
             f.flush()
             os.fsync(f.fileno())
@@ -323,7 +323,7 @@ def _load_skip_state(path: str) -> dict:
 
 def _save_skip_state(path: str, state: dict) -> None:
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8", errors="replace") as f:
         json.dump(state, f)
     os.replace(tmp, path)
 

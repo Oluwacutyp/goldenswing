@@ -173,7 +173,7 @@ class TradeJournal:
             for key in ("commit", "dirty_tree", "run_id"):
                 record.setdefault(key, self.provenance.get(key))
         try:
-            with self.path.open("a") as fh:
+            with self.path.open("a", encoding="utf-8", errors="replace") as fh:
                 fh.write(json.dumps(record, default=str) + "\n")
         except Exception as exc:
             self.write_failures += 1
@@ -762,7 +762,7 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     n = 0
-    with path.open("w") as fh:
+    with path.open("w", encoding="utf-8", errors="replace") as fh:
         for row in book.rows:
             o = opens.get(row["alert_id"], {})
             features = dict(o.get("features") or {})
