@@ -34,8 +34,15 @@ What did not (stays recorded-only, with the reason):
 - chart patterns: active patterns FOR the trade HURT on levels
   (shift -0.34R, n=32, wrong direction); broken-against earned
   on levels (-0.17R) but REVERSED on confirmation (+0.25R).
-- breaker blocks: merged into mitigation (co-occurrence 0.74 /
-  0.79 both ways); the merged read failed confirmation.
+- breaker blocks: originally merged into mitigation
+  (co-occurrence 0.74 / 0.79) and the merged read failed
+  confirmation — but that measurement ran on an inverted
+  breaker definition in live/patterns.py (close beyond the band
+  in the OB's own direction).  Definition corrected 2026-12-12;
+  zone-hold measurement (gs-ob-breaker-verify) shows breaker
+  holds beating OB holds at M15/H1/H4, but census-population
+  earning has not been re-measured with the corrected
+  definition, so it stays recorded-only until it is.
 - mitigation blocks: levels -0.44R but inversions +0.16R, reversed.
 - engulfing: too rare (for n=3) and the against read moved the
   wrong way (+0.24R).
@@ -69,8 +76,10 @@ RECORDED_ONLY_REASONS = {
         "no weight earned — active patterns do not move expectancy "
         "(levels: active-for shift -0.34R, wrong direction)"),
     "breaker_blocks": (
-        "no weight earned — merged with mitigation (co-occurrence "
-        "> 0.7 both ways); the merged read failed confirmation"),
+        "no weight earned yet — definition corrected 2026-12-12 "
+        "(polarity was inverted); breaker holds beat OB holds "
+        "in the zone test, census-population earning not yet "
+        "re-measured with the corrected definition"),
     "mitigation_blocks": (
         "no weight earned — failed confirmation (levels -0.44R, "
         "inversions +0.16R, reversed)"),

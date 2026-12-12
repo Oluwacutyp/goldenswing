@@ -569,7 +569,7 @@ const (
 func censusRecordedOnly() oj {
 	return oj{
 		{"chart_patterns", "no weight earned — active patterns do not move expectancy (levels: active-for shift -0.34R, wrong direction)"},
-		{"breaker_blocks", "no weight earned — merged with mitigation (co-occurrence > 0.7 both ways); the merged read failed confirmation"},
+		{"breaker_blocks", "no weight earned yet — definition corrected 2026-12-12 (polarity was inverted); breaker holds beat OB holds in the zone test, census-population earning not yet re-measured with the corrected definition"},
 		{"mitigation_blocks", "no weight earned — failed confirmation (levels -0.44R, inversions +0.16R, reversed)"},
 		{"relative_strength", "not measurable — no DXY peer in the replay population"},
 		{"engulfing", "no weight earned — too rare (levels: for n=3) and the against read moved the wrong way (+0.24R)"},

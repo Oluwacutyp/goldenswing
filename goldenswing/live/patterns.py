@@ -290,11 +290,19 @@ def order_blocks(df: pd.DataFrame, *, lookback: int = 60) -> list[dict]:
 
 
 def breaker_blocks(df: pd.DataFrame, *, lookback: int = 60) -> list[dict]:
-    """Breakers: an OB that was BROKEN (close beyond it + BOS) and
-    now acts as flipped support/resistance.
+    """Breakers: an OB that was BROKEN (close through its far
+    edge, against the OB) and now acts as flipped
+    support/resistance.
 
-    A breaker is an order block whose band was closed through in
-    the opposite direction and then respected from the other side.
+    A bullish OB breaks when a later bar closes BELOW its bottom;
+    a bearish OB when a later bar closes ABOVE its top.  (The
+    previous implementation tested the opposite inequality — a
+    close beyond the band in the OB's OWN direction, which the
+    displacement itself nearly always produces — and scanned the
+    whole window including bars before the OB existed.  Measured
+    2026-12-12, gs-ob-breaker-verify: as-coded breakers were
+    same-direction continuation zones mislabelled as flipped;
+    corrected polarity matches smc_reference's is_breaker.)
     """
     obs = order_blocks(df, lookback=lookback)
     if not obs:
@@ -304,11 +312,13 @@ def breaker_blocks(df: pd.DataFrame, *, lookback: int = 60) -> list[dict]:
     for ob in obs:
         if ob["mitigated"]:
             continue
-        # Broken = a later close beyond the band opposite the OB.
+        # Broken = a close after the OB's displacement bar,
+        # through the far edge, against the OB direction.
+        later = c[ob["bar_index"] + 1:]
         if ob["direction"] > 0:
-            broken = bool(np.any(c > ob["top"]))
+            broken = bool(np.any(later < ob["bottom"]))
         else:
-            broken = bool(np.any(c < ob["bottom"]))
+            broken = bool(np.any(later > ob["top"]))
         if broken:
             out.append({**ob, "kind": "breaker",
                         "direction": -ob["direction"],
