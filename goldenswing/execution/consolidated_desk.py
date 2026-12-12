@@ -386,6 +386,14 @@ class OpportunityLedger:
             "expectancy": expectancy,
             "win_rate": (wins / len(outcomes) if outcomes else 0.0),
             "closed": len(outcomes),
+            "by_risk_class": _expectancy_split(
+                outcomes, lambda o: o.risk_class),
+            "by_playbook": _expectancy_split(
+                outcomes, lambda o: o.playbook),
+            "missed": sum(1 for e in self._entries
+                          if e.review_verdict == "MISSED"),
+            "justified": sum(1 for e in self._entries
+                             if e.review_verdict == "JUSTIFIED"),
         }
 
     def review_missed(self, highs: list[float],
@@ -433,6 +441,24 @@ class OpportunityLedger:
             entry.review_verdict = verdict
             reviews.append(MissedReview(p.playbook, verdict, reason))
         return reviews
+
+
+def _expectancy_split(outcomes, key) -> dict:
+    """Expectancy/win-rate per group — risk class must prove it
+    separates outcomes, playbook must prove its own edge."""
+    groups: dict[str, list] = {}
+    for o in outcomes:
+        groups.setdefault(str(key(o)), []).append(o)
+    return {
+        name: {
+            "closed": len(rows),
+            "expectancy": sum(r.r for r in rows) / len(rows),
+            "win_rate": (sum(1 for r in rows if r.result == "win")
+                         / len(rows)),
+            "total_r": sum(r.r for r in rows),
+        }
+        for name, rows in sorted(groups.items())
+    }
 
 
 class ConsolidatedDesk:
@@ -643,9 +669,13 @@ _LIFECYCLE_ORDER = ("SETUP", "CONFIRMED", "ACTIVATED", "TP1",
 #: after.  The lifecycle orders the steps as they HAPPEN — it never
 #: invents a TP1 that did not bank.
 _LIFECYCLE_TRANSITIONS: dict[str, tuple[str, ...]] = {
-    "START": ("SETUP",),
-    "SETUP": ("CONFIRMED",),
-    "CONFIRMED": ("ACTIVATED",),
+    "START": ("SETUP", "CLOSED"),
+    "SETUP": ("CONFIRMED", "CLOSED"),
+    # TP1/BREAKEVEN imply the fill happened (ACTIVATED) even if
+    # that advance was swallowed live; CLOSED is reachable from
+    # every state — a close must always record its outcome,
+    # never raise and lose it (desk audit 2026-12-12).
+    "CONFIRMED": ("ACTIVATED", "TP1", "BREAKEVEN", "CLOSED"),
     "ACTIVATED": ("TP1", "BREAKEVEN", "CLOSED"),
     "TP1": ("BREAKEVEN", "TP2", "CLOSED"),
     "BREAKEVEN": ("TP1", "TP2", "CLOSED"),
@@ -687,6 +717,12 @@ class TradeLifecycle:
         raise ValueError — the lifecycle never skips a step and
         never goes backwards."""
         nxt = event.upper()
+        if nxt == self.state:
+            # Idempotent: a repeated event (double tick action)
+            # returns the existing notification, never raises.
+            for note in reversed(self.notifications):
+                if note.state == nxt:
+                    return note
         allowed = _LIFECYCLE_TRANSITIONS.get(self.state, ())
         if nxt not in allowed:
             raise ValueError(

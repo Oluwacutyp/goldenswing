@@ -23424,6 +23424,21 @@ class MT5Runner:
                     "first_touch_execution", False))
             except Exception:  # noqa: BLE001 — not declared
                 _first_touch = False
+            # Attainable R: TP1 distance net of the measured
+            # median spread, in R — the fill_below_floor factor
+            # was dead (never wired) before desk audit 2026-12-12.
+            _attainable = None
+            try:
+                _samples = sorted(getattr(
+                    self, "_spread_samples", []) or [])
+                _risk_dist = abs(entry - stop)
+                if _samples and targets and _risk_dist > 0:
+                    _med_spread = _samples[len(_samples) // 2]
+                    _attainable = (
+                        (float(targets[0]) - entry) * direction
+                        - _med_spread) / _risk_dist
+            except Exception:  # noqa: BLE001 — unmeasured stays None
+                _attainable = None
             proposal = DeskProposal(
                 playbook=str(getattr(pb, "name", "unknown")),
                 direction=direction, entry=entry, stop=stop,
@@ -23434,6 +23449,7 @@ class MT5Runner:
                     float(conf) if score is not None else None),
                 htf_agrees=htf_agrees,
                 is_first_test=is_first, opposing_zone=opposing,
+                attainable_r=_attainable,
                 in_killzone=in_kz, consecutive_losses=streak,
                 open_positions=open_n, invalidation=invalidation,
                 invalidation_level=inval, session=_session,
