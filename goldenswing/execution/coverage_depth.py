@@ -52,6 +52,17 @@ outcomes — into the missing measurements:
   read for the unified assessment), which is NOT the funnel
   stamp's DST-aware vocabulary; rows are keyed verbatim and the
   source is named, never silently merged.
+- **Blind spots** (2026-12-12 lane): the session x playbook
+  matrix the fold now carries — where a playbook that fires
+  elsewhere never fires (or is never even evaluated), each
+  absence classified structural (its own definition restricts
+  the entry session; mechanism cited in
+  STRUCTURAL_SESSION_GATES) vs statistical (the setup did not
+  form there).  ``candidate_matrix`` is the same measurement
+  over replay candidate rows, with expectancy per cell and a
+  bar-share baseline for near-zero cells; the missed split
+  now also carries every resolved counterfactual's R per
+  session, avoidable or not.
 
 Observation-only: nothing here feeds a decision.  Absent data
 reads as named absence throughout.
@@ -75,6 +86,78 @@ SESSION_PLAIN = {
 
 _TERMINAL = ("ordered", "refused", "ineligible", "no_order",
              "unresolved", "shelf")
+
+#: Playbooks whose ENTRY session is restricted by their own
+#: definition (audited in code, 2026-12-12 blind-spot lane) —
+#: absence outside ``allowed`` is STRUCTURAL (the mechanism
+#: refuses/never forms there), never a statistical surprise.
+#: Every other registered playbook declares session_scope="any"
+#: and has no session/hour gate in its detector, so a zero cell
+#: for it is statistical (the setup did not form / did not
+#: survive its own pattern rules in that session).
+STRUCTURAL_SESSION_GATES: dict[str, dict] = {
+    "killzone_open": {
+        "allowed": ("london", "overlap"),
+        "mechanism": "OPEN_SESSIONS=(london, overlap) — arms only "
+                     "on the London/NY session-open transition, "
+                     "setup dies at the session boundary "
+                     "(playbooks/killzone_open.py)"},
+    "judas_swing": {
+        "allowed": ("london", "overlap", "newyork"),
+        "mechanism": "sweep is London-session only, of the frozen "
+                     "Asia range; confirm/arm/retest phases are "
+                     "bar-bounded after it, so Asia/off entries "
+                     "are anchored out by construction "
+                     "(playbooks/judas_swing.py)"},
+    "session_opening_breakout": {
+        "allowed": ("london", "overlap", "newyork"),
+        "mechanism": "ENTRY_SESSIONS=(london, overlap, newyork) — "
+                     "an entry read in Asia/off-hours is refused "
+                     "as the family's declared time-honesty "
+                     "cutoff (live/session_range.py, "
+                     "playbooks/session_range.py)"},
+    "session_opening_failure": {
+        "allowed": ("london", "overlap", "newyork"),
+        "mechanism": "ENTRY_SESSIONS=(london, overlap, newyork) — "
+                     "declared time-honesty cutoff "
+                     "(live/session_range.py)"},
+    "session_drive_reversal": {
+        "allowed": ("london", "overlap", "newyork"),
+        "mechanism": "ENTRY_SESSIONS=(london, overlap, newyork) — "
+                     "declared time-honesty cutoff; the sweep it "
+                     "fades is London's raid of the Asia extreme "
+                     "(live/session_range.py)"},
+    "session_asia_sweep": {
+        "allowed": ("london", "overlap", "newyork"),
+        "mechanism": "ENTRY_SESSIONS=(london, overlap, newyork) — "
+                     "declared time-honesty cutoff; the raid it "
+                     "fades is London's (live/session_range.py)"},
+    "auction_value_acceptance": {
+        "allowed": ("london", "overlap", "newyork", "off"),
+        "mechanism": "developing value needs >=10 H1 bars of the "
+                     "NY trading day (starts 18:00 ET); Asia "
+                     "holds bars 1-8 of the day, so the value "
+                     "state is 'insufficient bars' all Asia "
+                     "(live/developing_value.py MIN_BARS, "
+                     "live/day_context.trading_day_key)"},
+    "auction_value_rejection": {
+        "allowed": ("london", "overlap", "newyork", "off"),
+        "mechanism": "developing value 'insufficient bars' all "
+                     "Asia (MIN_BARS=10 H1 bars of the NY "
+                     "trading day; live/developing_value.py)"},
+    "auction_lvn_traversal": {
+        "allowed": ("london", "overlap", "newyork", "off"),
+        "mechanism": "developing value 'insufficient bars' all "
+                     "Asia (MIN_BARS=10 H1 bars of the NY "
+                     "trading day; live/developing_value.py)"},
+    "qm_d1": {
+        "allowed": ("asia",),
+        "mechanism": "D1-clock playbook: the entry bar is a D1 bar "
+                     "opening 00:00 UTC, so its session label is "
+                     "always asia — a labelling artifact of the "
+                     "daily clock, not Asia presence "
+                     "(playbooks/qm_d1.py, registry native_tf=D1)"},
+}
 
 
 def _session_of_record(rec: dict) -> str:
@@ -115,7 +198,7 @@ def new_state() -> dict:
     resets it — the journal is the durable record and
     :func:`measure_records` replays it through the same fold)."""
     return {"evaluations": 0, "sessions": {}, "playbooks": {},
-            "first_ts": None, "last_ts": None}
+            "matrix": {}, "first_ts": None, "last_ts": None}
 
 
 def _slot() -> dict:
@@ -154,6 +237,13 @@ def fold_record(state: dict, rec: dict) -> None:
         state["sessions"][session]["playbooks"].get(name, 0) + 1
     state["playbooks"][name]["sessions"][session] = \
         state["playbooks"][name]["sessions"].get(session, 0) + 1
+    # Session x playbook matrix: the blind-spot fold.  A state
+    # built before this fold existed gets the matrix lazily.
+    cell = state.setdefault("matrix", {}).setdefault(
+        f"{session}|{name}",
+        {"evaluations": 0, "candidates": 0, "ordered": 0,
+         "refused": 0})
+    cell["evaluations"] += 1
     if outcome == "candidate_emitted":
         dec = terminal_decision(rec.get("decision")) or {}
         bucket = decision_bucket(dec)
@@ -166,9 +256,67 @@ def fold_record(state: dict, rec: dict) -> None:
             if bucket == "refused":
                 slot["refusals_by_code"][code] = \
                     slot["refusals_by_code"].get(code, 0) + 1
+        cell["candidates"] += 1
+        if bucket in ("ordered", "refused"):
+            cell[bucket] += 1
 
 
 # ------------------------------------------------------------ measure
+
+def _blind_class(playbook: str, session: str) -> tuple[str, str]:
+    """(class, mechanism) for a zero cell: structural when the
+    playbook's own definition restricts its entry session
+    (STRUCTURAL_SESSION_GATES), statistical otherwise — the
+    setup genuinely did not form/survive there."""
+    gate = STRUCTURAL_SESSION_GATES.get(playbook)
+    if gate and session not in gate["allowed"]:
+        return "structural", gate["mechanism"]
+    return "statistical", ""
+
+
+def blind_spots_from_matrix(matrix: dict, registered=()) -> list[dict]:
+    """Per (playbook, session) absences from the fold matrix.
+
+    ``presence_blind``: evaluated in some session, never
+    evaluated in this one.  ``fire_blind``: evaluated here,
+    constructed no candidate here, but fired elsewhere.
+    Each row carries its structural/statistical class and, for
+    structural rows, the code mechanism that anchors it out.
+    Playbooks with no evaluations at all are never_called (the
+    participation class already names them), not blind spots.
+    """
+    names = [str(n) for n, _r in registered] or sorted(
+        {k.split("|", 1)[1] for k in matrix})
+    out = []
+    for name in names:
+        cells = {s: matrix.get(f"{s}|{name}") or
+                 {"evaluations": 0, "candidates": 0}
+                 for s in SESSIONS}
+        total_ev = sum(c["evaluations"] for c in cells.values())
+        total_cand = sum(c["candidates"] for c in cells.values())
+        if not total_ev:
+            continue
+        for session in SESSIONS:
+            cell = cells[session]
+            if not cell["evaluations"]:
+                kind = "presence_blind"
+            elif not cell["candidates"] and total_cand:
+                kind = "fire_blind"
+            else:
+                continue
+            cls, mech = _blind_class(name, session)
+            out.append({
+                "playbook": name, "session": session,
+                "plain": SESSION_PLAIN[session], "kind": kind,
+                "class": cls, "mechanism": mech,
+                "evaluations": cell["evaluations"],
+                "candidates_elsewhere": total_cand
+                - cell["candidates"],
+                "evaluations_elsewhere": total_ev
+                - cell["evaluations"],
+            })
+    return out
+
 
 def _diversity(counts: dict) -> dict | None:
     """Concentration of takes: top contributor + share, HHI, and
@@ -295,11 +443,23 @@ def measure(state: dict, *, registered=(), missed=(),
         row = missed_by_session.setdefault(sess, {
             "session": sess, "plain": SESSION_PLAIN.get(
                 sess, sess), "total": 0, "avoidable": 0,
-            "avoidable_cost_r": 0.0})
+            "avoidable_cost_r": 0.0,
+            # Every resolved counterfactual, avoidable or not:
+            # the R the refused/absent setups would have made
+            # in this session (blind-spot cross-check).
+            "counterfactual_n": 0, "counterfactual_r": 0.0,
+            "counterfactual_outcomes": {}})
         row["total"] += 1
+        cf = m.get("counterfactual") or {}
+        if cf.get("realized_r") is not None:
+            row["counterfactual_n"] += 1
+            row["counterfactual_r"] += float(cf["realized_r"])
+        if cf.get("outcome"):
+            oc = str(cf["outcome"])
+            row["counterfactual_outcomes"][oc] = \
+                row["counterfactual_outcomes"].get(oc, 0) + 1
         if m.get("avoidability") == "avoidable":
             row["avoidable"] += 1
-            cf = m.get("counterfactual") or {}
             if cf.get("realized_r") is not None:
                 row["avoidable_cost_r"] += float(cf["realized_r"])
         pb = str(m.get("playbook") or "?")
@@ -308,6 +468,8 @@ def measure(state: dict, *, registered=(), missed=(),
         missed_by_reason[code] = missed_by_reason.get(code, 0) + 1
     for row in missed_by_session.values():
         row["avoidable_cost_r"] = round(row["avoidable_cost_r"], 2)
+        row["counterfactual_r"] = round(
+            row["counterfactual_r"], 2)
 
     outcome_rows = list(outcomes or [])
     report = {
@@ -317,6 +479,9 @@ def measure(state: dict, *, registered=(), missed=(),
         "absent_sessions": absent_sessions,
         "playbooks": playbooks,
         "playbooks_by_class": by_class,
+        "blind_spots": blind_spots_from_matrix(
+            state.get("matrix") or {},
+            registered=list(routes.items())),
         "registered": len(routes),
         "diversity": diversity,
         "missed": {
@@ -433,6 +598,33 @@ def render_lines(report: dict) -> list[str]:
             f"  never called ({len(never_called)} of "
             f"{report['registered']} registered): "
             + ", ".join(never_called))
+    # Blind spots, collapsed by session: evaluated there but
+    # never fired there, while firing elsewhere.  Structural
+    # absences (the playbook's own session definition) are
+    # counted apart from statistical ones — only the latter
+    # are a coverage question.
+    blind = [b for b in report.get("blind_spots") or []
+             if b["kind"] == "fire_blind"]
+    if blind:
+        parts = []
+        for session in SESSIONS:
+            rows = [b for b in blind if b["session"] == session]
+            if not rows:
+                continue
+            stat = [b["playbook"] for b in rows
+                    if b["class"] == "statistical"]
+            n_struct = len(rows) - len(stat)
+            shown = ", ".join(stat[:4])
+            if len(stat) > 4:
+                shown += f" +{len(stat) - 4} more"
+            part = f"{SESSION_PLAIN[session]} — {shown}" \
+                if shown else SESSION_PLAIN[session]
+            if n_struct:
+                part += f" ({n_struct} structural)"
+            parts.append(part)
+        lines.append(
+            "  blind spots (evaluated, never fired there): "
+            + " · ".join(parts))
     div = report["diversity"]
     for axis, label in (("by_family", "family"),
                         ("by_session", "session")):
@@ -509,3 +701,150 @@ def candidate_sessions(rows) -> dict:
                    f"{len(SESSIONS)} sessions on this replay.")
     return {"sessions": out, "absent_sessions": absent,
             "candidates": total, "verdict_line": verdict}
+
+
+#: A cell is near-zero when a playbook with at least this many
+#: candidates overall puts fewer than a quarter of its
+#: bar-share-expected candidates in the session (pre-declared
+#: in the 2026-12-12 blind-spot lane, before measuring).
+NEAR_ZERO_MIN_TOTAL = 20
+NEAR_ZERO_FRACTION = 0.25
+
+
+def candidate_matrix(rows, *, registered=(), bar_share=None) -> dict:
+    """Session x playbook candidate matrix over replay rows.
+
+    ``rows`` are candidate dicts: playbook, time (or entry_time),
+    r (or r_net), reason (or exit_reason; "open" = unfinished,
+    counted as a candidate, never as earnings — the
+    candidate_sessions construction).  ``registered`` is
+    (name, route) pairs; unregistered row playbooks still get
+    rows.  ``bar_share`` is the measured share of bars per
+    session (the participation baseline a cell is judged
+    against); without it, near-zero is not judged.
+
+    Returns per-session totals, per-playbook cells, per-family
+    (route) cells, and the blind spots: zero cells for a
+    playbook that fires elsewhere, plus near-zero cells,
+    each classified structural/statistical with the mechanism
+    for structural rows.
+    """
+    routes = {str(n): str(r) for n, r in registered}
+
+    def _cell():
+        return {"candidates": 0, "finished": 0, "total_r": 0.0}
+
+    playbooks: dict[str, dict] = {}
+    for row in rows or []:
+        name = str(row.get("playbook") or "?")
+        sess = _session_of_ts(row.get("time")
+                              or row.get("entry_time"))
+        pb = playbooks.setdefault(name, {
+            "name": name,
+            "route": routes.get(name, "unregistered"),
+            "cells": {s: _cell() for s in SESSIONS + ("unknown",)}})
+        cell = pb["cells"][sess]
+        cell["candidates"] += 1
+        reason = row.get("reason") or row.get("exit_reason")
+        if reason != "open":
+            cell["finished"] += 1
+            r = row.get("r")
+            if r is None:
+                r = row.get("r_net")
+            cell["total_r"] += float(r or 0.0)
+    for name, route in routes.items():
+        playbooks.setdefault(name, {
+            "name": name, "route": route,
+            "cells": {s: _cell() for s in SESSIONS + ("unknown",)}})
+
+    def _finish(cell):
+        out = dict(cell)
+        out["total_r"] = round(out["total_r"], 2)
+        out["expectancy"] = (round(
+            cell["total_r"] / cell["finished"], 3)
+            if cell["finished"] else None)
+        return out
+
+    pb_rows = []
+    for name in list(routes) + [n for n in playbooks
+                                if n not in routes]:
+        pb = playbooks[name]
+        cells = {s: _finish(c) for s, c in pb["cells"].items()}
+        total = sum(c["candidates"] for c in cells.values())
+        finished = sum(c["finished"] for c in cells.values())
+        total_r = round(sum(c["total_r"] for c in cells.values()), 2)
+        pb_rows.append({
+            "name": name, "route": pb["route"], "cells": cells,
+            "candidates": total, "finished": finished,
+            "total_r": total_r,
+            "expectancy": (round(total_r / finished, 3)
+                           if finished else None),
+            "sessions_present": [s for s in SESSIONS
+                                 if cells[s]["candidates"]],
+        })
+
+    sessions = []
+    for session in SESSIONS + ("unknown",):
+        cand = sum(p["cells"][session]["candidates"]
+                   for p in pb_rows)
+        finished = sum(p["cells"][session]["finished"]
+                       for p in pb_rows)
+        total_r = round(sum(p["cells"][session]["total_r"]
+                            for p in pb_rows), 2)
+        sessions.append({
+            "session": session, "plain": SESSION_PLAIN[session],
+            "candidates": cand, "finished": finished,
+            "total_r": total_r,
+            "expectancy": (round(total_r / finished, 3)
+                           if finished else None),
+            "playbooks_present": sum(
+                1 for p in pb_rows
+                if p["cells"][session]["candidates"]),
+            "bar_share": (bar_share or {}).get(session),
+        })
+
+    families: dict[str, dict] = {}
+    for p in pb_rows:
+        fam = families.setdefault(p["route"], {
+            "route": p["route"],
+            "cells": {s: _cell() for s in SESSIONS}})
+        for session in SESSIONS:
+            c = p["cells"][session]
+            fam["cells"][session]["candidates"] += c["candidates"]
+            fam["cells"][session]["finished"] += c["finished"]
+            fam["cells"][session]["total_r"] += c["total_r"]
+    family_rows = [{
+        "route": fam["route"],
+        "cells": {s: _finish(c) for s, c in fam["cells"].items()},
+    } for fam in families.values()]
+
+    blind = []
+    for p in pb_rows:
+        if not p["candidates"]:
+            continue
+        for session in SESSIONS:
+            cell = p["cells"][session]
+            kind = None
+            if not cell["candidates"]:
+                kind = "zero"
+            elif bar_share and p["candidates"] >= NEAR_ZERO_MIN_TOTAL:
+                expected = p["candidates"] * float(
+                    bar_share.get(session) or 0.0)
+                if expected and cell["candidates"] < max(
+                        2.0, NEAR_ZERO_FRACTION * expected):
+                    kind = "near_zero"
+            if kind is None:
+                continue
+            cls, mech = _blind_class(p["name"], session)
+            blind.append({
+                "playbook": p["name"], "route": p["route"],
+                "session": session,
+                "plain": SESSION_PLAIN[session], "kind": kind,
+                "class": cls, "mechanism": mech,
+                "candidates": cell["candidates"],
+                "candidates_total": p["candidates"],
+                "expectancy_elsewhere": p["expectancy"],
+            })
+    return {"sessions": sessions, "playbooks": pb_rows,
+            "families": family_rows, "blind_spots": blind,
+            "candidates": sum(p["candidates"] for p in pb_rows)}
