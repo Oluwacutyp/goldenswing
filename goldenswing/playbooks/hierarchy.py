@@ -47,11 +47,14 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
+from .inversion import InversionPlaybook
 from .macd_momentum import MacdMomentumPlaybook
 from .market_maker import gen_triggers
 from .owner_method import Trigger, bos_events, simulate, swings
-from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
+from .owner_shape import SLEEVE_BASE_SCORE, OwnerShapePlaybook, floor_legs
+from .qm_m5 import QMM5Playbook
 from .strategy_breadth import ichimoku_trades
+from .sweep_reversal import SweepReversalPlaybook
 
 TF_MIN = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,
           "D1": 1440}
@@ -141,6 +144,9 @@ class _HierarchyBase(Playbook):
     target_r = 1.5
     measured = ""
     shape = ""
+    base_cls = None
+    base_tf = ""
+    base_route = ""
     bias_kind = "ema"       # ema | ha
     trigger_kind = "m1_bos"  # m1_bos | ha_m5
     _scan_tf: ClassVar[str] = "M5"
@@ -183,7 +189,67 @@ class _HierarchyBase(Playbook):
                     in ich.get("cloud_break_nobias", [])]
         if self.shape == "fib":
             return fib_setups(fr["M15"])
+        if self.base_cls is not None:
+            return self._registry_setups(fr)
         return []
+
+    def _registry_setups(self, fr):
+        """Hierarchy2 earners: the base playbook's own candidates
+        on its native frame, measured gates (score, geometry,
+        friction; H1-roster context), exact pipeline of
+        scripts/hierarchy2_variants.py."""
+        import inspect
+
+        from ..execution.friction_gate import assess_entry_friction
+        from ..execution.geometry_floor import assess_geometry
+        from ..reader.reader import MarketReader
+        f = fr[self.base_tf]
+        df = f.df.set_index(pd.DatetimeIndex(f.df["time"]))
+        states = MarketReader().read(df) \
+            if self.base_tf in ("H1", "H4", "D1") else []
+        pb = self.base_cls()
+        if hasattr(pb, "set_frames"):
+            kw = {tf.lower() + "_df": fr[tf].df
+                  for tf in fr if tf in TF_MIN}
+            params = inspect.signature(pb.set_frames).parameters
+            try:
+                pb.set_frames(**{k: v for k, v in kw.items()
+                                 if k in params})
+            except TypeError:
+                pb.set_frames(fr["M5"].df, fr.get("H1").df
+                              if fr.get("H1") else None,
+                              fr.get("H4").df
+                              if fr.get("H4") else None)
+        ctx = EngineContext(df=df, states=states, years=1.0,
+                            instrument="XAUUSD")
+        out = []
+        for cand in pb.candidates(ctx):
+            sig = cand.outcome.signal
+            if cand.base_score < pb.live_threshold:
+                continue
+            if self.base_route == "h1_roster":
+                try:
+                    ok, _ = pb.check_context(cand, ctx)
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if not ok:
+                    continue
+            entry = sig.entry_ref or (
+                sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
+            stop = float(sig.broker_stop or sig.invalidation)
+            geo = assess_geometry(
+                entry=entry, invalidation=sig.invalidation,
+                targets=sig.targets, direction=sig.direction,
+                atr=sig.atr)
+            fric = assess_entry_friction(
+                entry=entry, stop=stop, spread_price=self.spread)
+            if geo.refused or getattr(fric, "refused", False):
+                continue
+            i = cand.entry_index
+            if 0 <= i < len(f.c):
+                out.append((f.end[i], int(sig.direction), stop,
+                            float(f.c[i])))
+        return out
 
     def _bias_ok(self, fr, t, d):
         if self.bias_kind == "ha":
@@ -210,6 +276,9 @@ class _HierarchyBase(Playbook):
                 "M15": self._fr.get("M15"), "M1": self._fr.get("M1")}
         if self.shape in ("cisd", "cloud", "fib") \
                 and need["M15"] is None:
+            return []
+        if self.base_cls is not None and need.get(
+                self.base_tf) is None:
             return []
         if self.shape == "macd" and need["M1"] is None:
             return []
@@ -435,4 +504,78 @@ class FibHierM1Playbook(_HierarchyBase):
                    "D1+H4 EMA200 bias with M1 BOS trigger")
     context_description = (
         "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+# Hierarchy2 lane 2026-12-12: remaining single-clock registry
+# shapes measured hierarchically (scripts/hierarchy2_variants.py,
+# predeclared, wire rule exp>0 both halves n>=30 and exp>solo).
+# Four earners; thin shapes retracement/v_reversal/two_touch/
+# ob_retest still thin after extended approaches — named in
+# record, not wired, not dead.
+
+
+class SweepReversalHaHierPlaybook(_HierarchyBase):
+    name = "sweep_reversal_ha_hier"
+    shape = "sweep_reversal"
+    base_cls = SweepReversalPlaybook
+    base_tf = "H1"
+    base_route = "h1_roster"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = ("HA hierarchy +0.116R n=36 halves "
+                "+0.065/+0.168 (hierarchy2 lane); solo -0.035R")
+    description = ("Sweep-reversal setups inside H4 Heikin Ashi "
+                   "bias with M5 Heikin Ashi trigger sequence")
+    context_description = (
+        "M5 clock. Without threaded H1/H4/D1 frames it "
+        "produces nothing.")
+
+
+class InversionHierM1Playbook(_HierarchyBase):
+    name = "inversion_hier_m1"
+    shape = "inversion"
+    base_cls = InversionPlaybook
+    base_tf = "H1"
+    base_route = "h1_roster"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = ("hierarchy +0.350R n=30 halves "
+                "+0.549/+0.151 (hierarchy2 lane); solo +0.041R")
+    description = ("Inversion setups inside D1+H4 EMA200 bias "
+                   "with sequenced M1 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M1/H1/H4/D1 frames it "
+        "produces nothing.")
+
+
+class QmM5HierM1Playbook(_HierarchyBase):
+    name = "qm_m5_hier_m1"
+    shape = "qm_m5"
+    base_cls = QMM5Playbook
+    base_tf = "M5"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = ("hierarchy +0.247R n=35 halves "
+                "+0.131/+0.356 (hierarchy2 lane); solo -0.027R")
+    description = ("QM M5 setups inside D1+H4 EMA200 bias with "
+                   "sequenced M1 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M1/H4/D1 frames it "
+        "produces nothing.")
+
+
+class OwnerShapeHaHierPlaybook(_HierarchyBase):
+    name = "owner_shape_ha_hier"
+    shape = "owner_shape"
+    base_cls = OwnerShapePlaybook
+    base_tf = "M15"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = ("HA hierarchy +0.458R n=33 halves "
+                "+0.395/+0.516 (hierarchy2 lane); solo +0.164R")
+    description = ("Owner-shape setups inside H4 Heikin Ashi "
+                   "bias with M5 Heikin Ashi trigger sequence")
+    context_description = (
+        "M5 clock. Without threaded M15/H4/D1 frames it "
         "produces nothing.")

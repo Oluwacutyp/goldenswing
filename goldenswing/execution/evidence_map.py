@@ -1021,6 +1021,42 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "Registered 2026-12-12 (hierarchy lane). "
                  "+0.099R PF 1.18 n=86 halves +0.126/+0.073.",
     },
+    "sweep_reversal_ha_hier": {
+        "route": "sweep_reversal_ha_hier_native",
+        "detector": "Sweep-reversal setup, H4 Heikin Ashi bias, "
+                    "M5 HA trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy2 lane). "
+                 "+0.116R PF 1.25 n=36 halves +0.065/+0.168; "
+                 "solo -0.035R.",
+    },
+    "inversion_hier_m1": {
+        "route": "inversion_hier_m1_native",
+        "detector": "Inversion setup, D1+H4 EMA200 bias, "
+                    "M1 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy2 lane). "
+                 "+0.350R PF 1.79 n=30 halves +0.549/+0.151; "
+                 "solo +0.041R.",
+    },
+    "qm_m5_hier_m1": {
+        "route": "qm_m5_hier_m1_native",
+        "detector": "QM M5 setup, D1+H4 EMA200 bias, "
+                    "M1 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy2 lane). "
+                 "+0.247R PF 1.49 n=35 halves +0.131/+0.356; "
+                 "solo -0.027R unified exits.",
+    },
+    "owner_shape_ha_hier": {
+        "route": "owner_shape_ha_hier_native",
+        "detector": "Owner-shape setup, H4 Heikin Ashi bias, "
+                    "M5 HA trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy2 lane). "
+                 "+0.458R PF 2.31 n=33 halves +0.395/+0.516; "
+                 "solo +0.164R.",
+    },
     "trend_breakout_hold": {
         "route": "trend_breakout_hold_native",
         "detector": "D1/H4 trend conviction >= 2.5, H1 BOS "

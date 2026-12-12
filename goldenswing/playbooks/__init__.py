@@ -17,7 +17,11 @@ from .fvg_edge_m15 import FVGEdgeM15Playbook
 from .fvg_limit import FVGLimitH4Playbook, FVGLimitPlaybook
 from .hierarchy import (CisdHaHierPlaybook, CloudHaHierPlaybook,
                         CloudHierM1Playbook, FibHierM1Playbook,
-                        MacdHierM1Playbook)
+                        InversionHierM1Playbook,
+                        MacdHierM1Playbook,
+                        OwnerShapeHaHierPlaybook,
+                        QmM5HierM1Playbook,
+                        SweepReversalHaHierPlaybook)
 from .fvg_midline import FVGMidlinePlaybook
 from .inversion import InversionPlaybook
 from .judas_swing import JudasSwingPlaybook
