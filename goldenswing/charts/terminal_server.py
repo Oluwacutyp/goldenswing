@@ -25,6 +25,8 @@ Routes (GET only — read-only is enforced, not promised):
   the owner's reference set (clean chart: candles, named levels,
   Friday range band, one path to the target, nothing else).
   Unknown names answer 400.
+- ``GET /evidence`` — the per-playbook evidence map +
+  census vote/recorded-only states (``charts.evidence_surface``).
 - ``GET /api/mtf`` — each timeframe's measured state, from its own
   bars: trend from its own swings, volatility regime from its own
   ATR, range position from its own prior session range.
@@ -217,6 +219,29 @@ def make_handler(provider, instrument: str):
             if path == "/":
                 self._send_html(200, build_terminal_page(
                     instrument=instrument))
+                return
+            if path == "/evidence":
+                # Evidence map on the live terminal (wiring lane
+                # 2026-12-12): before this route the map was
+                # reachable only through the export-built signal
+                # web page, never from the running engine.
+                try:
+                    from .evidence_surface import (
+                        evidence_surface_model,
+                        render_evidence_section,
+                    )
+                    body = render_evidence_section(
+                        evidence_surface_model())
+                    page = (
+                        "<!DOCTYPE html><html><head><meta "
+                        "charset='utf-8'><title>GoldenSwing "
+                        "evidence</title></head><body>"
+                        "<h1>GoldenSwing — evidence map</h1>"
+                        + body + "</body></html>")
+                    self._send_html(200, page)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(
+                        500, {"error": f"evidence: {exc}"})
                 return
             if path == "/api/frames":
                 tf = (parse_qs(parsed.query).get("tf") or [None])[0]

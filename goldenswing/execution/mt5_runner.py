@@ -11977,6 +11977,19 @@ class MT5Runner:
             return (f"MACD engine: read failed "
                     f"({type(exc).__name__}: {exc})")
 
+    def unregistered_lines(self) -> list[str]:
+        """Standing reads for measured-but-unregistered playbook
+        families (owner-method, sweep-reclaim, sequence/MM) —
+        evidence on /status only; registration is the owner's
+        call.  See execution/unregistered_reads.py."""
+        try:
+            frames = self._stack.frames if self._stack else {}
+            from .unregistered_reads import unregistered_lines
+            return unregistered_lines(frames)
+        except Exception as exc:  # noqa: BLE001 — surface only
+            return [(f"unregistered reads failed "
+                     f"({type(exc).__name__}: {exc})")]
+
     def health_line(self) -> str:
         """One-line execution health for /status (see mt5_commands)."""
         self._refresh_health_market()

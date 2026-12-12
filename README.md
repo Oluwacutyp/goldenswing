@@ -1,95 +1,185 @@
 # GoldenSwing
 
-One engine that trades like a real trader. **MT5 is the source of truth** —
-prices, bars, ticks, volumes, account, and positions all come from the
-MT5 terminal. The engine reads **all timeframes together, with hierarchy**:
-daily sets the direction, 4-hour marks the zones, 1-hour gives the trigger,
-15/30-minute times the entry, 5-minute supplies the fine entry leg. The
-hierarchy is the desk's structural read — it feeds the score, the Macro
-block and the traffic scalar; it is weighed as evidence, not run as a
-veto chain. The hard stops are trade-existence facts only (location,
-friction, solvency, valid stop geometry). Trades are managed on **tick**,
-not on poll — management actions fire the moment price crosses the level.
+One consolidated trading desk for XAUUSD. **MT5 is the source of
+truth** — prices, bars, ticks, volumes, account, and positions all
+come from the MT5 terminal. Thirty-six playbooks keep their own
+identities and methodologies; one desk evaluates every opportunity,
+one judgment (fixed code — no LLM in the live decision path) decides,
+and every evaluation, refusal, and fill is journaled with the
+evidence that was weighed.
+
+**Honest state (2026-12-12):** demo only. The engine refuses real
+accounts unless explicitly allowed, demo authority is off by
+default, and nothing here routes real money. The forecast is
+**not live** (`live_allowed: False` — its gate fails on the current
+ruler; see Forecast below). Live proof of the current main on the
+owner's box is owed after pull + restart; code on main is not proof
+it runs there.
 
 ## How it trades
 
 - **Hierarchy (never democracy):** D1 bias → H4 agreement + H4 zone →
-  H1 trigger (BOS / MSCH / CHoCH) → session entry clock (M15 in killzone,
-  M30 elsewhere) → M5 entry leg. Entries are taken at zones **of the
-  entry timeframe**, nested inside the higher-timeframe context —
-  playbooks with their own native clock (`qm_m5` on M5, `qm_d1` on D1)
-  evaluate on that clock and need no H1 trigger.
-- **Executed sleeves:** 31 playbooks in the registry (the 18 originals
-  plus 13 newer families). The Judgment Core governs three routes on
-  demo today — `h1_trigger`, `qm_m5_native`, `qm_d1_native`. The 13
-  newer families evaluate live data and journal scenarios to the shared
-  Scenario Book, but their candidates do not reach demo execution yet —
-  they are shadow contributors, not governed routes. The per-playbook
-  kill switch (`/set playbook.<name> off`) is the opt-out, and the demo
-  itself is the measurement (live-demo doctrine: backtests map, demo
-  decides). Bringing the newer families into the shared demo decision
-  authority is the work in progress.
-- **AMD phase** rides as a tag on the stack, never a veto. Hard veto is OFF.
-- **Volume** comes from MT5 (tick volume, real volume where the symbol
-  provides it) and nudges the score — it never gates a trade.
-- **Tick management:** breakeven is **earned** — the stop moves to entry
-  when a funding event (a partial fill / structure event) pays for the
-  risk; a +1R touch alone is only the backstop, not the trigger.
-  Trailing, partials, stops — all applied on the crossing tick, with
-  failed modifies retried on the next tick, never booked as done.
-- **Decision funnel:** every playbook evaluation — including no-setup
-  outcomes — is journaled with its clock, the timeframe it actually
-  read, a reason code (gate / floor / regime / direction / friction
-  kept distinct) and, for candidates, the evidence that was weighed.
-  `/status` shows the funnel: who was evaluated, and where candidates
-  disappeared.
+  H1 trigger (BOS / MSCH / CHoCH) → session entry clock (M15 in
+  killzone, M30 elsewhere) → M5 entry leg. Playbooks with their own
+  native clock (`qm_m5`, `qm_d1`, …) evaluate on that clock.
+  Hierarchy is weighed as evidence, not run as a veto chain; hard
+  stops are trade-existence facts only (location, friction,
+  solvency, valid stop geometry). A failed limit is never converted
+  to a market order.
+- **Registry: 36 playbooks, all live on demo, no shadow tier.**
+  sweep_reversal, fvg_midline, trendline_retest, fvg_limit,
+  inversion, killzone_open, judas_swing, turtle_soup, v_reversal,
+  retracement_trap, order_block, range_sweep_reclaim, range_qm,
+  range_mean_reversion, range_compression_breakout, narrative,
+  vol_expansion_escape, vol_failed_expansion, trend_impulse_pullback,
+  trend_momentum_acceleration, auction_value_acceptance,
+  auction_value_rejection, auction_lvn_traversal,
+  mean_reversion_extension_fade, mean_reversion_failed_continuation,
+  session_opening_breakout, session_opening_failure,
+  session_drive_reversal, session_asia_sweep, qm_m5, qm_m15,
+  qm_m15_daily, levels_h4_sup_buy, qm_d1, levels_qm, fvg_edge_m15.
+  The per-playbook kill switch (`/set playbook.<name> off`) is the
+  opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
+- **Consolidated desk** (`execution/consolidated_desk.py`): one
+  intelligence over all playbooks — overlap/conflict resolution,
+  low/medium/high risk class on every trade (measurable criteria),
+  sizing separate from risk class, opportunity ledger (coverage and
+  missed opportunities, so abstaining cannot hide behind win rate),
+  trade lifecycle management from setup to close.
+- **Judgment** (`execution/judgment.py`): fixed code, always.
+  Reversal context reads are evidence, never votes.
+  `direction.flip` is a veto. Geometry floor is fail-closed
+  (invalidation ≥ 0.50×ATR, target ≥ 1.00×ATR, Wilder ATR — one
+  ruler everywhere). Spread/stop > 0.10 is a hard friction refusal.
+  XAUUSDm point is 0.001; measured spread median is $0.24/trade.
+- **Census** (`live/census_evidence.py`, `execution/census_reads.py`):
+  seven evidence families recorded on every evaluation. Only the
+  families that earned it by measurement vote in the judgment
+  (premium/discount, candle taxonomy); the rest are recorded-only
+  with the measured reason on the evidence map — recorded-only is a
+  deliberate state, not a gap.
+- **Conviction** (`execution/conviction.py`): empirically calibrated
+  per (playbook, session, regime) from the playbook's own measured
+  outcomes — not a declared score. Only the inversion table
+  currently calibrates; uncalibrated tables are named as such.
+- **Tick management:** trades are managed on tick, not poll.
+  Breakeven is earned (a funding event pays for the risk; +1R alone
+  is only the backstop). Failed modifies retry on the next tick,
+  never booked as done.
+- **Decision funnel:** every playbook evaluation — including
+  no-setup outcomes — is journaled with its clock, the timeframe it
+  actually read, a reason code (gate / floor / regime / direction /
+  friction kept distinct), and for candidates the evidence weighed.
+  Floor refusals write a record with the verdict and numbers.
+  Unknown PnL stays unknown (None, excluded and counted in
+  aggregates — never invented as zero).
 
-## Run it (Windows EC2, MT5 terminal logged into demo)
+## Measured but unregistered (owner's call)
+
+Five families are built and measured but **not** in the registry.
+Registration is the owner's decision on these numbers; each has a
+standing evidence read on `/status` (`execution/unregistered_reads.py`)
+so registration is one `PlaybookSpec` line when called:
+
+| Family | Measured verdict (real export, $0.24 spread) |
+|---|---|
+| `macd_momentum` | Owner method primary: n=316, −0.046R, PF 0.89, grade inverted |
+| `owner_method` | All-align SMA + break-retest/breaker + confirmation + M5 structure: +0.102R, PF 1.19, n=520, both halves + |
+| `sweep_reclaim` | +0.079R, n=407, PF 1.13; A+ +0.105 both halves + (strict A+-only is the live shape) |
+| `sequence_composition` | Conviction-sequenced: breaker +0.170 (n=70), two_touch +0.179 (n=62), ob_retest rescued −0.066 solo → +0.076 sequenced |
+| `market_maker` | Displacement entry +0.390R, PF 2.01, n=34, both halves + (draw-on-liquidity bias); retest entry gives it back |
+
+Composition doctrine behind the last two: components are measured
+by marginal contribution inside a sequenced system, never solo
+pass/fail; validity is conviction re-judged against current
+context, never bar-count expiry or a fixed condition list.
+
+## Forecast
+
+`goldenswing/forecast/` is offline. Its governance gate currently
+fails (hit rate 0.388 on the Wilder mtf-v2 ruler, stability fail),
+so `live_allowed` is `False` and no forecast output reaches a
+decision. Reverting the ruler to pass the gate would be holdout
+tuning and is not done. `/forecast_train` exists for training;
+training is not promotion.
+
+## Risk guards (hard)
+
+- Max daily drawdown 15% — the sole hard halt.
+- `max_positions = 3`, `max_consecutive_losses = 6` (latched halt).
+- Demo only by default; real accounts refused unless explicitly
+  allowed. Stop with `Ctrl+C` or by creating `data\mt5_KILL`.
+- Startup gate runs before the engine trades; journal anchor
+  (Merkle epochs) halts on tamper.
+
+## Run it (Windows box, MT5 terminal logged into demo)
 
 ```powershell
 git clone https://github.com/Oluwacutyp/goldenswing.git
 cd goldenswing
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install MetaTrader5 pandas numpy
-# + repo requirements
+pip install MetaTrader5
+pip install -e .
 .\.venv\Scripts\python.exe scripts\run_mt5.py
 ```
 
-Set `GS_TELEGRAM_BOT_TOKEN` and `GS_TELEGRAM_CHAT_ID` in the environment
-for Telegram. See `docs/EC2_MT5_RUNBOOK.md` for the full steps, cutover,
-and verification.
+The plain command **is** the supervisor: it clears other
+`run_mt5.py` processes, spawns its engine child, and restarts it on
+death. `--detach` re-spawns detached so it survives RDP disconnect.
+Unknown flags reject up front, never in a restart loop.
 
-## Telegram
+Pull + restart after an update:
 
-The engine listens and answers: `/status /report /db /trades /harvest
-/ticks`. Every signal and every fill sends a **multi-timeframe chart**
-(H4 structure, H1 trigger, entry timeframe) with the zone, entry, stop,
-targets, and verdict. `/harvest` bundles the journal, state, tick CSVs,
-and results into a ZIP. `/ticks` exports tick history for backtesting.
+```powershell
+git pull
+# stop the old supervisor (Ctrl+C), then:
+.\.venv\Scripts\python.exe scripts\run_mt5.py
+```
 
-## Safety
+Environment: `GS_TELEGRAM_BOT_TOKEN` + `GS_TELEGRAM_CHAT_ID` for
+Telegram (the engine owns `getUpdates` — one poller only).
+`GS_DASHBOARD_TOKEN` enables terminal divergence resolves.
+MT5 credentials only via env (`GS_MT5_LOGIN` / `GS_MT5_PASSWORD` /
+`GS_MT5_SERVER`) when the terminal is not already logged in — never
+on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 
-- Demo only by default — the engine **refuses real accounts** unless
-  explicitly allowed.
-- One position at a time.
-- Stop with `Ctrl+C` or by creating `data\mt5_KILL`.
+## Surfaces
+
+- **Telegram:** `/status` (hub: positions, pendings, funnel, reader,
+  MACD + unregistered reads, health; `/status details` for the rest),
+  `/playbooks /desk /marketread /assess /position /pending /trades
+  /report /recap /health /config /set /pause /resume /harvest
+  /ticks /journal /snapshot /reconcile /terminal` and more
+  (`/help` is the live list). Signals and fills carry a
+  multi-timeframe chart (JS canvas; matplotlib is a stamped
+  fallback). `/harvest` bundles journal, state, tick CSVs, results.
+- **Terminal (web):** `/terminal` starts the engine's own read-only
+  server — live charts, MTF state, status, divergences, and
+  `/evidence` (per-playbook evidence map + census vote states).
+- **Signal web:** coverage KPI, session tracker, evidence map —
+  built from journal/export (`goldenswing/charts/signal_web.py`);
+  the evidence section is also served live at terminal `/evidence`.
 
 ## Layout
 
-- `goldenswing/feed/mt5.py` — MT5 feed: bars, ticks, volumes, account.
-- `goldenswing/live/hierarchy.py` — the one hierarchy behind live +
-  backtest.
+- `scripts/run_mt5.py` — supervisor + engine entry.
 - `goldenswing/execution/mt5_runner.py` — the engine loop.
-- `goldenswing/execution/tick_manager.py` — tick-driven management.
-- `goldenswing/execution/mt5_commands.py` — Telegram commands.
-- `goldenswing/charts/engine.py` — multi-timeframe signal/fill charts.
+- `goldenswing/execution/playbook_registry.py` — the 36.
+- `goldenswing/execution/consolidated_desk.py` — the desk.
+- `goldenswing/execution/judgment.py` — fixed-code judgment.
+- `goldenswing/execution/census_reads.py`, `conviction.py`,
+  `evidence_map.py`, `coverage_report.py`, `unregistered_reads.py`.
+- `goldenswing/live/` — hierarchy, census evidence, reader surface,
+  ATR (Wilder, one ruler), patterns, anchor, divergence API.
+- `goldenswing/playbooks/` — playbooks incl. the unregistered five.
+- `goldenswing/charts/` — signal/fill charts, terminal, signal web.
+- `goldenswing/forecast/` — offline forecast + governance gate.
+- `gs-core/` — Rust nine-timeframe reference + MQL5 bridge. The live
+  path is the Python MT5 engine; Rust/EA is reference only.
 
-## Status
-
-The engine runs live on a Windows EC2 host against a real MT5 terminal
-(demo account) and its own Telegram bot — deployed 2026-10-21 and on the
-current build since (the demo IS the test: forward live-demo performance
-is the verdict on every sleeve). The test suite (900+ tests) runs against
-a fake terminal in the build environment. The old OANDA paper loop
-remains in the repo for local paper trading; it is not the engine.
+Research/backtest/experiment trees (`backtest/`, `experiments/`,
+`research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
+`v2_confluence/`) are not on the live path; they exist to measure
+before anything earns a wire. The test suite (4,900+ tests, 406
+files) runs against a fake terminal in the build environment.

@@ -849,6 +849,16 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             lines.append(fmt_section("🔮", "Forecast"))
             lines.append(forecast())
             lines.append("")
+    # Unregistered measured families: standing evidence reads
+    # (owner-method, sweep-reclaim, sequence/MM); registration
+    # is the owner's call.  Details, not hub — hub stays lean.
+    if ctrl is not None:
+        unreg = getattr(ctrl, "unregistered_lines", None)
+        if callable(unreg):
+            lines.append(fmt_section("🧪", "Unregistered "
+                                     "(measured, not live)"))
+            lines.extend(unreg())
+            lines.append("")
     # Unified self-audit (completion-05): the five-category
     # audit's standing findings — missed opportunities, wrong
     # judgments, weak setups, premature exits, execution
