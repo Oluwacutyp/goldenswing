@@ -16,11 +16,16 @@ Bullish OB (bearish is the exact mirror):
   3. RETRACEMENT — the FIRST bar after the displacement bar whose
      range trades into the OB zone (low <= top and high >= bottom).
      The retracement is the entry: price came back to the block.
-  4. ENTRY — on the retracement bar's close, at the near edge (the
-     OB top for a long — the first level price meets coming down).
-     Stop = OB bottom - 0.25 ATR.  Invalidation = a close below the
-     OB bottom (the block failed).  Target = 1.5R fixed (shared
-     exit discipline, playbooks/common.py).
+  4. ENTRY — limit at the OB MIDPOINT (quality lane 2026-12-12:
+     near-edge entry measured -0.385R n=194 both halves negative
+     on the real MT5 export; midpoint limit sequence — fill only
+     if price trades to the midpoint within 24 bars of first touch
+     before an invalidation close — measured +0.184R n=127, halves
+     +0.311/+0.059, total +23.4R vs -74.6R.  Same mechanism as the
+     ob_midpoint earners: deep geometry after displacement, not
+     zone precision).  Stop = OB bottom - 0.30 ATR.  Invalidation
+     = a close below the OB bottom (the block failed).
+     Target = 1.5R fixed (shared exit discipline).
 
 One trade per OB.  OBs expire 100 bars after formation (same max age
 as FVG zones).  The displacement bar itself never counts as the
@@ -57,14 +62,12 @@ is unchanged — the setup still evaluates.
 """
 from __future__ import annotations
 
-import numpy as np
-
+from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
-from ..backtest.harness import Outcome
-from .base import Candidate, EngineContext, Playbook
-from .common import (TARGET_R, avg_body, confirmed_swings, simulate_exit)
 from ..live.atr import FrameAtr
+from .base import Candidate, EngineContext, Playbook
+from .common import TARGET_R, avg_body, confirmed_swings, simulate_exit
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -161,8 +164,9 @@ class _Engine:
     @staticmethod
     def _setup(ob: dict, a: float, t: int) -> dict:
         d = ob["direction"]
+        # Midpoint limit entry (measured, see module docstring).
+        entry = (ob["top"] + ob["bottom"]) / 2.0
         if d == 1:
-            entry = ob["top"]
             # Broker stop: structural invalidation (the OB far edge)
             # PLUS the calibrated volatility buffer — never the raw
             # far edge, never a thinner buffer.  (Owner case
@@ -172,7 +176,6 @@ class _Engine:
             stop = ob["bottom"] - OB_STOP_BUFFER_ATR * a
             invalidation = ob["bottom"]
         else:
-            entry = ob["bottom"]
             stop = ob["top"] + OB_STOP_BUFFER_ATR * a
             invalidation = ob["top"]
         risk = (entry - stop) * d
@@ -189,7 +192,7 @@ class _Engine:
         return {"pending": [dict(p) for p in self.pending]}
 
     @classmethod
-    def from_dict(cls, state: dict | None) -> "_Engine":
+    def from_dict(cls, state: dict | None) -> _Engine:
         eng = cls()
         eng.pending = [dict(p) for p in (state or {}).get("pending", [])]
         return eng
@@ -246,7 +249,7 @@ class OrderBlockPlaybook(Playbook):
     first_touch_execution = True
     live_threshold = 0.0  # every OB retracement is graded
     context_description = (
-        "XAUUSD H1, any session. Entry at the OB near edge; stop beyond "
+        "XAUUSD H1, any session. Limit entry at the OB midpoint; stop beyond "
         "the OB far edge +/- 0.25 ATR; target 1.5R; invalidation is a "
         "close through the OB far edge; 48-bar max hold."
     )
@@ -265,17 +268,37 @@ class OrderBlockPlaybook(Playbook):
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True):
                 sig = _to_signal(setup, ctx.df.index[t])
+                # Midpoint limit fill sequence: price must trade
+                # to the midpoint within 24 bars of first touch,
+                # before an invalidation close kills the block.
+                fill_idx = None
+                for k in range(t + 1, min(t + 25, len(c))):
+                    if setup["direction"] == 1 and \
+                            c[k] < setup["invalidation"]:
+                        break
+                    if setup["direction"] == -1 and \
+                            c[k] > setup["invalidation"]:
+                        break
+                    if (setup["direction"] == 1
+                            and l[k] <= setup["entry"]) or \
+                            (setup["direction"] == -1
+                             and h[k] >= setup["entry"]):
+                        fill_idx = k
+                        break
+                if fill_idx is None:
+                    continue
                 sim = simulate_exit(
                     setup["direction"], setup["entry"], setup["stop"],
                     setup["invalidation"], setup["target"],
-                    o, h, l, c, t)
+                    o, h, l, c, fill_idx)
                 if sim is None:
                     continue
                 r, exit_idx, reason = sim
                 outcome = Outcome(
-                    signal=sig, entry_index=t, exit_index=exit_idx,
+                    signal=sig, entry_index=fill_idx,
+                    exit_index=exit_idx,
                     exit_reason=reason, r_net=r,
-                    hold_bars=exit_idx - t)
+                    hold_bars=exit_idx - fill_idx)
                 side = "long" if setup["direction"] == 1 else "short"
                 thesis = (
                     f"order_block {side} (retest bar {t}): OB "

@@ -89,7 +89,8 @@ def test_entry_zone_is_the_full_ob_rectangle():
     ob = {"direction": 1, "top": CASE_OB_TOP, "bottom": CASE_OB_BOTTOM,
           "ob_idx": 10, "formed_idx": 12}
     setup = _Engine._setup(ob, CASE_ATR, 14)
-    assert setup["entry"] == pytest.approx(CASE_OB_TOP)
+    assert setup["entry"] == pytest.approx(
+        (CASE_OB_TOP + CASE_OB_BOTTOM) / 2.0)  # midpoint limit
     assert setup["invalidation"] == pytest.approx(CASE_OB_BOTTOM)
     sig = _to_signal(setup, pd.Timestamp("2026-12-03 08:00", tz="UTC"))
     # The zone is the OB rectangle, not a point at the entry.
