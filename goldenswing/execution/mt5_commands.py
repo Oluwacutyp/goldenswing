@@ -2028,6 +2028,232 @@ def _mt5_export_all(ctx: CommandContext, args: list[str]) -> CommandResult:
         reply_markup=fmt_next_keyboard("/status", "/ticks", "/d1"))
 
 
+# ------------------------------------------------------------ /export_fx
+#: The pairs method's universe: 7 majors + 8 crosses + gold, the
+#: four method TFs only, no ticks, no M1 — 24 months of all 16
+#: symbols estimates ~37MB zipped at the /export_all constants,
+#: inside the 45MB Telegram target.  Research data IS execution
+#: data: same broker, same suffixes, same per-bar spread.
+EXPORT_FX_MAJORS = ("EURUSD", "GBPUSD", "USDJPY", "AUDUSD",
+                    "USDCAD", "NZDUSD", "USDCHF")
+EXPORT_FX_CROSSES = ("EURGBP", "EURJPY", "GBPJPY", "EURCHF",
+                     "AUDJPY", "EURAUD", "GBPCHF", "CADJPY")
+EXPORT_FX_SYMBOLS = EXPORT_FX_MAJORS + EXPORT_FX_CROSSES + ("XAUUSD",)
+EXPORT_FX_TFS = ("M5", "M15", "H1", "H4")
+EXPORT_FX_DEFAULT_MONTHS = 24
+EXPORT_FX_MAX_MONTHS = 60
+
+EXPORT_FX_USAGE = ("usage: /export_fx [months] [majors|crosses|all|"
+                   "pairs…]  (months 1–60, default 24; default "
+                   "majors + gold — crosses are a second run, "
+                   "24mo x 16 symbols exceeds the Telegram cap; "
+                   "M5/M15/H1/H4)")
+
+
+def _export_fx_estimate_bytes(months: int, n_symbols: int) -> float:
+    """Conservative estimated ZIP bytes at /export_all constants."""
+    days = months * 30.44
+    minutes = days * 1440.0 * _EXPORT_ALL_TRADING_FRACTION
+    bars = sum(minutes / EXPORT_ALL_TF_MINUTES[tf]
+               for tf in EXPORT_FX_TFS)
+    return (bars * n_symbols * _EXPORT_ALL_BAR_BYTES
+            / _EXPORT_ALL_COMPRESSION)
+
+
+def _export_fx_parse_args(args: list[str]):
+    """(months, symbols) — ValueError on bad input.  A leading
+    integer is months; the rest are pair names (EURUSD, EUR/USD,
+    eurusdm all accepted, canonicalized to the 6-letter pair)."""
+    months = EXPORT_FX_DEFAULT_MONTHS
+    rest = list(args)
+    if rest:
+        try:
+            months = int(rest[0])
+            rest = rest[1:]
+        except ValueError:
+            pass
+    if not 1 <= months <= EXPORT_FX_MAX_MONTHS:
+        raise ValueError("bad months (1–60)")
+    symbols = []
+    for raw in rest:
+        group = raw.lower()
+        if group == "majors":
+            symbols.extend(EXPORT_FX_MAJORS + ("XAUUSD",))
+            continue
+        if group == "crosses":
+            symbols.extend(EXPORT_FX_CROSSES)
+            continue
+        if group == "all":
+            symbols.extend(EXPORT_FX_SYMBOLS)
+            continue
+        s = "".join(c for c in raw if c.isalpha()).upper()
+        if len(s) == 7 and s[:6] in EXPORT_FX_SYMBOLS:
+            s = s[:6]
+        if len(s) != 6:
+            raise ValueError(f"bad pair {raw!r}")
+        if s not in symbols:
+            symbols.append(s)
+    deduped = tuple(dict.fromkeys(symbols))
+    return months, deduped or EXPORT_FX_MAJORS + ("XAUUSD",)
+
+
+def _export_fx_broker_symbol(feed, canonical: str) -> str:
+    """The terminal's name for a canonical pair: plain first, then
+    the Exness ``m`` suffix (gold is XAUUSDm on the owner's box).
+    Raises ExportAllError naming the pair when neither resolves —
+    never a silent skip that looks like short history."""
+    last: Exception | None = None
+    for candidate in (canonical, canonical + "m"):
+        try:
+            feed.symbol_point_digits(candidate)
+            return candidate
+        except Exception as exc:  # noqa: BLE001 - try the suffix
+            last = exc
+    raise ExportAllError(
+        f"{canonical}: broker carries neither {canonical} nor "
+        f"{canonical}m ({last})")
+
+
+def build_export_fx(feed, out_dir, *, months: int,
+                    symbols: tuple[str, ...] = EXPORT_FX_SYMBOLS,
+                    now: datetime | None = None):
+    """Build the /export_fx ZIP from the live feed.
+
+    Returns (zip_path, manifest).  Streams monthly chunks per
+    symbol/TF to disk exactly like build_export_all; the manifest
+    (also written into the ZIP as manifest.json) carries per
+    symbol/TF first/last closed bar + count and the symbol's
+    measured point/digits — the first run is the depth probe: the
+    first-bar dates answer broker history depth from evidence.
+    A symbol/TF with no bars in range is recorded in the manifest
+    as empty, not fatal: depth is the question being asked.
+    """
+    import json
+
+    now = now or datetime.now(timezone.utc)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    estimate = _export_fx_estimate_bytes(months, len(symbols))
+    if estimate > EXPORT_ALL_TARGET_BYTES:
+        raise ExportAllError(
+            f"export too large: estimated ZIP "
+            f"{estimate / 1e6:.0f}MB for {len(symbols)} symbols x "
+            f"{months} months exceeds the "
+            f"{EXPORT_ALL_TARGET_BYTES / 1e6:.0f}MB Telegram "
+            f"document target — fewer months or fewer pairs")
+    end = now.replace(hour=0, minute=0, second=0, microsecond=0) \
+        + timedelta(days=1)
+    start = end - timedelta(days=int(months * 30.44))
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    tag = f"{start.strftime('%Y%m%d')}-{now.strftime('%Y%m%d')}"
+    work = out_dir / f"export_fx_{stamp}"
+    work.mkdir(parents=True, exist_ok=True)
+    zip_path = out_dir / f"mt5-fx-export-{tag}-{stamp}.zip"
+    manifest: dict = {
+        "kind": "export_fx", "months": months,
+        "from": start.date().isoformat(),
+        "to": now.date().isoformat(),
+        "tfs": list(EXPORT_FX_TFS), "symbols": {},
+        "estimate_bytes": estimate, "zip_bytes": None,
+    }
+    try:
+        csvs: dict[str, Path] = {}
+        for canonical in symbols:
+            broker = _export_fx_broker_symbol(feed, canonical)
+            point, digits = feed.symbol_point_digits(broker)
+            entry: dict = {"broker_symbol": broker, "point": point,
+                           "digits": digits, "bars": {}}
+            for tf in EXPORT_FX_TFS:
+                csv_path = work / f"mt5-{broker}-{tf}-{tag}.csv"
+                first = True
+                total = 0
+                first_bar = last_bar = None
+                for (cs, ce) in _export_all_month_chunks(start, end):
+                    try:
+                        frame = feed.bars_range_for(broker, tf, cs, ce)
+                    except Exception as exc:  # noqa: BLE001
+                        raise ExportAllError(
+                            f"{broker} {tf} export failed: "
+                            f"{type(exc).__name__}: {exc}")
+                    frame = MT5Feed._closed_only(frame, tf, now)
+                    if len(frame) == 0:
+                        continue
+                    _export_all_write_bars(frame, csv_path,
+                                           first=first)
+                    first = False
+                    total += len(frame)
+                    if first_bar is None:
+                        first_bar = frame.index[0]
+                    last_bar = frame.index[-1]
+                entry["bars"][tf] = {
+                    "count": total,
+                    "first": (first_bar.isoformat()
+                              if first_bar is not None else None),
+                    "last": (last_bar.isoformat()
+                             if last_bar is not None else None),
+                }
+                if total:
+                    csvs[csv_path.name] = csv_path
+            manifest["symbols"][canonical] = entry
+        manifest_path = work / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=1),
+                                 encoding="utf-8")
+        csvs["manifest.json"] = manifest_path
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
+                             compresslevel=6) as zf:
+            for arc, path in csvs.items():
+                zf.write(path, arc)
+        size = zip_path.stat().st_size
+        if size > EXPORT_ALL_HARD_CAP_BYTES:
+            raise ExportAllError(
+                f"export too large: the built ZIP is "
+                f"{size / 1e6:.0f}MB, over the "
+                f"{EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB Telegram "
+                f"document cap — fewer months or fewer pairs")
+        manifest["zip_bytes"] = size
+        return zip_path, manifest
+    except BaseException:
+        if zip_path.exists():
+            zip_path.unlink(missing_ok=True)
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+@mt5_command("/export_fx", "export FX majors + crosses + gold M5/M15/H1/H4 as one ZIP from the live MT5 feed (default 24 months)")
+def _mt5_export_fx(ctx: CommandContext, args: list[str]) -> CommandResult:
+    try:
+        months, symbols = _export_fx_parse_args(args)
+    except ValueError:
+        return CommandResult(text=EXPORT_FX_USAGE)
+    if ctx.feed is None:
+        return CommandResult(
+            text="export needs the live MT5 feed "
+                 "(not available in this context).")
+    out_dir = Path(ctx.reports_dir) if ctx.reports_dir else Path.cwd()
+    try:
+        zip_path, manifest = build_export_fx(
+            ctx.feed, out_dir, months=months, symbols=symbols)
+    except ExportAllError as exc:
+        return CommandResult(text=str(exc))
+    except Exception as exc:  # noqa: BLE001 - honest error, never silence
+        return CommandResult(
+            text=f"export failed: {type(exc).__name__}: {exc}")
+    total_bars = sum(b["count"] for e in manifest["symbols"].values()
+                     for b in e["bars"].values())
+    caption = (f"📦 MT5 FX export {manifest['from']}.."
+               f"{manifest['to']}: {total_bars} bars, "
+               f"{len(manifest['symbols'])} symbols x "
+               f"{'/'.join(EXPORT_FX_TFS)}, ZIP "
+               f"{manifest['zip_bytes'] / 1e6:.1f}MB — real MT5 "
+               f"bars, closed only, spread in points with measured "
+               f"point/digits in manifest.json")
+    return CommandResult(
+        document=zip_path,
+        caption=caption,
+        reply_markup=fmt_next_keyboard("/status", "/export_all"))
+
+
 # ------------------------------------------------------------------ /harvest
 MT5_HARVEST_SCOPES = ("all", "journal", "state", "ticks", "results")
 

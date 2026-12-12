@@ -474,15 +474,32 @@ class MT5Feed:
         (with the OHLC columns) when the terminal has no bars in
         the window.
         """
+        return self.bars_range_for(self.cfg.symbol, tf, start, end)
+
+    def bars_range_for(self, symbol: str, tf: str, start: datetime,
+                       end: datetime) -> pd.DataFrame:
+        """``bars_range`` for an arbitrary symbol (the /export_fx
+        route: majors + crosses + gold off the owner's terminal).
+
+        The symbol is selected first, exactly like ``bars_for``: a
+        symbol the terminal has never selected cannot be fetched,
+        and a failed select raises MT5Unavailable naming the
+        symbol instead of silently returning another symbol's bars
+        or an empty frame that looks like short history.
+        """
         mt5 = self._lib()
-        rates = mt5.copy_rates_range(self.cfg.symbol,
+        if not mt5.symbol_select(symbol, True):
+            raise MT5Unavailable(
+                f"symbol_select({symbol}) failed — the broker does "
+                f"not carry that symbol")
+        rates = mt5.copy_rates_range(symbol,
                                      self._tf_const(tf), start, end)
         if rates is None or len(rates) == 0:
             naive_start = start.replace(tzinfo=None) \
                 if getattr(start, "tzinfo", None) else start
             naive_end = end.replace(tzinfo=None) \
                 if getattr(end, "tzinfo", None) else end
-            rates = mt5.copy_rates_range(self.cfg.symbol,
+            rates = mt5.copy_rates_range(symbol,
                                          self._tf_const(tf),
                                          naive_start, naive_end)
         if rates is None or len(rates) == 0:
@@ -491,6 +508,28 @@ class MT5Feed:
                          "real_volume", "spread"],
                 index=pd.DatetimeIndex([], tz="UTC"))
         return self._frame(rates)
+
+    def symbol_point_digits(self, symbol: str) -> tuple[float, int]:
+        """Measured (point, digits) for ``symbol`` from symbol_info.
+
+        Spread is reported in points and a point is per-symbol
+        (gold 0.001, EURUSD 0.00001, USDJPY 0.001) — the export
+        manifest carries these measured values so spread converts
+        honestly downstream, never from an assumed pip size.
+        Raises MT5Unavailable naming the symbol when the terminal
+        does not carry it.
+        """
+        mt5 = self._lib()
+        if not mt5.symbol_select(symbol, True):
+            raise MT5Unavailable(
+                f"symbol_select({symbol}) failed — the broker does "
+                f"not carry that symbol")
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            raise MT5Unavailable(
+                f"symbol_info({symbol}) returned nothing: "
+                f"{mt5.last_error()}")
+        return float(info.point), int(info.digits)
 
     def warm_tfs(self) -> tuple[str, ...]:
         """The warmup TF roster, deduped: hierarchy legs +
