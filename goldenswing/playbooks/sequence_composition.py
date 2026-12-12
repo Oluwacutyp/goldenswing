@@ -1,0 +1,699 @@
+"""Sequenced composition state machine (2026-12-12, owner correction).
+
+Owner: expecting bias + level + confirmation + structure on ONE bar
+is nonsense — a bar closes above the OB level, THEN price retests
+it, THEN a doji prints, THEN a morning star.  Events unfold in
+sequence over bars, each in its own time.  The previous lane's
+AND-at-same-bar design was the flaw; its sequence amendment
+(breaker-seq +0.205R n=29) proved the point.  This module builds
+composition properly as a trader-shaped sequenced state machine.
+Unregistered.
+
+PRE-DECLARED RULES (fixed before measuring; variants labelled):
+
+STAGES, in order, each with its own window and expiry:
+  1 BIAS     HTF direction (H4+H1 SMA align, owner_method) == dir,
+             established at or before arrival and not flipped
+             against by entry.  (all-align incl. M15 = labelled
+             variant `bias_all_align` — M15 alignment fights the
+             pullback that creates the entry, per previous lane.)
+  2 ARRIVAL  price at an H4 key level (previous lane definition,
+             unchanged) within W_ARRIVE bars before the trigger.
+             Trader logic: the level visit is what arms the setup;
+             a trigger hours after price left the level is a
+             different trade.  Base W_ARRIVE=16 M15 bars (4h).
+  3 TRIGGER  one named event at bar t: ob_retest, reaction, cisd,
+             two_touch, breaker, break_retest (previous lane
+             definitions, unchanged) + sweep_reclaim (mining lane
+             detect(), bias gate OFF here — bias is stage 1, not
+             baked into the trigger; unified stop beyond sweep
+             extreme +0.1ATR instead of his 2ATR, labelled).
+  4/5 STRUCTURE + CONFIRMATION, after the trigger, in the order
+             the market gives them:
+             structure = M5 BOS in dir (first BOS after t; an
+             opposite BOS first kills the sequence);
+             confirmation = candle pattern ENDING at that bar
+             (engulfing / pin / inside-break per owner_method,
+             plus doji-rejection and morning/evening star — the
+             owner's own example shapes).
+             Both must complete within W_POST bars after t.
+             Base W_POST=8 M15 bars (2h: a setup that needs longer
+             to confirm has gone stale / price has left).
+             Order variants labelled: `either` (headline: entry
+             when the second of the two completes), `struct_first`,
+             `confirm_first` (entry only if that order occurred).
+  ENTRY      close of the bar where the final stage completes.
+             Stop = trigger's stop (beyond the zone — the level
+             that invalidates the idea does not move because
+             confirmation took bars).  Target 1.5R from actual
+             entry, timeout 96, stop-first, spread charged —
+             unified exits, same as previous lane.
+  EXPIRY     a stage not completing in its window, an opposite
+             BOS first, HTF bias flipping against, or a close
+             beyond the stop before entry: sequence dies, no
+             trade, counted by stage in the replay funnel.
+
+ABLATIONS (labelled, one stage dropped): no_bias, no_arrival,
+no_confirm (entry at structure), no_struct (entry at
+confirmation), trigger_only (= solo, entry at trigger close).
+WINDOW VARIANTS (labelled, all reported, headline = base):
+tight (arrive 8 / post 4), base (16 / 8), wide (32 / 16).
+Context-alone baseline, sequenced the same way: bias + arrival,
+then structure+confirmation either order, 1.0ATR stop, 1.5R.
+
+MARKET-MAKER FOLD-IN (previous lane's named gaps):
+  bias organ = DRAW-ON-LIQUIDITY from pool geometry, replacing
+  SMA bias: after a pool sweep, the draw is the nearest unswept
+  opposing pool; bias agrees only if that opposing pool sits
+  within 6 ATR and no unswept pool behind price (same side as
+  swept) is nearer — price is being pulled across, not back.
+  location = GRADED signed distance from the H4 dealing-range
+  midline in ATR units, replacing binary premium/discount: long
+  tolerates up to +0.5ATR into premium, short down to -0.5ATR
+  into discount (a neutral middle that still trades, depth of
+  discount/premium is a grade not a coin flip); binary midline
+  (tolerance 0) = labelled ablation.
+  Stages sequence as before (pool -> sweep/reclaim -> displacement
+  -> retest) with structure+confirmation either-order within
+  W_POST of the retest touch; entry variants labelled: retest
+  (headline) vs displacement (previous lane: retest gave back
+  the edge — retest-as-add is the trader shape, measured).
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.market_maker import Context, Pool, stats
+from goldenswing.playbooks.owner_method import Trigger
+from goldenswing.playbooks.sweep_reclaim import detect as sr_detect
+
+WINDOWS = {"tight": (8, 4), "base": (16, 8), "wide": (32, 16)}
+
+
+def confirm_event(df: pd.DataFrame, k: int, d: int) -> str | None:
+    """Confirmation pattern whose final bar is k, in direction d."""
+    return _confirm_arrays(df["open"].to_numpy(float),
+                           df["high"].to_numpy(float),
+                           df["low"].to_numpy(float),
+                           df["close"].to_numpy(float), k, d)
+
+
+def _confirm_arrays(o, h, lo, c, k: int, d: int) -> str | None:
+    if k < 2:
+        return None
+    body = abs(c[k] - o[k]); rng = max(h[k] - lo[k], 1e-12)
+    if d > 0:
+        if c[k] > o[k] and c[k - 1] < o[k - 1] and \
+                c[k] >= o[k - 1] and o[k] <= c[k - 1]:
+            return "engulfing"
+        if (min(o[k], c[k]) - lo[k]) >= 2 * max(body, 1e-12) and \
+                (c[k] - lo[k]) / rng >= 0.5 and c[k] > o[k]:
+            return "pin"
+        if h[k - 1] <= h[k - 2] and lo[k - 1] >= lo[k - 2] and \
+                c[k] > h[k - 1]:
+            return "inside_break"
+        if body <= 0.1 * rng and \
+                (min(o[k], c[k]) - lo[k]) >= 0.4 * rng and \
+                (c[k] - lo[k]) / rng >= 0.6:
+            return "doji"
+        if c[k - 2] < o[k - 2] and \
+                abs(c[k - 1] - o[k - 1]) <= 0.3 * abs(c[k - 2] - o[k - 2]) \
+                and c[k] > o[k] and \
+                c[k] > (o[k - 2] + c[k - 2]) / 2:
+            return "morning_star"
+    else:
+        if c[k] < o[k] and c[k - 1] > o[k - 1] and \
+                c[k] <= o[k - 1] and o[k] >= c[k - 1]:
+            return "engulfing"
+        if (h[k] - max(o[k], c[k])) >= 2 * max(body, 1e-12) and \
+                (h[k] - c[k]) / rng >= 0.5 and c[k] < o[k]:
+            return "pin"
+        if h[k - 1] <= h[k - 2] and lo[k - 1] >= lo[k - 2] and \
+                c[k] < lo[k - 1]:
+            return "inside_break"
+        if body <= 0.1 * rng and \
+                (h[k] - max(o[k], c[k])) >= 0.4 * rng and \
+                (h[k] - c[k]) / rng >= 0.6:
+            return "doji"
+        if c[k - 2] > o[k - 2] and \
+                abs(c[k - 1] - o[k - 1]) <= 0.3 * abs(c[k - 2] - o[k - 2]) \
+                and c[k] < o[k] and \
+                c[k] < (o[k - 2] + c[k - 2]) / 2:
+            return "evening_star"
+    return None
+
+
+def sweep_reclaim_triggers(m15, h1) -> list[Trigger]:
+    """Sweep-reclaim events as unified-exit triggers (bias gate off:
+    bias is stage 1 of the sequence, not baked into the trigger)."""
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    out = []
+    for s in sr_detect(m15, h1, bias=False):
+        stop = s.extreme - s.direction * 0.1 * atr[s.index]
+        risk = abs(s.entry - stop)
+        if risk < 0.2 * atr[s.index]:
+            continue
+        out.append(Trigger("sweep_reclaim", s.index, s.direction,
+                           float(s.entry), float(stop),
+                           float(s.entry + s.direction * 1.5 * risk)))
+    return out
+
+
+def _post_stages(m15, ctx: Context, t: int, d: int, w_post: int):
+    """First structure / confirmation bars after trigger bar t.
+    Returns (struct_bar, confirm_bar, killed_by_opposite_bos)."""
+    struct_bar = confirm_bar = None
+    for k in range(t + 1, min(len(m15), t + w_post + 1)):
+        if struct_bar is None:
+            for bd in ctx.bos_by_bar.get(k, []):
+                if bd == d:
+                    struct_bar = k
+                    break
+                return None, confirm_bar, True
+        if confirm_bar is None and confirm_event(m15, k, d):
+            confirm_bar = k
+        if struct_bar is not None and confirm_bar is not None:
+            break
+    return struct_bar, confirm_bar, False
+
+
+def sequence_triggers(m15, ctx: Context, triggers, *,
+                      window: str = "base", ablate: str = "",
+                      order: str = "either"):
+    """Run triggers through the sequenced state machine.
+
+    Returns (entry_triggers, funnel) where funnel counts expiries
+    by stage.  ablate in {"", no_bias, no_arrival, no_confirm,
+    no_struct, trigger_only, bias_all_align}."""
+    w_arrive, w_post = WINDOWS[window]
+    c = m15["close"].to_numpy(float)
+    atr = atr_series(m15["high"].to_numpy(float),
+                     m15["low"].to_numpy(float), c)
+    bias_arr = ctx.bias if ablate == "bias_all_align" else ctx.bias_htf
+    out: list[Trigger] = []
+    funnel = {"trigger": 0, "expired_bias": 0, "expired_arrival": 0,
+              "expired_opposite_bos": 0, "expired_post": 0,
+              "expired_invalidated": 0, "entered": 0}
+    for tr in triggers:
+        t, d = tr.index, tr.direction
+        funnel["trigger"] += 1
+        if ablate == "trigger_only":
+            out.append(tr); funnel["entered"] += 1; continue
+        if ablate != "no_bias" and bias_arr[t] != d:
+            funnel["expired_bias"] += 1; continue
+        if ablate != "no_arrival" and not \
+                ctx.keylevel[max(0, t - w_arrive):t + 1].any():
+            funnel["expired_arrival"] += 1; continue
+        struct_bar, confirm_bar, killed = _post_stages(
+            m15, ctx, t, d, w_post)
+        if killed and ablate != "no_struct":
+            funnel["expired_opposite_bos"] += 1; continue
+        if ablate == "no_confirm":
+            entry_bar = struct_bar
+        elif ablate == "no_struct":
+            entry_bar = confirm_bar
+        elif struct_bar is None or confirm_bar is None or order == "struct_first" and struct_bar > confirm_bar or order == "confirm_first" and confirm_bar > struct_bar:
+            entry_bar = None
+        else:
+            entry_bar = max(struct_bar, confirm_bar)
+        if entry_bar is None:
+            funnel["expired_post"] += 1; continue
+        # invalidation / bias flip while waiting for stages
+        if ((c[t:entry_bar + 1] - tr.stop) * d <= 0).any() or \
+                (ablate != "no_bias"
+                 and (bias_arr[t:entry_bar + 1] == -d).any()):
+            funnel["expired_invalidated"] += 1; continue
+        entry = float(c[entry_bar])
+        risk = abs(entry - tr.stop)
+        if risk < 0.2 * atr[entry_bar] or (tr.stop - entry) * d >= 0:
+            funnel["expired_invalidated"] += 1; continue
+        out.append(Trigger(tr.kind + "_seq", entry_bar, d, entry,
+                           float(tr.stop),
+                           float(entry + d * 1.5 * risk)))
+        funnel["entered"] += 1
+    return out, funnel
+
+
+def context_alone_sequenced(m15, ctx: Context, window: str = "base"):
+    """Bias + arrival, then structure+confirmation either order.
+    No named trigger — the baseline a trigger must beat."""
+    w_arrive, w_post = WINDOWS[window]
+    c = m15["close"].to_numpy(float)
+    atr = atr_series(m15["high"].to_numpy(float),
+                     m15["low"].to_numpy(float), c)
+    out, seen = [], set()
+    for t in range(300, len(m15) - 100):
+        d = int(ctx.bias_htf[t])
+        if d == 0 or not ctx.keylevel[max(0, t - w_arrive):t + 1].any():
+            continue
+        struct_bar, confirm_bar, killed = _post_stages(
+            m15, ctx, t, d, w_post)
+        if killed or struct_bar is None or confirm_bar is None:
+            continue
+        e = max(struct_bar, confirm_bar)
+        if (e, d) in seen or not np.isfinite(atr[e]) or atr[e] <= 0:
+            continue
+        seen.add((e, d))
+        out.append(Trigger("context_seq", e, d, float(c[e]),
+                           float(c[e] - d * atr[e]),
+                           float(c[e] + d * 1.5 * atr[e])))
+    return out
+
+
+# ---------------- market-maker fold-in ----------------
+
+def dealing_range(m15, ctx: Context):
+    """Graded location needs range bounds, not just midpoint:
+    recover [lo, hi] as mid +/- half-width from ctx is impossible,
+    so recompute from keylevel-era swings is overkill — instead
+    location uses distance-to-mid in ATR units (graded, signed)."""
+    c = m15["close"].to_numpy(float)
+    atr = atr_series(m15["high"].to_numpy(float),
+                     m15["low"].to_numpy(float), c)
+    return (c - ctx.dealing_mid) / atr  # signed ATRs from midline
+
+
+
+def _post_validity(m15, ctx, t, d, stop, target):
+    """Structure+confirmation either order, open while setup valid:
+    dies on close beyond stop, opposite BOS, opposing displacement,
+    or move consumed (target reached).  No bar count."""
+    c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    struct_bar = confirm_bar = None
+    for k in range(t + 1, len(m15)):
+        if (c[k] - stop) * d <= 0:
+            return None, None, True
+        if h[k] >= target if d > 0 else lo[k] <= target:
+            return None, None, True
+        if (c[k] - o[k]) * d <= -0.75 * atr[k]:
+            return None, None, True
+        if struct_bar is None:
+            for bd in ctx.bos_by_bar.get(k, []):
+                if bd == d:
+                    struct_bar = k; break
+                return None, confirm_bar, True
+        if confirm_bar is None and confirm_event(m15, k, d):
+            confirm_bar = k
+        if struct_bar is not None and confirm_bar is not None:
+            return struct_bar, confirm_bar, False
+    return struct_bar, confirm_bar, True
+
+
+def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
+                 ablate: str = "", entry_mode: str = "retest"):
+    """MM sequence with draw-on-liquidity bias + graded location.
+
+    ablate in {"", no_dol (HTF SMA bias instead), no_location,
+    binary_location, no_inducement, no_confirm_struct}.
+    entry_mode in {retest, displacement}."""
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    loc = dealing_range(m15, ctx)  # + premium, - discount (ATR units)
+    N = len(c)
+    from goldenswing.playbooks.owner_method import swings
+    sw = swings(h, lo)
+    out: list[Trigger] = []
+    funnel = {"pool": len(pools), "swept": 0, "expired_bias": 0,
+              "expired_location": 0, "expired_inducement": 0,
+              "expired_displacement": 0, "expired_retest": 0,
+              "entered": 0}
+
+    def dol_ok(bar, d, price):
+        # nearest unswept opposing pool within 6 ATR, and no nearer
+        # unswept pool behind price on the swept side
+        opp = [abs(p.level - price) for p in pools
+               if p.side == d and p.avail <= bar
+               and (p.level - price) * d > 0]
+        behind = [abs(p.level - price) for p in pools
+                  if p.side == -d and p.avail <= bar
+                  and (p.level - price) * d < 0]
+        if not opp or min(opp) > 6 * atr[bar]:
+            return False
+        return not behind or min(opp) <= min(behind)
+
+    for pool in pools:
+        d = -pool.side
+        start = max(pool.avail, 300)
+        for i in range(start, N - 2):  # pool valid until swept/accepted
+            pen = (h[i] - pool.level) if pool.side > 0 \
+                else (pool.level - lo[i])
+            if pen < 0.02 * atr[i]:
+                if (c[i] - pool.level) * pool.side > 0.8 * atr[i]:
+                    break
+                continue
+            if pen > 0.8 * atr[i]:
+                break
+            rec = next((k for k in range(i, min(N, i + 4))
+                        if (c[k] - pool.level) * d > 0), None)
+            if rec is None:
+                break
+            funnel["swept"] += 1
+            ext = h[i:rec + 1].max() if pool.side > 0 \
+                else lo[i:rec + 1].min()
+            if ablate == "no_dol":
+                if ctx.bias_htf[rec] != d:
+                    funnel["expired_bias"] += 1; break
+            elif not dol_ok(rec, d, c[rec]):
+                funnel["expired_bias"] += 1; break
+            if ablate != "no_location" and np.isfinite(loc[rec]):
+                # graded: long tolerates up to +0.5ATR into premium,
+                # short down to -0.5ATR into discount; binary = 0
+                lim = 0.0 if ablate == "binary_location" else 0.5
+                if loc[rec] * d > lim:
+                    funnel["expired_location"] += 1; break
+            if ablate != "no_inducement":
+                ind = any(kd == pool.side and i - 48 <= si + 2 < i
+                          and (pool.level - p) * pool.side > 0.1 * atr[i]
+                          and ((h[si + 2:i] > p).any() if kd > 0
+                               else (lo[si + 2:i] < p).any())
+                          for (si, p, kd) in sw)
+                if not ind:
+                    funnel["expired_inducement"] += 1; break
+            stop = ext + pool.side * 0.1 * atr[rec]
+
+            def emit(bar, entry, d=d, stop=stop):
+                risk = abs(entry - stop)
+                if risk < 0.2 * atr[bar]:
+                    return False
+                out.append(Trigger("mm2", bar, d, float(entry),
+                                   float(stop),
+                                   float(entry + d * 1.5 * risk)))
+                funnel["entered"] += 1
+                return True
+
+            disp = None
+            for k in range(rec, N - 2):
+                if (c[k] - stop) * d <= 0 or \
+                        (c[k] - o[k]) * d <= -0.75 * atr[k]:
+                    break  # setup died before displacement
+                if (c[k] - o[k]) * d >= 0.5 * atr[k]:
+                    disp = k; break
+            if disp is None:
+                funnel["expired_displacement"] += 1; break
+            if entry_mode == "displacement":
+                if ablate != "no_confirm_struct":
+                    sb, cb, killed = _post_validity(m15, ctx, disp, d, stop, c[disp] + d * 1.5 * abs(c[disp] - stop))
+                    if killed or sb is None or cb is None:
+                        funnel["expired_retest"] += 1; break
+                    emit(max(sb, cb), c[max(sb, cb)])
+                else:
+                    emit(disp, c[disp])
+                break
+            zlo, zhi = float(lo[disp]), float(h[disp])
+            entered = False
+            for k in range(disp + 1, N - 2):  # retest valid until consumed/invalidated
+                if (d > 0 and c[k] < zlo) or (d < 0 and c[k] > zhi):
+                    break
+                if (h[k] >= c[disp] + d * 1.5 * abs(c[disp] - stop)
+                        if d > 0 else
+                        lo[k] <= c[disp] + d * 1.5 * abs(c[disp] - stop)):
+                    break  # move consumed without retest
+                touch = lo[k] <= zhi and h[k] >= zlo
+                back = (c[k] > zlo) if d > 0 else (c[k] < zhi)
+                if touch and back and (c[k] - o[k]) * d > 0:
+                    if ablate == "no_confirm_struct":
+                        entered = emit(k, c[k])
+                    else:
+                        sb, cb, killed = _post_validity(m15, ctx, k, d, stop, c[k] + d * 1.5 * abs(c[k] - stop))
+                        if not killed and sb is not None \
+                                and cb is not None:
+                            e = max(sb, cb)
+                            if ((c[k:e + 1] - stop) * d > 0).all():
+                                entered = emit(e, c[e])
+                    break
+            if not entered:
+                funnel["expired_retest"] += 1
+            break
+    return out, funnel
+
+
+__all__ = [
+    "WINDOWS",
+    "confirm_event",
+    "context_alone_sequenced",
+    "mm2_triggers",
+    "sequence_triggers",
+    "stats",
+    "sweep_reclaim_triggers",
+    "validity_sequence_triggers",
+]
+
+
+# ---------------- validity-based sequence (headline) ----------------
+# Owner correction 2026-12-12 06:36 MST: NO bar-count expiry.
+# "You use conviction — is the signal still valid, is the setup
+# still valid — that's how you know what expires and what stays.
+# A pending limit setup could take three days before price
+# arrives and still be valid."  Stages stay open while setup
+# conditions hold and die when the setup dies.  Time is recorded
+# as evidence (bars waited), never as the kill rule.  The
+# bar-window functions above are SUPERSEDED, kept labelled for
+# comparison only.
+#
+# VALIDITY CONDITIONS (pre-declared):
+#  BIAS     HTF bias may be unestablished (0) at trigger — stage
+#           stays open; dies only if HTF flips AGAINST (-d).
+#           Entry requires bias == d at completion.
+#  ARRIVAL  last H4 key-level visit at/before trigger; arrival
+#           holds while price has not run away from that visit
+#           (>1.0 M15-ATR close excursion in trade direction =
+#           move left without us) nor invalidated through it
+#           (>1.0 ATR against).  No visit ever = stage never
+#           armed, recorded expired_arrival.
+#  POST     structure + confirmation (either order; order
+#           variants labelled) stay open until both complete OR
+#           the setup dies: close beyond stop (zone invalidated),
+#           HTF bias flips against, opposite M5 BOS (opposing
+#           structure), opposing displacement (body >=0.75ATR
+#           against), or the move is consumed (price reaches
+#           1.5R from trigger entry before we are in — chasing).
+#  Ablations labelled as before; no_bias also drops the flip kill.
+
+def _arrival_valid(m15, ctx, t, d, atr):
+    c = m15["close"].to_numpy(float)
+    visits = np.where(ctx.keylevel[:t + 1])[0]
+    if len(visits) == 0:
+        return False
+    v = int(visits[-1])
+    excursion = (c[v:t + 1] - c[v]) * d
+    return bool(excursion.max() <= 1.0 * atr[t]
+                and excursion.min() >= -1.0 * atr[t])
+
+
+def validity_sequence_triggers(m15, ctx: Context, triggers, *,
+                               ablate: str = "",
+                               order: str = "either"):
+    c = m15["close"].to_numpy(float)
+    o = m15["open"].to_numpy(float)
+    h = m15["high"].to_numpy(float)
+    lo = m15["low"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    bias_arr = ctx.bias if ablate == "bias_all_align" else ctx.bias_htf
+    out: list[Trigger] = []
+    funnel = {"trigger": 0, "expired_bias": 0, "expired_arrival": 0,
+              "expired_opposite_bos": 0, "expired_invalidated": 0,
+              "expired_consumed": 0, "expired_opposing_disp": 0,
+              "entered": 0, "wait_bars": []}
+    for tr in triggers:
+        t, d = tr.index, tr.direction
+        funnel["trigger"] += 1
+        if ablate == "trigger_only":
+            out.append(tr); funnel["entered"] += 1; continue
+        if ablate != "no_bias" and bias_arr[t] == -d:
+            funnel["expired_bias"] += 1; continue
+        if ablate != "no_arrival" and not _arrival_valid(
+                m15, ctx, t, d, atr):
+            funnel["expired_arrival"] += 1; continue
+        struct_bar = confirm_bar = None
+        entry_bar = None
+        dead = None
+        for k in range(t + 1, len(m15)):
+            if (c[k] - tr.stop) * d <= 0:
+                dead = "expired_invalidated"; break
+            if (h[k] >= tr.target if d > 0 else lo[k] <= tr.target):
+                dead = "expired_consumed"; break
+            if ablate != "no_bias" and bias_arr[k] == -d:
+                dead = "expired_bias"; break
+            if (c[k] - o[k]) * d <= -0.75 * atr[k]:
+                dead = "expired_opposing_disp"; break
+            if struct_bar is None and ablate != "no_struct":
+                for bd in ctx.bos_by_bar.get(k, []):
+                    if bd == d:
+                        struct_bar = k; break
+                    dead = "expired_opposite_bos"; break
+                if dead:
+                    break
+            if confirm_bar is None and ablate != "no_confirm" \
+                    and confirm_event(m15, k, d):
+                confirm_bar = k
+            done_s = struct_bar is not None or ablate == "no_struct"
+            done_c = confirm_bar is not None or ablate == "no_confirm"
+            if done_s and done_c:
+                if order == "struct_first" and struct_bar is not None \
+                        and confirm_bar is not None \
+                        and struct_bar > confirm_bar:
+                    dead = "expired_invalidated"; break
+                if order == "confirm_first" and struct_bar is not None \
+                        and confirm_bar is not None \
+                        and confirm_bar > struct_bar:
+                    dead = "expired_invalidated"; break
+                if ablate == "no_bias" or bias_arr[k] == d:
+                    entry_bar = k; break
+                # stages complete but bias unestablished: stay open
+                # while validity holds (conviction, not clock)
+        if entry_bar is None:
+            funnel[dead or "expired_invalidated"] += 1; continue
+        entry = float(c[entry_bar])
+        risk = abs(entry - tr.stop)
+        if risk < 0.2 * atr[entry_bar] or (tr.stop - entry) * d >= 0:
+            funnel["expired_invalidated"] += 1; continue
+        out.append(Trigger(tr.kind + "_vseq", entry_bar, d, entry,
+                           float(tr.stop),
+                           float(entry + d * 1.5 * risk)))
+        funnel["entered"] += 1
+        funnel["wait_bars"].append(entry_bar - t)
+    w = funnel.pop("wait_bars")
+    funnel["wait_median"] = float(np.median(w)) if w else None
+    funnel["wait_p90"] = float(np.percentile(w, 90)) if w else None
+    funnel["wait_max"] = int(max(w)) if w else None
+    return out, funnel
+
+
+# ---------------- conviction sequence (headline) ----------------
+# Owner correction 2 (2026-12-12 06:38 MST): validity is not a
+# fixed condition list either — "there could be different reasons
+# for things to stay valid, are you telling me you know every
+# single reason?"  Stage validity = CONTINUOUS RE-JUDGMENT of the
+# forming setup against full current context, conviction moving
+# with evidence; stages advance/die on conviction.  Named
+# conditions are WEIGHTED EVIDENCE INPUTS only, never an
+# exhaustive checklist: no single input (except price closing
+# beyond the invalidation stop, which is the setup's definition
+# of dead, and the move already paying 1.5R without us) kills or
+# advances alone.  Every advance/kill journals its evidence.
+# The validity-checklist version above is SUPERSEDED-2, the
+# bar-window version SUPERSEDED-1; both kept labelled.
+#
+# EVIDENCE WEIGHTS (pre-declared judgement weights, not fitted;
+# threshold variants 2/3/4 all reported, headline 3):
+#  opening conviction at trigger: HTF bias aligned +2.0 /
+#    unestablished 0 / against -2.0; arrival at key level
+#    (validity-arrival above) +1.0 else -0.5.
+#  per bar while stages form: M5 BOS in dir +2.0 (structure
+#    stage), opposite BOS -2.5; confirmation pattern +1.5
+#    (confirmation stage); displacement body>=0.5ATR in dir
+#    +1.0, opposing displacement >=0.75ATR -2.0; HTF bias
+#    flipping against -3.0 (once), establishing for +2.0 (once);
+#    zone respect (wick into trigger zone, close back out in
+#    dir) +1.0; buffer to stop <0.2ATR -1.0 (once per approach);
+#    progress >=1R toward target before entry -1.5 (chasing).
+#  ADVANCE: structure + confirmation both seen AND conviction
+#    >= threshold.  KILL: conviction <= -2.0, close beyond stop,
+#    or target consumed.  Otherwise the setup stays open and is
+#    re-judged next bar — however long that takes.
+
+def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
+                                 ablate: str = "",
+                                 threshold: float = 3.0):
+    c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    bias_arr = ctx.bias if ablate == "bias_all_align" else ctx.bias_htf
+    out: list[Trigger] = []
+    journal: list[dict] = []
+    funnel = {"trigger": 0, "killed_conviction": 0,
+              "killed_invalidated": 0, "killed_consumed": 0,
+              "entered": 0, "wait_bars": []}
+    for tr in triggers:
+        t, d = tr.index, tr.direction
+        funnel["trigger"] += 1
+        if ablate == "trigger_only":
+            out.append(tr); funnel["entered"] += 1; continue
+        ev: list[tuple[int, str, float]] = []
+        conv = 0.0
+        if ablate != "no_bias":
+            w = 2.0 if bias_arr[t] == d else \
+                -2.0 if bias_arr[t] == -d else 0.0
+            conv += w; ev.append((t, f"bias_open={int(bias_arr[t])}", w))
+        if ablate != "no_arrival":
+            w = 1.0 if _arrival_valid(m15, ctx, t, d, atr) else -0.5
+            conv += w; ev.append((t, "arrival", w))
+        struct_seen = ablate == "no_struct"
+        confirm_seen = ablate == "no_confirm"
+        bias_state = int(bias_arr[t])
+        buffer_warned = progress_warned = False
+        entry_bar = None
+        dead = None
+        risk0 = abs(tr.entry - tr.stop)
+        for k in range(t + 1, len(m15)):
+            if (c[k] - tr.stop) * d <= 0:
+                dead = "killed_invalidated"; break
+            if h[k] >= tr.target if d > 0 else lo[k] <= tr.target:
+                dead = "killed_consumed"; break
+            if ablate != "no_bias" and int(bias_arr[k]) != bias_state:
+                if bias_arr[k] == -d:
+                    conv -= 3.0; ev.append((k, "bias_flip_against", -3.0))
+                elif bias_arr[k] == d and bias_state != d:
+                    conv += 2.0; ev.append((k, "bias_established", 2.0))
+                bias_state = int(bias_arr[k])
+            for bd in ctx.bos_by_bar.get(k, []):
+                if bd == d and not struct_seen:
+                    struct_seen = True
+                    conv += 2.0; ev.append((k, "structure_bos", 2.0))
+                elif bd == -d:
+                    conv -= 2.5; ev.append((k, "opposite_bos", -2.5))
+            if not confirm_seen:
+                pat = _confirm_arrays(o, h, lo, c, k, d)
+                if pat:
+                    confirm_seen = True
+                    conv += 1.5; ev.append((k, f"confirm:{pat}", 1.5))
+            body = (c[k] - o[k]) * d
+            if atr[k] > 0 and body >= 0.5 * atr[k] and body > 0:
+                conv += 1.0; ev.append((k, "displacement_for", 1.0))
+            elif atr[k] > 0 and body <= -0.75 * atr[k] and body < 0:
+                conv -= 2.0; ev.append((k, "displacement_against", -2.0))
+            zlo, zhi = (tr.stop, tr.entry) if d > 0 else \
+                (tr.entry, tr.stop)
+            if lo[k] <= zhi and h[k] >= zlo and \
+                    (c[k] - tr.entry) * d > 0 and body > 0:
+                conv += 1.0; ev.append((k, "zone_respect", 1.0))
+            if not buffer_warned and \
+                    abs(c[k] - tr.stop) < 0.2 * atr[k]:
+                buffer_warned = True
+                conv -= 1.0; ev.append((k, "buffer_thin", -1.0))
+            if not progress_warned and risk0 > 0 and \
+                    (c[k] - tr.entry) * d >= 1.0 * risk0:
+                progress_warned = True
+                conv -= 1.5; ev.append((k, "chasing_1r_gone", -1.5))
+            if struct_seen and confirm_seen and conv >= threshold:
+                entry_bar = k; break
+            if conv <= -2.0:
+                dead = "killed_conviction"; break
+        journal.append({"kind": tr.kind, "trigger_bar": t, "dir": d,
+                        "outcome": "entered" if entry_bar else dead,
+                        "entry_bar": entry_bar,
+                        "conviction": round(conv, 2),
+                        "evidence": ev})
+        if entry_bar is None:
+            funnel[dead or "killed_conviction"] += 1; continue
+        entry = float(c[entry_bar])
+        risk = abs(entry - tr.stop)
+        if risk < 0.2 * atr[entry_bar] or (tr.stop - entry) * d >= 0:
+            funnel["killed_invalidated"] += 1; continue
+        out.append(Trigger(tr.kind + "_cseq", entry_bar, d, entry,
+                           float(tr.stop),
+                           float(entry + d * 1.5 * risk)))
+        funnel["entered"] += 1
+        funnel["wait_bars"].append(entry_bar - t)
+    w = funnel.pop("wait_bars")
+    funnel["wait_median"] = float(np.median(w)) if w else None
+    funnel["wait_p90"] = float(np.percentile(w, 90)) if w else None
+    funnel["wait_max"] = int(max(w)) if w else None
+    return out, funnel, journal
