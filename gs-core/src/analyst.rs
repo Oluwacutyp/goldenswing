@@ -40,6 +40,8 @@ pub struct ChartState {
     pub pivot_high: Option<(i64, f64)>,
     pub pivot_low: Option<(i64, f64)>,
     pub event: &'static str,
+    /// the break happened on THIS bar (previous close was not already beyond the swing)
+    pub fresh: bool,
     pub above: Vec<Level>,
     pub below: Vec<Level>,
     pub fvgs: Vec<Fvg>,
@@ -200,6 +202,13 @@ pub fn analyse(tf: Tf, all: &[Bar]) -> Option<ChartState> {
         _ => "NONE",
     };
 
+    let prev_close = if n >= 2 { bars[n - 2].close } else { close };
+    let fresh = match (event, pivot_high, pivot_low) {
+        (e, Some((_, hp)), _) if e.ends_with("_UP") => prev_close <= hp,
+        (e, _, Some((_, lp))) if e.ends_with("_DOWN") => prev_close >= lp,
+        _ => false,
+    };
+
     // liquidity: equal highs/lows (pools) and single swings, plus the last bar's extremes
     let tol = 0.25 * a;
     let hi_prices: Vec<f64> = ph.iter().rev().take(12).map(|p| p.1).collect();
@@ -258,6 +267,7 @@ pub fn analyse(tf: Tf, all: &[Bar]) -> Option<ChartState> {
         pivot_high,
         pivot_low,
         event,
+        fresh,
         above,
         below,
         fvgs,

@@ -1,4 +1,4 @@
-# gs_core v0.3 - nine analysts, forecaster, three live desks, dashboard (Rust) + MQL5 bridge
+# gs_core v0.5 - nine analysts, forecaster, three live desks, learning loop, conviction engine, dashboard (Rust) + MQL5 bridge
 
 Replaces the Python MT5 package (the source of the startup hangs) with a thin
 MQL5 EA that streams data over a local TCP socket to a Rust core.
@@ -12,26 +12,13 @@ MQL5 EA that streams data over a local TCP socket to a Rust core.
 * The candle ALGORITHM is verified: `reference/verify_on_real_ticks.py` (a
   line-for-line Python twin of `src/engine.rs`) matches an independent
   oracle on all 9 timeframes over 1.34M real ticks / 14,149 M1 bars.
-* The Rust core is verified on this machine: `cargo test --release`
-  42/42 (36 engine + 6 replay-parser tests), and `replay` on 331,385
-  real MT5 ticks ingests every tick in BOTH CSV formats
-  (`symbol,time,bid,...` and the box's `time,bid,...`) with bar counts
-  matching the oracle on all 9 timeframes. The v0.3 compile error
-  (E0004: six trader `Msg` variants uncovered in `Engine::apply`)
-  was fixed with an explicit ignore arm — no wildcard. The MQL5 EA
-  has NOT been compiled yet — compile it once in MetaEditor on the
-  box (step 4) and paste any error text.
-* `replay` also takes `--bars-out <path>`: writes every closed bar
-  as CSV (`tf,epoch,open,high,low,close,tick_vol,spread`) for parity
-  checks against the Python engine (see `tests/test_gs_core_parity.py`).
-  A file that yields 0 usable ticks prints a loud WARNING, never
-  silently.
-* The D1+H4 anchor claim reproduces here
-  (`reference/relations_research.py` on the OANDA H1 file): lower-TF
-  reversals against H4 bias lost -0.40 ATR/trade (train, n=175,
-  t=-2.0) and -0.45 ATR/trade (test, n=168, t=-2.2). No other
-  hypothesis showed a reliable edge — the entry rules are DESIGN,
-  NOT proven edge; the per-desk live R on the dashboard is the judge.
+* The Rust compiles and tests green: `cargo test` 60/60 (2026-12-12,
+  v0.5 integrated from the owner's box copy; one cast-parenthesis compile
+  error in conviction.rs and eight stale fresh-break test fixtures fixed
+  at integration). The MQL5 EA still needs one MetaEditor compile on the
+  box. Live path today remains the Python MT5 engine; gs-core + EA are
+  the reference/alternate route, current and building, not yet the
+  production executor.
 
 ## Run it (Windows, on the EC2 box)
 1. Install Rust: https://rustup.rs (accept the MSVC build tools prompt).
@@ -107,3 +94,58 @@ The forecaster is built so those signals can be added as features and the scorec
   If the minimum lot would risk > 2.5x the intended risk (tiny demo balance), the order is rejected, not forced.
 
 Run: `cargo run --release -- serve` (bridge :9009, dashboard :8080), attach the EA, Algo Trading ON.
+
+
+## v0.4 additions (step 4) - the system learns from every setup
+### What the history says about the intraday desk (reference/desk_backtest.py, 2y M15 gold, after 0.35pt cost)
+| variant | trades | mean R/trade | win | t-stat |
+|---|---|---|---|---|
+| every bar beyond the swing (old rule) | 241 | +0.09 | 49% | 1.2 |
+| FRESH break only + anchor (now used) | 193 | +0.10 | 50% | 1.1 |
+| fresh break, NO anchor (control) | 493 | -0.01 | 47% | -0.2 |
+| fresh + anchor, 1.5R target | 196 | +0.03 | 51% | 0.4 |
+| fresh + anchor, 3R target | 190 | +0.21 | 49% | 1.9 |
+Reading: the D1+H4 anchor is what adds value (+0.10R vs -0.01R without it). Expectancy is slightly positive but NOT
+statistically proven (|t| < 2); the 3R result is one of five variants I tried, so treat it as a hint. First half of the
+data is near zero, second half better. Approximations: no pool targets, no forecast cap, no anchor-flip exit.
+
+### New code
+* `learn.rs` - every setup a desk generates (traded, vetoed or skipped for risk) becomes a counterfactual trade resolved on
+  the following M1 bars under four target arms at once: design target, 1.5R, 2R, 3R (SL first on ties, BE at +1R,
+  spread cost, desk time stop). It adapts, only on significant evidence: target arm per desk (LCB must beat the current
+  arm by 0.05R, >=25 effective samples); risk multiplier 1+2*LCB clamped to [0.25, 1.25] (>=30 samples);
+  bucket veto per desk x session x regime when mean < -0.15R AND mean+SE < 0 (>=25 samples). Vetoed buckets keep being
+  measured so they can recover. Exponentially weighted (0.98/obs, last 300 outcomes). Outcomes are journaled
+  (`kind":"cf"`) and reloaded on start-up, so it keeps learning across restarts.
+* Forecast self-calibration: every 40 graded forecasts per horizon the live coverage of the 90% band is checked and the
+  forecast widths are widened/narrowed (step <= 15%, total 0.8x-1.5x).
+* `analyst.rs`: new `fresh` flag (the swing break happened on THIS bar). Intraday and scalp desks now need a fresh break,
+  so they no longer re-enter on every bar that is merely beyond the last swing.
+* Dashboard: Learning panel (chosen target arm, risk multiplier, arm statistics, weakest bucket).
+
+
+## v0.5 additions (step 5) - conviction: is the reason for the trade still valid?
+Merged from the repo copy: the user's side fixed a v0.3 compile error (E0004, six trader `Msg` variants uncovered in
+`Engine::apply`) and added `replay --bars-out` + a two-format tick parser; 42/42 tests passed there. This tree includes both.
+
+### What 2 years of M15 gold say (reference/conviction_research.py; intraday desk, fresh break + anchor, cost 0.35pt)
+| question | result |
+|---|---|
+| fixed 12h time stop vs holding while the thesis is valid | +0.10R vs +0.10R (only 20 of 193 trades ever hit the time stop) |
+| thesis + "no progress" exit (>= 4h and < 0.3R) | +0.13R, t 1.4: a small hint, not proof |
+| stopped-out trades that still reach the ORIGINAL 2R target before a real break | 17% (a fresh trade needs 33% to break even) |
+| naive re-entry when the stop level is reclaimed, anchor + H1 intact | n=58, -0.10R, win 38% (negative in both halves) |
+| does a hand-built conviction score rank those re-entries? | NO: terciles -0.10 / +0.18 / -0.39R, correlation -0.06 |
+Conclusion: a fixed clock is not what matters, and a confident-looking conviction formula would be fake. So:
+
+* `conviction.rs` - a THESIS per trade. Open trade: closes when the D1+H4 anchor is gone or H1 turns against it
+  (two trigger-bar checks in a row), or when it makes no progress (< 0.3R) after this desk's own learned pace.
+  The fixed time stop is gone (3x max-hold safety cap only). Real stop-out (reason sl and R <= -0.5; a break-even
+  exit does not count): the thesis goes DORMANT. It dies on evidence: closes 0.5 ATR beyond the stop zone,
+  anchor gone, or the move left without us (> 1R above the original entry). It can re-enter ONCE, when price
+  closes back through the stop level with H1 not against it; the new stop sits behind the sweep extreme.
+* Re-entries start at PROBATION size (0.25x risk). Every eligible reclaim is also measured as a counterfactual in
+  buckets (desk x wick/late x momentum with/against). A bucket's size grows only after >= 25 measured setups and
+  a positive lower confidence bound, and is vetoed when significantly negative.
+* `learn.rs`: learned pace (2x the median time its winners take to reach +1R; bounded 0.5x-4x of 16 trigger bars)
+  and `bucket_mult`.

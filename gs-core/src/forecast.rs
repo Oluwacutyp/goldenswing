@@ -304,6 +304,10 @@ pub struct Score {
     pub big_hits: u64,
     pub sum_p_big: f64,
     pub brier_big: f64,
+    /// since the last width recalibration
+    pub recent_n: u64,
+    pub recent_up90: u64,
+    pub recent_dn90: u64,
 }
 
 /// Live accountability: every forecast is stored, then graded against what
@@ -387,6 +391,13 @@ impl Scorecard {
                 if net <= p.net_q[i] {
                     s.cov_net[i] += 1;
                 }
+            }
+            s.recent_n += 1;
+            if up <= p.up_q[4] {
+                s.recent_up90 += 1;
+            }
+            if dn <= p.dn_q[4] {
+                s.recent_dn90 += 1;
             }
             let hit = if up.max(dn) >= p.big_atr * p.atr { 1.0 } else { 0.0 };
             s.big_hits += hit as u64;

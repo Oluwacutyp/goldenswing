@@ -229,10 +229,20 @@ function render(b){
     h+='<table class="small">';
     for(const d of t.desks){
       const p=d.position;
-      h+='<tr><td><b>'+d.desk+'</b> '+(p?('<span class="'+(p.dir>0?'up':'dn')+'">'+(p.dir>0?'LONG':'SHORT')+'</span> @'+f2(p.entry)+' P/L '+f2(p.profit)):'<span class="mut">flat</span>')+'</td><td>'+d.n+' trades, '+(d.n?Math.round(100*d.wins/d.n)+'%':'-')+', '+(d.sum_r>=0?'+':'')+f2(d.sum_r)+'R</td></tr>';
+      h+='<tr><td><b>'+d.desk+'</b>'+(d.thesis&&d.thesis!=='-'?' <span class="mut">['+d.thesis+']</span>':'')+' '+(p?('<span class="'+(p.dir>0?'up':'dn')+'">'+(p.dir>0?'LONG':'SHORT')+'</span> @'+f2(p.entry)+' P/L '+f2(p.profit)):'<span class="mut">flat</span>')+'</td><td>'+d.n+' trades, '+(d.n?Math.round(100*d.wins/d.n)+'%':'-')+', '+(d.sum_r>=0?'+':'')+f2(d.sum_r)+'R</td></tr>';
       if(d.note) h+='<tr><td colspan="2" class="mut" style="font-size:11px">'+d.note+'</td></tr>';
     }
     h+='</table></div>';
+    if(t.learn){
+      h+='<div class="panel"><h3>Learning <span class="mut">'+t.learn.open_hypos+' setups being measured</span></h3><table class="small">';
+      for(const d of t.learn.desks){
+        const a=d.arms.find(x=>x.arm===d.arm)||{n:0,mean:0,lcb:0};
+        h+='<tr><td><b>'+d.desk+'</b> target <b>'+d.arm+'</b>, risk x'+d.risk_mult+'</td><td>'+a.n+' setups, '+(a.mean>=0?'+':'')+f2(a.mean)+'R (LCB '+f2(a.lcb)+')</td></tr>';
+        const w=d.worst.filter(x=>x.mean<0)[0];
+        if(w) h+='<tr><td colspan="2" class="mut" style="font-size:11px">weakest: '+w.bucket+' '+f2(w.mean)+'R over '+w.n+'</td></tr>';
+      }
+      h+='</table><div class="small mut">Every setup is measured under 4 target arms, traded or not. Target, risk size and vetoes adapt only on significant evidence.</div></div>';
+    }
   }
   for(const f of b.forecast){
     const px=f.price;

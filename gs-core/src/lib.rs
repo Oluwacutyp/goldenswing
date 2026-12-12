@@ -7,11 +7,13 @@
 pub mod analyst;
 pub mod bar;
 pub mod brain;
+pub mod conviction;
 pub mod desks;
 pub mod engine;
 pub mod forecast;
 pub mod http;
 pub mod indicators;
+pub mod learn;
 pub mod net;
 pub mod proto;
 pub mod relations;

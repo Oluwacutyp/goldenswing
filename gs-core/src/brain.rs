@@ -12,6 +12,8 @@ pub struct Brain {
     pub states: Vec<Option<ChartState>>,
     pub forecasts: Vec<Forecast>,
     pub score: Scorecard,
+    /// width multipliers per horizon, adapted from the live coverage of the 90% band
+    pub fc_scale: [f64; 3],
     last_fc_time: i64,
 }
 
@@ -57,6 +59,7 @@ impl Brain {
             states: vec![None; 9],
             forecasts: Vec::new(),
             score: Scorecard::default(),
+            fc_scale: [1.0; 3],
             last_fc_time: i64::MIN,
         }
     }
@@ -144,6 +147,18 @@ impl Brain {
         }
         let t = bars.len() - 1;
         self.score.settle(&bars);
+        // self-calibration: if the live 90% band covers less/more than 90%, widen/narrow it (bounded)
+        for slot in 0..3 {
+            let s = &mut self.score.scores[slot];
+            if s.recent_n >= 40 {
+                let cov = (s.recent_up90 + s.recent_dn90) as f64 / (2.0 * s.recent_n as f64);
+                let step = (1.0 + (0.9 - cov)).clamp(0.9, 1.15);
+                self.fc_scale[slot] = (self.fc_scale[slot] * step).clamp(0.8, 1.5);
+                s.recent_n = 0;
+                s.recent_up90 = 0;
+                s.recent_dn90 = 0;
+            }
+        }
         let table = build_features(&bars, engine.server_offset_sec);
         let price = bars[t].close;
         let atr = table.atr[t];
@@ -153,9 +168,18 @@ impl Brain {
         let (up, dn) = self.target_levels(price, atr);
         let fresh = bars[t].time != self.last_fc_time;
         let mut out: Vec<Forecast> = Vec::new();
-        for &hz in HORIZONS.iter() {
+        for (slot, &hz) in HORIZONS.iter().enumerate() {
             let y = outcomes(&bars, &table.atr, hz);
-            if let Some(f) = forecast(&bars, &table, &y, t, hz, DEFAULT_K, BIG_ATR, &up, &dn) {
+            if let Some(mut f) = forecast(&bars, &table, &y, t, hz, DEFAULT_K, BIG_ATR, &up, &dn) {
+                let sc = self.fc_scale[slot];
+                if (sc - 1.0).abs() > 1e-9 {
+                    let med = f.net_q[2];
+                    for i in 0..5 {
+                        f.up_q[i] *= sc;
+                        f.dn_q[i] *= sc;
+                        f.net_q[i] = med + (f.net_q[i] - med) * sc;
+                    }
+                }
                 if fresh {
                     self.score.register(&f);
                 }
@@ -240,18 +264,20 @@ impl Brain {
         let cards: Vec<String> = HORIZONS
             .iter()
             .zip(self.score.scores.iter())
-            .map(|(hz, s)| {
+            .zip(self.fc_scale.iter())
+            .map(|((hz, s), sc)| {
                 let n = s.n.max(1) as f64;
                 let frac = |c: &[u64; 5]| -> Vec<f64> { c.iter().map(|&x| x as f64 / n).collect() };
                 format!(
-                    "{{\"hz\":{},\"n\":{},\"cov_up\":{},\"cov_dn\":{},\"cov_net\":{},\"big_rate\":{},\"avg_p_big\":{}}}",
+                    "{{\"hz\":{},\"n\":{},\"cov_up\":{},\"cov_dn\":{},\"cov_net\":{},\"big_rate\":{},\"avg_p_big\":{},\"scale\":{}}}",
                     hz,
                     s.n,
                     arr(&frac(&s.cov_up)),
                     arr(&frac(&s.cov_dn)),
                     arr(&frac(&s.cov_net)),
                     jn(s.big_hits as f64 / n),
-                    jn(s.sum_p_big / n)
+                    jn(s.sum_p_big / n),
+                    jn(*sc)
                 )
             })
             .collect();

@@ -65,6 +65,7 @@ pub fn state(
         pivot_high: Some((START, close + 2.0 * atr)),
         pivot_low: Some((START, close - 2.0 * atr)),
         event,
+        fresh: event != "NONE",
         above: vec![crate::analyst::Level { price: close + 8.0 * atr, count: 2, kind: "eq_high" }],
         below: vec![crate::analyst::Level { price: close - 8.0 * atr, count: 2, kind: "eq_low" }],
         fvgs: Vec::new(),

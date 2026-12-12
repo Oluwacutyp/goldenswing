@@ -67,6 +67,16 @@ pub struct Plan {
     pub rr: f64,
     pub trigger_time: i64,
     pub why: String,
+    /// nearest liquidity pool target (<= 6R away), if any
+    pub pool_tp: Option<f64>,
+    /// volatility regime of the trigger timeframe (for learning buckets)
+    pub regime: &'static str,
+}
+
+impl Plan {
+    pub fn risk(&self) -> f64 {
+        (self.entry - self.sl).abs()
+    }
 }
 
 fn st(states: &[Option<ChartState>], tf: Tf) -> Option<&ChartState> {
@@ -92,6 +102,7 @@ fn build_plan(
     min_rr: f64,
     fallback_rr: f64,
     fcs: &[Forecast],
+    regime: &'static str,
     trigger_time: i64,
     why: String,
 ) -> Option<Plan> {
@@ -102,10 +113,12 @@ fn build_plan(
     }
     let mut tp = price + df * fallback_rr * risk;
     let mut tag = "rr";
+    let mut pool_tp: Option<f64> = None;
     if let Some((lv, _tf, kind)) = nearest_target(states, d, price, min_rr * risk, tgt_tfs) {
         if (lv - price).abs() <= 6.0 * risk {
             tp = lv;
             tag = kind;
+            pool_tp = Some(lv);
         }
     }
     // keep the target inside what the forecaster says is reachable (75th pct of max excursion)
@@ -129,6 +142,8 @@ fn build_plan(
         rr,
         trigger_time,
         why: format!("{} | stop {:.2} target {:.2} ({}) RR {:.1}", why, sl, tp, tag, rr),
+        pool_tp,
+        regime,
     })
 }
 
@@ -158,14 +173,14 @@ pub fn evaluate(
             }
             let sl = stop_for(states, d, Tf::H4, price, 1.0, 3.0)?;
             build_plan(
-                desk, d, price, sl, states, &[Tf::D1, Tf::H4], 1.5, 2.5, fcs, h2.time,
+                desk, d, price, sl, states, &[Tf::D1, Tf::H4], 1.5, 2.5, fcs, h2.regime, h2.time,
                 format!("D1+H4 anchor {:+}, H2 bias {:+.2}, not extended", d, h2.bias),
             )
         }
         DeskId::Intraday => {
             let h1 = st(states, Tf::H1)?;
             let m15 = st(states, Tf::M15)?;
-            if h1.bias * df < 0.1 || !breaks_in_dir(m15.event, d) || m15.momentum * df <= 0.0 {
+            if h1.bias * df < 0.1 || !breaks_in_dir(m15.event, d) || !m15.fresh || m15.momentum * df <= 0.0 {
                 return None;
             }
             let loc_ok = if d > 0 { h1.range_pos < 0.85 } else { h1.range_pos > 0.15 };
@@ -174,7 +189,7 @@ pub fn evaluate(
             }
             let sl = stop_for(states, d, Tf::M15, price, 1.2, 3.5)?;
             build_plan(
-                desk, d, price, sl, states, &[Tf::H1, Tf::H4], 1.5, 2.0, fcs, m15.time,
+                desk, d, price, sl, states, &[Tf::H1, Tf::H4], 1.5, 2.0, fcs, m15.regime, m15.time,
                 format!("anchor {:+}, H1 bias {:+.2}, M15 {}", d, h1.bias, m15.event),
             )
         }
@@ -186,6 +201,7 @@ pub fn evaluate(
             let m5 = st(states, Tf::M5)?;
             let m1 = st(states, Tf::M1)?;
             if !breaks_in_dir(m5.event, d)
+                || !m5.fresh
                 || m5.bias * df < 0.1
                 || m1.bias * df <= 0.0
                 || h1.bias * df < 0.05
@@ -195,7 +211,7 @@ pub fn evaluate(
             }
             let sl = stop_for(states, d, Tf::M5, price, 1.0, 2.5)?;
             build_plan(
-                desk, d, price, sl, states, &[Tf::M15, Tf::H1], 1.4, 1.6, fcs, m5.time,
+                desk, d, price, sl, states, &[Tf::M15, Tf::H1], 1.4, 1.6, fcs, m5.regime, m5.time,
                 format!("anchor {:+}, H1 {:+.2}, M5 {}, M1 {:+.2}", d, h1.bias, m5.event, m1.bias),
             )
         }
@@ -215,7 +231,7 @@ mod tests {
     #[test]
     fn intraday_trades_with_anchor_on_m15_break() {
         let mut s = states_all(0.5, 4000.0);
-        set(&mut s, Tf::M15, |c| c.event = "BOS_UP");
+        set(&mut s, Tf::M15, |c| { c.event = "BOS_UP"; c.fresh = true; });
         let rel = relate(&s);
         let p = evaluate(DeskId::Intraday, &s, &rel, &[], 4000.0, 10, 0.2).expect("plan");
         assert_eq!(p.dir, 1);
@@ -223,12 +239,12 @@ mod tests {
         assert!(p.rr >= 1.5);
         // against the anchor: M15 breaks DOWN while anchor is up -> no trade
         let mut s2 = states_all(0.5, 4000.0);
-        set(&mut s2, Tf::M15, |c| c.event = "BOS_DOWN");
+        set(&mut s2, Tf::M15, |c| { c.event = "BOS_DOWN"; c.fresh = true; });
         assert!(evaluate(DeskId::Intraday, &s2, &relate(&s2), &[], 4000.0, 10, 0.2).is_none());
         // no anchor (D1 and H4 disagree) -> no trade at all
         let mut s3 = states_all(0.5, 4000.0);
         set(&mut s3, Tf::H4, |c| c.bias = -0.5);
-        set(&mut s3, Tf::M15, |c| c.event = "BOS_UP");
+        set(&mut s3, Tf::M15, |c| { c.event = "BOS_UP"; c.fresh = true; });
         assert!(evaluate(DeskId::Intraday, &s3, &relate(&s3), &[], 4000.0, 10, 0.2).is_none());
         // wide spread blocks it
         assert!(evaluate(DeskId::Intraday, &s, &rel, &[], 4000.0, 10, 5.0).is_none());
@@ -237,7 +253,7 @@ mod tests {
     #[test]
     fn short_side_mirrors_and_scalp_respects_session() {
         let mut s = states_all(-0.5, 4000.0);
-        set(&mut s, Tf::M5, |c| c.event = "BOS_DOWN");
+        set(&mut s, Tf::M5, |c| { c.event = "BOS_DOWN"; c.fresh = true; });
         let rel = relate(&s);
         let p = evaluate(DeskId::Scalp, &s, &rel, &[], 4000.0, 9, 0.1).expect("scalp plan");
         assert_eq!(p.dir, -1);
