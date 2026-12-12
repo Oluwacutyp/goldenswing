@@ -12,11 +12,13 @@ Two rules the whole map rests on:
    census families (chart patterns, premium/discount, breaker /
    mitigation blocks, relative strength, engulfing, named
    candle taxonomy) are recorded by `_census_for_record` on
-   live evaluations only.  Two families carry one judgment read
-   each by measurement (execution/census_reads.py — the levels
-   n=100 + inversion n=250 populations: premium/discount and
-   the named-candle taxonomy); the rest are recorded evidence
-   only, and their markers say so with the measured reason.
+   live evaluations only.  No family currently carries a
+   judgment read: premium/discount and the named-candle
+   taxonomy earned one in 6688404 but failed confirmation on
+   the full inversion population in the 2026-12-12 re-measure
+   (execution/census_reads.py); every family is recorded
+   evidence only, and their markers say so with the measured
+   reason.
    A census family appearing on an assessment is groundwork,
    not integration, until the measurement earns it a read.
    Legacy SMC is partially integrated in exactly the sense
@@ -45,18 +47,17 @@ state the open question instead of resolving it by guess.
 from __future__ import annotations
 
 #: Census families that carry a judgment read by measurement
-#: (execution/census_reads.py — levels n=100 + inversion n=250):
-#: premium/discount (one read, direction = allowed_direction)
-#: and the named-candle taxonomy (one read, direction = the most
-#: recent non-zero-direction named pattern in the 10-bar window).
-CENSUS_DECISION = (
-    "premium_discount",
-    "named_candlestick_taxonomy",
-)
+#: (execution/census_reads.py).  Empty since the 2026-12-12
+#: re-measure: premium/discount and the named-candle taxonomy
+#: failed confirmation on the full inversion population
+#: (levels +0.35R/+0.44R n=99, inversions -0.06R/-0.05R n=752).
+CENSUS_DECISION: tuple = ()
 
 #: Census families: recorded evidence only, on every playbook.
 CENSUS_EVIDENCE_ONLY = (
     "chart_patterns",
+    "premium_discount",
+    "named_candlestick_taxonomy",
     "breaker_blocks",
     "mitigation_blocks",
     "relative_strength",
@@ -73,12 +74,6 @@ SHARED_DECISION_INPUTS = (
     "journey/zone context (zone behind the setup, magnet, "
     "journey geometry)",
     "structural D1 bias — weighed as evidence, NEVER a veto",
-    ("census premium/discount — one judgment read (direction = "
-     "allowed direction; measured levels +0.32R, inversions "
-     "+0.11R)"),
-    ("census named-candle taxonomy — one judgment read (most "
-     "recent non-zero-direction pattern; measured levels +0.39R, "
-     "inversions +0.37R)"),
     "order-path invariants OUTSIDE any model: friction gate, "
     "margin, RiskPool, max drawdown / positions / losses",
 )

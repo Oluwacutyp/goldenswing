@@ -25,11 +25,12 @@ the funnel evaluation record as ``evidence["census"]``:
   patterns (hammer / doji family / engulfing-by-name / …).
 
 This is RECORDED EVIDENCE, surfaced truthfully in assessments.
-Two families carry a judgment read by measurement
-(execution/census_reads.py: premium/discount and the named-candle
-taxonomy — one read each, direction as measured); the rest carry
-no decision weight, and their markers say so with the measured
-reason.  Promotion of any further detector to the decision path
+No family currently carries a judgment read: premium/discount
+and the named-candle taxonomy earned one in 6688404 but failed
+confirmation on the full inversion population in the
+2026-12-12 re-measure (execution/census_reads.py); every family
+carries no decision weight, and their markers say so with the
+measured reason.  Promotion of any further detector to the decision path
 is the owner's measurement gate, not this consumer's business.
 Every section degrades to an explicit ``unavailable`` with its
 reason — never zeros, never invented values.
@@ -240,10 +241,9 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
         "frame": tf,
         "bar_ts": str(frame.index[-1]),
         "basis": "detector reads on the frame as held at emit "
-                 "time; premium/discount + named-candle taxonomy "
-                 "carry one judgment read each "
-                 "(execution/census_reads.py, measured); the rest "
-                 "is recorded evidence only",
+                 "time; recorded evidence only — no census "
+                 "family carries decision weight "
+                 "(execution/census_reads.py, measured)",
         "chart_patterns": chart_patterns_snapshot(frame, cfg),
         "premium_discount": premium_discount_snapshot(frame),
         "breaker_blocks": breakers,

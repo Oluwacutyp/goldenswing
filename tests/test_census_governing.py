@@ -1,27 +1,25 @@
-"""Census votes in the GOVERNING verdict, not only the tap.
+"""Census in the GOVERNING verdict: recorded, never voting.
 
-The census-weight ship (6688404) wired premium/discount + the
-named-candle taxonomy into the judgment reads, but the snapshot
-was attached only inside ``_emit_eval`` — after the seam had
-already computed the governing verdict from census-less
-evidence.  Census therefore voted only in passive tap verdicts;
-the verdict an order actually rode on never saw it (round-3
-reader-journal find).  Pinned here, through the real seam
-(``_judgment_authority`` -> ``_judgment_evaluate``) with seam
+The census snapshot is attached inside the governing seam
+(``_judgment_authority`` -> ``_judgment_evaluate``), so the
+verdict an order rides on reads the same census as the tap.
+Since the 2026-12-12 re-measure demoted premium/discount and
+the named-candle taxonomy (failed confirmation on the full
+inversion population — execution/census_reads.py), NO census
+family votes.  Pinned here, through the real seam with seam
 evidence carrying NO census, exactly as every live route hands
 it over:
 
-- the Dec-11 21:15 card census nets -2 against the LONG and
-  the governing verdict abstains, census reads on the record;
-- census flips a governing verdict (fights-direction abstain
-  -> take) and its absence leaves the abstain;
-- for a reversal candidate census against is evidence on the
-  record, never a vote, through the governing path;
-- census for the candidate with no reaction read still cannot
-  create a governing take;
-- the journaled governing record names the census in the
-  verdict (``census_record.in_verdict``) and carries the exact
-  snapshot the verdict read.
+- the Dec-11 21:15 card census casts no read in the governing
+  verdict; the block rides recorded-only, voted == [];
+- census FOR the candidate cannot flip a governing
+  fights-direction abstain into a take;
+- reversal and non-reversal candidates get the same governing
+  verdict with census present (no census vote either way);
+- census with no reaction read still cannot create a take;
+- the journaled governing record names the census honestly
+  (``census_record.in_verdict`` False — nothing voted) and
+  carries the exact snapshot the verdict read.
 """
 import copy
 from datetime import datetime, timezone
@@ -86,13 +84,14 @@ _FIGHTS = [3900.0] * 17 + [3905.0, 3899.0, 3898.0]
 _UP = [3900.0] * 17 + [3901.0, 3903.0, 3905.0]
 
 
-def test_2115_census_nets_minus_two_in_governing_verdict(
+def test_2115_census_casts_no_read_in_governing_verdict(
         monkeypatch, tmp_path):
     """The 21:15 card through the governing path: premium
-    shorts-only + gravestone_doji = two SHORT census reads
-    against the LONG, net census -2, governing abstain, and
-    the seam refuses the order attempt.  Strict mode runs
-    both rungs: the Go rung must agree byte-for-byte."""
+    shorts-only + gravestone_doji cast NO read since the
+    demotion; the governing abstain is the reaction reads'
+    alone (1-2 fights-direction), and the seam refuses.
+    Strict mode runs both rungs: the Go rung must agree
+    byte-for-byte."""
     from goldenswing.execution.judgment_go import go_available
     if go_available():
         monkeypatch.setenv("GS_JUDGMENT_STRICT", "1")
@@ -104,17 +103,17 @@ def test_2115_census_nets_minus_two_in_governing_verdict(
     assert "judgment core abstained" in refusal
     census_reads = [r for r in _reads(bundle)
                     if r[0].startswith("census_")]
-    assert census_reads == [("census_premium_discount", -1),
-                            ("census_taxonomy", -1)]
-    assert sum(d for _n, d in census_reads) == -2
-    assert "premium (EQ 3718.5) — shorts only" in judgment["reason"]
-    assert "gravestone_doji 3 bar(s) ago" in judgment["reason"]
+    assert census_reads == []
+    assert "census_premium_discount" not in judgment["reason"]
+    assert "census_taxonomy" not in judgment["reason"]
     block = judgment["structure"]["census"]
     assert block["status"] == "recorded"
-    assert block["voted"] == ["premium_discount", "taxonomy"]
-    # The journaled governing record: census named in the
-    # verdict, and the evaluation evidence carries the exact
-    # snapshot the governing verdict read.
+    assert block["voted"] == []
+    assert "failed confirmation" in \
+        block["recorded_only"]["premium_discount"]
+    # The journaled governing record: census named honestly
+    # (in_verdict False — nothing voted), and the evaluation
+    # evidence carries the exact snapshot the verdict read.
     runner._emit_eval(
         playbook="fvg_midline", evaluation_clock="h1_trigger",
         intended_tf="H1", actual_input_tf="H1",
@@ -127,16 +126,16 @@ def test_2115_census_nets_minus_two_in_governing_verdict(
     judged = [r for r in records if r.get("type") == "judgment"]
     assert judged[-1]["verdict_kind"] == "governing"
     assert judged[-1]["census_record"] == {
-        "snapshot_status": "recorded", "in_verdict": True}
+        "snapshot_status": "recorded", "in_verdict": False}
     evals = [r for r in records if r.get("type") == "evaluation"]
     assert evals[-1]["evidence"]["census"] == _census_2115()
 
 
-def test_census_flips_governing_verdict(tmp_path):
+def test_census_cannot_flip_governing_verdict(tmp_path):
     """Same candidate, same bars: no census -> governing
     abstain (1-2, fights the measured direction); census FOR
-    the candidate (+2) -> governing take (3-2), no refusal.
-    Census is the difference, through the seam."""
+    the candidate -> still abstain since the demotion.
+    Census is recorded evidence, never the difference."""
     _r, plain, plain_refusal = _governing(
         tmp_path / "plain", frame=_frame(_FIGHTS), census=None)
     assert plain["judgment"]["decision"] == "abstain"
@@ -149,21 +148,19 @@ def test_census_flips_governing_verdict(tmp_path):
     _r, flipped, refusal = _governing(
         tmp_path / "flipped", frame=_frame(_FIGHTS),
         census=census_for)
-    assert flipped["judgment"]["decision"] == "take"
-    assert flipped["judgment"]["direction"] == 1
-    assert refusal is None
+    assert flipped["judgment"]["decision"] == "abstain"
+    assert refusal is not None
     assert [r for r in _reads(flipped)
-            if r[0].startswith("census_")] == [
-        ("census_premium_discount", 1), ("census_taxonomy", 1)]
+            if r[0].startswith("census_")] == []
 
 
 def test_census_against_is_evidence_not_vote_for_reversal(
         tmp_path):
     """Reversal LONG (sweep_reversal): reaction 3 LONG vs
-    htf_bias SHORT + the 21:15 census -2.  A non-reversal
-    candidate ties 3-3 and abstains; the reversal takes —
-    context reads against it (census included) stay on the
-    record as evidence, never votes."""
+    htf_bias SHORT + the 21:15 census against.  Census casts
+    no read for either candidate since the demotion, so both
+    take on the reaction reads; the census block rides the
+    record recorded-only."""
     evidence = _evidence(
         observed={"entry": 3900.0, "stop": 3890.0,
                   "stop_dist": 10.0, "bias_d1": -1,
@@ -175,20 +172,19 @@ def test_census_against_is_evidence_not_vote_for_reversal(
         tmp_path / "plain", frame=_frame(_UP),
         census=_census_2115(), evidence=copy.deepcopy(evidence),
         playbook="fvg_midline")
-    assert plain["judgment"]["decision"] == "abstain"
-    assert plain_refusal is not None
+    assert plain["judgment"]["decision"] == "take"
+    assert plain_refusal is None
     _r, reversal, refusal = _governing(
         tmp_path / "reversal", frame=_frame(_UP),
         census=_census_2115(), evidence=copy.deepcopy(evidence),
         playbook="sweep_reversal")
     assert reversal["judgment"]["decision"] == "take"
     assert refusal is None
-    # Evidence, not silence: both census reads ride the
-    # governing record and its reason.
+    # Evidence, not silence: the census block rides the
+    # governing record recorded-only, casting no read.
     assert [r for r in _reads(reversal)
-            if r[0].startswith("census_")] == [
-        ("census_premium_discount", -1), ("census_taxonomy", -1)]
-    assert "census_premium_discount" in reversal["judgment"]["reason"]
+            if r[0].startswith("census_")] == []
+    assert reversal["judgment"]["structure"]["census"]["voted"] == []
 
 
 def test_census_cannot_create_governing_take_without_reaction(
@@ -206,5 +202,4 @@ def test_census_cannot_create_governing_take_without_reaction(
     assert refusal is not None
     assert "no reaction" in bundle["judgment"]["reason"]
     assert [r for r in _reads(bundle)
-            if r[0].startswith("census_")] == [
-        ("census_premium_discount", 1), ("census_taxonomy", 1)]
+            if r[0].startswith("census_")] == []

@@ -697,18 +697,15 @@ def measure_decision_structure(*, candidate: dict,
         reads.append(("confluence", int(conf_dir),
                       str(confluence.get("note") or
                           "confluence votes")))
-    # Census evidence (owner order, P1): the wired census snapshot
-    # netted by measurement (execution/census_reads.py) — two
-    # families earned a read (premium/discount, named-candle
-    # taxonomy); the rest ride the contribution as recorded-only.
-    # The reads join `reads` like the reader's aggregates do;
-    # the verdict mechanics are unchanged: census is evidence,
-    # never a veto, never an override — it cannot substitute for
-    # the reaction gate and cannot rescue a floor-refused
-    # candidate.  Census reads are CONTEXT reads (see
-    # _CONTEXT_READ_NAMES): for a reversal candidate, a census
-    # read against the candidate stays on the record as evidence
-    # but does not vote.
+    # Census evidence: the wired census snapshot netted by
+    # measurement (execution/census_reads.py).  No family
+    # currently earns a read (premium/discount + named-candle
+    # taxonomy demoted 2026-12-12 — failed confirmation on the
+    # full inversion population), so the contribution block
+    # rides the structure as recorded-only with the measured
+    # reasons and `reads` is unchanged.  If a family re-earns
+    # a read on fresh data, its reads join `reads` here like
+    # the reader's aggregates do — evidence, never a veto.
     census_reads, census_block = _census_reads(
         evidence.get("census"), direction)
     reads.extend(census_reads)

@@ -5213,11 +5213,12 @@ class MT5Runner:
                         # The snapshot is attached in
                         # _judgment_evaluate, so governing and
                         # tap verdicts both read it; in_verdict
-                        # is False only when no census could be
-                        # measured into the verdict (not_recorded
-                        # / absent) — this field names that
-                        # instead of letting the record imply a
-                        # vote that never happened.
+                        # is True only when a census family
+                        # actually voted (none does since the
+                        # 2026-12-12 demotion) — this field
+                        # names that instead of letting the
+                        # record imply a vote that never
+                        # happened.
                         "census_record": {
                             "snapshot_status": (
                                 (evidence or {}).get("census")
@@ -5225,10 +5226,10 @@ class MT5Runner:
                                 if isinstance(
                                     (evidence or {}).get("census"),
                                     dict) else None,
-                            "in_verdict": (
+                            "in_verdict": bool(
                                 ((_judgment.get("structure")
                                   or {}).get("census") or {})
-                                .get("status") == "recorded"),
+                                .get("voted")),
                         },
                         "judgment": _judgment}
                     # PASS 0 — the shadow verdict consumed the
@@ -5485,15 +5486,16 @@ class MT5Runner:
             _reversal = False
         candidate = dict(candidate or {})
         candidate["reversal"] = _reversal
-        # Census in the GOVERNING verdict (census-weight ship
-        # 6688404 + round-3 reader-journal find): the measured
-        # census families (premium/discount, named-candle
-        # taxonomy — one read each, context reads for the
-        # reversal rule) vote in judgment.measure_decision_
-        # structure, but the snapshot used to be attached only
-        # inside _emit_eval, after the seam had computed the
-        # governing verdict from census-less evidence — census
-        # voted only in passive tap verdicts.  Attach it HERE,
+        # Census in the GOVERNING verdict: the snapshot is
+        # attached HERE, the one entry point the seam and the
+        # tap share (it used to be attached only inside
+        # _emit_eval, after the seam had computed the governing
+        # verdict from census-less evidence).  No census family
+        # currently votes (premium/discount + named-candle
+        # taxonomy demoted 2026-12-12 — census_reads.py), but
+        # the governing structure still carries the recorded-
+        # only block, and a family that re-earns a read votes
+        # here, not only in passive tap verdicts.  Attach it,
         # the one entry point the seam and the tap share, when
         # the caller's evidence does not already carry it (the
         # tap's evidence does: _emit_eval attached it).  The
@@ -7295,9 +7297,10 @@ class MT5Runner:
         NOTHING (their evaluated bar is historical — a
         last-bar read stamped on them would misdescribe the
         evidence), and records with no frame in scope say so.
-        Never raises.  The two measured families vote in the
-        judgment (execution/census_reads.py); the rest ride
-        the snapshot recorded-only."""
+        Never raises.  No census family currently votes in the
+        judgment (execution/census_reads.py — premium/discount
+        + named-candle taxonomy demoted 2026-12-12); the
+        snapshot rides the record recorded-only."""
         try:
             from ..live.census_evidence import (
                 census_snapshot, census_unavailable)

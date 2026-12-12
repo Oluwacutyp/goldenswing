@@ -1,39 +1,39 @@
 """Census evidence -> judgment reads, by measurement.
 
 The wired census (live/census_evidence.py) records seven families
-on every evaluation, but until now none of them voted — the record
-said "no decision weight" on every line.  The measurement
-(~/workspace/gs-census-weight-verify/, prove/measure_census.py +
-measure_inversion_corrected.py) decides which families earn a
-read, on two real populations:
+on every evaluation.  Which of them vote is decided by
+measurement, not by how loud the family looks on the card.
 
-- Levels (selector): 100 bullish M15 QM setups, headline cell
-  (first-touch, stop head - 0.25x ATR, neckline target, hold 16),
-  net of the corrected $0.24/trade spread, fresh export through
-  Dec-11 20:45 UTC.  R std 1.4.
-- Inversions (confirmation): 777 floor-passing, limit-entered
-  inversion setups from the same export, corrected limit-entry
-  simulation (a trade only exists if price comes back to the
-  entry inside the hold; phantom entries excluded).
+History: premium/discount and the named-candle taxonomy earned
+one read each in the census-weight measurement (6688404) —
+levels (selector) shifts +0.318R / +0.390R, inversion
+confirmation-sample shifts +0.114R / +0.372R.  The 2026-12-12
+re-measure (~/workspace/gs-census-pdtax-verify/) reproduced the
+drift the census-breaker lane flagged and attributed it: the
+ATR unification (9a224e1, mean-TR -> Wilder) moved the
+populations (levels 100 -> 99, inversions kept 777 -> 752) and
+the every-3rd confirmation subsample churned (only 66 of 250
+setups common between eras), swinging the sample shifts to
+pd +0.019R / tax -0.185R.  Fact definitions did not drift
+(zero fact differences on common setups; reverting the ATR
+input in the harness reproduces the original record exactly).
 
-Pre-declared rule (LANE_RECORD.md section 1): a fact earns weight
-only if |E[R | present] - E[R | absent]| >= 0.10R with n_present
->= 20 and n_absent >= 20, the shift in the fact's own direction,
-and no sign reversal on the confirmation sample.  Correlated facts
-(co-occurrence > 0.7 both ways) collapse to the larger |shift|.
+The decisive check: the confirmation population measured WHOLE
+(all floor-passing, limit-entered inversions, not the
+cost-driven 250 subsample) reverses for BOTH families in BOTH
+eras — current pd -0.057R (SE 0.096, n=752), tax -0.045R
+(SE 0.100); legacy pd -0.090R, tax -0.012R (n=777).  The
+original confirmation was subsample-phase luck (legacy tax
+phases: +0.372 / -0.354 / -0.051R).  Under the pre-declared
+rule (earn on levels, no sign reversal on confirmation) neither
+family earns a read on the right measurement, so both are
+recorded-only again, with the measured reason on the record.
+The selector evidence is not nothing (current levels pd
++0.353R SE 0.278, tax +0.441R SE 0.282, n=99) — a future
+re-measure on fresh data can re-earn either family; until then
+no census family votes.
 
-What earned weight (two families — each is ONE binary read, the
-two sides of the family being the same variable, not two votes):
-- premium/discount: levels shift +0.318R (n 46/54), inversions
-  +0.114R (n 130/120).  One read, direction = allowed_direction.
-- named-candle taxonomy: levels shift +0.390R (n 39/61),
-  inversions +0.372R (n 84/166).  One read, direction = the most
-  recent non-zero-direction named pattern in the 10-bar window.
-
-What did not (stays recorded-only, with the reason):
-- chart patterns: active patterns FOR the trade HURT on levels
-  (shift -0.34R, n=32, wrong direction); broken-against earned
-  on levels (-0.17R) but REVERSED on confirmation (+0.25R).
+What did not earn weight stays recorded-only, with the reason:
 - breaker blocks: the original measurement merged breaker into
   mitigation (co-occurrence 0.74 / 0.79) and the merged read
   failed confirmation — but it ran on an inverted breaker
@@ -57,37 +57,35 @@ What did not (stays recorded-only, with the reason):
   REVERSES on inversions (+0.11R, n 182/68); mitigation-for
   moves the wrong way on levels (-0.23R).  Failed confirmation,
   recorded-only.
-- engulfing: too rare (for n=3) and the against read moved the
-  wrong way (+0.24R).
-- premium/discount OTE: n=1 — unmeasurable.
-- relative strength: not measurable — no DXY peer in replay.
-
-The reads join the judgment's `reads` like the reader's
-aggregates do: evidence, never a veto, never an override.  The
-verdict mechanics are unchanged — a census read can supply the
-second read or tip a tie, but it cannot substitute for the
-reaction gate and cannot rescue a floor-refused candidate.
-Census reads are CONTEXT reads (see _CONTEXT_READ_NAMES in
-judgment.py): for a reversal candidate, a census read against
-the candidate stays on the record as evidence but does not vote.
-
-Pure: same snapshot in, same reads out.  The Go rung ports this
-function byte-for-byte (goldenswing/execution/judgment_go/).
+Pure: same snapshot in, same (empty) reads out.  The Go rung
+ports this function byte-for-byte
+(goldenswing/execution/judgment_go/).
 """
 from __future__ import annotations
 
-CENSUS_READ_PREMIUM_DISCOUNT = "census_premium_discount"
-CENSUS_READ_TAXONOMY = "census_taxonomy"
-#: The census read names — context reads for the reversal rule.
-CENSUS_READ_NAMES = (CENSUS_READ_PREMIUM_DISCOUNT, CENSUS_READ_TAXONOMY)
+#: Census read names that vote in the judgment.  Empty since the
+#: 2026-12-12 re-measure: no family currently earns a read.  The
+#: constant stays as the single source of truth for both rungs
+#: (judgment.py's context-read set reads it).
+CENSUS_READ_NAMES: tuple = ()
 
 #: Families that earned no weight, with the measured reason.
-#: The keys are the census snapshot's section names; the reasons
-#: are the one-line verdicts of the measurement, not guesses.
+#: The keys are the census family names (evidence_map.py); the
+#: reasons are the one-line verdicts of the measurement, not
+#: guesses.  Key order is load-bearing: the Go rung reproduces
+#: this dict's order byte-for-byte.
 RECORDED_ONLY_REASONS = {
     "chart_patterns": (
         "no weight earned — active patterns do not move expectancy "
         "(levels: active-for shift -0.34R, wrong direction)"),
+    "premium_discount": (
+        "no weight earned — failed confirmation on the full "
+        "inversion population (levels +0.35R n=99, inversions "
+        "-0.06R n=752, reversed; re-measured 2026-12-12)"),
+    "named_candlestick_taxonomy": (
+        "no weight earned — failed confirmation on the full "
+        "inversion population (levels +0.44R n=99, inversions "
+        "-0.05R n=752, reversed; re-measured 2026-12-12)"),
     "breaker_blocks": (
         "no weight earned — re-measured 2026-12-12 with the "
         "corrected definition (polarity was inverted): levels "
@@ -105,40 +103,15 @@ RECORDED_ONLY_REASONS = {
 }
 
 
-def _tax_direction(census: dict) -> tuple[int | None, str | None, int | None]:
-    """The most recent non-zero-direction named pattern in the
-    10-bar taxonomy window: (direction, name, bars_ago), or
-    (None, None, None) when no named pattern has a direction."""
-    candles = census.get("candles") or {}
-    tax = candles.get("taxonomy") or []
-    best = None
-    for p in tax:
-        if not isinstance(p, dict):
-            continue
-        d = p.get("direction")
-        if d not in (1, -1):
-            continue
-        ago = p.get("bars_ago")
-        if not isinstance(ago, int):
-            continue
-        if best is None or ago < best[2]:
-            best = (int(d), str(p.get("name") or "pattern"), int(ago))
-    if best is None:
-        return None, None, None
-    return best
-
-
 def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
     """Net one census snapshot into judgment reads.
 
-    Returns (reads, contribution): reads is a list of
-    (name, direction, note) in the order they join the verdict's
-    reads (premium/discount first, taxonomy second); contribution
-    is the JSON-safe block that rides the structure, naming which
-    families voted and which stayed recorded-only and why.
-    ``direction`` is the candidate's direction (only used to
-    label the reads' relation to the candidate in the note — the
-    reads vote their own direction, never the candidate's).
+    Returns (reads, contribution).  No census family currently
+    earns a read (see the module docstring), so reads is always
+    empty and the contribution block names every family
+    recorded-only with its measured reason.  ``direction`` is
+    accepted for signature stability with the judgment call
+    site.
     """
     if not isinstance(census, dict) or not census:
         return [], {
@@ -153,30 +126,8 @@ def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
             "voted": [],
             "recorded_only": dict(RECORDED_ONLY_REASONS),
         }
-    reads = []
-    voted = []
-    # Premium/discount: one read, direction = allowed_direction
-    # (discount = longs only, premium = shorts only).  The two
-    # sides are one binary variable — never two votes.
-    pd_read = census.get("premium_discount") or {}
-    allowed = pd_read.get("allowed_direction")
-    if allowed in (1, -1):
-        zone = str(pd_read.get("zone") or "?")
-        eq = pd_read.get("eq")
-        eq_txt = f"{float(eq):.1f}" if isinstance(eq, (int, float)) else "?"
-        side = "longs" if allowed == 1 else "shorts"
-        reads.append((CENSUS_READ_PREMIUM_DISCOUNT, int(allowed),
-                      f"{zone} (EQ {eq_txt}) — {side} only"))
-        voted.append("premium_discount")
-    # Named-candle taxonomy: one read, direction = the most
-    # recent non-zero-direction named pattern in the window.
-    tax_d, tax_name, tax_ago = _tax_direction(census)
-    if tax_d is not None:
-        reads.append((CENSUS_READ_TAXONOMY, int(tax_d),
-                      f"{tax_name} {tax_ago} bar(s) ago"))
-        voted.append("taxonomy")
-    return reads, {
+    return [], {
         "status": "recorded",
-        "voted": voted,
+        "voted": [],
         "recorded_only": dict(RECORDED_ONLY_REASONS),
     }

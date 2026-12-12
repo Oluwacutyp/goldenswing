@@ -291,10 +291,10 @@ def _context_section(title: str, block, absent_label: str) -> list[str]:
 
 def _census_table(record: dict) -> list[str]:
     """The wired census evidence (live/census_evidence.py) as a
-    table: family | reading.  Premium/discount and named candles
-    carry one judgment read each (measured —
-    execution/census_reads.py); the other families are recorded
-    evidence only, and their rows say so.  A family with no read
+    table: family | reading.  No family currently carries a
+    judgment read (premium/discount + named candles demoted
+    2026-12-12 — execution/census_reads.py); every row is
+    recorded evidence only, and says so.  A family with no read
     gets one explicit unavailable row, never a silent gap."""
     from .clarity import mono_table
     ev = record.get("evidence") or {}
@@ -337,7 +337,7 @@ def _census_table(record: dict) -> list[str]:
                       f"{detail} · OTE "
                       f"{_fmt_price(pd_read.get('ote_low'))}–"
                       f"{_fmt_price(pd_read.get('ote_high'))} "
-                      "· one judgment read")])
+                      "· recorded only")])
     else:
         rows.append(["premium/discount",
                      ("unavailable — "
@@ -381,13 +381,12 @@ def _census_table(record: dict) -> list[str]:
             f"{p.get('name')} ({p.get('bars_ago')} bar(s) ago)"
             for p in tax)
         rows.append(["named candles",
-                     (f"{bits} · most recent non-zero pattern: "
-                      "one judgment read")])
+                     f"{bits} · recorded only"])
     else:
         rows.append(["named candles", "none in the last 10 bars"])
-    head = [("Wired census evidence (premium/discount + named "
-             "candles: one judgment read each; the rest recorded "
-             f"only; frame {census.get('frame')}, bar "
+    head = [("Wired census evidence (recorded only — no census "
+             "family carries decision weight; "
+             f"frame {census.get('frame')}, bar "
              f"{census.get('bar_ts')}):")]
     return head + mono_table(["family", "reading"], rows)
 

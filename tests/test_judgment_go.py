@@ -256,12 +256,10 @@ def test_reversal_and_htf_match():
 
 
 def test_census_reads_match():
-    """Census evidence -> judgment (owner order, P1): the Dec-11
-    21:15 card's census nets to two SHORT reads against a LONG
-    candidate on BOTH rungs — same decisions, same reasons, same
-    journal bytes (including the census block on the structure).
-    A reversal LONG with the same census takes: the census reads
-    against it stay on the record as evidence but do not vote."""
+    """Census evidence -> judgment: since the 2026-12-12
+    demotion the Dec-11 21:15 card's census casts NO read on
+    EITHER rung — same decisions, same reasons, same journal
+    bytes (including the recorded-only census block)."""
     import test_census_reads as cr
 
     up = core._frame([3900.0] * 17 + [3901.0, 3903.0, 3905.0])
@@ -272,13 +270,12 @@ def test_census_reads_match():
     assert py["decision"] == "take"
     assert [r["name"] for r in py["structure"]["reads"]] == [
         "displacement", "acceptance", "follow_through",
-        "htf_bias", "census_premium_discount", "census_taxonomy"]
-    assert py["structure"]["census"]["voted"] == [
-        "premium_discount", "taxonomy"]
-    assert "census_premium_discount" in py["reason"]
+        "htf_bias"]
+    assert py["structure"]["census"]["voted"] == []
+    assert "census_premium_discount" not in py["reason"]
     _assert_same(py, go)
-    # Reversal LONG, same census: the two SHORT census reads do
-    # not vote — take on the reaction + HTF reads alone.
+    # Reversal LONG, same census: take on the reaction + HTF
+    # reads alone, census recorded-only on both rungs.
     cand = core._candidate(reversal=True)
     py, go = _judge_both(candidate=cand, frames={"H1": up},
                          entry_tf="H1", evidence=ev)

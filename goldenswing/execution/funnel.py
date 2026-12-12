@@ -324,24 +324,26 @@ def verdict_blocks(*, analytical: str,
 #: post-wiring fact for a record that carries no census
 #: snapshot of its own; when a snapshot IS on the record,
 #: :func:`_census_markers` replaces these with the per-record
-#: recorded reads.  Two families carry a judgment read by
-#: measurement (premium/discount, named-candle taxonomy —
-#: execution/census_reads.py); the rest are recorded evidence
-#: only, and their markers say so with the measured reason.
+#: recorded reads.  No family currently carries a judgment
+#: read (premium/discount + named-candle taxonomy demoted
+#: 2026-12-12, failed confirmation on the full inversion
+#: population — execution/census_reads.py); every family is
+#: recorded evidence only, and their markers say so with the
+#: measured reason.
 ASSESSMENT_CAPABILITY_MARKERS = {
     "named_candlestick_taxonomy":
         "integrated — live/candle_taxonomy.py named patterns "
         "are recorded as candle evidence on live-path "
-        "evaluation records; the most recent non-zero-direction "
-        "pattern carries one judgment read (measured: levels "
-        "shift +0.39R, inversions +0.37R); no census snapshot "
+        "evaluation records (no decision weight — failed "
+        "confirmation on the full inversion population: levels "
+        "+0.44R, inversions -0.05R); no census snapshot "
         "on this record",
     "premium_discount":
         "integrated — live/patterns.py premium_discount() is "
-        "consumed on the live path and carries one judgment "
-        "read (direction = allowed direction; measured: levels "
-        "shift +0.32R, inversions +0.11R); no census snapshot "
-        "on this record",
+        "consumed on the live path as recorded evidence (no "
+        "decision weight — failed confirmation on the full "
+        "inversion population: levels +0.35R, inversions "
+        "-0.06R); no census snapshot on this record",
     "legacy_smc_block":
         "partially_integrated — live/patterns.py breaker/"
         "mitigation helpers are consumed on the live path as "
@@ -394,16 +396,15 @@ def _census_markers(census: dict) -> dict:
         for p in tax) or "none in the last 10 bars"
     out["named_candlestick_taxonomy"] = (
         "recorded — named candlestick patterns on this record: "
-        f"{names}; the most recent non-zero-direction pattern "
-        "carries one judgment read — see the verdict's census "
-        "block")
+        f"{names}; recorded only, no decision weight (failed "
+        "confirmation on the full inversion population)")
     pd_read = census.get("premium_discount") or {}
     if pd_read.get("status") == "recorded":
         out["premium_discount"] = (
             "recorded — premium/discount on this record: "
             f"{pd_read.get('zone')} (EQ {pd_read.get('eq')}); "
-            "carries one judgment read (direction = allowed "
-            "direction) — see the verdict's census block")
+            "recorded only, no decision weight (failed "
+            "confirmation on the full inversion population)")
     else:
         out["premium_discount"] = (
             "recorded as unavailable — "

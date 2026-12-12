@@ -75,19 +75,12 @@ STATES = {
 }
 
 #: Census families that earned a judgment read, with the
-#: measured shift (execution/census_reads.py docstring — levels
-#: n=100 + inversions confirmation, $0.24 spread). Keys must
-#: equal CENSUS_DECISION; a test pins that.
-CENSUS_VOTE_LINES = {
-    "premium_discount": (
-        "votes — one read, direction = the allowed direction "
-        "(discount: longs only, premium: shorts only); "
-        "measured shift +0.32R on levels, +0.11R on inversions"),
-    "named_candlestick_taxonomy": (
-        "votes — one read, direction = the most recent named "
-        "candle pattern; measured shift +0.39R on levels, "
-        "+0.37R on inversions"),
-}
+#: measured shift (execution/census_reads.py docstring). Keys
+#: must equal CENSUS_DECISION; a test pins that.  Empty since
+#: the 2026-12-12 re-measure demoted premium/discount and the
+#: named-candle taxonomy to recorded-only (failed confirmation
+#: on the full inversion population).
+CENSUS_VOTE_LINES: dict = {}
 
 _FAMILY_WORDS = {
     "premium_discount": "Premium / discount",

@@ -573,28 +573,24 @@ func chartBars(bars []Bar) []chartBar {
 // of goldenswing/execution/census_reads.py.  Same inputs, same
 // reads, same contribution block, same reason strings: the Python
 // rung is the reference and this rung must reproduce its verdicts
-// exactly.  See census_reads.py for the measurement (levels n=100
-// + inversion confirmation n=250) and the pre-declared rule.
+// exactly.  See census_reads.py for the measurement.
 //
-// Two families earned a read (one read each — the two sides of a
-// family are one binary variable, never two votes):
-// premium/discount (direction = allowed_direction) and the
-// named-candle taxonomy (direction = the most recent
-// non-zero-direction named pattern in the 10-bar window).
-
-const (
-	censusReadPremiumDiscount = "census_premium_discount"
-	censusReadTaxonomy        = "census_taxonomy"
-)
+// No family currently earns a read: premium/discount and the
+// named-candle taxonomy earned one in 6688404 but failed
+// confirmation on the full inversion population in the
+// 2026-12-12 re-measure (levels +0.35R/+0.44R n=99, inversions
+// -0.06R/-0.05R n=752, reversed).  Every family is
+// recorded-only with its measured reason.
 
 // censusRecordedOnly is the recorded-only block: the families that
 // earned no weight, with the measured reason.  Key order matches
-// the Python RECORDED_ONLY_REASONS dict (chart_patterns,
-// breaker_blocks, mitigation_blocks, relative_strength, engulfing)
-// — the strict-mode JSON comparison is order-sensitive.
+// the Python RECORDED_ONLY_REASONS dict — the strict-mode JSON
+// comparison is order-sensitive.
 func censusRecordedOnly() oj {
 	return oj{
 		{"chart_patterns", "no weight earned — active patterns do not move expectancy (levels: active-for shift -0.34R, wrong direction)"},
+		{"premium_discount", "no weight earned — failed confirmation on the full inversion population (levels +0.35R n=99, inversions -0.06R n=752, reversed; re-measured 2026-12-12)"},
+		{"named_candlestick_taxonomy", "no weight earned — failed confirmation on the full inversion population (levels +0.44R n=99, inversions -0.05R n=752, reversed; re-measured 2026-12-12)"},
 		{"breaker_blocks", "no weight earned — re-measured 2026-12-12 with the corrected definition (polarity was inverted): levels for -0.03R (wrong direction), against -0.04R (below the 0.10R bar); inversions against -0.21R"},
 		{"mitigation_blocks", "no weight earned — failed confirmation (levels against -0.35R, inversions +0.11R, reversed; re-measured 2026-12-12)"},
 		{"relative_strength", "not measurable — no DXY peer in the replay population"},
@@ -603,9 +599,9 @@ func censusRecordedOnly() oj {
 }
 
 // censusReads nets one census snapshot into judgment reads.
-// Returns the reads (premium/discount first, taxonomy second) and
-// the contribution block.  census is nil when the evidence carried
-// no census at all.
+// No family currently earns a read, so reads is always empty
+// and the contribution block names every family recorded-only.
+// census is nil when the evidence carried no census at all.
 func censusReads(census map[string]any) ([]read, oj) {
 	recordedOnly := censusRecordedOnly()
 	if census == nil || len(census) == 0 {
@@ -627,65 +623,9 @@ func censusReads(census map[string]any) ([]read, oj) {
 			{"recorded_only", recordedOnly},
 		}
 	}
-	var reads []read
-	voted := []any{}
-	if pd := getMap(census, "premium_discount"); pd != nil {
-		if allowed, err := pyInt(get(pd, "allowed_direction")); err == nil && (allowed == 1 || allowed == -1) {
-			zone, _ := get(pd, "zone").(string)
-			if zone == "" {
-				zone = "?"
-			}
-			eqTxt := "?"
-			if eq, ok := fnum(get(pd, "eq")); ok {
-				eqTxt = fmt.Sprintf("%.1f", eq)
-			}
-			side := "shorts"
-			if allowed == 1 {
-				side = "longs"
-			}
-			reads = append(reads, read{censusReadPremiumDiscount, allowed,
-				fmt.Sprintf("%s (EQ %s) — %s only", zone, eqTxt, side)})
-			voted = append(voted, "premium_discount")
-		}
-	}
-	if candles := getMap(census, "candles"); candles != nil {
-		if tax, ok := get(candles, "taxonomy").([]any); ok {
-			bestDir := 0
-			bestName := ""
-			bestAgo := 0
-			found := false
-			for _, raw := range tax {
-				pm, _ := raw.(map[string]any)
-				if pm == nil {
-					continue
-				}
-				d, err := pyInt(get(pm, "direction"))
-				if err != nil || (d != 1 && d != -1) {
-					continue
-				}
-				ago, err := pyInt(get(pm, "bars_ago"))
-				if err != nil {
-					continue
-				}
-				if !found || ago < bestAgo {
-					found = true
-					bestDir, bestAgo = d, ago
-					bestName, _ = get(pm, "name").(string)
-					if bestName == "" {
-						bestName = "pattern"
-					}
-				}
-			}
-			if found {
-				reads = append(reads, read{censusReadTaxonomy, bestDir,
-					fmt.Sprintf("%s %d bar(s) ago", bestName, bestAgo)})
-				voted = append(voted, "taxonomy")
-			}
-		}
-	}
-	return reads, oj{
+	return nil, oj{
 		{"status", "recorded"},
-		{"voted", voted},
+		{"voted", []any{}},
 		{"recorded_only", recordedOnly},
 	}
 }
@@ -941,12 +881,11 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 		note := strOr(get(conf, "note"), "confluence votes")
 		reads = append(reads, read{"confluence", cd, note})
 	}
-	// Census evidence (owner order, P1): the wired census
-	// snapshot netted by measurement (censusReads above — the
-	// port of execution/census_reads.py).  The reads join
-	// `reads` like the reader's aggregates do; the verdict
-	// mechanics are unchanged: census is evidence, never a
-	// veto, never an override.
+	// Census evidence: the wired census snapshot netted by
+	// measurement (censusReads above — the port of
+	// execution/census_reads.py).  No family currently earns
+	// a read, so the contribution block rides the structure
+	// as recorded-only and `reads` is unchanged.
 	censusReads, censusBlock := censusReads(getMap(evidence, "census"))
 	reads = append(reads, censusReads...)
 	st.census = ojBytes(censusBlock)
@@ -1640,8 +1579,7 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	// of ALL measured reads (the count floor and the
 	// confidence share read the whole evidence base).
 	isContext := func(name string) bool {
-		return name == "tf_agreement" || name == "htf_bias" ||
-			name == censusReadPremiumDiscount || name == censusReadTaxonomy
+		return name == "tf_agreement" || name == "htf_bias"
 	}
 	var votingReads []read
 	for _, r := range st.reads {

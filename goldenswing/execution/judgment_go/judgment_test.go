@@ -268,24 +268,15 @@ func census2115() map[string]any {
 	}
 }
 
-func TestCensusReads2115NetsTwoShort(t *testing.T) {
+func TestCensusReads2115RecordedOnly(t *testing.T) {
+	// 2026-12-12 re-measure: premium/discount + taxonomy failed
+	// confirmation on the full inversion population, so the
+	// 21:15 census casts NO read; every family is recorded-only
+	// with its measured reason.
 	reads, block := censusReads(census2115())
-	if len(reads) != 2 {
-		t.Fatalf("2115 census: %d reads, want 2: %+v", len(reads), reads)
+	if len(reads) != 0 {
+		t.Fatalf("2115 census: %d reads, want 0: %+v", len(reads), reads)
 	}
-	if reads[0].name != censusReadPremiumDiscount || reads[0].direction != -1 {
-		t.Errorf("read[0] = %+v, want census_premium_discount -1", reads[0])
-	}
-	if reads[0].note != "premium (EQ 3718.5) — shorts only" {
-		t.Errorf("read[0] note = %q, want the premium note", reads[0].note)
-	}
-	if reads[1].name != censusReadTaxonomy || reads[1].direction != -1 {
-		t.Errorf("read[1] = %+v, want census_taxonomy -1", reads[1])
-	}
-	if reads[1].note != "gravestone_doji 3 bar(s) ago" {
-		t.Errorf("read[1] note = %q, want the gravestone note", reads[1].note)
-	}
-	// The contribution block: recorded, both families voted.
 	bs := ojBytes(block)
 	var decoded map[string]any
 	if err := json.Unmarshal(bs, &decoded); err != nil {
@@ -295,11 +286,11 @@ func TestCensusReads2115NetsTwoShort(t *testing.T) {
 		t.Errorf("block status = %v, want recorded", decoded["status"])
 	}
 	voted, _ := decoded["voted"].([]any)
-	if len(voted) != 2 || voted[0] != "premium_discount" || voted[1] != "taxonomy" {
-		t.Errorf("block voted = %v, want [premium_discount taxonomy]", voted)
+	if len(voted) != 0 {
+		t.Errorf("block voted = %v, want []", voted)
 	}
 	ro, _ := decoded["recorded_only"].(map[string]any)
-	for _, fam := range []string{"chart_patterns", "breaker_blocks", "mitigation_blocks", "relative_strength", "engulfing"} {
+	for _, fam := range []string{"chart_patterns", "premium_discount", "named_candlestick_taxonomy", "breaker_blocks", "mitigation_blocks", "relative_strength", "engulfing"} {
 		if _, ok := ro[fam]; !ok {
 			t.Errorf("block recorded_only lacks %s", fam)
 		}
@@ -324,11 +315,8 @@ func TestCensusReadsAbsentAndComplements(t *testing.T) {
 		"candles": map[string]any{"taxonomy": []any{}},
 	}
 	reads, _ = censusReads(discount)
-	if len(reads) != 1 || reads[0].direction != 1 {
-		t.Errorf("discount census: %+v, want one LONG read", reads)
-	}
-	if reads[0].note != "discount (EQ 4137.0) — longs only" {
-		t.Errorf("discount note = %q", reads[0].note)
+	if len(reads) != 0 {
+		t.Errorf("discount census: %+v, want no reads (recorded-only)", reads)
 	}
 }
 

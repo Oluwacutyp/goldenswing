@@ -19,10 +19,8 @@ Pins:
   rendered assessment shows the census section;
 - warmup evaluations record an explicit not_recorded census;
 - on THIS drive decisions are identical with the census
-  consumer disabled (no-consumer regression for this drive;
-  census generally votes in the judgment — the two measured
-  families, governing verdict included, see
-  test_census_governing.py).
+  consumer disabled (no census family votes since the
+  2026-12-12 demotion — see test_census_governing.py).
 """
 from __future__ import annotations
 
@@ -362,8 +360,7 @@ def test_live_record_carries_census_and_render_shows_it(tmp_path):
     assert "Wired census evidence" in text
     assert "double_top" in text
     assert "hammer" in text
-    # Render shape since 6688404 (census earns decision
-    # weight): a verdict-first table — "named candles" row
+    # Render shape: a verdict-first table — "named candles" row
     # carrying the patterns, coverage line naming the family
     # recorded.  The old "named_candlestick_taxonomy:
     # recorded" literal no longer renders.
@@ -421,8 +418,8 @@ def test_census_wiring_changes_no_decision(tmp_path):
     assert projection(on) == projection(off)
     # Order count: 0 on BOTH drives.  The fixture long now
     # abstains at judgment (structure reads SHORT into the
-    # hammer; judgment active authority, and census decision
-    # weight since 6688404) — identically with the census
+    # hammer; judgment active authority) — identically with
+    # the census
     # consumer on or off, which is the invariance this pin
     # exists for.  The old == 1 dated from before judgment
     # governed this route.
