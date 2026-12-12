@@ -10,7 +10,9 @@ confluence gate -> order selection -> tick management -> exits.
 
 METHOD (what is real engine code, what is simulation)
 -----------------------------------------------------
-REAL engine code: MT5Runner, all 12 playbooks, hierarchy/live_setup,
+REAL engine code: MT5Runner, every registered playbook (the
+registry in execution/playbook_registry.py — derived, never
+hand-counted here), hierarchy/live_setup,
 confluence gate, RiskGuards, cost gate, margin + shield, entry gates,
 MacroTrend sizing, tick manager (partials / profit-lock / Chandelier /
 panic / time exit), pending lifecycle + score decay, DXY context,
@@ -92,11 +94,10 @@ Paper only.  No live trading, no network (news fetcher raises) — except
   (default: whole window).  Warmup bars before the window are still
   served, so indicators are not cold-started.  Telegram /backtest
   defaults to 30 days, capped at 90.
---only-playbook NAME: run with only that executing playbook enabled
-  (one of sweep_reversal, fvg_midline, trendline_retest, fvg_limit,
-  inversion, killzone_open, judas_swing).  Shadow playbooks
-  (turtle_soup, v_reversal, retracement_trap, order_block, qm_m5,
-  qm_d1) never order, so running one alone is refused.
+--only-playbook NAME: run with only that registered playbook
+  enabled (any name in the registry; there is no shadow tier —
+  every registered playbook executes).  An unregistered name is
+  refused.
 """
 from __future__ import annotations
 
@@ -127,6 +128,7 @@ from goldenswing.execution.executor import (  # noqa: E402
     AccountState, OrderResult, PendingOrder, Position)
 from goldenswing.execution.mt5_runner import (  # noqa: E402
     MT5Runner, MT5RunnerConfig)
+from goldenswing.execution.mt5_config import EXECUTE_PLAYBOOK_NAMES
 from goldenswing.execution.risk import gold_spec  # noqa: E402
 from goldenswing.live.macrotrend import compute_macrotrend  # noqa: E402
 from goldenswing.live.news import NewsCalendar  # noqa: E402
@@ -835,12 +837,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
         start = max(start, end_open - pd.Timedelta(days=args.days))
     only_playbook = args.only_playbook
     if only_playbook is not None:
-        _executing = ("sweep_reversal", "fvg_midline", "trendline_retest",
-                      "fvg_limit", "inversion", "killzone_open",
-                      "judas_swing")
+        _executing = EXECUTE_PLAYBOOK_NAMES
         if only_playbook not in _executing:
             print(f"--only-playbook must be one of {', '.join(_executing)}; "
-                  f"got {only_playbook!r} (shadow playbooks never order)",
+                  f"got {only_playbook!r} (not a registered playbook)",
                   file=sys.stderr)
             return 2
     print(f"window: {start} -> {end_open} "

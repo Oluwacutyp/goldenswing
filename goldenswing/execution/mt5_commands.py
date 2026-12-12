@@ -502,7 +502,8 @@ def _mt5_playbooks(ctx: CommandContext, args: list[str]) -> CommandResult:
         enabled = (ctrl.get_live_config().get("playbooks") or {})
         counts = (ctrl.blocked_stats().get("signal_counts") or {})
     lines = [fmt_section("🎯", "MT5 PLAYBOOKS"),
-             "all 31 playbooks are live and executing — there is "
+             f"all {len(EXECUTE_PLAYBOOK_NAMES)} playbooks are live "
+             "and executing — there is "
              "no shadow tier (owner order 2026-12-10)", ""]
     for name in EXECUTE_PLAYBOOK_NAMES:
         on = enabled.get(name, True)
@@ -2026,7 +2027,8 @@ def _mt5_export_all(ctx: CommandContext, args: list[str]) -> CommandResult:
             text=f"export failed: {type(exc).__name__}: {exc}")
     total_bars = sum(manifest["bars"].values())
     caption = (f"📦 MT5 export {manifest['from']}..{manifest['to']}: "
-               f"{total_bars} bars across 9 timeframes + "
+               f"{total_bars} bars across {len(EXPORT_ALL_TFS)} "
+               "timeframes + "
                f"{manifest['ticks']} ticks ({tick_days}d), ZIP "
                f"{manifest['zip_bytes'] / 1e6:.1f}MB — real MT5 bars, "
                f"closed only, no resampling")

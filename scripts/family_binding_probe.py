@@ -1,4 +1,5 @@
-"""Binding probe (origination §7, rework 2026-11-27: all 33).
+"""Binding probe (origination §7; coverage derived from the
+registry — stale-numbers audit 2026-12-12).
 
 Replays recent real H1/M15/M5 closes through the PRODUCTION
 scans + the real trigger-binding path and counts, per playbook:
@@ -31,15 +32,19 @@ stop-vs-target touch in one bar is assumed stop-first) and
 the wall-clock cooldowns/caps (entry-gate cooldown, scalp
 holding cap) run on wall time, not replay time.
 
-Coverage (rework 2026-11-27): ALL 33 playbooks.  The 29 on
-the trigger path (roster 12 + range 4 + vol 2 + trend 2 +
-auction 3 + reversion 2 + session 4) go through the fire /
-binding loop below.  The two natives run their own routes on
-their own clocks: qm_m5 on M5 closes (real M5 CSV), qm_d1 on
-D1 closes (real D1 frame resampled from H1) — their orders
-are counted from the executor, not the fire loop.  The last
-two cannot be replayed from these bars and are reported as
-such, not faked: hot_scalp needs M1 closes (no M1 CSV on
+Coverage: EVERY registered playbook, derived from
+playbook_registry (never hand-counted — a hand count is how
+this probe silently missed the desk natives and the
+registered earners).  The trigger-path specs (H1 roster +
+range + vol + trend + auction + reversion + session
+families) go through the fire / binding loop below.  The
+native specs run their own routes on their own clocks
+through the runner's own _run_* entry points (qm_m5 on M5
+closes, qm_d1 on D1 closes, the M15 desk natives and
+earners on M15 closes, double_top on H1 closes) — their
+orders are counted from the executor, not the fire loop.
+The two connected paths cannot be replayed from these bars
+and are reported as such, not faked: hot_scalp needs M1 closes (no M1 CSV on
 disk — its live path is proven by tests/test_hot_scalp_*.py
 and tests/test_completion02_connections.py) and
 arrival_zone is the resting-limit path (its live path is
@@ -77,6 +82,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.execution.playbook_registry import (
     AUCTION_SPECS,
+    NATIVE_SPECS,
     REVERSION_SPECS,
     ROSTER_SPECS,
     SESSION_SPECS,
@@ -87,11 +93,12 @@ from goldenswing.execution.playbook_registry import (
 from goldenswing.execution.risk import gold_spec
 from goldenswing.live.hierarchy import TimeframeStack
 
-# The 29 trigger-path playbooks: every spec whose trigger is a
+# The trigger-path playbooks: every spec whose trigger is a
 # same-direction fire on its own clock, routed through the
-# shared signal path.  ROSTER_SPECS is 16 (12 H1 roster + the 4
-# range specs, which ride the H1 roster's scan cadence) — the
-# range specs are NOT added twice.
+# shared signal path.  ROSTER_SPECS is the H1 roster + the
+# range specs (which ride the H1 roster's scan cadence) — the
+# range specs are NOT added twice.  Counts are derived from
+# the registry partitions, never written here.
 TRIGGER_PATH = ([s.name for s in ROSTER_SPECS]
                 + [s.name for s in VOL_SPECS]
                 + [s.name for s in TREND_SPECS]
@@ -103,8 +110,9 @@ ROUTE_OF = {s.name: s.route for s in (
     list(ROSTER_SPECS) + list(VOL_SPECS)
     + list(TREND_SPECS) + list(AUCTION_SPECS)
     + list(REVERSION_SPECS) + list(SESSION_SPECS))}
-# Natives on their own routes (own clocks, own _run_ methods).
-NATIVES = ("qm_m5", "qm_d1")
+# Natives on their own routes (own clocks, own _run_ methods),
+# derived from the registry partition.
+NATIVES = tuple(s.name for s in NATIVE_SPECS)
 # The two playbooks no real-bars replay on disk can drive.
 NOT_REPLAYABLE = {
     "hot_scalp": "needs M1 closes (no M1 CSV on disk)",
@@ -512,6 +520,21 @@ def main() -> int:
             _nb = len(runner.executor.orders)
             runner._run_qm_d1(d1_frame, {})
             _count_orders(_nb, native_orders)
+        # Desk natives + registered earners on their own clocks
+        # (stale-numbers audit 2026-12-12: these registered
+        # natives were missing from this probe entirely).  Every
+        # step IS an M15 close; double_top's earner clock is H1.
+        _nb = len(runner.executor.orders)
+        _h4_frame = runner._stack.frames.get("H4")
+        runner._run_qm_m15(m15_frame, {})
+        runner._run_qm_m15_daily(m15_frame, d1_frame, {})
+        runner._run_levels_h4(m15_frame, _h4_frame, {})
+        runner._run_fvg_edge_m15(m15_frame, {})
+        runner._run_levels_qm(m15_frame, _h4_frame, {})
+        runner._run_earners("M15", {})
+        if is_h1:
+            runner._run_earners("H1", {})
+        _count_orders(_nb, native_orders)
         if is_h1:
             h1_closes += 1
             runner._run_roster_close_evals({}, source="live_close")

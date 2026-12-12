@@ -1,4 +1,4 @@
-"""No shadow: all 31 playbooks are live and executable.
+"""No shadow: every registered playbook is live and executable.
 
 Owner order 2026-12-10: "no shadow means no shadow, doesn't
 matter how you reword it."  There is no shadow tier — not a
@@ -7,7 +7,7 @@ is live and trading, or it is being fixed while staying live.
 The only off-switch is the manual per-playbook kill switch
 (``disabled_playbooks``), an operator control, not a tier.
 
-These tests pin that: EXECUTE is all 31 registry names, every
+These tests pin that: EXECUTE is every registry name, every
 playbook class carries live=True, no SHADOW_PLAYBOOK_NAMES
 exists anywhere, and the default config executes every
 evaluated playbook.  The positive controls prove the order
@@ -30,7 +30,7 @@ from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.live.zones import StructuralZone
 
 
-def test_all_34_playbooks_live_and_executable(tmp_path):
+def test_all_registered_playbooks_live_and_executable(tmp_path):
     """No shadow tier: EXECUTE is all 34, every class live=True."""
     assert not hasattr(mt5_config, "SHADOW_PLAYBOOK_NAMES"), \
         "the shadow tier must not exist, under any name"

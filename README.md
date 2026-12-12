@@ -2,8 +2,9 @@
 
 One consolidated trading desk for XAUUSD. **MT5 is the source of
 truth** — prices, bars, ticks, volumes, account, and positions all
-come from the MT5 terminal. Thirty-six playbooks keep their own
-identities and methodologies; one desk evaluates every opportunity,
+come from the MT5 terminal. The registered playbooks (43,
+below) keep their own identities and methodologies; one desk
+evaluates every opportunity,
 one judgment (fixed code — no LLM in the live decision path) decides,
 and every evaluation, refusal, and fill is journaled with the
 evidence that was weighed.
@@ -27,8 +28,8 @@ it runs there.
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
 - **Registry: 57 playbooks, all live on demo, no shadow tier.**
-  sweep_reversal, fvg_midline, trendline_retest, fvg_limit,
-  inversion, killzone_open, judas_swing, turtle_soup, v_reversal,
+  sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
+  killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
   range_mean_reversion, range_compression_breakout, narrative,
   vol_expansion_escape, vol_failed_expansion, trend_impulse_pullback,
@@ -37,7 +38,13 @@ it runs there.
   mean_reversion_extension_fade, mean_reversion_failed_continuation,
   session_opening_breakout, session_opening_failure,
   session_drive_reversal, session_asia_sweep, qm_m5, qm_m15,
-  qm_m15_daily, levels_h4_sup_buy, qm_d1, levels_qm, fvg_edge_m15.
+  qm_m15_daily, levels_h4_sup_buy, qm_d1, levels_qm, fvg_edge_m15,
+  owner_shape, breaker_seq, two_touch_seq, mm_displacement,
+  kijun_bounce, double_top, sweep_reclaim_a, rectangle_dn_bias,
+  diamond_dn, abcd_loose_bias, pennant_m5, triple_top_m5,
+  bump_run_dn_m5, triangle_break_dn_m5, double_top_m15,
+  abcd_strict_m15, triangle_break_dn_m15, bump_run_dn_m15,
+  diamond_dn_m15, triangle_break_dn_h1, rectangle_dn_h4.
   The per-playbook kill switch (`/set playbook.<name> off`) is the
   opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
 - **Consolidated desk** (`execution/consolidated_desk.py`): one
@@ -53,15 +60,19 @@ it runs there.
   ruler everywhere). Spread/stop > 0.10 is a hard friction refusal.
   XAUUSDm point is 0.001; measured spread median is $0.24/trade.
 - **Census** (`live/census_evidence.py`, `execution/census_reads.py`):
-  seven evidence families recorded on every evaluation. Only the
-  families that earned it by measurement vote in the judgment
-  (premium/discount, candle taxonomy); the rest are recorded-only
-  with the measured reason on the evidence map — recorded-only is a
-  deliberate state, not a gap.
-- **Conviction** (`execution/conviction.py`): empirically calibrated
-  per (playbook, session, regime) from the playbook's own measured
-  outcomes — not a declared score. Only the inversion table
-  currently calibrates; uncalibrated tables are named as such.
+  8 evidence families recorded on every evaluation. **None votes
+  in the judgment today**: premium/discount and the named-candle
+  taxonomy earned reads, then failed confirmation on the full
+  inversion population in the 2026-12-12 re-measure and were
+  demoted to recorded-only with the rest, each with its measured
+  reason on the evidence map — recorded-only is a deliberate
+  state, not a gap.
+- **Conviction** (`execution/conviction.py`): measured, never a
+  declared score, on two rungs. Per (playbook, session, regime)
+  cells: only order_block is measured today; anything else says
+  "unmeasured", never a placeholder. Score-bin calibration: only
+  inversion passed the holdout gate; the other measured tables
+  ship the fixed multiplier with their numbers kept as evidence.
 - **Tick management:** trades are managed on tick, not poll.
   Breakeven is earned (a funding event pays for the risk; +1R alone
   is only the backstop). Failed modifies retry on the next tick,
@@ -187,5 +198,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (4,900+ tests, 406
-files) runs against a fake terminal in the build environment.
+before anything earns a wire. The test suite (5,035 test
+functions in 420 files — pinned against the tree by
+`tests/test_stale_numbers.py`, so this line cannot silently
+rot) runs against a fake terminal in the build environment.

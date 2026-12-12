@@ -21,8 +21,8 @@ by the tiny invalidation distance; the real broker-stop R was
 asymmetry floor is evidence-only, and the friction gate
 measures spread against the BUFFERED broker stop
 (invalidation + 0.25 ATR buffer), so the buffer alone
-guarantees a pass — with spread ~0.25 and ATR ~13 the
-minimum possible friction ratio is ~0.08, under the 0.10
+guarantees a pass — with the measured $0.24 median spread
+and ATR ~13 the minimum possible friction ratio is ~0.08, under the 0.10
 limit, however thin the invalidation.  The gate is
 structurally blind to thin invalidations.  This floor is
 the missing measurement.

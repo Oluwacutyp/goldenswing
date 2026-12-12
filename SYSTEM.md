@@ -1,5 +1,12 @@
 # GoldenSwing SYSTEM.md — Production Architecture
 
+> **Phase-10 record, superseded as current description
+> (2026-12-12 stale-numbers audit).** Counts, module tables and
+> playbook rosters below describe the system as of Phase 10.
+> Current truth: `README.md` + the registry
+> (`goldenswing/execution/playbook_registry.py`), from which
+> every count is derived. Numbers here are history, not state.
+
 **Phase 10: "a system worthy of the strategies."** The strategies problem
 is solved (Phase 9: confluence engine, three playbooks, anchor +28.92%
 exact). This document describes the SYSTEM that carries them to production.

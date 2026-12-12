@@ -1,4 +1,4 @@
-"""QMD1Playbook — Quasimodo reversal on D1 (SHADOW, see validation).
+"""QMD1Playbook — Quasimodo reversal on D1 (LIVE native route).
 
 The SAME QM structure as ``playbooks/qm_m5.py`` (head, neckline, QM
 level, break of structure, retracement, resting LIMIT AT POI), run on
@@ -11,10 +11,11 @@ metadata — no copied engine, no copied simulator, no copied gate.
 Why D1 exists: on 2026-10-14 the owner spotted a Daily QM at
 ~4,133–4,140 that held as resistance and dropped to ~4,104 (~$36)
 with ZERO engine signals and ZERO blocked.  Root cause was coverage,
-not gates: the engine had no Daily QM playbook (``qm_m5`` is M5-only
-+ shadow), so nothing got detected or blocked.  The fix is a Daily QM
-playbook — this file — wired as SHADOW (evaluated + logged, never
-ordered) until validation + a separate owner decision promote it.
+not gates: the engine had no Daily QM playbook (``qm_m5`` is
+M5-only), so nothing got detected or blocked.  The fix is a Daily
+QM playbook — this file — LIVE on its native D1 route (registry
+ROUTE_NATIVE, swing horizon; no shadow tier, owner order
+2026-12-10), ordered through the shared desk/judgment path.
 
 D1 PARAMETERS — derivation (calendar-structural equivalents, NOT
 blind rescalings of the M5 bar counts):

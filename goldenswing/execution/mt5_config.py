@@ -10,7 +10,8 @@ File format (all keys optional; missing keys fall back to defaults)::
 
     {"max_layers": 0-3,
      "manipulation_filter": true | false,
-     "pending_expiry_bars": 1-24,
+     "pending_expiry_bars": <retired 2026-12-12: parse_set
+     rejects it; a persisted value is inert>,
      "monthly_target": <positive number> | null,
      "disabled_playbooks": ["<name>", ...], "paused": true | false}
 
@@ -42,7 +43,7 @@ from pathlib import Path
 #: FUNNEL PATCH §3: these lists are DERIVED from the one playbook
 #: registry (``playbook_registry.PLAYBOOK_REGISTRY``) — the runner's
 #: roster, the native-clock routes and this manageable set can no
-#: longer drift apart.  The registry carries all 31 playbooks,
+#: longer drift apart.  The registry carries every playbook,
 #: including the four range playbooks an earlier hand-maintained
 #: copy of this list silently omitted (they could not be killed
 #: via /set at all, and _clean dropped their persisted kill

@@ -1,6 +1,6 @@
 """Census evidence -> judgment reads, by measurement.
 
-The wired census (live/census_evidence.py) records seven families
+The wired census (live/census_evidence.py) records eight families
 on every evaluation.  Which of them vote is decided by
 measurement, not by how loud the family looks on the card.
 

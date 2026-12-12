@@ -1,0 +1,120 @@
+"""Stale-numbers guard (owner, 2026-12-12: "A system with stale
+numbers ... even if is just text is not something to be trusted").
+
+The audit found the README opening on "Thirty-six playbooks"
+while the registry carried 43, /playbooks printing "all 31
+playbooks", a census claim two re-measures out of date, and two
+scripts whose hand-counted rosters silently missed registered
+playbooks.  Numbers that can be derived must be derived; numbers
+that must be written (README) are pinned here against the tree,
+so the next registry/test/census change fails this suite until
+the text is updated — stale becomes loud, never silent.
+"""
+from __future__ import annotations
+
+import importlib.util
+import re
+from pathlib import Path
+
+from goldenswing.alerts.commands import CommandContext
+from goldenswing.charts.evidence_surface import _FAMILY_WORDS
+from goldenswing.execution.census_reads import CENSUS_READ_NAMES, RECORDED_ONLY_REASONS
+from goldenswing.execution.mt5_commands import MT5_COMMANDS
+from goldenswing.execution.mt5_config import EXECUTE_PLAYBOOK_NAMES
+from goldenswing.execution.playbook_registry import (
+    CONNECTED_ORDER_ROUTES,
+    PLAYBOOK_NAMES,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+README = (ROOT / "README.md").read_text()
+
+
+def test_readme_registry_count_and_list_match_registry():
+    m = re.search(r"Registry: (\d+) playbooks", README)
+    assert m and int(m.group(1)) == len(PLAYBOOK_NAMES)
+    # The enumerated list under the Registry bullet, in order.
+    start = README.index("no shadow tier.**")
+    end = README.index("The per-playbook kill switch", start)
+    listed = [w for w in re.findall(r"[a-z][a-z0-9_]*",
+                                     README[start:end])
+              if w in set(PLAYBOOK_NAMES)]
+    assert listed == list(PLAYBOOK_NAMES)
+
+
+def test_readme_test_counts_match_tree():
+    files = sorted((ROOT / "tests").glob("test_*.py"))
+    funcs = sum(len(re.findall(r"^\s*(?:async )?def test_",
+                                p.read_text(errors="ignore"), re.MULTILINE))
+                for p in files)
+    m = re.search(r"\(([\d,]+) test\s+functions in (\d+) files",
+                  README)
+    assert m, "README test-count line missing"
+    assert int(m.group(1).replace(",", "")) == funcs
+    assert int(m.group(2)) == len(files)
+
+
+def test_readme_census_count_matches_census_reads():
+    total = len(RECORDED_ONLY_REASONS) + len(CENSUS_READ_NAMES)
+    m = re.search(r"(\d+) evidence families recorded", README)
+    assert m and int(m.group(1)) == total
+    if not CENSUS_READ_NAMES:
+        assert "None votes" in README
+
+
+def test_playbooks_command_count_is_computed():
+    _desc, handler = MT5_COMMANDS["/playbooks"]
+    res = handler(CommandContext(journal=None), [])
+    assert (f"all {len(EXECUTE_PLAYBOOK_NAMES)} playbooks are "
+            f"live") in res.text
+    for name in PLAYBOOK_NAMES:
+        assert name in res.text
+
+
+def test_no_stale_playbook_counts_in_current_surfaces():
+    # Hand-counted roster sizes from before the registry reached
+    # its current size.  Historical accounting comments name the
+    # growth ("31 at step18 +3 ... = 43"); a bare stale count
+    # presented as current state is what this bans.
+    stale = re.compile(
+        r"\b(?:31|33|34|36) (?:playbooks|registered)\b"
+        r"|[Tt]hirty-six playbooks"
+        r"|\ball \d+ playbooks\b")
+    surfaces = [ROOT / "README.md"]
+    surfaces += sorted((ROOT / "docs").glob("*.md"))
+    surfaces += sorted((ROOT / "goldenswing").rglob("*.py"))
+    surfaces += sorted((ROOT / "scripts").glob("*.py"))
+    hits = []
+    for p in surfaces:
+        for i, line in enumerate(
+                p.read_text(errors="ignore").splitlines(), 1):
+            if stale.search(line):
+                hits.append(f"{p.relative_to(ROOT)}:{i}: "
+                            f"{line.strip()}")
+    assert not hits, "\n".join(hits)
+
+
+def _load_script(name):
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_probe_and_backtest_rosters_derive_from_registry():
+    probe = _load_script("family_binding_probe")
+    assert set(probe.ALL_PLAYBOOKS) == (
+        set(PLAYBOOK_NAMES) | set(CONNECTED_ORDER_ROUTES))
+    assert len(probe.ALL_PLAYBOOKS) == len(
+        set(probe.ALL_PLAYBOOKS))
+    backtest = _load_script("backtest_full_engine")
+    assert tuple(backtest.EXECUTE_PLAYBOOK_NAMES) == tuple(
+        EXECUTE_PLAYBOOK_NAMES)
+
+
+def test_evidence_surface_family_words_cover_census():
+    families = set(RECORDED_ONLY_REASONS) | set(CENSUS_READ_NAMES)
+    assert families <= set(_FAMILY_WORDS), (
+        "census family without plain words renders as a raw "
+        f"snake_case name: {families - set(_FAMILY_WORDS)}")

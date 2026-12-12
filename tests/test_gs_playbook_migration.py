@@ -218,7 +218,7 @@ def test_qm_d1_evaluates_on_d1_frame():
 
 
 def test_evaluation_never_crashes():
-    """evaluate_all returns a result for all 31 playbooks — a
+    """evaluate_all returns a result for every playbook — a
     playbook that errors is reported as an error result, never an
     exception escaping the evaluation."""
     from goldenswing.intelligence.playbooks import evaluate_all

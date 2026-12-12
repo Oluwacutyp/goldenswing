@@ -1,7 +1,8 @@
 """Per-playbook lifecycle ledger (audit P2).
 
-The harvest audit (§4 + §10 P2) showed all 31 playbooks being
-EVALUATED but did not show them generating live executions:
+The harvest audit (§4 + §10 P2) showed every registered
+playbook being EVALUATED but did not show them generating
+live executions:
 scanning, candidate generation, approval, broker submission,
 fill, management and profitable closure are different lifecycle
 stages and must be reported separately.  "Registered" and
@@ -72,7 +73,8 @@ STAGES = ("evaluated", "candidate", "accepted", "rejected",
 EXTRA_ROUTES = ("hot_scalp", "desk_swing", "desk_intraday",
                 "desk_scalp")
 
-#: Every row the report carries: 34 registry playbooks + 4.
+#: Every row the report carries: every registry playbook
+#: (derived, never counted by hand) + EXTRA_ROUTES.
 ALL_ROUTES = tuple(PLAYBOOK_NAMES) + EXTRA_ROUTES
 
 #: Analytical-only evaluation sources (never live decisions).

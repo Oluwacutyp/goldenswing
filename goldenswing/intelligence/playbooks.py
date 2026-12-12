@@ -491,8 +491,8 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
 
 def evaluate_all(frames: dict[str, pd.DataFrame], states: dict,
                  as_of: pd.Timestamp) -> dict[str, PlaybookResult]:
-    """Evaluate all 31 registered playbooks.  A playbook that
-    errors is reported as an error result, never an exception
+    """Evaluate every registered playbook (PLAYBOOK_NAMES).
+    A playbook that errors is reported as an error result, never an exception
     escaping the evaluation."""
     return {name: evaluate_playbook(name, frames, states, as_of)
             for name in PLAYBOOK_NAMES}

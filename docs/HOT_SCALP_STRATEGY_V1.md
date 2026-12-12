@@ -1,8 +1,13 @@
 # GoldenSwing Hot Scalp — Research Sleeve v1
 
-**State: implemented in source, shadow-only. Not deployed and not authorized to place orders.**
+**State (2026-12-12): LIVE connected order route** (`hot_scalp`
+→ `hot_scalp_promotion`, execution/playbook_registry.py
+CONNECTED_ORDER_ROUTES; owner order 2026-11-25/27, no shadow
+tier). The research-sleeve description below is the v1 design
+record; where it says shadow-only / not authorized, that was
+the state at writing and is superseded by this line.
 
-This is the first connected strategy slice. The separate Hot Scalp candidate engine remains isolated, while the same evidence ledger is now attached in shadow/audit mode to emitted signals from the existing MT5 playbooks through the common signal logger. This gives the wider engine a comparable evidence record without changing any current decision or execution authority. It is not yet a wholesale rewrite of all 18 strategy algorithms.
+This is the first connected strategy slice. The separate Hot Scalp candidate engine remains isolated, while the same evidence ledger is now attached in shadow/audit mode to emitted signals from the existing MT5 playbooks through the common signal logger. This gives the wider engine a comparable evidence record without changing any current decision or execution authority. It is not a wholesale rewrite of the registered playbooks.
 
 ## What it looks for
 

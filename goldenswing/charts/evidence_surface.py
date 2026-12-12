@@ -4,8 +4,8 @@ The per-playbook evidence map (execution/evidence_map.py) was
 test-only — pinned against the registry, shown nowhere. This is
 its one human surface, rendered as a section of the signal web
 (the page a human already opens to read the verdict; /status in
-Telegram is a condensed hub with no room for 36 playbooks, and a
-CLI print is a surface nobody reads). One mechanism: this module
+Telegram is a condensed hub with no room for the whole
+registry, and a CLI print is a surface nobody reads). One mechanism: this module
 builds the model from the map itself and renders the section;
 the signal web embeds it. No second copy of the facts exists —
 playbook rows come from PLAYBOOK_EVIDENCE, census recorded-only
@@ -90,6 +90,8 @@ _FAMILY_WORDS = {
     "mitigation_blocks": "Mitigation blocks",
     "relative_strength": "Relative strength",
     "engulfing": "Engulfing candles",
+    "internal_external_structure":
+        "Internal / external structure",
 }
 
 

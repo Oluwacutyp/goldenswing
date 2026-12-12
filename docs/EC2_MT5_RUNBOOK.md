@@ -138,8 +138,9 @@ layers, pending orders, today's P&L, BLOCKED-LEG STATS (per-leg
 block counts + last blocked reason), manipulation-filter blocks,
 and per-playbook signal counts.  `/position` and `/pending` show
 the same positions / pendings slices with the action buttons.
-`/playbooks` shows every playbook: executing vs shadow, on/off,
-signal counts.
+`/playbooks` shows every registered playbook (all live and
+executing — no shadow tier), on/off, signal counts. `/help`
+is the live command list, computed from the command registry.
 
 ### /config / /set (safe keys only, persisted)
 
@@ -149,11 +150,13 @@ safe key at runtime (confirm required) and persists it to
 the file at startup):
 
 ```
-sizing               dynamic risk sizing only (no fixed-lots mode exists)
 max_layers           0–3
 manipulation_filter  on/off (the liquidity-test entry filter)
-pending_expiry_bars  1–24 (applies to pendings placed after the change)
+monthly_target       positive amount or off (display-only progress line)
 playbook.<name>      on/off (only playbooks that exist)
+(sizing is dynamic risk sizing only — no fixed-lots mode, no /set
+key; pending_expiry_bars is retired 2026-12-12 — pendings live
+while setup conviction holds, never for N bars)
 ```
 
 Pause is NOT a `/set` key — use Pause / Resume.  There is NO key,
