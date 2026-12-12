@@ -254,8 +254,11 @@ def _kv_lines(block: dict, skip=("status", "note")) -> list[str]:
             if isinstance(note, str) and note:
                 extra = ""
                 if value.get("majority") is not None:
+                    _maj = value["majority"]
                     extra = (" · majority "
-                             f"{_fmt_num(value['majority'])}")
+                             + ("long" if _maj == 1 else
+                                "short" if _maj == -1 else
+                                "none (split)"))
                 lines.append(f"  {key}: {note}{extra}")
                 continue
             inner = ", ".join(

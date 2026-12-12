@@ -63,7 +63,8 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                              targets=None, direction=0,
                              playbook="", alert_id="",
                              symbol="XAUUSD", confluence_note="",
-                             entry_source_note="") -> dict:
+                             entry_source_note="",
+                             reader_model=None) -> dict:
     """The chart model from the reader's measurement.
 
     ``frames`` is the stack's frames (TF -> closed bars);
@@ -170,9 +171,44 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     return {
         "symbol": symbol, "tf": entry_clock, "title": title,
         "note": note, "bars": bars, "fib": fib,
+        "reader": reader_model,
         "trendlines": trendlines, "levels": levels,
         "rsi": rsi, "markers": markers,
     }
+
+
+def _reader_html(reader) -> str:
+    """The reader's evidence above the chart, or its named absence.
+
+    Verdict first, then confluence/entry/validity in plain words,
+    then the per-TF bias table — the chart below is the picture of
+    this evidence, not a substitute for naming it.
+    """
+    if not reader or not reader.get("available"):
+        line = (reader or {}).get(
+            "verdict_line", "Reader: no measurement on this page.")
+        return f'<p class="note">{html.escape(line)}</p>'
+    state_word = {"agree": "agrees", "conflict": "fights it",
+                  "neutral": "no direction", "missing": "no data"}
+    rows = []
+    for r in reader["rows"]:
+        poc = f"{r['poc']:,.1f}" if r.get("poc") is not None else "—"
+        rows.append(
+            f"<tr><td>{r['tf']}</td><td>{html.escape(r['bias_word'])}</td>"
+            f"<td>{html.escape(r['phase'] or '—')}</td>"
+            f"<td>{state_word.get(r['state'], r['state'])}</td>"
+            f"<td>{poc}</td>"
+            f"<td>{html.escape(r['reaction'] or '—')}</td></tr>")
+    lines = "".join(
+        f'<p class="note">{html.escape(reader[k])}</p>'
+        for k in ("confluence_line", "entry_line", "validity_line")
+        if reader.get(k))
+    return (
+        f'<p class="verdict">{html.escape(reader["verdict_line"])}</p>'
+        f"{lines}"
+        f'<table class="reader"><thead><tr><th>TF</th><th>Bias</th>'
+        f"<th>Phase</th><th>State</th><th>POC</th><th>Reaction</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>")
 
 
 def build_reader_chart_page(model: dict, *, path) -> Path | None:
@@ -191,6 +227,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     model_json = json.dumps(model, separators=(",", ":"))
     title = html.escape(str(model.get("title") or "reader chart"))
     note = html.escape(str(model.get("note") or ""))
+    reader_html = _reader_html(model.get("reader"))
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>{title}</title>
@@ -200,10 +237,15 @@ body {{ margin: 0; background: #131722; color: #d1d4dc;
 header {{ padding: 12px 16px 4px; }}
 h1 {{ font-size: 15px; margin: 0 0 4px; color: #f0b90b; }}
 p.note {{ font-size: 12px; margin: 0 0 8px; color: #9aa0aa; }}
+p.verdict {{ font-size: 14px; margin: 0 0 6px; color: #e6e9ef; }}
+table.reader {{ border-collapse: collapse; font-size: 12px; margin: 0 0 10px; }}
+table.reader th, table.reader td {{ padding: 3px 10px 3px 0; text-align: left;
+  border-bottom: 1px solid #2a2e39; color: #d1d4dc; }}
+table.reader th {{ color: #9aa0aa; font-weight: 500; }}
 #chart {{ width: 100%; height: 640px; }}
 footer {{ padding: 6px 16px 12px; font-size: 11px; color: #787b86; }}
 </style></head><body>
-<header><h1>{title}</h1><p class="note">{note}</p></header>
+<header><h1>{title}</h1><p class="note">{note}</p>{reader_html}</header>
 <div id="chart"></div>
 <footer>Paul-shaped reader chart — bars + fib (0&ndash;1.2) + trendlines
 + levels + volume + RSI(14). Drag to pan, scroll to zoom, hover to inspect.</footer>

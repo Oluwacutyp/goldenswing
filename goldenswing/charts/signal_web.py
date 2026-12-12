@@ -216,7 +216,8 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
 
 
 def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
-                           playbook="levels_h4", as_of=None) -> dict:
+                           playbook="levels_h4", as_of=None,
+                           reader=None) -> dict:
     """The signal-web model from the engine's own measurements.
 
     ``frames`` is TF -> closed bars (at least H1; M15/M30/H4 feed
@@ -301,14 +302,18 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     # Standing reader state (Paul reader): per-TF bias/phase +
     # majority from the same TFReader the live trigger path uses.
     # A TF absent from the export reads missing, never invented.
+    # This is the status hub's one-line standing state; the reader
+    # evidence section below carries the reader_surface model the
+    # caller measured (``reader`` parameter) — two honest shapes,
+    # never conflated.
     try:
         from ..live.tf_reader import TFReader
-        reader = TFReader(frames or {}).summary()
+        reader_state = TFReader(frames or {}).summary()
     except Exception as exc:  # noqa: BLE001 — honest failure line
-        reader = {"available": False, "per_tf": {}, "majority": 0,
-                  "votes": {1: 0, -1: 0},
-                  "line": f"reader: read failed "
-                          f"({type(exc).__name__}: {exc})"}
+        reader_state = {"available": False, "per_tf": {},
+                        "majority": 0, "votes": {1: 0, -1: 0},
+                        "line": f"reader: read failed "
+                                f"({type(exc).__name__}: {exc})"}
     h1 = (frames or {}).get("H1")
     fib, fib_note = ([], "no H1 bars to anchor a fib on") \
         if h1 is None or not len(h1) else _fib_from_swings(h1)
@@ -337,7 +342,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         "groups": groups,
         "r_sequence": [float(c["r"]) for c in rows],
         "hub": hub,
-        "reader": reader,
+        "reader_line": (reader_state or {}).get("line")
+        or "reader: not measured in this export",
         "h1": {"atr": _wilder_atr(h1) if h1 is not None and len(h1)
                else None,
                "rsi": rsi_last,
@@ -351,6 +357,10 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         if workspace else None,
         "charts": charts,
         "candidate_count": len(rows),
+        # The Paul reader's evidence (live/reader_surface.py model),
+        # measured by the reader itself — never re-measured here.
+        # None = the reader did not run; the page says so plainly.
+        "reader": reader,
     }
 
 
@@ -438,6 +448,21 @@ table.hub{width:100%;border-collapse:collapse;font-size:13px}
 table.hub td{padding:5px 0;border-bottom:1px solid var(--hud-border)}
 table.hub td:last-child{text-align:right;font-family:var(--font-num)}
 .up{color:var(--hud-up)}.dn{color:var(--hud-dn)}
+/* Reader evidence: MTF bias table (MTF Candle Bias Table shape) in
+   this surface's HUD language. */
+table.reader{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
+table.reader th{font-size:12px;color:var(--hud-muted);font-weight:500;text-align:left;
+  padding:6px 8px;border-bottom:1px solid var(--hud-border)}
+table.reader td{padding:6px 8px;border-bottom:1px solid var(--hud-border);
+  font-family:var(--font-num);font-variant-numeric:tabular-nums}
+table.reader td:first-child{font-weight:700}
+.pillstate{display:inline-block;border-radius:999px;padding:2px 9px;font-size:12px;font-family:var(--font-body)}
+.pillstate.agree{background:rgba(52,196,135,.16);color:var(--hud-up)}
+.pillstate.conflict{background:rgba(239,83,80,.16);color:var(--hud-dn)}
+.pillstate.neutral{background:rgba(240,185,11,.16);color:var(--hud-gold)}
+.pillstate.missing{background:rgba(154,163,178,.2);color:var(--hud-muted)}
+.reader-verdict{font-family:var(--font-display);font-size:19px;margin:4px 0 6px}
+.reader-lines p{margin:4px 0}
 /* Chart shell. */
 .tfbar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 10px}
 button.tf,button.flt{border:1px solid var(--hud-border);border-radius:999px;padding:7px 14px;font-size:13px;
@@ -540,6 +565,11 @@ footer b{color:var(--hud-text)}
     <h2>How the trades ended</h2>
     <div class="mut">Grouped by outcome — only groups with trades in them are shown.</div>
     %%GROUP_CARDS%%
+  </section>
+  <section class="span12 card" data-spot>
+    <h2>What the reader sees — every timeframe, read on its own chart</h2>
+    <div class="mut">The Paul reader's evidence at the last bar of the export: per-timeframe bias, confluence at the zone, the entry decision and whether the idea still holds. The same measurement the engine journals at fire time — not a second opinion measured beside it.</div>
+    %%READER_SECTION%%
   </section>
   <section class="span12 card" data-spot>
     <h2>Every finished trade</h2>
@@ -758,6 +788,49 @@ def _cand_rows(model: dict) -> str:
     return "\n".join(out)
 
 
+def _reader_section(model: dict) -> str:
+    """The reader evidence section, or its named absence."""
+    reader = model.get("reader")
+    if not reader or not reader.get("available"):
+        line = (reader or {}).get(
+            "verdict_line",
+            "Reader: no measurement on this page.")
+        return f'<p class="reader-verdict">{html.escape(line)}</p>'
+    state_word = {"agree": "agrees", "conflict": "fights it",
+                  "neutral": "no direction", "missing": "no data"}
+    rows = []
+    for r in reader["rows"]:
+        poc = f"{r['poc']:,.1f}" if r.get("poc") is not None else "—"
+        ote = ("–".join(f"{v:,.1f}" for v in r["ote_band"])
+               if r.get("ote_band") else "—")
+        bias_cls = ("up" if r["bias_word"] == "long"
+                    else "dn" if r["bias_word"] == "short" else "")
+        rows.append(
+            f"<tr><td>{r['tf']}</td>"
+            f"<td class=\"{bias_cls}\">{html.escape(r['bias_word'])}</td>"
+            f"<td>{html.escape(r['phase'] or '—')}</td>"
+            f"<td><span class=\"pillstate {r['state']}\">"
+            f"{state_word.get(r['state'], r['state'])}</span></td>"
+            f"<td>{poc}</td><td>{ote}</td>"
+            f"<td>{html.escape(r['reaction'] or '—')}</td></tr>")
+    lines = "".join(
+        f"<p>{html.escape(reader[k])}</p>"
+        for k in ("confluence_line", "entry_line", "validity_line")
+        if reader.get(k))
+    as_of = (f'<p class="mut">Read on closed bars as of '
+             f"{html.escape(str(reader['as_of']))} UTC.</p>"
+             if reader.get("as_of") else "")
+    return (
+        f'<p class="reader-verdict">'
+        f"{html.escape(reader['verdict_line'])}</p>"
+        f'<div class="reader-lines">{lines}</div>'
+        f'<div class="tblwrap"><table class="reader"><thead><tr>'
+        f"<th>Timeframe</th><th>Bias</th><th>Phase</th><th>State</th>"
+        f"<th>Point of control</th><th>OTE band</th>"
+        f"<th>Reaction at the level</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table></div>{as_of}")
+
+
 def build_signal_web_page(model: dict) -> str:
     """The self-contained signal-web page for a model dict."""
     lwc = _LWC_BUNDLE.read_text(encoding="utf-8")
@@ -799,8 +872,9 @@ def build_signal_web_page(model: dict) -> str:
     page = page.replace("%%HUB_ROWS%%", _hub_rows(model))
     page = page.replace(
         "%%READER_LINE%%",
-        html.escape(str((model.get("reader") or {}).get("line")
+        html.escape(str(model.get("reader_line")
                         or "reader: not measured in this export")))
+    page = page.replace("%%READER_SECTION%%", _reader_section(model))
     page = page.replace("%%OUTCOME_BARS%%", _outcome_bars(model))
     page = page.replace("%%GROUP_CARDS%%", _group_cards(model))
     page = page.replace("%%CAND_ROWS%%", _cand_rows(model))
@@ -883,8 +957,30 @@ def build_signal_web_from_export(export_dir, *, out_path,
             "reason": oc.exit_reason,
             "hold": int(oc.hold_bars),
         })
+    # The reader's evidence on the same export: direction/level/stop
+    # from the most recent candidate (the trade the page verdict is
+    # about); no candidate -> direction 0, read against the majority.
+    from ..live.reader_surface import measure_reader_on_frames, reader_surface_model
+    reader_frames = dict(frames)
+    for tf in ("H2", "M30", "M3", "M1"):
+        extra = next(Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
+        if extra is not None and tf not in reader_frames:
+            reader_frames[tf] = pd.read_csv(
+                extra, parse_dates=["time"], index_col="time")
+    last = rows[-1] if rows else {}
+    direction = (1 if float(last["entry"]) > float(last["stop"])
+                 else -1) if last else 0
+    reader_data = measure_reader_on_frames(
+        reader_frames, direction=direction,
+        level=float(last["entry"]) if last else None,
+        stop=float(last["stop"]) if last else None,
+        playbook=playbook)
+    as_of = str(frames["M15"].index[-1]) if len(frames["M15"]) else ""
+    reader_model = reader_surface_model(
+        reader_data, direction=direction, as_of=as_of)
     model = build_signal_web_model(frames=frames, candidates=rows,
-                                   playbook=playbook)
+                                   playbook=playbook,
+                                   reader=reader_model)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(build_signal_web_page(model), encoding="utf-8")

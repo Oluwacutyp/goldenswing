@@ -94,13 +94,15 @@ def test_signal_web_model_and_page_carry_reader_state():
         build_signal_web_page,
     )
     model = build_signal_web_model(frames=_frames(), candidates=[])
-    reader = model["reader"]
-    assert reader["available"] is True
-    assert set(reader["per_tf"]) >= {"H1", "H4", "D1"}
-    assert reader["majority"] in (-1, 0, 1)
+    # Merged contract: model["reader"] is the reader_surface
+    # evidence model (None until the caller measures it); the
+    # standing TFReader state rides as model["reader_line"].
+    assert model["reader"] is None
+    line = model["reader_line"]
+    assert line and "reader" in line.lower()
     page = build_signal_web_page(model)
     assert "Reader" in page
-    assert reader["line"].split("·")[0].strip() in page
+    assert line.split("·")[0].strip() in page
 
 
 def test_status_hub_shows_reader_line_when_runner_provides_it():

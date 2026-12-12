@@ -5406,6 +5406,10 @@ class MT5Runner:
             _entry_clock = str((verdict or {}).get("entry_clock")
                                or "H1")
             _confluence = reader_data.get("confluence") or {}
+            def _reader_surface_model(data, signal):
+                from ..live.reader_surface import reader_surface_model
+                return reader_surface_model(
+                    data, direction=int(signal.direction))
             _entry_source = reader_data.get("entry_source") or {}
             model = build_reader_chart_model(
                 frames=_frames, reads=reader_data.get("chart_reads"),
@@ -5419,7 +5423,9 @@ class MT5Runner:
                 alert_id=str(alert_id), symbol=self.cfg.symbol,
                 confluence_note=str(_confluence.get("note") or ""),
                 entry_source_note=str(
-                    _entry_source.get("reason") or ""))
+                    _entry_source.get("reason") or ""),
+                reader_model=_reader_surface_model(reader_data,
+                                                   sig))
             _ = READER_TFS  # the model covers the reader's TFs
             return build_reader_chart_page(
                 model,
@@ -20290,10 +20296,18 @@ class MT5Runner:
                 if reader_data else None)
             _reader_lines = ""
             if reader_data:
-                _reader_lines = (
-                    f"\nreader: "
-                    f"{reader_data['confluence']['note']}; "
-                    f"{reader_data['entry_source']['reason']}")
+                # Verdict-first plain words (live/reader_surface.py):
+                # agreement, confluence pieces, entry decision and
+                # validity — not the raw note/reason dump.
+                from ..live.reader_surface import (
+                    reader_surface_model,
+                    render_reader_text,
+                )
+                _reader_lines = "\n" + render_reader_text(
+                    reader_surface_model(
+                        reader_data,
+                        direction=int(sig.direction)),
+                    compact=True)
                 if reader_page is not None:
                     _reader_lines += (
                         f"\nchart: {reader_page.name}")
