@@ -59,32 +59,94 @@ const panels={};
 for(const tf of ORDER){
   const p=document.createElement("div"); p.className="panel";
   p.innerHTML='<div class="ph"><span class="t">'+tf+'</span><span class="info mut"></span></div><canvas></canvas>';
-  grid.appendChild(p); panels[tf]={el:p,cv:p.querySelector("canvas"),info:p.querySelector(".info")};
+  grid.appendChild(p); panels[tf]={el:p,cv:p.querySelector("canvas"),info:p.querySelector(".info"),data:null,hover:null};
+  const cv=p.querySelector("canvas");
+  cv.addEventListener("mousemove",ev=>{
+    const pn=panels[tf]; if(!pn.data) return;
+    const r=cv.getBoundingClientRect(), bars=pn.data.bars.slice(-90);
+    if(!bars.length) return;
+    const bw=(r.width-56)/bars.length;
+    pn.hover=Math.min(bars.length-1,Math.max(0,Math.floor((ev.clientX-r.left)/bw)));
+    draw(cv,pn.data,pn.hover);
+  });
+  cv.addEventListener("mouseleave",()=>{
+    const pn=panels[tf]; pn.hover=null;
+    if(pn.data) draw(cv,pn.data,null);
+  });
 }
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const f2=x=>x==null?"-":Number(x).toFixed(2);
 const pct=x=>x==null?"-":Math.round(100*x)+"%";
 
-function draw(cv,d){
+/* CHARTS r2: the nine-panel canvas gets the Lightweight-Charts
+   grammar the other surfaces speak — right price axis with nice
+   ticks + gridlines, time axis, last-price chip on the axis,
+   de-collided level labels, and a crosshair with an OHLC legend
+   on hover. Same board payload, same bars; only the drawing
+   grew up. Design refs: TradingView Lightweight Charts
+   (tradingview.github.io/lightweight-charts/docs), 21st.dev
+   Candlestick Chart @panelui. */
+function niceStep(span,target){
+  const raw=span/Math.max(1,target), mag=Math.pow(10,Math.floor(Math.log10(raw)));
+  for(const m of [1,2,2.5,5,10]) if(raw<=m*mag) return m*mag;
+  return 10*mag;
+}
+function draw(cv,d,hover){
   const dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
   cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr);
   const g=cv.getContext("2d"); g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,w,h);
   const bars=d.bars.slice(-90); if(!bars.length) return;
   let lo=Math.min(...bars.map(b=>b[3])), hi=Math.max(...bars.map(b=>b[2]));
   const pad=(hi-lo)*0.06||1; lo-=pad; hi+=pad;
-  const W=w-54, bw=Math.max(1,W/bars.length), X=i=>(i+0.5)*bw, Y=p=>h-(p-lo)/(hi-lo)*h;
-  const up=css("--up"),dn=css("--dn"),acc=css("--acc"),mut=css("--mut");
+  const AX=56, TX=16, W=w-AX, H=h-TX, bw=Math.max(1,W/bars.length),
+        X=i=>(i+0.5)*bw, Y=p=>H-(p-lo)/(hi-lo)*H;
+  const up=css("--up"),dn=css("--dn"),acc=css("--acc"),mut=css("--mut"),
+        line=css("--line");
   const st=d.state;
   if(st){
     g.fillStyle=css("--zone");
-    for(const f of st.fvgs){const y1=Y(f[2]),y2=Y(f[1]); if(y2>0&&y1<h) g.fillRect(0,y1,W,Math.max(1,y2-y1));}
-    g.font="10px system-ui"; g.setLineDash([4,3]); g.lineWidth=1;
+    for(const f of st.fvgs){const y1=Y(f[2]),y2=Y(f[1]); if(y2>0&&y1<H) g.fillRect(0,y1,W,Math.max(1,y2-y1));}
+  }
+  // price axis: nice ticks, hairline grid, right-hand labels
+  g.font="10px system-ui"; g.textBaseline="middle";
+  const step=niceStep(hi-lo,5);
+  for(let p=Math.ceil(lo/step)*step;p<=hi;p+=step){
+    const y=Y(p);
+    g.strokeStyle=line; g.globalAlpha=0.55; g.beginPath();
+    g.moveTo(0,y); g.lineTo(W,y); g.stroke(); g.globalAlpha=1;
+    g.fillStyle=mut; g.fillText(f2(p),W+4,y);
+  }
+  // time axis: ~5 stamps from the bars' own times (UTC)
+  g.fillStyle=mut;
+  const nT=Math.min(5,bars.length);
+  for(let k=0;k<nT;k++){
+    const i=Math.round(k*(bars.length-1)/Math.max(1,nT-1));
+    const t=new Date(bars[i][0]*1000);
+    const lab=String(t.getUTCMonth()+1).padStart(2,"0")+"-"+
+      String(t.getUTCDate()).padStart(2,"0")+" "+
+      String(t.getUTCHours()).padStart(2,"0")+":"+
+      String(t.getUTCMinutes()).padStart(2,"0");
+    g.fillText(lab,Math.min(Math.max(0,X(i)-22),W-44),H+8);
+  }
+  if(st){
+    g.setLineDash([4,3]); g.lineWidth=1;
+    const specs=[];
     for(const [arr,col] of [[st.above,dn],[st.below,up]]){
       for(const l of arr){ if(l[0]<lo||l[0]>hi) continue;
         g.strokeStyle=col; g.globalAlpha=l[1]>=2?0.9:0.45; g.beginPath(); g.moveTo(0,Y(l[0])); g.lineTo(W,Y(l[0])); g.stroke();
-        g.globalAlpha=1; g.fillStyle=col; g.fillText(l[2].replace("_"," ")+(l[1]>1?" x"+l[1]:"")+" "+f2(l[0]),W+2,Y(l[0])+3);}
+        g.globalAlpha=1;
+        specs.push({y:Y(l[0]),col:col,
+          text:l[2].replace("_"," ")+(l[1]>1?" x"+l[1]:"")+" "+f2(l[0])});}
     }
     g.setLineDash([]);
+    // de-collide level labels: sorted, min 11px apart, clamped
+    specs.sort((a,b)=>a.y-b.y);
+    for(let i=1;i<specs.length;i++)
+      if(specs[i].y-specs[i-1].y<11) specs[i].y=specs[i-1].y+11;
+    for(const sp of specs){
+      sp.y=Math.min(Math.max(sp.y,6),H-6);
+      g.fillStyle=sp.col; g.fillText(sp.text,W+4,sp.y);
+    }
   }
   bars.forEach((b,i)=>{
     const col=b[4]>=b[1]?up:dn; g.strokeStyle=col; g.fillStyle=col;
@@ -94,7 +156,25 @@ function draw(cv,d){
   });
   const last=bars[bars.length-1][4];
   g.strokeStyle=acc; g.setLineDash([2,2]); g.beginPath(); g.moveTo(0,Y(last)); g.lineTo(W,Y(last)); g.stroke(); g.setLineDash([]);
-  g.fillStyle=acc; g.font="11px system-ui"; g.fillText(f2(last),W+2,Y(last)-3);
+  // last-price chip on the axis (never a bare floating number)
+  g.font="bold 10px system-ui";
+  const chip=f2(last), cw=g.measureText(chip).width+8;
+  g.fillStyle=acc; g.fillRect(W+1,Y(last)-8,Math.min(cw,AX-2),16);
+  g.fillStyle="#fff"; g.fillText(chip,W+5,Y(last));
+  // crosshair + OHLC legend for the hovered bar
+  if(hover!=null && bars[hover]){
+    const b=bars[hover], x=X(hover);
+    g.strokeStyle=mut; g.setLineDash([3,3]); g.beginPath();
+    g.moveTo(x,0); g.lineTo(x,H); g.stroke(); g.setLineDash([]);
+    const col=b[4]>=b[1]?up:dn;
+    g.font="10px system-ui";
+    const t=new Date(b[0]*1000).toISOString().slice(5,16).replace("T"," ");
+    const txt=t+"  O "+f2(b[1])+" H "+f2(b[2])+" L "+f2(b[3])+" C "+f2(b[4]);
+    const tw=g.measureText(txt).width+10;
+    g.fillStyle=css("--card"); g.fillRect(2,2,tw,16);
+    g.strokeStyle=line; g.strokeRect(2,2,tw,16);
+    g.fillStyle=col; g.fillText(txt,7,10);
+  }
 }
 
 /* Stocks Dashboard status cards + Magic UI Number Ticker, ported:
@@ -132,7 +212,7 @@ function render(b){
       const cls=s.bias>0.15?"up":(s.bias<-0.15?"dn":"mut");
       p.info.innerHTML='<span class="'+cls+'">'+s.trend+' '+(s.bias>=0?"+":"")+f2(s.bias)+'</span> · '+s.regime+(s.event!=="NONE"?' · <b>'+s.event+'</b>':'')+' · ATR '+f2(s.atr);
     } else p.info.textContent="warming up";
-    draw(p.cv,t);
+    p.data=t; draw(p.cv,t,p.hover);
   }
   let h="";
   if(b.trader){

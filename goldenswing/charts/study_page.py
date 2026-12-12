@@ -1,0 +1,1072 @@
+"""JS-canvas chart pages for the surfaces that were matplotlib-only.
+
+CHARTS lane r2 (2026-12-12). The audit found the role trio, the
+signal view, the terminal, the reader page, the intelligence
+bundle and the signal web already on TradingView Lightweight
+Charts, while four outputs still rendered ONLY as Python
+matplotlib PNGs:
+
+- ``engine.render`` (classic / heikin_ashi / line / blueprint /
+  signal — the AlertService alert chart),
+- ``engine.render_mt5_signal`` (the classic/blueprint named
+  study trio),
+- ``desk.render_desk_card`` and ``recap.render_daily_recap``
+  (the bento cards).
+
+This module is their JS rung: pure model builders (plain JSON —
+the exact bars, lines, bands and markers the page will draw, so
+a test can prove the payload against the source frame) plus
+self-contained pages built on the ONE shared chart builder
+(``tv_page.CHART_BUILDER_JS`` + the vendored Lightweight Charts
+bundle, inlined, no network). The PNG is a headless screenshot
+of the same page (``screenshot`` ladder); when no browser rung
+exists the caller falls back to the matplotlib renderer and the
+PNG is stamped ``matplotlib-fallback`` — an alert never fails
+because the pretty rung is missing, and a fallback is never
+mistaken for the JS render. ``GS_CHART_RENDERER=matplotlib``
+forces the fallback rung (owner/operator override).
+
+Design provenance (design-first; names + links collected before
+implementing, patterns adapted to vanilla JS/CSS because these
+pages run no React runtime):
+
+- TradingView Lightweight Charts — Getting started / Series
+  types (https://tradingview.github.io/lightweight-charts/docs
+  and .../docs/4.1/series-types): candlestick + volume histogram
+  on one time scale, right price axis with last-value chips,
+  price lines with axis labels, series markers. This is the
+  chart grammar every page here follows.
+- Candlestick Chart, @panelui, 21st.dev
+  (https://21st.dev/@panelui/components/panel-candlestick-chart)
+  — panel composition: grid, candles, Y/X axes, tooltip as
+  separate composed parts; here: header band + chart + ledger
+  strip composed the same way.
+- Finance Dashboard Workspace, @wrapcoders, 21st.dev
+  (https://21st.dev/@wrapcoders/components/finance-dashboard-workspace)
+  — the workspace shell language already used by signal_web:
+  header with route/status pills, bordered rounded frame, KPI
+  cards. The bento cards and study headers speak it.
+- Quantum – Web3 Crypto AI Dashboard, Phenomenon Studio,
+  Dribbble (https://dribbble.com/shots/25844190-Quantum-Web3-Crypto-AI-Dashboard)
+  and Zeex Trading Dashboard, U1CORE, Dribbble
+  (http://dribbble.com/shots/25782096-Zeex-Trading-Dashboard-Design-Crypto-Finance)
+  — dark trading surfaces: near-black ground, one accent,
+  tabular numerals, dense-but-readable hierarchy. The blueprint
+  style's dark theme follows it.
+- Magic UI Bento Grid + Number Ticker (already absorbed by
+  desk/recap): hero number largest, one accent (the P&L sign),
+  supporting tiles stepping down. The bento page keeps the
+  exact tile set and honesty strings of the matplotlib cards;
+  only the medium changes.
+
+Truth contracts are the matplotlib renderers', unchanged: every
+level drawn comes from the caller/state, a missing frame is a
+labeled unavailable panel (bars never invented), the price crop
+is ``signal_model.admit_level_bounds`` against the original
+candle bounds (levels outside become edge tags, never an axis
+stretch), and an unread value is a dash + its reason, never 0.
+"""
+from __future__ import annotations
+
+import html as _html
+import os
+
+import numpy as np
+
+from ..reader import session_timeframes as sessions
+from . import screenshot, tv_page
+from .signal_model import admit_level_bounds, chart_targets, panel_role, score_text
+
+_SOLID, _DOTTED, _DASHED, _LARGE_DASHED = 0, 1, 2, 3
+_UP, _DOWN = "#26a69a", "#ef5350"
+
+
+def forced_matplotlib() -> bool:
+    """Operator override: GS_CHART_RENDERER=matplotlib pins every
+    ladder in this module to its matplotlib fallback rung."""
+    return os.environ.get("GS_CHART_RENDERER", "").strip().lower() \
+        == "matplotlib"
+
+
+def _fmt(x: float) -> str:
+    return f"{float(x):,.1f}"
+
+
+def _epoch(ts) -> int:
+    return tv_page._epoch(ts)
+
+
+def _line(price, color, title, *, width=2, style=_SOLID):
+    return {"price": float(price), "color": color, "width": width,
+            "style": style, "title": title}
+
+
+def _finish_cfg(cfg: dict, candidates) -> dict:
+    """Crop + edge tags, the shared truth contract: admitted
+    levels set the price range; lines outside it become edge
+    tags carrying their value, never an axis stretch."""
+    bars = cfg.get("bars") or []
+    if bars:
+        lo = min(b["low"] for b in bars)
+        hi = max(b["high"] for b in bars)
+        lo, hi = admit_level_bounds(lo, hi, list(candidates),
+                                    mult=cfg.pop("_crop_mult", 1.6))
+        pad = 0.06 * max(hi - lo, 1e-9)
+        cfg["priceRange"] = [lo - pad, hi + pad]
+        inside, tags = tv_page._split_lines(cfg.get("lines") or [],
+                                            cfg["priceRange"])
+        cfg["lines"] = inside
+        cfg["edgeTags"] = (cfg.get("edgeTags") or []) + tags
+    return cfg
+
+
+def _killzone_bands(view) -> list:
+    """Killzone session shading as time bands, from the view's
+    own bar timestamps (the matplotlib rule)."""
+    bands, run_start = [], None
+    ts = view.index
+    for i in range(len(view)):
+        try:
+            _name, kz = sessions.session_of(ts[i])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            kz = False
+        if kz and run_start is None:
+            run_start = i
+        if (not kz or i == len(view) - 1) and run_start is not None:
+            run_end = i
+            bands.append({"from": _epoch(ts[run_start]),
+                          "to": _epoch(ts[run_end]),
+                          "fill": "rgba(247,185,36,0.07)"})
+            run_start = None
+    return bands
+
+
+def _swing_markers(state, view, start: int) -> list:
+    """HH/HL/LH/LL swing markers at their own bars."""
+    out = []
+    times = [_epoch(t) for t in view.index]
+    for pts, kind in ((state.recent_swing_highs, "high"),
+                      (state.recent_swing_lows, "low")):
+        prev = None
+        for p in sorted(pts, key=lambda q: q.index):
+            if kind == "high":
+                lab = "H" if prev is None else \
+                    ("HH" if p.price > prev else "LH")
+            else:
+                lab = "L" if prev is None else \
+                    ("HL" if p.price > prev else "LL")
+            prev = p.price
+            pos = p.index - start
+            if 0 <= pos < len(times):
+                out.append({
+                    "time": times[pos],
+                    "position": "aboveBar" if kind == "high"
+                    else "belowBar",
+                    "color": "#6e7686",
+                    "shape": "arrowDown" if kind == "high"
+                    else "arrowUp",
+                    "text": lab})
+    return out
+
+
+def _heikin_ashi(view):
+    o, h, l, c = (view[k].to_numpy(dtype=float)
+                  for k in ("open", "high", "low", "close"))
+    ha_c = (o + h + l + c) / 4.0
+    ha_o = np.empty_like(ha_c)
+    if len(ha_c):
+        ha_o[0] = (o[0] + c[0]) / 2.0
+        for i in range(1, len(ha_c)):
+            ha_o[i] = (ha_o[i - 1] + ha_c[i - 1]) / 2.0
+    import pandas as pd
+    return pd.DataFrame(
+        {"open": ha_o,
+         "high": np.maximum.reduce([h, ha_o, ha_c]),
+         "low": np.minimum.reduce([l, ha_o, ha_c]),
+         "close": ha_c}, index=view.index)
+
+
+# ------------------------------------------------------------ render()
+def build_render_model(df, state, signal=None, *, style="classic",
+                       window=120, margin=12, features=None,
+                       annotation_lines=(), instrument="XAUUSD",
+                       timeframe="H1") -> dict:
+    """The JSON model for one ``engine.render`` chart.
+
+    Mirrors the matplotlib renderer's drawing rules exactly
+    (window, zone relevance caps, premium/discount, pools,
+    trendlines, fib relevance, trade levels + 2R, crop) — the
+    medium changes, the read does not.
+    """
+    sig_i = state.index
+    if style == "signal":
+        window = window if window != 120 else 64
+    start = max(0, sig_i - window + 1)
+    view = df.iloc[start:sig_i + 1]
+    dark = style == "blueprint"
+    cfg: dict = {
+        "style": style, "dark": dark,
+        "width": 1200 if style == "signal" else 1600,
+        "height": 1500 if style == "signal" else 1000,
+        "rightOffset": margin,
+        "fontSize": 17 if style == "signal" else 15,
+        "volumePane": True, "topMargin": 0.09,
+        "bars": tv_page._bars_json(
+            _heikin_ashi(view) if style == "heikin_ashi" else view),
+        "volume": None if style == "signal"
+        else tv_page._volume_json(view),
+        "lines": [], "bands": [], "timeBands": [],
+        "markers": [], "lineSeries": [], "ledger": list(
+            annotation_lines),
+        "header": {"instrument": instrument, "timeframe": timeframe,
+                   "style": style},
+    }
+    if style == "line":
+        cfg["seriesType"] = "area"
+    if dark:
+        cfg["candleColors"] = {
+            "up": "rgba(38,166,154,0.55)",
+            "down": "rgba(239,83,80,0.55)"}
+    if style == "signal":
+        cfg["candleColors"] = {"up": "#1b7f75", "down": "#d43d3a"}
+        cfg["_crop_mult"] = 1.2
+    candidates: list[float] = []
+    times = [_epoch(t) for t in view.index]
+
+    if style != "signal":
+        cfg["timeBands"] = _killzone_bands(view)
+        rh, rl = state.range_high, state.range_low
+        if np.isfinite(rh) and np.isfinite(rl) and rh > rl:
+            eq = 0.5 * (rh + rl)
+            cfg["bands"] += [
+                {"top": float(rh), "bottom": float(eq),
+                 "fill": "rgba(239,83,80,0.05)"},
+                {"top": float(eq), "bottom": float(rl),
+                 "fill": "rgba(38,166,154,0.05)"}]
+            cfg["lines"].append(_line(eq, "#6e7686", "EQ",
+                                      width=1, style=_DASHED))
+        if features is not None:
+            fwin = features[start:sig_i + 1]
+
+            def _series(vals, color, width=1):
+                pts = [{"time": t, "value": float(v)}
+                       for t, v in zip(times, vals)
+                       if np.isfinite(v)]
+                if len(pts) > 1:
+                    cfg["lineSeries"].append(
+                        {"color": color, "width": width,
+                         "points": pts})
+            _series([f.ichimoku.cloud_top for f in fwin],
+                    "rgba(38,166,154,0.55)")
+            _series([f.ichimoku.cloud_bottom for f in fwin],
+                    "rgba(239,83,80,0.55)")
+            _series([f.bollinger.upper for f in fwin], "#5b8def")
+            _series([f.bollinger.mid for f in fwin], "#5b8def")
+            _series([f.bollinger.lower for f in fwin], "#5b8def")
+        # Zones: nearest-first relevance caps (the drawing rule).
+        for g in sorted(state.active_fvgs,
+                        key=lambda z: abs(z.midpoint - state.close))[:6]:
+            col = _UP if g.direction == 1 else _DOWN
+            pos = max(g.created_at, start) - start
+            cfg["bands"].append({
+                "top": float(g.top), "bottom": float(g.bottom),
+                "from": times[pos] if 0 <= pos < len(times) else None,
+                "fill": ("rgba(38,166,154,0.16)" if g.direction == 1
+                         else "rgba(239,83,80,0.16)"),
+                "stroke": col})
+            # No axis chip for the FVG mid: the band + stroke is
+            # the object; a chip per zone piles onto trade labels.
+            cfg["lines"].append(_line(g.midpoint, col, "",
+                                      width=1, style=_DOTTED))
+        for ob in sorted(state.active_obs,
+                         key=lambda z: abs(
+                             0.5 * (z.top + z.bottom) - state.close))[:4]:
+            col = _UP if ob.direction == 1 else _DOWN
+            pos = max(ob.created_at, start) - start
+            cfg["bands"].append({
+                "top": float(ob.top), "bottom": float(ob.bottom),
+                "from": times[pos] if 0 <= pos < len(times) else None,
+                "fill": ("rgba(38,166,154,0.07)" if ob.direction == 1
+                         else "rgba(239,83,80,0.07)"),
+                "stroke": col})
+        cfg["markers"] += _swing_markers(state, view, start)
+        for p in state.pools_above:
+            cfg["lines"].append(_line(
+                p.price, "#e08a00", f"BSL {_fmt(p.price)} x{p.strength}",
+                width=1, style=_DASHED))
+        for p in state.pools_below:
+            cfg["lines"].append(_line(
+                p.price, "#00838f", f"SSL {_fmt(p.price)} x{p.strength}",
+                width=1, style=_DASHED))
+        fs = getattr(state, "features", None)
+        if fs is not None:
+            for line in fs.trendlines.active:
+                xa = max(start, line.anchor1_index)
+                pts = [{"time": times[xa - start],
+                        "value": float(line.price_at(xa))},
+                       {"time": times[-1],
+                        "value": float(line.price_at(sig_i))}]
+                cfg["lineSeries"].append({
+                    "color": "#7e57c2" if line.direction == 1
+                    else "#5c6bc0", "width": 2, "points": pts})
+            fib = fs.fib
+            relevant = fib.at_fib or fib.in_ote_long \
+                or fib.in_ote_short
+            if fib.levels and (relevant or style == "blueprint"):
+                for frac, price in fib.levels:
+                    cfg["lines"].append(_line(
+                        price, "#8d6e00", f"Fib {frac:.3f}",
+                        width=1, style=_DOTTED))
+
+    if signal is not None:
+        d = signal.direction
+        zlo, zhi = signal.entry_zone
+        cfg["bands"].append({
+            "top": float(zhi), "bottom": float(zlo),
+            "from": times[-1], "fill": "rgba(247,185,36,0.28)",
+            "stroke": "#f7b924"})
+        cfg["lines"].append(_line(signal.entry_ref, "#c99700",
+                                  f"ENTRY {_fmt(signal.entry_ref)}",
+                                  width=3))
+        cfg["lines"].append(_line(signal.invalidation, "#d32f2f",
+                                  f"STOP {_fmt(signal.invalidation)}",
+                                  width=3))
+        risk = abs(signal.entry_ref - signal.invalidation)
+        for j, t in enumerate(signal.targets):
+            cfg["lines"].append(_line(t, "#2e7d32",
+                                      f"T{j + 1} {_fmt(t)}",
+                                      width=2, style=_DASHED))
+        if risk > 0:
+            t2r = signal.entry_ref + d * 2.0 * risk
+            if style != "signal" or not any(
+                    abs(t2r - t) < 0.25 * risk
+                    for t in signal.targets):
+                cfg["lines"].append(_line(t2r, "#2e7d32", "2R",
+                                          width=1, style=_DOTTED))
+        cfg["markers"].append({
+            "time": times[-1],
+            "position": "belowBar" if d == 1 else "aboveBar",
+            "color": "#f7b924",
+            "shape": "arrowUp" if d == 1 else "arrowDown",
+            "text": ""})
+        candidates += [signal.invalidation, signal.entry_ref] \
+            + list(signal.targets)
+        cfg["header"].update({
+            "direction": d, "score_value": float(signal.score),
+            "kind": str(signal.kind),
+            "is_golden": bool(getattr(signal, "is_golden", False)),
+            "entry": float(signal.entry_ref),
+            "zone": [float(zlo), float(zhi)],
+            "stop": float(signal.invalidation),
+            "targets": [float(t) for t in signal.targets],
+            "atr": float(getattr(signal, "atr", 0.0) or 0.0)})
+    ts = state.timestamp
+    cfg["header"]["timestamp"] = ts.strftime("%Y-%m-%d %H:%M UTC") \
+        if hasattr(ts, "strftime") else str(ts)
+    return _finish_cfg(cfg, candidates)
+
+
+# ------------------------------------------------------- render_mt5_signal
+def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
+                      verdict, bias_d1, bias_h4, trigger, clock,
+                      entry, stop, broker_stop, fill_price,
+                      targets) -> list:
+    """The verdict box lines — ONE builder for both rungs, so the
+    JS page and the matplotlib fallback can never disagree."""
+    arrow = "▲ LONG" if direction == 1 else \
+        "▼ SHORT" if direction == -1 else "FLAT"
+    lines = [f"{arrow} {instrument} — {playbook} · {shown_score}"]
+    if verdict is not None:
+        lines.append(f"D1 {bias_d1:+d} / H4 {bias_h4:+d}"
+                     + (f" / {trigger}" if trigger != "?" else "")
+                     + f" / {clock}")
+        parts = []
+        amd = verdict.get("amd_phase")
+        if amd not in (None, "?"):
+            parts.append(f"AMD: {amd}")
+        qm_status = (verdict.get("qm") or {}).get("status")
+        if qm_status not in (None, "?"):
+            parts.append(f"QM: {qm_status}")
+        vol = (verdict.get("volume") or {}).get("volume_ratio")
+        if vol not in (None, "?"):
+            parts.append(f"vol: {vol}")
+        if parts:
+            lines.append(" · ".join(parts))
+    stop_line = f"Entry {_fmt(entry)} · Stop {_fmt(stop)} (structural)"
+    stop_line += (f" · Broker SL {_fmt(broker_stop)}"
+                  if broker_stop is not None
+                  else " · Broker SL pending at placement")
+    if fill_price is not None:
+        stop_line += f" · Fill {_fmt(fill_price)}"
+    lines.append(stop_line)
+    shown, total = chart_targets(targets, entry=entry,
+                                 direction=direction)
+    if total > len(shown):
+        lines.append(f"Targets charted: first {len(shown) - 1} "
+                     f"+ ladder top, of {total} planned legs")
+    return lines
+
+
+def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
+                           direction=0, verdict=None, playbook="",
+                           score=None, decision_score=None,
+                           broker_stop=None, instrument="XAUUSD",
+                           fill_price=None, window=120, h4=None,
+                           entry_frame=None, entry_clock=None,
+                           style="classic", h4_window=60,
+                           entry_window=60, nearby_zones=None,
+                           fib_levels=None, fib_range=None,
+                           ote_band=None, qm_pattern=None,
+                           clocks=None, frames=None) -> list:
+    """The three study-panel models, mirroring
+    ``engine.render_mt5_signal``'s panel resolution and studies."""
+    targets = list(targets or [])
+    risk = (abs(entry - broker_stop) if broker_stop is not None
+            else abs(entry - stop))
+    shown_score = score_text(decision_score, fallback=score)
+    clock = entry_clock or (verdict or {}).get("entry_clock") or "M15"
+    if clocks is not None:
+        clock = clocks.entry_tf
+    bias_d1 = (verdict or {}).get("bias_d1", 0)
+    bias_h4 = (verdict or {}).get("bias_h4", 0)
+    trigger = (verdict or {}).get("trigger") or "?"
+    if clocks is not None:
+        all_frames = dict(frames or {})
+        if all_frames.get("H1") is None and h1 is not None:
+            all_frames["H1"] = h1
+        panels = [
+            [all_frames.get(clocks.management_tf), window,
+             f"{clocks.management_tf} — trade", False, None,
+             clocks.management_tf == "H1"],
+            [all_frames.get(clocks.context_tf), h4_window,
+             (f"{clocks.context_tf} — context · D1 bias {bias_d1:+d}"
+              f" · H4 bias {bias_h4:+d}"), True, None,
+             clocks.context_tf == "H1"],
+            [all_frames.get(clocks.entry_tf), entry_window,
+             f"{clocks.entry_tf} — entry", False, "ENTRY",
+             clocks.entry_tf == "H1"]]
+        if trigger != "?":
+            for p, tf in zip(panels, (clocks.management_tf,
+                                      clocks.context_tf,
+                                      clocks.entry_tf)):
+                if tf == "H1":
+                    p[4] = f"TRIGGER {trigger}"
+                    break
+        panel_tfs = [clocks.management_tf, clocks.context_tf,
+                     clocks.entry_tf]
+    else:
+        h1_role = panel_role("H1", playbook=playbook, entry_clock=clock)
+        h1_title = f"H1 — {h1_role}"
+        if trigger != "?":
+            h1_title += f": {trigger}"
+        panels = [
+            [h4, h4_window,
+             (f"H4 — structure · D1 bias {bias_d1:+d} · "
+              f"H4 bias {bias_h4:+d}"), True, None, False],
+            [h1, window, h1_title, False,
+             f"TRIGGER {trigger}" if trigger != "?" else None, True],
+            [entry_frame, entry_window, f"{clock} — entry", False,
+             "ENTRY", False]]
+        panel_tfs = ["H4", "H1", clock]
+    verdict_lines = mt5_verdict_lines(
+        direction=direction, instrument=instrument,
+        playbook=playbook, shown_score=shown_score, verdict=verdict,
+        bias_d1=bias_d1, bias_h4=bias_h4, trigger=trigger,
+        clock=clock, entry=entry, stop=stop, broker_stop=broker_stop,
+        fill_price=fill_price, targets=targets)
+    dark = style == "blueprint"
+    out = []
+    verdict_done = False
+    for pi, (frame, win, title, show_zone, marker, is_h1) \
+            in enumerate(panels):
+        cfg: dict = {
+            "style": style, "dark": dark, "width": 1600,
+            "height": 560, "rightOffset": 12, "fontSize": 15, "volumePane": True,
+            "topMargin": 0.09,
+            "bars": [], "volume": None, "lines": [], "bands": [],
+            "timeBands": [], "markers": [], "lineSeries": [],
+            "ledger": [], "header": {
+                "instrument": instrument, "title": title,
+                "playbook": playbook, "score": shown_score,
+                "tf": panel_tfs[pi]}}
+        if dark:
+            cfg["candleColors"] = {
+                "up": "rgba(38,166,154,0.55)",
+                "down": "rgba(239,83,80,0.55)"}
+        if frame is None or len(frame) == 0:
+            cfg["unavailable"] = (
+                f"{title.split(' —')[0]} frame unavailable — "
+                "panel not charted (no bars invented)")
+            out.append(cfg)
+            continue
+        view = frame.iloc[-win:]
+        times = [_epoch(t) for t in view.index]
+        cfg["bars"] = tv_page._bars_json(view)
+        cfg["volume"] = tv_page._volume_json(view)
+        cfg["timeBands"] = _killzone_bands(view)
+        candidates = [stop, entry] + list(targets)
+        if broker_stop is not None:
+            candidates.append(broker_stop)
+        if fill_price is not None:
+            candidates.append(fill_price)
+        if show_zone and zone is not None:
+            ztop = float(zone.get("top", 0) or 0)
+            zbot = float(zone.get("bottom", 0) or 0)
+            if ztop > zbot > 0:
+                cfg["bands"].append({
+                    "top": ztop, "bottom": zbot,
+                    "fill": "rgba(247,185,36,0.25)",
+                    "stroke": "#b8860b"})
+                cfg["lines"].append(_line(
+                    ztop, "#b8860b",
+                    f"{panel_tfs[pi]} ZONE {zone.get('kind', '')} "
+                    f"{_fmt(zbot)}–{_fmt(ztop)}",
+                    width=1, style=_DASHED))
+                candidates += [ztop, zbot]
+        for z in nearby_zones or []:
+            lvl = float(z["level"])
+            side, tier = z.get("side", ""), z.get("tier", "")
+            col = (_UP if side == "support"
+                   else _DOWN if side == "resistance" else "#6e7686")
+            tf = str(z.get("tf", "") or "")
+            cfg["lines"].append(_line(
+                lvl, col,
+                f"{tf + ' ' if tf else ''}{tier} {lvl:.1f}",
+                width=2 if tier == "MAJOR" else 1,
+                style=_SOLID if tier == "MAJOR" else _DASHED))
+        if is_h1:
+            if fib_range is not None:
+                lo_r, hi_r = float(fib_range[0]), float(fib_range[1])
+                if hi_r > lo_r:
+                    eq = 0.5 * (lo_r + hi_r)
+                    cfg["bands"] += [
+                        {"top": hi_r, "bottom": eq,
+                         "fill": "rgba(239,83,80,0.045)"},
+                        {"top": eq, "bottom": lo_r,
+                         "fill": "rgba(38,166,154,0.045)"}]
+                    cfg["lines"].append(_line(
+                        eq, "#6e7686", "EQ", width=1, style=_DASHED))
+            for frac, price in fib_levels or []:
+                cfg["lines"].append(_line(
+                    price, "#8d6e00", f"Fib {frac:.3f}",
+                    width=1, style=_DASHED))
+            if ote_band is not None and ote_band[1] > ote_band[0]:
+                cfg["bands"].append({
+                    "top": float(ote_band[1]),
+                    "bottom": float(ote_band[0]),
+                    "fill": "rgba(141,110,0,0.10)"})
+                cfg["lines"].append(_line(
+                    ote_band[1], "#8d6e00", "OTE",
+                    width=1, style=_DASHED))
+        if pi == 2 and qm_pattern:
+            for key, label, style_ in (
+                    ("head", "QM HEAD", _DOTTED),
+                    ("neckline", "QM NECKLINE", _DASHED),
+                    ("level", "QM LEVEL", _LARGE_DASHED)):
+                if qm_pattern.get(key) is not None:
+                    v = float(qm_pattern[key])
+                    cfg["lines"].append(_line(
+                        v, "#8e24aa", f"{label} {_fmt(v)}",
+                        width=2, style=style_))
+                    candidates.append(v)
+            touch = qm_pattern.get("touch_ts")
+            if touch is not None:
+                import pandas as pd
+                try:
+                    pos = view.index.get_loc(pd.Timestamp(touch))
+                except (KeyError, TypeError, ValueError):
+                    pos = None
+                if isinstance(pos, (int, np.integer)) \
+                        and 0 <= pos < len(times):
+                    cfg["markers"].append({
+                        "time": times[pos], "position": "aboveBar",
+                        "color": "#8e24aa", "shape": "circle",
+                        "text": "QM TOUCH"})
+        # Shared trade levels, identical on every panel.
+        cfg["lines"].append(_line(entry, "#c99700",
+                                  f"ENTRY {_fmt(entry)}", width=3))
+        cfg["lines"].append(_line(
+            stop, "#d32f2f", f"STOP {_fmt(stop)} (structural)",
+            width=3))
+        if broker_stop is not None:
+            cfg["lines"].append(_line(
+                broker_stop, "#ff7043",
+                f"BROKER SL {_fmt(broker_stop)}", width=3))
+        shown, total = chart_targets(targets, entry=entry,
+                                     direction=direction)
+        for rank, t in shown:
+            cfg["lines"].append(_line(
+                t, "#2e7d32",
+                f"T{rank} {_fmt(t)}"
+                + (" (ladder top)" if rank == total and total > 3
+                   else ""), width=2, style=_DASHED))
+        if risk > 0 and direction:
+            cfg["lines"].append(_line(
+                entry + direction * 2.0 * risk, "#2e7d32", "2R",
+                width=1, style=_DOTTED))
+        if fill_price is not None:
+            cfg["lines"].append(_line(
+                fill_price, "#7e57c2", f"FILL {_fmt(fill_price)}",
+                width=3, style=_DASHED))
+        if marker is not None:
+            cfg["markers"].append({
+                "time": times[-1], "position": "aboveBar",
+                "color": "#7e57c2", "shape": "arrowDown",
+                "text": marker})
+        if not verdict_done:
+            cfg["ledger"] = verdict_lines
+            verdict_done = True
+        out.append(_finish_cfg(cfg, candidates))
+    return out
+
+
+# ---------------------------------------------------------------- pages
+_PAGE_CSS = """
+*{box-sizing:border-box}html,body{margin:0;padding:0}
+body{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',
+Arial,sans-serif;background:%(bg)s;color:%(fg)s;overflow:hidden}
+.hdr{padding:14px 20px 8px;border-bottom:1px solid %(edge)s}
+.hdr .row1{display:flex;align-items:baseline;gap:14px}
+.sym{font-size:30px;font-weight:800;letter-spacing:.02em}
+.dim{color:%(muted)s;font-size:17px}
+.role{margin-left:auto;font-size:17px;font-weight:700;
+color:%(muted)s;text-align:right}
+.ohlc{font-size:16px;color:%(muted)s;margin-top:4px;
+font-variant-numeric:tabular-nums}
+.ohlc b{color:%(fg)s}
+.ledger{padding:8px 20px;font-family:ui-monospace,'DejaVu Sans Mono',
+monospace;font-size:14.5px;line-height:1.45;color:%(fg)s;
+border-top:1px solid %(edge)s;columns:2;column-gap:36px}
+.foot{padding:4px 20px 8px;font-size:12.5px;color:%(muted)s}
+.msg{display:flex;align-items:center;justify-content:center;
+font-size:22px;color:%(muted)s}
+.signal-hdr{padding:26px 30px 18px}
+.signal-hdr .dir{font-size:52px;font-weight:800}
+.signal-hdr .score{float:right;font-size:40px;font-weight:800}
+.signal-hdr .lv{font-size:30px;font-weight:700;margin-top:14px;
+font-variant-numeric:tabular-nums}
+.signal-hdr .sub{font-size:21px;color:%(muted)s;margin-top:10px}
+"""
+
+_THEMES = {
+    False: {"bg": "#ffffff", "fg": "#131722", "muted": "#6e7686",
+            "edge": "#e6e8ee"},
+    True: {"bg": "#131722", "fg": "#d1d4dc", "muted": "#8b93a7",
+           "edge": "#232a38"},
+}
+
+
+def _esc(text) -> str:
+    return _html.escape(str(text), quote=True)
+
+
+def build_chart_page(cfg: dict) -> str:
+    """One self-contained LWC page from a model cfg (screenshot
+    geometry = cfg width/height)."""
+    width, height = int(cfg["width"]), int(cfg["height"])
+    dark = bool(cfg.get("dark"))
+    theme = _THEMES[dark]
+    header = cfg.get("header") or {}
+    ledger = cfg.get("ledger") or []
+    style = cfg.get("style")
+    if style == "signal" and header.get("direction") is not None:
+        d = header["direction"]
+        tint = "#e9f6f3" if d == 1 else "#fdecea" if d == -1 \
+            else theme["bg"]
+        dir_col = "#1b7f75" if d == 1 else "#d43d3a"
+        arrow = "▲ LONG" if d == 1 else "▼ SHORT"
+        golden = "  ★ GOLDEN" if header.get("is_golden") else ""
+        risk = abs(header["entry"] - header["stop"])
+        risk_txt = f"STOP&nbsp;&nbsp;{_fmt(header['stop'])}"
+        if header.get("atr", 0) > 0 and risk > 0:
+            risk_txt += (f"&nbsp;&nbsp;&nbsp;risk {risk:.1f} "
+                         f"({risk / header['atr']:.2f}× ATR)")
+        targets = "&nbsp;&nbsp;&nbsp;&nbsp;".join(
+            f"T{j + 1} {_fmt(t)}"
+            for j, t in enumerate(header.get("targets") or []))
+        header_html = (
+            f'<div class="signal-hdr" style="background:{tint}">'
+            f'<span class="score">score {header["score_value"]:.0f}</span>'
+            f'<div class="dir" style="color:{dir_col}">{arrow} '
+            f'{_esc(header["instrument"])}{golden}</div>'
+            f'<div class="lv" style="color:#8a6d00">ENTRY&nbsp;&nbsp;'
+            f'{_fmt(header["entry"])}'
+            f'<span style="color:{theme["fg"]};font-size:22px">'
+            f'&nbsp;&nbsp;zone {_fmt(header["zone"][0])}–'
+            f'{_fmt(header["zone"][1])}</span></div>'
+            f'<div class="lv" style="color:#d43d3a">{risk_txt}</div>'
+            + (f'<div class="lv" style="color:#1b7f75">{targets}</div>'
+               if targets else "")
+            + f'<div class="sub">{_esc(header.get("kind", ""))} · '
+              f'{_esc(header.get("timestamp", ""))}</div></div>')
+        header_h = 264 if targets else 216
+    elif style == "signal":
+        header_html = (
+            f'<div class="signal-hdr"><div class="dir">'
+            f'{_esc(header.get("instrument", ""))} · '
+            f'{_esc(header.get("timeframe", ""))}</div>'
+            f'<div class="sub">market read · '
+            f'{_esc(header.get("timestamp", ""))}</div></div>')
+        header_h = 170
+    else:
+        title = header.get("title") or " · ".join(
+            x for x in (header.get("timeframe"),
+                        str(header.get("style", "")).replace("_", "-"),
+                        header.get("timestamp")) if x)
+        bits = " · ".join(x for x in (header.get("playbook"),
+                                      header.get("score")) if x)
+        bars = cfg.get("bars") or []
+        ohlc = ""
+        if bars:
+            last = bars[-1]
+            chg = last["close"] - last["open"]
+            col = _UP if chg >= 0 else _DOWN
+            ohlc = (f"O <b>{_fmt(last['open'])}</b> · "
+                    f"H <b>{_fmt(last['high'])}</b> · "
+                    f"L <b>{_fmt(last['low'])}</b> · "
+                    f"C <b style='color:{col}'>"
+                    f"{_fmt(last['close'])}</b>")
+        header_html = (
+            f'<div class="hdr"><div class="row1">'
+            f'<span class="sym">{_esc(header.get("instrument", ""))}'
+            f'</span><span class="dim">{_esc(bits)}</span>'
+            f'<span class="role">{_esc(title)}</span></div>'
+            f'<div class="ohlc">{ohlc}</div></div>')
+        header_h = 96
+    ledger_html = ""
+    ledger_h = 0
+    if ledger and style != "signal":
+        rows = -(-len(ledger) // 2)
+        ledger_h = 16 + 22 * rows
+        ledger_html = '<div class="ledger">' + "".join(
+            f"<div>{_esc(line)}</div>" for line in ledger) + "</div>"
+    foot_h = 30
+    chart_h = height - header_h - ledger_h - foot_h
+    chart_cfg = dict(cfg)
+    chart_cfg["width"] = width - 8
+    chart_cfg["height"] = chart_h
+    if cfg.get("unavailable"):
+        body_chart = (f'<div class="msg" style="height:{chart_h}px">'
+                      f'{_esc(cfg["unavailable"])}</div>')
+        scripts = ""
+    else:
+        body_chart = (f'<div id="chart" style="width:{width - 8}px;'
+                      f'height:{chart_h}px;margin:0 4px"></div>')
+        scripts = (
+            f"<script>{tv_page.lwc_js()}</script>"
+            f'<script id="chart-cfg" type="application/json">'
+            f"{tv_page._json_for_html(chart_cfg)}</script>"
+            f"<script>{tv_page.CHART_BUILDER_JS}</script>"
+            "<script>(function(){const cfg=JSON.parse(document."
+            "getElementById('chart-cfg').textContent);"
+            "window.GsChart.build(document.getElementById('chart'),"
+            "cfg,{interactive:false,dark:!!cfg.dark,"
+            "fontSize:cfg.fontSize||15});})();</script>")
+    return (
+        '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
+        f"<title>{_esc(header.get('instrument', 'GoldenSwing'))} "
+        f"{_esc(style or '')}</title>"
+        f"<style>{_PAGE_CSS % theme}</style></head><body>"
+        f"{header_html}{body_chart}{ledger_html}"
+        '<div class="foot">TradingView Lightweight Charts™ · '
+        "the journal record, rendered</div>"
+        f"{scripts}</body></html>")
+
+
+def screenshot_page(page: str, *, width: int, height: int):
+    """(png, rung) or None — the shared screenshot ladder."""
+    if forced_matplotlib():
+        return None
+    return screenshot.screenshot_html(page, width=width, height=height)
+
+
+def stamp(png: bytes, rung: str | None) -> bytes:
+    return screenshot.stamp_png_text(png, {
+        "Software": "GoldenSwing charts",
+        "Renderer": (f"lightweight-charts-{tv_page.LWC_VERSION}"
+                     f"+{rung}" if rung else "matplotlib-fallback")})
+
+
+# ---------------------------------------------------------------- bento
+def build_bento_model(stats: dict, *, kind: str,
+                      ticker_text: str | None = None) -> dict:
+    """The bento card model: every formatted string the desk /
+    recap cards draw, computed ONCE here so the JS page and the
+    matplotlib fallback render the same numbers and the same
+    honesty language. ``kind`` is "desk" or "recap"."""
+    if kind not in ("desk", "recap"):
+        raise ValueError(f"unknown bento kind {kind!r}")
+    day = str(stats.get("day") or "")
+    pnl = float(stats.get("pnl") or 0.0)
+    r_net = float(stats.get("r_net") or 0.0)
+    trades = int(stats.get("trades") or 0)
+    wins = int(stats.get("wins") or 0)
+    losses = int(stats.get("losses") or 0)
+    win_rate = stats.get("win_rate")
+    open_positions = stats.get("open_positions")
+    equity = stats.get("equity")
+    balance = stats.get("balance")
+    currency = str(stats.get("currency") or "")
+    drawdown = stats.get("drawdown_pct")
+    limit = float(stats.get("drawdown_limit") or 0.15)
+    halted = bool(stats.get("halted"))
+    halt_reason = str(stats.get("halt_reason") or "")
+    target = stats.get("monthly_target")
+    month_pnl = stats.get("month_pnl")
+    month_pct = stats.get("month_pct")
+    month_label = str(stats.get("month_label") or "")
+    if trades:
+        pnl_sub = f"{r_net:+.2f}R · {trades} closed · {wins}W / {losses}L"
+    else:
+        pnl_sub = "no closed trades — nothing realized"
+    if currency:
+        pnl_sub = currency + " · " + pnl_sub
+    model: dict = {
+        "kind": kind, "day": day,
+        "width": 1200, "height": 627 if kind == "desk" else 700,
+        "halted": halted,
+        "halt_badge": ("RISK HALT ACTIVE"
+                       + (f" — {halt_reason[:80]}" if halt_reason
+                          else "")) if halted else None,
+        "pnl": pnl, "pnl_text": f"{pnl:+,.2f}", "pnl_sub": pnl_sub,
+        "win_rate_text": (None if win_rate is None
+                          else f"{float(win_rate):.0f}%"),
+        "win_rate_sub": f"{wins}W / {losses}L of {trades} closed",
+        "win_rate_unavailable": "no closed trades this day",
+        "trades": trades,
+        "equity_text": (None if equity is None
+                        else f"{float(equity):,.2f}"),
+        "equity_sub": None,
+        "equity_unavailable": "account read n/a",
+        "drawdown": drawdown, "drawdown_limit": limit,
+        "drawdown_label": f"DAY DRAWDOWN vs {limit:.0%} DAILY HALT",
+        "ticker_text": ticker_text,
+    }
+    if equity is not None and balance is not None:
+        bal = f"bal {float(balance):,.2f}"
+        if currency:
+            bal += " " + currency
+        model["equity_sub"] = bal
+    if kind == "desk":
+        sub = "closed" if trades else "nothing closed"
+        if trades and open_positions is not None:
+            sub += f" · {int(open_positions)} open"
+        model["trades_sub"] = sub
+    else:
+        model["open_text"] = (None if open_positions is None
+                              else str(int(open_positions)))
+        model["open_unavailable"] = "read n/a"
+    if target is not None:
+        lab = "MONTH TARGET"
+        if month_label:
+            lab += " — " + month_label.upper()
+        strip = {"label": lab, "pct": month_pct,
+                 "unavailable": month_pnl is None or month_pct is None}
+        if not strip["unavailable"]:
+            strip["pct_text"] = f"{float(month_pct):+.0f}%"
+            amt = f"{float(month_pnl):+,.2f} of {float(target):,.2f}"
+            if currency:
+                amt += " " + currency
+            strip["amount_text"] = amt
+        model["target"] = strip
+    else:
+        model["target"] = None
+    if drawdown is None:
+        model["drawdown_unavailable"] = (
+            "drawdown unavailable — no day-start balance recorded")
+    else:
+        dd = float(drawdown)
+        model["drawdown_text"] = f"{dd:.1%}"
+        model["drawdown_frac"] = (max(0.0, min(1.0, dd / limit))
+                                  if limit > 0 else 0.0)
+        if halted:
+            model["drawdown_state"] = "HALTED"
+            model["drawdown_state_down"] = True
+        elif dd >= limit:
+            model["drawdown_state"] = "at / over the halt"
+            model["drawdown_state_down"] = True
+        else:
+            model["drawdown_state"] = f"{limit - dd:.1%} of room"
+            model["drawdown_state_down"] = False
+    return model
+
+
+_BENTO_CSS = """
+*{box-sizing:border-box}html,body{margin:0;padding:0}
+body{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',
+Arial,sans-serif;background:#ffffff;color:#131722;overflow:hidden;
+padding:20px 24px 14px;height:100vh;display:flex;flex-direction:column}
+.hdr{display:flex;align-items:baseline;gap:18px;
+border-bottom:2px solid #e6e8ee;padding-bottom:12px}
+.wordmark{font-size:30px;font-weight:800;letter-spacing:.03em}
+.sub{font-size:17px;font-weight:700;color:#6e7686;letter-spacing:.08em}
+.day{margin-left:auto;font-family:ui-monospace,monospace;
+font-size:19px;color:#6e7686}
+.halt{text-align:center;color:#ef5350;font-weight:800;
+font-size:17px;margin-top:10px}
+.grid{display:grid;grid-template-columns:1.45fr 1fr;gap:14px;
+margin-top:14px;flex:1;min-height:0}
+.tile{background:#f7f8fa;border:1px solid #e6e8ee;border-radius:14px;
+padding:14px 20px;overflow:hidden}
+.label{font-size:14px;font-weight:800;letter-spacing:.09em;
+color:#6e7686}
+.hero{font-family:ui-monospace,'DejaVu Sans Mono',monospace;
+font-size:60px;font-weight:800;text-align:center;margin:12px 0 4px;
+font-variant-numeric:tabular-nums}
+.hero-sub{text-align:center;font-size:17px}
+.big{font-family:ui-monospace,'DejaVu Sans Mono',monospace;
+font-size:44px;font-weight:800;text-align:center;margin:8px 0 2px;
+font-variant-numeric:tabular-nums}
+.mid{font-family:ui-monospace,'DejaVu Sans Mono',monospace;
+font-size:36px;font-weight:800;text-align:center;margin:6px 0 2px;
+font-variant-numeric:tabular-nums}
+.tile-sub{text-align:center;color:#6e7686;font-size:15px}
+.dash{font-family:ui-monospace,monospace;font-size:38px;
+font-weight:800;text-align:center;color:#6e7686;margin:6px 0 0}
+.right{display:grid;grid-template-rows:1fr 1fr;gap:14px}
+.pair{display:grid;grid-template-columns:1fr 1.5fr;gap:14px}
+.strip{margin-top:12px;padding:12px 20px;display:flex;align-items:center;gap:18px}
+.strip .label{white-space:nowrap}
+.bar{position:relative;flex:1;height:16px;background:#e6e8ee;
+border-radius:4px}
+.bar .fill{position:absolute;left:0;top:0;bottom:0;background:#9aa3b2;
+border-radius:4px}
+.bar .fill.down{background:#ef5350}
+.bar .tick{position:absolute;right:0;top:-6px;bottom:-6px;width:3px;
+background:#ef5350}
+.bar .tick.neutral{background:#6e7686}
+.bar .tick-lab{position:absolute;right:0;top:-24px;font-size:11px;
+font-weight:800;color:#ef5350}
+.mono{font-family:ui-monospace,monospace;font-variant-numeric:
+tabular-nums}
+.ticker{text-align:center;font-family:ui-monospace,monospace;
+font-size:18px}
+.foot{margin-top:12px;color:#6e7686;font-size:15px}
+.dd-num{font-size:20px;font-weight:800}
+.dd-state{color:#6e7686;font-size:14px;text-align:right}
+.dd-state.down{color:#ef5350}
+"""
+
+
+def build_bento_page(model: dict) -> str:
+    """The desk/recap bento card as a self-contained HTML page
+    (Magic UI Bento Grid composition, one accent: P&L sign)."""
+    kind = model["kind"]
+    accent = "#26a69a" if model["pnl"] > 0 else \
+        "#ef5350" if model["pnl"] < 0 else "#6e7686"
+    if kind == "desk":
+        header = ('<span class="wordmark">GOLDENSWING</span>'
+                  '<span class="sub">DAILY DESK</span>')
+    else:
+        header = ('<span class="wordmark" style="font-size:24px">'
+                  "GOLDENSWING — DAILY RECAP</span>")
+    halt = (f'<div class="halt">{_esc(model["halt_badge"])}</div>'
+            if model.get("halt_badge") else "")
+    if model["win_rate_text"] is None:
+        wr = (f'<div class="dash">—</div><div class="tile-sub">'
+              f'{_esc(model["win_rate_unavailable"])}</div>')
+    else:
+        wr = (f'<div class="big">{_esc(model["win_rate_text"])}</div>'
+              f'<div class="tile-sub">'
+              f'{_esc(model["win_rate_sub"])}</div>')
+    if kind == "desk":
+        left_small = (
+            f'<div class="tile"><div class="label">TRADES</div>'
+            f'<div class="mid">{model["trades"]}</div>'
+            f'<div class="tile-sub">{_esc(model["trades_sub"])}'
+            "</div></div>")
+    elif model["open_text"] is None:
+        left_small = (
+            '<div class="tile"><div class="label">OPEN</div>'
+            f'<div class="dash">—</div><div class="tile-sub">'
+            f'{_esc(model["open_unavailable"])}</div></div>')
+    else:
+        left_small = (
+            '<div class="tile"><div class="label">OPEN</div>'
+            f'<div class="mid">{_esc(model["open_text"])}</div>'
+            '<div class="tile-sub">positions</div></div>')
+    if model["equity_text"] is None:
+        equity = (
+            '<div class="tile"><div class="label">EQUITY</div>'
+            f'<div class="dash">—</div><div class="tile-sub">'
+            f'{_esc(model["equity_unavailable"])}</div></div>')
+    else:
+        sub = (f'<div class="tile-sub">{_esc(model["equity_sub"])}'
+               "</div>" if model.get("equity_sub") else "")
+        equity = (
+            '<div class="tile"><div class="label">EQUITY</div>'
+            f'<div class="mid" style="font-size:27px">'
+            f'{_esc(model["equity_text"])}</div>{sub}</div>')
+    strips = ""
+    target = model.get("target")
+    if target is not None:
+        if target["unavailable"]:
+            body = ('<span style="color:#6e7686">— month-to-date '
+                    "P&L unavailable</span>")
+        else:
+            frac = max(0.0, min(1.0, float(target["pct"]) / 100.0))
+            body = (
+                f'<div class="bar"><div class="fill" '
+                f'style="width:{frac * 100:.1f}%"></div>'
+                '<div class="tick neutral"></div></div>'
+                f'<span class="mono" style="font-size:20px;'
+                f'font-weight:800">{_esc(target["pct_text"])}</span>'
+                f'<span class="mono" style="color:#6e7686">'
+                f'{_esc(target["amount_text"])}</span>')
+        strips += (f'<div class="tile strip"><span class="label">'
+                   f'{_esc(target["label"])}</span>{body}</div>')
+    if model.get("ticker_text"):
+        strips += (f'<div class="tile strip ticker" '
+                   f'style="justify-content:center">'
+                   f'{_esc(model["ticker_text"])}</div>')
+    if model.get("drawdown_unavailable"):
+        dd_body = (f'<div style="text-align:center;color:#6e7686;'
+                   f'font-size:17px;margin-top:14px">'
+                   f'{_esc(model["drawdown_unavailable"])}</div>')
+    else:
+        down = model["drawdown_state_down"]
+        dd_body = (
+            '<div style="display:flex;align-items:center;gap:22px;'
+            'margin-top:18px">'
+            f'<div class="bar"><div class="fill'
+            f'{" down" if down else ""}" '
+            f'style="width:{model["drawdown_frac"] * 100:.1f}%">'
+            '</div><div class="tick"></div>'
+            '<div class="tick-lab">HALT</div></div>'
+            f'<div><div class="mono dd-num">'
+            f'{_esc(model["drawdown_text"])}</div>'
+            f'<div class="dd-state{" down" if down else ""}">'
+            f'{_esc(model["drawdown_state"])}</div></div></div>')
+    foot = ('<div class="foot">Powered by Peacethefirst</div>'
+            if kind == "desk" else "")
+    return (
+        '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
+        f"<title>GoldenSwing {kind}</title>"
+        f"<style>{_BENTO_CSS}</style></head><body>"
+        f'<div class="hdr">{header}<span class="day">'
+        f'{_esc(model["day"])}</span></div>{halt}'
+        '<div class="grid">'
+        '<div class="tile"><div class="label">NET P&amp;L — '
+        "CLOSED TRADES</div>"
+        f'<div class="hero" style="color:{accent}">'
+        f'{_esc(model["pnl_text"])}</div>'
+        f'<div class="hero-sub">{_esc(model["pnl_sub"])}</div></div>'
+        '<div class="right">'
+        f'<div class="tile"><div class="label">WIN RATE</div>{wr}'
+        "</div>"
+        f'<div class="pair">{left_small}{equity}</div>'
+        "</div></div>"
+        f"{strips}"
+        f'<div class="tile" style="margin-top:12px;padding:12px 20px">'
+        f'<div class="label">{_esc(model["drawdown_label"])}</div>'
+        f"{dd_body}</div>{foot}"
+        '<script id="bento-model" type="application/json">'
+        f"{tv_page._json_for_html(model)}</script>"
+        "</body></html>")
+
+
+def render_bento_png(model: dict):
+    """(png, rung) for a bento model, or None for the fallback."""
+    return screenshot_page(build_bento_page(model),
+                           width=model["width"],
+                           height=model["height"])

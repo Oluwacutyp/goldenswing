@@ -249,32 +249,68 @@ function build(el, cfg, opts){
          horzLine: {visible: false, labelVisible: false}},
     rightPriceScale: {borderVisible: false},
     timeScale: {borderVisible: false, timeVisible: true,
-                secondsVisible: false, rightOffset: 2},
+                secondsVisible: false,
+                rightOffset: cfg.rightOffset == null
+                  ? 2 : cfg.rightOffset},
     handleScroll: !!opts.interactive,
     handleScale: !!opts.interactive,
   });
   const out = {chart: chart, lines: [], aux: [], prims: [],
                groups: {}};
-  const candle = chart.addSeries(LWC.CandlestickSeries, {
-    upColor: '#26a69a', downColor: '#ef5350',
-    wickUpColor: '#26a69a', wickDownColor: '#ef5350',
-    borderVisible: false,
-    priceFormat: {type: 'price', precision: 1, minMove: 0.1},
-  });
-  out.candle = candle;
-  candle.setData(cfg.bars || []);
-  if (cfg.volume && cfg.volume.length){
-    const vol = chart.addSeries(LWC.HistogramSeries, {
-      priceScaleId: '', priceLineVisible: false,
-      lastValueVisible: false,
+  // Main series: candlesticks by default; cfg.seriesType 'area'
+  // is the line+structure study (close line/area, same overlays).
+  // cfg.candleColors carries a style's up/down ink (blueprint's
+  // subdued rgba candles, the signal style's deeper pair).
+  const cc = cfg.candleColors || {};
+  let candle;
+  if (cfg.seriesType === 'area'){
+    candle = chart.addSeries(LWC.AreaSeries, {
+      lineColor: '#2962ff', lineWidth: 3,
+      topColor: 'rgba(41,98,255,0.28)',
+      bottomColor: 'rgba(41,98,255,0.02)',
+      priceFormat: {type: 'price', precision: 1, minMove: 0.1},
     });
-    vol.setData(cfg.volume);
-    chart.priceScale('').applyOptions(
-      {scaleMargins: {top: 0.82, bottom: 0}});
-    out.volume = vol;
+    candle.setData((cfg.bars || []).map(function(b){
+      return {time: b.time, value: b.close}; }));
+  } else {
+    candle = chart.addSeries(LWC.CandlestickSeries, {
+      upColor: cc.up || '#26a69a', downColor: cc.down || '#ef5350',
+      wickUpColor: cc.up || '#26a69a',
+      wickDownColor: cc.down || '#ef5350',
+      borderVisible: false,
+      priceFormat: {type: 'price', precision: 1, minMove: 0.1},
+    });
+    candle.setData(cfg.bars || []);
+  }
+  out.candle = candle;
+  if (cfg.volume && cfg.volume.length){
+    if (cfg.volumePane){
+      // Study pages: volume in its own pane (the matplotlib
+      // classic layout), never smeared over the price axis.
+      const pane = chart.addPane();
+      pane.setHeight(Math.round((cfg.height || 600) * 0.16));
+      const vol = chart.addSeries(LWC.HistogramSeries, {
+        priceLineVisible: false, lastValueVisible: false,
+      }, 1);
+      vol.setData(cfg.volume);
+      vol.priceScale().applyOptions({visible: false});
+      out.volume = vol;
+    } else {
+      const vol = chart.addSeries(LWC.HistogramSeries, {
+        priceScaleId: '', priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      vol.setData(cfg.volume);
+      chart.priceScale('').applyOptions(
+        {scaleMargins: {top: 0.82, bottom: 0}});
+      out.volume = vol;
+    }
   }
   chart.priceScale('right').applyOptions(
-    {scaleMargins: {top: 0.05, bottom: 0.21}});
+    {scaleMargins: {top: cfg.topMargin == null ? 0.05 : cfg.topMargin,
+                    bottom: (cfg.volume && cfg.volume.length
+                             && !cfg.volumePane)
+                      ? 0.21 : 0.05}});
   const addLine = function(L){
     const pl = candle.createPriceLine({
       price: L.price, color: L.color, lineWidth: L.width || 2,

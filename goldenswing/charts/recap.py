@@ -47,7 +47,7 @@ _FIGSIZE = (12, 7)           # at 100 dpi -> 1200x700 px
 _DPI = 100
 
 
-def render_daily_recap(stats: dict) -> bytes:
+def _render_daily_recap_mpl(stats: dict) -> bytes:
     """Render the bento daily-recap image from a stats dict.
 
     The dict is built by
@@ -69,24 +69,20 @@ def render_daily_recap(stats: dict) -> bytes:
     """
     day = str(stats.get("day") or "")
     pnl = float(stats.get("pnl") or 0.0)
-    r_net = float(stats.get("r_net") or 0.0)
-    trades = int(stats.get("trades") or 0)
-    wins = int(stats.get("wins") or 0)
-    losses = int(stats.get("losses") or 0)
     win_rate = stats.get("win_rate")
     open_positions = stats.get("open_positions")
     equity = stats.get("equity")
     balance = stats.get("balance")
-    currency = str(stats.get("currency") or "")
     drawdown = stats.get("drawdown_pct")
     limit = float(stats.get("drawdown_limit") or 0.15)
     halted = bool(stats.get("halted"))
     halt_reason = str(stats.get("halt_reason") or "")
     target = stats.get("monthly_target")
     has_target = target is not None
+    from .study_page import build_bento_model
+    _model = build_bento_model(stats, kind="recap")
     month_pnl = stats.get("month_pnl")
     month_pct = stats.get("month_pct")
-    month_label = str(stats.get("month_label") or "")
 
     # Vertical rhythm: with the target strip showing, the middle
     # row steps up to make room for it; without one, every
@@ -133,15 +129,10 @@ def render_daily_recap(stats: dict) -> bytes:
     _tile(ax, 0.02, pnl_y, 0.56, pnl_h)
     _label(ax, 0.045, 0.825, "NET P&L — CLOSED TRADES")
     accent = _UP if pnl > 0 else (_DOWN if pnl < 0 else _MUTED)
-    pnl_s = f"{pnl:+,.2f}"
+    pnl_s = _model["pnl_text"]
     ax.text(0.30, pnl_num_y, pnl_s, fontsize=42, fontweight="bold",
             family=_MONO, color=accent, ha="center", va="center")
-    if trades:
-        sub = f"{r_net:+.2f}R · {trades} closed · {wins}W / {losses}L"
-    else:
-        sub = "no closed trades — nothing realized"
-    if currency:
-        sub = currency + " · " + sub
+    sub = _model["pnl_sub"]
     ax.text(0.30, pnl_sub_y, sub, fontsize=11.5, color=_TEXT,
             ha="center", va="center")
 
@@ -151,10 +142,10 @@ def render_daily_recap(stats: dict) -> bytes:
     if win_rate is None:
         _unavailable(ax, 0.79, wr_unavail_y, "no closed trades this day")
     else:
-        wr_s = f"{float(win_rate):.0f}%"
+        wr_s = _model["win_rate_text"]
         ax.text(0.79, wr_val_y, wr_s, fontsize=30, fontweight="bold",
                 family=_MONO, color=_TEXT, ha="center", va="center")
-        sub = f"{wins}W / {losses}L of {trades} closed"
+        sub = _model["win_rate_sub"]
         ax.text(0.79, wr_sub_y, sub, fontsize=10.5, color=_MUTED,
                 ha="center", va="center")
 
@@ -165,7 +156,7 @@ def render_daily_recap(stats: dict) -> bytes:
         _unavailable(ax, 0.6725, row_unavail_y, "read n/a",
                      value_size=20)
     else:
-        n_s = str(int(open_positions))
+        n_s = _model["open_text"]
         ax.text(0.6725, op_val_y, n_s, fontsize=24, fontweight="bold",
                 family=_MONO, color=_TEXT, ha="center", va="center")
         ax.text(0.6725, op_sub_y, "positions", fontsize=10,
@@ -178,22 +169,18 @@ def render_daily_recap(stats: dict) -> bytes:
         _unavailable(ax, 0.8725, row_unavail_y, "account read n/a",
                      value_size=20)
     else:
-        eq_s = f"{float(equity):,.2f}"
+        eq_s = _model["equity_text"]
         ax.text(0.8725, eq_val_y, eq_s, fontsize=17, fontweight="bold",
                 family=_MONO, color=_TEXT, ha="center", va="center")
         if balance is not None:
-            bal = f"bal {float(balance):,.2f}"
-            if currency:
-                bal = bal + " " + currency
+            bal = _model["equity_sub"]
             ax.text(0.8725, eq_sub_y, bal, fontsize=9.5, color=_MUTED,
                     ha="center", va="center")
 
     # --------------------------------------- month target (owner-set)
     if has_target:
         _tile(ax, 0.02, 0.28, 0.96, 0.07)
-        lab = "MONTH TARGET"
-        if month_label:
-            lab = lab + " — " + month_label.upper()
+        lab = _model["target"]["label"]
         ax.text(0.045, 0.315, lab, fontsize=10.5, fontweight="bold",
                 color=_MUTED, ha="left", va="center")
         if month_pnl is None or month_pct is None:
@@ -203,43 +190,30 @@ def render_daily_recap(stats: dict) -> bytes:
         else:
             _target_bar(ax, x0=0.315, x1=0.60, y=0.297, h=0.022,
                         pct=float(month_pct), tick_label="")
-            pct_s = f"{float(month_pct):+.0f}%"
+            pct_s = _model["target"]["pct_text"]
             ax.text(0.635, 0.315, pct_s, fontsize=13,
                     fontweight="bold", family=_MONO, color=_TEXT,
                     ha="left", va="center")
-            amt = (f"{float(month_pnl):+,.2f} of "
-                   f"{float(target):,.2f}")
-            if currency:
-                amt = amt + " " + currency
+            amt = _model["target"]["amount_text"]
             ax.text(0.955, 0.315, amt, fontsize=10.5, family=_MONO,
                     color=_MUTED, ha="right", va="center")
 
     # ------------------------------------------- drawdown vs daily halt
     _tile(ax, 0.02, 0.05, 0.96, 0.19)
-    limit_s = f"{limit:.0%}"
-    _label(ax, 0.045, 0.205, "DAY DRAWDOWN vs " + limit_s + " DAILY HALT")
+    _label(ax, 0.045, 0.205, _model["drawdown_label"])
     if drawdown is None:
         ax.text(0.5, 0.115,
                 "drawdown unavailable — no day-start balance recorded",
                 fontsize=11.5, color=_MUTED, ha="center", va="center")
     else:
         dd = float(drawdown)
-        breached = dd >= limit
         drawdown_bar(ax, x0=0.045, x1=0.70, y=0.085, h=0.045,
                      drawdown=dd, limit=limit, halted=halted)
-        dd_s = f"{dd:.1%}"
+        dd_s = _model["drawdown_text"]
         ax.text(0.845, 0.135, dd_s, fontsize=15, fontweight="bold",
                 family=_MONO, color=_TEXT, ha="center", va="center")
-        if halted:
-            state = "HALTED"
-            state_color = _DOWN
-        elif breached:
-            state = "at / over the halt"
-            state_color = _DOWN
-        else:
-            room = limit - dd
-            state = f"{room:.1%} of room"
-            state_color = _MUTED
+        state = _model["drawdown_state"]
+        state_color = _DOWN if _model["drawdown_state_down"] else _MUTED
         ax.text(0.845, 0.075, state, fontsize=9.5, color=state_color,
                 ha="center", va="center")
 
@@ -248,3 +222,25 @@ def render_daily_recap(stats: dict) -> bytes:
                 metadata={"Software": "GoldenSwing charts"})
     plt.close(fig)
     return buf.getvalue()
+
+
+def render_daily_recap(stats: dict) -> bytes:
+    """Render the bento daily-recap image from a stats dict.
+
+    Renderer ladder (CHARTS r2): the bento page
+    (``charts.study_page.build_bento_page``) screenshotted at
+    1200x700; no browser rung -> the matplotlib card
+    (``_render_daily_recap_mpl``), stamped
+    ``matplotlib-fallback``. Both rungs draw the ONE model
+    (``study_page.build_bento_model``).
+    """
+    from . import study_page
+    model = study_page.build_bento_model(stats, kind="recap")
+    try:
+        shot = study_page.render_bento_png(model)
+        if shot is None:
+            raise RuntimeError("no browser rung available")
+        png, rung = shot
+        return study_page.stamp(png, rung)
+    except Exception:  # noqa: BLE001 — fallback rung is the contract
+        return study_page.stamp(_render_daily_recap_mpl(stats), None)

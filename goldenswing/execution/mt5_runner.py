@@ -28326,8 +28326,11 @@ class MT5Runner:
                 _lc = self._lifecycle_for_chart(
                     sig, ticket=ticket, fill_price=fill_price,
                     broker_stop=broker_stop)
-            _renderer = "matplotlib"
-            if _style == "roles" and panel_pngs:
+            # CHARTS r2: the blueprint study trio is JS-canvas
+            # primary too — the renderer of record is the PNG's
+            # own stamp, never an assumed medium.
+            _renderer = "matplotlib-fallback"
+            if panel_pngs:
                 _renderer = read_chart_stamps(
                     panel_pngs[0]).get("Renderer",
                                         "matplotlib-fallback")

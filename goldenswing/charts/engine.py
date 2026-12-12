@@ -1,4 +1,6 @@
-"""Matplotlib chart engine — TradingView-style signal charts.
+"""Chart engine — TradingView Lightweight Charts signal charts
+(JS canvas primary rung; matplotlib is the stamped no-browser
+fallback — see charts/study_page.py).
 
 One public entry point::
 
@@ -164,7 +166,7 @@ def _fmt(x: float) -> str:
 
 
 # ------------------------------------------------------------------- render
-def render(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
+def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
            window: int = 120, margin: int = 12, features=None,
            forecast: ForecastNote | None = None, instrument: str = "XAUUSD",
            timeframe: str = "H1", mode: str | None = None) -> bytes:
@@ -678,6 +680,60 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
     return lines
 
 
+#: Renderer rung that produced the last render()/render_mt5_signal
+#: PNG ("lightweight-charts-…+<browser>" or "matplotlib-fallback").
+_LAST_RENDER_RUNG: str | None = None
+
+
+def last_render_rung() -> str | None:
+    """Rung label for the most recent render / study-trio PNG."""
+    return _LAST_RENDER_RUNG
+
+
+def render(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
+           window: int = 120, margin: int = 12, features=None,
+           forecast: ForecastNote | None = None, instrument: str = "XAUUSD",
+           timeframe: str = "H1", mode: str | None = None) -> bytes:
+    """Render the signal chart to PNG bytes.
+
+    Renderer ladder (CHARTS r2): the page is built once by
+    ``charts.study_page`` (TradingView Lightweight Charts, JS
+    canvas) and screenshotted by the first available browser
+    rung; when no browser rung exists or the shot fails, the
+    matplotlib renderer (``_render_mpl``) draws the same read
+    and the PNG is stamped ``matplotlib-fallback``. Geometry is
+    unchanged: classic family 1600x1000, ``signal`` 1200x1500.
+    ``GS_CHART_RENDERER=matplotlib`` pins the fallback rung.
+    """
+    global _LAST_RENDER_RUNG
+    if style not in STYLES:
+        raise ValueError(f"unknown style {style!r}; expected one of {STYLES}")
+    from . import study_page
+    try:
+        model = study_page.build_render_model(
+            df, state, signal, style=style,
+            window=64 if style == "signal" and window == 120 else window,
+            margin=margin, features=features,
+            annotation_lines=_annotation_lines(
+                state, signal, forecast, instrument, mode),
+            instrument=instrument, timeframe=timeframe)
+        shot = study_page.screenshot_page(
+            study_page.build_chart_page(model),
+            width=model["width"], height=model["height"])
+        if shot is None:
+            raise RuntimeError("no browser rung available")
+        png, rung = shot
+        _LAST_RENDER_RUNG = f"lightweight-charts-{rung}"
+        return study_page.stamp(png, rung)
+    except Exception:  # noqa: BLE001 — fallback rung is the contract
+        _LAST_RENDER_RUNG = "matplotlib-fallback"
+        return study_page.stamp(
+            _render_mpl(df, state, signal, style=style, window=window,
+                        margin=margin, features=features,
+                        forecast=forecast, instrument=instrument,
+                        timeframe=timeframe, mode=mode), None)
+
+
 def render_to_file(path, df, state, signal=None, **kwargs) -> str:
     """Render and write the PNG to ``path``; returns the path."""
     data = render(df, state, signal, **kwargs)
@@ -1099,7 +1155,7 @@ def _mt5_expected_path(ax, view_len, offset, path, theme
     return specs
 
 
-def render_mt5_signal(h1: pd.DataFrame, *, zone: dict | None,
+def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
                        entry: float, stop: float,
                        targets: list[float] | None = None,
                        direction: int = 0, verdict: dict | None = None,
@@ -1174,8 +1230,6 @@ def render_mt5_signal(h1: pd.DataFrame, *, zone: dict | None,
     bias_d1 = (verdict or {}).get("bias_d1", 0)
     bias_h4 = (verdict or {}).get("bias_h4", 0)
     trigger = (verdict or {}).get("trigger") or "?"
-    arrow = "▲ LONG" if direction == 1 else "▼ SHORT" if direction == -1 \
-        else "FLAT"
 
     if clocks is not None:
         # SPEC §8.1: the panels are the resolved role clocks —
@@ -1339,41 +1393,17 @@ def render_mt5_signal(h1: pd.DataFrame, *, zone: dict | None,
                         color="#7e57c2",
                         markeredgecolor=theme["text"], zorder=6)
         # Verdict box on the first available panel (H4 preferred).
+        # Lines come from study_page.mt5_verdict_lines — the ONE
+        # builder both rungs read, so they can never disagree.
         if not verdict_box_done:
-            vlines = [f"{arrow} {instrument} — {playbook} · "
-                      f"{shown_score}"]
-            if verdict is not None:
-                vlines.append(
-                    f"D1 {bias_d1:+d} / H4 {bias_h4:+d}"
-                    + (f" / {trigger}" if trigger != "?" else "")
-                    + f" / {clock}")
-                vparts = []
-                amd = verdict.get("amd_phase")
-                if amd not in (None, "?"):
-                    vparts.append(f"AMD: {amd}")
-                qm_status = (verdict.get("qm") or {}).get("status")
-                if qm_status not in (None, "?"):
-                    vparts.append(f"QM: {qm_status}")
-                vol = (verdict.get("volume") or {}).get("volume_ratio")
-                if vol not in (None, "?"):
-                    vparts.append(f"vol: {vol}")
-                if vparts:
-                    vlines.append(" · ".join(vparts))
-            stop_line = (f"Entry {_fmt(entry)} · Stop {_fmt(stop)} "
-                         "(structural)")
-            if broker_stop is not None:
-                stop_line += f" · Broker SL {_fmt(broker_stop)}"
-            else:
-                stop_line += " · Broker SL pending at placement"
-            if fill_price is not None:
-                stop_line += f" · Fill {_fmt(fill_price)}"
-            vlines.append(stop_line)
-            _shown_t, _total_t = chart_targets(
-                targets, entry=entry, direction=direction)
-            if _total_t > len(_shown_t):
-                vlines.append(
-                    f"Targets charted: first {len(_shown_t) - 1} "
-                    f"+ ladder top, of {_total_t} planned legs")
+            from .study_page import mt5_verdict_lines
+            vlines = mt5_verdict_lines(
+                direction=direction, instrument=instrument,
+                playbook=playbook, shown_score=shown_score,
+                verdict=verdict, bias_d1=bias_d1, bias_h4=bias_h4,
+                trigger=trigger, clock=clock, entry=entry, stop=stop,
+                broker_stop=broker_stop, fill_price=fill_price,
+                targets=targets)
             ax.text(0.008, 0.992, "\n".join(vlines),
                     transform=ax.transAxes, va="top", ha="left",
                     fontsize=8.6, family="monospace",
@@ -1402,6 +1432,58 @@ def render_mt5_signal(h1: pd.DataFrame, *, zone: dict | None,
         plt.close(fig)
         panel_pngs.append(buf.getvalue())
     return panel_pngs
+
+
+
+def render_mt5_signal(h1: pd.DataFrame, **kwargs) -> list[bytes]:
+    """The MT5 study trio: JS-canvas rung first, matplotlib fallback.
+
+    Same inputs, panels, studies and geometry (1600x560 per
+    panel) as ``_render_mt5_signal_mpl`` — the pages are built
+    by ``charts.study_page.build_mt5_study_models`` and
+    screenshotted; the trio never mixes rungs, and a fallback
+    trio is stamped ``matplotlib-fallback`` on every panel.
+    Validation errors (unknown style, empty frames) raise from
+    the matplotlib path's checks before any fallback swallows
+    them: they are caller errors, not renderer failures.
+    """
+    global _LAST_RENDER_RUNG, _LAST_CHART_PROVENANCE
+    style = kwargs.get("style", "classic")
+    if style not in _MT5_STYLES:
+        raise ValueError(
+            f"unknown MT5 chart style {style!r}; expected one of "
+            f"{_MT5_STYLES}")
+    clocks = kwargs.get("clocks")
+    if clocks is None and (h1 is None or len(h1) == 0):
+        raise ValueError("render_mt5_signal needs a non-empty H1 frame")
+    from . import study_page
+    try:
+        models = study_page.build_mt5_study_models(h1, **kwargs)
+        if clocks is not None and not any(
+                m.get("bars") for m in models):
+            raise ValueError(
+                "render_mt5_signal needs at least one non-empty "
+                "role frame")
+        pngs, rung = [], None
+        for model in models:
+            shot = study_page.screenshot_page(
+                study_page.build_chart_page(model),
+                width=model["width"], height=model["height"])
+            if shot is None:
+                raise RuntimeError("no browser rung available")
+            png, rung = shot
+            pngs.append(study_page.stamp(png, rung))
+        if clocks is not None:
+            _LAST_CHART_PROVENANCE = _chart_provenance(
+                clocks, None, None, style=f"signal-{style}")
+        _LAST_RENDER_RUNG = f"lightweight-charts-{rung}"
+        return pngs
+    except ValueError:
+        raise
+    except Exception:  # noqa: BLE001 — fallback rung is the contract
+        _LAST_RENDER_RUNG = "matplotlib-fallback"
+        return [study_page.stamp(png, None)
+                for png in _render_mt5_signal_mpl(h1, **kwargs)]
 
 
 # ------------------------------------------------------------------ roles
