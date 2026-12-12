@@ -74,13 +74,30 @@ def log_signal(journal, *, signal_id: str, playbook: str,
                trigger_source: str | None = None,
                pool: dict | None = None,
                context: dict | None = None,
-               reader: dict | None = None) -> dict:
+               reader: dict | None = None,
+               reason_code: str | None = None,
+               floor_verdict: dict | None = None) -> dict:
     """Append one structured signal record.  Never raises: a logging
     failure must not break the signal path (the caller treats the
-    record as best-effort audit, like the text notes)."""
+    record as best-effort audit, like the text notes).
+
+    ``floor_verdict`` is the below-floor / hard-line verdict
+    block (execution/geometry_floor.floor_verdict_block, or the
+    runner's composite with the asymmetry floor + hard-line
+    findings): reason code, plain-words line and the numbers
+    that refused it, ON the signal record itself — the journal
+    explains itself without the prose note beside it.  When it
+    rides and no reason was given, its line IS the reason (a
+    floor refusal never journals ``reason: ""``).  Absent on
+    clean passes and other refusals: those records are
+    byte-identical to before."""
     if decision not in DECISIONS:
         decision = "gated"
         reason = f"unknown decision recorded as gated; was: {decision!r}"
+    if floor_verdict and not reason:
+        reason = str(floor_verdict.get("line") or "")
+    if reason_code is None and floor_verdict:
+        reason_code = floor_verdict.get("reason_code")
     try:
         record = {
             "type": "signal",
@@ -116,6 +133,10 @@ def log_signal(journal, *, signal_id: str, playbook: str,
             # None on records where it did not.
             "reader": reader,
         }
+        if reason_code:
+            record["reason_code"] = reason_code
+        if floor_verdict:
+            record["floor_verdict"] = floor_verdict
         # The common evidence ledger is deliberately a shadow-only addition.
         # Existing playbook decisions and execution gates are unchanged until
         # chronological, cost-aware testing supports promotion. A provider is
@@ -152,6 +173,7 @@ def summarize_signals(records: list[dict]) -> dict:
     """
     by_playbook: dict[str, dict[str, int]] = {}
     by_reason: dict[str, int] = {}
+    by_reason_code: dict[str, int] = {}
     for r in signal_records(records):
         pb = r.get("playbook", "?")
         dec = r.get("decision", "?")
@@ -162,4 +184,12 @@ def summarize_signals(records: list[dict]) -> dict:
         if dec in ("gated", "invalidated", "manipulation_blocked",
                    "below_floor") and reason:
             by_reason[reason] = by_reason.get(reason, 0) + 1
-    return {"by_playbook": by_playbook, "by_reason": by_reason}
+        # The machine-readable twin: a floor refusal's reason
+        # text carries its numbers, so text counts fragment —
+        # the code counts cleanly.
+        code = r.get("reason_code") or (
+            (r.get("floor_verdict") or {}).get("reason_code"))
+        if code:
+            by_reason_code[code] = by_reason_code.get(code, 0) + 1
+    return {"by_playbook": by_playbook, "by_reason": by_reason,
+            "by_reason_code": by_reason_code}

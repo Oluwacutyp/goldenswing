@@ -239,7 +239,8 @@ from .friction_gate import (
     assess_entry_friction as _assess_friction)
 from .geometry_floor import (
     GEOMETRY_REASON_CODE as _GEOMETRY_CODE,
-    assess_geometry as _assess_geometry)
+    assess_geometry as _assess_geometry,
+    floor_verdict_block as _floor_verdict_block)
 from .reader_record import reader_absent_block, reader_journal_block
 from .signal_log import log_signal
 from .command_latency import (ACK_AFTER_S, CommandLatency,
@@ -1802,6 +1803,75 @@ def _desk_h4_supporting(ctx: dict) -> list[str]:
     return items
 
 
+def _signal_floor_verdict(geo, *, floor_ok: bool,
+                          floor_exempt: bool, floor_row: dict,
+                          path: str, score_total: float,
+                          location: float,
+                          hard_failed: list) -> dict | None:
+    """The below-floor / hard-line verdict for ONE signal record.
+
+    Round-4 find: below-floor and hard-line evidence rode the
+    journal note and the judgment evidence, but the signal
+    record itself carried ``reason: ""`` — the journal could
+    not explain itself.  This composite puts the verdict ON
+    the record: reason code, plain-words line, and the numbers
+    (geometry legs vs their ATR floors, asymmetry total vs
+    its floor, each failed hard line by name).
+
+    None on a clean pass (geometry passed, floor cleared or
+    exempt, no hard line failed): that record is unchanged.
+    The asymmetry floor and hard lines stay EVIDENCE, never
+    vetoes (rebuild 2026-11-28) — the line says so; only the
+    geometry floor refuses.
+    """
+    below = not floor_ok and not floor_exempt
+    if not geo.refused and not below and not hard_failed:
+        return None
+    geo_block = _floor_verdict_block(geo)
+    parts: list[str] = []
+    if geo.refused:
+        code = _GEOMETRY_CODE
+        parts.append(geo_block["line"])
+    elif below:
+        code = ("floor.total"
+                if float(score_total) < float(floor_row["floor"])
+                else "floor.component")
+        parts.append(
+            f"Below the asymmetry floor on {path}: total "
+            f"{float(score_total):.0f} vs floor "
+            f"{float(floor_row['floor']):.0f} (location "
+            f"{float(location):.1f} vs "
+            f"{float(floor_row.get('min_location', 0.0)):.0f} "
+            f"required) — weighed as evidence, not a veto "
+            f"({code}). {geo_block['line']}")
+    else:
+        code = None
+        parts.append(geo_block["line"])
+    for f in hard_failed:
+        parts.append(
+            f"Hard line {f.get('check')}: {f.get('reason')} "
+            f"— weighed as evidence, not a veto.")
+    return {
+        "reason_code": code,
+        "verdict": ("refused" if geo.refused else
+                    "below_floor_evidence" if below else
+                    "hard_line_evidence"),
+        "line": " ".join(parts),
+        "geometry": geo_block,
+        "asymmetry_floor": {
+            "verdict": ("exempt" if floor_exempt else
+                        "below_floor" if below else "passed"),
+            "path": path,
+            "total": float(score_total),
+            "floor": float(floor_row["floor"]),
+            "location": float(location),
+            "min_location": float(
+                floor_row.get("min_location", 0.0)),
+        },
+        "hard_lines": [dict(f) for f in hard_failed],
+    }
+
+
 def _score_explanation(*, breakdown: dict | None,
                        desk_risk_class: str = "unknown",
                        desk_reason: str = "",
@@ -2635,6 +2705,12 @@ class MT5Runner:
         # Set only by _record_broker_refusal, read only when the
         # counter moved for the attempt being classified.
         self._last_broker_refusal: dict | None = None
+        # The last geometry-floor refusal this run (verdict
+        # block + playbook): _emit_eval stamps it onto the
+        # evaluation/candidate record whose reason_code is
+        # risk.geometry, so every route's record carries the
+        # numbers that refused it, not only the trigger path's.
+        self._last_geometry_refusal: dict | None = None
         # Startup gate verdict for this run (execution/startup_gate.py):
         # _startup_gate_block is the named reason entries are refused
         # at the order boundary, or None when the gate passed (or has
@@ -3014,6 +3090,10 @@ class MT5Runner:
             leg = "margin"
         elif reason.startswith("market_closed"):
             leg = "market_closed"
+        elif reason.startswith("risk_geometry"):
+            # Geometry floor — its own leg, NOT "other": /status
+            # must say the stop/target fit inside noise.
+            leg = "geometry_floor"
         elif reason.startswith("risk_friction"):
             # Ruling-6 entry friction gate — its own leg, NOT the
             # hard-lines cost_gate leg (separate mechanisms).
@@ -3089,6 +3169,41 @@ class MT5Runner:
         if code and det.get("code") == code and det.get("message"):
             return f" — {det['message']}"
         return ""
+
+    def _record_geometry_refusal(self, pb, sig, geo, *,
+                                 signal_id: str | None = None,
+                                 entry: float | None = None,
+                                 score: float | None = None) -> dict:
+        """One geometry-floor refusal, on the records themselves.
+
+        Stashes the verdict block for _emit_eval (the
+        evaluation/candidate record of whichever route refused)
+        and writes the signal record the refusal never had:
+        decision gated, reason = the plain-words verdict line,
+        reason_code risk.geometry, floor_verdict = the numbers
+        (invalidation/ATR, target/ATR vs their floors).  The
+        caller keeps its own note / counter / missed record —
+        this only closes the record gap.  Returns the block."""
+        block = _floor_verdict_block(geo)
+        self._last_geometry_refusal = {
+            "playbook": pb.name, "block": block}
+        log_signal(
+            self.journal,
+            signal_id=signal_id or (
+                f"MT5-{pb.name}-{getattr(sig, 'index', '?')}"),
+            playbook=pb.name, direction=int(sig.direction),
+            score=float(score if score is not None
+                        else getattr(sig, "score", 0.0) or 0.0),
+            decision="gated", reason=block["line"],
+            reason_code=_GEOMETRY_CODE, floor_verdict=block,
+            entry=float(entry if entry is not None
+                        else sig.entry_ref),
+            stop=float(sig.invalidation),
+            targets=_targets_as_prices(
+                getattr(sig, "targets", None)),
+            factors=list(getattr(sig, "factors", []) or []),
+            context=self._decision_context())
+        return block
 
     # --------------------------------------- refused opportunities
     # (owner correction 2026-12-11): a pending placement refused
@@ -4725,6 +4840,36 @@ class MT5Runner:
         self._funnel_seq += 1
         if not getattr(self.cfg, "funnel_enabled", True):
             return None
+        # Below-floor / hard-line verdict ON the record: a
+        # risk.geometry evaluation (any route — trigger, desk,
+        # native, roster) carries the stashed verdict block on
+        # the record, its decision and its candidate, and the
+        # plain-words line in its reason — never a bare code
+        # with reason "" or a generic order-outcome sentence.
+        # A decision that already carries a floor_verdict (the
+        # trigger path's composite) mirrors it to the record.
+        _fv = (decision or {}).get("floor_verdict") or (
+            candidate or {}).get("floor_verdict")
+        _code0 = reason_code or (decision or {}).get("reason_code")
+        if _fv is None and _code0 == _GEOMETRY_CODE:
+            _stash = getattr(self, "_last_geometry_refusal", None) or {}
+            if _stash.get("playbook") == playbook:
+                _fv = _stash.get("block")
+        if _fv:
+            _line = str(_fv.get("line") or "")
+            if _line and _line not in (reason or ""):
+                reason = (f"{reason} — {_line}" if reason
+                          else _line)
+            if decision is not None:
+                decision = dict(decision)
+                decision.setdefault("floor_verdict", _fv)
+                _dreason = str(decision.get("reason") or "")
+                if _line and _line not in _dreason:
+                    decision["reason"] = (
+                        f"{_dreason} — {_line}" if _dreason
+                        else _line)
+            if candidate is not None:
+                candidate = {**candidate, "floor_verdict": _fv}
         # Census-wiring pass: the previously unwired detector
         # families (chart patterns, premium/discount, breaker/
         # mitigation, relative strength, engulfing, named
@@ -4783,6 +4928,7 @@ class MT5Runner:
             "evidence": evidence,
             "trigger_stage": trigger_stage,
             "evaluation_source": source,
+            **({"floor_verdict": _fv} if _fv else {}),
         }
         # Step 3: session provenance — the session of the candidate
         # bar AND of the evaluation instant, from the one DST-aware
@@ -20363,7 +20509,8 @@ class MT5Runner:
                 return _ev, _dir, _entry
 
             def _emit_sig(*, result, reason_code="", reason="",
-                          floor_result=None, execution_eligible=None,
+                          floor_result=None, floor_verdict=None,
+                          execution_eligible=None,
                           order_result=None, selected_action=None,
                           rejected_alternatives=None,
                           reason_category=None,
@@ -20393,6 +20540,8 @@ class MT5Runner:
                        "reason": reason}
                 if floor_result is not None:
                     dec["floor_result"] = floor_result
+                if floor_verdict is not None:
+                    dec["floor_verdict"] = floor_verdict
                 if execution_eligible is not None:
                     dec["execution_eligible"] = execution_eligible
                 if order_result is not None:
@@ -20810,9 +20959,18 @@ class MT5Runner:
             if _geo.refused:
                 stats["refused_geometry"] = stats.get(
                     "refused_geometry", 0) + 1
+                self._record_blocked(
+                    f"risk_geometry: {_geo.detail}", pb.name)
                 self.journal.log_note(
                     f"mt5: {pb.name} signal refused: geometry "
                     f"floor — {_geo.detail}")
+                # The signal record itself: gated, verdict line
+                # as reason, numbers on floor_verdict (it never
+                # existed — only the note and the funnel record
+                # explained this refusal).
+                _fv_block = self._record_geometry_refusal(
+                    pb, sig, _geo, signal_id=alert_id,
+                    score=float(sig.score))
                 # P2: a floor-refused candidate is a miss — it
                 # was not taken, and the counterfactual will say
                 # what it cost.  Score/desk are not known yet
@@ -20824,7 +20982,8 @@ class MT5Runner:
                 _emit_sig(
                     result="refused",
                     reason_code=_GEOMETRY_CODE,
-                    reason=_geo.detail,
+                    reason=_fv_block["line"],
+                    floor_verdict=_fv_block,
                     execution_eligible=False,
                     order_result="not_attempted",
                     selected_action="refuse this order attempt — "
@@ -20926,10 +21085,27 @@ class MT5Runner:
                 f"{verdict['entry_clock']} amd:{verdict.get('amd_phase')} "
                 f"qm:{verdict.get('qm', {}).get('status')} "
                 f"vol:{(verdict.get('volume') or {}).get('volume_ratio')}")
+            # Below-floor / hard-line verdict ON the signal
+            # record (round-4 find: it carried reason "" while
+            # the evidence rode the note + judgment record).
+            # None on a clean pass — that record is unchanged.
+            try:
+                _loc = float(score.component("location"))
+            except Exception:  # noqa: BLE001 — verdict annotation
+                _loc = 0.0
+            _sig_fv = _signal_floor_verdict(
+                _geo, floor_ok=floor_ok,
+                floor_exempt=floor_exempt, floor_row=fl, path=path,
+                score_total=float(score.total), location=_loc,
+                hard_failed=_failed_hl)
             log_signal(
                 self.journal, signal_id=alert_id, playbook=pb.name,
                 direction=int(sig.direction), score=float(sig.score),
                 decision="accepted" if auto else "shadow",
+                reason=(_sig_fv["line"] if _sig_fv else ""),
+                reason_code=(_sig_fv.get("reason_code")
+                             if _sig_fv else None),
+                floor_verdict=_sig_fv,
                 confluence=float(conf),
                 bar_ts=frame.index[t] if t < len(frame) else None,
                 entry=float(sig.entry_ref),
@@ -21383,6 +21559,7 @@ class MT5Runner:
                 floor_result={"floor": float(fl["floor"]),
                               "total": float(score.total),
                               "path": path},
+                floor_verdict=_sig_fv,
                 reason=f"accepted on {path}; order outcome: {_ores}"
                 + self._broker_refusal_suffix(_ocode),
                 selected_action=(
@@ -23250,6 +23427,10 @@ class MT5Runner:
                     pb, sig, reason_code="risk.geometry",
                     reason_detail=_geo.detail, score=score,
                     inv_x=_geo.inv_x, tgt_x=_geo.tgt_x)
+                # Signal record + stash for the route's
+                # evaluation record (desk/native/roster): the
+                # verdict and its numbers, on the records.
+                self._record_geometry_refusal(pb, sig, _geo)
                 return
         if is_layer:
             # Layer size was pre-capped by _try_layer (total risk cap).
@@ -24041,6 +24222,8 @@ class MT5Runner:
                 self.journal.log_note(
                     f"mt5: pending {kind} refused {pb.name}: "
                     f"{_geo.detail}")
+                self._record_geometry_refusal(
+                    pb, sig, _geo, entry=float(level))
                 return False
         _t0 = time.monotonic()
         try:
@@ -25539,6 +25722,13 @@ class MT5Runner:
             return "refused_in_order_path", _FRICTION_CODE
         if stats.get("sizing_declined", 0) > sizing0:
             return "refused_in_order_path", "gate.solvency"
+        # Geometry-floor refusal: its own code (category 3,
+        # invalid geometry) — the generic gate scan below
+        # classified it gate.solvency, so the record named
+        # margin for a stop that fit inside noise.
+        if stats.get("gate_geometry", 0) > gates0.get(
+                "gate_geometry", 0):
+            return "refused_in_order_path", _GEOMETRY_CODE
         # Broker refusal: the broker's own code (retcode-mapped
         # in execution/mt5.py), recorded by _record_broker_refusal
         # at the failure site.  Checked before the generic gate

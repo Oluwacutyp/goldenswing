@@ -170,9 +170,22 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    "dead, no order")
     inv_x = inv_signed / atr_f
     if inv_x < MIN_INVALIDATION_ATR:
+        # Measure the target leg too: the refusal record must
+        # carry BOTH numbers that refused it (invalidation/ATR
+        # and target/ATR vs their floors), not only the leg
+        # that tripped first.
+        _tgt_f = _first_target(targets)
+        _tgt_signed = ((_tgt_f - entry_f) * d
+                       if _tgt_f is not None else None)
         return GeometryAssessment(
             refused=True, atr=atr_f, inv_distance=inv_signed,
-            inv_x=inv_x,
+            inv_x=inv_x, tgt_distance=_tgt_signed,
+            tgt_x=(_tgt_signed / atr_f
+                   if _tgt_signed is not None else None),
+            range_distance=(inv_signed + _tgt_signed
+                            if _tgt_signed is not None else None),
+            range_x=(inv_x + _tgt_signed / atr_f
+                     if _tgt_signed is not None else None),
             detail=f"geometry floor: invalidation distance "
                    f"{inv_signed:.2f} = {inv_x:.2f}x ATR < "
                    f"{MIN_INVALIDATION_ATR:.2f}x ATR — the stop "
@@ -216,3 +229,51 @@ def assess_geometry(*, entry, invalidation, targets=None,
                f"ATR; target {tgt_signed:.2f} = {tgt_x:.2f}x ATR "
                f">= {MIN_TARGET_ATR:.2f}x ATR; range "
                f"{range_x:.2f}x ATR")
+
+
+def _x_text(value) -> str:
+    return f"{value:.2f}x ATR" if value is not None else "not measured"
+
+
+def floor_verdict_line(geo: GeometryAssessment) -> str:
+    """The floor verdict in plain words, verdict first.
+
+    One line a non-technical reader can act on: what was
+    decided, the two measured legs against their floors, and
+    the reason code.  Numbers are the assessment's own — an
+    unmeasured leg says so, never a fabricated figure.
+    """
+    legs = (
+        f"invalidation {_x_text(geo.inv_x)} "
+        f"(floor {MIN_INVALIDATION_ATR:.2f}x ATR), "
+        f"target {_x_text(geo.tgt_x)} "
+        f"(floor {MIN_TARGET_ATR:.2f}x ATR)")
+    if geo.refused:
+        return (f"Refused — geometry floor: {legs}; the "
+                f"stop/target fits inside normal bar noise, "
+                f"no order ({GEOMETRY_REASON_CODE}). "
+                f"{geo.detail}")
+    return f"Geometry floor passed: {legs}."
+
+
+def floor_verdict_block(geo: GeometryAssessment) -> dict:
+    """The structured floor verdict that rides every record
+    kind a floor refusal can land on (signal, evaluation,
+    candidate): reason code, plain-words line, and the
+    numbers that refused it — invalidation/ATR and
+    target/ATR against their floors."""
+    return {
+        "reason_code": geo.reason_code,
+        "verdict": "refused" if geo.refused else "passed",
+        "line": floor_verdict_line(geo),
+        "detail": geo.detail,
+        "atr": geo.atr,
+        "invalidation_distance": geo.inv_distance,
+        "target_distance": geo.tgt_distance,
+        "range_distance": geo.range_distance,
+        "invalidation_atr": geo.inv_x,
+        "target_atr": geo.tgt_x,
+        "range_atr": geo.range_x,
+        "floors": {"invalidation_atr": MIN_INVALIDATION_ATR,
+                   "target_atr": MIN_TARGET_ATR},
+    }

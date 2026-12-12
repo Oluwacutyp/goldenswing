@@ -46,6 +46,13 @@ REASON_PLAIN: dict[str, str] = {
     "gate.data": (
         "the data needed is stale or missing, so no decision could "
         "be made"),
+    # Risk rules: the owner's hard refusals.
+    "risk.geometry": (
+        "the stop or target is too close to the entry — it fits "
+        "inside one normal bar's noise, so the trade was refused"),
+    "risk.friction": (
+        "the spread is too big next to the stop — the trade "
+        "would start too far behind, so it was refused"),
     # Floors: score outcomes.
     "floor.total": (
         "the setup's total score is below the floor for its path"),
@@ -232,6 +239,7 @@ LEG_PLAIN: dict[str, str] = {
     "margin": "margin",
     "market_closed": "market closed",
     "friction_gate": "spread / cost gate",
+    "geometry_floor": "geometry floor (stop/target inside noise)",
     "feed": "feed problem",
     "cost_gate": "cost gate",
     "hierarchy": "hierarchy",

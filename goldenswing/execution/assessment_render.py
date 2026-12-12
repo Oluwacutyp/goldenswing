@@ -559,6 +559,45 @@ def render_assessment(record: dict, *,
     if reason_code:
         lines.append(f"Reason code: {explain_code(reason_code)}")
 
+    # --- below-floor / hard-line verdict, with its numbers ---
+    # Wherever the record carries it (top level, decision,
+    # candidate or assessment), the card shows the verdict and
+    # the legs against their floors — the record explains
+    # itself, no prose note needed beside it.
+    _fv = (rec.get("floor_verdict") or dec.get("floor_verdict")
+           or cand.get("floor_verdict")
+           or assessment.get("floor_verdict"))
+    if isinstance(_fv, dict) and _fv:
+        lines.append(f"Floor verdict: {_fv.get('line') or ''}")
+        _geo = _fv.get("geometry") or _fv
+        _floors = _geo.get("floors") or {}
+        _pairs = []
+        for _key, _label in (
+                ("invalidation_atr", "invalidation"),
+                ("target_atr", "target")):
+            if _geo.get(_key) is not None:
+                _floor = _floors.get(_key)
+                _pairs.append((
+                    _label,
+                    f"{float(_geo[_key]):.2f}x ATR"
+                    + (f" (floor {float(_floor):.2f}x)"
+                       if _floor is not None else "")))
+        _asym = _fv.get("asymmetry_floor") or {}
+        if _asym.get("total") is not None:
+            _pairs.append((
+                "asymmetry score",
+                (f"{float(_asym['total']):.0f} vs floor "
+                 f"{float(_asym.get('floor') or 0):.0f} "
+                 f"({_asym.get('path') or '?'}) — "
+                 f"{_asym.get('verdict') or ''}")))
+        for _hl in (_fv.get("hard_lines") or []):
+            if isinstance(_hl, dict) and not _hl.get("ok", True):
+                _pairs.append((
+                    f"hard line {_hl.get('check') or '?'}",
+                    str(_hl.get("reason") or "failed")))
+        if _pairs:
+            lines.extend(kv_lines(_pairs))
+
     # --- candidate geometry: a table, not a sentence -----------
     if isinstance(cand, dict) and cand.get("direction") is not None:
         side = "LONG" if int(cand["direction"]) > 0 else "SHORT"

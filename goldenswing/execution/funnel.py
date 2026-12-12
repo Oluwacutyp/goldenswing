@@ -621,6 +621,14 @@ def assessment_block(*, outcome: str,
     block = {
         "verdict": verdict,
         "reason_text": reason_text,
+        # The below-floor / hard-line verdict, when the record
+        # carries one (decision or candidate): code, plain line
+        # and the numbers vs their floors, on the assessment
+        # itself.  Absent otherwise — never fabricated.
+        **({"floor_verdict": _fv}
+           if (_fv := (dec.get("floor_verdict")
+                       or (candidate or {}).get(
+                           "floor_verdict"))) else {}),
         "structure_read": structure_read,
         "htf_context": htf_context,
         "evidence_items": evidence_items,
