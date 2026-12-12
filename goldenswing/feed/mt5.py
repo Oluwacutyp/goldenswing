@@ -355,8 +355,24 @@ class MT5Feed:
             tick = mt5.symbol_info_tick(self.cfg.symbol)
             if tick is not None and getattr(tick, "time", None):
                 raw = float(tick.time) - time.time()
-                # Round to the nearest minute: latency noise is seconds.
-                self._utc_offset_seconds = round(raw / 60.0) * 60.0
+                # A stale tick (weekend / dead feed) makes raw =
+                # offset - tick_age: calibrating from it shifts
+                # EVERY bar by the tick's age (days).  Broker
+                # offsets sit on whole/half hours in [-12h, +14h];
+                # a fresh tick lands within latency seconds of one.
+                # Anything else is rejected loudly, offset 0 —
+                # never a silently day-shifted frame.
+                snapped = round(raw / 1800.0) * 1800.0
+                if -12 * 3600 <= snapped <= 14 * 3600 \
+                        and abs(raw - snapped) <= 180.0:
+                    self._utc_offset_seconds = snapped
+                else:
+                    _log.warning(
+                        "MT5 UTC-offset calibration rejected: raw "
+                        "offset %.0fs is not a broker offset — tick "
+                        "is stale; bars stamped unshifted until a "
+                        "fresh tick calibrates", raw)
+                    self._utc_offset_seconds = 0.0
         except Exception:
             self._utc_offset_seconds = 0.0
 
@@ -398,8 +414,22 @@ class MT5Feed:
         if "spread" not in df.columns:
             df["spread"] = 0
         df = self._to_utc_index(df)
-        return df[["open", "high", "low", "close", "volume",
+        df = df[["open", "high", "low", "close", "volume",
                    "real_volume", "spread"]]
+        # Data-quality floor: duplicate opens keep the LAST print
+        # (terminal re-send), non-finite / inverted (high<low)
+        # bars never enter a frame — one NaN close poisons ATR,
+        # zones and every downstream read silently.
+        df = df[~df.index.duplicated(keep="last")]
+        ohlc = df[["open", "high", "low", "close"]]
+        ok = ohlc.notna().all(axis=1) \
+            & (df["high"] >= df["low"]) \
+            & (df["close"] > 0)
+        if not bool(ok.all()):
+            _log.warning("MT5 frame: dropped %d corrupt bar(s)",
+                         int((~ok).sum()))
+            df = df[ok]
+        return df
 
     def bars_for(self, symbol: str, tf: str, count: int, *,
                  warn_short: bool = True) -> pd.DataFrame:
@@ -694,6 +724,24 @@ class MT5Feed:
         for tf in requested:
             frame = self.bars(tf, 500, warn_short=False)
             since = since_by_tf.get(tf)
+            if since is not None and len(frame) >= 500 \
+                    and len(frame) and frame.index[0] > since:
+                # Gap beyond the 500-bar cap (long outage / sleep):
+                # the refresh alone would silently drop every bar
+                # between cursor and window.  Backfill the range.
+                try:
+                    backfill = self.bars_range(
+                        tf, pd.Timestamp(since).to_pydatetime(), now)
+                    if len(backfill):
+                        frame = pd.concat([backfill, frame])
+                        frame = frame.sort_index()
+                        frame = frame[
+                            ~frame.index.duplicated(keep="last")]
+                except Exception:  # noqa: BLE001 - loud, not fatal
+                    _log.warning(
+                        "MT5 %s gap backfill failed; %d bars since "
+                        "cursor may be missing", tf, 500,
+                        exc_info=True)
             if since is not None:
                 frame = frame[frame.index > since]
             out[tf] = self._closed_only(frame, tf, now)
@@ -754,6 +802,14 @@ class MT5Feed:
             return None
         bid = float(t.bid)
         ask = float(t.ask)
+        # Invalid quote (zero / inverted / non-finite): not a tick.
+        # Management on a negative spread or zero mid is trading
+        # on air; the pump idles until a real quote prints.
+        if not (bid > 0 and ask >= bid) \
+                or bid != bid or ask != ask:
+            _log.warning("MT5 invalid tick ignored: bid=%s ask=%s",
+                         bid, ask)
+            return None
         ts = datetime.fromtimestamp(float(t.time), tz=timezone.utc)
         if self._utc_offset_seconds:
             ts = ts - timedelta(seconds=self._utc_offset_seconds)

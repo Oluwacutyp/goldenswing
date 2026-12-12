@@ -51,6 +51,22 @@ def check_data_health(latest_h4_close: datetime | None,
     latest_d1_close: close time of the newest D1 bar we hold (None = none).
     """
     now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    # Calendar-closed is not a feed gap (2026-12-12 feed lane):
+    # over the weekend / daily break no new H4/D1 bars exist, so
+    # freshness is judged as of the last market close (17:00 ET),
+    # not as of wall-clock now — otherwise every Saturday reads
+    # as a multi-bar outage and escalation clocks run on air.
+    from .market_hours import xauusd_market_open
+    if not xauusd_market_open(now):
+        from zoneinfo import ZoneInfo
+        ny = now.astimezone(ZoneInfo("America/New_York"))
+        close = ny.replace(hour=17, minute=0, second=0,
+                           microsecond=0)
+        if ny < close:
+            close -= timedelta(days=1)
+        now = close.astimezone(timezone.utc)
 
     # --- H4: every completed 4h window must have its bar ---
     expected_h4 = _floor_4h(now)  # last completed window closed here
