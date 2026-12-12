@@ -9,21 +9,28 @@ Grounding — every number below is measured, never invented:
   0.3589, Q3 n=538 win 0.4108, Q4 n=537 win 0.3985.  Overall win
   0.3721.  Holdout gate FAIL (Brier 0.2281 vs 0.2297 WIN, separation
   +0.094 vs +0.164 LOSE).
-- qm_m15 quartiles (n=100): edges [36.76, 40.80, 45.56]; Q1 n=25
-  win 0.4000, Q2 n=25 win 0.6800.  Holdout gate FAIL (Brier 0.2751
-  vs 0.2568 LOSE).
-- levels_qm (n=22): flat table — Q4 win 0.667 <= Q1 win 0.667,
+- qm_m15 quartiles (n=99): edges [36.96, 41.15, 46.15]; Q1 n=25
+  win 0.3600, Q2 n=24 win 0.7083.  Holdout gate FAIL (Brier 0.2734
+  vs 0.2549 LOSE).
+- levels_qm (n=23): flat table — Q4 win 0.667 <= Q1 win 0.667,
   every bin n<20.
 - The Dec-11 16:45 levels candidate scored 33.221 (probe reproduced
   exactly) — desk Q2 (32.50–37.68), n=535.
 - The Dec-11 15:15 inversion setup scored 39.039 in the probe,
   38.911 in the population run (same setup, same geometry — 0.128
   of frame-construction difference; both fall in inversion Q2).
-- Inversion quartiles (n=2680): edges [36.84, 41.01, 45.72]; Q1
-  n=670 win 0.4537, Q2 n=670 win 0.5269, Q3 n=670 win 0.5373,
-  Q4 n=670 win 0.5687.  Overall win 0.5216, exp +0.256.  Holdout
-  gate PASS (Brier 0.2486 vs 0.2636 WIN, separation +0.398 vs
-  +0.359 WIN) — the ONLY strategy that passes.
+- Inversion quartiles (n=2680): edges [36.98, 40.93, 45.66]; Q1
+  n=670 win 0.4493, Q2 n=670 win 0.5269, Q3 n=670 win 0.5537,
+  Q4 n=670 win 0.5687.  Overall win 0.5246, exp +0.264.  Holdout
+  gate PASS (Brier 0.2481 vs 0.2635 WIN, separation +0.352 vs
+  +0.335 WIN) — the ONLY strategy that passes.
+
+Re-measured 2026-12-11 on main ``ee37304`` (Wilder ATR + fixed
+desk route): the qm/inversion tables below are the NEW measured
+values; the desk entry still describes the PRE-FIX construction
+(n=2147) — the fixed-route population (n=23) is too small to
+calibrate, so the desk table is kept as evidence with a note,
+not replaced with noise.
 
 The gate result is the test's point: a gate-FAILED strategy must
 still return the FIXED passthrough in "calibrated" mode — a
@@ -72,15 +79,15 @@ def test_1515_case_scores_inversion_q2_calibrated():
     # returns the MEASURED bin value, not the passthrough.
     r = calibrated_conviction("inversion", 38.911)
     assert r is not None
-    assert r.bin_label == "Q2"  # 36.84 <= 38.911 < 41.01
+    assert r.bin_label == "Q2"  # 36.98 <= 38.911 < 40.93
     assert r.n == 670
     assert r.conviction == pytest.approx(38.911 / 100.0)
     assert r.multiplier == 1.0
     rc = calibrated_conviction("inversion", 38.911, mode="calibrated")
     assert rc is not None
     assert rc.bin_label == "Q2"
-    assert rc.conviction == pytest.approx(0.5267)
-    assert rc.multiplier == pytest.approx(1.0097)
+    assert rc.conviction == pytest.approx(0.5268)
+    assert rc.multiplier == pytest.approx(1.0041)
     assert rc.n == 670
     assert rc.status == "calibrated"
 
@@ -151,13 +158,13 @@ def test_calibrated_branch_applies_measured_bin_when_gate_passes():
         r = calibrated_conviction("qm_m15", 32.65, mode="calibrated")
         assert r is not None
         assert r.bin_label == "Q1"
-        assert r.conviction == pytest.approx(0.4900)
-        assert r.multiplier == pytest.approx(0.8448)
+        assert r.conviction == pytest.approx(0.4679)
+        assert r.multiplier == pytest.approx(0.8126)
         assert r.n == 25
         r2 = calibrated_conviction("qm_m15", 49.46, mode="calibrated")
         assert r2.bin_label == "Q4"
-        assert r2.conviction == pytest.approx(0.6300)
-        assert r2.multiplier == pytest.approx(1.0862)
+        assert r2.conviction == pytest.approx(0.6079)
+        assert r2.multiplier == pytest.approx(1.0558)
     finally:
         table["gate_passed"] = old
 
@@ -168,14 +175,14 @@ def test_inversion_gate_passed_table_is_live_in_calibrated_mode():
     # measured bin values straight from the shipped table.
     q1 = calibrated_conviction("inversion", 32.90, mode="calibrated")
     assert q1.bin_label == "Q1"
-    assert q1.conviction == pytest.approx(0.4562)
-    assert q1.multiplier == pytest.approx(0.8745)
+    assert q1.conviction == pytest.approx(0.452)
+    assert q1.multiplier == pytest.approx(0.8615)
     assert q1.n == 670
     assert q1.status == "calibrated"
     q4 = calibrated_conviction("inversion", 50.37, mode="calibrated")
     assert q4.bin_label == "Q4"
-    assert q4.conviction == pytest.approx(0.5670)
-    assert q4.multiplier == pytest.approx(1.0869)
+    assert q4.conviction == pytest.approx(0.5671)
+    assert q4.multiplier == pytest.approx(1.0809)
     assert q4.n == 670
     # ...while fixed mode still returns the passthrough.
     q4f = calibrated_conviction("inversion", 50.37)
@@ -193,7 +200,7 @@ def test_calibrated_branch_small_bin_is_uncalibrated():
         r = calibrated_conviction("levels_qm", 34.24, mode="calibrated")
         assert r is not None
         assert r.bin_label == "Q1"
-        assert r.conviction == pytest.approx(0.6818)
+        assert r.conviction == pytest.approx(0.6957)
         assert r.multiplier == 1.0
         assert "uncalibrated" in r.status
     finally:
@@ -301,8 +308,8 @@ def test_desk_calibrated_mode_applies_inversion_table():
     assert dec.decision == "PROPOSE"
     assert dec.conviction is not None
     assert dec.conviction.bin_label == "Q2"
-    assert dec.conviction.conviction == pytest.approx(0.5267)
-    assert dec.conviction.multiplier == pytest.approx(1.0097)
+    assert dec.conviction.conviction == pytest.approx(0.5268)
+    assert dec.conviction.multiplier == pytest.approx(1.0041)
     assert dec.conviction.status == "calibrated"
 
 
