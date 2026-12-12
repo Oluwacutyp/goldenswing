@@ -1,4 +1,4 @@
-"""MTF forecast tests (bundle v2, feature set mtf-v1).
+"""MTF forecast tests (bundle v2, feature set mtf-v2).
 
 The forecast's features come from the engine's ACTUAL M5/M15/H1/H4/
 D1 closed bars — not one H1 frame with higher timeframes resampled
@@ -117,7 +117,7 @@ def test_missing_bundle_is_honest(tmp_path):
 def test_train_and_score_roundtrip(bundle_and_summary):
     bundle_path, summary = bundle_and_summary
     assert summary["version"] == BUNDLE_VERSION
-    assert summary["feature_set"] == "mtf-v1"
+    assert summary["feature_set"] == "mtf-v2"
     assert summary["train_bars"] >= 500
     bundle = joblib.load(bundle_path)
     valid, reason = _validate_bundle(bundle)

@@ -66,7 +66,7 @@ def _outlook(horizons, **kw):
              "created": "2026-11-30 01:00:00+00:00",
              "data_cutoff": "2026-11-30 01:00:00+00:00",
              "model_version": "forecast-bundle-v2",
-             "feature_set": "mtf-v1",
+             "feature_set": "mtf-v2",
              "expiry": {h: "2026-12-01 01:00:00+00:00"
                         for h in horizons},
              "horizons": horizons}
@@ -317,7 +317,7 @@ def test_card_footer_carries_the_record_provenance():
     assert "created 2026-11-30 01:00:00+00:00" in record
     assert "cutoff 2026-11-30 01:00:00+00:00" in record
     assert "expires" in record
-    assert "forecast-bundle-v2 (mtf-v1)" in record
+    assert "forecast-bundle-v2 (mtf-v2)" in record
 
 
 # ── D7: the slow path ─────────────────────────────────────────
@@ -378,7 +378,7 @@ def _synthetic_bundle(features):
              for h in (12, 24, 72, 168, 360)}
     return {"features": features, "horizons": horizons,
             "ref_quantiles": ref_q, "version": BUNDLE_VERSION,
-            "symbol": "XAUUSD", "feature_set": "mtf-v1",
+            "symbol": "XAUUSD", "feature_set": "mtf-v2",
             "models": horizons[12]["models"],
             "trained_at": "2025-01-01 00:00:00",
             "trained_through": "2025-01-01 00:00:00"}

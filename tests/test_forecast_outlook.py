@@ -392,7 +392,7 @@ def test_runner_journals_outlook_and_renders_card(tmp_path):
     record = {"bar_time": str(h1.index[-1]), "close": CLOSE,
               "horizons": {"24": {"up": 85.0, "dn": 10.0}},
               "magnitude": {}, "model_version": "forecast-bundle-v2",
-              "feature_set": "mtf-v1"}
+              "feature_set": "mtf-v2"}
     ranks = ForecastRanks(
         bar_time=h1.index[-1], close=CLOSE,
         ranks={24: {"up": 85.0, "dn": 10.0}}, horizons=(24,),
@@ -422,7 +422,7 @@ def test_runner_card_flag_off_keeps_legacy_text_block_still_written(
     record = {"bar_time": str(h1.index[-1]), "close": CLOSE,
               "horizons": {"24": {"up": 85.0, "dn": 10.0}},
               "magnitude": {}, "model_version": "forecast-bundle-v2",
-              "feature_set": "mtf-v1"}
+              "feature_set": "mtf-v2"}
     ranks = ForecastRanks(
         bar_time=h1.index[-1], close=CLOSE,
         ranks={24: {"up": 85.0, "dn": 10.0}}, horizons=(24,))

@@ -689,6 +689,15 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
                 lines.append(fmt_section("🎯", "Live Setup"))
                 lines.append(_bold_setup_verdict(setup_line()))
                 lines.append("")
+        # Standing reader state: per-TF bias + majority, the same
+        # read candidates are measured against.  Guarded — old
+        # runners lack it.
+        if ctrl is not None:
+            reader_line = getattr(ctrl, "reader_line", None)
+            if callable(reader_line):
+                lines.append(fmt_section("🧭", "Reader"))
+                lines.append(reader_line())
+                lines.append("")
         # Execution health: tick freshness / order latency /
         # slippage.  Guarded — old runners lack it.
         if ctrl is not None:

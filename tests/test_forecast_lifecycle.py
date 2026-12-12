@@ -85,7 +85,7 @@ def test_status_reflects_actual_state(bundle_path):
     st = fc.status_dict(h1_bars=2400)
     assert st["ready"] is True
     assert st["version"] == "forecast-bundle-v2"
-    assert st["feature_set"] == "mtf-v1"
+    assert st["feature_set"] == "mtf-v2"
     assert st["symbol"] == "XAUUSD"
     assert st["trained_at"] and st["trained_through"]
     assert st["train_bars"] >= 500

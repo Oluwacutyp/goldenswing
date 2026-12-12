@@ -11174,6 +11174,23 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5: health breach: {key} — {self._health.describe()}")
 
+    def reader_line(self) -> str:
+        """Standing Paul-reader state for /status (see mt5_commands).
+
+        The reader measured candidates at fire time but no surface
+        showed its standing read; this is that read, honest when
+        the reader is off or no stack exists yet — never invented.
+        """
+        if not getattr(self.cfg, "reader_enabled", True):
+            return "reader: off (reader_enabled=False)"
+        reader = self._ensure_reader()
+        if reader is None:
+            return "reader: no stack yet — nothing read"
+        try:
+            return reader.summary()["line"]
+        except Exception as exc:  # noqa: BLE001 — surface, never crash
+            return f"reader: read failed ({type(exc).__name__}: {exc})"
+
     def health_line(self) -> str:
         """One-line execution health for /status (see mt5_commands)."""
         self._refresh_health_market()

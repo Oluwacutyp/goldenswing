@@ -10,7 +10,11 @@ aligned to H1 row times by as-of merge, so no feature ever reads
 a future bar. Labels still count H1 bars (horizons are defined in
 H1 bars), but their inputs are multi-timeframe.
 
-Bundle format v2 ("forecast-bundle-v2", feature_set "mtf-v1").
+Bundle format v2 ("forecast-bundle-v2", feature_set "mtf-v2").
+mtf-v2 (gap-sweep): _atr is the canonical Wilder ATR
+(live/atr.atr_series); mtf-v1 used a simple rolling mean under a
+"Wilder-style" docstring, so v1 bundles are refused and retrained
+rather than scored against a different feature distribution.
 Ranks are percentiles of a fresh score against the TRAINING rows'
 score distribution (reference quantiles stored in the bundle), so
 a single fresh row can be scored without a history frame.
@@ -32,7 +36,7 @@ from .structure import chop_member, structure_member
 from .walkforward import make_models
 
 BUNDLE_VERSION = "forecast-bundle-v2"
-FEATURE_SET = "mtf-v1"
+FEATURE_SET = "mtf-v2"
 
 # Timeframes the forecast reads, in stack-frame key form.
 MTF_TFS = ("M5", "M15", "H1", "H4", "D1")
@@ -65,15 +69,21 @@ MIN_USABLE_ROWS_TRAIN = 500
 
 
 def _atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    """Trailing average true range (Wilder-style rolling mean)."""
-    high, low, close = df["high"], df["low"], df["close"]
-    prev_close = close.shift(1)
-    tr = pd.concat([
-        high - low,
-        (high - prev_close).abs(),
-        (low - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    return tr.rolling(period).mean()
+    """Canonical Wilder ATR (``live.atr.atr_series``) as a Series.
+
+    One ATR for the whole repo (live/atr.py): no second ruler.
+    Warmup bars (< period) read NaN — unmeasured, as the old
+    rolling mean read — never the canonical 0.0, so feature rows
+    before warmup still drop instead of scoring a fake zero.
+    """
+    from ..live.atr import atr_series
+    vals = atr_series(df["high"].to_numpy(dtype=float),
+                      df["low"].to_numpy(dtype=float),
+                      df["close"].to_numpy(dtype=float), period)
+    out = pd.Series(vals, index=df.index, dtype=float)
+    if period > 1:
+        out.iloc[:period - 1] = np.nan
+    return out
 
 
 def _tf_features(df: pd.DataFrame, prefix: str) -> pd.DataFrame:

@@ -150,17 +150,24 @@ class FVGTracker:
             # clears and normal lifecycle resumes. Bars that don't touch it
             # leave it suspect — no new information.
             touched = (low <= z.top and high >= z.bottom)
-            if touched and z.suspect:
+            # Gap-through: the whole bar sits beyond the far edge
+            # (bullish: high < bottom; bearish: low > top). Price
+            # has traded through the zone without overlapping it —
+            # the zone is mitigated AND filled, never left ACTIVE
+            # for a later touch that would trade a dead zone.
+            gapped_through = (
+                high < z.bottom if z.direction == 1 else low > z.top)
+            if (touched or gapped_through) and z.suspect:
                 z.suspect = False
             if z.direction == 1:  # bullish zone = support
-                if touched:
+                if touched or gapped_through:
                     if z.status == "ACTIVE":
                         z.status = "MITIGATED"
                         z.mitigated_idx = idx
                     if low < z.bottom:
                         z.status = "FILLED"
             else:  # bearish zone = resistance
-                if touched:
+                if touched or gapped_through:
                     if z.status == "ACTIVE":
                         z.status = "MITIGATED"
                         z.mitigated_idx = idx

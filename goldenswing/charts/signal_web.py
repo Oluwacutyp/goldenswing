@@ -298,6 +298,17 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             "last_ts": st.get("last_ts"),
             "bars": len(frame),
         })
+    # Standing reader state (Paul reader): per-TF bias/phase +
+    # majority from the same TFReader the live trigger path uses.
+    # A TF absent from the export reads missing, never invented.
+    try:
+        from ..live.tf_reader import TFReader
+        reader = TFReader(frames or {}).summary()
+    except Exception as exc:  # noqa: BLE001 — honest failure line
+        reader = {"available": False, "per_tf": {}, "majority": 0,
+                  "votes": {1: 0, -1: 0},
+                  "line": f"reader: read failed "
+                          f"({type(exc).__name__}: {exc})"}
     h1 = (frames or {}).get("H1")
     fib, fib_note = ([], "no H1 bars to anchor a fib on") \
         if h1 is None or not len(h1) else _fib_from_swings(h1)
@@ -326,6 +337,7 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         "groups": groups,
         "r_sequence": [float(c["r"]) for c in rows],
         "hub": hub,
+        "reader": reader,
         "h1": {"atr": _wilder_atr(h1) if h1 is not None and len(h1)
                else None,
                "rsi": rsi_last,
@@ -513,6 +525,7 @@ footer b{color:var(--hud-text)}
       <table class="hub">
         %%HUB_ROWS%%
       </table>
+      <div class="mut" style="margin-top:10px">Reader — %%READER_LINE%%</div>
       <div class="barlist">%%OUTCOME_BARS%%</div>
     </div>
   </section>
@@ -784,6 +797,10 @@ def build_signal_web_page(model: dict) -> str:
                         f"{h1['rsi']:.0f}" if h1["rsi"] is not None
                         else "0")
     page = page.replace("%%HUB_ROWS%%", _hub_rows(model))
+    page = page.replace(
+        "%%READER_LINE%%",
+        html.escape(str((model.get("reader") or {}).get("line")
+                        or "reader: not measured in this export")))
     page = page.replace("%%OUTCOME_BARS%%", _outcome_bars(model))
     page = page.replace("%%GROUP_CARDS%%", _group_cards(model))
     page = page.replace("%%CAND_ROWS%%", _cand_rows(model))

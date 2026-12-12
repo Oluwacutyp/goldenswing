@@ -210,7 +210,9 @@ class TradeJournal:
         })
 
     def log_note(self, text: str, **context) -> dict:
-        return self.append({"type": "note", "text": text, **context})
+        # Context rides along but can never forge the record's own
+        # type/text: a note is a note, whatever the caller passes.
+        return self.append({**context, "type": "note", "text": text})
 
     # ------------------------------------------------------------ reading
     def iter_records(self):

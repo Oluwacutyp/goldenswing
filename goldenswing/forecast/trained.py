@@ -91,7 +91,7 @@ import numpy as np
 import pandas as pd
 
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
-from .mtf import _atr, build_mtf_frame, last_mtf_row
+from .mtf import FEATURE_SET, _atr, build_mtf_frame, last_mtf_row
 from .outlook import (DEADBAND_SIGMA, INTERVAL_COVERAGE,
                       TRAINED_METHOD)
 
@@ -472,7 +472,7 @@ def train_trained(frames: dict, out_path: str | Path, *,
             f"floor ({MIN_HORIZON_ROWS})")
     artifact = {
         "version": ARTIFACT_VERSION,
-        "feature_set": "mtf-v1",
+        "feature_set": FEATURE_SET,
         "symbol": "XAUUSD",
         "features": list(X.columns),
         "train_start": str(X.index[0]),

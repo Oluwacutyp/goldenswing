@@ -161,6 +161,47 @@ class TFReader:
                 out[tf] = None
         return out
 
+    def summary(self) -> dict:
+        """Standing reader state for /status + dashboard surfaces.
+
+        Per-TF bias/phase from each TF's own chart read, the
+        majority direction of the measured biases, and one plain
+        line.  A TF with no frame (or a failed read) is named
+        missing — never invented, never silently dropped.  This
+        is the same read the trigger path measures candidates
+        against; surfaces show it standing, not only at fire time.
+        """
+        reads = self.read_all()
+        per_tf: dict[str, dict] = {}
+        votes = {1: 0, -1: 0}
+        for tf in READER_TFS:
+            read = reads.get(tf)
+            if read is None:
+                per_tf[tf] = {"available": False}
+                continue
+            per_tf[tf] = {"available": True, "bias": int(read.bias),
+                          "phase": read.phase,
+                          "bias_detail": read.bias_detail}
+            if read.bias in votes:
+                votes[read.bias] += 1
+        majority = (1 if votes[1] > votes[-1]
+                    else -1 if votes[-1] > votes[1] else 0)
+        word = {1: "LONG", -1: "SHORT", 0: "no majority"}[majority]
+        bits = []
+        for tf in READER_TFS:
+            entry = per_tf[tf]
+            if not entry["available"]:
+                bits.append(f"{tf} missing")
+            else:
+                b = {1: "up", -1: "down", 0: "flat"}[entry["bias"]]
+                bits.append(f"{tf} {b}/{entry['phase']}")
+        available = any(e["available"] for e in per_tf.values())
+        line = (f"reader: {word} majority · " + " · ".join(bits)
+                if available else
+                "reader: no timeframe readable — no frames yet")
+        return {"available": available, "per_tf": per_tf,
+                "majority": majority, "votes": votes, "line": line}
+
     # ------------------------------------------------------- agreement
     def tf_agreement(self, reads: dict, direction: int) -> dict:
         """Which TFs agree with the setup's direction.
