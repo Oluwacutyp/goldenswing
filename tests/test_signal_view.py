@@ -138,3 +138,23 @@ def test_bars_capped_and_json_escapes():
     assert "<" not in esc and ">" not in esc and "&" not in esc
     assert json.loads(esc.replace("\\u003c", "<").replace("\\u003e", ">")
                       .replace("\\u0026", "&")) == {"x": "<a>&b"}
+
+
+def test_design_hero_trade_plan_and_chips():
+    html = _build({"M15": _frame(100, "2026-10-28", "15min")})
+    # Verdict hero + trade-plan KPI strip (design-first lane).
+    for marker in ('id="hero"', 'id="plan"', 'id="k-entry"',
+                   'id="k-stop"', 'id="k-t1"', 'id="k-score"',
+                   'id="k-risk"', 'GOLDENSWING',
+                   'Frozen at signal time'):
+        assert marker in html
+    # Coloured overlay chips, dynamic checked state.
+    for cls in ("chip c-zone", "chip c-fib", "chip c-levels",
+                "chip c-qm"):
+        assert cls in html
+    assert ".chip:has(input:checked)" in html
+    # Per-surface mono-terminal font, distinct from signal web serif.
+    assert "Roboto Mono" in html and "JetBrains Mono" in html
+    # Direction drives hero colour.
+    assert "body[data-dir=\"long\"] h1" in html
+    assert "dataset.dir" in html

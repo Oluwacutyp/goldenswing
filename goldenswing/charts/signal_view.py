@@ -17,6 +17,25 @@ current-market view is a separate step, not this page.
 
 Nothing here is invented: a timeframe with no verdict read says so
 plainly; a missing study is left off, never defaulted.
+
+Design provenance (DESIGN-FIRST, 2026-12-12 — this surface was the
+weakest: verdict buried in a meta line, generic checkboxes, no
+trade-plan strip; patterns adapted to vanilla HTML/CSS, offline):
+- Trading Desk terminal style (Emergent Mind chart prompts,
+  https://www.emergentmind.com/chart-prompts/trading-desk) — dense
+  amber-on-black terminal, mono type, headline stating the finding
+  with the number, metrics row, hairline rules, active tab filled.
+  Here: verdict hero + trade-plan KPI strip in that language.
+- Arcline crypto-bot dashboard
+  (https://www.vortaxis.com/items/trading-dashboard/documentation/index.html)
+  — KPI cards, candlestick chart with timeframe buttons, signal
+  detail; Instrument Sans + JetBrains Mono type pairing.
+- SignalAIX signal-detail pattern
+  (https://themes.aedevstudio.com/templates/themeforest/95013-signalaix-ai-forex-crypto-trading-signals-dashboard-html-template)
+  — trade-plan card (entry/stop/targets) above the chart, direction
+  badge, plain-words rationale list below.
+Per-surface font: this page speaks mono-terminal (Roboto Mono /
+JetBrains Mono stack), distinct from the signal web's serif display.
 """
 from __future__ import annotations
 
@@ -321,10 +340,20 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Signal view</title>
 <style>{_STUDY_CSS}</style></head><body data-theme="dark">
-<h1 id="title">Signal view</h1><div id="meta"></div>
+<header id="hero">
+<div id="hero-top"><span id="brand">GOLDENSWING</span><span id="frozen">Frozen at signal time</span><button id="theme-btn">Light theme</button></div>
+<h1 id="title">Signal view</h1>
+<div id="meta"></div>
+<div id="plan">
+<div class="kpi"><span class="k">Entry</span><span class="v" id="k-entry">—</span></div>
+<div class="kpi down"><span class="k">Stop</span><span class="v" id="k-stop">—</span><span class="s" id="k-stop-sub"></span></div>
+<div class="kpi up"><span class="k">Target 1</span><span class="v" id="k-t1">—</span><span class="s" id="k-t1-sub"></span></div>
+<div class="kpi"><span class="k">Score</span><span class="v" id="k-score">—</span></div>
+<div class="kpi"><span class="k">Risk</span><span class="v" id="k-risk">—</span><span class="s">entry to stop</span></div>
+</div>
+</header>
 <div id="tfs">{buttons}</div>
-<div><button id="theme-btn">Light theme</button></div>
-<div id="toggles"><label><input type="checkbox" id="ov-zone" checked> Zone</label><label><input type="checkbox" id="ov-nearby" checked> Nearby levels</label><label><input type="checkbox" id="ov-fib" checked> Fib + OTE</label><label><input type="checkbox" id="ov-prem" checked> Premium/Discount</label><label><input type="checkbox" id="ov-sess" checked> Sessions</label><label><input type="checkbox" id="ov-levels" checked> Entry/SL/TP</label><label><input type="checkbox" id="ov-qm" checked> QM pattern</label></div>
+<div id="toggles"><label class="chip c-zone"><input type="checkbox" id="ov-zone" checked> Zone</label><label class="chip c-nearby"><input type="checkbox" id="ov-nearby" checked> Nearby levels</label><label class="chip c-fib"><input type="checkbox" id="ov-fib" checked> Fib + OTE</label><label class="chip c-prem"><input type="checkbox" id="ov-prem" checked> Premium/Discount</label><label class="chip c-sess"><input type="checkbox" id="ov-sess" checked> Sessions</label><label class="chip c-levels"><input type="checkbox" id="ov-levels" checked> Entry/SL/TP</label><label class="chip c-qm"><input type="checkbox" id="ov-qm" checked> QM pattern</label></div>
 <div id="wrap"><div id="chart"></div></div>
 <div id="readout">Hover a candle for its values. Scroll to zoom, drag to pan, double-click to reset.</div>
 <h2>Analysis on this timeframe</h2><div id="analysis"></div>
@@ -337,22 +366,59 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
 
 
 _STUDY_CSS = """
-body{background:var(--bg);color:var(--txt);font-family:system-ui,sans-serif;margin:0;padding:12px}
-body[data-theme="dark"]{--bg:#11141a;--txt:#e0e0e0;--panel:#0b0e13;--line:#3a4356;--muted:#aaa;--gold:#f7b924;--btn:#1e2530}
-body[data-theme="light"]{--bg:#f6f7f9;--txt:#1a1d23;--panel:#ffffff;--line:#c9ced6;--muted:#5a6472;--gold:#8a6d00;--btn:#e8ecf1}
-h1{font-size:18px;margin:0 0 4px}h2{font-size:14px;margin:14px 0 4px;color:var(--gold)}
-#meta{color:var(--muted);font-size:13px;margin-bottom:10px}
-button.tf{background:var(--btn);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px 14px;margin:0 6px 8px 0;font-size:15px}
-button.tf.on{background:var(--gold);color:#111;border-color:var(--gold)}
-#theme-btn{background:var(--btn);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px 14px;font-size:15px;margin:0 0 8px 0}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--txt);margin:0;padding:14px;
+ font-family:"Instrument Sans",system-ui,-apple-system,"Segoe UI",sans-serif}
+body[data-theme="dark"]{--bg:#000;--txt:#e8e8e8;--panel:#0a0a0a;--line:#3a3a3a;
+ --grid:#242424;--muted:#8c8c8c;--amber:#ffa028;--up:#1fd65f;--down:#ff4040;
+ --btn:#111;--chip:#141414}
+body[data-theme="light"]{--bg:#faf8f4;--txt:#1a1d23;--panel:#fff;--line:#d8d2c4;
+ --grid:#e8e2d4;--muted:#6b6455;--amber:#b36a00;--up:#0a7d38;--down:#c81e1e;
+ --btn:#f0ead9;--chip:#fff}
+#hero{border:1px solid var(--line);background:var(--panel);padding:14px 16px 12px;margin-bottom:12px}
+#hero-top{display:flex;align-items:center;gap:12px;margin-bottom:8px}
+#brand{background:var(--amber);color:#000;font-family:"Roboto Mono","JetBrains Mono",ui-monospace,monospace;
+ font-weight:700;font-size:13px;letter-spacing:.08em;padding:3px 8px}
+#frozen{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+#theme-btn{margin-left:auto;background:var(--btn);color:var(--txt);border:1px solid var(--line);
+ padding:7px 12px;font-size:13px;cursor:pointer;font-family:inherit}
+h1{font-family:"Roboto Mono","JetBrains Mono",ui-monospace,monospace;font-size:26px;
+ font-weight:700;text-transform:uppercase;color:var(--amber);margin:0 0 4px;line-height:1.15}
+body[data-dir="long"] h1{color:var(--up)} body[data-dir="short"] h1{color:var(--down)}
+#meta{color:var(--muted);font-size:13px;margin-bottom:12px}
+#plan{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));
+ border-top:1px solid var(--line)}
+.kpi{padding:10px 12px 2px 0;border-right:1px solid var(--grid)}
+.kpi:last-child{border-right:0}
+.kpi .k{display:block;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+.kpi .v{display:block;font-family:"Roboto Mono","JetBrains Mono",ui-monospace,monospace;
+ font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
+.kpi .s{display:block;color:var(--muted);font-size:11px;margin-top:1px}
+.kpi.up .v{color:var(--up)} .kpi.down .v{color:var(--down)}
+h2{font-family:"Roboto Mono","JetBrains Mono",ui-monospace,monospace;font-size:13px;
+ text-transform:uppercase;letter-spacing:.08em;margin:16px 0 6px;color:var(--amber)}
+#tfs{display:flex;flex-wrap:wrap;gap:0;margin-bottom:10px}
+button.tf{background:var(--btn);color:var(--muted);border:1px solid var(--line);
+ padding:9px 16px;margin:0 -1px 0 0;font-size:14px;cursor:pointer;
+ font-family:"Roboto Mono","JetBrains Mono",ui-monospace,monospace;font-weight:700}
+button.tf.on{background:var(--amber);color:#000;border-color:var(--amber)}
 #toggles{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
-#toggles label{display:flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:8px;font-size:14px}
-#toggles input{width:18px;height:18px}
-#wrap{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+.chip{display:flex;align-items:center;gap:7px;min-height:40px;padding:0 13px;
+ border:1px solid var(--line);background:var(--chip);font-size:13px;cursor:pointer;
+ color:var(--muted);border-left:4px solid var(--line)}
+.chip input{width:16px;height:16px;accent-color:var(--amber)}
+.chip:has(input:checked){color:var(--txt)}
+.chip.c-zone{border-left-color:#ffa028}.chip.c-nearby{border-left-color:#ef5350}
+.chip.c-fib{border-left-color:#ab47bc}.chip.c-prem{border-left-color:#42a5f5}
+.chip.c-sess{border-left-color:#8c8c8c}.chip.c-levels{border-left-color:#1fd65f}
+.chip.c-qm{border-left-color:#26c6da}
+#wrap{position:relative;background:var(--panel);border:1px solid var(--line)}
 #chart{width:100%;height:520px}
-#readout{font-family:monospace;font-size:13px;color:var(--gold);min-height:18px;margin:6px 0}
-#analysis{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 14px;line-height:1.6}
+#readout{font-family:"Roboto Mono","JetBrains Mono",ui-monospace,monospace;
+ font-size:13px;color:var(--amber);min-height:18px;margin:8px 0}
+#analysis{background:var(--panel);border:1px solid var(--line);padding:12px 16px;line-height:1.65}
 #foot{color:var(--muted);font-size:12px;margin-top:10px}
+@media(max-width:640px){h1{font-size:20px}.kpi .v{font-size:18px}#chart{height:420px}}
 """
 
 #: The study driver: builds the shared-builder config from the
@@ -569,6 +635,23 @@ document.getElementById('chart').addEventListener('dblclick',
     : m.direction === -1 ? '▼ SHORT' : 'FLAT';
   document.getElementById('title').textContent =
     m.instrument + ' · Signal view · ' + m.playbook + ' · ' + arrow;
+  document.body.dataset.dir =
+    m.direction === 1 ? 'long' : m.direction === -1 ? 'short' : 'flat';
+  document.getElementById('k-entry').textContent = fmt(m.entry);
+  document.getElementById('k-stop').textContent =
+    fmt(m.broker_stop === null ? m.structural_stop : m.broker_stop);
+  document.getElementById('k-stop-sub').textContent =
+    m.broker_stop === null
+      ? 'structural · broker SL pending at placement'
+      : 'broker SL · structural ' + fmt(m.structural_stop);
+  document.getElementById('k-t1').textContent =
+    m.targets.length ? fmt(m.targets[0]) : '—';
+  document.getElementById('k-t1-sub').textContent =
+    m.effective_r === null ? '' : m.effective_r.toFixed(2) + 'R effective';
+  document.getElementById('k-score').textContent =
+    m.score === null ? 'unavailable' : m.score;
+  document.getElementById('k-risk').textContent =
+    fmt(Math.abs(m.entry - m.structural_stop));
   document.getElementById('meta').textContent =
     m.score_text + ' · Entry ' + fmt(m.entry) +
     ' · Structural stop ' + fmt(m.structural_stop) +
