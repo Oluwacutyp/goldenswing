@@ -2616,6 +2616,14 @@ class MT5Runner:
         # when the layer fills (ticket -> [FundingEvent]).
         self._pending_funding: dict[int, list] = {}
         self._last_processed: dict[str, pd.Timestamp] = {}
+        # TF roster the feed promised at warm start.  A TF whose
+        # warm fetch came back empty never enters the stack, and
+        # _refresh_bars iterating stack.frames alone would never
+        # fetch it again — that clock starves silently all
+        # session (live-seam audit 2026-12-12).  The refresh loop
+        # iterates this roster union the stack, so an empty-at-
+        # startup TF recovers on its first close.
+        self._expected_tfs: tuple[str, ...] = ()
         self._last_sig_bar: dict[str, int] = {}
         self._tick_count = 0
         self._last_tick: dict | None = None
@@ -8867,7 +8875,8 @@ class MT5Runner:
                                exc_info=True)
             self._stack = TimeframeStack()
             _warm_t0 = time.perf_counter()
-            for _tf in feed.warm_tfs():
+            self._expected_tfs = tuple(feed.warm_tfs())
+            for _tf in self._expected_tfs:
                 self._tg_warmup_step = f"fetching {_tf}"
                 self._tg_warmup_step_since = time.monotonic()
                 self._tg_warmup_step_paged = False
@@ -8877,6 +8886,18 @@ class MT5Runner:
                 _tf_t0 = time.perf_counter()
                 _frame = feed.warm_one(_tf)
                 _accepted, _rejected = self._stack.append(_tf, _frame)
+                if not _accepted:
+                    # Empty warm fetch: the TF is NOT in the stack.
+                    # Loud, because every route on this clock is
+                    # dead until the refresh loop recovers it on
+                    # its first close (it iterates _expected_tfs).
+                    self.journal.log_note(
+                        f"mt5 warm start: {_tf} history EMPTY — "
+                        f"routes on the {_tf} clock are down until "
+                        "the first close recovers the frame")
+                    self._send_startup_progress(
+                        f"MT5 engine: WARNING {_tf} history empty "
+                        "— recovering on first close")
                 _tf_s = time.perf_counter() - _tf_t0
                 self._send_startup_progress(
                     f"MT5 engine: {_tf} history ready "
@@ -11643,8 +11664,9 @@ class MT5Runner:
         if self._stack is None:
             return
         tick_time = pd.Timestamp(tick["time"])
-        cursors = {t: self._stack.cursors.get(t)
-                   for t in self._stack.frames}
+        _roster = list(dict.fromkeys(
+            list(self._expected_tfs) + list(self._stack.frames)))
+        cursors = {t: self._stack.cursors.get(t) for t in _roster}
         # Phase 1: which TFs closed a bar on this tick?  M1 is
         # handled by its own guarded block below (its fetch failure
         # must never break the main clock), so it is excluded here.
@@ -11653,11 +11675,18 @@ class MT5Runner:
         # of truth for a frame the engine owns by derivation, so
         # they are excluded from the fetch loop like M1 is.
         closed_tfs = []
-        for tf in list(self._stack.frames):
+        for tf in _roster:
             if tf == "M1" or tf in DERIVATIONS:
                 continue
             closed = MT5Feed.closed_bar_close(tf, tick_time)
-            if closed > self._last_processed.get(tf, closed):
+            # A roster TF missing from the stack (empty warm
+            # fetch) is always due: fetch_new_all with no cursor
+            # returns recent closed bars and the append seeds
+            # the frame.  Defaulting last_processed to `closed`
+            # here would make it never due — the starvation
+            # this roster exists to prevent.
+            if tf not in self._stack.frames or \
+                    closed > self._last_processed.get(tf, closed):
                 closed_tfs.append(tf)
         # Phase 1b: the M1 refresh on its own minute clock.  M1 is
         # a full stack member since audit P4 (its own frame, cursor
