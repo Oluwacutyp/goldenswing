@@ -1,6 +1,6 @@
 """NATIVE slice — qm_m5 / qm_d1 to the real-trader bar.
 
-Failing-first: the ladder, floor, timeout, circular-verdict and
+Failing-first: the ladder, floor, validity, circular-verdict and
 market-fill tests FAIL on base ee37304 and pass after the slice
 lands.  The friction-parity, anchor-parking and re-entry tests
 guard S1 wiring that is already live — they prove the shared
@@ -12,10 +12,10 @@ mechanisms actually engage for the QM routes (the audit's
    at the neckline.
 2. S1 R floor on the playbook gate: a touch whose neckline pays
    < 1.50R (the shared conservative-fallback floor) is dropped.
-3. Live timeout: the bar-close manager exits a position at its
-   plan's validity window (the declared time stop) — and the
-   batch hold is aligned to it (qm_m5 24 M5 bars, qm_d1 16 D1
-   bars).
+3. Validity: no bar-count expiry anywhere in the QM path —
+   engine setups and batch holds are conviction re-judgment
+   (age weight 0.0), and the live manager's declared horizon
+   is evidence, never a clock exit.
 4. qm_d1 circular verdict: the decision score reads the desk's
    real D1 bias from _live_setup, not the candidate's own
    direction.
@@ -125,18 +125,18 @@ def _arrays(df):
 
 
 # ------------------------------------------------------- 1. the ladder
-def test_qm_m5_ladder_banks_tp1_tp2_and_times_out():
+def test_qm_m5_ladder_banks_tp1_tp2_and_holds():
     """The textbook trade no longer exits in full at the neckline:
     TP1 (neckline, 1.58R) banks 50% at bar 34, TP2 (the next R
-    rung, 2.58R) banks 25% at bar 44, and the runner times out at
-    the 24-bar hold — the frame ends at bar 50 (close 81.5,
-    ~3.28R), so the timeout books there — blended ~2.26R, not
-    the old 1.60R single-target exit."""
+    rung, 2.58R) banks 25% at bar 44, and the runner's conviction
+    validity holds to the frame end at bar 50 (close 81.5,
+    ~3.28R) — blended ~2.26R, not the old 1.60R single-target
+    exit, and no bar-count timeout books it."""
     df = _df(BEARISH)
     cands = QMM5Playbook().candidates(_ctx(df))
     assert len(cands) == 1
     c = cands[0]
-    assert c.outcome.exit_reason == "timeout"
+    assert c.outcome.exit_reason == "data_end"
     assert c.outcome.exit_index == 50
     assert c.outcome.hold_bars == 19
     assert c.outcome.r_net == pytest.approx(2.26, abs=0.08)
@@ -150,7 +150,7 @@ def test_qm_m5_ladder_bullish_mirror():
               for (o, h, l, c) in BEARISH])
     cands = QMM5Playbook().candidates(_ctx(df))
     assert len(cands) == 1
-    assert cands[0].outcome.exit_reason == "timeout"
+    assert cands[0].outcome.exit_reason == "data_end"
     assert cands[0].outcome.exit_index == 50
     assert cands[0].outcome.hold_bars == 19
     assert cands[0].outcome.r_net == pytest.approx(2.26, abs=0.08)
@@ -203,11 +203,12 @@ def test_qm_m5_floor_touch_still_trades():
     assert _simulate(touch, o, h, l, c) is not None
 
 
-# --------------------------------------------------- 3. the live timeout
-def test_qm_m5_batch_hold_is_24_bars():
-    """The batch hold is the live validity window: two scalp
-    progress windows on the M5 clock (2 x 12).  A trade that
-    never reaches its neckline times out at touch + 24."""
+# --------------------------------------------------- 3. validity, no clock
+def test_qm_m5_batch_hold_is_conviction_not_clock():
+    """No bar-count hold: flat bars after the touch hold
+    conviction (progress evidence positive) and the trade runs
+    to the frame end; the legacy clock shape still times out
+    at touch + 24 in replay A/B mode only."""
     assert M5_PARAMS.max_hold_bars == 24
     # Flat bars after the touch: price hovers 94-95, never
     # reaches the 89 neckline, never threatens the stop.  The
@@ -224,13 +225,22 @@ def test_qm_m5_batch_hold_is_24_bars():
     sim = _simulate(touch, o, h, l, c)
     assert sim is not None
     _, _, _, _, exit_idx, reason = sim
-    assert reason == "timeout"
-    assert exit_idx == 31 + 24
+    assert reason == "data_end"
+    assert exit_idx == len(c) - 1
+    legacy = _Touch(direction=-1, touch_index=31, qm_level=96.0,
+                    head=100.0, neckline=89.0,
+                    break_index=27, p0_index=10, p1_index=17,
+                    p2_index=23, atr=1.48,
+                    max_hold_bars=M5_PARAMS.max_hold_bars,
+                    clock_expiry=True)
+    sim = _simulate(legacy, o, h, l, c)
+    assert sim is not None
+    assert sim[5] == "timeout" and sim[4] == 31 + 24
 
 
-def test_qm_d1_batch_hold_is_16_bars():
-    """The D1 hold is the live validity window: two trend
-    progress windows on the D1 clock (2 x 8)."""
+def test_qm_d1_batch_hold_is_conviction_not_clock():
+    """D1 hold likewise: conviction validity, no 16-bar timeout
+    outside legacy replay A/B mode."""
     assert D1_PARAMS.max_hold_bars == 16
     assert D1_PARAMS.min_target_r == 1.50
     df = _df(BEARISH, freq="1D")
@@ -247,20 +257,18 @@ def test_qm_d1_batch_hold_is_16_bars():
     sim = _simulate(touch, o2, h2, l2, c2)
     assert sim is not None
     _, _, _, _, exit_idx, reason = sim
-    assert reason == "timeout"
-    assert exit_idx == 31 + 16
+    assert reason == "data_end"
+    assert exit_idx == len(c2) - 1
 
 
-def test_validity_expiry_exits_qm_m5_position(tmp_path):
-    """The live time stop: a qm_m5 position 30 M5 bars in — past
-    its plan's 24-bar validity window — exits on the time stop
-    even though it HAS progressed (+0.5R, so no progress exit
-    would fire).  The hold never extends past validity."""
+def test_validity_horizon_does_not_clock_exit_qm_m5(tmp_path):
+    """Owner 2026-12-12: reaching the declared horizon is
+    evidence, never an exit by clock.  A qm_m5 position 30 M5
+    bars in that HAS progressed (+0.5R) survives the pass."""
     from test_horizon_management import (
         _ctx as _hctx,
     )
     from test_horizon_management import (
-        _journal_records,
         _open,
         _runner,
     )
@@ -285,18 +293,13 @@ def test_validity_expiry_exits_qm_m5_position(tmp_path):
     closes: list = []
     runner._record_close = lambda t, p, r, s: closes.append((t, r))
     runner._manage_positions_bar_close({})
-    assert runner.executor.positions() == []
-    assert closes == [(21, "time_stop")]
-    mgmt = [r for r in _journal_records(runner)
-            if r.get("decision") == "management"
-            and r.get("reason") == "time_stop"]
-    assert len(mgmt) == 1
-    assert mgmt[0]["context"]["plan_step"] == "time_stop"
+    assert runner.executor.positions() != []
+    assert closes == []
 
 
-def test_validity_expiry_exits_qm_d1_position(tmp_path):
-    """Same, on the D1 clock: 17 D1 bars in, past the 16-bar
-    validity window, with progress — the time stop fires."""
+def test_validity_horizon_does_not_clock_exit_qm_d1(tmp_path):
+    """Same, on the D1 clock: 17 D1 bars in, past the declared
+    horizon, with progress — no clock exit."""
     from test_horizon_management import (
         _ctx as _hctx,
     )
@@ -325,8 +328,8 @@ def test_validity_expiry_exits_qm_d1_position(tmp_path):
     closes: list = []
     runner._record_close = lambda t, p, r, s: closes.append((t, r))
     runner._manage_positions_bar_close({})
-    assert runner.executor.positions() == []
-    assert closes == [(22, "time_stop")]
+    assert runner.executor.positions() != []
+    assert closes == []
 
 
 def test_validity_expiry_does_not_fire_inside_window(tmp_path):

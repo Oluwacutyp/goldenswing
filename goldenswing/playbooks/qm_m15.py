@@ -12,14 +12,10 @@ Parameter derivation (the QMParams contract — see
 :mod:`goldenswing.playbooks.qm_m5`): the ATR-relative thresholds
 (legs, failure margin, stop buffer, target floor, stop band,
 displacement body) are scale-free — identical on every timeframe.
-Only the BAR-COUNT expiries are timeframe-specific, and they are
-calendar-structural equivalents of the M5 counts, never blind
-rescalings:
-- M5 pattern window: 120 bars x 5 min = 600 min = 10 hours.
-  M15 equivalent: 600 / 15 = 40 bars.
-- M5 retrace / hold: 48 bars x 5 min = 240 min = 4 hours.
-  M15 equivalent: 240 / 15 = 16 bars.
-(D1 used the same method: one quarter / one month.)
+Validity is conviction re-judgment (execution/validity.py,
+age weight 0.0) on every timeframe — no bar-count expiry.
+The 40/16/16 counts below are the legacy clock shape kept
+only for replay A/B (calendar equivalents of the M5 counts).
 
 The playbook is LIVE on the demo (owner directive 2026-10-22, and
 the no-shadow order 2026-12-10): QM is unmeasured on M15 (the map
@@ -34,8 +30,7 @@ from ..contextmap import HuntingGround
 from .qm_m5 import M5_PARAMS, QMParams, QMPlaybookBase
 
 #: M15 parameter row: ATR-relative thresholds identical to M5
-#: (scale-free); bar-count expiries are the M15 calendar-structural
-#: equivalents derived in the module docstring (40 / 16 / 16).
+#: (scale-free); legacy clock counts 40/16/16 for replay A/B only.
 M15_PARAMS = QMParams(
     swing_n=M5_PARAMS.swing_n,
     atr_n=M5_PARAMS.atr_n,
@@ -43,9 +38,9 @@ M15_PARAMS = QMParams(
     min_fail_atr=M5_PARAMS.min_fail_atr,
     stop_buffer_atr=M5_PARAMS.stop_buffer_atr,
     min_target_r=M5_PARAMS.min_target_r,
-    max_pattern_bars=40,   # 10 hours: formation must complete
-    max_retrace_bars=16,   # 4 hours: retracement must arrive
-    max_hold_bars=16,      # 4 hours: trade must resolve
+    max_pattern_bars=40,   # legacy clock A/B only
+    max_retrace_bars=16,   # legacy clock A/B only
+    max_hold_bars=16,      # legacy clock A/B only
     displacement_body_atr=M5_PARAMS.displacement_body_atr,
     min_stop_atr=M5_PARAMS.min_stop_atr,
     max_stop_atr=M5_PARAMS.max_stop_atr,
@@ -70,9 +65,10 @@ class QMM15Playbook(QMPlaybookBase):
         "UNVALIDATED (no backtest, no win rate, no context map yet). "
         "M15 Quasimodo reversal: confirmed fractal pivots (swing_n=3), "
         "both legs >= 0.5 ATR, failed rally short of the head by "
-        ">= 0.25 ATR, close through the neckline within 40 bars of "
-        "the head, first retracement touch of the QM level within 16 "
-        "bars, neckline target >= 1.0R. Session-agnostic UNTIL "
+        ">= 0.25 ATR, close through the neckline, first "
+        "retracement touch of the QM level while conviction "
+        "validity holds (no bar-count expiry), neckline target "
+        ">= 1.50R. Session-agnostic UNTIL "
         "measured — timezone/session mapping is a separate task and "
         "must not be assumed here. "
         "EXECUTION (consolidated desk, 2026-12-11): the MT5 runner "

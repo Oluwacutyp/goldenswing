@@ -1,0 +1,116 @@
+"""QM clock-expiry vs conviction-validity replay (real export).
+
+Before: legacy bar-count expiries (max_pattern / max_retrace /
+max_hold timeout).  After: continuous conviction re-judgment
+(execution/validity.py organ, age weight 0.0) in the QM engine.
+Spread $0.24 charged per trade in R, stop-first ladder exits
+(the live _simulate), non-overlap headline, halves by time.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from goldenswing.playbooks.qm_m5 import M5_PARAMS, _QMEngine, _simulate
+from goldenswing.playbooks.qm_m15 import M15_PARAMS
+
+EXP = Path.home() / "workspace/gs-mt5-export-20261211"
+SPREAD = 0.24
+
+
+def load(tf):
+    df = pd.read_csv(EXP / f"mt5-{tf}-20251201-20261211.csv",
+                     parse_dates=["time"])
+    return df.set_index("time")
+
+
+def run(df, params):
+    o = df["open"].to_numpy(float)
+    h = df["high"].to_numpy(float)
+    low = df["low"].to_numpy(float)
+    c = df["close"].to_numpy(float)
+    engine = _QMEngine(params)
+    trades = []
+    for t in range(len(df)):
+        for touch in engine.process(o, h, low, c, t, collect=True):
+            sim = _simulate(touch, o, h, low, c)
+            if sim is None:
+                continue
+            _entry, _stop, _target, r, exit_idx, reason = sim
+            r_net = r - SPREAD / touch.risk
+            trades.append({
+                "touch": touch.touch_index, "exit": exit_idx,
+                "r": r_net, "reason": reason,
+                "wait_pattern": touch.break_index - touch.p0_index,
+                "wait_retrace": touch.touch_index - touch.break_index,
+                "hold": exit_idx - touch.touch_index,
+                "conviction": getattr(touch, "validity_conviction",
+                                      None),
+            })
+    return trades, engine
+
+
+def stats(trades, n_bars):
+    # non-overlap: next touch strictly after previous exit
+    kept, last_exit = [], -1
+    for tr in sorted(trades, key=lambda x: x["touch"]):
+        if tr["touch"] > last_exit:
+            kept.append(tr)
+            last_exit = tr["exit"]
+    def agg(rows):
+        if not rows:
+            return {"n": 0}
+        rs = np.array([x["r"] for x in rows])
+        wins = rs[rs > 0].sum()
+        losses = -rs[rs < 0].sum()
+        return {"n": len(rows), "exp_r": round(float(rs.mean()), 4),
+                "total_r": round(float(rs.sum()), 2),
+                "pf": round(float(wins / losses), 3) if losses else None,
+                "win": round(float((rs > 0).mean()), 3)}
+    mid = n_bars // 2
+    out = {"all": agg(kept),
+           "half1": agg([x for x in kept if x["touch"] < mid]),
+           "half2": agg([x for x in kept if x["touch"] >= mid]),
+           "raw_touches": len(trades)}
+    if kept:
+        out["wait_retrace_max"] = max(x["wait_retrace"] for x in kept)
+        out["wait_pattern_max"] = max(x["wait_pattern"] for x in kept)
+        out["hold_max"] = max(x["hold"] for x in kept)
+        reasons = {}
+        for x in kept:
+            reasons[x["reason"]] = reasons.get(x["reason"], 0) + 1
+        out["exit_reasons"] = reasons
+    return out
+
+
+def main():
+    result = {}
+    for tf, params in (("M5", M5_PARAMS), ("M15", M15_PARAMS)):
+        df = load(tf)
+        for label, p in (
+                ("clock", dataclasses.replace(params,
+                                              clock_expiry=True)),
+                ("conviction", dataclasses.replace(
+                    params, clock_expiry=False))):
+            trades, engine = run(df, p)
+            s = stats(trades, len(df))
+            s["deaths"] = getattr(engine, "deaths_total", 0)
+            death_reasons = {}
+            for d in getattr(engine, "deaths", []):
+                k = d.get("stage", "?")
+                death_reasons[k] = death_reasons.get(k, 0) + 1
+            s["death_stages_journaled_sample"] = death_reasons
+            result[f"{tf}_{label}"] = s
+            print(tf, label, json.dumps(s), flush=True)
+    out = Path.home() / "workspace/gs-qm-validity-verify"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "replay.json").write_text(json.dumps(result, indent=2))
+    print("wrote", out / "replay.json")
+
+
+if __name__ == "__main__":
+    main()

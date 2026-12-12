@@ -138,11 +138,8 @@ RECLAIM_LOOKBACK_H4 = 10
 SLEEVE_BASE_SCORE = 60.0
 
 #: M15 parameter row: ATR-relative thresholds identical to M5
-#: (scale-free); bar-count expiries are the M15 calendar-structural
-#: equivalents derived in the module docstring of qm_d1.py's style:
-#:   M5 MAX_PATTERN_BARS = 120 ~= 10h ~= ONE session -> M15: 40
-#:   M5 MAX_RETRACE_BARS = 48 ~= 4h ~= HALF a session -> M15: 16
-#:   M5 MAX_HOLD_BARS = 48 ~= 4h -> M15: 16
+#: (scale-free); legacy clock counts 40/16/16 for replay A/B
+#: only — live validity is conviction re-judgment, age weight 0.
 M15_PARAMS = QMParams(
     swing_n=3, atr_n=14, min_leg_atr=0.5, min_fail_atr=0.25,
     stop_buffer_atr=0.25, min_target_r=1.0,

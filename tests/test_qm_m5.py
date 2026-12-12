@@ -138,9 +138,9 @@ def test_clean_bearish_qm_fires():
     # Ladder execution (NATIVE slice): TP1 banks 50% at the 89
     # neckline (bar 34), TP2 banks 25% at the next R rung (bar 44),
     # the runner never reaches its rung — the remaining 25% exits
-    # at the 24-bar validity timeout (bar 50, the frame's last
-    # bar) at the close.
-    assert c.outcome.exit_reason == "timeout"
+    # conviction validity holds to the frame's last bar (50);
+    # no bar-count timeout exits it.
+    assert c.outcome.exit_reason == "data_end"
     assert c.outcome.exit_index == 50
     assert c.outcome.hold_bars == 19
     assert c.outcome.r_net == pytest.approx(2.26, abs=0.10)
@@ -162,7 +162,7 @@ def test_clean_bullish_qm_fires_mirrored():
     assert c.outcome.signal.entry_ref == pytest.approx(104.0)
     assert c.outcome.signal.targets == [pytest.approx(111.0)]
     # Ladder mirror of the bearish fire: same legs, same blend.
-    assert c.outcome.exit_reason == "timeout"
+    assert c.outcome.exit_reason == "data_end"
     assert c.outcome.exit_index == 50
     assert c.outcome.hold_bars == 19
     assert c.outcome.r_net == pytest.approx(2.26, abs=0.10)

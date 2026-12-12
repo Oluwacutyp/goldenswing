@@ -33,7 +33,7 @@ from goldenswing.execution.risk import RiskGuards
 from goldenswing.golden.detector import playbook_of
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.qm_d1 import D1_PARAMS, QMD1Playbook
-from goldenswing.playbooks.qm_m5 import M5_PARAMS, QMM5Playbook
+from goldenswing.playbooks.qm_m5 import M5_PARAMS
 from goldenswing.reader.session_timeframes import mapping_for
 
 # Same textbook series as test_qm_m5.py (bearish QM).
@@ -138,8 +138,8 @@ def test_d1_params_are_calendar_equivalents_not_blind_scales():
     assert D1_PARAMS.min_target_r == M5_PARAMS.min_target_r == 1.50
     assert D1_PARAMS.swing_n == M5_PARAMS.swing_n == 3
     assert D1_PARAMS.atr_n == M5_PARAMS.atr_n == 14
-    # Bar-count expiries are the D1 calendar equivalents (quarter /
-    # month / live plan validity), NOT the M5 counts.
+    # Legacy clock counts (replay A/B only; live validity is
+    # conviction re-judgment, age weight 0.0) still differ per TF.
     assert D1_PARAMS.max_pattern_bars == 60
     assert D1_PARAMS.max_retrace_bars == 20
     assert D1_PARAMS.max_hold_bars == 16
@@ -163,14 +163,14 @@ def test_clean_bearish_qm_fires_on_daily():
     assert sig.entry_ref == pytest.approx(96.0)
     assert sig.targets == [pytest.approx(89.0)]
     assert sig.invalidation == pytest.approx(100.37, abs=0.15)
-    # Ladder execution (NATIVE slice) on the 16-bar D1 validity
-    # window: TP1 banks 50% at the 89 neckline (bar 34), TP2 banks
-    # 25% at the next R rung (bar 44), the runner never reaches
-    # its rung — the remaining 25% exits at the timeout (bar 47).
-    assert c.outcome.exit_reason == "timeout"
-    assert c.outcome.exit_index == 47
-    assert c.outcome.hold_bars == 16
-    assert c.outcome.r_net == pytest.approx(2.17, abs=0.10)
+    # Ladder execution: TP1 banks 50% at the 89 neckline
+    # (bar 34), TP2 banks 25% at the next R rung (bar 44), the
+    # runner never reaches its rung — conviction validity holds
+    # to the frame end (bar 50); no bar-count timeout.
+    assert c.outcome.exit_reason == "data_end"
+    assert c.outcome.exit_index == 50
+    assert c.outcome.hold_bars == 19
+    assert c.outcome.r_net == pytest.approx(2.26, abs=0.10)
     assert c.context["head"] == pytest.approx(100.0)
     assert c.context["break_index"] == 27
 
@@ -183,40 +183,31 @@ def test_clean_bullish_qm_fires_mirrored():
     assert cands[0].signal_index == 31
     assert cands[0].outcome.signal.entry_ref == pytest.approx(104.0)
     # Ladder mirror of the bearish fire: same legs, same blend.
-    assert cands[0].outcome.exit_reason == "timeout"
-    assert cands[0].outcome.exit_index == 47
-    assert cands[0].outcome.hold_bars == 16
-    assert cands[0].outcome.r_net == pytest.approx(2.17, abs=0.10)
+    assert cands[0].outcome.exit_reason == "data_end"
+    assert cands[0].outcome.exit_index == 50
+    assert cands[0].outcome.hold_bars == 19
+    assert cands[0].outcome.r_net == pytest.approx(2.26, abs=0.10)
 
 
-# ------------------------------------------------------------- D1 expiries
-def test_no_fire_when_formation_slower_than_a_quarter():
+# ------------------------------------------------- D1 validity (no clock)
+def test_slow_formation_still_fires_conviction_holds():
     """45 flat bars after the head push head->break to 62 bars:
-    past the 60-bar (one quarter) formation window — stale."""
+    past the old 60-bar formation window.  No clock expiry any
+    more — neutral evidence holds conviction, setup fires."""
     flat = [(99.0, 99.0, 99.0, 99.0)] * 45
     rows = BEARISH[:11] + flat + BEARISH[11:]
     df = _df(rows)
-    assert QMD1Playbook().candidates(_ctx(df)) == []
-    # ...but the SAME slow formation still fires on M5 windows
-    # (120 bars): the D1 expiry is what kills it, not the structure.
-    df_m5 = _df(rows, freq="5min")
-    assert len(QMM5Playbook().candidates(
-        EngineContext(df=df_m5, states=[], years=1.0,
-                      instrument="XAUUSD"))) == 1
+    assert len(QMD1Playbook().candidates(_ctx(df))) == 1
 
 
-def test_no_fire_when_retracement_slower_than_a_month():
+def test_slow_retracement_still_fires_conviction_holds():
     """25 flat bars after the break push break->touch to 29 bars:
-    past the 20-bar (one month) retracement window — expired."""
+    past the old 20-bar retracement window.  Conviction validity
+    holds through the neutral drift — setup fires."""
     flat = [(90.0, 90.0, 89.5, 90.0)] * 25
     rows = BEARISH[:28] + flat + BEARISH[28:]
     df = _df(rows)
-    assert QMD1Playbook().candidates(_ctx(df)) == []
-    # ...but the M5 48-bar retracement window still accepts it.
-    df_m5 = _df(rows, freq="5min")
-    assert len(QMM5Playbook().candidates(
-        EngineContext(df=df_m5, states=[], years=1.0,
-                      instrument="XAUUSD"))) == 1
+    assert len(QMD1Playbook().candidates(_ctx(df))) == 1
 
 
 # ------------------------------------------------------- cursor + parity

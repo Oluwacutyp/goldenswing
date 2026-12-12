@@ -32,11 +32,16 @@ system):
     the neckline sits >= 1.50R from the QM level — a compressed pattern
     that cannot pay is skipped, not re-targeted (the S1 R floor:
     live already refuses a neckline under 1.50R net on the fill).
-  - Expiry: break must come within 120 bars of the head (an M5 QM is
-    an intraday structure; slower formations mix sessions), the
-    retracement within 48 bars of the break, the trade within 24 bars
-    of the touch (the live plan's validity window: management
-    profile "scalp", 2 x 12 progress bars).
+  - Validity (owner 2026-12-12, replaces every clock expiry): a
+    formed triple, a broken pattern awaiting retracement, and a
+    working trade are each re-judged every bar by the validity
+    organ (``execution/validity.py``) — conviction from structure
+    integrity, distance/approach character, momentum and progress
+    evidence, age weight exactly 0.0.  A setup dies the bar its
+    conviction collapses, whenever that is; it never dies because
+    N bars passed.  Deaths journal their movers.  The old bar
+    counts survive only as ``clock_expiry=True``, a replay A/B
+    reference the live path never sets.
   - Confluence TAGS (never gates, never vetoes): ``sweep_head`` when
     the head wicked above the prior swing high (the head leg itself
     was the sweep); ``displacement_break`` when the break bar's body
@@ -101,15 +106,13 @@ STOP_BUFFER_ATR = 0.25
 #: trades live never takes.  The batch gate is a gross proxy —
 #: live enforces the floor net of half-spread on the fill.
 MIN_TARGET_R = 1.50
-#: Formation window: head -> break (M5: 120 bars ~= 10h, one session).
+#: Legacy clock expiries (formation / retracement / hold bar
+#: counts).  NOT live kills any more — validity is conviction
+#: re-judgment (see module docstring).  Kept only so the replay
+#: A/B (``clock_expiry=True``) can measure the old shape against
+#: the new one on the same export.
 MAX_PATTERN_BARS = 120
-#: Retracement window: break -> first touch of the QM level.
 MAX_RETRACE_BARS = 48
-#: Maximum hold after the touch: 24 M5 bars — the live plan's own
-#: validity window (management profile "scalp": 2 x 12 progress
-#: bars), so batch and live now enforce the same number.  The old
-#: 48 (the fvg_limit MAX_HOLD precedent) was a judgment call the
-#: live side never enforced at all.
 MAX_HOLD_BARS = 24
 #: Break-bar body >= 1.0x ATR counts as displacement (Phase-2 rule).
 DISPLACEMENT_BODY_ATR = 1.0
@@ -132,10 +135,9 @@ class QMParams:
     """One QM timeframe's numbers.  The ATR-relative thresholds
     (legs, failure margin, stop buffer, target floor, stop band,
     displacement body) are scale-free — identical on every
-    timeframe.  Only the BAR-COUNT expiries are timeframe-specific,
-    and they are calendar-structural equivalents (see
-    ``playbooks/qm_d1.py`` for the D1 derivation), never blind
-    rescalings of the M5 counts."""
+    timeframe.  Validity is conviction re-judgment on every
+    timeframe (age weight 0.0); the bar-count fields are the
+    legacy clock-expiry shape kept for replay A/B only."""
 
     swing_n: int = SWING_N
     atr_n: int = ATR_N
@@ -146,6 +148,9 @@ class QMParams:
     max_pattern_bars: int = MAX_PATTERN_BARS
     max_retrace_bars: int = MAX_RETRACE_BARS
     max_hold_bars: int = MAX_HOLD_BARS
+    #: Legacy bar-count expiry shape, replay A/B only.  Live is
+    #: always conviction validity (False).
+    clock_expiry: bool = False
     displacement_body_atr: float = DISPLACEMENT_BODY_ATR
     min_stop_atr: float = MIN_STOP_ATR
     max_stop_atr: float = MAX_STOP_ATR
@@ -178,7 +183,7 @@ class _Pivot:
         return {"index": self.index, "price": self.price, "side": self.side}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "_Pivot":
+    def from_dict(cls, d: dict) -> _Pivot:
         return cls(index=int(d["index"]), price=float(d["price"]),
                    side=int(d["side"]))
 
@@ -195,6 +200,11 @@ class _Triple:
     p1: _Pivot
     p2: _Pivot
     sweep_head: bool = False
+    #: Living validity conviction (execution/validity.py state,
+    #: serialized as plain floats so StateStore JSON survives).
+    validity_log_odds: float | None = None
+    validity_bars: int = 0
+    validity_movers: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         # bool() coercion: exported state is JSON-persisted by the
@@ -202,15 +212,19 @@ class _Triple:
         return {"direction": self.direction,
                 "p0": self.p0.to_dict(), "p1": self.p1.to_dict(),
                 "p2": self.p2.to_dict(),
-                "sweep_head": bool(self.sweep_head)}
+                "sweep_head": bool(self.sweep_head),
+                "validity_log_odds": self.validity_log_odds,
+                "validity_bars": int(self.validity_bars)}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "_Triple":
+    def from_dict(cls, d: dict) -> _Triple:
         return cls(direction=int(d["direction"]),
                    p0=_Pivot.from_dict(d["p0"]),
                    p1=_Pivot.from_dict(d["p1"]),
                    p2=_Pivot.from_dict(d["p2"]),
-                   sweep_head=bool(d.get("sweep_head", False)))
+                   sweep_head=bool(d.get("sweep_head", False)),
+                   validity_log_odds=d.get("validity_log_odds"),
+                   validity_bars=int(d.get("validity_bars", 0)))
 
     @property
     def head(self) -> float:
@@ -232,17 +246,24 @@ class _Broken:
     triple: _Triple
     break_index: int
     displacement: bool = False
+    validity_log_odds: float | None = None
+    validity_bars: int = 0
+    validity_movers: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {"triple": self.triple.to_dict(),
                 "break_index": self.break_index,
-                "displacement": bool(self.displacement)}
+                "displacement": bool(self.displacement),
+                "validity_log_odds": self.validity_log_odds,
+                "validity_bars": int(self.validity_bars)}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "_Broken":
+    def from_dict(cls, d: dict) -> _Broken:
         return cls(triple=_Triple.from_dict(d["triple"]),
                    break_index=int(d["break_index"]),
-                   displacement=bool(d.get("displacement", False)))
+                   displacement=bool(d.get("displacement", False)),
+                   validity_log_odds=d.get("validity_log_odds"),
+                   validity_bars=int(d.get("validity_bars", 0)))
 
 
 @dataclass
@@ -266,6 +287,9 @@ class _Touch:
     stop_buffer_atr: float = STOP_BUFFER_ATR
     max_hold_bars: int = MAX_HOLD_BARS
     min_target_r: float = MIN_TARGET_R
+    clock_expiry: bool = False
+    validity_conviction: float | None = None
+    validity_movers: list = field(default_factory=list)
 
     @property
     def stop(self) -> float:
@@ -281,6 +305,106 @@ class _Touch:
         if self.risk <= 0:
             return 0.0
         return (self.neckline - self.qm_level) * self.direction / self.risk
+
+
+# ------------------------------------------------- validity (conviction)
+# QM setups live/die by continuous conviction re-judgment through
+# the validity organ — never by bar count (owner 2026-12-12).
+# Evidence names map onto the organ's default weights; age enters
+# with value and weight exactly 0.0 forever.
+
+def _validity():
+    from ..execution.validity import Evidence, EvidenceWeights, ValidityState, rejudge
+    return Evidence, EvidenceWeights, ValidityState, rejudge
+
+
+def _clamp(x: float) -> float:
+    return max(-1.0, min(1.0, float(x)))
+
+
+def _rejudge_setup(holder, prior: float, evidence: list,
+                   weights) -> object:
+    """One bar's re-judgment for a pending/broken QM setup.
+
+    ``holder`` carries validity_log_odds/validity_bars/movers;
+    the verdict's movers are journaled on the holder."""
+    _, _, ValidityState, rejudge = _validity()
+    state = ValidityState(prior=prior,
+                          log_odds=holder.validity_log_odds,
+                          bars_judged=holder.validity_bars)
+    verdict = rejudge(state, evidence, weights)
+    holder.validity_log_odds = float(state.log_odds)
+    holder.validity_bars = int(state.bars_judged)
+    holder.validity_movers = list(verdict.movers)
+    return verdict
+
+
+def _pending_evidence(tr: _Triple, o, c, t: int, atr: float) -> list:
+    Evidence, _, _, _ = _validity()
+    d, close = tr.direction, float(c[t])
+    ev = [Evidence("age", 0.0,
+                   f"{t - tr.p0.index} bars since head "
+                   f"(evidence only)")]
+    beyond_head = close > tr.head if d == -1 else close < tr.head
+    beyond_qm = close > tr.qm_level if d == -1 else close < tr.qm_level
+    if beyond_head:
+        ev.append(Evidence("level_integrity", -1.0,
+                           "close beyond head — structure dead",
+                           force=-4.0))
+    elif beyond_qm:
+        ev.append(Evidence("level_integrity", -0.7,
+                           "close back beyond QM level"))
+    else:
+        ev.append(Evidence("level_integrity", 0.2,
+                           "head/QM structure intact"))
+    if atr > 0:
+        dist_atr = -d * (close - tr.neckline) / atr
+        ev.append(Evidence(
+            "distance_approach", _clamp(1.0 - dist_atr / 2.0),
+            f"neckline {dist_atr:.2f} ATR away"))
+        ev.append(Evidence(
+            "structure",
+            _clamp(d * (close - float(o[t])) / atr) * 0.7,
+            "bar body vs setup direction"))
+    return ev
+
+
+def _broken_evidence(br: _Broken, o, c, t: int, atr: float) -> list:
+    Evidence, _, _, _ = _validity()
+    tr = br.triple
+    d, close = tr.direction, float(c[t])
+    ev = [Evidence("age", 0.0,
+                   f"{t - br.break_index} bars since break "
+                   f"(evidence only)")]
+    beyond_head = close > tr.head if d == -1 else close < tr.head
+    beyond_qm = close > tr.qm_level if d == -1 else close < tr.qm_level
+    if beyond_head:
+        ev.append(Evidence("invalidation_breach", -1.0,
+                           "close beyond head — pattern dead",
+                           force=-4.0))
+    elif beyond_qm:
+        ev.append(Evidence("level_integrity", -0.8,
+                           "close beyond QM level before touch"))
+    else:
+        ev.append(Evidence("level_integrity", 0.2,
+                           "retracement structure intact"))
+    if atr > 0:
+        dist_atr = -d * (tr.qm_level - close) / atr
+        ev.append(Evidence(
+            "distance_approach", _clamp(1.0 - dist_atr / 2.0),
+            f"QM level {dist_atr:.2f} ATR away"))
+        against = -d * (close - float(o[t])) / atr
+        if against >= 1.0:
+            ev.append(Evidence("opposing_displacement", -0.9,
+                               "displacement against retracement"))
+        elif against <= -1.0:
+            ev.append(Evidence("opposing_displacement", 0.4,
+                               "displacement toward QM level"))
+        else:
+            ev.append(Evidence(
+                "structure", _clamp(-against) * 0.5,
+                "bar body vs retracement direction"))
+    return ev
 
 
 def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
@@ -322,7 +446,14 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     banked, remaining = 0.0, 1.0
     banked_roles: set[str] = set()
     r, exit_idx, reason = None, None, None
-    last = min(touch.touch_index + touch.max_hold_bars, n - 1)
+    # Hold validity: conviction re-judgment every bar (age weight
+    # 0.0), never a timeout.  clock_expiry is the legacy replay
+    # A/B shape only.
+    last = (min(touch.touch_index + touch.max_hold_bars, n - 1)
+            if touch.clock_expiry else n - 1)
+    Evidence, EvidenceWeights, ValidityState, rejudge = _validity()
+    hold_state = ValidityState(prior=0.62)
+    hold_weights = EvidenceWeights()
     for k in range(touch.touch_index + 1, last + 1):
         if d == 1:
             if l[k] <= stop:
@@ -358,10 +489,31 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
         if remaining <= 0:
             r, exit_idx, reason = banked, k, "target"
             break
+        if not touch.clock_expiry:
+            # Re-judge the working trade: progress, momentum,
+            # structure.  Conviction collapse exits at the close
+            # with the movers as the reason — whenever it happens.
+            r_now = d * (c[k] - entry) / touch.risk
+            ev = [Evidence("age", 0.0,
+                           f"{k - touch.touch_index} bars held "
+                           f"(evidence only)"),
+                  Evidence("rescore", _clamp(r_now),
+                           f"unrealized {r_now:+.2f}R")]
+            if touch.atr > 0:
+                ev.append(Evidence(
+                    "structure",
+                    _clamp(d * (c[k] - o[k]) / touch.atr) * 0.7,
+                    "bar body vs trade direction"))
+            verdict = rejudge(hold_state, ev, hold_weights)
+            if not verdict.alive:
+                r = banked + remaining * r_now
+                exit_idx, reason = k, "conviction_exit"
+                break
     if r is None:
         close_r = d * (c[last] - entry) / touch.risk
         r = banked + remaining * close_r
-        exit_idx, reason = last, "timeout"
+        exit_idx = last
+        reason = "timeout" if touch.clock_expiry else "data_end"
     return entry, stop, target, r, exit_idx, reason
 
 
@@ -378,6 +530,11 @@ class _QMEngine:
         self.pivots: list[_Pivot] = []
         self.pending: list[_Triple] = []    # formed, awaiting break
         self.broken: list[_Broken] = []     # broken, awaiting touch
+        _, EvidenceWeights, _, _ = _validity()
+        self._weights = EvidenceWeights()
+        #: Conviction deaths with their movers (journal; capped).
+        self.deaths: list[dict] = []
+        self.deaths_total = 0
 
     # ---------------------------------------------------------- pivots
     def _add_pivot(self, piv: _Pivot, atr: float) -> None:
@@ -433,6 +590,19 @@ class _QMEngine:
         if _triple_valid(tr, atr, self.p):
             self.pending.append(tr)
 
+    def _journal_death(self, stage: str, tr: _Triple, t: int,
+                       verdict) -> None:
+        self.deaths_total += 1
+        self.deaths.append({
+            "stage": stage, "bar": int(t),
+            "direction": int(tr.direction),
+            "conviction": round(float(verdict.conviction), 4),
+            "detail": verdict.kill_detail(),
+            "movers": list(verdict.movers)[:4],
+        })
+        if len(self.deaths) > 500:
+            self.deaths = self.deaths[-500:]
+
     # ---------------------------------------------------------- one bar
     def process(self, o, h, l, c, t: int, collect: bool) -> list[_Touch]:
         """Advance the machine through closed bar ``t``.
@@ -459,11 +629,23 @@ class _QMEngine:
             if l[i] < min(l[k] for k in range(lo_i, hi_i + 1) if k != i):
                 self._add_pivot(_Pivot(index=i, price=float(l[i]), side=-1),
                                 atr)
-        # 2. neckline breaks (stale formations expire first).
+        # 2. neckline breaks.  Validity first: each formed triple
+        # is re-judged on current evidence; conviction collapse
+        # kills it with movers journaled — bar count never does
+        # (clock_expiry is the legacy replay A/B shape only).
         kept: list[_Triple] = []
         for tr in self.pending:
-            if t - tr.p0.index > p.max_pattern_bars:
-                continue  # stale: never broke in time
+            if p.clock_expiry:
+                if t - tr.p0.index > p.max_pattern_bars:
+                    continue  # legacy: stale, never broke in time
+            else:
+                verdict = _rejudge_setup(
+                    tr, 0.65 if tr.sweep_head else 0.58,
+                    _pending_evidence(tr, o, c, t, atr),
+                    self._weights)
+                if not verdict.alive:
+                    self._journal_death("pending", tr, t, verdict)
+                    continue
             d = tr.direction
             broke = (c[t] < tr.neckline) if d == -1 \
                 else (c[t] > tr.neckline)
@@ -486,12 +668,23 @@ class _QMEngine:
             if br.break_index >= t:
                 kept_b.append(br)
                 continue
-            if t - br.break_index > p.max_retrace_bars:
-                continue  # expired: never retraced to the QM level
-            invalidated = (c[t] > tr.head) if d == -1 \
-                else (c[t] < tr.head)
-            if invalidated:
-                continue  # close beyond the head: pattern dead
+            if p.clock_expiry:
+                if t - br.break_index > p.max_retrace_bars:
+                    continue  # legacy: expired before retracement
+                invalidated = (c[t] > tr.head) if d == -1 \
+                    else (c[t] < tr.head)
+                if invalidated:
+                    continue  # close beyond the head: pattern dead
+            else:
+                prior = 0.60 + (0.08 if br.displacement else 0.0) \
+                    + (0.05 if tr.sweep_head else 0.0)
+                verdict = _rejudge_setup(
+                    br, prior,
+                    _broken_evidence(br, o, c, t, atr),
+                    self._weights)
+                if not verdict.alive:
+                    self._journal_death("broken", tr, t, verdict)
+                    continue
             touched = (h[t] >= tr.qm_level) if d == -1 \
                 else (l[t] <= tr.qm_level)
             if not touched:
@@ -507,6 +700,12 @@ class _QMEngine:
                 stop_buffer_atr=p.stop_buffer_atr,
                 max_hold_bars=p.max_hold_bars,
                 min_target_r=p.min_target_r,
+                clock_expiry=p.clock_expiry,
+                validity_conviction=(
+                    None if br.validity_log_odds is None else
+                    round(1.0 / (1.0 + pow(2.718281828,
+                                           -br.validity_log_odds)), 4)),
+                validity_movers=list(br.validity_movers),
             )
             # The live gate, applied here so batch and live can never
             # diverge: a compressed pattern that cannot pay >= min R is
@@ -569,6 +768,8 @@ def _to_signal(touch: _Touch, timestamp, p: QMParams,
         "p2_index": touch.p2_index, "direction": touch.direction,
         "target_r": touch.target_r, "tags": list(touch.tags),
         "qm_checklist": checklist,
+        "validity_conviction": touch.validity_conviction,
+        "validity_movers": list(touch.validity_movers),
     }
     return sig
 
@@ -747,9 +948,10 @@ class QMM5Playbook(QMPlaybookBase):
         "UNVALIDATED (no backtest, no win rate, no context map yet). "
         "M5 Quasimodo reversal: confirmed fractal pivots (swing_n=3), "
         "both legs >= 0.5 ATR, failed rally short of the head by "
-        ">= 0.25 ATR, close through the neckline within 120 bars of "
-        "the head, first retracement touch of the QM level within 48 "
-        "bars, neckline target >= 1.0R. Session-agnostic UNTIL "
+        ">= 0.25 ATR, close through the neckline, first "
+        "retracement touch of the QM level while conviction "
+        "validity holds (no bar-count expiry; age weight 0.0), "
+        "neckline target >= 1.50R. Session-agnostic UNTIL "
         "measured — timezone/session mapping is a separate task and "
         "must not be assumed here. "
         "EXECUTION (funnel §2, 2026-10-23): the MT5 runner evaluates "

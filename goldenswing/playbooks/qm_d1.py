@@ -28,29 +28,11 @@ blind rescalings of the M5 bar counts):
   14-bar ATR, fractal swing_n = 3 (a D1 pivot confirms after 3
   daily bars — the same fractal definition as M5, with a 3-day
   confirmation lag instead of 15 minutes).
-- The BAR-COUNT expiries ARE timeframe-specific, derived from what
-  the M5 counts mean in market time:
-  - M5 ``MAX_PATTERN_BARS = 120`` ~= 10h ~= ONE trading session:
-    the formation must complete within one session, or slower
-    formations mix sessions.  D1 equivalent of "one regime":
-    a daily QM is a multi-week swing structure; the formation must
-    complete within ONE QUARTER ~= 60 trading days.
-    ``MAX_PATTERN_BARS = 60``.
-  - M5 ``MAX_RETRACE_BARS = 48`` ~= 4h ~= HALF a session: the
-    retracement must arrive promptly after the break.  D1
-    equivalent: within ONE MONTH ~= 20 trading days.
-    ``MAX_RETRACE_BARS = 20``.
-  - M5 ``MAX_HOLD_BARS = 24`` (the live plan's validity window:
-    management profile "scalp", 2 x 12 progress bars): the trade
-    must resolve promptly after the touch.  D1 equivalent is the
-    live plan's own window — management profile "trend", 2 x 8
-    bars — ``MAX_HOLD_BARS = 16``.  The old 20 ("one month") was
-    a judgment call the live side never enforced.
-
-  These three counts are judgment calls from market structure, not
-  measured optima — the validation script reports the measured
-  numbers, and any re-tuning must come from those numbers, not from
-  re-scaling the M5 counts again.
+- Validity is conviction re-judgment (execution/validity.py,
+  age weight 0.0) — no bar-count expiry on D1 either.  The
+  60/20/16 counts in the params row are the legacy clock shape
+  (calendar equivalents: one quarter / one month / trend
+  window) kept only for replay A/B.
 
 Entry clock: D1 (see ``reader/session_timeframes.py`` — ``qm_d1``
   keeps its own D1 clock the way ``qm_m5`` keeps M5).  A daily bar
@@ -73,8 +55,7 @@ from ..contextmap import HuntingGround
 from .qm_m5 import M5_PARAMS, QMParams, QMPlaybookBase
 
 #: D1 parameter row: ATR-relative thresholds identical to M5
-#: (scale-free); bar-count expiries are the D1 calendar-structural
-#: equivalents derived in the module docstring (60 / 20 / 16).
+#: (scale-free); legacy clock counts 60/20/16 for replay A/B only.
 D1_PARAMS = QMParams(
     swing_n=M5_PARAMS.swing_n,
     atr_n=M5_PARAMS.atr_n,
@@ -82,9 +63,9 @@ D1_PARAMS = QMParams(
     min_fail_atr=M5_PARAMS.min_fail_atr,
     stop_buffer_atr=M5_PARAMS.stop_buffer_atr,
     min_target_r=M5_PARAMS.min_target_r,
-    max_pattern_bars=60,   # one quarter: formation must complete
-    max_retrace_bars=20,   # one month: retracement must arrive
-    max_hold_bars=16,      # live plan validity: trend 2 x 8 bars
+    max_pattern_bars=60,   # legacy clock A/B only
+    max_retrace_bars=20,   # legacy clock A/B only
+    max_hold_bars=16,      # legacy clock A/B only
     displacement_body_atr=M5_PARAMS.displacement_body_atr,
     min_stop_atr=M5_PARAMS.min_stop_atr,
     max_stop_atr=M5_PARAMS.max_stop_atr,
@@ -126,9 +107,9 @@ class QMD1Playbook(QMPlaybookBase):
         "since 2026-10-22 (owner directive) — the demo decides. "
         "Mechanics: confirmed fractal pivots (swing_n=3), both legs "
         ">= 0.5 ATR, failed rally short of the head by >= 0.25 ATR, "
-        "close through the neckline within 60 bars of the head (one "
-        "quarter), first retracement touch of the QM level within 20 "
-        "bars of the break (one month), neckline target >= 1.0R, "
+        "close through the neckline, first retracement touch of "
+        "the QM level while conviction validity holds (no "
+        "bar-count expiry), neckline target >= 1.50R, "
         "20-bar max hold. Session-agnostic by construction (a daily "
         "bar spans every session)."
     )
