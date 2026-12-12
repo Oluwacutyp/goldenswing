@@ -1,0 +1,215 @@
+"""Sweep Reclaim Entry Engine — mined from tradewsamet (TradingView).
+
+Owner direction 2026-12-12: material he shares is raw input for our
+own judgment.  tradewsamet's catalogue (30 indicators, 25 open
+source, tradewsamet.com/indicators) was mined against GoldenSwing's
+measured gaps; this was the strongest measurable candidate.  His
+framing, which the port keeps: a sweep is a stage, not a signal —
+the trade appears only when price closes back through the level
+with force.  Level lifecycle Fresh -> Armed -> Swept -> Reclaimed
+-> Consumed; penetration validated on ATR-normalized depth
+(0.05-0.80 ATR); reclaim within 3 bars closing through the level
+with buffer, close-location and body quality; eight-component
+0-100 score graded A+/A/B; combined chart+H1 EMA200 bias; stop
+2x ATR, target 2R (his defaults).  A grade is not a probability —
+his own warning, and the MACD engine's grade measured inverted
+here, so the replay reports grade splits before anyone trusts it.
+
+NOT registered in PLAYBOOK_REGISTRY.  GoldenSwing already carries
+sweep_reversal (H1 anchor, frozen) and turtle_soup/judas_swing;
+this is the M15 scored-reclaim variant, measured unregistered.
+Registration is the owner's call on the lane numbers
+(gs-tradingview-mining-verify/LANE_RECORD.md).
+
+Causality: pivots confirm `strength` bars after printing; bias uses
+last completed H1 candle; entry at reclaim-bar close.  Wilder ATR
+via live/atr — the one ruler.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from ..live.atr import atr_series
+
+SPREAD_GOLD = 0.24
+
+
+@dataclass
+class ReclaimSignal:
+    index: int          # M15 bar index, entry at its close
+    direction: int      # +1 long (low swept), -1 short (high swept)
+    entry: float
+    stop: float
+    target: float
+    level: float
+    extreme: float
+    score: float
+    grade: str
+    components: dict
+
+
+def _ema(x: np.ndarray, n: int) -> np.ndarray:
+    out = np.full(len(x), np.nan)
+    if len(x) == 0:
+        return out
+    k = 2.0 / (n + 1)
+    out[0] = x[0]
+    for i in range(1, len(x)):
+        out[i] = out[i - 1] + k * (x[i] - out[i - 1])
+    return out
+
+
+def _grade(score: float) -> str:
+    return "A+" if score >= 80 else "A" if score >= 65 else "B"
+
+
+def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
+           strength: int = 3, depth_min: float = 0.05,
+           depth_max: float = 0.80, reclaim_bars: int = 3,
+           bias: bool = True, cooldown: int = 5,
+           stop_atr: float = 2.0, target_r: float = 2.0,
+           min_score: float = 0.0) -> list[ReclaimSignal]:
+    """Scored sweep-reclaim signals on M15 bars (confirmed close)."""
+    o = m15["open"].to_numpy(float)
+    h = m15["high"].to_numpy(float)
+    lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float)
+    vol = (m15["volume"].to_numpy(float) if "volume" in m15
+           else np.ones(len(m15)))
+    atr = np.asarray(atr_series(h, lo, c), dtype=float)
+    ema200 = _ema(c, 200)
+    n = len(m15)
+    # H1 EMA200 bias, last completed H1 candle only.
+    h1_bias = np.zeros(n, dtype=int)
+    if h1 is not None and len(h1) and "time" in m15 and "time" in h1:
+        hc = h1["close"].to_numpy(float)
+        he = _ema(hc, 200)
+        avail = (pd.to_datetime(h1["time"], utc=True)
+                 + pd.Timedelta(hours=1)).to_numpy()
+        t = pd.to_datetime(m15["time"], utc=True).to_numpy()
+        idx = np.searchsorted(avail, t, side="right") - 1
+        ok = idx >= 0
+        h1_bias[ok] = np.sign(hc[idx[ok]] - he[idx[ok]]).astype(int)
+    # Confirmed pivots: (confirm_index, price, side) side +1 high.
+    swings = []
+    for i in range(strength, n - strength):
+        if h[i] == h[i - strength:i + strength + 1].max():
+            swings.append((i + strength, float(h[i]), 1, i))
+        if lo[i] == lo[i - strength:i + strength + 1].min():
+            swings.append((i + strength, float(lo[i]), -1, i))
+    signals: list[ReclaimSignal] = []
+    levels: list[list] = []  # [price, side, state, sweep_i, extreme, born]
+    si = 0
+    last_signal = -10**9
+    vol_base = pd.Series(vol).rolling(20).mean().to_numpy()
+    for i in range(300, n):
+        if not np.isfinite(atr[i]) or atr[i] <= 0:
+            continue
+        while si < len(swings) and swings[si][0] <= i:
+            _, price, side, born = swings[si]
+            si += 1
+            if not any(s == side and abs(p - price) <= 0.08 * atr[i]
+                       for p, s, *_ in levels):
+                levels.append([price, side, 0, None, None, born])
+        keep = []
+        for lv in levels:
+            price, side, state, sweep_i, extreme, born = lv
+            if state == 0:
+                if side == 1 and c[i] > price + 0.35 * atr[i]:
+                    continue  # accepted beyond: not a reclaim candidate
+                if side == -1 and c[i] < price - 0.35 * atr[i]:
+                    continue
+                pen = (h[i] - price) if side == 1 else (price - lo[i])
+                if depth_min * atr[i] <= pen <= depth_max * atr[i]:
+                    lv[2], lv[3] = 1, i
+                    lv[4] = h[i] if side == 1 else lo[i]
+                elif pen > depth_max * atr[i]:
+                    continue  # too deep: breakout, retire
+                keep.append(lv)
+            else:
+                extreme = (max(extreme, h[i]) if side == 1
+                           else min(extreme, lo[i]))
+                lv[4] = extreme
+                if i - sweep_i > reclaim_bars:
+                    continue
+                direction = -side
+                buf = (price - c[i]) if side == 1 else (c[i] - price)
+                rng = max(h[i] - lo[i], 1e-12)
+                loc = ((c[i] - lo[i]) / rng if direction > 0
+                       else (h[i] - c[i]) / rng)
+                if not (buf >= 0.05 * atr[i] and loc >= 0.7
+                        and abs(c[i] - o[i]) >= 0.15 * atr[i]):
+                    keep.append(lv)
+                    continue
+                if bias:
+                    chart_ok = (c[i] > ema200[i] if direction > 0
+                                else c[i] < ema200[i])
+                    h1_ok = (h1_bias[i] == direction
+                             if h1 is not None else True)
+                    if not (chart_ok and h1_ok):
+                        continue
+                if i - last_signal < cooldown:
+                    continue
+                depth_atr = abs(extreme - price) / atr[i]
+                wick = ((min(o[i], c[i]) - lo[i]) / rng if direction > 0
+                        else (h[i] - max(o[i], c[i])) / rng)
+                relvol = (vol[i] / vol_base[i]
+                          if np.isfinite(vol_base[i]) and vol_base[i] > 0
+                          else 1.0)
+                comp = {
+                    # his weights: depth15 close20 wick15 fresh10
+                    # relvol10 displacement15 condition10 clean5
+                    "depth": 15 * min(depth_atr / 0.4, 1.0),
+                    "reclaim_close": 20 * min(buf / (0.25 * atr[i]), 1.0)
+                    * loc,
+                    "wick": 15 * min(wick / 0.5, 1.0),
+                    "freshness": 10 * max(0.0, 1 - (i - born) / 200),
+                    "relvol": 10 * min(relvol / 1.5, 1.0),
+                    "displacement": 15 * min(
+                        abs(c[i] - o[i]) / (0.5 * atr[i]), 1.0),
+                    "condition": 10.0,
+                    "cleanliness": 5.0,
+                }
+                score = float(sum(comp.values()))
+                if score < min_score:
+                    continue
+                entry = float(c[i])
+                stop = entry - direction * stop_atr * atr[i]
+                target = entry + direction * target_r * abs(entry - stop)
+                signals.append(ReclaimSignal(
+                    index=i, direction=direction, entry=entry,
+                    stop=float(stop), target=float(target),
+                    level=float(price), extreme=float(extreme),
+                    score=score, grade=_grade(score), components=comp))
+                last_signal = i
+        levels = keep[-40:]
+    return signals
+
+
+def simulate(m15: pd.DataFrame, sig: ReclaimSignal, *,
+             hold: int = 64, spread: float = SPREAD_GOLD) -> float:
+    """R outcome, stop-first same bar, spread charged in R."""
+    h = m15["high"].to_numpy(float)
+    lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float)
+    risk = abs(sig.entry - sig.stop)
+    if risk <= 0:
+        return 0.0
+    target_r = abs(sig.target - sig.entry) / risk
+    end = min(len(m15), sig.index + 1 + hold)
+    for j in range(sig.index + 1, end):
+        if sig.direction > 0:
+            if lo[j] <= sig.stop:
+                return -1.0 - spread / risk
+            if h[j] >= sig.target:
+                return target_r - spread / risk
+        else:
+            if h[j] >= sig.stop:
+                return -1.0 - spread / risk
+            if lo[j] <= sig.target:
+                return target_r - spread / risk
+    j = end - 1
+    return sig.direction * (c[j] - sig.entry) / risk - spread / risk
