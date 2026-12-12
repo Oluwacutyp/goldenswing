@@ -91,9 +91,15 @@ def _runner(tmp_path, **cfg_kw):
         news_pause_enabled=False,
         # sizing: dynamic risk rule (fixed_lots revoked 2026-10-23)
         **cfg_kw)
+    # Equity 67500: the pool envelope (equity x cold Kelly 0.01
+    # x layer mult 2.0 = 1350) covers the fixture base risk
+    # ($1250) with $100 headroom — the live shape, where the
+    # base was sized equity x fraction.  At the old 10000 the
+    # base alone exceeded the envelope 6x and layering only
+    # worked via the deleted pool-less legacy fallback.
     feed = SimpleNamespace(
-        account_state=lambda: {"equity": 10000.0, "balance": 10000.0,
-                               "free_margin": 10000.0},
+        account_state=lambda: {"equity": 67500.0, "balance": 67500.0,
+                               "free_margin": 67500.0},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
     return MT5Runner(cfg, feed=feed, executor=NettingFakeExecutor())
@@ -221,22 +227,27 @@ def test_layer_skipped_when_flat_or_against(tmp_path):
 
 
 def test_layer_risk_cap_blocks(tmp_path):
-    # Total risk cap 2x base: base risk $1250, one layer of 0.01 lot
-    # adds ~$12.50 — a tiny cap (1.01x) must refuse a second layer
-    # once the first is in (budget < 0.01 lot).
-    runner = _runner(tmp_path, layer_max_total_risk_mult=1.01)
+    # Pool envelope = equity x cold Kelly 0.01 x mult.  At
+    # mult 1.85 the envelope ($1248.75) is below the base risk
+    # ($1250): the healed ledger widens to the filled base,
+    # headroom is 0, and the layer refuses — the ceiling is
+    # the pool, never legacy mult-x-base arithmetic.  (Once a
+    # layer fills and the stop rolls to breakeven, the pool
+    # legitimately refunds headroom net of friction — that is
+    # A13 working, not a cap breach.)
+    runner = _runner(tmp_path, layer_max_total_risk_mult=1.85)
     _base_position(runner)
     runner._last_tick = {"mid": 2010.0, "bid": 2009.8, "ask": 2010.2}
     runner._stack = SimpleNamespace(frames={"H1": _df(OFF + ASIA)})
     stats: dict = {}
     runner._try_layer(SimpleNamespace(name="fvg_midline"),
                       _layer_sig(), stats)
-    assert stats.get("layers") == 1
-    # Second layer: budget = 1.01*1250 - (1250 + 12.50) = -12.50 < 0.
-    runner._try_layer(SimpleNamespace(name="trendline_retest"),
-                      _layer_sig(index=101, entry_ref=2012.0,
-                                 invalidation=2002.0), stats)
-    assert stats.get("layers") == 1  # still one
+    assert stats.get("layers", 0) == 0
+    assert len(runner.tick_manager.layers(101)) == 1
+    notes = "\n".join(r.get("text", "")
+                       for r in runner.journal.records()
+                       if r.get("type") == "note")
+    assert "headroom exhausted" in notes
 
 
 def test_layer_max_layers(tmp_path):

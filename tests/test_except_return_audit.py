@@ -181,9 +181,9 @@ def test_except_return_census():
         n.body[-1], (ast.Return, ast.Continue, ast.Break,
                       ast.Raise))]
     # 149 at census: 136 return/continue + 13 raise, 0 break.
-    # 151 after round-5 baseline + MACD dashboard wiring landed
-    # (2 benign single-statement handlers, both reasoned).
-    assert len(ending) == 151
+    # 152 after round-5 baseline + MACD dashboard + pool-gate
+    # wiring landed (benign handlers, all reasoned).
+    assert len(ending) == 152
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -205,7 +205,8 @@ def test_except_return_census():
 
     multi = [n for n in ending if len(n.body) > 1 and isinstance(
         n.body[-1], (ast.Return, ast.Continue))]
-    assert len(multi) == 85
+    # 85 at census/main + heal_pool's surfacing continue.
+    assert len(multi) == 86
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     tokens = ("log_note", "_log.", "_swallow_note", "append(",

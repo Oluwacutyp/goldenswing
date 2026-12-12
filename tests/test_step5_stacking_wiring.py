@@ -67,9 +67,12 @@ def _runner(tmp_path, positions=None, fail_positions=False, **cfg_kw):
         risk_state_path=tmp_path / "mt5_risk.json",
         kill_switch_path=tmp_path / "mt5_KILL",
         news_pause_enabled=False, **cfg_kw)
+    # Equity 67500: pool envelope 67500x0.01x2=1350 covers the
+    # $1250 base with headroom (live shape) — at 10000 the
+    # pool-less legacy fallback was the only layer path.
     feed = SimpleNamespace(
-        account_state=lambda: {"equity": 10000.0, "balance": 10000.0,
-                               "free_margin": 10000.0},
+        account_state=lambda: {"equity": 67500.0, "balance": 67500.0,
+                               "free_margin": 67500.0},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
     runner = MT5Runner(cfg, feed=feed,

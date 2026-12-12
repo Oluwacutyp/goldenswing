@@ -62,6 +62,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from types import SimpleNamespace
 import logging
 from datetime import datetime, timezone
@@ -9726,6 +9727,14 @@ class MT5Runner:
                     f"mt5 reconcile: adopted ticket {ticket} "
                     f"({'+' if pos.direction > 0 else '-'}1 "
                     f"@{pos.entry_price:.2f})")
+                # Adopted positions never passed _pool_for_open:
+                # heal the ledger now (layering also heals, and
+                # refuses if it cannot — pool gate).
+                _apos = self.tick_manager.position(ticket)
+                if _apos is not None:
+                    self._heal_pool(
+                        ticket, _apos,
+                        self.tick_manager.layers(ticket))
         self._reconcile_drift(live, stats)
         self._reconcile_pending(live, stats)
 
@@ -19458,6 +19467,18 @@ class MT5Runner:
         self._register_position_ctx(
             ticket, alert_id=alert_id, entry=entry, stop=stop,
             direction=direction)
+        return self._create_pool(
+            ticket, lots=lots, entry=entry, stop=stop,
+            direction=direction, alert_id=alert_id)
+
+    def _create_pool(self, ticket: int, *, lots: float,
+                     entry: float, stop: float, direction: int,
+                     alert_id: str) -> RiskPool | None:
+        """The pool-creation core of _pool_for_open, WITHOUT the
+        management-context registration: _heal_pool rebuilds a
+        missing ledger for a position whose context already
+        exists, and re-registering would double-book the S11
+        daily count and overwrite live context."""
         if ticket in self._pools:
             return self._pools[ticket]
         try:
@@ -19474,6 +19495,13 @@ class MT5Runner:
                 '(position has no pool ledger)', exc)
             return None
         if equity <= 0:
+            # Same shape as the exception above: filled, no pool
+            # ledger — journaled, never silent.  Layering refuses
+            # until _heal_pool can rebuild it (equity readable).
+            self.journal.log_note(
+                f"mt5 pool: no pool ledger for filled ticket "
+                f"{ticket} — equity read {equity:.2f} (<= 0), "
+                "layering gated until the pool heals")
             return None
         budget = equity * self._dynamic_risk_fraction()[0] \
             * float(self.cfg.layer_max_total_risk_mult)
@@ -19522,6 +19550,14 @@ class MT5Runner:
         the caller journals — a filled order is never un-filled)."""
         pool = self._pools.get(ticket)
         if pool is None:
+            # Filled layer, no ledger to book it into (the
+            # _try_layer gate heals/refuses before placement, so
+            # this is a fill that bypassed it — e.g. a pending
+            # layer adopted across a restart).  Never silent.
+            self.journal.log_note(
+                f"mt5 pool: layer {alert_id} on ticket {ticket} "
+                "filled with NO pool ledger — unbooked, pool "
+                "exposure absent until the pool heals")
             return True
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
@@ -19537,6 +19573,70 @@ class MT5Runner:
             return True
         return pool.authorize(alert_id, lots, entry, stop,
                               int(direction), spec)
+
+    def _heal_pool(self, ticket: int, pos, layers) -> RiskPool | None:
+        """Rebuild a missing RiskPool from the tracked layers.
+
+        A filled position can be pool-less three ways, none of
+        them a reason to layer on legacy arithmetic: adoption
+        (startup/reconcile adopt broker positions without ever
+        creating a pool), a spec/account read that threw at fill
+        time, or equity reading <= 0 at fill time.  The tracked
+        layers ARE the position's legs (entry/stop/volume each),
+        so the ledger is reconstructible exactly: same envelope
+        formula as _pool_for_open, every leg booked at its own
+        stop, widened-and-journaled if realized risk already
+        exceeds the envelope (headroom 0 — the layer then
+        refuses on headroom, honestly).  Returns None when the
+        rebuild itself cannot read spec/account/equity; the
+        caller then refuses the layer fail-closed."""
+        pool = self._pools.get(ticket)
+        if pool is not None:
+            return pool
+        if not layers:
+            return None
+        base = layers[0]
+        pool = self._create_pool(
+            ticket, lots=float(base.volume), entry=float(base.entry),
+            stop=float(base.sl), direction=int(pos.direction),
+            alert_id=str(base.alert_id or pos.alert_id or ""))
+        if pool is None:
+            return None
+        for ly in layers[1:]:
+            if self._pool_book_layer(
+                    ticket, lots=float(ly.volume),
+                    entry=float(ly.entry), stop=float(ly.sl),
+                    direction=int(pos.direction),
+                    alert_id=str(ly.alert_id or "")):
+                continue
+            # Already-filled leg over the envelope: book reality,
+            # widen like _create_pool does for the base, journal.
+            try:
+                spec = self.executor.symbol_spec(self.cfg.symbol)
+                realized = float(spec.money_for_move(
+                    abs(float(ly.entry) - float(ly.sl)),
+                    float(ly.volume)))
+            except Exception as exc:  # noqa: BLE001 — leg unbooked
+                self._swallow_note(
+                    'heal_pool',
+                    f'healed pool for ticket {ticket} could not '
+                    'book an existing layer (pool understates)',
+                    exc)
+                continue
+            pool.budget = pool.consumption() + Decimal(str(realized))
+            pool.authorize(str(ly.alert_id or ""), float(ly.volume),
+                           float(ly.entry), float(ly.sl),
+                           int(pos.direction), spec)
+            self.journal.log_note(
+                f"mt5 pool: healed ledger for ticket {ticket} "
+                f"widened to {pool.budget} to book existing "
+                f"layer {ly.alert_id} — headroom 0")
+        self.journal.log_note(
+            f"mt5 pool: healed missing pool ledger for ticket "
+            f"{ticket} from {len(layers)} tracked layer(s) "
+            f"(budget {pool.budget}, consumed "
+            f"{pool.consumption()}, headroom {pool.headroom()})")
+        return pool
 
     def _pool_sync_stop(self, ticket: int, layer_key: str,
                         new_stop: float) -> None:
@@ -21527,9 +21627,19 @@ class MT5Runner:
         event (structure shift / displacement / CHoCH-MSB / FVG /
         sweep / absorption) with the stop at breakeven, or the
         legacy in-profit path — and sized from the RiskPool's
-        headroom in risk mode.  The legacy fallback path sizes by
-        the same dynamic risk rule (owner ruling 2026-10-23: no
-        fixed-lots sizing exists)."""
+        headroom.  POOL GATE (round 5): a layer ADDS risk, so it
+        requires the position's RiskPool ledger.  A pool-less
+        filled position (adopted across a restart, or spec/
+        account/equity unreadable at fill) first gets its ledger
+        healed from the tracked layers; if healing fails the
+        layer REFUSES fail-closed — the old legacy-arithmetic
+        fallback (mult x base risk, no friction reserve, no
+        headroom ledger) is deleted, and a non-risk sizing mode
+        refuses here like every other order path (owner ruling
+        2026-10-23).  Risk-REDUCING management (breakeven/trail/
+        trim/close) is never gated on the pool: stranding a live
+        position unprotected would be the worse failure.
+        """
         tickets = self.tick_manager.tickets()
         if len(tickets) != 1:
             self.journal.log_note(
@@ -21625,161 +21735,106 @@ class MT5Runner:
             OrderRequest(symbol=self.cfg.symbol, direction=sig.direction,
                          volume=0.0, stop_loss=sig.invalidation,
                          atr=sig.atr))
-        pool = self._pools.get(ticket)
-        if self._sizing_mode() == "risk" and pool is not None:
-            # ---- RiskPool path (A13): size from headroom --------
-            headroom = pool.headroom()
-            if headroom <= 0:
-                self.journal.log_note(
-                    f"mt5: layer skipped {pb.name}: RiskPool "
-                    f"headroom exhausted (consumed "
-                    f"{pool.consumption()} of {pool.budget})")
-                return
-            result = size_for_risk(
-                headroom, abs(float(sig.entry_ref) - stop0), spec)
-            if result.min_override:
-                # Layer-headroom refusal (2026-10-24 ruling):
-                # layers are OPTIONAL additions — headroom that
-                # cannot fit the broker minimum does NOT floor
-                # to minimum lots over the ceiling.  This is a
-                # distinct reason from a base-order sizing
-                # decline (base orders DO take the floor); the
-                # base position is unaffected.
-                self.journal.log_note(
-                    f"mt5: layer DECLINED {pb.name}: headroom "
-                    f"{headroom} over stop distance "
-                    f"{abs(float(sig.entry_ref) - stop0):.2f} gives "
-                    f"raw {result.raw_lots} lots, below the broker "
-                    "minimum — layer skipped, ceiling preserved")
-                log_signal(
-                    self.journal,
-                    signal_id=f"MT5-{pb.name}-{sig.index}-layer",
-                    playbook=pb.name, direction=int(sig.direction),
-                    score=float(sig.score), decision="gated",
-                    reason="layer_headroom: headroom cannot fit "
-                           "minimum lots",
-                    entry=float(sig.entry_ref), stop=float(stop0),
-                    score_breakdown=(score.breakdown()
-                                     if score is not None else None),
-                    trigger_source="funding_layer",
-                    pool=pool.state())
-                return
-            if not result.ok:
-                self.journal.log_note(
-                    f"mt5: layer DECLINED {pb.name}: sizing "
-                    f"{result.verdict} — headroom {headroom} over "
-                    f"stop distance "
-                    f"{abs(float(sig.entry_ref) - stop0):.2f} gives "
-                    f"raw {result.raw_lots} lots")
-                log_signal(
-                    self.journal,
-                    signal_id=f"MT5-{pb.name}-{sig.index}-layer",
-                    playbook=pb.name, direction=int(sig.direction),
-                    score=float(sig.score), decision="gated",
-                    reason=f"sizing_decline: {result.verdict}",
-                    entry=float(sig.entry_ref), stop=float(stop0),
-                    score_breakdown=(score.breakdown()
-                                     if score is not None else None),
-                    trigger_source="funding_layer",
-                    pool=pool.state())
-                return
-            self._sizing_detail[
-                f"MT5-{pb.name}-{sig.index}-layer"] = {
-                    "authorized_risk": float(result.risk_money),
-                    "realized_risk": float(result.realized_risk),
-                    "estimated_stop_exposure":
-                        float(result.estimated_stop_exposure),
-                    "drag": float(result.drag),
-                    "raw_lots": float(result.raw_lots),
-                    "lots": float(result.lots),
-                    "min_override": False,
-                    "headroom": float(headroom)}
-            # Step 5: stacking-policy gate on broker-reconciled
-            # state (shared budget = pool budget, fixed at open).
-            if not self._layer_policy_gate(
-                    ticket=ticket, pos=pos, layers=layers,
-                    snapshot=snapshot, mid=mid,
-                    lots=float(result.lots), stop0=float(stop0),
-                    mode="pyramid" if event_funded else "same_setup",
-                    trigger_key=trigger_key,
-                    trigger_independent=trigger_independent,
-                    max_layers=max_layers, budget=float(pool.budget),
-                    spec=spec, pb=pb, sig=sig, stats=stats):
-                return
-            self._place_live_order(
-                pb, sig, stats, verdict=verdict,
-                entry_bar=entry_bar, is_layer=True,
-                layer_lots=float(result.lots),
-                funding_events=new_events,
-                score=score, zone_d=zone_d)
-            return
-        # ---- legacy fallback arithmetic (dynamic sizing) --------
-        base = layers[0]
-        base_risk = spec.money_for_move(
-            abs(base.entry - base.sl), base.volume)
-        current = sum(spec.money_for_move(abs(ly.entry - ly.sl),
-                                          ly.volume)
-                    for ly in layers)
-        budget = self.cfg.layer_max_total_risk_mult * base_risk - current
-        if budget <= 0:
+        if self._sizing_mode() != "risk":
             self.journal.log_note(
-                f"mt5: layer skipped {pb.name}: total risk cap "
-                f"({self.cfg.layer_max_total_risk_mult}x base) reached")
+                f"mt5: layer REFUSED {pb.name}: sizing_mode is "
+                "not 'risk' — legacy sizing cannot place orders "
+                "(evaluation/forensics only)")
             return
-        risk_per_lot = spec.money_for_move(
-            abs(float(sig.entry_ref) - stop0), 1.0)
-        if risk_per_lot <= 0:
+        pool = self._heal_pool(ticket, pos, layers)
+        if pool is None:
             self.journal.log_note(
-                f"mt5: layer skipped {pb.name}: zero risk per lot")
+                f"mt5: layer REFUSED {pb.name}: ticket {ticket} "
+                "has no RiskPool ledger and it could not be "
+                "healed (spec/account/equity unreadable) — "
+                "adding risk without the pool ceiling fails "
+                "closed; position management continues")
             return
-        # Size: dynamic risk sizing (the same risk rule as a base
-        # order), floored to 0.01 and capped by the remaining risk
-        # budget.
-        acct = self.feed.account_state()
-        # Layer fallback sizing uses the live dynamic rule (the same
-        # risk rule as a base order): below-minimum floors to 0.01,
-        # then the budget cap below may still cut it under 0.01 and
-        # skip (ceiling preserved). The retired legacy sizer must
-        # never size a layer order (owner rulings).
+        # ---- RiskPool path (A13): size from headroom --------
+        headroom = pool.headroom()
+        if headroom <= 0:
+            self.journal.log_note(
+                f"mt5: layer skipped {pb.name}: RiskPool "
+                f"headroom exhausted (consumed "
+                f"{pool.consumption()} of {pool.budget})")
+            return
         result = size_for_risk(
-            float(acct["equity"]) * self._dynamic_risk_fraction()[0],
-            abs(float(sig.entry_ref) - stop0), spec)
+            headroom, abs(float(sig.entry_ref) - stop0), spec)
+        if result.min_override:
+            # Layer-headroom refusal (2026-10-24 ruling):
+            # layers are OPTIONAL additions — headroom that
+            # cannot fit the broker minimum does NOT floor
+            # to minimum lots over the ceiling.  This is a
+            # distinct reason from a base-order sizing
+            # decline (base orders DO take the floor); the
+            # base position is unaffected.
+            self.journal.log_note(
+                f"mt5: layer DECLINED {pb.name}: headroom "
+                f"{headroom} over stop distance "
+                f"{abs(float(sig.entry_ref) - stop0):.2f} gives "
+                f"raw {result.raw_lots} lots, below the broker "
+                "minimum — layer skipped, ceiling preserved")
+            log_signal(
+                self.journal,
+                signal_id=f"MT5-{pb.name}-{sig.index}-layer",
+                playbook=pb.name, direction=int(sig.direction),
+                score=float(sig.score), decision="gated",
+                reason="layer_headroom: headroom cannot fit "
+                       "minimum lots",
+                entry=float(sig.entry_ref), stop=float(stop0),
+                score_breakdown=(score.breakdown()
+                                 if score is not None else None),
+                trigger_source="funding_layer",
+                pool=pool.state())
+            return
         if not result.ok:
             self.journal.log_note(
-                f"mt5: layer sizing refused {pb.name}: "
-                f"{result.verdict}")
+                f"mt5: layer DECLINED {pb.name}: sizing "
+                f"{result.verdict} — headroom {headroom} over "
+                f"stop distance "
+                f"{abs(float(sig.entry_ref) - stop0):.2f} gives "
+                f"raw {result.raw_lots} lots")
+            log_signal(
+                self.journal,
+                signal_id=f"MT5-{pb.name}-{sig.index}-layer",
+                playbook=pb.name, direction=int(sig.direction),
+                score=float(sig.score), decision="gated",
+                reason=f"sizing_decline: {result.verdict}",
+                entry=float(sig.entry_ref), stop=float(stop0),
+                score_breakdown=(score.breakdown()
+                                 if score is not None else None),
+                trigger_source="funding_layer",
+                pool=pool.state())
             return
-        lots = float(result.lots)
-        lots = min(lots, int(budget / risk_per_lot / 0.01) * 0.01)
-        if lots < 0.01:
-            self.journal.log_note(
-                f"mt5: layer skipped {pb.name}: risk cap leaves "
-                f"{lots:.2f} lots (< 0.01)")
-            return
-        # Step 5: stacking-policy gate (legacy budget = mult x
-        # ORIGINAL base risk, so a breakeven stop roll frees
-        # budget instead of collapsing it to zero).
-        _base_leg = layers[0]
-        _base_risk = spec.money_for_move(
-            abs(float(_base_leg.entry) - float(_base_leg.sl)),
-            float(_base_leg.volume))
+        self._sizing_detail[
+            f"MT5-{pb.name}-{sig.index}-layer"] = {
+                "authorized_risk": float(result.risk_money),
+                "realized_risk": float(result.realized_risk),
+                "estimated_stop_exposure":
+                    float(result.estimated_stop_exposure),
+                "drag": float(result.drag),
+                "raw_lots": float(result.raw_lots),
+                "lots": float(result.lots),
+                "min_override": False,
+                "headroom": float(headroom)}
+        # Step 5: stacking-policy gate on broker-reconciled
+        # state (shared budget = pool budget, fixed at open).
         if not self._layer_policy_gate(
                 ticket=ticket, pos=pos, layers=layers,
-                snapshot=snapshot, mid=mid, lots=float(lots),
-                stop0=float(stop0),
+                snapshot=snapshot, mid=mid,
+                lots=float(result.lots), stop0=float(stop0),
                 mode="pyramid" if event_funded else "same_setup",
                 trigger_key=trigger_key,
                 trigger_independent=trigger_independent,
-                max_layers=max_layers,
-                budget=float(self.cfg.layer_max_total_risk_mult
-                             * _base_risk),
+                max_layers=max_layers, budget=float(pool.budget),
                 spec=spec, pb=pb, sig=sig, stats=stats):
             return
-        self._place_live_order(pb, sig, stats, verdict=verdict,
-                               entry_bar=entry_bar, is_layer=True,
-                               layer_lots=float(lots),
-                               funding_events=new_events,
-                               score=score, zone_d=zone_d)
+        self._place_live_order(
+            pb, sig, stats, verdict=verdict,
+            entry_bar=entry_bar, is_layer=True,
+            layer_lots=float(result.lots),
+            funding_events=new_events,
+            score=score, zone_d=zone_d)
 
     def _record_layer_fill(self, pb_name: str, sig, *, fill: float,
                            lots: float, stop0: float, stats: dict,
@@ -24584,6 +24639,13 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5: adopted open ticket {pos.ticket} "
                 f"(@{pos.entry_price:.2f} SL {pos.sl})")
+            # Pool gate: adoption bypasses _pool_for_open, so
+            # heal the ledger from the tracked layer now.
+            _apos = self.tick_manager.position(pos.ticket)
+            if _apos is not None:
+                self._heal_pool(
+                    pos.ticket, _apos,
+                    self.tick_manager.layers(pos.ticket))
 
     # ------------------------------------------------------------ helpers
     def _verdict_for_bar(self, h1: pd.DataFrame, t: int,
