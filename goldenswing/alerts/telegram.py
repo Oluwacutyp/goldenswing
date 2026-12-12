@@ -308,28 +308,40 @@ class TelegramSender:
         return primary_result
 
     def send_text(self, text: str, *, silent: bool = False,
-                  reply_markup: dict | None = None) -> SendResult:
-        return self._fan_out(
-            self._primary_send_text(
-                text, silent=silent, reply_markup=reply_markup),
-            "send_text", text, silent=silent)
+                  reply_markup: dict | None = None,
+                  mirror: bool = False) -> SendResult:
+        # mirror=True only for alerts/signals (owner order
+        # 2026-12-12): command replies, status, summaries are
+        # owner-only and never reach alert recipients.
+        result = self._primary_send_text(
+            text, silent=silent, reply_markup=reply_markup)
+        if not mirror:
+            return result
+        return self._fan_out(result, "send_text", text,
+                             silent=silent)
 
     def send_document(self, path: str | Path, *,
                       caption: str | None = None,
-                      reply_markup: dict | None = None) -> SendResult:
-        return self._fan_out(
-            self._primary_send_document(
-                path, caption=caption, reply_markup=reply_markup),
-            "send_document", path, caption=caption)
+                      reply_markup: dict | None = None,
+                      mirror: bool = False) -> SendResult:
+        result = self._primary_send_document(
+            path, caption=caption, reply_markup=reply_markup)
+        if not mirror:
+            return result
+        return self._fan_out(result, "send_document", path,
+                             caption=caption)
 
     def send_photo(self, png: bytes, caption: str | None = None, *,
                    filename: str = "chart.png",
-                   reply_markup: dict | None = None) -> SendResult:
-        return self._fan_out(
-            self._primary_send_photo(
-                png, caption, filename=filename,
-                reply_markup=reply_markup),
-            "send_photo", png, caption, filename=filename)
+                   reply_markup: dict | None = None,
+                   mirror: bool = False) -> SendResult:
+        result = self._primary_send_photo(
+            png, caption, filename=filename,
+            reply_markup=reply_markup)
+        if not mirror:
+            return result
+        return self._fan_out(result, "send_photo", png, caption,
+                             filename=filename)
 
     def send(self, alert: Alert) -> SendResult:
         # Alert keyboard (Execute/Paper/Skip) is owner-only: extra

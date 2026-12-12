@@ -30837,6 +30837,12 @@ class MT5Runner:
         on senders that support it; a document failure is journaled
         the same way and never breaks the alert.
         """
+        # Alert recipients mirror signals + trade lifecycle only
+        # (owner order 2026-12-12): warnings, recaps, status and
+        # command replies stay owner-only.
+        _mirror = bool(chart_png or chart_pngs) or text.startswith(
+            ("MT5 FILL", "MT5 CLOSE", "MT5 LAYER", "MT5 PENDING",
+             "MT5 BREAKEVEN", "GOLD ·"))
         for sender in self.senders:
             try:
                 if chart_pngs and hasattr(sender, "send_photo"):
@@ -30846,25 +30852,37 @@ class MT5Runner:
                     _caps = [text, "H1 — context",
                              "Entry timeframe — entry"]
                     for _i, _panel_png in enumerate(chart_pngs):
-                        res = sender.send_photo(
-                            _panel_png,
-                            _caps[_i] if _i < len(_caps) else "")
+                        try:
+                            res = sender.send_photo(
+                                _panel_png,
+                                _caps[_i] if _i < len(_caps) else "",
+                                mirror=_mirror)
+                        except TypeError:
+                            res = sender.send_photo(
+                                _panel_png,
+                                _caps[_i] if _i < len(_caps) else "")
                         if not getattr(res, "delivered", False):
                             self._note_tg_failure(
                                 f"alert photo {_i + 1} send failed: "
                                 f"{res.detail}")
                 elif chart_png and hasattr(sender, "send_photo"):
-                    res = sender.send_photo(chart_png, text)
+                    try:
+                        res = sender.send_photo(chart_png, text,
+                                                mirror=_mirror)
+                    except TypeError:
+                        res = sender.send_photo(chart_png, text)
                     if not getattr(res, "delivered", False):
                         self._note_tg_failure(
                             f"alert photo send failed: {res.detail}")
                 elif hasattr(sender, "send_text"):
                     try:
                         res = sender.send_text(
-                            text, reply_markup=reply_markup)
+                            text, reply_markup=reply_markup,
+                            mirror=_mirror)
                     except TypeError:
-                        # Legacy sender without reply_markup support.
-                        res = sender.send_text(text)
+                        # Legacy sender without mirror support.
+                        res = sender.send_text(
+                            text, reply_markup=reply_markup)
                     if not getattr(res, "delivered", False):
                         self._note_tg_failure(
                             f"alert send failed: {res.detail}")
