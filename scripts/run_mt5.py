@@ -2471,6 +2471,23 @@ def _run_engine(argv: list[str]) -> int:
     return 0
 
 
+
+def _self_install_autostart(journal_dir: Path) -> None:
+    """Provision GS+Devon autostart tasks from inside the
+    supervisor (self-provisioning: the first manual start after
+    a pull installs survival for every later restart/RDP drop).
+    Idempotent, journaled, never blocks or fails the start.
+    Opt out: GS_AUTOSTART_SELF_INSTALL=0."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import autostart_lib
+        results = autostart_lib.self_install(Path(journal_dir))
+        print(f"MT5 supervisor: autostart self-install: "
+              f"{results}", flush=True)
+    except Exception as exc:  # noqa: BLE001 - never block start
+        print(f"MT5 supervisor: autostart self-install "
+              f"skipped ({exc!r})", flush=True)
+
 def main(argv: list[str] | None = None) -> int:
     """Three fates, by flag (2026-12-07 started-one shape):
     - --engine-child: run the engine directly.
@@ -2510,6 +2527,7 @@ def main(argv: list[str] | None = None) -> int:
               "RDP console; console output now in "
               f"{console_log}", flush=True)
         return 0
+    _self_install_autostart(_journal_dir_from_argv(list(argv)))
     return _supervise(list(argv))
 
 
