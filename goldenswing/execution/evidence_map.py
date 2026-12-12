@@ -719,17 +719,28 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
     "levels_h4_sup_buy": {
         "route": "native M15",
         "detector": "H4 confirmed swing-low support (swing_n=3) "
-                    "+ M15 closed bars only: an M15 bar that "
-                    "touches the H4 level within 0.05 ATR and "
-                    "closes above it (a hold); a close below the "
-                    "level is a broken level, not a trade; longs "
-                    "only; source must be live_close to reach the "
-                    "order path",
+                    "+ M15 closed bars only, QM-confirmed since "
+                    "the 2026-12-11 route fix: an M15 bar touches "
+                    "the H4 level and closes above it (a hold) "
+                    "AND a bullish M15 Quasimodo touch confirms "
+                    "(QM level within 0.5 H4-ATR of the level, on "
+                    "the hold bar or the bar before); entry is a "
+                    "resting limit AT the level, stop beyond the "
+                    "QM head, target the neckline (>= 1.0R or "
+                    "skipped); a broken level is dead until an H4 "
+                    "close reclaims it and holds one more H4 bar; "
+                    "longs only; source must be live_close to "
+                    "reach the order path",
         "authority": "native M15 order path (live_close source, "
                      "inside validity window)",
-        "notes": "UNVALIDATED (consolidated desk 2026-12-11): no "
-                 "backtest, no win rate — forward live-demo "
-                 "performance is the measurement.",
+        "notes": "MEASURED (route fix 2026-12-11, re-measured "
+                 "after Wilder ATR unification — gs-signal-web-"
+                 "verify record): 22 finished trades, +34.07R, "
+                 "exp +1.549, PF 4.47 on the 2026-12-11 MT5 "
+                 "export, $0.24 spread. The route-fix record's "
+                 "+2.277 (n=23) headline is superseded — it "
+                 "predates the one-ruler ATR. Small n: the "
+                 "number is the replay's, not a live promise.",
     },
     "levels_qm": {
         "route": "native M15",

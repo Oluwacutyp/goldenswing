@@ -361,6 +361,9 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         # measured by the reader itself — never re-measured here.
         # None = the reader did not run; the page says so plainly.
         "reader": reader,
+        # The evidence map (execution/evidence_map.py) on its one
+        # human surface — built from the map itself, never copied.
+        "evidence": _evidence_model(),
     }
 
 
@@ -463,6 +466,14 @@ table.reader td:first-child{font-weight:700}
 .pillstate.missing{background:rgba(154,163,178,.2);color:var(--hud-muted)}
 .reader-verdict{font-family:var(--font-display);font-size:19px;margin:4px 0 6px}
 .reader-lines p{margin:4px 0}
+/* Evidence map section (Audit Log expandable rows + Data Table badges). */
+table.ev-census td{font-family:var(--font-body)}
+details.ev-row{border-bottom:1px solid var(--hud-border);padding:6px 8px}
+details.ev-row summary{cursor:pointer;font-size:13px}
+details.ev-row summary b{font-family:var(--font-num)}
+.ev-detail{padding:4px 0 6px 14px;font-size:13px;color:var(--hud-muted)}
+.ev-detail p{margin:4px 0}.ev-detail b{color:var(--hud-text)}
+ul.ev-list{margin:6px 0 12px;padding-left:18px;font-size:13px;color:var(--hud-muted)}
 /* Chart shell. */
 .tfbar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 10px}
 button.tf,button.flt{border:1px solid var(--hud-border);border-radius:999px;padding:7px 14px;font-size:13px;
@@ -572,6 +583,11 @@ footer b{color:var(--hud-text)}
     %%READER_SECTION%%
   </section>
   <section class="span12 card" data-spot>
+    <h2>What carries weight — the evidence map</h2>
+    <div class="mut">Which playbooks carry a measured number, which are unvalidated, and which census families vote versus stay recorded only — each by measurement, with the reason. Open a playbook for what it reads and who may order.</div>
+    %%EVIDENCE_SECTION%%
+  </section>
+  <section class="span12 card" data-spot>
     <h2>Every finished trade</h2>
     <div class="mut">Pick a row for the full detail. R is the result in units of risk: +2.00R means the trade banked twice what it risked.</div>
     <div class="tfbar" id="fltbar" style="margin-top:12px">%%FILTER_BUTTONS%%</div>
@@ -590,7 +606,7 @@ footer b{color:var(--hud-text)}
   Performance Stats Bento — @wrapcoders, 21st.dev (verdict hero) ·
   MAHORAGA trading HUD — DeepWiki design reference (12-column grid, status hub) ·
   Tremor KPI cards + BarList — Apache-2.0 (blocks MIT) · shadcn/ui Card + Badge + Table — MIT ·
-  Mobbin dashboard patterns (verdict first, no wall of KPIs).<br>
+  Mobbin dashboard patterns (verdict first, no wall of KPIs) · Audit Log — @skovhm, 21st.dev (expandable evidence rows) · Data Table — @aadixc0de, 21st.dev (status badges).<br>
   <b>Data:</b> %%DATA_LINE%% Numbers are unchanged from the playbook's own outcome records; display rounds to 2 decimals.
   The fib is anchored on the last H1 swings; session levels are measured on H1's own bars. Volume here is MT5 tick volume — activity, not traded contracts.
 </footer>
@@ -708,6 +724,17 @@ BODY.addEventListener('click',e=>{
 </body>
 </html>
 """
+
+
+def _evidence_model() -> dict:
+    from .evidence_surface import evidence_surface_model
+    return evidence_surface_model()
+
+
+def _evidence_section(model: dict) -> str:
+    from .evidence_surface import render_evidence_section
+    return render_evidence_section(model.get("evidence")
+                                   or _evidence_model())
 
 
 def _fmt(x: float, digits: int = 2) -> str:
@@ -875,6 +902,8 @@ def build_signal_web_page(model: dict) -> str:
         html.escape(str(model.get("reader_line")
                         or "reader: not measured in this export")))
     page = page.replace("%%READER_SECTION%%", _reader_section(model))
+    page = page.replace("%%EVIDENCE_SECTION%%",
+                        _evidence_section(model))
     page = page.replace("%%OUTCOME_BARS%%", _outcome_bars(model))
     page = page.replace("%%GROUP_CARDS%%", _group_cards(model))
     page = page.replace("%%CAND_ROWS%%", _cand_rows(model))
