@@ -202,6 +202,6 @@ Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
 before anything earns a wire. The test suite (5,083 test
-functions in 429 files — pinned against the tree by
+functions in 430 files — pinned against the tree by
 `tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.
