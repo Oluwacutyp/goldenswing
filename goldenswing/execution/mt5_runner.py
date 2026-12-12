@@ -21787,7 +21787,9 @@ class MT5Runner:
         builds it as ask - bid); when no tick exists yet (warm
         start), the newest bar's ``spread`` column — MT5 bars
         carry spread in POINTS, normalized through the
-        instrument's point size (the XAUUSDm spec: 0.01), never
+        instrument's point size (``point`` — the broker spec's
+        point live, 0.001 for XAUUSDm's 3-decimal quotes, so the
+        median 240-point bar spread reads $0.24), never
         compared raw against a price distance.  When NO source
         can measure the spread, the assessment fails closed.
         Never raises.

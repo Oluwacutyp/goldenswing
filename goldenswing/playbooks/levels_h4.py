@@ -105,9 +105,10 @@ MIN_TARGET_R = 1.0
 #: The M15 frame's spread column is in POINTS; the measured point
 #: for XAUUSDm is 0.001 (3-decimal quotes — the spread correction
 #: of 2026-12-11: tick ask-bid median 0.20, $0.24/trade, not
-#: $2.40).  The runner's friction gate normalizes through a 0.01
-#: point (its docstring) — that disagrees with the measured ticks
-#: and is a separate finding for a future lane, NOT changed here.
+#: $2.40).  The runner's friction gate normalizes through the
+#: broker spec's point live (gold_spec()'s 0.001 fallback) — the
+#: same 0.001, since the point-size lane (2026-12-12) corrected
+#: the fallback defaults that still claimed 0.01.
 SPREAD_POINT = 0.001
 
 

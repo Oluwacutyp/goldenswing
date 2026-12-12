@@ -25,7 +25,8 @@ Units: the spread may arrive as a PRICE distance (the live tick
 contract: ``tick["spread"] == ask - bid``; see feed/mt5.py) or in
 POINTS (MT5 bar convention: the bar ``spread`` column is points,
 feed/mt5.py again).  Points are normalized through the
-instrument's ``point`` size (SymbolSpec.point — XAUUSDm: 0.01)
+instrument's ``point`` size (SymbolSpec.point — XAUUSDm: 0.001,
+3-decimal quotes; the median 240-point bar spread is $0.24)
 before any comparison: comparing points against a price-distance
 stop without normalization is the classic 100x unit error this
 gate exists to never make.
@@ -84,7 +85,8 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
     (preferred — the live tick contract).  spread_points + point:
     the points-denominated alternative (bar convention), used only
     when no price spread is supplied; ``point`` is the
-    instrument's point size (e.g. 0.01 for XAUUSDm).
+    instrument's point size (0.001 for XAUUSDm — supplied by the
+    caller from the broker spec live, gold_spec() as fallback).
 
     Never raises: any input defect is a refusal with the defect
     named in ``detail`` (fail closed).

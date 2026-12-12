@@ -60,8 +60,15 @@ class SymbolSpec:
     volume_min: float = 0.01
     volume_max: float = 100.0
     volume_step: float = 0.01
-    digits: int = 2
-    point: float = 0.01
+    # XAUUSDm is quoted to 3 decimals (Dec-11 MT5 export: closes
+    # like 3721.496, tick ask-bid median $0.20, bar spread column
+    # median 240 points = $0.24): point = 0.001, digits = 3.  The
+    # live path overrides both from the broker's symbol_info
+    # (MT5Executor.symbol_spec) — these defaults are only the
+    # no-broker fallback, and a 0.01 point there charges the
+    # friction gate's points path 10x the real spread.
+    digits: int = 3
+    point: float = 0.001
 
     def risk_per_lot(self, stop_distance: float) -> float:
         """Money lost by 1.0 lot if price travels ``stop_distance``."""
@@ -77,11 +84,16 @@ class SymbolSpec:
 
 
 def gold_spec() -> SymbolSpec:
-    """XAUUSD as most MT5 brokers quote it: 1 lot = 100 oz, so a
-    $0.01 tick is worth $1.00 per lot."""
+    """XAUUSDm fallback spec (no broker attached): 1 lot = 100 oz,
+    quoted to 3 decimals — point 0.001, so the median 240-point
+    bar spread is $0.24, not $2.40.  The tick pair ($0.01 tick
+    worth $1.00 per lot) is a ratio — $100 per $1 move per lot,
+    the same money math as the broker's 0.001/$0.10 pair — and
+    sizing reads only that ratio, never ``point``.  Live, the
+    broker's symbol_info replaces every field here."""
     return SymbolSpec(name="XAUUSD", tick_value=1.0, tick_size=0.01,
                       volume_min=0.01, volume_max=50.0, volume_step=0.01,
-                      digits=2, point=0.01)
+                      digits=3, point=0.001)
 
 
 # ----------------------------------------------------------------- sizing

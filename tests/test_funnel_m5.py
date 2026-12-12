@@ -142,19 +142,20 @@ def test_friction_invalid_stop_fails_closed_no_crash():
 
 
 def test_friction_points_normalized_through_point_size():
-    # XAUUSDm spec: point = 0.01.  30 points = 0.30 price — the
-    # units trap: compared raw, 30/10 = 3.0 would refuse a healthy
-    # entry; normalized, 0.30/10 = 0.03 passes.  And a genuinely
-    # wide quote (300 points = 3.00 on a 10 stop) still refuses.
+    # XAUUSDm spec: point = 0.001 (3-decimal quotes).  The Dec-11
+    # median 240 points = 0.24 price — the units trap: compared
+    # raw, 240/10 = 24 would refuse a healthy entry; normalized,
+    # 0.24/10 = 0.024 passes.  And a genuinely wide quote (3000
+    # points = 3.00 on a 10 stop) still refuses.
     ok = assess_entry_friction(entry=2000.0, stop=1990.0,
-                               spread_points=30, point=0.01)
-    assert not ok.refused and ok.spread_price == pytest.approx(0.30)
+                               spread_points=240, point=0.001)
+    assert not ok.refused and ok.spread_price == pytest.approx(0.24)
     wide = assess_entry_friction(entry=2000.0, stop=1990.0,
-                                 spread_points=300, point=0.01)
+                                 spread_points=3000, point=0.001)
     assert wide.refused and wide.ratio == pytest.approx(0.30)
     # Points without a point size cannot be normalized: fail closed.
     blind = assess_entry_friction(entry=2000.0, stop=1990.0,
-                                  spread_points=30)
+                                  spread_points=240)
     assert blind.refused
 
 
