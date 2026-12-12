@@ -236,22 +236,34 @@ def _ref_block(state: dict) -> dict:
 
 def _defended_swing(prep: PreparedReversion, j: int,
                     direction: int,
-                    extreme_close: float):
+                    extreme_close: float,
+                    ref_edge: float):
     """The continuation's defended swing as of bar
     ``j``: the most recent CONFIRMED swing on the
     counter side known at ``j`` (n=3, the situation's
-    geometry) whose price sits on the value side of
-    the extreme close — for an up-extension, the last
-    confirmed swing low below the extreme close (the
-    low the up-move's structure defends; a formation
-    close through it is the structure break).  None
-    when no such swing is confirmed yet — the failed-
+    geometry) whose price sits between the anchored
+    value edge and the extreme close — for an
+    up-extension, the last confirmed swing low above
+    the anchored VAH and below the extreme close (the
+    last structure shelf outside value; a formation
+    close through it, still outside value, is the
+    structure break).  A swing INSIDE value is never
+    the defended swing: a close through it is also a
+    close back inside value, which closes the episode
+    before any break can be adjudicated — measured on
+    the 2025-12 -> 2026-12 export, the inside-value
+    reading put the defended swing inside the edge in
+    71 of 72 episodes and the break never fired in a
+    year (fade-geometry lane record).  None when no
+    outside-value swing is confirmed yet — the failed-
     continuation hypothesis then has no break level
     for this episode, stated, never invented."""
     known = prep.f.swings_known(j, highs=direction < 0)
     best = None
     for pos, price in known:
         if (extreme_close - price) * direction <= 0:
+            continue
+        if (price - ref_edge) * direction <= 0:
             continue
         if best is None or pos > best[0]:
             best = (pos, price)
@@ -307,7 +319,9 @@ def reversion_episode_at(prep: PreparedReversion,
                     d = -1
             if d:
                 defended, defended_pos = _defended_swing(
-                    prep, i, d, c)
+                    prep, i, d, c,
+                    float(anchor["vah"] if d > 0
+                          else anchor["val"]))
                 ep = {
                     "phase": PHASE_EXTENDED,
                     "direction": d,
@@ -402,7 +416,8 @@ def reversion_episode_at(prep: PreparedReversion,
                     # its defended swing, and the stall's
                     # migration baseline) move with it.
                     defended, defended_pos = \
-                        _defended_swing(prep, i, d, c)
+                        _defended_swing(prep, i, d, c,
+                                        ref_edge)
                     ep = {**ep,
                           "extreme_close": c,
                           "extreme_price": float(
