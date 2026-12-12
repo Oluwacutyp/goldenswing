@@ -281,6 +281,14 @@ def effective_owner_gate(owner_chat_id: str | int | None = None,
     return chat, None, "unset"
 
 
+def _alert_recipient_ids() -> set[str]:
+    """Extra alert/signal recipient ids (same source as the
+    sender: GS_TELEGRAM_ALERT_CHAT_IDS, default 8858363750)."""
+    import os
+    raw = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS", "8858363750")
+    return {c.strip() for c in str(raw).split(",") if c.strip()}
+
+
 def _is_owner(update: dict, owner_chat_id: str | int | None,
               owner_user_id: str | int | None = None) -> bool:
     """Owner check for a message update.
@@ -375,6 +383,20 @@ class CommandRouter:
             return None, None
         if not _is_owner(update, self.owner_chat_id,
                          self.owner_user_id):
+            # Alert recipient /start (owner order 2026-12-12):
+            # extra alert/signal recipients get a welcome so they
+            # know delivery is armed; every other command stays
+            # silent and owner-gated.
+            _cmd = text.split()[0].split("@")[0].lower()
+            _sender = str((msg.get("from") or {}).get("id"))
+            if _cmd == "/start" and _sender in _alert_recipient_ids():
+                chat_id = str((msg.get("chat") or {}).get("id"))
+                return CommandResult(text=(
+                    "👋 You're connected to GoldenSwing alerts.\n"
+                    "You'll receive trade alerts and signals here "
+                    "as they fire.\n"
+                    "This is a receive-only feed — commands are "
+                    "owner-only.")), chat_id
             # Gated out: never confirm we exist to the sender — but
             # leave one journal line (via on_denied) so a mis-set
             # owner chat/user id can never again read as silence.

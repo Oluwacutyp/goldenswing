@@ -7,7 +7,7 @@ Configuration (environment):
 - ``GS_TELEGRAM_ALERT_CHAT_IDS`` — extra alert/signal recipients,
   comma-separated; they receive alerts and signals only, never
   command authority (owner gate unchanged).  Default includes
-  1271362249 (owner order 2026-12-12).
+  8858363750 (owner order 2026-12-12).
 - ``GS_ALERT_OUTBOX``       — outbox dir for offline mode (optional)
 
 With both credentials present the sender is LIVE; otherwise every send
@@ -116,7 +116,7 @@ class TelegramSender:
         # stays owner-gated (alerts/commands.py untouched), and
         # their copies carry no Execute/Paper/Skip keyboard.
         _extra = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS",
-                                "1271362249")
+                                "8858363750")
         self.extra_chat_ids = [
             c.strip() for c in str(_extra).split(",")
             if c.strip() and c.strip() != str(self.chat_id)]
