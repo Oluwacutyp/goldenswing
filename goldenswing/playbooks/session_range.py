@@ -87,10 +87,15 @@ order).
 """
 from __future__ import annotations
 
-from ..backtest.harness import simulate_signal_v2
+from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live import session_range as _sr
+from ..live.shared_mechanisms import (
+    assess_r_floor,
+    declare_ladder,
+    resolve_reentry_anchor,
+)
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
 
@@ -98,6 +103,25 @@ FAMILY = "session_range"
 
 FORMATION_TF = "H1"
 TRIGGER_TF = "M15"
+
+#: Minimum remaining-R on the first structural target, on the
+#: entry reference — the conservative fallback borrowed from
+#: qm_m5's MIN_TARGET_R (``qm_m5.py:90``), explicitly NOT
+#: Paul's / Nina's number: no record settles a session-family
+#: R floor.  A setup whose TP1 cannot pay this is skipped, not
+#: re-targeted (the qm_m5 doctrine, ``qm_m5.py`` docstring).
+SESSION_MIN_TARGET_R = 1.0
+
+SESSION_MIN_R_NOTE = (
+    "1.0R is the conservative fallback borrowed from qm_m5's "
+    "MIN_TARGET_R (qm_m5.py:90) — explicitly NOT Paul's/Nina's "
+    "number: no record settles a session-family R floor.")
+
+#: Research-path horizon, in M15 trigger bars: the live
+#: validity window (16 H1 bars — the trend profile's two
+#: progress windows, ``management_profiles.py``) expressed in
+#: trigger bars, so batch and live time out together.
+SESSION_HORIZON_M15_BARS = 64
 
 
 def _ts(frame, k):
@@ -134,6 +158,17 @@ class _SessionRangeBase(Playbook):
     hunting_ground = HuntingGround(excluded=set(), bonuses={})
     live = True  # LIVE on demo (owner order 2026-11-25).
     live_threshold = 60.0
+
+    #: Slice S6: the research-path exit arm.  "control" is
+    #: ``simulate_signal_v2`` as today (partial+trail, on the
+    #: aligned exits); "ladder" is the S1 Nina ladder
+    #: (``ExitConfig(nina_ladder=True)`` — the 1.50R floor on
+    #: the actual fill + TP1/TP2 at the family's own targets
+    #: + the runner on v2's trail).  The default follows the
+    #: pre-registered A/B in tests/test_gs_session.py; the
+    #: entry set is identical in both arms — the ladder may
+    #: only refuse/drop, never invent.
+    default_exit_mode = "control"
 
     def __init__(self) -> None:
         self._processed = -1  # last TRIGGER bar scanned
@@ -404,19 +439,49 @@ class _SessionRangeBase(Playbook):
         self._processed = t
         return out
 
-    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+    def candidates(self, ctx: EngineContext,
+                   exit_mode: str | None = None,
+                   cost: float | None = None) -> list[Candidate]:
         """The research path: ctx.df is the TRIGGER frame
         and the formation frame must be threaded via
         set_formation (the family is a two-clock
         detector; unthreaded, it honestly produces
-        nothing)."""
+        nothing).
+
+        ``exit_mode`` selects the exit arm — "control"
+        (default) is ``simulate_signal_v2`` as today, the
+        partial+trail exit; "ladder" is the S1 Nina ladder
+        (``ExitConfig(nina_ladder=True)``).  Both arms run
+        on the ALIGNED exits (slice S6, audit shared gap 5):
+        the playbook's own stop (``stop_buffer_atr=0.0`` —
+        the stop already carries its 0.25 ATR buffer, the
+        harness must not add a second one) over
+        ``SESSION_HORIZON_M15_BARS`` (64 M15 bars — the live
+        validity window, 16 H1 bars, in trigger bars).
+        ``cost`` overrides the harness's round-trip cost for
+        measurement on a known spread (the fresh-export A/B
+        passes $0.24); None keeps the harness default.  The
+        entry set is identical in both arms — only the exit
+        differs (the ladder may refuse sub-floor setups and
+        drop unresolved ones; it never invents a trade)."""
+        mode = exit_mode or self.default_exit_mode
+        if mode not in ("control", "ladder"):
+            raise ValueError(
+                f"{self.name}: exit_mode must be 'control' or "
+                f"'ladder', got {mode!r}")
         df = ctx.df
         if df is None or len(df) < 30 \
                 or self._formation_frame is None:
             return []
+        exits = ExitConfig(
+            horizon=SESSION_HORIZON_M15_BARS,
+            stop_buffer_atr=0.0,
+            nina_ladder=(mode == "ladder"))
+        if cost is not None:
+            exits.cost = float(cost)
         out: list[Candidate] = []
         for m, sig in self._scan(df, 0, len(df) - 1):
-            oc = simulate_signal_v2(df, sig)
+            oc = simulate_signal_v2(df, sig, exits=exits)
             if oc is None:
                 continue
             side = "long" if sig.direction > 0 else "short"
@@ -425,7 +490,8 @@ class _SessionRangeBase(Playbook):
                 base_score=float(sig.score),
                 thesis=(f"{self.name} {side} @ "
                         f"{sig.entry_ref:.1f} (bar {m}): "
-                        f"{'; '.join(sig.factors)}"),
+                        f"{'; '.join(sig.factors)}; "
+                        f"exit arm: {mode}"),
                 context=dict(sig.live_context or {})))
         return out
 
@@ -437,8 +503,31 @@ class _SessionRangeBase(Playbook):
 
     # -- shared signal construction ---------------------------
 
+    @staticmethod
+    def _tp1_gate(*, entry: float, stop: float,
+                  direction: int, targets) -> dict:
+        """Slice S6 (audit §1(a)/§2(a)/§3(a)/§4(a)): the
+        minimum-R qualification on the FIRST structural
+        target, on the entry reference, against the
+        playbook's own stop.  The gate passes ONLY when the
+        first target clears ``SESSION_MIN_TARGET_R`` — a
+        further target clearing it does NOT save the setup
+        (``assess_r_floor``'s "plan_further" is refused
+        here): a compressed pattern that cannot pay to its
+        own first target is skipped, not re-targeted (the
+        qm_m5 doctrine).  The assessment rides the signal
+        context as ``r_floor`` (the harness re-measures it
+        on the actual fill at order time)."""
+        res = assess_r_floor(
+            entry_fill=entry, stop=stop, direction=direction,
+            targets=targets, spread=0.0,
+            floor=SESSION_MIN_TARGET_R)
+        return {**res, "floor": SESSION_MIN_TARGET_R,
+                "note": SESSION_MIN_R_NOTE}
+
     def _context(self, *, hypothesis, day, terms,
-                 extra) -> dict:
+                 extra, entry=None, stop=None, direction=None,
+                 targets=None, gate=None) -> dict:
         formation_tf = self._formation_tf
         trigger_tf = self._trigger_tf
         ctx = {
@@ -476,6 +565,32 @@ class _SessionRangeBase(Playbook):
             "invalidation_terms": list(terms),
         }
         ctx.update(extra)
+        # Slice S6: the S1 wiring rides the signal — the
+        # R-floor assessment on the entry reference, the
+        # declared TP ladder (TP1/TP2 at the playbook's own
+        # structural targets + an open runner, 50/25/25),
+        # and the re-entry anchor stamped explicitly (the
+        # session range — the IB the family already carries —
+        # so the offer is visible and wins the resolver's
+        # precedence 1).  All three need the geometry, so
+        # they are stamped here, never re-derived downstream.
+        if entry is not None and stop is not None \
+                and direction is not None \
+                and targets is not None:
+            # The gate assessment is computed once by the
+            # caller (it is the refusal decision) and rides
+            # here — never recomputed downstream.
+            if gate is not None:
+                ctx["r_floor"] = gate
+            ctx["ladder"] = declare_ladder(
+                entry=float(entry), stop=float(stop),
+                direction=int(direction),
+                targets=targets).journal()
+            anchor = resolve_reentry_anchor(
+                playbook=self.name, signal=None,
+                ctx={"live_context": ctx})
+            if anchor is not None:
+                ctx["reentry_anchor"] = anchor
         return ctx
 
     def _signal(self, *, index, timestamp, direction, score,
@@ -577,6 +692,15 @@ class SessionOpeningBreakoutPlaybook(_SessionRangeBase):
             targets.append(zone)
         if not targets:
             return None
+        # Slice S6 (audit §1(a)): the measured extension
+        # must pay >= 1.0R from the entry — a breakout whose
+        # entry already ran most of the IB height still
+        # fires with the projection a few ticks away, while
+        # the stop sits a full 0.25 ATR inside the range.
+        gate = self._tp1_gate(entry=entry, stop=stop,
+                              direction=d, targets=targets)
+        if gate["decision"] != "trade":
+            return None
         score = 64.0 + (4.0 if prep_t.body_dominated(
             m, d) else 0.0)
         terms = [
@@ -599,7 +723,9 @@ class SessionOpeningBreakoutPlaybook(_SessionRangeBase):
                     "displacement": seq["displacement"],
                     "progressed": seq["progressed"],
                     "extreme_price": seq["extreme_price"]},
-                "entry_session": self._entry_session(df, m)})
+                "entry_session": self._entry_session(df, m)},
+            entry=entry, stop=stop, direction=d,
+            targets=targets, gate=gate)
         return self._signal(
             index=m, timestamp=df.index[m], direction=d,
             score=score,
@@ -674,6 +800,17 @@ class SessionOpeningFailurePlaybook(_SessionRangeBase):
             return None
         extreme = float(seq["extreme_price"])
         stop = extreme + d * _sr.STOP_BUFFER_ATR * atr_f
+        # Slice S6 (audit §2(a)): the IB-mid target
+        # routinely cannot pay 1R on a narrow IB, and the
+        # opposite edge is the second target, not the
+        # first — a failed auction whose first target
+        # already sits inside the stop is not a trade.  A
+        # further target clearing the floor does NOT save
+        # it.
+        gate = self._tp1_gate(entry=entry, stop=stop,
+                              direction=fade_d, targets=targets)
+        if gate["decision"] != "trade":
+            return None
         score = 63.0 + (4.0 if prep_t.body_dominated(
             m, fade_d) else 0.0)
         terms = [
@@ -696,7 +833,9 @@ class SessionOpeningFailurePlaybook(_SessionRangeBase):
                 "rotation": {
                     "first_target": "ib_mid",
                     "second_target": "opposite_edge"},
-                "entry_session": self._entry_session(df, m)})
+                "entry_session": self._entry_session(df, m)},
+            entry=entry, stop=stop, direction=fade_d,
+            targets=targets, gate=gate)
         return self._signal(
             index=m, timestamp=df.index[m], direction=fade_d,
             score=score,
@@ -775,6 +914,18 @@ class SessionDriveReversalPlaybook(_SessionRangeBase):
             return None
         extreme = float(seq["extreme_price"])
         stop = extreme + d * _sr.STOP_BUFFER_ATR * atr_f
+        # Slice S6 (audit §3(a)): the fade's first target
+        # is the IB mid — it must pay >= 1.0R from the
+        # entry.  TP2 keeps the prior value edge (audit
+        # §3(b) KEEP verdict: measured on the fresh export
+        # it pays 2.27R when reached, 3/6, EV 1.137 vs the
+        # 2R rung's 1/6, EV 0.333 — a tick-volume profile
+        # edge, named as such, never dressed as traded
+        # volume).
+        gate = self._tp1_gate(entry=entry, stop=stop,
+                              direction=fade_d, targets=targets)
+        if gate["decision"] != "trade":
+            return None
         score = 63.0 + (4.0 if prep_t.body_dominated(
             m, fade_d) else 0.0)
         terms = [
@@ -796,7 +947,9 @@ class SessionDriveReversalPlaybook(_SessionRangeBase):
                     "sweep_ts": seq["sweep_ts"],
                     "extreme_price": extreme,
                     "overnight_edge": seq["edge"]},
-                "entry_session": self._entry_session(df, m)})
+                "entry_session": self._entry_session(df, m)},
+            entry=entry, stop=stop, direction=fade_d,
+            targets=targets, gate=gate)
         return self._signal(
             index=m, timestamp=df.index[m], direction=fade_d,
             score=score,
@@ -850,11 +1003,30 @@ class SessionAsiaSweepPlaybook(_SessionRangeBase):
         if seq is None or seq["phase"] != _sr.PHASE_SWEPT:
             return None
         sweep_bar = seq["sweep_bar"]
-        if m != self._first_trigger_after(df, sweep_bar):
+        # Slice S6 (audit §4(a)): the second-close
+        # rejection rule — one close is not a rejection.
+        # The bar AFTER the sweep bar must close back
+        # INSIDE the swept edge (in the raid's direction:
+        # a close beyond the edge is acceptance territory
+        # — the day machine's death watch only fires on a
+        # close beyond the sweep EXTREME, so a confirming
+        # close beyond the edge but inside the extreme
+        # leaves the sweep SWEPT; this rule refuses
+        # exactly those).  No confirming close printed yet
+        # (m still at/before the sweep bar) means no
+        # signal — the rule waits, it never guesses.
+        confirm_bar = sweep_bar + 1
+        if f_idx <= sweep_bar:
+            return None
+        d0 = int(seq["direction"])       # the raid's side
+        edge = float(seq["edge"])
+        if (float(prep_f.c[confirm_bar]) - edge) * d0 > 0:
+            return None
+        if m != self._first_trigger_after(df, confirm_bar):
             return None
         if not self._entry_allowed(df, m):
             return None
-        d = int(seq["direction"])       # the raid's side
+        d = d0
         fade_d = -d
         asia = day["asia"]
         entry = float(df["close"].iloc[m])
@@ -870,6 +1042,14 @@ class SessionAsiaSweepPlaybook(_SessionRangeBase):
             return None
         extreme = float(seq["extreme_price"])
         stop = extreme + d * _sr.STOP_BUFFER_ATR * atr_f
+        # Slice S6 (audit §4(a)): the Asia-mid target must
+        # pay >= 1.0R from the entry — the thinnest
+        # evidence in the family earns its 62.0 only past
+        # this gate and the second-close rule above.
+        gate = self._tp1_gate(entry=entry, stop=stop,
+                              direction=fade_d, targets=targets)
+        if gate["decision"] != "trade":
+            return None
         score = 62.0 + (4.0 if prep_t.body_dominated(
             m, fade_d) else 0.0)
         terms = [
@@ -888,11 +1068,14 @@ class SessionAsiaSweepPlaybook(_SessionRangeBase):
                 "sweep": {
                     "sweep_ts": seq["sweep_ts"],
                     "extreme_price": extreme,
-                    "edge": seq["edge"]},
+                    "edge": seq["edge"],
+                    "confirm_bar": confirm_bar},
                 "rotation": {
                     "first_target": "asia_mid",
                     "second_target": "opposite_edge"},
-                "entry_session": self._entry_session(df, m)})
+                "entry_session": self._entry_session(df, m)},
+            entry=entry, stop=stop, direction=fade_d,
+            targets=targets, gate=gate)
         return self._signal(
             index=m, timestamp=df.index[m], direction=fade_d,
             score=score,

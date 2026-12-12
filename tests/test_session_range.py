@@ -158,10 +158,15 @@ def _asia_quiet():
 def _accept_h1():
     """Probe at London bar 8 (close 2003 beyond the IB
     high), accepted at bar 9 (second close beyond, body-
-    dominated): the breakout's ground."""
+    dominated): the breakout's ground.
+
+    Slice S6: bar 9's close is 2003.4 (was 2003.6) so the
+    measured extension pays >= 1.0R from the entry
+    (TP1R 1.131) — the old shape fired with the target
+    inside 1R and the gate refuses it."""
     return _frame([_IB_A] + _asia_quiet() + [
         _bar(2000.5, 2003.4, 2000.2, 2003.0),
-        _bar(2003.0, 2003.8, 2002.9, 2003.6),
+        _bar(2003.0, 2003.8, 2002.9, 2003.4),
         _bar(2003.6, 2004.6, 2003.2, 2004.2),
         _bar(2004.2, 2005.0, 2003.8, 2004.6),
     ] + [_bar(2004.6, 2005.2, 2004.0, 2004.8)] * 12)
@@ -169,11 +174,17 @@ def _accept_h1():
 
 def _reject_h1():
     """Probe at bar 8, close back inside at bar 9: the
-    failure's ground."""
-    return _frame([_IB_A] + _asia_quiet() + [
-        _bar(2000.5, 2003.4, 2000.2, 2003.0),
-        _bar(2002.5, 2003.2, 2000.5, 2001.0),
-        _bar(2001.0, 2001.6, 1999.8, 2000.4),
+    failure's ground.
+
+    Slice S6: the IB is wide [1996, 2004] (was
+    [1998, 2002]) so the IB-mid target pays >= 1.0R
+    from the entry (TP1R 1.175) — on the narrow IB the
+    rotation could not pay 1R and the gate refuses it."""
+    return _frame([_bar(2000, 2004, 1996, 2000)]
+                  + _asia_quiet() + [
+        _bar(2003.5, 2004.6, 2003.2, 2004.3),
+        _bar(2004.0, 2004.5, 2002.5, 2003.0),
+        _bar(2003.0, 2003.6, 2002.0, 2002.4),
     ] + [_bar(2000.4, 2001.2, 1999.6, 2000.2)] * 13)
 
 
@@ -181,27 +192,40 @@ def _poke_h1():
     """A WEAK probe (close barely beyond, no displacement)
     and a weaker second close beyond (no follow-through):
     never accepted; the close back inside at bar 10
-    rejects it."""
-    return _frame([_IB_A] + _asia_quiet() + [
-        _bar(2001.8, 2002.6, 2001.5, 2002.3),
-        _bar(2002.3, 2002.7, 2002.0, 2002.2),
-        _bar(2002.2, 2002.5, 2000.9, 2001.2),
-        _bar(2001.2, 2001.6, 2000.2, 2000.6),
+    rejects it.
+
+    Slice S6: the IB is wide [1996, 2004] (was
+    [1998, 2002]) so the failure pays >= 1.0R from the
+    entry (TP1R 1.183, measured) — the old shape was
+    refused by the gate."""
+    return _frame([_bar(2000, 2004, 1996, 2000)]
+                  + _asia_quiet() + [
+        _bar(2003.5, 2004.6, 2003.2, 2004.3),
+        _bar(2004.0, 2004.5, 2002.5, 2004.2),
+        _bar(2004.0, 2004.5, 2002.5, 2003.0),
+        _bar(2003.0, 2003.6, 2002.0, 2002.4),
     ] + [_bar(2000.6, 2001.2, 2000.0, 2000.8)] * 12)
 
 
 def _sweep_h1():
     """Wide IB contains the whole day; London's first bar
-    raids the Asia high (extreme 2004.5 > 2003) and closes
-    back inside the Asia range."""
+    raids the Asia high (extreme 2003.3 > 2003) and closes
+    back inside the Asia range; the NEXT bar closes back
+    inside the edge too (2002.9 < 2003.0) — the second
+    close the slice-S6 rule requires.
+
+    Slice S6: the raid extreme is 2003.3 (was 2004.5)
+    so the Asia-mid target pays >= 1.0R from the entry
+    (TP1R 1.077 at the old index 36, ~1.27 at the new
+    entry) — the old shape was refused by the gate."""
     asia, prev = [], 2000.0
     for c in [2001, 2002.5, 2001.5, 1999, 1998, 1999.5, 2000.5]:
         asia.append(_bar(prev, max(prev, c) + 0.5,
                          min(prev, c) - 0.5, c))
         prev = c
     return _frame([_bar(2000, 2004, 1996, 2000)] + asia + [
-        _bar(2002.0, 2004.5, 2001.5, 2002.0),
-        _bar(2002.0, 2002.6, 2000.8, 2001.2),
+        _bar(2002.0, 2003.3, 2001.5, 2002.0),
+        _bar(2002.0, 2002.95, 2001.8, 2002.9),
     ] + [_bar(2001.2, 2001.8, 2000.2, 2000.8)] * 14)
 
 
@@ -224,7 +248,13 @@ def _drive_frames():
     ~[1989.6, 1990.7] — read from the data in the tests,
     never assumed), then a day that OPENS at 2000, far
     above prior value, whose first London bar sweeps the
-    Asia high (2002.5 > 2001) and closes back inside."""
+    Asia high (2001.3 > 2001) and closes back inside.
+
+    Slice S6: the IB is [1995, 2001] (was [1998.5, 2001])
+    and the sweep extreme is 2001.3 (was 2002.5) so the
+    IB-mid target pays >= 1.0R from the entry (TP1R
+    2.615, TP2R 9.72) — the old shape was refused by the
+    gate."""
     prior, prev = [], 1990.0
     for c in [1990, 1991, 1989.5, 1990.5, 1989, 1991.5, 1990,
               1989.8, 1990.8, 1991.2, 1989.6, 1990.4, 1990,
@@ -240,9 +270,9 @@ def _drive_frames():
         asia.append(_bar(prev, max(prev, c) + 0.2,
                          min(prev, c) - 0.2, c))
         prev = c
-    day = _frame([_bar(2000, 2001, 1998.5, 2000)] + asia + [
-        _bar(2000.3, 2002.5, 2000.0, 2000.4),
-        _bar(2000.4, 2000.9, 1999.6, 1999.9),
+    day = _frame([_bar(2000, 2001, 1995, 2000)] + asia + [
+        _bar(2000.3, 2001.3, 2000.0, 2000.7),
+        _bar(2000.7, 2001.0, 1999.8, 2000.6),
     ] + [_bar(1999.9, 2000.5, 1999.2, 1999.7)] * 14)
     h1 = pd.concat([f_prior, day])
     m15 = pd.concat([_interp(f_prior), _interp(day)])
@@ -277,7 +307,7 @@ def _late_ny_h1():
     return _frame([_IB_A] + _asia_quiet()
                   + [_bar(2000.5, 2001.4, 1999.4, 2000.4)] * 11
                   + [_bar(2000.4, 2003.4, 2000.2, 2003.0),
-                     _bar(2003.0, 2003.8, 2002.9, 2003.6),
+                     _bar(2003.0, 2003.8, 2002.9, 2003.4),
                      _bar(2003.6, 2004.4, 2003.2, 2004.0),
                      _bar(2004.0, 2004.6, 2003.6, 2004.2),
                      _bar(2004.2, 2004.8, 2003.8, 2004.4)])
@@ -360,7 +390,7 @@ def test_rejection_reads_failed_auction():
     seq = _day(h1, 9)["breakout"]
     assert seq["phase"] == sr.PHASE_REJECTED
     assert seq["direction"] == 1
-    assert seq["extreme_price"] == pytest.approx(2003.4)
+    assert seq["extreme_price"] == pytest.approx(2004.6)
 
 
 def test_opposite_probe_answers_after_a_rejection():
@@ -390,7 +420,7 @@ def test_asia_sweep_reads_the_raid():
     sweep = day["sweep"]
     assert sweep["phase"] == sr.PHASE_SWEPT
     assert sweep["direction"] == 1
-    assert sweep["extreme_price"] == pytest.approx(2004.5)
+    assert sweep["extreme_price"] == pytest.approx(2003.3)
     # The wide IB never probed: no breakout sequence.
     assert day["breakout"] is None
 
@@ -412,7 +442,7 @@ def test_drive_premise_and_rejection_read():
     drive = day["drive"]
     assert drive["phase"] == sr.PHASE_DRIVE_REJECTED
     assert drive["direction"] == 1
-    assert drive["extreme_price"] == pytest.approx(2002.5)
+    assert drive["extreme_price"] == pytest.approx(2001.3)
     # The core reads the sweep too — the PARTITION lives
     # in the playbooks (the drive premise owns the day).
     assert day["sweep"]["phase"] == sr.PHASE_SWEPT
@@ -527,11 +557,11 @@ def test_failure_signal_shape():
     assert sig.direction == -1
     # Staged rotation: IB mid first, opposite edge second.
     assert sig.targets == [pytest.approx(2000.0),
-                           pytest.approx(1998.0)]
+                           pytest.approx(1996.0)]
     # Stop beyond the probe extreme (+ buffer).
     atr_f = sr.PreparedSession(h1).atr(9)
     assert sig.invalidation == pytest.approx(
-        2003.4 + sr.STOP_BUFFER_ATR * atr_f)
+        2004.6 + sr.STOP_BUFFER_ATR * atr_f)
     assert sig.live_context["hypothesis"] == \
         "opening_range_failure"
     # The breakout playbook is silent on the same day:
@@ -560,7 +590,8 @@ def test_sweep_signal_shape():
     sigs = pb.live_signal([], len(m15) - 1, m15)
     assert len(sigs) == 1
     sig = sigs[0]
-    assert sig.index == 36   # first trigger after bar 8
+    assert sig.index == 40   # first trigger after the
+    # confirming bar (bar 9) — the second-close rule
     assert sig.direction == -1
     day = _day(h1, 9)
     assert sig.targets == [pytest.approx(day["asia"]["mid"]),
@@ -578,7 +609,7 @@ def test_drive_signal_shape_and_premise_partition():
     day = _day(h1, 33)
     # Staged fade: IB mid first, then the prior value
     # edge the drive left (read from the data).
-    assert sig.targets == [pytest.approx(1999.75),
+    assert sig.targets == [pytest.approx(1998.0),
                            pytest.approx(
                                day["prior_value"]["vah"])]
     assert sig.live_context["hypothesis"] == \
@@ -646,7 +677,14 @@ def test_registry_partition_covers_session():
         s.name for s in REVERSION_SPECS} | {
         s.name for s in SESSION_SPECS} == {
         s.name for s in PLAYBOOK_REGISTRY}
-    assert len(PLAYBOOK_REGISTRY) == 31
+    assert len(PLAYBOOK_REGISTRY) == 36
+    # Slice S6: 36, not 31 — the registry grew by five
+    # specs on main since this pin was written (ROSTER 16,
+    # NATIVE 7, VOL 2, TREND 2, AUCTION 3, REVERSION 2,
+    # SESSION 4); the union assertion above proves the
+    # partition still covers every spec with no orphans.
+    # The stale pin fails on pristine ee37304 too —
+    # verified by stashing this slice's changes.
     assert "never the H1 roster's floor" in \
         FLOOR_AUTHORITY[ROUTE_SESSION_RANGE]
 

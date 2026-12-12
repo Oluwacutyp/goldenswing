@@ -14770,7 +14770,17 @@ class MT5Runner:
                          "entry_ref": float(pos.entry_price),
                          "invalidation": float(
                              ctx.get("invalidation")
-                             or pos.entry_price)},
+                             or pos.entry_price),
+                         # Slice S6: the position context
+                         # carries the signal's live_context
+                         # (parked at placement, carried at
+                         # fill) so the fallback can resolve
+                         # the session-range anchor — without
+                         # it the resolver falls through to
+                         # the invalidation zone, a band the
+                         # hunt wick has by definition already
+                         # left.
+                         "live_context": ctx.get("live_context")},
                     direction=int(pos.direction))
         if not anchor:
             return
@@ -18304,8 +18314,23 @@ class MT5Runner:
                     playbook=pb_name, signal=None,
                     ctx={"clock_tf": clock_tf,
                          "entry_ref": float(entry),
-                         "invalidation": float(stop)},
+                         "invalidation": float(stop),
+                         # Slice S6: the parked live_context
+                         # (sanitized at placement) so the
+                         # fill-path fallback can resolve the
+                         # session-range anchor instead of
+                         # falling through to the invalidation
+                         # zone.
+                         "live_context":
+                             parked.get("live_context")},
                     direction=int(direction))),
+            # Slice S6: the signal's live_context rides the
+            # position context (in-memory only — the position
+            # context is never serialized) so the re-entry
+            # hookup's fallback and the shared hold can
+            # resolve the session-range anchor without the
+            # signal.
+            "live_context": parked.get("live_context"),
             "geometry": parked.get("geometry"),
             "ladder_banked": [],
             "opposing_prox": (float(opp["proximal"])
@@ -22405,6 +22430,27 @@ class MT5Runner:
             if _anchor is not None:
                 _parked["reentry_anchor"] = _anchor
             self._signal_ctx[request.alert_id] = _parked
+        # Slice S6: the signal's live_context rides the
+        # parked decision context (sanitized — plain nested
+        # dicts only, the same sanitizer the tracked setup
+        # uses) so the fill carries it onto the position
+        # context and the re-entry fallbacks can resolve the
+        # session-range anchor without the signal.  A route
+        # that parked no context at all parks nothing here
+        # either — the fill fallback then resolves from the
+        # fill facts alone, as before.
+        if not is_layer:
+            _parked_lc = self._signal_ctx.get(request.alert_id)
+            if _parked_lc is not None:
+                try:
+                    _clean_lc, _ = _setup_lc.sanitize_context(
+                        getattr(sig, "live_context", None))
+                except Exception:  # noqa: BLE001 — an
+                    # unsanitizable context is no context,
+                    # never a refused order
+                    _clean_lc = None
+                if _clean_lc:
+                    _parked_lc["live_context"] = _clean_lc
         # The stepper measures R on the BUFFERED stop: pass the
         # invalidation-view request for tracking so the buffer is not
         # applied twice (broker SL is already stop0).
