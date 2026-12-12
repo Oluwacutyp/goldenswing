@@ -216,9 +216,36 @@ def _judas_frame():
         index=idx)
 
 
+def _m15_from_h1(h1):
+    """M15 interpolated from the H1 closes (4 bars per H1 bar).
+
+    The live stack always carries M15; an H1-only stack is a
+    partial stack the engine never trades from, and it changes
+    the gates: the funding/STATE-4 confirmation machine falls
+    back to the H1 frame (its entry clock is M15) and reads
+    wait_fvg on the H1 chain, deferring a judas signal whose
+    own sweep/displacement/retest already confirmed.  With a
+    real M15 in the stack the machine evaluates its own clock
+    and the signal proceeds (probe: executed 0 -> 1)."""
+    import numpy as np
+
+    idx = pd.date_range(h1.index[0], periods=len(h1) * 4,
+                        freq="15min", tz=getattr(h1.index, "tz", None))
+    close = np.interp(np.arange(len(idx)),
+                      np.arange(len(h1)) * 4 + 3,
+                      h1["close"].to_numpy(dtype=float))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    return pd.DataFrame(
+        {"open": open_,
+         "high": np.maximum(open_, close) + 0.5,
+         "low": np.minimum(open_, close) - 0.5,
+         "close": close, "volume": 250.0}, index=idx)
+
+
 def _run_path(runner, verdict=None, stats=None, frame=None):
     h1 = frame if frame is not None else _h1()
-    runner._stack = TimeframeStack.from_frames({"H1": h1})
+    runner._stack = TimeframeStack.from_frames(
+        {"H1": h1, "M15": _m15_from_h1(h1)})
     if not runner._last_tick:
         # The live desk ALWAYS has a current quote at the order
         # boundary (ticks drive every evaluation); the harness
@@ -327,10 +354,10 @@ def test_live_playbook_accepted_kill_switch_disables(tmp_path):
     live — its signal is evaluated and ACCEPTED (decision=
     "accepted"), not shadow-blocked.  The only opt-out is the
     per-playbook kill switch (disabled_playbooks): the same
-    playbook, disabled, is not evaluated at all.  (Whether the
-    accepted signal reaches an order is the confirmation
-    gate — the same pre-existing signal-path issue as judas
-    placing 0 orders — separate work, not this lane.)"""
+    playbook, disabled, is not evaluated at all.  (The judas
+    0-orders issue this once deferred to was the H1-only stack
+    forcing the STATE-4 machine onto its H1 fallback — fixed
+    in _run_path by carrying a real M15, like the live stack.)"""
     runner = _runner(tmp_path)
     turtle = [pb for pb in runner._get_playbooks()
               if pb.name == "turtle_soup"][0]

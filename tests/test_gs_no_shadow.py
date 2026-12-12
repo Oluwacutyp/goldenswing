@@ -66,6 +66,26 @@ def _signal_drive(tmp_path, name):
     (runner, stats, signal records)."""
     runner = _runner(tmp_path)
     frames = _point3_frames()
+    # Reader entry-source gate (owner case 2026-12-11): a setup
+    # born at an H4 zone with NO lower-TF confirmation now WAITS
+    # (first-touch neither declared nor validated for
+    # fvg_midline) — the point-3 M15 absorption tail (closes
+    # 4114/4113/4115, flat at the entry) is exactly that
+    # unconfirmed shape, so this control would test the wait,
+    # not shadow.  Give the M15 the confirmation the gate asks
+    # for: a displacement leg rising through the 4114 entry
+    # (closes 4116/4119/4122, acceptance beyond the level) —
+    # the reader then hunts on M15 and the order proceeds.
+    # Local copy only: the shared point-3 frames keep their
+    # absorption shape for the confluence tests.
+    m15 = frames["M15"].copy()
+    for i, close in enumerate((4116.0, 4119.0, 4122.0)):
+        pos = len(m15) - 3 + i
+        m15.iloc[pos, m15.columns.get_loc("open")] = close - 3.0
+        m15.iloc[pos, m15.columns.get_loc("high")] = close + 1.0
+        m15.iloc[pos, m15.columns.get_loc("low")] = close - 6.0
+        m15.iloc[pos, m15.columns.get_loc("close")] = close
+    frames["M15"] = m15
     zone = StructuralZone(
         tf="H4", side="support", level=4110.0, top=4122.0,
         bottom=4098.0, score=85.0, tier="MAJOR", status="active",
@@ -73,7 +93,13 @@ def _signal_drive(tmp_path, name):
         departure_atr=2.5, swing_ts="2026-10-18T00:00:00+00:00")
     runner._structural_zones = [zone]
     runner._stack = SimpleNamespace(frames=frames)
-    runner._last_tick = {"mid": 4114.0, "spread": 0.3}
+    # Tick clock pinned to the frames' own last bar (Wed
+    # 2026-10-21 13:00 UTC): without a tick time the order
+    # boundary falls back to the wall clock, and the
+    # Friday-close / market-closed gates refuse on a Friday
+    # evening or weekend — calendar, not shadow.
+    runner._last_tick = {"mid": 4114.0, "spread": 0.3,
+                         "time": "2026-10-21T13:00:00+00:00"}
     h1 = frames["H1"]
     sig = SimpleNamespace(
         direction=1, score=72.0, entry_ref=4114.0,
@@ -124,6 +150,14 @@ def test_place_live_order_still_places_for_live_playbook(tmp_path):
     runner = _iso_runner(tmp_path, feed=feed,
                          executor=FakeExecutor())
     runner._stack = TimeframeStack.from_frames(feed.warm_start_all())
+    # Pin the tick clock to a trading weekday (Wed 2026-10-21):
+    # with no tick the order boundary reads the WALL clock, and
+    # on a Friday evening / weekend the Friday-close and
+    # market-closed gates refuse — the control then fails for
+    # the calendar, not for shadow.  Those gates have their
+    # own tests (test_entry_gates.py).
+    runner._last_tick = {"mid": 2000.0, "spread": 0.3,
+                         "time": "2026-10-21T13:00:00+00:00"}
     sig = SimpleNamespace(direction=1, score=80.0, entry_ref=2000.0,
                           invalidation=1990.0, targets=[2030.0],
                           atr=10.0, index=100)

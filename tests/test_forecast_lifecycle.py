@@ -189,10 +189,18 @@ def test_forecast_cannot_touch_orders():
     # functions in the same sense as forecast_line itself;
     # nothing they compute reaches an order, sizing or risk
     # path.  Any OTHER new reader still fails this pin.
+    # Command-latency (b249ca8): start_journal_index_build reads
+    # _forecaster ONLY to warm status_dict() on its background
+    # thread (pay the one-time joblib/bundle load off the first
+    # /status) — a presentation warm in the same sense as
+    # forecast_line; nothing it computes reaches an order,
+    # sizing or risk path.  Any OTHER new reader still fails
+    # this pin.
     allowed = {"__init__", "run", "forecast_line", "forecast_train_now",
                "_maybe_forecast_alert", "_forecast_alert_d1",
                "_forecast_feed_for", "_forecast_trained_service",
-               "_forecast_loop_lines", "_forecast_manifest_block"}
+               "_forecast_loop_lines", "_forecast_manifest_block",
+               "start_journal_index_build"}
     runner = Path("goldenswing/execution/mt5_runner.py").read_text()
     lines = runner.splitlines()
     for i, line in enumerate(lines):

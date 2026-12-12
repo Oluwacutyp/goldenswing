@@ -153,7 +153,7 @@ def build_mtf_frame(frames: dict, *, as_of=None) -> pd.DataFrame:
     # wrong window for a 10-day swing range. Computed from the
     # H1 frame only, trailing-only; the as_of guard above
     # already refused any frame bar after the decision instant.
-    from .structure import build_structure_features
+    from .structure import STRUCTURE_FEATURES, build_structure_features
 
     X = pd.concat([X, build_structure_features(h1, as_of=as_of)],
                   axis=1)
@@ -161,7 +161,27 @@ def build_mtf_frame(frames: dict, *, as_of=None) -> pd.DataFrame:
     trend_cols = [c for c in X.columns if c.endswith("_trend")]
     if trend_cols:
         X["x_trend_agree"] = (X[trend_cols] > 0).mean(axis=1)
-    return X.dropna()
+    # The structure block's 480-bar window is warmup, not
+    # missing data.  Dropping on it shrank usable rows by ~412
+    # (800 H1 bars -> 321 rows, under the 500-row training
+    # gate) when 423dc32 landed — the F2 live-sized fixture's
+    # ~733-row window stopped training.  Rows drop on the
+    # per-TF warmup only; the structure warmup fills with its
+    # neutral read (mid-range 0.5 for positions — exactly what
+    # StructureScore/ChopScore return for a no-read row — and
+    # 0 for the ATR distances).  Filling, not leaving NaN:
+    # an early OOF fold whose train slice is entirely inside
+    # the warmup has an all-NaN column, and HistGB's binning
+    # crashes on it (sliding_window_view ValueError) — the
+    # first F2 retrain after the row restore proved it.
+    core_cols = [c for c in X.columns
+                 if c not in STRUCTURE_FEATURES]
+    X = X.dropna(subset=core_cols)
+    for col in STRUCTURE_FEATURES:
+        if col in X.columns:
+            X[col] = X[col].fillna(
+                0.5 if col.startswith("swing_range_pos") else 0.0)
+    return X
 
 
 def _purge_mask(n: int, cut: int, horizon: int) -> np.ndarray:
