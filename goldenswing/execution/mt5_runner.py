@@ -1933,6 +1933,44 @@ def _score_explanation(*, breakdown: dict | None,
 class MT5Runner:
     """Tick-driven live loop on MT5 feed + MT5 executor."""
 
+    def _swallow_note(self, key: str, what: str, exc: BaseException,
+                      *, alert: bool = False) -> None:
+        """Surface a swallowed failure honestly, throttled per site.
+
+        Except-pass audit (2026-12-12): a best-effort guard may keep
+        the engine alive, but it may not keep the failure secret —
+        silent swallowing is how bugs hid in this system.  Every
+        (b)-class site routes here: the first occurrence and every
+        100th after it land in the log AND the journal (with the
+        occurrence count, so a per-tick failure is one line per
+        hundred, never a flood and never invisible).  ``alert=True``
+        also pings the owner — for failures whose consequence is
+        outside the journal (supervisor markers, booked money).
+        Never raises: the journal/alert send is itself guarded, and
+        the log line lands first, so a dead journal cannot take the
+        evidence with it."""
+        counts = getattr(self, "_swallow_counts", None)
+        if counts is None:
+            counts = self._swallow_counts = {}
+        n = counts.get(key, 0) + 1
+        counts[key] = n
+        if n != 1 and n % 100 != 0:
+            return
+        detail = f"{type(exc).__name__}: {exc}"
+        _log.warning("mt5 swallow[%s] %s failed (%dx): %s",
+                     key, what, n, detail)
+        line = (f"mt5: {what} FAILED ({detail})"
+                + (f" — occurrence {n}, throttled" if n > 1 else ""))
+        try:
+            self.journal.log_note(line)
+        except Exception:  # noqa: BLE001, S110 — journal is the
+            pass  # failing organ here; the log line above stands
+        if alert:
+            try:
+                self._send_alert(f"⚠️ {line}")
+            except Exception:  # noqa: BLE001, S110 — alert is
+                pass  # best-effort; log + journal already carry it
+
     def __init__(self, config: MT5RunnerConfig | None = None, *,
                  feed: MT5Feed | None = None,
                  executor: MT5Executor | None = None,
@@ -2637,8 +2675,10 @@ class MT5Runner:
                         "mt5: persisted config dropped an invalid "
                         "monthly_target (not a positive number) — "
                         "the target line reads unset")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'config_drop_note',
+                    'persisted-config drop check (unknown disabled playbooks / invalid monthly_target may have been dropped unjournaled)', exc)
         # Common evidence is attached to the signal logger so every existing
         # MT5 playbook gets the same explainable, non-gating research snapshot.
         # It cannot alter a verdict or authorize an order.
@@ -3137,10 +3177,12 @@ class MT5Runner:
                     "mt5 opportunity: transition failed "
                     f"({type(_opp_exc).__name__}: {_opp_exc}) — "
                     "refusal still recorded")
-            except Exception:  # noqa: BLE001, S110 — the journal
+            except Exception as exc:  # noqa: BLE001 — the journal
                 # is the last resort; if it fails there is nothing
                 # left to log to
-                pass
+                self._swallow_note(
+                    'opp_transition_note',
+                    'opportunity-transition failure note (journal write itself failed)', exc)
             return None
 
     def _link_refused_opportunity(self, pb, sig):
@@ -3184,10 +3226,12 @@ class MT5Runner:
                 # here, at expiry — not at refusal, while it
                 # could still have been placed.
                 self._record_missed_from_opportunity(opp)
-        except Exception:  # noqa: BLE001, S110 — the sweep is
+        except Exception as exc:  # noqa: BLE001 — the sweep is
             # best-effort cleanup; a failing key is re-swept on
             # the next bar
-            pass
+            self._swallow_note(
+                'opp_sweep',
+                'refused-opportunity expiry sweep (misses may go unrecorded this bar)', exc)
 
     # ------------------------------------------------ missed opportunities
     def _record_missed(self, pb, sig, *, reason_code: str,
@@ -3287,9 +3331,11 @@ class MT5Runner:
                 f"entry {miss.entry_ref:.2f} expired without "
                 f"placement — order.wrong_sided_price: "
                 f"{miss.reason_detail}")
-        except Exception:  # noqa: BLE001, S110 — the miss record
+        except Exception as exc:  # noqa: BLE001 — the miss record
             # must never break the sweep
-            pass
+            self._swallow_note(
+                'opp_miss_record',
+                'missed-opportunity record (coverage ledger gap)', exc)
 
     def _resolve_missed_opportunities(self) -> None:
         """Resolve open misses against the live frames, on the
@@ -3331,9 +3377,11 @@ class MT5Runner:
                            and cf.realized_r is not None else "")
                         + f" — {miss.avoidability}: "
                         f"{miss.avoidability_reason}")
-        except Exception:  # noqa: BLE001, S110 — resolution
+        except Exception as exc:  # noqa: BLE001 — resolution
             # must never break the bar close
-            pass
+            self._swallow_note(
+                'opp_miss_resolve',
+                'missed-opportunity resolution (counterfactuals may stay open)', exc)
 
     def blocked_stats(self) -> dict:
         """Snapshot for /status: why no trades."""
@@ -3566,8 +3614,10 @@ class MT5Runner:
             payload.setdefault("run_id", self._run_id)
             try:
                 self.journal.append(payload)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'book_journal_append',
+                    'scenario-book journal append (book record lost)', exc)
 
     def _book_authority_for(self, setup) -> str:
         """A book scenario's authority stamp: every setup is
@@ -4670,8 +4720,10 @@ class MT5Runner:
             record["assessment_text"] = None
         try:
             self.journal.append(record)
-        except Exception:
-            pass  # audit is best-effort; a journal failure must
+        except Exception as exc:
+            self._swallow_note(
+                'eval_journal_append',
+                'evaluation journal append (audit record lost)', exc)
             # never break the signal path (log_signal's contract).
         # In-memory counters for /status (restart resets them; the
         # journal is the durable record).
@@ -5653,11 +5705,18 @@ class MT5Runner:
         except Exception as exc:  # noqa: BLE001 - quarantine + fresh
             try:
                 path.rename(path.with_suffix(".corrupt"))
-            except Exception:  # noqa: BLE001
-                pass
+                _quarantine = "quarantined, starting fresh"
+            except Exception as rename_exc:  # noqa: BLE001
+                # Never claim a quarantine that did not happen: the
+                # corrupt file is still at the live path and the
+                # next save will overwrite it.
+                _quarantine = (
+                    f"quarantine rename FAILED ({rename_exc}) — "
+                    "corrupt file still at the live path, "
+                    "starting fresh in memory")
             self.journal.log_note(
                 f"mt5: judgment audit state unreadable ({exc}) — "
-                f"quarantined, starting fresh")
+                f"{_quarantine}")
         self._judgment_audit_state = st
         return st
 
@@ -5902,8 +5961,10 @@ class MT5Runner:
             if bar not in bars:
                 bars.append(bar)
                 del bars[:-336]
-        except Exception:  # noqa: BLE001 - bookkeeping only
-            pass
+        except Exception as exc:  # noqa: BLE001 - bookkeeping only
+            self._swallow_note(
+                'audit_mark_evaluated',
+                'judgment-audit evaluated-bar mark (audit cadence may re-run/skip)', exc)
 
     def _audit_register_judgment(self, judgment, candidate, ts,  # type: ignore[no-untyped-def]
                                *, playbook) -> None:
@@ -5947,8 +6008,10 @@ class MT5Runner:
                 del st["pending"][:overflow]
                 st["tallies"]["dropped"] += overflow
             self._audit_save()
-        except Exception:  # noqa: BLE001 - registration is evidence
-            pass
+        except Exception as exc:  # noqa: BLE001 - registration is evidence
+            self._swallow_note(
+                'audit_register',
+                'judgment-audit registration (judgment never enters the audit book)', exc)
 
     def _audit_sync_thesis(self) -> None:
         try:
@@ -6005,8 +6068,10 @@ class MT5Runner:
                     "created_ts": status.get("created_ts"),
                     "price": float(mid)}
             self._audit_save()
-        except Exception:  # noqa: BLE001 - sync is evidence only
-            pass
+        except Exception as exc:  # noqa: BLE001 - sync is evidence only
+            self._swallow_note(
+                'audit_thesis_sync',
+                'judgment-audit thesis sync (thesis outcome unrecorded)', exc)
 
     # ── Forecast calibration (E2) ─────────────────────────────
     # Journaled forecasts are registered when written and resolved
@@ -6119,8 +6184,10 @@ class MT5Runner:
                 "resolved": []})
             del st["pending"][:-400]
             self._forecast_cal_save()
-        except Exception:  # noqa: BLE001 - bookkeeping only
-            pass
+        except Exception as exc:  # noqa: BLE001 - bookkeeping only
+            self._swallow_note(
+                'forecast_cal_register',
+                'forecast-calibration registration (forecast never resolved in the book)', exc)
 
     def _forecast_trained_service(self):  # type: ignore[no-untyped-def]
         """F2: the trained-estimator service, built lazily — its
@@ -6478,6 +6545,7 @@ class MT5Runner:
             if usable < MIN_USABLE_ROWS_TRAIN:
                 return
             self._f2_training = True
+            _f2_armed_here = True
             frames_copy = dict(frames)
             path = svc.path
 
@@ -6501,8 +6569,18 @@ class MT5Runner:
             threading.Thread(
                 target=_run, name="forecast-f2-train",
                 daemon=True).start()
-        except Exception:  # noqa: BLE001 — bookkeeping only
-            pass
+            _f2_thread_started = True
+        except Exception as exc:  # noqa: BLE001 — bookkeeping only
+            # A failure between setting _f2_training and the thread
+            # actually starting would wedge retraining off forever
+            # (the flag's only reset lives in the thread): clear it
+            # here when no thread owns it.
+            if locals().get("_f2_armed_here") and not locals().get(
+                    "_f2_thread_started"):
+                self._f2_training = False
+            self._swallow_note(
+                'forecast_f2_cycle',
+                'forecast F2 retrain cycle (retrain may be dead; flag reset)', exc)
 
     def _run_forecast_battery(self, trigger: str) -> None:
         """F3 acceptance battery over the journal (completion-04
@@ -6838,8 +6916,10 @@ class MT5Runner:
                     symbol=getattr(self.cfg, "symbol", None))
             if text:
                 self._send_alert(text)
-        except Exception:
-            pass  # an announcement failure must never break
+        except Exception as exc:
+            self._swallow_note(
+                'announce_assessment',
+                'assessment announcement (owner not notified; journal record stands)', exc)
             # the signal path (log_signal's contract).
 
     def _emit_trigger_event(self, stage: str, reason_code: str,
@@ -7260,8 +7340,10 @@ class MT5Runner:
                             f"{setup.expiry_ts}, last closed bar "
                             f"{last_bar}")
                         continue
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._swallow_note(
+                        'setup_expiry_upkeep',
+                        'setup expiry transition (setup stays armed past validity)', exc)
             inv = float(setup.invalidation)
             if (int(setup.direction) > 0 and close < inv) or \
                     (int(setup.direction) < 0 and close > inv):
@@ -7635,8 +7717,10 @@ class MT5Runner:
                 # empty block, never a crash.
                 "forecast": self._forecast_manifest_block(),
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            self._swallow_note(
+                'journal_manifest',
+                'run manifest journal write (runtime-truth manifest lost)', exc)
 
     def funnel_totals(self) -> dict:
         """Run-level funnel totals (Runtime Truth item 2): every
@@ -7831,8 +7915,10 @@ class MT5Runner:
         except Exception as exc:  # noqa: BLE001 - dual-write is best-effort
             try:
                 self.journal.log_note(f"mt5: deterministic journal failed: {exc}")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'det_journal_note',
+                    'deterministic-journal failure note (journal write itself failed)', exc)
             return None
 
     def deterministic_status(self) -> dict:
@@ -7901,8 +7987,10 @@ class MT5Runner:
         self._start_watchdog_thread()
         try:
             self._stopped_path().unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            self._swallow_note(
+                'stopped_unlink',
+                'stale clean-stop marker unlink at startup (supervisor may refuse to restart this run after a crash)', exc, alert=True)
         # Created up here (not after the first try): the
         # command-poller thread starts after the ping and needs the
         # same stats the pump threads through to Confirm taps.
@@ -8576,8 +8664,10 @@ class MT5Runner:
             self._stopped_path().write_text(
                 f"{stamp} clean stop: {stats['ticks']} ticks\n",
                 encoding="utf-8")
-        except OSError:
-            pass
+        except OSError as exc:
+            self._swallow_note(
+                'stopped_write',
+                'clean-stop marker write (supervisor may RESTART this deliberate stop)', exc, alert=True)
         self._delete_process_heartbeat()
         return {**stats, "journal": str(self.cfg.journal_path)}
 
@@ -8613,8 +8703,10 @@ class MT5Runner:
                         med = srt[len(srt) // 2]
                         if med > 0:
                             self._spread_ratio = sp / med
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'spread_ratio',
+                    'spread-ratio sample book (session posture reads a stale ratio)', exc)
             self._health.note_tick(tick.get("time"))
             # Day rollover -> the honest recap for the day/week that
             # just ended (wins AND losses).  Never breaks the loop.
@@ -8722,8 +8814,10 @@ class MT5Runner:
                           int(cons.get("freeze_level_points") or 0))
                 if point > 0 and pts > 0:
                     return pts * point
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'sl_margin_parse',
+                    'broker stops/freeze constraint parse (SL margin fell back to one spread)', exc)
         if ask > bid:
             return float(ask) - float(bid)
         return 0.0
@@ -8830,8 +8924,10 @@ class MT5Runner:
                                     if pos is not None else None
                                 if _lc is not None:
                                     _lc.advance("breakeven")
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                self._swallow_note(
+                                    'lifecycle_breakeven',
+                                    'desk lifecycle breakeven advance (lifecycle state stale)', exc)
                             # P3 (J): the BE event joins the
                             # structured record, WITH its earning
                             # evidence (funding kind / tp1 banked /
@@ -8954,8 +9050,10 @@ class MT5Runner:
                                     _lc.notifications)
                                 _lc.advance(
                                     "tp2" if _hit_tp1 else "tp1")
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            self._swallow_note(
+                                'lifecycle_tp',
+                                'desk lifecycle TP advance (lifecycle state stale)', exc)
                     else:
                         self.journal.log_note(
                             f"mt5 tick: ticket {ticket} partial FAILED: "
@@ -9559,8 +9657,10 @@ class MT5Runner:
                 self.journal.log_note(
                     f"mt5 narrative: fill-plan build failed ({exc}) — "
                     "position runs on TickConfig defaults")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'narrative_fill_plan_note',
+                    'narrative fill-plan failure note (journal write itself failed)', exc)
             return None, {}
 
     def _signed_leg_pnl(self, *, direction: int, price: float,
@@ -9640,7 +9740,16 @@ class MT5Runner:
         try:
             pos = self.tick_manager.position(int(ticket))
             current = self.tick_manager.effective_stop(int(ticket))
-        except Exception:  # noqa: BLE001 — no guard without a position
+        except Exception as exc:  # noqa: BLE001 — no guard without a position
+            # The widening guard is BYPASSED on this path: the
+            # modify proceeds unguarded.  Never silent (audit
+            # 2026-12-12); whether it should fail closed instead
+            # is flagged in the lane record — refusing could also
+            # block a breakeven/trail move that protects money.
+            self._swallow_note(
+                "stop_widening_guard",
+                f"stop-widening guard read for ticket {ticket} "
+                "(modify proceeds UNGUARDED)", exc)
             pos, current = None, None
         if pos is not None and current is not None:
             if self._stop_is_widening(
@@ -9685,8 +9794,15 @@ class MT5Runner:
                 price - pos.entry_price, pos.volume)
             if d * (price - pos.entry_price) < 0:
                 remainder_pnl = -remainder_pnl
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 — booked money
+            # The remainder books $0 below: the journal total, the
+            # recaps and the RiskGuards outcome all understate this
+            # close.  That must never be silent (alert: money).
+            self._swallow_note(
+                "close_remainder_pnl",
+                f"close remainder PnL for ticket {ticket} "
+                "(remainder booked $0 — money total understated)",
+                exc, alert=True)
         pnl_money = float(getattr(pos, "banked_pnl", 0.0) or 0.0) \
             + float(remainder_pnl)
         # Volume-weighted total R (live/exit.realized_r — the same
@@ -9765,8 +9881,10 @@ class MT5Runner:
                                     exclude_ticket=int(ticket)),
                                 "closed_setup_id": _sid,
                                 "closed_ticket": int(ticket)})
-        except Exception:  # noqa: BLE001 - outcome link is evidence
-            pass
+        except Exception as exc:  # noqa: BLE001 - outcome link is evidence
+            self._swallow_note(
+                'hs_close_chain',
+                'hot-scalp close chain record (parent sleeve view gap)', exc)
         self.journal.log_note(
             f"mt5 close: ticket {ticket} {display} at {price:.2f} "
             f"({total_r:+.2f}R)")
@@ -9784,8 +9902,10 @@ class MT5Runner:
                 str(pos.alert_id), None) if pos is not None else None
             if _lc is not None:
                 _lc.advance("closed", r=float(total_r))
-        except Exception:
-            pass  # a lifecycle failure never breaks a close
+        except Exception as exc:
+            self._swallow_note(
+                'lifecycle_closed',
+                'desk lifecycle close advance (lifecycle left open)', exc)
         # Telegram follow-up — the disciplined caller's update: every
         # close is reported, wins AND losses, with the R and the
         # reason (a loss is never silently journalled).
@@ -9913,8 +10033,10 @@ class MT5Runner:
             self.entry_gate.record_close(
                 self._evaluation_now().timestamp(), total_r > 0,
                 setup_key=_ident[0], trigger_key=_ident[1])
-        except Exception:
-            pass
+        except Exception as exc:
+            self._swallow_note(
+                'entry_gate_close',
+                'entry-gate close record (loss/win cooldown NOT started)', exc)
         # Paul reader (slice 5) — re-entry after a stop hunt: a
         # stop-out that lost money is checked for a hunt (wick
         # beyond the stop, close back inside); a hunted stop with
@@ -10082,8 +10204,10 @@ class MT5Runner:
                 self.journal.log_note(
                     f"mt5: tick-CSV prune failed (loop continues): "
                     f"{exc}")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'tick_csv_prune_note',
+                    'tick-CSV prune failure note (journal write itself failed)', exc)
             return []
 
     def _maybe_send_rollover_recap(self, tick: dict) -> None:
@@ -10105,8 +10229,10 @@ class MT5Runner:
                 if ts.tzinfo is None:
                     ts = ts.tz_localize("UTC")
                 self._last_tick_date = ts.tz_convert("UTC").date()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'rollover_date',
+                    'rollover date advance (recap clock stale)', exc)
             return
         try:
             ts = pd.Timestamp(tick["time"])
@@ -10204,15 +10330,19 @@ class MT5Runner:
                             "mt5: rollover recap month-target "
                             "merge failed — image renders without "
                             "the target line")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._swallow_note(
+                            'recap_target_note',
+                            'recap month-target failure note (journal write itself failed)', exc)
             return render_daily_recap(stats)
         except Exception as exc:
             try:
                 self.journal.log_note(
                     f"mt5: rollover recap image failed: {exc}")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'recap_image_note',
+                    'recap image failure note (journal write itself failed)', exc)
             return None
 
     # --------------------------------------------------------------- bars
@@ -11429,8 +11559,10 @@ class MT5Runner:
                         traffic_cap=ladder.traffic_cap,
                         cooldown=False,
                         style_blocked=ladder.style_blocked)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'killzone_cooldown',
+                    'killzone cooldown-lift check (cooldown stays on — fail-safe, but may never lift)', exc)
         news_block = False
         if self.cfg.news_pause_enabled:
             try:
@@ -11513,7 +11645,7 @@ class MT5Runner:
                 if entry is not None and math.isfinite(float(entry)) and float(entry) > 0:
                     observed_price = float(entry)
             except (TypeError, ValueError):
-                pass
+                pass  # unparseable entry price: observed_price falls back below — evidence only
             if observed_price is None:
                 try:
                     bid, ask = float(tick.get("bid")), float(tick.get("ask"))
@@ -11648,7 +11780,7 @@ class MT5Runner:
                           c_stance, 0.55 if c_stance != "neutral" else 0.0,
                           detail=f"bars_ago={candle.get('bars_ago')}; direction={candle_dir}")
             except Exception:
-                pass
+                pass  # candle detector unavailable: no candle evidence item — neutral, never manufactured
 
             # A nearby unmitigated order block is a location read, not a standalone
             # trigger. It shares the location category's cap with premium/discount.
@@ -11671,7 +11803,7 @@ class MT5Runner:
                           "contradicts" if block_dir == -direction else "neutral",
                           0.65, detail=f"OB {block.get('bottom')}–{block.get('top')}; kind={block.get('kind')}")
             except Exception:
-                pass
+                pass  # order-block detector unavailable: no OB evidence item — neutral, never manufactured
 
             # Premium/discount only scores when the detector supplies a schema
             # we understand. Unknown output remains explicitly neutral.
@@ -11689,7 +11821,7 @@ class MT5Runner:
                       loc_stance, 0.7 if loc_stance != "neutral" else 0.0,
                       detail=loc.get("detail", f"location={zone or 'unknown'}"))
             except Exception:
-                pass
+                pass  # premium/discount unavailable: no location evidence item — neutral, never manufactured
 
             # Tick volume is directional; a surge opposite the proposed trade
             # contradicts it instead of automatically voting in favour.
@@ -11710,7 +11842,7 @@ class MT5Runner:
                           min(1.0, float(vol.get("ratio", 1.5) or 1.5) / 2.0),
                           detail=str(vol.get("detail", "volume expansion")) + f"; candle_direction={last_dir}")
             except Exception:
-                pass
+                pass  # volume-confirm unavailable: no volume evidence item — neutral, never manufactured
 
             # EMA 9/21 is a small momentum observation, never a trigger or gate.
             try:
@@ -11875,8 +12007,10 @@ class MT5Runner:
                              or {}).get("entry_total") or 0.0),
                 decision="management", reason=reason,
                 context=self._decision_context(extra))
-        except Exception:
-            pass
+        except Exception as exc:
+            self._swallow_note(
+                'log_management',
+                'structured management record (text note stands, record lost)', exc)
 
     def _journal_safeguard_override(self, ticket: int, pos, *,
                                     safeguard: str, action: str,
@@ -12139,8 +12273,10 @@ class MT5Runner:
                 fresh.last_h1_ts = h1.index[-1]
             if m15 is not None and len(m15):
                 fresh.last_m15_ts = m15.index[-1]
-        except Exception:
-            pass
+        except Exception as exc:
+            self._swallow_note(
+                'tracker_fresh_ts',
+                'fresh boundary-tracker bar stamps (tracker may count old bars)', exc)
         return fresh
 
     def _handle_corrupt_regime_state(self, status: str,
@@ -12264,13 +12400,23 @@ class MT5Runner:
         return True, ""
 
     def _open_risk_exists(self) -> bool:
-        """Open positions (tracked) OR resting broker pending orders."""
+        """Open positions (tracked) OR resting broker pending orders.
+
+        Fail-safe: if the tracked-position read itself fails, open
+        risk is assumed to EXIST.  This answer drives the
+        corrupt-regime decision (pause-new vs observation); reading
+        a broken tracker as "flat" could resume new orders over
+        live positions (the _rebuild_contradicts_open shape)."""
         try:
             if self.tick_manager is not None \
                     and self.tick_manager.tickets():
                 return True
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 — fail-safe
+            self._swallow_note(
+                "open_risk_read",
+                "open-risk position read (assuming open risk "
+                "exists — fail-safe)", exc)
+            return True
         return bool(self._pending_orders)
 
     def _rebuild_contradicts_open(self) -> bool:
@@ -12557,8 +12703,10 @@ class MT5Runner:
                 h1 = frames.get("H1")
                 if h1 is not None and len(h1):
                     self._last_zone_atr = float(atr14(h1))
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'zone_atr',
+                    'zone-cache H1 ATR refresh (tick radii read a stale ATR)', exc)
             # Journal mitigated / broken; info-log the rest.
             for oc in outcomes:
                 if oc.outcome in ("MITIGATED", "BROKEN"):
@@ -12657,8 +12805,10 @@ class MT5Runner:
             _v2, majors = self._zone_cache.major_nearby(
                 float(mid), atr, radius_atr=0.5)
             self._near_major_zone = majors[0] if majors else None
-        except Exception:
-            pass
+        except Exception as exc:
+            self._swallow_note(
+                'tick_zone_cache',
+                'per-tick nearby-zone cache (proximity context stale)', exc)
 
     @staticmethod
     def _setup_major_zone(setup: dict, majors: list) -> dict | None:
@@ -12684,8 +12834,8 @@ class MT5Runner:
                 if any(abs(float(major["level"]) - lv) <= max(tol, 1e-9)
                        for lv in levels):
                     return major
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.warning("mt5: major-zone coincidence check failed (%s: %s) — setup reads no major zone", type(exc).__name__, exc)
         return None
 
     def zones_line(self) -> str:
@@ -13603,8 +13753,10 @@ class MT5Runner:
                         self._send_alert(
                             f"Pending {ticket} cancelled on "
                             f"resume: {code} — {detail}")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._swallow_note(
+                            'pending_cancel_alert',
+                            'pending-cancelled alert (journal note stands, owner not pinged)', exc)
                 else:
                     summary["cancel_failed"] += 1
         except Exception as exc:
@@ -13694,8 +13846,10 @@ class MT5Runner:
                     return ("stale_poi",
                             f"POI level {float(zone['level']):.2f} "
                             f"no longer in current H4 {want} zones")
-        except Exception:
-            pass  # zone recompute failure: fail-open on this check
+        except Exception as exc:
+            self._swallow_note(
+                'pending_stale_poi',
+                'resume-audit stale-POI recompute (check failed open, pending kept)', exc)
         # Distance: entry too far from current price (setup gone),
         # or price already through the entry (would fill
         # instantly at a bad price).
@@ -14518,8 +14672,10 @@ class MT5Runner:
                     try:
                         pool.move_stop(str(pos.alert_id),
                                        float(pos.entry_price))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._swallow_note(
+                            'preprint_pool_sync',
+                            'pre-print pool stop sync (pool exposure diverges from broker BE stop)', exc)
                 self._log_management(
                     ticket, pos, "pre_print_be",
                     f"mt5 pre-print: ticket {ticket} stop secured "
@@ -14858,8 +15014,10 @@ class MT5Runner:
                     if ev is not None:
                         _log.info("mt5 boundary: %s (%s) — %s",
                                   ev.kind, ev.edge, ev.detail)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'boundary_cooldown',
+                    'boundary edge cooldown (invalidated edge not cooled)', exc)
         self._invalidate_pending("invalidation", stats)
 
     @staticmethod
@@ -15595,8 +15753,10 @@ class MT5Runner:
                         desk_cycle=False,
                         judgment_route="resting_limit",
                         precomputed_judgment=_az_bundle)
-                except Exception:
-                    pass  # evidence only
+                except Exception as exc:
+                    self._swallow_note(
+                        'resting_emit_refused',
+                        'resting-limit judgment-refusal evidence record', exc)
             return
         # The resting limit's route is live (owner order
         # 2026-11-25/27 — the promotion gate is deleted, no
@@ -15673,8 +15833,10 @@ class MT5Runner:
                     desk_cycle=False,
                     judgment_route="resting_limit",
                     precomputed_judgment=_az_bundle)
-            except Exception:
-                pass  # evidence only — never a placement input
+            except Exception as exc:
+                self._swallow_note(
+                    'resting_emit_outcome',
+                    'resting-limit outcome evidence record', exc)
         if placed:
             self._resting_limit_key = key
             self._resting_judgment_skip_key = None
@@ -15789,8 +15951,10 @@ class MT5Runner:
                         f"hot_scalp {name}: "
                         f"{event.get('reason_code') or event.get('setup', {}).get('strategy', '')} "
                         f"{event.get('setup_id') or event.get('setup', {}).get('setup_id', '')}")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._swallow_note(
+                        'hs_event_note',
+                        'hot-scalp event journal note (journal write itself failed)', exc)
         return events
 
     # ---- unified candidate chain (Nov 3 audit finding A) --------
@@ -15943,7 +16107,14 @@ class MT5Runner:
         parents = getattr(self, "_hs_parents", {}) or {}
         try:
             tickets = self.tick_manager.tickets()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — sleeve invisible
+            # The sleeve reads EMPTY: parent accounting and the
+            # promotion gate see no open children.  Never silent
+            # (audit 2026-12-12).
+            self._swallow_note(
+                "hs_sleeve_positions",
+                "hot-scalp sleeve position read (sleeve reads "
+                "empty)", exc)
             return out
         for ticket in tickets:
             pos = self.tick_manager.position(ticket)
@@ -15972,14 +16143,24 @@ class MT5Runner:
         if pool is not None:
             try:
                 return float(pool.consumption())
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'hs_exposure_pool',
+                    'hot-scalp pool consumption read (exposure fell back to stop distance)', exc)
         pos = sleeve_entry["pos"]
         try:
             return float(spec.money_for_move(
                 abs(float(pos.entry_price) - float(pos.active_stop)),
                 float(pos.volume)))
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — exposure unknown
+            # Reads as $0 exposure to the promotion gate — the
+            # dangerous direction.  Behaviour kept (an unknown
+            # marker needs a gate design decision, flagged in the
+            # audit record) but never silent.
+            self._swallow_note(
+                "hs_exposure_money",
+                "hot-scalp exposure money (reads $0 to the "
+                "promotion gate)", exc)
             return 0.0
 
     def _hot_scalp_parent_view(self, parent_id: str,
@@ -16168,8 +16349,10 @@ class MT5Runner:
                     desk_cycle=False,
                     judgment_route="hot_scalp_promotion",
                     precomputed_judgment=_hs_bundle)
-            except Exception:
-                pass  # evidence only — never a claim-fate input
+            except Exception as exc:
+                self._swallow_note(
+                    'hs_emit',
+                    'hot-scalp promotion evidence record', exc)
 
         if not self.cfg.hot_scalp_live_enabled:
             self.journal.log_note(
@@ -16936,8 +17119,10 @@ class MT5Runner:
                         "opened_setup_id": sid,
                         "opened_tickets": sorted(
                             int(t) for t in tracked_new)})
-        except Exception:
-            pass  # evidence only — never a claim-fate input
+        except Exception as exc:
+            self._swallow_note(
+                'hs_open_chain',
+                'hot-scalp position-opened chain record (parent sleeve view gap)', exc)
         return True
 
     def _evaluate_live_tick(self, tick: dict, stats: dict) -> None:
@@ -17226,8 +17411,10 @@ class MT5Runner:
                       if self._stack is not None else None)
             if _frame is not None and len(_frame):
                 return (int(breakout_id), str(_frame.index[-1]))
-        except Exception:
-            pass
+        except Exception as exc:
+            self._swallow_note(
+                'breakout_key',
+                'breakout retry key (fell back to the H1 bar — retry cadence coarser)', exc)
         return (int(breakout_id),
                 str(pd.Timestamp(tick["time"]).floor("h")))
 
@@ -18119,8 +18306,10 @@ class MT5Runner:
                 fa = float(atr14(score_frame))
                 if fa > 0:
                     frame_atr = fa
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'score_frame_atr',
+                    'score-frame ATR (scoring read the H1 ATR instead)', exc)
         # --- P3 score inputs --------------------------------------
         smt_dir = 0
         if self._smt_read is not None \
@@ -18695,7 +18884,15 @@ class MT5Runner:
             return True
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — layer unbooked
+            # The filled layer is NOT booked into the pool: pool
+            # exposure understates the position until reconcile.
+            # Never silent (audit 2026-12-12).
+            self._swallow_note(
+                "pool_book_layer",
+                f"pool layer booking for ticket {ticket} "
+                "(filled layer unbooked — pool understates)",
+                exc)
             return True
         return pool.authorize(alert_id, lots, entry, stop,
                               int(direction), spec)
@@ -18709,8 +18906,10 @@ class MT5Runner:
             return
         try:
             pool.move_stop(layer_key, new_stop)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._swallow_note(
+                'pool_sync_stop',
+                'pool layer stop sync (pool exposure diverges from broker stop)', exc)
 
     def _select_lifecycle_candidate(self, setups, verdict):
         """WS3 trigger binding (owner approval 2026-11-04):
@@ -18945,8 +19144,10 @@ class MT5Runner:
                             decision="management",
                             reason=f"be_earned: {_via}",
                             context=self._decision_context())
-        except Exception:
-            pass
+        except Exception as exc:
+            self._swallow_note(
+                'be_earned_mark',
+                'funding breakeven-earned mark (stop will not move to BE)', exc)
         # Setup lifecycle routing (owner rulings 2026-10-30 §1):
         # armed scan-detected setups in the fired direction are
         # evaluated in this pass from their PERSISTED candidates
@@ -18981,8 +19182,18 @@ class MT5Runner:
                             if pd.Timestamp(_s.expiry_ts) \
                                     <= frame.index[t]:
                                 continue
-                        except Exception:
-                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            # Unreadable expiry: fail CLOSED for
+                            # this setup — an expired setup must
+                            # never bind a fire because its expiry
+                            # could not be parsed.  Upkeep expires
+                            # it on the next close.
+                            self._swallow_note(
+                                "setup_expiry_parse",
+                                "setup expiry parse in lifecycle "
+                                "routing (setup skipped this fire)",
+                                exc)
+                            continue
                     _by_playbook.setdefault(
                         _s.playbook, []).append(_s)
                 for _pb_name, _group in _by_playbook.items():
@@ -19373,7 +19584,7 @@ class MT5Runner:
                         _observed["session_bucket"] = \
                             session_of(frame.index[t])[0]
                     except Exception:
-                        pass
+                        pass  # session bucket is an evidence annotation; absent reads unknown
                 _inferred = {
                     "score_total": float(score.total),
                     "score_components": breakdown,
@@ -19928,7 +20139,7 @@ class MT5Runner:
                             self._tick_datetime()) is not None:
                         trigger_source = "post_print_fade"
                 except Exception:
-                    pass
+                    pass  # trigger-source label only; arrival_score stands
             self._last_sig_bar[pb.name] = sig.index
             stats["signals"] += 1
             self._signal_counts[pb.name] = \
@@ -21290,8 +21501,10 @@ class MT5Runner:
                     return False, ("calendar disagreement: broker "
                                    "says open, calendar says weekly "
                                    "close — refusing (stale broker flag)")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._swallow_note(
+                    'market_calendar',
+                    'weekly-calendar market check (broker flag stands alone — stale-flag guard dead)', exc)
         return ok, reason
 
     def _open_risk_state(self, spec) -> tuple[float, int]:
@@ -21846,8 +22059,10 @@ class MT5Runner:
                     f"mt5 desk: evaluation failed "
                     f"({type(_desk_exc).__name__}: {_desk_exc}) — "
                     f"order proceeds without a desk verdict")
-            except Exception:  # noqa: BLE001, S110 — desk evaluation is best-effort; order proceeds without a verdict
-                pass
+            except Exception as exc:  # noqa: BLE001 — desk evaluation is best-effort; order proceeds without a verdict
+                self._swallow_note(
+                    'desk_eval_note',
+                    'desk-evaluation failure note (journal write itself failed)', exc)
             return None
 
     def _place_live_order(self, pb, sig, stats: dict,
@@ -21897,9 +22112,11 @@ class MT5Runner:
                     f"{float(sig.entry_ref):.2f} is the "
                     f"re-evaluation of the refused opportunity "
                     f"(attempt {_linked.re_evaluations + 1})")
-        except Exception:  # noqa: BLE001, S110 — the link is a
+        except Exception as exc:  # noqa: BLE001 — the link is a
             # journaled fact; it must never block the order path
-            pass
+            self._swallow_note(
+                'opp_link',
+                'refused-opportunity re-evaluation link (link unrecorded)', exc)
         # Survey finding 4.3: the execution-eligibility stamp
         # is EVIDENCE at the shared order boundary, never a
         # refusal.  A candidate stamped execution-ineligible at
@@ -22826,8 +23043,10 @@ class MT5Runner:
                     f"— {_lc.risk_class} RISK — {pb.name} — "
                     f"ACTIVATED @ {fill:.2f} "
                     f"(ticket {int(res.ticket)})")
-        except Exception:  # noqa: BLE001, S110 — a lifecycle failure never breaks a fill
-            pass  # a lifecycle failure never breaks a fill
+        except Exception as exc:  # noqa: BLE001 — a lifecycle failure never breaks a fill
+            self._swallow_note(
+                'lifecycle_activated',
+                'desk lifecycle activation + ACTIVATED alert (owner not pinged)', exc)
         if _narr_state is not None:
             self._narrative_states[int(res.ticket)] = _narr_state
         # A13: open the position's RiskPool ledger on the fill.
@@ -26852,8 +27071,10 @@ class MT5Runner:
         pb = LevelsH4SupBuyPlaybook()
         try:
             pb.set_formation(h4_df, "H4")
-        except Exception:  # noqa: BLE001, S110 — formation is best-effort
-            pass
+        except Exception as exc:  # noqa: BLE001 — formation is best-effort
+            self._swallow_note(
+                'levels_formation',
+                'levels_h4 H4 formation set (scan runs without its formation frame)', exc)
         return self._run_desk_native(
             "levels_h4_sup_buy", pb, m15_df, "M15", stats,
             source=source, cursor_attr="_levels_h4_last_logged",
@@ -28695,8 +28916,10 @@ class MT5Runner:
                 + (f" (last heartbeat: {phase})" if phase else ""))
             try:
                 self._heartbeat_path().unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                self._swallow_note(
+                    'heartbeat_unlink_death',
+                    'stale heartbeat unlink after death report (death may re-report)', exc)
             return
         try:
             hb = self._read_process_heartbeat()
@@ -28715,8 +28938,10 @@ class MT5Runner:
             return  # fresh heartbeat: a live engine owns it
         try:
             self._heartbeat_path().unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            self._swallow_note(
+                'heartbeat_unlink_stale',
+                'stale heartbeat unlink (death may re-report next start)', exc)
         beat_at = hb.get("last_beat_iso") or "unknown time"
         phase = hb.get("phase") or "unknown phase"
         self._send_startup_progress(
@@ -28796,8 +29021,10 @@ class MT5Runner:
         """
         try:
             self._heartbeat_path().unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            self._swallow_note(
+                'heartbeat_unlink_stop',
+                'heartbeat unlink on clean stop (stop may read as hard kill)', exc)
 
     def _send_startup_ping(self, acct: dict) -> None:
         """One Telegram 'engine started' ping per process start.
@@ -29456,8 +29683,10 @@ class MT5Runner:
                 sender.send_text(f"⚠️ {failure}", silent=True)
             else:
                 sender.send(f"⚠️ {failure}")
-        except Exception:  # noqa: BLE001, S110 — sender failure is best-effort
-            pass
+        except Exception as exc:  # noqa: BLE001 — sender failure is best-effort
+            self._swallow_note(
+                'failure_notice',
+                'command failure notice send (owner not told the command failed)', exc)
 
     def _tg_api(self, method: str, payload: dict) -> dict:
         """One Bot API call; returns the parsed JSON.
