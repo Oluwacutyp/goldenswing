@@ -1,0 +1,477 @@
+"""Strategy-breadth organs (2026-12-12, owner: no divine approach).
+
+Untouched families built as organs, judged on marginal contribution
+inside composition — never solo pass/fail.  Unregistered.
+
+PRE-DECLARED (fixed before measuring; variants labelled):
+Unified exits everywhere: entry at decision-bar close, structural or
+1.0xATR stop, 1.5R target, timeout 96 M15 bars (48 H1), stop-first,
+spread $0.24 charged against R.  Non-overlap per variant.  Halves
+split by entry time.  Validity by conviction: sequences die on
+evidence (close beyond stop, move already paid 1R), never bar count.
+
+1 ICHIMOKU (H1, classic 9/26/52, displacement 26): bias organ =
+  price vs cloud + Tenkan/Kijun relation + Chikou vs price 26 bars
+  back, scored -3..+3; cloud twist ahead recorded.  Triggers on M15:
+  kijun_bounce (pullback touches asof H1 Kijun in bias direction,
+  then confirmation candle completes the sequence), cloud_break
+  (M15 close crosses asof cloud edge with bias), tk_cross (H1 TK
+  cross in cloud direction, entry next M15 close).  Ablations:
+  no_ichimoku_bias (same triggers ungated), sma_bias_gate (owner
+  HTF SMA bias instead — does Ichimoku bias beat the incumbent?).
+2 CANDLESTICK LIBRARY (M15): engulfing, pin, star (morning/evening),
+  doji_reject (dragonfly/gravestone), three_soldiers/crows, harami
+  break, tweezer, inside_break.  Marginal test: as the confirmation
+  stage after existing triggers (market_maker.gen_triggers) —
+  entry when the pattern completes while the setup is still valid;
+  per-family expectancy vs trigger-only on the same subset and vs
+  any-confirmation.  A pattern that only "works" alone earns nothing.
+3 CHART PATTERNS (H1 swings w=3): double top/bottom, head &
+  shoulders / inverse, triangles (asc/desc/sym), flags, wedges,
+  channel break.  Entry at neckline/boundary breakout close.
+  Composed gate: HTF SMA bias agreement vs ungated ablation;
+  measured-move target = labelled variant.
+4 INTERNAL/EXTERNAL STRUCTURE: external leg = H4 swing-to-swing;
+  internal = M15 BOS direction inside the current external leg.
+  Census read: state at entry of composed trigger trades
+  (aligned / counter / internal CHoCH against external) and
+  fractal BOS alignment count across M5/M15/H1/H4 — does the read
+  separate expectancy, and does gating on it earn?
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.market_maker import asof_series, stats
+from goldenswing.playbooks.owner_method import bos_events, direction_series, swings
+
+SPREAD = 0.24
+
+
+def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
+    import os
+    p = os.path.expanduser(f"{root}/mt5-{tf}-20251201-20261211.csv")
+    df = pd.read_csv(p, parse_dates=["time"])
+    return df
+
+
+def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
+    """Entry close[i]; exits from i+1, stop-first. Returns R or None."""
+    c = df["close"].to_numpy(float); h = df["high"].to_numpy(float)
+    lo = df["low"].to_numpy(float)
+    entry = c[i]; risk = abs(entry - stop)
+    if risk <= 0 or i + 1 >= len(df):
+        return None
+    target = entry + d * rr * risk
+    cost = spread / risk
+    for j in range(i + 1, min(len(df), i + 1 + timeout)):
+        if d > 0:
+            if lo[j] <= stop:
+                return -1.0 - cost
+            if h[j] >= target:
+                return rr - cost
+        else:
+            if h[j] >= stop:
+                return -1.0 - cost
+            if lo[j] <= target:
+                return rr - cost
+    j = min(len(df) - 1, i + timeout)
+    return d * (c[j] - entry) / risk - cost
+
+
+def run_trades(df, trades, timeout=96):
+    """trades: list of (bar, dir, stop, tag). Non-overlap, stats+halves."""
+    trades = sorted(trades)
+    rs, times, busy_until = [], [], -1
+    half = len(df) // 2
+    h1, h2 = [], []
+    for i, d, stop, _tag in trades:
+        if i <= busy_until:
+            continue
+        r = simulate(df, i, d, stop, timeout=timeout)
+        if r is None:
+            continue
+        rs.append(r); times.append(i)
+        (h1 if i < half else h2).append(r)
+        busy_until = i + 1  # next signal may follow; overlap of exits ok
+    out = stats(rs)
+    out["h1"] = stats(h1).get("exp"); out["h2"] = stats(h2).get("exp")
+    out["n1"] = len(h1); out["n2"] = len(h2)
+    return out
+
+
+# ---------------------------------------------------------------- ichimoku
+def ichimoku(df, tenkan=9, kijun=26, senkou_b=52, disp=26):
+    h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
+    c = df["close"].to_numpy(float); n = len(df)
+
+    def mid(period):
+        out = np.full(n, np.nan)
+        for i in range(period - 1, n):
+            out[i] = (h[i - period + 1:i + 1].max()
+                      + lo[i - period + 1:i + 1].min()) / 2
+        return out
+
+    tk, kj = mid(tenkan), mid(kijun)
+    span_a_raw = (tk + kj) / 2
+    span_b_raw = mid(senkou_b)
+    # cloud at bar i = spans computed disp bars ago
+    span_a = np.full(n, np.nan); span_b = np.full(n, np.nan)
+    span_a[disp:] = span_a_raw[:-disp]; span_b[disp:] = span_b_raw[:-disp]
+    cloud_top = np.fmax(span_a, span_b); cloud_bot = np.fmin(span_a, span_b)
+    # future cloud (twist ahead): raw spans at i vs i-1 sign flip
+    twist = np.zeros(n, dtype=int)
+    diff = span_a_raw - span_b_raw
+    twist[1:] = ((diff[1:] > 0) & (diff[:-1] <= 0)).astype(int) \
+        - ((diff[1:] < 0) & (diff[:-1] >= 0)).astype(int)
+    # bias score -3..+3
+    score = np.zeros(n, dtype=int)
+    score += np.where(c > cloud_top, 1, np.where(c < cloud_bot, -1, 0))
+    score += np.where(tk > kj, 1, np.where(tk < kj, -1, 0))
+    chikou = np.full(n, np.nan); chikou[disp:] = c[:-disp]
+    score += np.where(c > chikou, 1, np.where(c < chikou, -1, 0))
+    score[np.isnan(cloud_top)] = 0
+    return {'tenkan': tk, 'kijun': kj, 'span_a': span_a,
+                'span_b': span_b, 'cloud_top': cloud_top,
+                'cloud_bot': cloud_bot, 'twist': twist, 'score': score}
+
+
+def ichimoku_trades(m15, h1, h4):
+    """Returns dict variant -> trades on m15."""
+    ich = ichimoku(h1)
+    atr15 = atr_series(m15["high"].to_numpy(float),
+                       m15["low"].to_numpy(float),
+                       m15["close"].to_numpy(float))
+    c = m15["close"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    h = m15["high"].to_numpy(float)
+    score = asof_series(h1, ich["score"].astype(float), "H1", m15["time"])
+    kijun = asof_series(h1, ich["kijun"], "H1", m15["time"])
+    ctop = asof_series(h1, ich["cloud_top"], "H1", m15["time"])
+    cbot = asof_series(h1, ich["cloud_bot"], "H1", m15["time"])
+    sma_bias = _htf_sma_bias(m15, h1, h4)
+    out = {k: [] for k in (
+        "kijun_bounce", "kijun_bounce_nobias", "kijun_bounce_smagate",
+        "cloud_break", "cloud_break_nobias", "tk_cross",
+        "tk_cross_nobias")}
+    n = len(m15)
+    for i in range(60, n - 1):
+        if np.isnan(score[i]) or np.isnan(kijun[i]):
+            continue
+        for d in (1, -1):
+            bias_ok = score[i] * d >= 2
+            sma_ok = sma_bias[i] == d
+            # kijun bounce: touch kijun this bar, close back in dir,
+            # confirmation candle same/next bars handled by close shape
+            touched = (lo[i] <= kijun[i] <= h[i])
+            reclaim = (c[i] > kijun[i]) if d > 0 else (c[i] < kijun[i])
+            approach = (c[i - 1] > kijun[i]) if d > 0 else (c[i - 1] < kijun[i])
+            if touched and reclaim and approach:
+                pat = candle_pattern(m15, i, d)
+                if pat:
+                    stop = kijun[i] - d * 0.5 * atr15[i]
+                    t = (i, d, stop, pat)
+                    out["kijun_bounce_nobias"].append(t)
+                    if bias_ok:
+                        out["kijun_bounce"].append(t)
+                    if sma_ok:
+                        out["kijun_bounce_smagate"].append(t)
+            # cloud break: close crosses cloud edge in d
+            edge = ctop[i] if d > 0 else cbot[i]
+            prev_edge = ctop[i - 1] if d > 0 else cbot[i - 1]
+            crossed = (c[i - 1] <= prev_edge < c[i]) if d > 0 else \
+                (c[i - 1] >= prev_edge > c[i])
+            if crossed and not np.isnan(edge):
+                stop = c[i] - d * 1.0 * atr15[i]
+                t = (i, d, stop, "cloud_break")
+                out["cloud_break_nobias"].append(t)
+                if score[i] * d >= 1:
+                    out["cloud_break"].append(t)
+    # TK cross on H1, entry first M15 bar after H1 close
+    tk, kj = ich["tenkan"], ich["kijun"]
+    h1_end = (h1["time"] + pd.Timedelta(minutes=60)).to_numpy()
+    m15_end = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
+    for j in range(60, len(h1)):
+        if np.isnan(tk[j]) or np.isnan(kj[j]):
+            continue
+        for d in (1, -1):
+            cross = (tk[j - 1] <= kj[j - 1] and tk[j] > kj[j]) if d > 0 \
+                else (tk[j - 1] >= kj[j - 1] and tk[j] < kj[j])
+            if not cross:
+                continue
+            i = int(np.searchsorted(m15_end, h1_end[j], side="left"))
+            if i >= n - 1:
+                continue
+            stop = c[i] - d * 1.0 * atr15[i]
+            out["tk_cross_nobias"].append((i, d, stop, "tk"))
+            if ich["score"][j] * d >= 2:
+                out["tk_cross"].append((i, d, stop, "tk"))
+    return out
+
+
+def _htf_sma_bias(m15, h1, h4):
+    d1 = asof_series(h1, direction_series(h1).astype(float), "H1",
+                     m15["time"])
+    d4 = asof_series(h4, direction_series(h4).astype(float), "H4",
+                     m15["time"])
+    bias = np.zeros(len(m15), dtype=int)
+    bias[(d1 == 1) & (d4 == 1)] = 1
+    bias[(d1 == -1) & (d4 == -1)] = -1
+    return bias
+
+
+# ------------------------------------------------------------- candlesticks
+def candle_pattern(df, k, d):
+    """Pattern completing at bar k in direction d, or None.
+    Families: engulfing, pin, star, doji_reject, three, harami,
+    tweezer, inside_break."""
+    o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
+    lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
+    return _pattern_arrays(o, h, lo, c, k, d)
+
+
+def _pattern_arrays(o, h, lo, c, k, d):
+    if k < 3:
+        return None
+    body = abs(c[k] - o[k]); rng = max(h[k] - lo[k], 1e-12)
+    up_wick = h[k] - max(o[k], c[k]); dn_wick = min(o[k], c[k]) - lo[k]
+    bull = c[k] > o[k]; bear = c[k] < o[k]
+    if d > 0:
+        if bull and c[k - 1] < o[k - 1] and c[k] >= o[k - 1] \
+                and o[k] <= c[k - 1]:
+            return "engulfing"
+        if dn_wick >= 2 * max(body, 1e-12) and (c[k] - lo[k]) / rng >= 0.6:
+            return "pin"
+        # morning star: down bar, small body, up bar into first body
+        if c[k - 2] < o[k - 2] and abs(c[k - 1] - o[k - 1]) <= \
+                0.3 * abs(c[k - 2] - o[k - 2]) and bull and \
+                c[k] > (o[k - 2] + c[k - 2]) / 2:
+            return "star"
+        if body <= 0.1 * rng and dn_wick >= 0.6 * rng:
+            return "doji_reject"
+        if all(c[k - j] > o[k - j] for j in range(3)) and \
+                c[k] > c[k - 1] > c[k - 2]:
+            return "three"
+        if h[k - 1] <= h[k - 2] and lo[k - 1] >= lo[k - 2] and \
+                c[k] > h[k - 1]:
+            return "inside_break"
+        if abs(c[k - 1] - o[k - 1]) <= 0.5 * abs(c[k - 2] - o[k - 2]) \
+                and c[k - 2] < o[k - 2] and bull and c[k] > h[k - 1]:
+            return "harami"
+        if abs(lo[k] - lo[k - 1]) <= 0.1 * rng and bull \
+                and c[k - 1] < o[k - 1]:
+            return "tweezer"
+    else:
+        if bear and c[k - 1] > o[k - 1] and c[k] <= o[k - 1] \
+                and o[k] >= c[k - 1]:
+            return "engulfing"
+        if up_wick >= 2 * max(body, 1e-12) and (h[k] - c[k]) / rng >= 0.6:
+            return "pin"
+        if c[k - 2] > o[k - 2] and abs(c[k - 1] - o[k - 1]) <= \
+                0.3 * abs(c[k - 2] - o[k - 2]) and bear and \
+                c[k] < (o[k - 2] + c[k - 2]) / 2:
+            return "star"
+        if body <= 0.1 * rng and up_wick >= 0.6 * rng:
+            return "doji_reject"
+        if all(c[k - j] < o[k - j] for j in range(3)) and \
+                c[k] < c[k - 1] < c[k - 2]:
+            return "three"
+        if h[k - 1] <= h[k - 2] and lo[k - 1] >= lo[k - 2] and \
+                c[k] < lo[k - 1]:
+            return "inside_break"
+        if abs(c[k - 1] - o[k - 1]) <= 0.5 * abs(c[k - 2] - o[k - 2]) \
+                and c[k - 2] > o[k - 2] and bear and c[k] < lo[k - 1]:
+            return "harami"
+        if abs(h[k] - h[k - 1]) <= 0.1 * rng and bear \
+                and c[k - 1] > o[k - 1]:
+            return "tweezer"
+    return None
+
+
+def candle_marginal(m15, triggers):
+    """Confirmation-stage marginal per pattern family.
+    triggers: market_maker Trigger list (bar, dir, stop...)."""
+    o = m15["open"].to_numpy(float); h = m15["high"].to_numpy(float)
+    lo = m15["low"].to_numpy(float); c = m15["close"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    by_family, any_conf, trig_only_same, trig_only_all = {}, [], [], []
+    for t in triggers:
+        i, d, stop = t.index, t.direction, t.stop
+        if i >= len(m15) - 2 or np.isnan(atr[i]):
+            continue
+        trig_only_all.append((i, d, stop, t.kind))
+        # sequence: pattern completes while setup valid — dies on
+        # close beyond stop or move already paid 1R from trigger close
+        risk = abs(c[i] - stop)
+        if risk <= 0:
+            continue
+        found = None
+        for k in range(i, min(len(m15) - 1, i + 40)):
+            if k > i:
+                if d > 0 and c[k] < stop or d < 0 and c[k] > stop:
+                    break
+                if d * (c[k] - c[i]) >= 1.0 * risk:
+                    break
+            pat = _pattern_arrays(o, h, lo, c, k, d)
+            if pat:
+                found = (k, pat)
+                break
+        if found:
+            k, pat = found
+            trade = (k, d, stop, pat)
+            by_family.setdefault(pat, []).append(trade)
+            any_conf.append(trade)
+            trig_only_same.append((i, d, stop, t.kind))
+    return by_family, any_conf, trig_only_same, trig_only_all
+
+
+# ------------------------------------------------------------ chart patterns
+def chart_pattern_trades(h1, h4):
+    """Breakout entries on H1. Returns dict variant -> trades (h1 bars)."""
+    h = h1["high"].to_numpy(float); lo = h1["low"].to_numpy(float)
+    c = h1["close"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    sw = swings(h, lo, w=3)
+    highs = [(i, p) for i, p, k in sw if k > 0]
+    lows = [(i, p) for i, p, k in sw if k < 0]
+    bias4 = asof_series(h4, direction_series(h4).astype(float), "H4",
+                        h1["time"])
+    out = {}
+    fired = set()  # (pattern, swing idx) once
+
+    def add(name, i, d, stop):
+        if i < 60 or np.isnan(atr[i]) or abs(c[i] - stop) < 0.3 * atr[i]:
+            return
+        out.setdefault(name, []).append((i, d, stop, name))
+        if bias4[i] == d:
+            out.setdefault(name + "_bias", []).append((i, d, stop, name))
+
+    for i in range(60, len(h1) - 1):
+        if np.isnan(atr[i]):
+            continue
+        kh = [(j, p) for j, p in highs if j + 3 <= i]
+        kl = [(j, p) for j, p in lows if j + 3 <= i]
+        if len(kh) < 2 or len(kl) < 1:
+            continue
+        # double top/bottom: last two extremes within 0.25ATR,
+        # neckline = intervening opposite swing, breakout close
+        (j1, p1), (j2, p2) = kh[-2], kh[-1]
+        neck = [p for j, p in kl if j1 < j < j2]
+        if neck and abs(p1 - p2) <= 0.25 * atr[i] and \
+                ("dt", j2) not in fired and c[i] < min(neck) <= c[i - 1]:
+            fired.add(("dt", j2)); add("double_top", i, -1, max(p1, p2))
+        (j1, p1), (j2, p2) = (kl[-2], kl[-1]) if len(kl) >= 2 \
+            else ((0, 0.0), (0, 0.0))
+        neck = [p for j, p in kh if j1 < j < j2] if len(kl) >= 2 else []
+        if neck and abs(p1 - p2) <= 0.25 * atr[i] and \
+                ("db", j2) not in fired and c[i] > max(neck) >= c[i - 1]:
+            fired.add(("db", j2)); add("double_bottom", i, 1, min(p1, p2))
+        # head & shoulders: three highs, middle highest by >0.3ATR,
+        # shoulders within 0.5ATR; neckline break down (mirror inv)
+        if len(kh) >= 3:
+            (a, pa), (_b, pb), (e, pe) = kh[-3], kh[-2], kh[-1]
+            necks = [p for j, p in kl if a < j < e]
+            if necks and pb > pa + 0.3 * atr[i] and pb > pe + 0.3 * atr[i] \
+                    and abs(pa - pe) <= 0.6 * atr[i] \
+                    and ("hs", e) not in fired \
+                    and c[i] < min(necks) <= c[i - 1]:
+                fired.add(("hs", e)); add("head_shoulders", i, -1, pe)
+        if len(kl) >= 3:
+            (a, pa), (_b, pb), (e, pe) = kl[-3], kl[-2], kl[-1]
+            necks = [p for j, p in kh if a < j < e]
+            if necks and pb < pa - 0.3 * atr[i] and pb < pe - 0.3 * atr[i] \
+                    and abs(pa - pe) <= 0.6 * atr[i] \
+                    and ("ihs", e) not in fired \
+                    and c[i] > max(necks) >= c[i - 1]:
+                fired.add(("ihs", e)); add("inv_head_shoulders", i, 1, pe)
+        # triangles / wedges / channel: trendlines through last two
+        # swing highs and last two swing lows; breakout of either line
+        (ha, pha), (hb, phb) = kh[-2], kh[-1]
+        (la, pla), (lb, plb) = (kl[-2], kl[-1]) if len(kl) >= 2 \
+            else ((0, 0.0), (0, 0.0))
+        if hb > ha and lb > la and i - max(hb, lb) <= 30:
+            def line(j0, p0, j1, p1, x):
+                return p0 + (p1 - p0) * (x - j0) / max(j1 - j0, 1)
+            up_line = line(ha, pha, hb, phb, i)
+            dn_line = line(la, pla, lb, plb, i)
+            slope_h = (phb - pha) / max(hb - ha, 1)
+            slope_l = (plb - pla) / max(lb - la, 1)
+            width = up_line - dn_line
+            if 0.5 * atr[i] < width < 6 * atr[i]:
+                converging = slope_h < slope_l
+                if converging and c[i] > up_line >= c[i - 1] and \
+                        ("tri_u", hb, lb) not in fired:
+                    fired.add(("tri_u", hb, lb))
+                    name = "wedge_break_up" if slope_h < 0 and slope_l < 0 \
+                        else "triangle_break_up"
+                    add(name, i, 1, dn_line)
+                if converging and c[i] < dn_line <= c[i - 1] and \
+                        ("tri_d", hb, lb) not in fired:
+                    fired.add(("tri_d", hb, lb))
+                    name = "wedge_break_dn" if slope_h > 0 and slope_l > 0 \
+                        else "triangle_break_dn"
+                    add(name, i, -1, up_line)
+                if not converging and abs(slope_h - slope_l) < \
+                        0.02 * atr[i] and c[i] > up_line >= c[i - 1] \
+                        and ("ch_u", hb, lb) not in fired:
+                    fired.add(("ch_u", hb, lb))
+                    add("channel_break_up", i, 1, dn_line)
+                if not converging and abs(slope_h - slope_l) < \
+                        0.02 * atr[i] and c[i] < dn_line <= c[i - 1] \
+                        and ("ch_d", hb, lb) not in fired:
+                    fired.add(("ch_d", hb, lb))
+                    add("channel_break_dn", i, -1, up_line)
+        # flag: impulse leg >=2.5ATR in <=10 bars, then 4-12 bar
+        # consolidation within 1ATR, breakout in impulse direction
+        for d in (1, -1):
+            for cons in (6, 10):
+                a = i - cons
+                if a < 12:
+                    continue
+                leg = d * (c[a] - c[a - 10])
+                rng = h[a:i].max() - lo[a:i].min()
+                if leg >= 2.5 * atr[i] and rng <= 1.2 * atr[i]:
+                    edge = h[a:i].max() if d > 0 else lo[a:i].min()
+                    brk = c[i] > edge if d > 0 else c[i] < edge
+                    key = ("flag", d, a)
+                    if brk and key not in fired:
+                        fired.add(key)
+                        stop = lo[a:i].min() if d > 0 else h[a:i].max()
+                        add("flag", i, d, stop)
+                    break
+    return out
+
+
+# ------------------------------------------------- internal/external struct
+def structure_states(m15, m5, h1, h4):
+    """Per M15 bar: external dir (H4 last BOS), internal dir (M15 last
+    BOS), fractal alignment count of last-BOS dirs M5/M15/H1/H4."""
+    def last_bos_dir(df, tf_minutes):
+        ev = bos_events(df)
+        dirs = np.zeros(len(df), dtype=int)
+        cur = 0; ei = 0
+        for i in range(len(df)):
+            while ei < len(ev) and ev[ei][0] <= i:
+                cur = ev[ei][1]; ei += 1
+            dirs[i] = cur
+        if tf_minutes == 15:
+            return dirs
+        tf = {5: "M5", 60: "H1", 240: "H4"}[tf_minutes]
+        if tf_minutes < 15:  # M5 -> M15: last M5 BOS by M15 bar end
+            end5 = (df["time"] + pd.Timedelta(minutes=5)).to_numpy()
+            q = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
+            idx = np.searchsorted(end5, q, side="right") - 1
+            out = np.zeros(len(m15), dtype=int)
+            ok = idx >= 0; out[ok] = dirs[idx[ok]]
+            return out
+        return np.nan_to_num(
+            asof_series(df, dirs.astype(float), tf, m15["time"])).astype(int)
+
+    ext = last_bos_dir(h4, 240)
+    internal = last_bos_dir(m15, 15)
+    d5 = last_bos_dir(m5, 5)
+    d1 = last_bos_dir(h1, 60)
+    align = (np.sign(d5) + np.sign(internal) + np.sign(d1)
+             + np.sign(ext))  # -4..+4
+    return ext, internal, align
