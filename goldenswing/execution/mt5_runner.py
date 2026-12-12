@@ -107,6 +107,7 @@ from ..live.mean_reversion import (
     FORMATION_TFS as FORMATION_TFS_REVERSION,
     FORMATION_TF_UP as FORMATION_TF_UP_REVERSION,
     TRIGGER_TFS as TRIGGER_TFS_REVERSION)
+from ..live.preflight import render_preflight, run_preflight
 from ..live.session_range import (
     FORMATION_TFS as FORMATION_TFS_SESSION,
     FORMATION_TF_UP as FORMATION_TF_UP_SESSION,
@@ -9126,6 +9127,7 @@ class MT5Runner:
             # Startup ping: ONE Telegram "engine started" message, after
             # feed connect + runner start, independent of command polling
             # (it fires even with --no-poll-commands).  Never raises.
+            self._run_preflight(acct, _warm_report)
             self._send_startup_ping(acct)
             # Console confirmation that startup REACHED warmup:
             # without it the console goes blank after "playbooks
@@ -28780,7 +28782,18 @@ class MT5Runner:
                      source: str = _lifecycle.SOURCE_LIVE_CLOSE):
         for name, (_cls, earner_clock) in self._EARNERS.items():
             if earner_clock == clock:
-                self._run_earner(name, stats, source=source)
+                try:
+                    self._run_earner(name, stats, source=source)
+                except Exception as exc:  # noqa: BLE001
+                    # One earner's defect must never kill the
+                    # engine (fvg_limit_h4 set_frames, main
+                    # 6fce2bc: warmup AttributeError = FAILED TO
+                    # START).  Loud, journaled, others continue.
+                    self._swallow_note(
+                        f"earner_{name}",
+                        f"earner {name} crashed on {clock} — "
+                        "skipped this pass, engine continues",
+                        exc, alert=True)
 
     def _execute_consolidated_candidate(self, pb, sig, df, stats, *,
                                 name: str, clock: str,
@@ -30770,6 +30783,89 @@ class MT5Runner:
                 'heartbeat_unlink_stop',
                 'heartbeat unlink on clean stop (stop may read as hard kill)', exc)
 
+    def _run_preflight(self, acct: dict, warm_report) -> None:
+        """Startup preflight (live/preflight.py): every live
+        defect class fixed this month checked against REAL
+        startup state, verdict reported on Telegram (owner-only
+        — the report itself never mirrors).  Never raises into
+        startup; a broken preflight is itself reported loud."""
+        try:
+            import platform as _platform
+            frames = (self._stack.frames
+                      if getattr(self, "_stack", None) else {})
+            gstate = self.guards.state
+            recipients: list[str] = []
+            for s in self.senders:
+                recipients.extend(
+                    getattr(s, "extra_chat_ids", []) or [])
+            if not recipients:
+                from ..alerts.commands import _alert_recipient_ids
+                recipients = sorted(_alert_recipient_ids())
+            journal_dir = Path(self.cfg.journal_path).parent
+            auto_log = journal_dir / "autostart.log"
+            last_line = ""
+            if auto_log.exists():
+                lines = auto_log.read_text(
+                    errors="ignore").strip().splitlines()
+                last_line = lines[-1][:120] if lines else ""
+            fx: dict = {"registered": False}
+            try:
+                from .mt5_commands import MT5_COMMANDS, _export_fx_parse_args
+                fx["registered"] = "/export_fx" in MT5_COMMANDS
+                _months, _symbols = _export_fx_parse_args(
+                    ["24", "crosses"])
+                fx.update(parse_ok=True, symbols=len(_symbols))
+            except Exception as exc:  # noqa: BLE001 - reported
+                fx.update(parse_ok=False, parse_error=repr(exc))
+            playbooks = self._get_playbooks()
+            snap = {
+                "expected_tfs": list(
+                    getattr(self, "_expected_tfs", ()) or ()),
+                "frame_bars": {tf: len(df)
+                               for tf, df in frames.items()},
+                "warm_report": warm_report,
+                "risk": {
+                    "halted": self.guards.halted,
+                    "halt_reason": gstate.get("halt_reason"),
+                    "consecutive_losses":
+                        gstate.get("consecutive_losses"),
+                    "max_consecutive_losses":
+                        self.guards.cfg.max_consecutive_losses,
+                },
+                "alert_recipients": recipients,
+                "sender_modes": [getattr(s, "mode", "custom")
+                                 for s in self.senders],
+                "owner_gate_set": bool(
+                    os.environ.get("GS_TELEGRAM_CHAT_ID")),
+                "autostart": {
+                    "opted_out": os.environ.get(
+                        "GS_AUTOSTART_SELF_INSTALL") == "0",
+                    "applicable": _platform.system() == "Windows",
+                    "log_present": auto_log.exists(),
+                    "last_line": last_line,
+                },
+                "export_fx": fx,
+                "registry": {
+                    "total": len(playbooks),
+                    "executing": len([
+                        p for p in playbooks
+                        if self._executes(p.name)
+                        and p.name not in self.cfg.disabled_playbooks]),
+                    "disabled": list(self.cfg.disabled_playbooks),
+                },
+                "account": acct,
+            }
+            checks = run_preflight(snap)
+            text = render_preflight(
+                checks, code_version=_code_version())
+            print(f"MT5 startup: {text}", flush=True)
+            self.journal.log_note(f"mt5: preflight\n{text}")
+            self._send_alert(text)
+        except Exception as exc:  # noqa: BLE001 - loud, never fatal
+            print(f"MT5 startup: PREFLIGHT ITSELF BROKE: {exc!r}",
+                  flush=True)
+            self._note_tg_failure(f"preflight broke: {exc!r}")
+
     def _send_startup_ping(self, acct: dict) -> None:
         """One Telegram 'engine started' ping per process start.
 
@@ -30887,9 +30983,9 @@ class MT5Runner:
         # Alert recipients mirror signals + trade lifecycle only
         # (owner order 2026-12-12): warnings, recaps, status and
         # command replies stay owner-only.
-        _mirror = bool(chart_png or chart_pngs) or text.startswith(
-            ("MT5 FILL", "MT5 CLOSE", "MT5 LAYER", "MT5 PENDING",
-             "MT5 BREAKEVEN", "GOLD ·"))
+        from ..alerts.telegram import mirror_worthy
+        _mirror = mirror_worthy(
+            text, has_chart=bool(chart_png or chart_pngs))
         for sender in self.senders:
             try:
                 if chart_pngs and hasattr(sender, "send_photo"):

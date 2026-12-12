@@ -692,3 +692,14 @@ class FVGLimitH4Playbook(FVGLimitPlaybook):
     context_description = (
         "XAUUSD H4, any session. Same first-touch limit "
         "pipeline as fvg_limit, measured earning only on H4.")
+
+    def set_frames(self, m5_df=None, h1_df=None, h4_df=None,
+                   d1_df=None, m15_df=None) -> None:
+        """Earner contract (runner _run_earner threads real
+        frames via set_frames).  Missing here, warmup raised
+        AttributeError and the engine FAILED TO START on main
+        6fce2bc (preflight lane catch, 2026-12-12).  Candidates
+        read ctx.df (the H4 frame) only; frames stored for
+        context parity with other earners."""
+        self._m5, self._h1, self._h4 = m5_df, h1_df, h4_df
+        self._d1, self._m15 = d1_df, m15_df

@@ -100,6 +100,20 @@ class ErrorDeduper:
         return True
 
 
+#: Alert-recipient mirror prefixes (owner order 2026-12-12):
+#: signals + trade lifecycle mirror; status, warnings, recaps
+#: and command replies stay owner-only.  ONE predicate, used by
+#: the runner's _send_alert and probed by startup preflight —
+#: the 2026-12-12 bug was this rule living in one place while
+#: documents/status fanned out from another.
+MIRROR_PREFIXES = ("MT5 FILL", "MT5 CLOSE", "MT5 LAYER",
+                   "MT5 PENDING", "MT5 BREAKEVEN", "GOLD ·")
+
+
+def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
+    return bool(has_chart) or (text or "").startswith(MIRROR_PREFIXES)
+
+
 class TelegramSender:
     def __init__(self, bot_token: str | None = None,
                  chat_id: str | None = None,
