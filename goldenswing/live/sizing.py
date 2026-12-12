@@ -240,10 +240,19 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
         return {"fraction": float(cold_start), "n": n, "win_rate": None,
                 "payoff": None, "full_kelly": None,
                 "source": "cold_start"}
+    # Breakeven (r_net == 0) trades are neither wins nor losses:
+    # counting them as zero-size losses dilutes the average loss,
+    # inflates the payoff ratio b, and overstates Kelly (risk
+    # lane 2026-12-12).  p is over DECIDED trades only.
     wins = [float(r["r_net"]) for r in rows if float(r["r_net"]) > 0]
     losses = [abs(float(r["r_net"])) for r in rows
-              if float(r["r_net"]) <= 0]
-    p = len(wins) / n
+              if float(r["r_net"]) < 0]
+    decided = len(wins) + len(losses)
+    if decided == 0:
+        return {"fraction": float(floor), "n": n, "win_rate": None,
+                "payoff": None, "full_kelly": None,
+                "source": "journal", "decided": 0}
+    p = len(wins) / decided
     q = 1.0 - p
     if not losses:
         # No losing trade yet: b is unbounded, f* -> p; the payoff
@@ -263,7 +272,8 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     fraction = float(min(max(kelly_mult * full, floor), cap)) \
         if full is not None else float(floor)
     return {"fraction": fraction, "n": n, "win_rate": p, "payoff": b,
-            "full_kelly": full, "source": "journal"}
+            "full_kelly": full, "source": "journal",
+            "decided": decided}
 
 
 # ------------------------------------------------------------- RiskPool

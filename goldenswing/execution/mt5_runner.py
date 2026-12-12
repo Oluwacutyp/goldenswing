@@ -19507,6 +19507,24 @@ class MT5Runner:
             evidence = dict(evidence)
             evidence["fraction"] = fraction
             evidence["cap_applied"] = True
+        # Streak throttle (risk lane 2026-12-12, measured in
+        # scripts/risk_sizing_sim.py): after >=3 consecutive
+        # losses the fraction halves.  On the negative-edge
+        # stress stream ruin P fell 0.038 -> 0.000 and median
+        # max DD 0.471 -> 0.288; on the positive scenario it
+        # costs ~10% median terminal equity.  The 6-loss halt
+        # still decides stopping; this only sizes smaller
+        # inside a losing run.
+        try:
+            _streak = int(self.guards.state.get(
+                "consecutive_losses", 0))
+        except Exception:  # noqa: BLE001 - no streak read, no throttle
+            _streak = 0
+        if _streak >= 3:
+            fraction *= 0.5
+            evidence = dict(evidence)
+            evidence["fraction"] = fraction
+            evidence["streak_throttle"] = _streak
         if playbook is not None or cap is not None:
             # The desk path names its population + cap on the
             # evidence, so the record reconstructs the size; the
@@ -23061,6 +23079,7 @@ class MT5Runner:
             abs(float(sig.entry_ref) - stop0), lots)
         decision = self.guards.check_new_trade(
             balance=float(acct.get("balance", 0.0)),
+            equity=float(acct.get("equity", 0.0) or 0.0) or None,
             open_risk_money=open_risk, new_risk_money=new_risk,
             open_count=self._open_slot_count(),
             unstopped_positions=unstopped,
@@ -23128,6 +23147,7 @@ class MT5Runner:
             open_risk, unstopped = self._open_risk_state(spec)
             decision = self.guards.check_new_trade(
                 balance=float(acct.get("balance", 0.0)),
+                equity=float(acct.get("equity", 0.0) or 0.0) or None,
                 open_risk_money=open_risk,
                 new_risk_money=new_risk,
                 open_count=self._open_slot_count(),

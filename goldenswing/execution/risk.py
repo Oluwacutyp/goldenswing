@@ -364,7 +364,8 @@ class RiskGuards:
     def check_new_trade(self, *, balance: float, open_risk_money: float,
                         new_risk_money: float, open_count: int,
                         unstopped_positions: int = 0,
-                        new_position: bool = True) -> GuardDecision:
+                        new_position: bool = True,
+                        equity: float | None = None) -> GuardDecision:
         """May one more trade, risking ``new_risk_money``, open now?
 
         ``new_position`` is False for a LAYER (management of a held
@@ -381,6 +382,18 @@ class RiskGuards:
             return GuardDecision(False, f"balance must be positive (got {balance})")
         self.note_balance(balance)
         st = self._state
+        # Live floating drawdown (risk lane 2026-12-12): the halt
+        # previously latched only on close/partial, so equity could
+        # breach the daily 15% intraday on open positions while
+        # new trades kept opening.  When the caller supplies live
+        # equity, a breach latches here, before any new risk.
+        if equity is not None and not st["halted"]:
+            reason = self._drawdown_reason(equity)
+            if reason:
+                st["halted"] = True
+                st["halt_reason"] = reason
+                st["halt_causes"] = ["drawdown"]
+                self._save()
         if st["halted"]:
             return GuardDecision(False, f"risk halt latched: {st['halt_reason']}")
         if unstopped_positions > 0 and self.cfg.require_stops:
