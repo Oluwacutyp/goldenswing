@@ -979,6 +979,48 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "+0.077R n=79 halves +0.006/+0.147 "
                  "gate-passing; H1/M15 shapes negative.",
     },
+    "macd_hier_m1": {
+        "route": "macd_hier_m1_native",
+        "detector": "MACD engine setup, D1+H4 EMA200 bias, "
+                    "M1 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy lane). "
+                 "+0.191R PF 1.36 n=144 halves +0.122/+0.261; "
+                 "engine solo negative, hierarchy earns.",
+    },
+    "cisd_ha_hier": {
+        "route": "cisd_ha_hier_native",
+        "detector": "CISD setup, H4 Heikin Ashi bias, "
+                    "M5 HA trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy lane). "
+                 "+0.189R PF 1.39 n=50 halves +0.319/+0.059.",
+    },
+    "cloud_hier_m1": {
+        "route": "cloud_hier_m1_native",
+        "detector": "Ichimoku cloud-break setup, D1+H4 EMA200 "
+                    "bias, M1 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy lane). "
+                 "+0.319R PF 1.67 n=37 halves +0.497/+0.152.",
+    },
+    "cloud_ha_hier": {
+        "route": "cloud_ha_hier_native",
+        "detector": "Cloud-break setup, H4 Heikin Ashi bias, "
+                    "M5 HA trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy lane). "
+                 "+0.192R PF 1.39 n=30 halves +0.367/+0.019; "
+                 "thin sample caveat.",
+    },
+    "fib_hier_m1": {
+        "route": "fib_hier_m1_native",
+        "detector": "Fib continuation 50-61.8% hold, D1+H4 "
+                    "EMA200 bias, M1 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (hierarchy lane). "
+                 "+0.099R PF 1.18 n=86 halves +0.126/+0.073.",
+    },
     "trend_breakout_hold": {
         "route": "trend_breakout_hold_native",
         "detector": "D1/H4 trend conviction >= 2.5, H1 BOS "

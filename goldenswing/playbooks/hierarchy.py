@@ -1,0 +1,438 @@
+"""Multi-timeframe hierarchy earners (hierarchy lane 2026-12-12).
+
+Owner correction: single-timeframe measurement called shapes dead
+that were never measured the way a trader runs them.  Measured
+predeclared (scripts/hierarchy_variants.py, real export, $0.24
+spread, stop-first, sequenced HTF bias -> setup -> LTF trigger,
+Heikin Ashi approaches included), five hierarchy shapes earned
+(exp > 0, both halves > 0, n >= 30) and are registered live:
+
+- ``macd_hier_m1``  MACD engine setups (engine-only) inside
+  D1+H4 EMA200 bias, M1 BOS trigger sequence:
+  +0.191R PF 1.36 n=144 halves +0.122/+0.261.  The MACD engine
+  solo stays unregistered (-0.101R unified exits); in hierarchy
+  it earns.
+- ``cisd_ha_hier``  CISD setups, H4 Heikin Ashi bias, M5 HA
+  trigger: +0.189R PF 1.39 n=50 halves +0.319/+0.059.
+- ``cloud_hier_m1``  Ichimoku cloud-break setups, EMA bias,
+  M1 BOS trigger: +0.319R PF 1.67 n=37 halves +0.497/+0.152.
+- ``cloud_ha_hier``  cloud-break, HA bias + HA trigger:
+  +0.192R PF 1.39 n=30 halves +0.367/+0.019 (thin, named).
+- ``fib_hier_m1``  fib-continuation setups (50-61.8% zone hold),
+  EMA bias, M1 BOS trigger: +0.099R PF 1.18 n=86
+  halves +0.126/+0.073.
+
+Dead after hierarchy+HA measurement (named, not wired):
+reaction, wedge, retracement_trap, v_reversal, fvg_limit
+(non-H4), two_touch, ob_retest — no variant met the wire rule;
+several positive-but-thin cells are in the lane record.
+
+Pipeline is the measured one: bias from last closed HTF bar,
+trigger within 4h of setup close, opposite BOS first kills,
+close beyond stop before trigger kills, entry at trigger close
+(M5 close for M1 triggers), stop = setup stop, target 1.5R,
+timeout 288 M5 bars.  Live scan windows tail-limit the setup
+frames (earner precedent); without threaded frames a producer
+returns [] — hierarchy cannot be measured, never guessed.
+"""
+from __future__ import annotations
+
+from typing import ClassVar
+
+import numpy as np
+import pandas as pd
+
+from ..backtest.harness import Outcome
+from ..contextmap import HuntingGround
+from ..golden.detector import GoldenSignal
+from ..live.atr import atr_series
+from .base import Candidate, EngineContext, Playbook
+from .macd_momentum import MacdMomentumPlaybook
+from .market_maker import gen_triggers
+from .owner_method import Trigger, bos_events, simulate, swings
+from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
+from .strategy_breadth import ichimoku_trades
+
+TF_MIN = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,
+          "D1": 1440}
+_TIMEOUT = 288
+
+
+def heikin_ashi(df):
+    o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
+    lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
+    ha_c = (o + h + lo + c) / 4.0
+    ha_o = np.empty_like(ha_c)
+    if len(c):
+        ha_o[0] = (o[0] + c[0]) / 2.0
+        for i in range(1, len(c)):
+            ha_o[i] = (ha_o[i - 1] + ha_c[i - 1]) / 2.0
+    ha_h = np.maximum(np.maximum(h, ha_o), ha_c)
+    ha_l = np.minimum(np.minimum(lo, ha_o), ha_c)
+    return ha_o, ha_h, ha_l, ha_c
+
+
+def _norm(df):
+    if df is None or len(df) == 0:
+        return None
+    if "time" in df.columns:
+        if pd.api.types.is_datetime64_any_dtype(df["time"]):
+            return df.reset_index(drop=True)
+        out = df.copy()
+        out["time"] = pd.to_datetime(df["time"], utc=True)
+        return out.reset_index(drop=True)
+    out = df.copy()
+    out["time"] = pd.DatetimeIndex(df.index)
+    return out.reset_index(drop=True)
+
+
+class _F:
+    """Frame with bar-end times, EMA200, Heikin Ashi."""
+
+    def __init__(self, tf, df):
+        self.tf = tf
+        self.df = df
+        self.end = (df["time"]
+                    + pd.Timedelta(minutes=TF_MIN[tf])).to_numpy()
+        self.o, self.h, self.lo, self.c = [
+            df[x].to_numpy(float)
+            for x in ("open", "high", "low", "close")]
+        self.ema200 = pd.Series(self.c).ewm(
+            span=200, adjust=False).mean().to_numpy()
+        self.ha = heikin_ashi(df)
+
+    def closed_idx(self, t):
+        return int(np.searchsorted(self.end, t, side="right")) - 1
+
+
+def fib_setups(m15: _F):
+    h, lo, c = m15.h, m15.lo, m15.c
+    atr = atr_series(h, lo, c)
+    sw = swings(h, lo)
+    out, used = [], set()
+    for a in range(len(sw)):
+        for b in range(a + 1, min(a + 4, len(sw))):
+            (ia, pa, ka), (ib, pb, kb) = sw[a], sw[b]
+            if ka == kb or ib - ia > 24 or ib + 2 >= len(c):
+                continue
+            d = 1 if pb > pa else -1
+            if abs(pb - pa) < 3 * atr[ib] or (ib, d) in used:
+                continue
+            lvl618 = pb - d * 0.618 * abs(pb - pa)
+            lvl50 = pb - d * 0.50 * abs(pb - pa)
+            for k in range(ib + 3, min(len(c), ib + 60)):
+                if (c[k] - lvl618) * d < 0:
+                    break
+                if (lo[k] <= lvl50 if d > 0 else h[k] >= lvl50):
+                    out.append((m15.end[k], d,
+                                float(lvl618 - d * 0.1 * atr[k]),
+                                float(c[k])))
+                    used.add((ib, d))
+                    break
+    return out
+
+
+class _HierarchyBase(Playbook):
+    live = True
+    live_threshold = 0.0
+    session_scope = "any"
+    hunting_ground = HuntingGround()
+    regime_scope = "both"
+    target_r = 1.5
+    measured = ""
+    shape = ""
+    bias_kind = "ema"       # ema | ha
+    trigger_kind = "m1_bos"  # m1_bos | ha_m5
+    _scan_tf: ClassVar[str] = "M5"
+
+    def __init__(self, *, spread: float = 0.24) -> None:
+        self.spread = float(spread)
+        self._fr = {}
+
+    def set_frames(self, m5_df=None, h1_df=None, h4_df=None,
+                   d1_df=None, m15_df=None, m1_df=None) -> None:
+        for tf, df in (("M5", m5_df), ("H1", h1_df), ("H4", h4_df),
+                       ("D1", d1_df), ("M15", m15_df),
+                       ("M1", m1_df)):
+            self._fr[tf] = _norm(df)
+
+    # -- setup collectors: (close_time, dir, stop, price) --------
+    def _setups(self, fr):
+        if self.shape == "macd":
+            m1 = fr["M1"]
+            df = m1.df.set_index(pd.DatetimeIndex(m1.df["time"]))
+            ctx = EngineContext(df=df, states=[], years=1.0,
+                                instrument="XAUUSD")
+            return [(m1.end[cand.entry_index],
+                     int(cand.outcome.signal.direction),
+                     float(cand.outcome.signal.invalidation),
+                     float(m1.c[cand.entry_index]))
+                    for cand in MacdMomentumPlaybook().candidates(ctx)]
+        if self.shape == "cisd":
+            m15 = fr["M15"]
+            return [(m15.end[t.index], int(t.direction),
+                     float(t.stop), float(m15.c[t.index]))
+                    for t in gen_triggers(m15.df)
+                    if t.kind == "cisd"]
+        if self.shape == "cloud":
+            m15 = fr["M15"]
+            ich = ichimoku_trades(m15.df, fr["H1"].df, fr["H4"].df)
+            return [(m15.end[i], int(d), float(stop),
+                     float(m15.c[i]))
+                    for (i, d, stop, _n)
+                    in ich.get("cloud_break_nobias", [])]
+        if self.shape == "fib":
+            return fib_setups(fr["M15"])
+        return []
+
+    def _bias_ok(self, fr, t, d):
+        if self.bias_kind == "ha":
+            f = fr["H4"]
+            i = f.closed_idx(t)
+            if i < 200:
+                return False
+            ha_o, _h, _l, ha_c = f.ha
+            return (ha_c[i] - ha_o[i]) * d > 0 and \
+                (ha_c[i] - f.ema200[i]) * d > 0
+        for tf in ("D1", "H4"):
+            f = fr[tf]
+            i = f.closed_idx(t)
+            if i < 200 or (f.c[i] - f.ema200[i]) * d <= 0:
+                return False
+        return True
+
+    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        m5df = _norm(ctx.df)
+        if m5df is None or len(m5df) < 320:
+            return []
+        need = {"M5": m5df, "H1": self._fr.get("H1"),
+                "H4": self._fr.get("H4"), "D1": self._fr.get("D1"),
+                "M15": self._fr.get("M15"), "M1": self._fr.get("M1")}
+        if self.shape in ("cisd", "cloud", "fib") \
+                and need["M15"] is None:
+            return []
+        if self.shape == "macd" and need["M1"] is None:
+            return []
+        if self.trigger_kind == "m1_bos" and need["M1"] is None:
+            return []
+        if need["H4"] is None or need["D1"] is None:
+            return []
+        # live scan windows (tail), warmup preserved by size
+        tail = {"M1": 30000, "M15": 4000, "H1": 4000}
+        fr = {}
+        for tf, df in need.items():
+            if df is None:
+                continue
+            if tf in tail and len(df) > tail[tf]:
+                df = df.iloc[-tail[tf]:].reset_index(drop=True)
+            fr[tf] = _F(tf, df)
+        m5 = fr["M5"]
+        bos1 = bos_events(fr["M1"].df) if "M1" in fr else []
+        bos1_t = np.array([fr["M1"].end[i] for i, _ in bos1]) \
+            if bos1 else np.array([], dtype="datetime64[ns]")
+        ha_o, ha_h, ha_l, ha_c = m5.ha
+
+        def trigger(t, d, stop):
+            deadline = t + np.timedelta64(4, "h")
+            if self.trigger_kind == "ha_m5":
+                a = int(np.searchsorted(m5.end, t, side="right"))
+                for k in range(a, len(m5.c)):
+                    if m5.end[k] > deadline:
+                        return None
+                    if (m5.c[k] - stop) * d <= 0:
+                        return None
+                    rng = max(ha_h[k] - ha_l[k], 1e-12)
+                    if (ha_c[k] - ha_o[k]) * d <= 0:
+                        continue
+                    opp = (ha_h[k] - max(ha_o[k], ha_c[k])) if d > 0 \
+                        else (min(ha_o[k], ha_c[k]) - ha_l[k])
+                    if opp <= 0.25 * rng:
+                        return k, float(m5.c[k])
+                return None
+            j = int(np.searchsorted(bos1_t, t, side="right"))
+            trig = None
+            while j < len(bos1) and bos1_t[j] <= deadline:
+                if bos1[j][1] != d:
+                    return None
+                trig = bos1[j][0]
+                break
+            if trig is None:
+                return None
+            a = int(np.searchsorted(m5.end, t, side="right"))
+            b = int(np.searchsorted(m5.end, fr["M1"].end[trig],
+                                    side="right"))
+            seg = m5.c[a:b]
+            if len(seg) and ((seg - stop) * d <= 0).any():
+                return None
+            idx = m5.closed_idx(fr["M1"].end[trig])
+            if idx < 0:
+                return None
+            return idx, float(m5.c[idx])
+
+        try:
+            setups = sorted(self._setups(fr), key=lambda r: r[0])
+        except Exception:  # noqa: BLE001 — fail closed
+            return []
+        atr = atr_series(m5.h, m5.lo, m5.c)
+        times = pd.DatetimeIndex(m5df["time"])
+        out: list[Candidate] = []
+        active_until = -1
+        for (t, d, stop, _price) in setups:
+            if not self._bias_ok(fr, t, d):
+                continue
+            got = trigger(t, d, stop)
+            if got is None:
+                continue
+            i, entry = got
+            if i <= active_until or i >= len(m5df):
+                continue
+            risk = (entry - stop) * d
+            if risk <= 0 or self.spread / risk > 0.10:
+                continue
+            target = entry + d * self.target_r * risk
+            trig = Trigger(self.shape, i, d, float(entry),
+                           float(stop), float(target))
+            sim = simulate(m5df, trig, spread=self.spread,
+                           timeout=_TIMEOUT)
+            if sim is None:
+                if i != len(m5df) - 1:
+                    continue
+                sim = {"r": -self.spread / risk, "exit": i,
+                       "why": "open"}
+            exit_idx, why = int(sim["exit"]), str(sim["why"])
+            if why == "timeout" and exit_idx == len(m5df) - 1 \
+                    and i + 1 + _TIMEOUT > len(m5df):
+                why = "open"
+            active_until = exit_idx
+            atr_i = float(atr[i])
+            legs = floor_legs(entry, stop, target, d, atr_i)
+            ev = {"trigger": self.shape, "bias": self.bias_kind,
+                  "ltf_trigger": self.trigger_kind,
+                  "measured": self.measured}
+            context = {
+                "entry": entry, "stop": stop, "target": target,
+                "targets": [target], "direction": d, **legs,
+                self.name: ev, "score": SLEEVE_BASE_SCORE,
+                "score_kind": "sleeve_placeholder",
+                "assessment": {
+                    "verdict": ("signal" if legs["floor_passed"]
+                                else "rejected"),
+                    "render": (
+                        f"{self.name} {'LONG' if d > 0 else 'SHORT'}"
+                        f" @ {entry:.2f} stop {stop:.2f} target "
+                        f"{target:.2f} ({self.target_r:.1f}R) — "
+                        f"{self.measured}"),
+                },
+            }
+            sig = GoldenSignal(
+                index=i, timestamp=times[i], direction=d,
+                score=SLEEVE_BASE_SCORE, kind=self.name,
+                factors=[self.name, self.shape],
+                entry_zone=(entry, entry), entry_ref=entry,
+                invalidation=stop, targets=[target], atr=atr_i)
+            sig.live_context = dict(context)
+            out.append(Candidate(
+                playbook=self.name,
+                outcome=Outcome(
+                    signal=sig, entry_index=i, exit_index=exit_idx,
+                    exit_reason=why, r_net=float(sim["r"]),
+                    hold_bars=exit_idx - i),
+                base_score=SLEEVE_BASE_SCORE,
+                thesis=context["assessment"]["render"]
+                + f"; exit {why} {sim['r']:+.3f}R net",
+                context=context))
+        return out
+
+    def check_live_signal(self, signal, ctx: EngineContext,
+                          context: dict | None = None
+                          ) -> tuple[bool, str]:
+        c = context or getattr(signal, "live_context", None) or {}
+        need = ("entry", "stop", "target", "direction", self.name)
+        missing = [k for k in need if k not in c]
+        if missing:
+            return False, f"missing setup facts: {missing}"
+        d = int(c["direction"])
+        entry, stop, target = (float(c["entry"]), float(c["stop"]),
+                               float(c["target"]))
+        risk = (entry - stop) * d
+        if risk <= 0:
+            return False, f"stop on the wrong side (risk {risk:.4f})"
+        if abs((target - entry) * d
+               - self.target_r * risk) > 1e-6 * risk:
+            return False, "target != 1.5R — the measured shape"
+        return True, ""
+
+    def live_signal(self, states: list, t: int, df=None) -> list:
+        if df is None or t < 0 or t >= len(df):
+            return []
+        sub = df.iloc[:t + 1]
+        ctx = EngineContext(df=sub, states=[], years=0.0)
+        return [cand.outcome.signal
+                for cand in self.candidates(ctx)
+                if cand.signal_index == t]
+
+
+class MacdHierM1Playbook(_HierarchyBase):
+    name = "macd_hier_m1"
+    shape = "macd"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.191R n=144 (hierarchy lane)"
+    description = ("MACD engine setups inside D1+H4 EMA200 bias "
+                   "with sequenced M1 BOS trigger")
+    context_description = (
+        "M5 clock. Fires only where a MACD-engine setup completes "
+        "the hierarchy sequence; without threaded M1/H4/D1 frames "
+        "it produces nothing.")
+
+
+class CisdHaHierPlaybook(_HierarchyBase):
+    name = "cisd_ha_hier"
+    shape = "cisd"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = "HA hierarchy +0.189R n=50 (hierarchy lane)"
+    description = ("CISD setups inside H4 Heikin Ashi bias with "
+                   "M5 Heikin Ashi trigger sequence")
+    context_description = (
+        "M5 clock. Without threaded M15/H4/D1 frames it produces "
+        "nothing.")
+
+
+class CloudHierM1Playbook(_HierarchyBase):
+    name = "cloud_hier_m1"
+    shape = "cloud"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.319R n=37 (hierarchy lane)"
+    description = ("Ichimoku cloud-break setups inside D1+H4 "
+                   "EMA200 bias with M1 BOS trigger sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+
+class CloudHaHierPlaybook(_HierarchyBase):
+    name = "cloud_ha_hier"
+    shape = "cloud"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = "HA hierarchy +0.192R n=30 thin (hierarchy lane)"
+    description = ("Cloud-break setups inside H4 Heikin Ashi bias "
+                   "with M5 Heikin Ashi trigger sequence")
+    context_description = (
+        "M5 clock. Without threaded M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+
+class FibHierM1Playbook(_HierarchyBase):
+    name = "fib_hier_m1"
+    shape = "fib"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.099R n=86 (hierarchy lane)"
+    description = ("Fib continuation (50-61.8% hold) inside "
+                   "D1+H4 EMA200 bias with M1 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")

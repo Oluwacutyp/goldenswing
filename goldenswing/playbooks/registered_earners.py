@@ -115,10 +115,11 @@ class _EarnerBase(Playbook):
         self._m5 = self._m15 = self._h1 = self._h4 = self._d1 = None
 
     def set_frames(self, m5_df=None, h1_df=None, h4_df=None,
-                   d1_df=None, m15_df=None) -> None:
+                   d1_df=None, m15_df=None, m1_df=None) -> None:
         self._m5, self._h1 = _norm(m5_df), _norm(h1_df)
         self._h4, self._d1 = _norm(h4_df), _norm(d1_df)
         self._m15 = _norm(m15_df)
+        self._m1 = _norm(m1_df)
 
     @property
     def frames_threaded(self) -> bool:

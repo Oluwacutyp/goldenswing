@@ -44,6 +44,9 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          DoubleTopPlaybook,
                          AuctionValueAcceptancePlaybook,
                          AuctionValueRejectionPlaybook,
+                         CisdHaHierPlaybook, CloudHaHierPlaybook,
+                         CloudHierM1Playbook, FibHierM1Playbook,
+                         MacdHierM1Playbook,
                          FVGEdgeM15Playbook, FVGLimitH4Playbook,
                          FVGLimitPlaybook,
                          FVGMidlinePlaybook,
@@ -650,6 +653,24 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # H1/M15 negative).  Registry 64 -> 65.
     PlaybookSpec("fvg_limit_h4", FVGLimitH4Playbook,
                  "H4", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    # Hierarchy lane 2026-12-12: shapes dead solo earn in
+    # HTF bias -> setup -> LTF trigger sequence (HA included).
+    # Registry 65 -> 70.
+    PlaybookSpec("macd_hier_m1", MacdHierM1Playbook,
+                 "M5", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    PlaybookSpec("cisd_ha_hier", CisdHaHierPlaybook,
+                 "M5", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    PlaybookSpec("cloud_hier_m1", CloudHierM1Playbook,
+                 "M5", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    PlaybookSpec("cloud_ha_hier", CloudHaHierPlaybook,
+                 "M5", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    PlaybookSpec("fib_hier_m1", FibHierM1Playbook,
+                 "M5", ROUTE_NATIVE,
                  management_horizon="intraday"),
 )
 

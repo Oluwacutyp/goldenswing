@@ -203,6 +203,9 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          BreakerMidpointM15Playbook,
                          BreakerSeqPlaybook, DiamondDnPlaybook,
                          DoubleTopPlaybook,
+                         CisdHaHierPlaybook, CloudHaHierPlaybook,
+                         CloudHierM1Playbook, FibHierM1Playbook,
+                         MacdHierM1Playbook,
                          FVGEdgeM15Playbook, FVGLimitH4Playbook,
                          FVGLimitPlaybook,
                          FVGMidlinePlaybook,
@@ -28750,6 +28753,13 @@ class MT5Runner:
                                  "M15"),
         "breaker_midpoint_h1": (BreakerMidpointH1Playbook, "H1"),
         "fvg_limit_h4": (FVGLimitH4Playbook, "H4"),
+        # Hierarchy earners (hierarchy lane): HTF bias -> setup
+        # -> LTF trigger sequence, M5 clock.
+        "macd_hier_m1": (MacdHierM1Playbook, "M5"),
+        "cisd_ha_hier": (CisdHaHierPlaybook, "M5"),
+        "cloud_hier_m1": (CloudHierM1Playbook, "M5"),
+        "cloud_ha_hier": (CloudHaHierPlaybook, "M5"),
+        "fib_hier_m1": (FibHierM1Playbook, "M5"),
     }
 
     def _run_earner(self, name, stats: dict | None = None, *,
@@ -28766,7 +28776,8 @@ class MT5Runner:
                           self._stack.frames.get("H1"),
                           self._stack.frames.get("H4"),
                           self._stack.frames.get("D1"),
-                          m15_df=self._stack.frames.get("M15"))
+                          m15_df=self._stack.frames.get("M15"),
+                          m1_df=self._stack.frames.get("M1"))
         except TypeError:
             # owner_shape's set_frames takes (m5, h1, h4).
             pb.set_frames(self._stack.frames.get("M5"),
