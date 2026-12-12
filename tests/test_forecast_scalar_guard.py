@@ -147,7 +147,7 @@ def _bundle(frames, clf_up=None, clf_dn=None):
         "dn": {"a": clf_dn or _Clf(0.30), "b": _Clf(0.40)},
     }
     return {
-        "version": "forecast-bundle-v2", "feature_set": "mtf-v2",
+        "version": "forecast-bundle-v3", "feature_set": "mtf-v3",
         "trained_through": "2026-09-01", "trained_at": "2026-09-01",
         "features": list(X.columns),
         "horizons": {24: {"models": models}},
@@ -268,8 +268,8 @@ def _full_bundle(frames, up_ps=(0.70, 0.60), dn_ps=(0.30, 0.40)):
                                 "dn": models(dn_ps)}}
                 for h in (12, 24, 72, 168, 360)}
     return {
-        "version": "forecast-bundle-v2", "symbol": "XAUUSD",
-        "feature_set": "mtf-v2", "features": list(X.columns),
+        "version": "forecast-bundle-v3", "symbol": "XAUUSD",
+        "feature_set": "mtf-v3", "features": list(X.columns),
         "trained_through": str(frames["H1"].index[-1]),
         "trained_at": "2026-09-01T00:00:00+00:00",
         "models": {"up": models(up_ps), "dn": models(dn_ps)},

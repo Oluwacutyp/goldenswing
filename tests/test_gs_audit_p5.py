@@ -166,15 +166,17 @@ def test_check_cutoff_refuses_future_timestamp():
 
 def test_leaked_mtf_frame_fails():
     frames = _frames(future_bar=True)
-    # as_of is the last REAL bar: only the leaked bar is after it.
-    as_of = pd.Timestamp("2026-09-12T07:00:00Z")
+    # as_of is the last REAL bar's CLOSE (open-stamped frames,
+    # mtf-v3): only the leaked bar closes after it.
+    as_of = pd.Timestamp("2026-09-12T08:00:00Z")
     with pytest.raises(ValueError, match="look-ahead"):
         build_mtf_frame(frames, as_of=as_of)
 
 
 def test_clean_mtf_frame_builds():
     frames = _frames()
-    as_of = pd.Timestamp("2026-09-12T07:00:00Z")
+    # Decision instant = last bar's close (open stamp + 1h).
+    as_of = pd.Timestamp("2026-09-12T08:00:00Z")
     X = build_mtf_frame(frames, as_of=as_of)
     assert len(X) > 0
 

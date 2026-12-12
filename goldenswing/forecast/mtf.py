@@ -10,11 +10,22 @@ aligned to H1 row times by as-of merge, so no feature ever reads
 a future bar. Labels still count H1 bars (horizons are defined in
 H1 bars), but their inputs are multi-timeframe.
 
-Bundle format v2 ("forecast-bundle-v2", feature_set "mtf-v2").
+Bundle format v3 ("forecast-bundle-v3", feature_set "mtf-v3").
 mtf-v2 (gap-sweep): _atr is the canonical Wilder ATR
 (live/atr.atr_series); mtf-v1 used a simple rolling mean under a
 "Wilder-style" docstring, so v1 bundles are refused and retrained
 rather than scored against a different feature distribution.
+mtf-v3 (forecast honesty round 2): stamp alignment. Live stack
+frames are OPEN-stamped (MT5 bar opens; hierarchy._causal_window
+stamp="open" is the same convention) while the gate's resampled
+frames are CLOSE-stamped. The as-of merge compared stamps
+directly, so live training rows read the H4/D1 bar containing
+their decision instant — closing up to +3h/+23h after it — while
+the closed-only serving row could not: train/serve skew on 18 of
+51 columns. Frames are now normalized to close stamps at entry
+(``stamp="open"`` default, the stack convention; the gate passes
+``stamp="close"``), and v2 bundles — trained on leaked features —
+are refused and retrained.
 Ranks are percentiles of a fresh score against the TRAINING rows'
 score distribution (reference quantiles stored in the bundle), so
 a single fresh row can be scored without a history frame.
@@ -35,11 +46,49 @@ from .labels import HORIZONS, build_labels_for_horizon, spec_for
 from .structure import chop_member, structure_member
 from .walkforward import make_models
 
-BUNDLE_VERSION = "forecast-bundle-v2"
-FEATURE_SET = "mtf-v2"
+BUNDLE_VERSION = "forecast-bundle-v3"
+FEATURE_SET = "mtf-v3"
 
 # Timeframes the forecast reads, in stack-frame key form.
 MTF_TFS = ("M5", "M15", "H1", "H4", "D1")
+
+#: Bar duration per TF (minutes), for open->close stamp
+#: normalization. Mirrors live.hierarchy.TF_MINUTES for the TFs
+#: with a fixed duration; MN1 is calendar-exact and never a
+#: forecast input, so it is absent rather than approximated.
+TF_MINUTES = {"M1": 1.0, "M3": 3.0, "M5": 5.0, "M15": 15.0,
+              "M30": 30.0, "H1": 60.0, "H2": 120.0, "H4": 240.0,
+              "D1": 1440.0, "W1": 10080.0}
+
+
+def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
+    """Frames normalized to CLOSE stamps (stamp = bar close).
+
+    ``stamp="open"`` (the live stack convention: MT5 bar opens
+    converted to UTC) shifts every fixed-duration TF's index by
+    its bar duration, so an as-of merge on the stamps compares
+    bar ENDS — a source bar is eligible for a decision instant
+    iff it had closed by then. ``stamp="close"`` (the gate's
+    resampled frames) passes through untouched. Comparing open
+    stamps directly is the leak this exists to prevent: an H1
+    row stamped at its open would read the H4/D1 bar that merely
+    CONTAINS that hour, whose close is hours in the row's future.
+    """
+    if stamp == "close":
+        return dict(frames)
+    if stamp != "open":
+        raise ValueError(
+            f"stamp must be 'open' or 'close', got {stamp!r}")
+    out = {}
+    for tf, frame in frames.items():
+        minutes = TF_MINUTES.get(tf)
+        if frame is None or len(frame) == 0 or minutes is None:
+            out[tf] = frame
+            continue
+        shifted = frame.copy()
+        shifted.index = frame.index + pd.Timedelta(minutes=minutes)
+        out[tf] = shifted
+    return out
 
 # Per-timeframe trailing windows (in that TF's own bars). The
 # stacked warmup is 63 bars: ATR needs 14 bars, and the trailing
@@ -117,23 +166,29 @@ def _tf_features(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
     return out.replace([np.inf, -np.inf], np.nan)
 
 
-def build_mtf_frame(frames: dict, *, as_of=None) -> pd.DataFrame:
+def build_mtf_frame(frames: dict, *, as_of=None,
+                    stamp: str = "open") -> pd.DataFrame:
     """One feature row per H1 bar, from the actual stack frames.
 
     ``frames`` maps TF -> closed-bar OHLC DataFrame (UTC
-    DatetimeIndex, sorted). H1 sets the row times; every other TF
-    contributes its last closed bar at or before each H1 time
-    (as-of merge — never a future bar). A TF with no frame is
-    skipped (its columns simply don't exist); rows missing any
-    present TF's warmup are dropped. Returns the usable rows only.
+    DatetimeIndex, sorted), stamped at bar OPEN by default (the
+    live stack convention; ``stamp="close"`` for the gate's
+    resampled frames). Frames are normalized to close stamps
+    first, so row times are H1 decision instants (bar closes)
+    and every other TF contributes its last bar CLOSED at or
+    before each decision instant (as-of merge on bar ends —
+    never a future bar). A TF with no frame is skipped (its
+    columns simply don't exist); rows missing any present TF's
+    warmup are dropped. Returns the usable rows only.
 
     ``as_of`` (audit P5 look-ahead guard): the decision instant.
-    When given, every frame bar dated after it is refused with
+    When given, every frame bar closing after it is refused with
     ValueError — a frame built from a later snapshot must not
     score as if it were the decision instant.
     """
     from .lookahead import frame_cutoff
 
+    frames = close_stamped_frames(frames, stamp=stamp)
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
         raise ValueError("cannot build MTF frame: no H1 frame")
@@ -459,14 +514,17 @@ def _rank_from_quantiles(score: float, quantiles) -> float:
 
 
 def train_from_frames(frames: dict, out_path: str | Path, *,
-                      as_of=None) -> dict:
-    """Train a v2 MTF bundle from the engine's own stack frames and
+                      as_of=None, stamp: str = "open") -> dict:
+    """Train a v3 MTF bundle from the engine's own stack frames and
     save it atomically. Raises ValueError on failed data-quality
     gates — the caller records the precise reason and the old bundle
     (if any) stays untouched. Returns a metadata summary.
 
     ``as_of`` is the decision instant; when given, any frame bar
-    after it is refused (audit P5 look-ahead guard)."""
+    closing after it is refused (audit P5 look-ahead guard).
+    ``stamp`` is the frames' stamp convention (see
+    ``close_stamped_frames``); normalization happens once here so
+    features, labels, and ``trained_through`` share close stamps."""
     try:
         import joblib
     except ImportError:
@@ -476,6 +534,7 @@ def train_from_frames(frames: dict, out_path: str | Path, *,
         raise ValueError(
             "cannot train: joblib is not installed on this host")
 
+    frames = close_stamped_frames(frames, stamp=stamp)
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
         raise ValueError("cannot train: no H1 frame")
@@ -484,7 +543,7 @@ def train_from_frames(frames: dict, out_path: str | Path, *,
     for col in ("open", "high", "low", "close"):
         if col not in h1.columns:
             raise ValueError(f"cannot train: H1 frame lacks '{col}'")
-    X = build_mtf_frame(frames, as_of=as_of)
+    X = build_mtf_frame(frames, as_of=as_of, stamp="close")
     if len(X) < MIN_USABLE_ROWS_TRAIN:
         raise ValueError(
             f"cannot train: too few usable MTF rows "
@@ -619,16 +678,19 @@ def _frames_fingerprint(frames: dict) -> str:
         return ""
 
 
-def last_mtf_row(frames: dict, *, as_of=None) -> pd.DataFrame:
+def last_mtf_row(frames: dict, *, as_of=None,
+                 stamp: str = "open") -> pd.DataFrame:
     """The last MTF row for these frames — cached behind the
     content fingerprint, rebuilt only when the frames changed.
     An empty frame (no usable rows) is returned empty, not
     raised: the callers report that state in their own words.
 
     ``as_of`` is the decision instant; when given, any frame bar
-    after it is refused (audit P5 look-ahead guard). The check
-    runs before the cache lookup, so a leaked frame cannot slip
-    through on a cached row."""
+    closing after it is refused (audit P5 look-ahead guard). The
+    check runs before the cache lookup, so a leaked frame cannot
+    slip through on a cached row. ``stamp`` is the frames' stamp
+    convention (see ``close_stamped_frames``)."""
+    frames = close_stamped_frames(frames, stamp=stamp)
     if as_of is not None:
         from .lookahead import frame_cutoff
 
@@ -638,7 +700,7 @@ def last_mtf_row(frames: dict, *, as_of=None) -> pd.DataFrame:
     if fp and _LAST_ROW_CACHE["fingerprint"] == fp \
             and _LAST_ROW_CACHE["row"] is not None:
         return _LAST_ROW_CACHE["row"]
-    X = build_mtf_frame(frames, as_of=as_of)
+    X = build_mtf_frame(frames, as_of=as_of, stamp="close")
     row = X.iloc[[-1]] if len(X) else X
     if fp:
         _LAST_ROW_CACHE.update(fingerprint=fp, row=row)
@@ -647,7 +709,7 @@ def last_mtf_row(frames: dict, *, as_of=None) -> pd.DataFrame:
 
 def score_last_row(frames: dict, bundle: dict,
                    X_row: pd.DataFrame | None = None,
-                   *, as_of=None
+                   *, as_of=None, stamp: str = "open"
                    ) -> tuple[dict | None, str]:
     """Score the last H1 row's MTF features against a validated
     bundle. Returns (ForecastRanks-like dict, note) — ranks are
@@ -660,12 +722,15 @@ def score_last_row(frames: dict, bundle: dict,
     frames costs ~10ms, not another ~300ms frame build.
 
     ``as_of`` is the decision instant; when given, any frame bar
-    after it is refused (audit P5 look-ahead guard)."""
+    closing after it is refused (audit P5 look-ahead guard).
+    ``stamp`` is the frames' stamp convention; ``bar_time`` in
+    the result is the scored bar's CLOSE (the decision instant)."""
     from .mt5 import ForecastRanks  # local import: mt5 owns the rank type
 
     try:
+        frames = close_stamped_frames(frames, stamp=stamp)
         row = X_row if X_row is not None \
-            else last_mtf_row(frames, as_of=as_of)
+            else last_mtf_row(frames, as_of=as_of, stamp="close")
     except Exception as exc:  # noqa: BLE001 — scoring honesty
         return None, f"cannot build MTF frame: {exc}"
     if len(row) == 0:

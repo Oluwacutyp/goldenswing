@@ -91,7 +91,8 @@ import numpy as np
 import pandas as pd
 
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
-from .mtf import FEATURE_SET, _atr, build_mtf_frame, last_mtf_row
+from .mtf import (FEATURE_SET, _atr, build_mtf_frame,
+                  close_stamped_frames, last_mtf_row)
 from .outlook import (DEADBAND_SIGMA, INTERVAL_COVERAGE,
                       TRAINED_METHOD)
 
@@ -443,12 +444,18 @@ def train_trained(frames: dict, out_path: str | Path, *,
             "cannot train F2: joblib is not installed on this host")
 
     frames = _slice_frames(frames, through)
+    # Stack frames are open-stamped; normalize to close stamps so
+    # features and labels share decision instants (mtf-v3: the
+    # open-stamp as-of merge leaked the containing H4/D1 bar into
+    # training rows). Slicing stays in the caller's stamp space,
+    # before normalization, so ``through`` keeps its meaning.
+    frames = close_stamped_frames(frames, stamp="open")
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
         raise ValueError("cannot train F2: no H1 frame")
     if not isinstance(h1.index, pd.DatetimeIndex):
         raise ValueError("cannot train F2: H1 needs a DatetimeIndex")
-    X = build_mtf_frame(frames)
+    X = build_mtf_frame(frames, stamp="close")
     if len(X) < MIN_TRAIN_ROWS:
         raise ValueError(
             f"cannot train F2: too few usable MTF rows "
@@ -515,6 +522,13 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
         return False, (f"artifact version "
                        f"{artifact.get('version')!r} != "
                        f"{ARTIFACT_VERSION!r}")
+    if artifact.get("feature_set") != FEATURE_SET:
+        # Pre-mtf-v3 artifacts trained on open-stamp-leaked
+        # features; scoring them on aligned features is the
+        # train/serve skew in reverse. Refuse -> retrain.
+        return False, (f"artifact feature_set "
+                       f"{artifact.get('feature_set')!r} != "
+                       f"{FEATURE_SET!r}")
     feats = artifact.get("features")
     if not isinstance(feats, list) or not feats:
         return False, "artifact has no feature list"

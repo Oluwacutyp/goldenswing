@@ -200,7 +200,9 @@ def main() -> int:
     extra.index = extra.index + pd.Timedelta(hours=5)
     leaked["H1"] = pd.concat([frames["H1"], extra])
     try:
-        build_mtf_frame(leaked, as_of=as_of)
+        # Resampled frames are CLOSE-stamped (resample_bars);
+        # live stack frames are open-stamped (the default).
+        build_mtf_frame(leaked, as_of=as_of, stamp="close")
         print("LOOK-AHEAD GUARD: FAILED — a frame with a future "
               "bar was accepted")
         guard_ok = False
@@ -209,7 +211,7 @@ def main() -> int:
               f"as_of ({exc})")
         guard_ok = True
 
-    X = build_mtf_frame(frames, as_of=as_of)
+    X = build_mtf_frame(frames, as_of=as_of, stamp="close")
     print(f"MTF frame: {len(X)} usable rows "
           f"({X.index.min()} .. {X.index.max()})")
 

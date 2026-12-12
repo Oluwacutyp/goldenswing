@@ -64,7 +64,7 @@ def test_forecast_atr_is_canonical_wilder():
     assert np.isnan(got[:13]).all()  # warmup stays unmeasured
     np.testing.assert_allclose(got[13:], want[13:], rtol=1e-12)
     # feature distribution changed -> old bundles must be refused
-    assert FEATURE_SET == "mtf-v2"
+    assert FEATURE_SET == "mtf-v3"
 
 
 def test_log_note_context_cannot_override_type_or_text(tmp_path):

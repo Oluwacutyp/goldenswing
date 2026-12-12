@@ -339,14 +339,15 @@ def _walk_frame(n, freq, start=3672.0, vol=0.003, seed=7):
 
 def _frames():
     # Sized so every TF's warmup fills: the ATR-percentile rank
-    # needs 50 bars per TF, so D1 needs 50+ days and H1 must
-    # span them (63 days here -> ~300 usable MTF rows).
+    # needs 50 bars per TF, so D1 needs 63 closed days before a
+    # row is usable (open-stamped frames, mtf-v3: the 63rd D1
+    # bar counts only once it closes) and H1 must span past it.
     return {
-        "H1": _walk_frame(1500, "h"),
-        "M5": _walk_frame(18000, "5min", vol=0.001),
-        "M15": _walk_frame(6000, "15min", vol=0.0015),
-        "H4": _walk_frame(375, "4h", vol=0.006),
-        "D1": _walk_frame(63, "D", vol=0.012),
+        "H1": _walk_frame(1700, "h"),
+        "M5": _walk_frame(20400, "5min", vol=0.001),
+        "M15": _walk_frame(6800, "15min", vol=0.0015),
+        "H4": _walk_frame(425, "4h", vol=0.006),
+        "D1": _walk_frame(70, "D", vol=0.012),
     }
 
 
@@ -359,7 +360,7 @@ def _synthetic_bundle(features):
     retrain threshold)."""
     from sklearn.linear_model import LogisticRegression
 
-    from goldenswing.forecast.mtf import BUNDLE_VERSION
+    from goldenswing.forecast.mtf import BUNDLE_VERSION, FEATURE_SET
 
     rng = np.random.default_rng(7)
     horizons = {}
@@ -378,7 +379,7 @@ def _synthetic_bundle(features):
              for h in (12, 24, 72, 168, 360)}
     return {"features": features, "horizons": horizons,
             "ref_quantiles": ref_q, "version": BUNDLE_VERSION,
-            "symbol": "XAUUSD", "feature_set": "mtf-v2",
+            "symbol": "XAUUSD", "feature_set": FEATURE_SET,
             "models": horizons[12]["models"],
             "trained_at": "2025-01-01 00:00:00",
             "trained_through": "2025-01-01 00:00:00"}
@@ -414,8 +415,9 @@ def test_last_row_cache_rebuilds_when_frames_change():
     frames2["H1"] = pd.concat([h1, extra])
     row3 = last_mtf_row(frames2)
     assert row3 is not row1
-    # the rebuilt row belongs to the appended H1 bar
-    assert row3.index[0] == h1.index[-1] + pd.Timedelta(hours=1)
+    # the rebuilt row belongs to the appended H1 bar: row time
+    # is its CLOSE (open stamp + 1h, mtf-v3)
+    assert row3.index[0] == h1.index[-1] + pd.Timedelta(hours=2)
 
 
 def test_bundle_accrual_reuses_a_passed_bundle(tmp_path):

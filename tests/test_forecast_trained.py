@@ -62,7 +62,10 @@ def trained(tmp_path_factory):
 def test_train_summary_and_artifact_stamps(trained):
     frames, _path, summary, service = trained
     assert summary["version"] == TRAINED_METHOD
-    assert summary["trained_through"] == str(frames["H1"].index[-1])
+    # trained_through is the last bar's CLOSE (mtf-v3 stamp
+    # alignment): stack frames are open-stamped, +1h for H1.
+    assert summary["trained_through"] == str(
+        frames["H1"].index[-1] + pd.Timedelta(hours=1))
     assert 24 in summary["horizons"]
     art, note = service.artifact()
     assert art is not None, note
@@ -83,7 +86,8 @@ def test_predict_fields_mirror_the_f1_shape(trained):
     assert iv["coverage"] == 0.80
     assert fields["trained_at"]
     window = fields["train_window"]
-    assert window["through"] == str(frames["H1"].index[-1])
+    assert window["through"] == str(
+        frames["H1"].index[-1] + pd.Timedelta(hours=1))
     assert window["rows"] >= 500
     assert fields["barriers"] is not None
     assert fields["scenario"] and fields["invalidation"]
@@ -137,7 +141,9 @@ def test_cutoff_future_bars_cannot_influence_the_artifact(tmp_path):
     wild.loc[post, "low"] = wild.loc[post, "low"] * 3.0
     path_b = tmp_path / "b.joblib"
     summary_b = train_trained({"H1": wild}, path_b, through=cut)
-    assert pd.Timestamp(summary_b["trained_through"]) <= cut
+    # Close stamp of the bar opening at the cutoff.
+    assert pd.Timestamp(summary_b["trained_through"]) \
+        <= cut + pd.Timedelta(hours=1)
     svc_b = TrainedOutlook(path_b)
     pred_b = svc_b.predict(truncated, close=close_t, atr=8.0)
 
