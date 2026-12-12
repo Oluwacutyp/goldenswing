@@ -181,12 +181,18 @@ def test_executor_stop_sends_pending_buy_stop():
 
 def test_executor_sell_limit_and_sell_stop():
     ex, fake = _mt5_executor()
+    # Short stops: SL above entry, TP below (fixture carried long
+    # stops until the 2026-12-12 execution audit refused them).
     res = ex.place_order(_request(direction=-1, order_kind="limit",
-                                  order_price=2010.0))
+                                  order_price=2010.0,
+                                  stop_loss=2020.0,
+                                  take_profit=1980.0))
     assert res.ok
     assert fake.sent[-1]["type"] == fake.ORDER_TYPE_SELL_LIMIT
     res = ex.place_order(_request(direction=-1, order_kind="stop",
-                                  order_price=1995.0))
+                                  order_price=1995.0,
+                                  stop_loss=2005.0,
+                                  take_profit=1960.0))
     assert res.ok
     assert fake.sent[-1]["type"] == fake.ORDER_TYPE_SELL_STOP
 

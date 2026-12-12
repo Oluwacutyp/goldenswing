@@ -29,7 +29,15 @@ from .executor import (AccountState, Executor, OrderRequest, OrderResult,
 from .risk import SymbolSpec
 
 #: retcodes that mean "the order went through"
-_DONE = (10009, 10008)          # TRADE_RETCODE_DONE / DONE_PARTIAL->PLACED
+#: 10009 DONE, 10008 PLACED (pending held), 10010 DONE_PARTIAL —
+#: a partial fill IS a fill: treating it as failure and retrying
+#: places a second order beside the filled part (2026-12-12 audit).
+_DONE = (10009, 10008, 10010)
+#: The ONLY retcode a filling-mode retry can fix.  Every other
+#: failure (timeout, no connection, requote, rejection, None)
+#: either definitively did not execute or its outcome is UNKNOWN —
+#: retrying an unknown outcome can duplicate the order.
+_RETRY_FILLING = (10030,)       # TRADE_RETCODE_INVALID_FILL
 _FILLING_FOK_BIT = 1            # SYMBOL_FILLING_FOK
 _FILLING_IOC_BIT = 2            # SYMBOL_FILLING_IOC
 
@@ -483,11 +491,12 @@ class MT5Executor(Executor):
             request = dict(base, type_filling=filling)
             res = mt5.order_send(request)
             if res is None:
-                last = OrderResult(
+                # Outcome UNKNOWN — the order may have executed.
+                # Never retry: reconcile against positions instead.
+                return OrderResult(
                     False, message=f"order_send returned "
                                   f"None: {mt5.last_error()}",
                     reason_code="order.unknown_broker")
-                continue
             if int(res.retcode) in _DONE:
                 return OrderResult(
                     True, ticket=int(getattr(res, "order", 0) or
@@ -502,9 +511,60 @@ class MT5Executor(Executor):
                         f"{getattr(res, 'comment', '')}",
                 retcode=int(res.retcode),
                 reason_code=broker_reason_code(int(res.retcode)))
+            if int(res.retcode) not in _RETRY_FILLING:
+                return last
         return last or OrderResult(
             False, message="no filling mode attempted",
             reason_code="order.no_filling_mode")
+
+    def _deviation_points(self, symbol: str, tick) -> int:
+        """Slippage tolerance in POINTS, covering at least the live
+        spread.  A fixed 20 points on XAUUSDm (point 0.001) is
+        $0.02 against a $0.24 median spread — a requote factory.
+        Floor is the configured deviation; cap $2.00 of tolerance
+        so a blown-out spread never licenses a chase."""
+        dev = int(self.deviation)
+        try:
+            info = self._lib().symbol_info(symbol)
+            point = float(getattr(info, "point", 0.0) or 0.0)
+            spread = float(tick.ask) - float(tick.bid)
+            if point > 0 and spread > 0:
+                dev = max(dev, int(spread / point) + 1)
+                dev = min(dev, max(int(self.deviation),
+                                   int(2.0 / point)))
+        except Exception:  # noqa: BLE001, S110 — deviation sizing
+            pass            # must never break the order path
+        return dev
+
+    @staticmethod
+    def _stops_refusal(direction: int, ref_price: float,
+                       sl: float, tp: float) -> OrderResult | None:
+        """SL/TP on the wrong side of the entry reference is
+        refused pre-send (order.invalid_stops), never sent for
+        the broker to reject — or worse, accept inverted."""
+        if sl:
+            if direction == 1 and sl >= ref_price:
+                return OrderResult(
+                    False, message=f"long SL {sl:.2f} not below "
+                                   f"entry {ref_price:.2f}",
+                    reason_code="order.invalid_stops")
+            if direction == -1 and sl <= ref_price:
+                return OrderResult(
+                    False, message=f"short SL {sl:.2f} not above "
+                                   f"entry {ref_price:.2f}",
+                    reason_code="order.invalid_stops")
+        if tp:
+            if direction == 1 and tp <= ref_price:
+                return OrderResult(
+                    False, message=f"long TP {tp:.2f} not above "
+                                   f"entry {ref_price:.2f}",
+                    reason_code="order.invalid_stops")
+            if direction == -1 and tp >= ref_price:
+                return OrderResult(
+                    False, message=f"short TP {tp:.2f} not below "
+                                   f"entry {ref_price:.2f}",
+                    reason_code="order.invalid_stops")
+        return None
 
     def place_order(self, request: OrderRequest) -> OrderResult:
         """Open one position — dispatching on ``request.order_kind``.
@@ -536,6 +596,12 @@ class MT5Executor(Executor):
             return OrderResult(False, message=f"no tick for {symbol}",
                                reason_code="order.no_tick")
         price = float(tick.ask) if request.direction == 1 else float(tick.bid)
+        refusal = self._stops_refusal(
+            1 if request.direction == 1 else -1, price,
+            float(request.stop_loss or 0.0),
+            float(request.take_profit or 0.0))
+        if refusal is not None:
+            return refusal
         comment = (f"GS:{request.alert_id}" if request.alert_id
                    else "GS")[:31]
         base = {
@@ -547,7 +613,7 @@ class MT5Executor(Executor):
             "price": price,
             "sl": float(request.stop_loss),
             "tp": float(request.take_profit) if request.take_profit else 0.0,
-            "deviation": self.deviation,
+            "deviation": self._deviation_points(symbol, tick),
             "magic": int(request.magic or self.magic),
             "comment": comment,
             "type_time": mt5.ORDER_TIME_GTC,
@@ -613,6 +679,12 @@ class MT5Executor(Executor):
                                    f"bid {bid:.2f} {snap}",
                     reason_code="order.wrong_sided_price",
                     bid=bid, ask=ask)
+        refusal = self._stops_refusal(
+            1 if request.direction > 0 else -1, price,
+            float(request.stop_loss or 0.0),
+            float(request.take_profit or 0.0))
+        if refusal is not None:
+            return refusal
         order_type = {
             (1, "limit"): mt5.ORDER_TYPE_BUY_LIMIT,
             (-1, "limit"): mt5.ORDER_TYPE_SELL_LIMIT,
@@ -732,7 +804,9 @@ class MT5Executor(Executor):
         return OrderResult(
             False, ticket=ticket,
             message=f"modify failed: {mt5.last_error() if res is None else res.comment}",
-            retcode=int(res.retcode) if res is not None else None)
+            retcode=int(res.retcode) if res is not None else None,
+            reason_code=broker_reason_code(
+                int(res.retcode) if res is not None else None))
 
     #: MT5 DEAL_REASON_* -> journal words.
     _DEAL_REASONS = {0: "client", 1: "mobile", 2: "web", 3: "expert",
@@ -813,6 +887,23 @@ class MT5Executor(Executor):
         p = raw[0]
         vol = float(volume) if volume is not None else float(p.volume)
         vol = min(vol, float(p.volume))
+        if volume is not None and vol < float(p.volume):
+            # Partial close: round DOWN to the broker volume step;
+            # a sub-minimum remainder is refused, never sent raw.
+            try:
+                info = mt5.symbol_info(p.symbol)
+                step = float(getattr(info, "volume_step", 0.0) or 0.0)
+                vmin = float(getattr(info, "volume_min", 0.0) or 0.0)
+            except Exception:  # noqa: BLE001 — spec read must not
+                step = vmin = 0.0  # break the close path
+            if step > 0:
+                vol = round(int(vol / step) * step, 8)
+            if vol <= 0 or (vmin > 0 and vol < vmin):
+                return OrderResult(
+                    False, ticket=int(ticket),
+                    message=f"partial close volume {volume} below "
+                            f"broker minimum after step rounding",
+                    reason_code="order.invalid_close_volume")
         tick = mt5.symbol_info_tick(p.symbol)
         if tick is None:
             return OrderResult(False, message=f"no tick for {p.symbol}")
@@ -824,7 +915,7 @@ class MT5Executor(Executor):
             "type": mt5.ORDER_TYPE_SELL if is_long else mt5.ORDER_TYPE_BUY,
             "position": int(ticket),
             "price": float(tick.bid) if is_long else float(tick.ask),
-            "deviation": self.deviation,
+            "deviation": self._deviation_points(p.symbol, tick),
             "magic": int(getattr(p, "magic", 0) or self.magic),
             "comment": "GS close",
             "type_time": mt5.ORDER_TIME_GTC,
