@@ -1,0 +1,321 @@
+"""Post-Dec-11 fresh-data forecast pipeline — automatic retrain
++ gate evaluation as new bars accumulate.
+
+Why this exists: the 2026-12-12 fresh-gate lane measured the
+Oct 20–Dec 11 window once and it failed honestly (anti-
+predictive confident tail, every variant). That window is now
+measured-once: any future PASS claim needs data no lane has
+graded. This module is the standing machine for that data.
+
+PREDECLARED DESIGN — written before any post-Dec-11 number
+exists, and frozen in code:
+
+- Fresh window: decision instants >= 2026-12-12 00:00 UTC.
+  Nothing before that can ever count toward a PASS here.
+- Prequential blocks: fresh labelled rows are graded in
+  complete blocks of ``BLOCK_BARS`` H1 rows. Block k is
+  predicted by a model trained ONLY on rows whose 24-bar
+  label window ends before block k opens (horizon purge);
+  block k then joins the training pool for block k+1. Every
+  fresh row is therefore out-of-sample exactly once, the
+  retrain is automatic as bars accumulate, and there is no
+  holdout left to tune to — the cumulative verdict is over
+  rows no fitted model had seen.
+- Variants, predeclared in order (regime = causal labels at
+  the decision bar: trend = close vs EMA200 sign, vol = ATR%
+  above its trailing-500 median):
+    1. expanding_all      — every purged row trains
+    2. trend_matched      — same-trend rows only
+    3. vol_matched        — same-vol-regime rows only
+    4. trend_vol_matched  — both matched
+  A matched variant with too few train rows for a block
+  abstains on that block (recorded, never backfilled with
+  the all-rows model — that would be a different variant).
+- Gates: p5-gates-v1 unchanged, threshold 0.60, raw probs
+  drive AUC/stability/firing, calibrated probs drive ECE
+  (the fresh-gate lane's convention).
+- Selection: the FIRST variant in predeclared order whose
+  cumulative verdict passes all four gates goes live.
+  Picking the best-scoring variant after seeing the numbers
+  would be selection on the test set; order is the rule.
+- No shadow: live_allowed is True only on that honest PASS.
+  Until then the evidence vote stays blocked (see
+  execution/forecast_evidence.forecast_block's fresh_gate).
+  Flipping an anti-predictive signal is tuning to the fresh
+  window and is not done, here or anywhere.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from .governance import evaluate_gates
+
+FRESH_START = pd.Timestamp("2026-12-12", tz="UTC")
+BLOCK_BARS = 168          # one trading week of H1 rows
+HORIZON = 24
+THRESHOLD = 0.60
+MIN_TRAIN_ROWS = 300
+VARIANTS = (
+    {"name": "expanding_all", "match": ()},
+    {"name": "trend_matched", "match": ("trend",)},
+    {"name": "vol_matched", "match": ("vol",)},
+    {"name": "trend_vol_matched", "match": ("trend", "vol")},
+)
+
+
+# ------------------------------------------------------------ regimes
+
+def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
+    """Causal regime labels at each decision bar. Trend: close
+    vs its EMA200 (span 200, past bars only). Vol: ATR/close
+    above its trailing-500-bar median (expanding until 500).
+    A future bar cannot move a past label — pinned by test."""
+    close = pd.Series(close, dtype=float)
+    atr = pd.Series(atr, dtype=float)
+    ema = close.ewm(span=200, adjust=False).mean()
+    trend = np.where(close >= ema, 1, -1)
+    atr_pct = atr / close.replace(0, np.nan)
+    median = atr_pct.rolling(500, min_periods=50).median()
+    vol = np.where(atr_pct > median, 1, 0)
+    return pd.DataFrame(
+        {"trend": pd.Series(trend, index=close.index),
+         "vol": pd.Series(vol, index=close.index)})
+
+
+# ------------------------------------------------------------ blocks
+
+def plan_blocks(times, known, fresh_start=FRESH_START,
+                block_bars=BLOCK_BARS) -> list[np.ndarray]:
+    """Complete blocks of fresh labelled row positions, in
+    time order. The partial tail is never graded — it waits
+    for bars, it does not get a verdict early."""
+    times = pd.DatetimeIndex(times)
+    known = np.asarray(known, dtype=bool)
+    fresh = np.flatnonzero(known & (times >= fresh_start))
+    n_blocks = len(fresh) // block_bars
+    return [fresh[i * block_bars:(i + 1) * block_bars]
+            for i in range(n_blocks)]
+
+
+def due_blocks(state: dict | None, n_blocks: int) -> bool:
+    """True when a new complete block has accumulated since
+    the last evaluation — the automatic trigger."""
+    done = int((state or {}).get("blocks_evaluated") or 0)
+    return n_blocks > done
+
+
+def select_live(variants: dict) -> str | None:
+    """First variant in PREDECLARED order passing all gates.
+    Never the best score — that is selection on the test."""
+    for spec in VARIANTS:
+        entry = variants.get(spec["name"]) or {}
+        if (entry.get("verdict") or {}).get("live_allowed"):
+            return spec["name"]
+    return None
+
+
+# ------------------------------------------------------------ scoring
+
+def _auc(y, p):
+    y = np.asarray(y, dtype=float)
+    if len(np.unique(y)) < 2:
+        return None
+    from sklearn.metrics import roc_auc_score
+    return float(roc_auc_score(y, p))
+
+
+def _ece(probs, labels, n_bins=10):
+    probs = np.asarray(probs, dtype=float)
+    labels = np.asarray(labels, dtype=float)
+    edges = np.linspace(0, 1, n_bins + 1)
+    total = 0.0
+    for b in range(n_bins):
+        lo, hi = edges[b], edges[b + 1]
+        mask = (probs >= lo) & (probs < hi if b < n_bins - 1
+                                else probs <= hi)
+        if mask.sum():
+            total += abs(probs[mask].mean()
+                         - labels[mask].mean()) * mask.mean()
+    return float(total)
+
+
+def _default_fit_predict(X, y_up, y_dn):
+    """The house ensemble (_fit_on_rows) as fit_predict."""
+    from .mtf import _fit_on_rows, calibrated_probs
+    Xv = X.to_numpy(dtype=float)
+    cols = list(X.columns)
+
+    def fit_predict(_Xv, _yu, _yd, train_mask, rows):
+        fitted = _fit_on_rows(Xv, y_up, y_dn, HORIZON,
+                              train_mask, cols)
+
+        def raw(dname):
+            return np.mean(
+                [np.asarray(m.predict_proba(Xv[rows]),
+                            dtype=float)[:, 1]
+                 for m in fitted["models"][dname].values()],
+                axis=0)
+        return (raw("up"), raw("dn"),
+                calibrated_probs(fitted, "up", Xv[rows]))
+
+    return fit_predict
+
+
+def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
+                   regimes=None, fit_predict=None,
+                   fresh_start=FRESH_START,
+                   block_bars=BLOCK_BARS) -> dict:
+    """Prequential cumulative verdict over complete fresh
+    blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
+    returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
+    times = pd.DatetimeIndex(X.index)
+    yu = np.asarray(y_up, dtype=float)
+    yd = np.asarray(y_dn, dtype=float)
+    known = np.isfinite(yu) & np.isfinite(yd)
+    blocks = plan_blocks(times, known, fresh_start, block_bars)
+    if regimes is None:
+        regimes = pd.DataFrame(
+            {"trend": np.ones(len(X), dtype=int),
+             "vol": np.zeros(len(X), dtype=int)}, index=X.index)
+    if fit_predict is None:
+        fit_predict = _default_fit_predict(X, y_up, y_dn)
+    Xv = X.to_numpy(dtype=float)
+    pos = np.arange(len(X))
+    variants: dict[str, dict] = {}
+    for spec in VARIANTS:
+        p_up = np.full(len(X), np.nan)
+        p_dn = np.full(len(X), np.nan)
+        p_cal = np.full(len(X), np.nan)
+        abstained = 0
+        for block in blocks:
+            base = known & (pos + HORIZON < block.min())
+            groups = [block]
+            if spec["match"]:
+                keys = regimes.iloc[block][list(spec["match"])]
+                groups = [block[(keys == key).all(axis=1)
+                                 .to_numpy()]
+                          for _key, key in
+                          keys.drop_duplicates().iterrows()]
+            for rows in groups:
+                if not len(rows):
+                    continue
+                train = base.copy()
+                for col in spec["match"]:
+                    want = regimes[col].iloc[rows[0]]
+                    train &= (regimes[col].to_numpy() == want)
+                if train.sum() < MIN_TRAIN_ROWS:
+                    abstained += len(rows)
+                    continue
+                up, dn, cal = fit_predict(
+                    Xv, y_up, y_dn, train, rows)
+                p_up[rows], p_dn[rows], p_cal[rows] = up, dn, cal
+        graded = np.concatenate(blocks) if blocks else \
+            np.array([], dtype=int)
+        scored = graded[np.isfinite(p_up[graded])] \
+            if len(graded) else graded
+        variants[spec["name"]] = _verdict(
+            spec["name"], scored, yu, yd, p_up, p_dn, p_cal,
+            np.asarray(atr_row, dtype=float),
+            np.asarray(spread_row, dtype=float), abstained)
+    live_variant = select_live(variants)
+    return {
+        "fresh_start": str(fresh_start),
+        "block_bars": block_bars,
+        "blocks_evaluated": len(blocks),
+        "fresh_rows_graded": int(sum(len(b) for b in blocks)),
+        "variants": variants,
+        "live_variant": live_variant,
+        "live_allowed": live_variant is not None,
+        "status": "live" if live_variant else "blocked",
+    }
+
+
+def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
+             atr_row, spread_row, abstained) -> dict:
+    if not len(scored):
+        verdict = evaluate_gates(system=f"forecast-fresh-{name}")
+        return {"n_scored": 0, "abstained": abstained,
+                "auc_up": None, "auc_dn": None, "ece_up": None,
+                "fired": 0, "hit_rate": None, "verdict": verdict}
+    up, dn, cal = p_up[scored], p_dn[scored], p_cal[scored]
+    y_u, y_d = yu[scored], yd[scored]
+    fired = np.maximum(up, dn) >= THRESHOLD
+    hit = np.where(up >= dn, y_u, y_d)
+    refused = fired & (spread_row[scored]
+                       / np.maximum(atr_row[scored], 1e-9) > 0.10)
+    surviving = fired & ~refused
+    chunks = []
+    for part in np.array_split(np.arange(len(scored)), 3):
+        aucs = [a for a in (_auc(y_u[part], up[part]),
+                            _auc(y_d[part], dn[part]))
+                if a is not None]
+        chunks.append({"n": len(part),
+                       "auc": min(aucs) if aucs else None})
+    auc_up, auc_dn = _auc(y_u, up), _auc(y_d, dn)
+    verdict = evaluate_gates(
+        system=f"forecast-fresh-{name}",
+        oos={"n_holdout": len(scored), "auc_up": auc_up,
+             "auc_dn": auc_dn, "horizon": HORIZON},
+        calibration={"n": len(scored),
+                     "ece": _ece(cal, y_u)},
+        friction={"n_signals": int(surviving.sum()),
+                  "n_refused": int(refused.sum()),
+                  "hit_rate": float(hit[surviving].mean())
+                  if surviving.sum() else None},
+        stability={"chunks": chunks,
+                   "pooled_auc": min(
+                       a for a in (auc_up, auc_dn)
+                       if a is not None) if auc_up is not None
+                   and auc_dn is not None else None})
+    return {
+        "n_scored": len(scored),
+        "abstained": abstained,
+        "auc_up": auc_up, "auc_dn": auc_dn,
+        "ece_up": _ece(cal, y_u),
+        "fired": fired.sum(),
+        "hit_rate": float(hit[surviving].mean())
+        if surviving.sum() else None,
+        "base_up": float(y_u.mean()), "base_dn": float(y_d.mean()),
+        "verdict": verdict,
+    }
+
+
+# ------------------------------------------------------------ frames
+
+def evaluate_frames(frames: dict) -> dict:
+    """Live adapter: stack frames -> MTF frame + labels +
+    regimes -> cumulative fresh verdict. Same frame/label
+    convention as scripts/forecast_fresh_gate.py."""
+    from . import mtf as mtf_mod
+    from .labels import build_labels_for_horizon
+    from .mtf import build_mtf_frame
+    X = build_mtf_frame(frames)
+    h1_close = mtf_mod.close_stamped_frames(frames)["H1"]
+    atr = mtf_mod._atr(h1_close)
+    labels = build_labels_for_horizon(
+        h1_close, atr.to_numpy(dtype=float), HORIZON)
+    y_up = labels["y_up"].reindex(X.index)
+    y_dn = labels["y_dn"].reindex(X.index)
+    atr_row = atr.reindex(X.index).to_numpy(dtype=float)
+    spread_row = (h1_close["spread"].reindex(X.index)
+                  .fillna(0).to_numpy(dtype=float) * 0.001) \
+        if "spread" in h1_close else np.zeros(len(X))
+    regimes = regime_labels(
+        h1_close["close"].reindex(X.index),
+        atr.reindex(X.index))
+    return evaluate_fresh(X, y_up, y_dn, atr_row, spread_row,
+                          regimes=regimes)
+
+
+def fresh_block_count(h1_index, now=None) -> int:
+    """Cheap trigger count from the H1 index alone: complete
+    blocks of fresh rows whose labels can exist (decision +
+    horizon bars present). The full evaluation re-plans from
+    the MTF frame; this only decides whether to wake it."""
+    times = pd.DatetimeIndex(h1_index)
+    if times.tz is None:
+        times = times.tz_localize("UTC")
+    fresh = int((times >= FRESH_START).sum())
+    labelled = max(0, fresh - HORIZON)
+    return labelled // BLOCK_BARS

@@ -143,6 +143,9 @@ from ..live.news import preprint_action as _preprint_action
 from ..live.smt import detect_smt as _detect_smt
 from ..live.opposing import risk_tier as _zone_risk_tier
 from ..live.sizing import RiskPool, kelly_fraction, size_for_risk
+from ..forecast.fresh_pipeline import (due_blocks,
+                                       evaluate_frames,
+                                       fresh_block_count)
 from ..forecast.mt5 import MT5Forecaster
 from ..live.urgency import urgency_score
 from ..live.volume_profile import volume_profile
@@ -690,6 +693,14 @@ class MT5RunnerConfig:
     # method holds that horizon in shadow until a later battery
     # clears it, with the block named on the outlook record.
     forecast_battery_enabled: bool = True
+    # POST-DEC-11 FRESH GATE (forecast/fresh_pipeline.py): the
+    # Oct-Dec window failed honestly and is measured-once. As
+    # fresh H1 bars accumulate, complete 168-bar blocks are
+    # graded prequentially (train purged before each block,
+    # regime variants predeclared) in a background thread; the
+    # verdict is journaled + persisted, and the E3 evidence
+    # vote stays blocked until an honest cumulative PASS.
+    forecast_fresh_gate_enabled: bool = True
     judgment_thesis_ttl_hours: float = 24.0
     judgment_thesis_min_margin: float = 0.08
     # THESIS REVISION (owner approval 2026-11-04): scenario-p
@@ -2311,6 +2322,8 @@ class MT5Runner:
         # the calibration state (key "battery").
         self._battery_pending: str | None = None
         self._forecast_battery: dict | None = None
+        self._fresh_gate_running = False
+        self._fresh_gate_result = None
         # Deterministic engine runtime (bridge).  Best-effort: if it
         # fails to initialise, the legacy journal path continues and
         # the failure is noted — the live loop never dies on it.
@@ -6743,12 +6756,18 @@ class MT5Runner:
                     or {}).view()
             except Exception:  # noqa: BLE001 - trust stays unproven
                 book_view = None
+            try:
+                fresh_gate = self._forecast_cal_state().get(
+                    "fresh_gate")
+            except Exception:  # noqa: BLE001 - blocked
+                fresh_gate = None
             block = forecast_block(
                 ranks=ranks,
                 direction=int(
                     (candidate or {}).get("direction") or 0),
                 horizon=horizon_for_tf(intended_tf),
-                fresh=fresh, book_view=book_view)
+                fresh=fresh, book_view=book_view,
+                fresh_gate=fresh_gate)
             return block, merge_into_evidence(evidence, block)
         except Exception:  # noqa: BLE001 - never bend the shadow
             # benign: forecast is evidence, never an order-path dependency
@@ -6991,6 +7010,7 @@ class MT5Runner:
             # run even with nothing pending — the triggers are
             # bars and age, not only resolutions.
             self._forecast_f2_cycle(stack.frames, h1, st)
+            self._forecast_fresh_gate_cycle(stack.frames, h1, st)
             # F3 loop (completion-04): a retrain that completed
             # since the last cycle triggers the acceptance
             # battery over the journal — verdicts journaled,
@@ -7213,6 +7233,57 @@ class MT5Runner:
             self._swallow_note(
                 'forecast_f2_cycle',
                 'forecast F2 retrain cycle (retrain may be dead; flag reset)', exc)
+
+    def _forecast_fresh_gate_cycle(self, frames, h1, st) -> None:
+        """Post-Dec-11 fresh gate, evaluated on the calibration
+        cycle: journal + persist a finished background verdict,
+        then start a new evaluation when a complete fresh
+        block has accumulated. Never raises into the tick
+        loop; a failed evaluation leaves the previous verdict
+        (blocked until an honest PASS) untouched."""
+        try:
+            if not getattr(
+                    self.cfg, "forecast_fresh_gate_enabled", True):
+                return
+            result = getattr(self, "_fresh_gate_result", None)
+            if result is not None:
+                self._fresh_gate_result = None
+                ok, payload = result
+                if ok:
+                    st["fresh_gate"] = payload
+                    self.journal.append({
+                        "type": "forecast_fresh_gate", **payload})
+                    self._forecast_cal_save()
+                else:
+                    self.journal.log_note(
+                        f"mt5: forecast fresh gate failed: "
+                        f"{payload}")
+            if getattr(self, "_fresh_gate_running", False):
+                return
+            if not due_blocks(st.get("fresh_gate"),
+                              fresh_block_count(h1.index)):
+                return
+            self._fresh_gate_running = True
+            frames_copy = dict(frames)
+
+            def _run() -> None:
+                try:
+                    self._fresh_gate_result = (
+                        True, evaluate_frames(frames_copy))
+                except Exception as exc:  # noqa: BLE001
+                    self._fresh_gate_result = (False, str(exc))
+                finally:
+                    self._fresh_gate_running = False
+
+            threading.Thread(
+                target=_run, name="forecast-fresh-gate",
+                daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            self._fresh_gate_running = False
+            self._swallow_note(
+                'forecast_fresh_gate_cycle',
+                'forecast fresh gate cycle (verdict stays '
+                'blocked; flag reset)', exc)
 
     def _run_forecast_battery(self, trigger: str) -> None:
         """F3 acceptance battery over the journal (completion-04

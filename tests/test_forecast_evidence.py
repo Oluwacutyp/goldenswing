@@ -41,6 +41,10 @@ TRUSTED = _book(bands=({"band": "80-90", "n": 15, "rate": 0.40},
                        {"band": "90+", "n": 10, "rate": 0.50}))
 ANTI = _book(bands=({"band": "80-90", "n": 15, "rate": 0.20},
                     {"band": "90+", "n": 10, "rate": 0.18}))
+# Post-Dec-11 fresh gate PASS (fresh_pipeline): weighed tests
+# state it explicitly; without it the vote is blocked.
+LIVE_GATE = {"live_allowed": True,
+             "live_variant": "expanding_all"}
 
 
 # ── stance ──────────────────────────────────────────────────────
@@ -86,8 +90,12 @@ def test_trust_earned_anti_and_unproven():
 def test_weighed_only_when_supporting_fresh_and_trusted():
     hot = _Ranks({24: {"up": 92.0, "dn": 40.0}})
     b = forecast_block(ranks=hot, direction=1, horizon=24,
-                       fresh=True, book_view=TRUSTED)
+                       fresh=True, book_view=TRUSTED,
+                       fresh_gate=LIVE_GATE)
     assert b["weighed"] is True and b["text"]
+    b = forecast_block(ranks=hot, direction=1, horizon=24,
+                       fresh=True, book_view=TRUSTED)
+    assert b["weighed"] is False  # fresh gate not passed yet
     b = forecast_block(ranks=hot, direction=1, horizon=24,
                        fresh=False, book_view=TRUSTED)
     assert b["weighed"] is False          # stale: recorded only
@@ -112,7 +120,8 @@ def _candidate():
 def test_merge_adds_one_group_and_never_mutates_the_source():
     hot = _Ranks({24: {"up": 92.0, "dn": 40.0}})
     block = forecast_block(ranks=hot, direction=1, horizon=24,
-                           fresh=True, book_view=TRUSTED)
+                           fresh=True, book_view=TRUSTED,
+                           fresh_gate=LIVE_GATE)
     evidence = {"evidence_groups": {}, "supporting": [],
                 "contradictory": [], "observed": {}, "inferred": {}}
     merged = merge_into_evidence(evidence, block)

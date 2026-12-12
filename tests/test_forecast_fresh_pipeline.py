@@ -1,0 +1,138 @@
+"""Post-Dec-11 fresh-data pipeline: prequential blocks, predeclared
+regime variants, honest PASS or blocked. No holdout tuning."""
+import numpy as np
+import pandas as pd
+
+from goldenswing.execution.forecast_evidence import forecast_block
+from goldenswing.forecast.fresh_pipeline import (
+    BLOCK_BARS,
+    FRESH_START,
+    VARIANTS,
+    due_blocks,
+    evaluate_fresh,
+    plan_blocks,
+    regime_labels,
+    select_live,
+)
+
+
+def _frame(n=1400):
+    times = pd.date_range("2026-11-01", periods=n, freq="h",
+                          tz="UTC")
+    rng = np.random.default_rng(7)
+    X = pd.DataFrame({"f": rng.normal(size=n)}, index=times)
+    y_up = pd.Series((X["f"] > 0).astype(float), index=times)
+    y_dn = 1.0 - y_up
+    return X, y_up, y_dn, np.full(n, 10.0), np.full(n, 0.24)
+
+
+def _perfect_fit(Xv, y_up, y_dn, train_mask, rows):
+    p_up = (Xv[rows, 0] > 0).astype(float) * 0.9 + 0.05
+    return p_up, 1.0 - p_up, p_up
+
+
+def test_blocks_are_post_dec11_labelled_and_complete_only():
+    X, *_rest = _frame()
+    blocks = plan_blocks(X.index, known=np.ones(len(X), bool))
+    assert blocks
+    for block in blocks:
+        assert len(block) == BLOCK_BARS
+        assert X.index[block[0]] >= FRESH_START
+    # partial tail never evaluated
+    total = sum(len(b) for b in blocks)
+    fresh = int((X.index >= FRESH_START).sum())
+    assert total <= fresh < total + BLOCK_BARS
+
+
+def test_prequential_train_never_sees_block_or_its_labels():
+    X, y_up, y_dn, atr, spread = _frame()
+    seen = []
+
+    def spy(Xv, yu, yd, train_mask, rows):
+        seen.append((int(np.flatnonzero(train_mask).max()),
+                     int(rows.min())))
+        return _perfect_fit(Xv, yu, yd, train_mask, rows)
+
+    evaluate_fresh(X, y_up, y_dn, atr, spread,
+                   fit_predict=spy)
+    assert seen
+    for train_max, block_min in seen:
+        assert train_max + 24 < block_min  # horizon purge
+
+
+def test_honest_pass_selects_first_predeclared_variant():
+    X, y_up, y_dn, atr, spread = _frame()
+    out = evaluate_fresh(X, y_up, y_dn, atr, spread,
+                         fit_predict=_perfect_fit)
+    assert out["live_allowed"] is True
+    assert out["live_variant"] == VARIANTS[0]["name"]
+    assert out["fresh_start"] == str(FRESH_START)
+    for variant in out["variants"].values():
+        assert variant["verdict"]["live_allowed"] is True
+
+
+def test_anti_predictive_stays_blocked_no_flip():
+    X, y_up, y_dn, atr, spread = _frame()
+
+    def anti(Xv, yu, yd, train_mask, rows):
+        p_up, p_dn, p_cal = _perfect_fit(
+            Xv, yu, yd, train_mask, rows)
+        return 1.0 - p_up, 1.0 - p_dn, 1.0 - p_cal
+
+    out = evaluate_fresh(X, y_up, y_dn, atr, spread,
+                         fit_predict=anti)
+    assert out["live_allowed"] is False
+    assert out["live_variant"] is None
+    assert select_live(out["variants"]) is None
+
+
+def test_regime_labels_are_causal():
+    close = pd.Series(np.linspace(100, 200, 600))
+    atr = pd.Series(np.ones(600))
+    a = regime_labels(close, atr)
+    close2 = close.copy()
+    close2.iloc[400:] *= 0.5  # future crash must not move past
+    b = regime_labels(close2, atr)
+    pd.testing.assert_series_equal(
+        a["trend"].iloc[:400], b["trend"].iloc[:400])
+    assert set(a["trend"].dropna().unique()) <= {-1, 1}
+    assert set(a["vol"].dropna().unique()) <= {0, 1}
+
+
+def test_due_only_when_a_new_complete_block_accumulates():
+    assert due_blocks(state={}, n_blocks=0) is False
+    assert due_blocks(state={}, n_blocks=1) is True
+    assert due_blocks(state={"blocks_evaluated": 1},
+                      n_blocks=1) is False
+    assert due_blocks(state={"blocks_evaluated": 1},
+                      n_blocks=2) is True
+
+
+class _Ranks:
+    bar_time = "2026-12-12 00:00+00:00"
+
+    def rank(self, horizon, word):
+        return 92.0 if word == "up" else 40.0
+
+
+def _trusted_book():
+    bands = [{"band": "80-90", "n": 15, "rate": 0.40},
+             {"band": "90+", "n": 10, "rate": 0.50}]
+    return {"horizons": {"24": {"up": {
+        "base_rate": 0.28, "bands": bands}}}}
+
+
+def test_vote_blocked_until_fresh_gate_passes():
+    hot = _Ranks()
+    for gate in (None, {"live_allowed": False}):
+        b = forecast_block(ranks=hot, direction=1, horizon=24,
+                           fresh=True, book_view=_trusted_book(),
+                           fresh_gate=gate)
+        assert b["weighed"] is False
+        assert b["fresh_gate"] == "blocked"
+    b = forecast_block(ranks=hot, direction=1, horizon=24,
+                       fresh=True, book_view=_trusted_book(),
+                       fresh_gate={"live_allowed": True,
+                                   "live_variant": "expanding_all"})
+    assert b["weighed"] is True
+    assert b["fresh_gate"] == "live"

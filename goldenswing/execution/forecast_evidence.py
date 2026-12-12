@@ -169,7 +169,8 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
 
 def forecast_block(*, ranks: Any, direction: int,
                    horizon: int, fresh: bool,
-                   book_view: dict | None = None) -> dict:
+                   book_view: dict | None = None,
+                   fresh_gate: dict | None = None) -> dict:
     """The journaled feed block for one candidate.
 
     ``ranks`` is a ForecastRanks (``.rank(h, word)`` /
@@ -182,6 +183,14 @@ def forecast_block(*, ranks: Any, direction: int,
         "stance": "absent", "trust": "unproven",
         "weighed": False, "text": None,
         "fresh": bool(fresh),
+        # Post-Dec-11 fresh gate (forecast/fresh_pipeline.py):
+        # the vote is live only on an honest cumulative PASS.
+        # No verdict yet = blocked, fail-closed — the Oct-Dec
+        # window failed and cannot be re-graded into a pass.
+        "fresh_gate": ("live" if (fresh_gate or {}).get(
+            "live_allowed") else "blocked"),
+        "fresh_gate_variant": (fresh_gate or {}).get(
+            "live_variant"),
     }
     if ranks is None or direction not in (1, -1):
         return block
@@ -210,7 +219,8 @@ def forecast_block(*, ranks: Any, direction: int,
     block["stance"] = stance
     block["trust"] = trust_for(book_view, horizon, word)
     if stance in ("supporting", "contradictory") and fresh \
-            and block["trust"] == "trusted":
+            and block["trust"] == "trusted" \
+            and block["fresh_gate"] == "live":
         block["weighed"] = True
         block["text"] = (
             f"forecast {word}@{horizon}h rank {dir_rank:.0f} "
