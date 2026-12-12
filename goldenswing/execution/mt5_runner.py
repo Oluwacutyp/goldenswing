@@ -11758,6 +11758,26 @@ class MT5Runner:
         except Exception as exc:  # noqa: BLE001 — surface, never crash
             return f"reader: read failed ({type(exc).__name__}: {exc})"
 
+    def macd_line(self) -> str:
+        """Standing MACD-engine dashboard for /status (owner-shared
+        2026-12-12): momentum / regime / H1+M15 EMA200 bias /
+        trade state from the REAL M1 frame, honest when frames
+        are missing — never invented.  Surface only: the playbook
+        is measured (lane record gs-macd-engine-verify) and its
+        live registration is the owner's call on those numbers."""
+        try:
+            frames = self._stack.frames if self._stack else {}
+            m1 = frames.get("M1")
+            if m1 is None or len(m1) < 300:
+                return "MACD engine: no M1 frame yet — nothing read"
+            from ..playbooks.macd_momentum import MacdMomentumPlaybook, dashboard_line
+            pb = MacdMomentumPlaybook()
+            pb.set_bias_frames(frames.get("H1"), frames.get("M15"))
+            return dashboard_line(pb.dashboard_state(m1.iloc[-5000:]))
+        except Exception as exc:  # noqa: BLE001 — surface, never crash
+            return (f"MACD engine: read failed "
+                    f"({type(exc).__name__}: {exc})")
+
     def health_line(self) -> str:
         """One-line execution health for /status (see mt5_commands)."""
         self._refresh_health_market()

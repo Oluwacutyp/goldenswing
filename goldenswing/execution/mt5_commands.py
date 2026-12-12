@@ -706,6 +706,15 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
                 lines.append(fmt_section("🧭", "Reader"))
                 lines.append(reader_line())
                 lines.append("")
+        # Standing MACD-engine dashboard (owner-shared 2026-12-12):
+        # momentum / regime / H1+M15 EMA200 bias / trade state.
+        # Guarded — old runners lack it.
+        if ctrl is not None:
+            macd_line = getattr(ctrl, "macd_line", None)
+            if callable(macd_line):
+                lines.append(fmt_section("⚡", "MACD Engine"))
+                lines.append(macd_line())
+                lines.append("")
         # Execution health: tick freshness / order latency /
         # slippage.  Guarded — old runners lack it.
         if ctrl is not None:
