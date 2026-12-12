@@ -208,7 +208,7 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          DoubleTopPlaybook,
                          CisdHaHierPlaybook, CloudHaHierPlaybook,
                          CloudHierM1Playbook, FibHierM1Playbook,
-                         InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, SweepReversalHaHierPlaybook, IfvgHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook,
+                         InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, SweepReversalHaHierPlaybook, IfvgHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook, RsiCrossHierM1Playbook, Rsi50HierM1Playbook, StochHierM1Playbook, CciHierM1Playbook, VwapHierM1Playbook, PocHierM1Playbook, KeltnerHierM1Playbook, BbSqueezeHierM1Playbook, DonchianHierM1Playbook, AdxHaHierPlaybook,
                          FVGEdgeM15Playbook, FVGLimitH4Playbook,
                          FVGLimitPlaybook,
                          FVGMidlinePlaybook,
@@ -28891,7 +28891,18 @@ class MT5Runner:
         "owner_shape_ha_hier": (OwnerShapeHaHierPlaybook, "M5"),
         "ifvg_hier_m1": (IfvgHierM1Playbook, "M5"),
         "rsi_div_counter_m1": (RsiDivCounterM1Playbook, "M5"),
-        "stochrsi_hier_m1": (StochrsiHierM1Playbook, "M5"),    }
+        "stochrsi_hier_m1": (StochrsiHierM1Playbook, "M5"),
+        "rsi_cross_hier_m1": (RsiCrossHierM1Playbook, "M5"),
+        "rsi_50_hier_m1": (Rsi50HierM1Playbook, "M5"),
+        "stoch_hier_m1": (StochHierM1Playbook, "M5"),
+        "cci_hier_m1": (CciHierM1Playbook, "M5"),
+        "vwap_hier_m1": (VwapHierM1Playbook, "M5"),
+        "poc_hier_m1": (PocHierM1Playbook, "M5"),
+        "keltner_hier_m1": (KeltnerHierM1Playbook, "M5"),
+        "bb_squeeze_hier_m1": (BbSqueezeHierM1Playbook, "M5"),
+        "donchian_hier_m1": (DonchianHierM1Playbook, "M5"),
+        "adx_ha_hier": (AdxHaHierPlaybook, "M5"),
+    }
 
     def _run_earner(self, name, stats: dict | None = None, *,
                     source: str = _lifecycle.SOURCE_LIVE_CLOSE

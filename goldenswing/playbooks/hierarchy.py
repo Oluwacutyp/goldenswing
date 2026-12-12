@@ -281,6 +281,112 @@ def sweep_reversal_setups(h1: _F):
     return out
 
 
+def indicator_setups(m15: _F, shape: str):
+    """M15 indicator setups (indicators lane, exact measured
+    definitions of scripts/indicator_variants.py)."""
+    h, lo, c = m15.h, m15.lo, m15.c
+    atr = atr_series(h, lo, c)
+    r = _rsi14(c)
+    out = []
+    def add(i, d, stop=None):
+        out.append((m15.end[i], d,
+                    float(stop if stop is not None
+                          else c[i] - d * atr[i]), float(c[i])))
+    hh = pd.Series(h).rolling(14).max()
+    ll = pd.Series(lo).rolling(14).min()
+    stoch = ((pd.Series(c) - ll)
+             / (hh - ll).replace(0, np.nan) * 100
+             ).rolling(3).mean().to_numpy()
+    tp = (h + lo + c) / 3
+    sma_tp = pd.Series(tp).rolling(20).mean()
+    md = pd.Series(tp).rolling(20).apply(
+        lambda x: np.mean(np.abs(x - x.mean())), raw=True)
+    cci = ((pd.Series(tp) - sma_tp)
+           / (0.015 * md.replace(0, np.nan))).to_numpy()
+    vol = m15.df["tick_volume"].to_numpy(float) \
+        if "tick_volume" in m15.df else np.ones(len(c))
+    day = pd.DatetimeIndex(m15.df["time"]).floor("D")
+    vwap = (pd.Series(tp * vol).groupby(day).cumsum().to_numpy()
+            / pd.Series(vol).groupby(day).cumsum().to_numpy())
+    ema20 = pd.Series(c).ewm(span=20, adjust=False).mean().to_numpy()
+    bb_mid = pd.Series(c).rolling(20).mean()
+    bb_sd = pd.Series(c).rolling(20).std()
+    bb_up = (bb_mid + 2 * bb_sd).to_numpy()
+    bb_lo = (bb_mid - 2 * bb_sd).to_numpy()
+    width = (bb_up - bb_lo) / np.maximum(bb_mid.to_numpy(), 1e-9)
+    width_pct = pd.Series(width).rolling(100).rank(
+        pct=True).to_numpy()
+    up_m = np.diff(h, prepend=h[0])
+    dn_m = -np.diff(lo, prepend=lo[0])
+    plus = np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0)
+    minus = np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0)
+    def wilder(x):
+        return pd.Series(x).ewm(alpha=1 / 14,
+                                adjust=False).mean().to_numpy()
+    pdi = 100 * wilder(plus) / np.maximum(atr, 1e-9)
+    mdi = 100 * wilder(minus) / np.maximum(atr, 1e-9)
+    dx = 100 * np.abs(pdi - mdi) / np.maximum(pdi + mdi, 1e-9)
+    adx = pd.Series(dx).ewm(alpha=1 / 14,
+                            adjust=False).mean().to_numpy()
+    don_h = pd.Series(h).rolling(20).max().shift(1).to_numpy()
+    don_l = pd.Series(lo).rolling(20).min().shift(1).to_numpy()
+    poc = np.full(len(c), np.nan)
+    if shape == "poc_reclaim":
+        for i in range(200, len(c)):
+            seg_c, seg_v = c[i - 200:i], vol[i - 200:i]
+            bins = np.linspace(seg_c.min(), seg_c.max(), 51)
+            idx = np.clip(np.digitize(seg_c, bins) - 1, 0, 49)
+            w = np.bincount(idx, weights=seg_v, minlength=50)
+            poc[i] = (bins[w.argmax()]
+                      + bins[w.argmax() + 1]) / 2
+    for i in range(210, len(c)):
+        if shape == "rsi_cross":
+            if r[i - 1] >= 70 > r[i]: add(i, -1)
+            if r[i - 1] <= 30 < r[i]: add(i, 1)
+        elif shape == "rsi_50":
+            if r[i - 1] <= 50 < r[i]: add(i, 1)
+            if r[i - 1] >= 50 > r[i]: add(i, -1)
+        elif shape == "stoch_cross" and not np.isnan(stoch[i]):
+            if stoch[i - 1] >= 80 > stoch[i]: add(i, -1)
+            if stoch[i - 1] <= 20 < stoch[i]: add(i, 1)
+        elif shape == "cci_cross" and not np.isnan(cci[i]):
+            if cci[i - 1] >= 100 > cci[i]: add(i, -1)
+            if cci[i - 1] <= -100 < cci[i]: add(i, 1)
+        elif shape == "vwap_reclaim":
+            if c[i - 1] <= vwap[i - 1] and c[i] > vwap[i]:
+                add(i, 1, vwap[i] - 0.5 * atr[i])
+            if c[i - 1] >= vwap[i - 1] and c[i] < vwap[i]:
+                add(i, -1, vwap[i] + 0.5 * atr[i])
+        elif shape == "poc_reclaim" and not np.isnan(poc[i]):
+            if c[i - 1] <= poc[i - 1] and c[i] > poc[i]:
+                add(i, 1, poc[i] - 0.5 * atr[i])
+            if c[i - 1] >= poc[i - 1] and c[i] < poc[i]:
+                add(i, -1, poc[i] + 0.5 * atr[i])
+        elif shape == "keltner_break":
+            if c[i] > ema20[i] + 2 * atr[i] and \
+                    c[i - 1] <= ema20[i - 1] + 2 * atr[i - 1]:
+                add(i, 1, ema20[i])
+            if c[i] < ema20[i] - 2 * atr[i] and \
+                    c[i - 1] >= ema20[i - 1] - 2 * atr[i - 1]:
+                add(i, -1, ema20[i])
+        elif shape == "bb_squeeze_break" and width_pct[i - 1] < 0.2:
+            if c[i] > bb_up[i]: add(i, 1, float(bb_mid.iloc[i]))
+            if c[i] < bb_lo[i]: add(i, -1, float(bb_mid.iloc[i]))
+        elif shape == "donchian_break":
+            if c[i] > don_h[i] and c[i - 1] <= don_h[i - 1]:
+                add(i, 1, don_l[i])
+            if c[i] < don_l[i] and c[i - 1] >= don_l[i - 1]:
+                add(i, -1, don_h[i])
+        elif shape == "adx_trend_pullback" and adx[i] > 25:
+            if pdi[i] > mdi[i] and c[i - 1] <= ema20[i - 1] \
+                    and c[i] > ema20[i]:
+                add(i, 1, ema20[i] - atr[i])
+            if mdi[i] > pdi[i] and c[i - 1] >= ema20[i - 1] \
+                    and c[i] < ema20[i]:
+                add(i, -1, ema20[i] + atr[i])
+    return out
+
+
 class _HierarchyBase(Playbook):
     live = True
     live_threshold = 0.0
@@ -341,6 +447,8 @@ class _HierarchyBase(Playbook):
             return divergence_setups(fr["M15"])
         if self.shape == "stochrsi":
             return stochrsi_setups(fr["M15"])
+        if self.shape.startswith("ind:"):
+            return indicator_setups(fr["M15"], self.shape[4:])
         if self.base_cls is not None:
             return self._registry_setups(fr)
         return []
@@ -429,6 +537,7 @@ class _HierarchyBase(Playbook):
                 "M15": self._fr.get("M15"), "M1": self._fr.get("M1")}
         if self.shape in ("cisd", "cloud", "fib", "ifvg",
                           "divergence", "stochrsi") \
+                or self.shape.startswith("ind:") \
                 and need["M15"] is None:
             return []
         if self.base_cls is not None and need.get(
@@ -782,6 +891,136 @@ class StochrsiHierM1Playbook(_HierarchyBase):
     measured = "hierarchy +0.291R n=161 (deadcensus lane)"
     description = ("M15 StochRSI 80/20 cross setups inside "
                    "D1+H4 EMA200 bias with M1 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class RsiCrossHierM1Playbook(_HierarchyBase):
+    name = "rsi_cross_hier_m1"
+    shape = "ind:rsi_cross"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.563R PF 2.50 n=33 halves +0.842/+0.300; solo -0.098R (indicators lane)"
+    description = ("M15 rsi_cross indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class Rsi50HierM1Playbook(_HierarchyBase):
+    name = "rsi_50_hier_m1"
+    shape = "ind:rsi_50"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.280R PF 1.57 n=168 halves +0.158/+0.401 (indicators lane)"
+    description = ("M15 rsi_50 indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class StochHierM1Playbook(_HierarchyBase):
+    name = "stoch_hier_m1"
+    shape = "ind:stoch_cross"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.149R PF 1.27 n=104 halves +0.027/+0.270; solo -0.027R (indicators lane)"
+    description = ("M15 stoch_cross indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class CciHierM1Playbook(_HierarchyBase):
+    name = "cci_hier_m1"
+    shape = "ind:cci_cross"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.186R PF 1.35 n=138 halves +0.202/+0.169; solo -0.043R (indicators lane)"
+    description = ("M15 cci_cross indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class VwapHierM1Playbook(_HierarchyBase):
+    name = "vwap_hier_m1"
+    shape = "ind:vwap_reclaim"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.139R PF 1.25 n=149 halves +0.044/+0.233; solo -0.035R (indicators lane)"
+    description = ("M15 vwap_reclaim indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class PocHierM1Playbook(_HierarchyBase):
+    name = "poc_hier_m1"
+    shape = "ind:poc_reclaim"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.246R PF 1.50 n=81 halves +0.155/+0.336; solo -0.093R (indicators lane)"
+    description = ("M15 poc_reclaim indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class KeltnerHierM1Playbook(_HierarchyBase):
+    name = "keltner_hier_m1"
+    shape = "ind:keltner_break"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.309R PF 1.67 n=50 halves +0.145/+0.474 (indicators lane)"
+    description = ("M15 keltner_break indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class BbSqueezeHierM1Playbook(_HierarchyBase):
+    name = "bb_squeeze_hier_m1"
+    shape = "ind:bb_squeeze_break"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.280R PF 1.57 n=46 halves +0.493/+0.067 (indicators lane)"
+    description = ("M15 bb_squeeze_break indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class DonchianHierM1Playbook(_HierarchyBase):
+    name = "donchian_hier_m1"
+    shape = "ind:donchian_break"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.181R PF 1.39 n=64 halves +0.292/+0.071 (indicators lane)"
+    description = ("M15 donchian_break indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class AdxHaHierPlaybook(_HierarchyBase):
+    name = "adx_ha_hier"
+    shape = "ind:adx_trend_pullback"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = "hierarchy +0.139R PF 1.29 n=37 halves +0.216/+0.065 (HA bias+trigger) (indicators lane)"
+    description = ("M15 adx_trend_pullback indicator setups in "
+                   "multi-timeframe hierarchy sequence")
     context_description = (
         "M5 clock. Without threaded M1/M15/H4/D1 frames it "
         "produces nothing.")

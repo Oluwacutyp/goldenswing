@@ -17,7 +17,7 @@ from .fvg_edge_m15 import FVGEdgeM15Playbook
 from .fvg_limit import FVGLimitH4Playbook, FVGLimitPlaybook
 from .hierarchy import (CisdHaHierPlaybook, CloudHaHierPlaybook,
                         CloudHierM1Playbook, FibHierM1Playbook,
-                        InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, IfvgHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook,
+                        InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, IfvgHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook, RsiCrossHierM1Playbook, Rsi50HierM1Playbook, StochHierM1Playbook, CciHierM1Playbook, VwapHierM1Playbook, PocHierM1Playbook, KeltnerHierM1Playbook, BbSqueezeHierM1Playbook, DonchianHierM1Playbook, AdxHaHierPlaybook,
                         SweepReversalHaHierPlaybook)
 from .fvg_midline import FVGMidlinePlaybook
 from .inversion import InversionPlaybook
@@ -117,7 +117,7 @@ __all__ = [
     "CloudHierM1Playbook", "CloudHaHierPlaybook",
     "FibHierM1Playbook", "SweepReversalHaHierPlaybook",
     "IfvgHierM1Playbook", "RsiDivCounterM1Playbook",
-    "StochrsiHierM1Playbook",
+    "StochrsiHierM1Playbook", "RsiCrossHierM1Playbook", "Rsi50HierM1Playbook", "StochHierM1Playbook", "CciHierM1Playbook", "VwapHierM1Playbook", "PocHierM1Playbook", "KeltnerHierM1Playbook", "BbSqueezeHierM1Playbook", "DonchianHierM1Playbook", "AdxHaHierPlaybook",
     "TrendlineRetestPlaybook",
     "LevelsH4SupBuyPlaybook",
     "QMD1Playbook",

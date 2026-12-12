@@ -1050,6 +1050,66 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "Registered 2026-12-12 (deadcensus lane). "
                  "+0.291R PF 1.60 n=161 halves +0.188/+0.393.",
     },
+    "rsi_cross_hier_m1": {
+        "route": "rsi_cross_hier_m1_native",
+        "detector": "M15 rsi_cross indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.563R PF 2.50 n=33 halves +0.842/+0.300; solo -0.098R.",
+    },
+    "rsi_50_hier_m1": {
+        "route": "rsi_50_hier_m1_native",
+        "detector": "M15 rsi_50 indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.280R PF 1.57 n=168 halves +0.158/+0.401.",
+    },
+    "stoch_hier_m1": {
+        "route": "stoch_hier_m1_native",
+        "detector": "M15 stoch_cross indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.149R PF 1.27 n=104 halves +0.027/+0.270; solo -0.027R.",
+    },
+    "cci_hier_m1": {
+        "route": "cci_hier_m1_native",
+        "detector": "M15 cci_cross indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.186R PF 1.35 n=138 halves +0.202/+0.169; solo -0.043R.",
+    },
+    "vwap_hier_m1": {
+        "route": "vwap_hier_m1_native",
+        "detector": "M15 vwap_reclaim indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.139R PF 1.25 n=149 halves +0.044/+0.233; solo -0.035R.",
+    },
+    "poc_hier_m1": {
+        "route": "poc_hier_m1_native",
+        "detector": "M15 poc_reclaim indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.246R PF 1.50 n=81 halves +0.155/+0.336; solo -0.093R.",
+    },
+    "keltner_hier_m1": {
+        "route": "keltner_hier_m1_native",
+        "detector": "M15 keltner_break indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.309R PF 1.67 n=50 halves +0.145/+0.474.",
+    },
+    "bb_squeeze_hier_m1": {
+        "route": "bb_squeeze_hier_m1_native",
+        "detector": "M15 bb_squeeze_break indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.280R PF 1.57 n=46 halves +0.493/+0.067.",
+    },
+    "donchian_hier_m1": {
+        "route": "donchian_hier_m1_native",
+        "detector": "M15 donchian_break indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.181R PF 1.39 n=64 halves +0.292/+0.071.",
+    },
+    "adx_ha_hier": {
+        "route": "adx_ha_hier_native",
+        "detector": "M15 adx_trend_pullback indicator setup in hierarchy",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.139R PF 1.29 n=37 halves +0.216/+0.065 (HA bias+trigger).",
+    },
     "sweep_reversal_ha_hier": {
         "route": "sweep_reversal_ha_hier_native",
         "detector": "Sweep-reversal setup, H4 Heikin Ashi bias, "
