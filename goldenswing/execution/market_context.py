@@ -418,9 +418,15 @@ def _snapshot_confluence(relationships: list, *,
     candidate direction — the snapshot's confluence (zone-free:
     the snapshot has no zone, so the pieces are the pairs
     themselves).  Votes the candidate direction when at least
-    CONFLUENCE_MIN_PIECES relationships bear with it; fewer is
-    a note, not a vote (the reader's rule, on relationships
-    instead of zone pieces).  Scoped to the playbook's role
+    CONFLUENCE_MIN_PIECES relationships bear with it, and
+    votes AGAINST it when at least that many bear against and
+    fewer bear with it (symmetric confluence, measured
+    2026-12-12: for-only confluence could never dissent, so
+    the judgment competition heard it only as support;
+    symmetric improved take expectancy both halves on the
+    real export, -0.048R -> -0.013R raw-candidate population).
+    Fewer either way is a note, not a vote.  Scoped to the
+    playbook's role
     timeframes when a role map is given; unscoped when not."""
     tfs = role_tfs(role_map) if role_map else None
     pieces: list[str] = []
@@ -444,17 +450,22 @@ def _snapshot_confluence(relationships: list, *,
         elif direction in (1, -1) and bearing == -direction:
             against.append(name)
     score = len(pieces)
-    direction_out = direction if (direction in (1, -1)
-                                  and score >= CONFLUENCE_MIN_PIECES) \
-        else 0
+    if direction in (1, -1) and score >= CONFLUENCE_MIN_PIECES:
+        direction_out = direction
+    elif direction in (1, -1) \
+            and len(against) >= CONFLUENCE_MIN_PIECES:
+        direction_out = -direction
+    else:
+        direction_out = 0
     note = (f"snapshot confluence: {score} agreeing "
             f"relationships ({', '.join(pieces) or 'none'}), "
             f"{len(against)} against "
             f"({', '.join(against) or 'none'}), "
             f"{len(contested)} contested "
             f"({', '.join(contested) or 'none'}) — votes "
-            f"{direction_out} when score >= "
-            f"{CONFLUENCE_MIN_PIECES}")
+            f"{direction_out} (for >= {CONFLUENCE_MIN_PIECES} "
+            f"votes with, against >= {CONFLUENCE_MIN_PIECES} "
+            f"votes against)")
     return {"zone": None, "pieces": pieces, "against": against,
             "contested": contested, "score": score,
             "direction": direction_out, "note": note}

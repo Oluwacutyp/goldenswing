@@ -209,9 +209,11 @@ def test_snapshot_bias_and_agreement_from_states():
     assert snap["tf_agreement"]["conflict"] == ["D1", "H4", "H1"]
     assert snap["tf_agreement"]["absent"] == ["M30"]
     # Confluence from the directional relationships: the only
-    # pair bearing WITH the SHORT candidate is M15->M5 aligned.
+    # pair bearing WITH the SHORT candidate is M15->M5 aligned,
+    # and >= 2 pairs bear against it — symmetric confluence
+    # (2026-12-12) votes LONG against the candidate.
     assert snap["confluence"]["score"] == 1
-    assert snap["confluence"]["direction"] == 0  # < 2 pieces
+    assert snap["confluence"]["direction"] == 1
     assert snap["confluence"]["pieces"] == ["rel:M15->M5:aligned"]
 
 
@@ -358,13 +360,14 @@ def test_reader_wins_over_snapshot():
 def test_h1_m5_conflict_visible_to_qm_m5():
     """The audit's case, rebuilt: H1/M5 conflicting, and the QM
     M5 judgment record carries the conflict, names it, and says
-    what it did with it — while the SHORT still takes, because
-    the reaction answered and the support follows the candidate.
-    Disagreement is named, not a veto."""
+    what it did with it.  Symmetric confluence (2026-12-12)
+    now votes LONG against the SHORT candidate, so the reads
+    split and the verdict abstains through the support rules —
+    disagreement is evidence with weight, not a veto switch."""
     snap = _snapshot()
     structure, verdict = _judge_with_snapshot(
         snapshot=snap, frames={"M5": _down_frame()})
-    assert verdict["decision"] == "take"
+    assert verdict["decision"] == "abstain"
     mc = structure.market_context
     assert mc is not None
     assert mc["version"] == MARKET_CONTEXT_VERSION
@@ -401,7 +404,8 @@ def test_conflict_can_abstain_through_evidence_not_veto():
                                    stop=3890.0, targets=[3920.0]),
         snapshot=snap, frames={"M5": _down_frame()})
     assert verdict["decision"] == "abstain"
-    assert "fights the measured direction" in verdict["reason"]
+    assert ("fights the measured direction" in verdict["reason"]
+            or "split evenly" in verdict["reason"])
     mc = structure.market_context
     use = {(u["htf"], u["ltf"]): u for u in mc["use"]}
     assert use[("H1", "M5")]["status"] == "used"
@@ -416,10 +420,10 @@ def test_confidence_never_silent_one():
     snap = _snapshot()
     _, verdict = _judge_with_snapshot(
         snapshot=snap, frames={"M5": _down_frame()})
-    assert verdict["decision"] == "take"
-    # 3 of 5 reads agree (displacement, acceptance,
-    # follow-through) — the cap does not bind here.
-    assert verdict["confidence"] == pytest.approx(3 / 5)
+    # Symmetric confluence votes against, reads split 3-3:
+    # abstain; no supported scenario, confidence 0.0, never 1.0.
+    assert verdict["decision"] == "abstain"
+    assert verdict["confidence"] == 0.0
     assert "uncalibrated" in verdict["confidence_basis"]
     assert "0.75" in verdict["confidence_basis"]
 
