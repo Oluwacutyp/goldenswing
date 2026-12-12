@@ -1,6 +1,6 @@
 """Pin the registry and standing rules.
 
-- Executing (43): ALL registered playbooks — there is NO shadow
+- Executing (46): ALL registered playbooks — there is NO shadow
   tier (owner order 2026-12-10: no shadow means no shadow, under
   any name — not a grading tier, not a holding pen, not "flagged
   off").  A playbook is live and trading, or it is being fixed
@@ -11,7 +11,8 @@
   (qm_m5, qm_m15, qm_m15_daily, levels_h4_sup_buy, qm_d1,
   levels_qm, fvg_edge_m15, owner_shape, breaker_seq,
   two_touch_seq, mm_displacement, kijun_bounce, double_top,
-  sweep_reclaim_a) — all live=True, including the ten
+  sweep_reclaim_a, rectangle_dn_bias, diamond_dn,
+  abcd_loose_bias) — all live=True, including the ten
   playbooks the ROSTER/TREND audits had demoted (inversion,
   turtle_soup, v_reversal, retracement_trap, order_block,
   range_qm, range_mean_reversion, range_compression_breakout,
@@ -23,7 +24,7 @@
   missing from the hand-maintained list (14), which made them
   unkillable via Telegram and silently dropped their persisted
   kill entries — the registry derivation is the fix, and this
-  test pins the full 43.
+  test pins the full 46.
 - No shadow tier exists.  A playbook leaves execution only via
   the per-playbook kill switch (``disabled_playbooks``), an
   operator control — never silently, never by a rule.
@@ -60,7 +61,7 @@ from goldenswing.reader import session_timeframes
 
 
 def test_full_roster_executes_and_is_live():
-    """All 43 registered playbooks execute and are live — no
+    """All 46 registered playbooks execute and are live — no
     shadow tier (owner order 2026-12-10)."""
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
@@ -101,7 +102,9 @@ def test_full_roster_executes_and_is_live():
         # decorations) — measured composition shapes, desk-native.
         "owner_shape", "breaker_seq", "two_touch_seq",
         "mm_displacement", "kijun_bounce", "double_top",
-        "sweep_reclaim_a")
+        "sweep_reclaim_a",
+        # Chart-pattern sheet earners 2026-12-12.
+        "rectangle_dn_bias", "diamond_dn", "abcd_loose_bias")
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
                 KillzoneOpenPlaybook,

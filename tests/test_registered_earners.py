@@ -13,11 +13,14 @@ from goldenswing.execution.playbook_registry import (
     spec_for,
 )
 from goldenswing.playbooks import (
+    AbcdLooseBiasPlaybook,
     BreakerSeqPlaybook,
+    DiamondDnPlaybook,
     DoubleTopPlaybook,
     KijunBouncePlaybook,
     MMDisplacementPlaybook,
     OwnerShapePlaybook,
+    RectangleDnBiasPlaybook,
     SweepReclaimAPlaybook,
     TwoTouchSeqPlaybook,
 )
@@ -26,15 +29,17 @@ from goldenswing.playbooks.killzone_open import OPEN_SESSIONS
 
 EARNERS = ("owner_shape", "breaker_seq", "two_touch_seq",
            "mm_displacement", "kijun_bounce", "double_top",
-           "sweep_reclaim_a")
+           "sweep_reclaim_a", "rectangle_dn_bias", "diamond_dn",
+           "abcd_loose_bias")
 CLASSES = (OwnerShapePlaybook, BreakerSeqPlaybook,
            TwoTouchSeqPlaybook, MMDisplacementPlaybook,
            KijunBouncePlaybook, DoubleTopPlaybook,
-           SweepReclaimAPlaybook)
+           SweepReclaimAPlaybook, RectangleDnBiasPlaybook,
+           DiamondDnPlaybook, AbcdLooseBiasPlaybook)
 
 
-def test_registry_43_earners_native_macd_absent():
-    assert len(PLAYBOOK_NAMES) == 43
+def test_registry_46_earners_native_macd_absent():
+    assert len(PLAYBOOK_NAMES) == 46
     for name in EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
@@ -82,6 +87,23 @@ def test_check_live_signal_rejects_unmeasured_shapes():
         "direction": 1,
         "mm_displacement": {"trigger": "mm2_retest"}})
     assert not ok and "displacement" in why
+    # Chart-pattern downside earners are short-only; upside
+    # mirrors measured dead, never produced.
+    for cls, name in ((RectangleDnBiasPlaybook,
+                       "rectangle_dn_bias"),
+                      (DiamondDnPlaybook, "diamond_dn")):
+        pb = cls()
+        ok, why = pb.check_live_signal(sig, ctx, {
+            "entry": 100.0, "stop": 98.0, "target": 103.0,
+            "direction": 1, name: {"variant": name}})
+        assert not ok and "short" in why
+    # Wrong variant never produced (ungated rectangle != bias).
+    pb = RectangleDnBiasPlaybook()
+    ok, why = pb.check_live_signal(sig, ctx, {
+        "entry": 100.0, "stop": 101.0, "target": 98.5,
+        "direction": -1,
+        "rectangle_dn_bias": {"variant": "rectangle_dn"}})
+    assert not ok and "variant" in why
     # Double top is short-only.
     pb = DoubleTopPlaybook()
     ok, why = pb.check_live_signal(sig, ctx, {

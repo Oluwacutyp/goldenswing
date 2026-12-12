@@ -30,8 +30,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..playbooks import (AuctionLVNTraversalPlaybook,
-                         BreakerSeqPlaybook, DoubleTopPlaybook,
+from ..playbooks import (AbcdLooseBiasPlaybook,
+                         AuctionLVNTraversalPlaybook,
+                         BreakerSeqPlaybook, DiamondDnPlaybook,
+                         DoubleTopPlaybook,
                          AuctionValueAcceptancePlaybook,
                          AuctionValueRejectionPlaybook,
                          FVGEdgeM15Playbook, FVGLimitPlaybook,
@@ -44,6 +46,7 @@ from ..playbooks import (AuctionLVNTraversalPlaybook,
                          MeanReversionFailedContinuationPlaybook,
                          NarrativePlaybook,
                          LevelsH4SupBuyPlaybook, OrderBlockPlaybook,
+                         RectangleDnBiasPlaybook,
                          QMD1Playbook, QMM15DailyPlaybook,
                          QMM15Playbook, QMM5Playbook,
                          RangeCompressionBreakoutPlaybook,
@@ -521,6 +524,22 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  entry_thesis="market", reversal=True),
     PlaybookSpec("sweep_reclaim_a", SweepReclaimAPlaybook,
                  "M15", ROUTE_NATIVE,
+                 management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
+    # Chart-pattern sheet earners (patterns lane 2026-12-12):
+    # rectangle_dn_bias +0.610R, diamond_dn +0.228R,
+    # abcd_loose_bias +0.379R (thin n=18 caveat on record).
+    # Upside mirrors measured dead, never produced.
+    PlaybookSpec("rectangle_dn_bias", RectangleDnBiasPlaybook,
+                 "H1", ROUTE_NATIVE,
+                 management_horizon="intraday",
+                 entry_thesis="market"),
+    PlaybookSpec("diamond_dn", DiamondDnPlaybook,
+                 "H1", ROUTE_NATIVE,
+                 management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
+    PlaybookSpec("abcd_loose_bias", AbcdLooseBiasPlaybook,
+                 "H1", ROUTE_NATIVE,
                  management_horizon="intraday",
                  entry_thesis="market", reversal=True),
 )

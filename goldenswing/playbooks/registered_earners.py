@@ -21,6 +21,10 @@ of its lane — definitions are imported, never redefined:
 - ``sweep_reclaim_a``: sweep-reclaim strict A+-only (+0.085R
   n=212 both halves positive; B grade measured -0.23R and is
   never produced).
+- ``rectangle_dn_bias`` / ``diamond_dn`` / ``abcd_loose_bias``:
+  chart-pattern sheet earners (patterns lane: +0.610R PF 2.88
+  n=30 / +0.228R PF 1.48 n=51 / +0.379R PF 1.84 n=18, all both
+  halves positive; upside mirrors measured dead, never produced).
 
 ``owner_shape`` (+0.091R) lives in owner_shape.py.  The MACD
 momentum engine stays UNREGISTERED: measured -0.046R — registering
@@ -51,6 +55,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
+from .chart_patterns import earner_triggers as pattern_triggers
 from .market_maker import build_context, gen_pools, gen_triggers
 from .owner_method import Trigger, simulate
 from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
@@ -89,6 +94,7 @@ class _EarnerBase(Playbook):
     regime_scope = "both"
     target_r = 1.5
     measured = ""
+    timeout = _TIMEOUT
 
     def __init__(self, *, spread: float = 0.24) -> None:
         self.spread = float(spread)
@@ -150,7 +156,7 @@ class _EarnerBase(Playbook):
             full = Trigger(trig.kind, i, d, trig.entry, trig.stop,
                            trig.target, trig.zone)
             sim = simulate(frame, full, spread=self.spread,
-                           timeout=_TIMEOUT)
+                           timeout=self.timeout)
             if sim is None:
                 if i != len(frame) - 1:
                     continue
@@ -159,7 +165,7 @@ class _EarnerBase(Playbook):
                        "exit": i, "why": "open"}
             exit_idx, why = int(sim["exit"]), str(sim["why"])
             if (why == "timeout" and exit_idx == len(frame) - 1
-                    and i + 1 + _TIMEOUT > len(frame)):
+                    and i + 1 + self.timeout > len(frame)):
                 why = "open"
             active_until = exit_idx
             atr_i = float(atr[i])
@@ -477,3 +483,73 @@ class SweepReclaimAPlaybook(_EarnerBase):
             return False, (f"grade {ev.get('grade')!r} != A+ — "
                            f"strict A+-only is the measured shape")
         return True, ""
+
+
+class _ChartPatternBase(_EarnerBase):
+    """Chart-pattern sheet earner: exact measured pipeline
+    (chart_patterns.earner_triggers, H1, 1.5R, 48-bar timeout)."""
+    _scan_tf = "H1"
+    timeout = 48
+    earner_key = ""
+    variant = ""
+    short_only = False
+
+    def _triggers(self, scan):
+        return pattern_triggers(self.earner_key, scan, self._h4)
+
+    def _check_evidence(self, ev, d):
+        if ev.get("variant") != self.variant:
+            return False, (f"variant {ev.get('variant')!r} != "
+                           f"{self.variant!r} — the measured shape")
+        if self.short_only and d != -1:
+            return False, (f"{self.name} is short-only by "
+                           f"construction; upside mirror measured "
+                           f"dead, never produced")
+        return True, ""
+
+
+class RectangleDnBiasPlaybook(_ChartPatternBase):
+    name = "rectangle_dn_bias"
+    earner_key = "rectangle_dn"
+    variant = "rectangle_dn_bias"
+    short_only = True
+    measured = "+0.610R PF 2.88 n=30 both halves + (patterns lane)"
+    description = ("H1 rectangle breakdown short inside H4 SMA "
+                   "down-bias: flat range, breakout close below "
+                   "the band, stop at range mid; rectangle-up "
+                   "measured weak, never produced")
+    context_description = (
+        "H1 entries, any session, short only by construction. "
+        "Without threaded frames it produces nothing.")
+
+
+class DiamondDnPlaybook(_ChartPatternBase):
+    name = "diamond_dn"
+    earner_key = "diamond_dn"
+    variant = "diamond_dn"
+    short_only = True
+    measured = "+0.228R PF 1.48 n=51 both halves + (patterns lane)"
+    description = ("H1 diamond breakdown short: width expands "
+                   "then contracts, breakout close below the "
+                   "contracting boundary, ungated (bias variant "
+                   "measured worse); diamond-up dead, never "
+                   "produced")
+    context_description = (
+        "H1 entries, any session, short only by construction. "
+        "Without threaded frames it produces nothing.")
+
+
+class AbcdLooseBiasPlaybook(_ChartPatternBase):
+    name = "abcd_loose_bias"
+    earner_key = "abcd_loose"
+    variant = "abcd_loose_bias"
+    measured = ("+0.379R PF 1.84 n=18 both halves + "
+                "(patterns lane; thin sample caveat)")
+    description = ("ABCD harmonic, loose ratio tolerance, D-zone "
+                   "confirmation candle while the D extreme "
+                   "holds, inside H4 SMA bias; strict precision "
+                   "measured worse, unused")
+    context_description = (
+        "H1 entries, any session. Fires only on D-zone "
+        "confirmation inside H4 bias; without threaded frames "
+        "it produces nothing.")

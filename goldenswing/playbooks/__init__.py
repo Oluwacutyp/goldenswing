@@ -24,10 +24,13 @@ from .macd_momentum import MacdMomentumPlaybook
 from .narrative import NarrativePlaybook
 from .order_block import OrderBlockPlaybook
 from .owner_shape import OwnerShapePlaybook
-from .registered_earners import (BreakerSeqPlaybook,
+from .registered_earners import (AbcdLooseBiasPlaybook,
+                                 BreakerSeqPlaybook,
+                                 DiamondDnPlaybook,
                                  DoubleTopPlaybook,
                                  KijunBouncePlaybook,
                                  MMDisplacementPlaybook,
+                                 RectangleDnBiasPlaybook,
                                  SweepReclaimAPlaybook,
                                  TwoTouchSeqPlaybook)
 from .levels_h4 import LevelsH4SupBuyPlaybook
@@ -132,5 +135,8 @@ __all__ = [
     "KijunBouncePlaybook",
     "DoubleTopPlaybook",
     "SweepReclaimAPlaybook",
+    "RectangleDnBiasPlaybook",
+    "DiamondDnPlaybook",
+    "AbcdLooseBiasPlaybook",
     "NarrativePlaybook",
 ]

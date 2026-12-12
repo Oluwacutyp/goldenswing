@@ -116,7 +116,7 @@ def test_floor_constants_mirror_geometry_floor():
 def test_registered_registry_43():
     # Registered 2026-12-12 on the owner order (nothing for
     # decorations): owner_shape + six composition earners.
-    assert len(PLAYBOOK_NAMES) == 43
+    assert len(PLAYBOOK_NAMES) == 46
     assert "owner_shape" in PLAYBOOK_NAMES
 
 

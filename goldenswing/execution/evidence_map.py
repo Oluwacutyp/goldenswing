@@ -867,6 +867,32 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "produced. MACD engine stays unregistered "
                  "(-0.046R measured).",
     },
+    "rectangle_dn_bias": {
+        "route": "rectangle_dn_bias_native",
+        "detector": "H1 rectangle breakdown short inside H4 SMA "
+                    "down-bias, stop at range mid, short only",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12. +0.610R PF 2.88 n=30 "
+                 "both halves positive; rectangle-up measured "
+                 "weak, not produced.",
+    },
+    "diamond_dn": {
+        "route": "diamond_dn_native",
+        "detector": "H1 diamond breakdown short, ungated, "
+                    "short only",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12. +0.228R PF 1.48 n=51 "
+                 "both halves positive; diamond-up dead, not "
+                 "produced.",
+    },
+    "abcd_loose_bias": {
+        "route": "abcd_loose_bias_native",
+        "detector": "ABCD harmonic loose tolerance, D-zone "
+                    "confirmation candle, H4 SMA bias",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12. +0.379R PF 1.84 n=18 "
+                 "both halves positive; thin sample caveat.",
+    },
 }
 
 

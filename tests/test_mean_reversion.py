@@ -628,7 +628,7 @@ def test_registry_partition_covers_reversion():
         s.name for s in REVERSION_SPECS} | {
         s.name for s in SESSION_SPECS} == {
         s.name for s in PLAYBOOK_REGISTRY}
-    assert len(PLAYBOOK_REGISTRY) == 43
+    assert len(PLAYBOOK_REGISTRY) == 46
     assert "never the H1 roster's floor" in \
         FLOOR_AUTHORITY[ROUTE_MEAN_REVERSION]
 

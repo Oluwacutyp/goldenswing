@@ -191,7 +191,9 @@ from ..live.regime import classify_regime
 from ..live.volume import volume_features
 from ..reader.session_timeframes import (
     compose as _compose_session, session_of)
-from ..playbooks import (BreakerSeqPlaybook, DoubleTopPlaybook,
+from ..playbooks import (AbcdLooseBiasPlaybook,
+                         BreakerSeqPlaybook, DiamondDnPlaybook,
+                         DoubleTopPlaybook,
                          FVGEdgeM15Playbook, FVGLimitPlaybook,
                          FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
@@ -199,6 +201,7 @@ from ..playbooks import (BreakerSeqPlaybook, DoubleTopPlaybook,
                          LevelsH4SupBuyPlaybook, LevelsQMPlaybook,
                          MMDisplacementPlaybook, NarrativePlaybook,
                          OrderBlockPlaybook, OwnerShapePlaybook,
+                         RectangleDnBiasPlaybook,
                          QMD1Playbook,
                          QMM15DailyPlaybook, QMM15Playbook,
                          QMM5Playbook,
@@ -2401,7 +2404,8 @@ class MT5Runner:
         for _earner in ("owner_shape", "breaker_seq",
                         "two_touch_seq", "mm_displacement",
                         "kijun_bounce", "double_top",
-                        "sweep_reclaim_a"):
+                        "sweep_reclaim_a", "rectangle_dn_bias",
+                        "diamond_dn", "abcd_loose_bias"):
             setattr(self, f"_{_earner}_last_logged", -1)
             setattr(self, f"_{_earner}_disabled_noted", False)
         # Journal-derived restart idempotency (afresh: no sidecar,
@@ -28468,6 +28472,9 @@ class MT5Runner:
         "kijun_bounce": (KijunBouncePlaybook, "M15"),
         "double_top": (DoubleTopPlaybook, "H1"),
         "sweep_reclaim_a": (SweepReclaimAPlaybook, "M15"),
+        "rectangle_dn_bias": (RectangleDnBiasPlaybook, "H1"),
+        "diamond_dn": (DiamondDnPlaybook, "H1"),
+        "abcd_loose_bias": (AbcdLooseBiasPlaybook, "H1"),
     }
 
     def _run_earner(self, name, stats: dict | None = None, *,
