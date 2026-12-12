@@ -331,3 +331,78 @@ func TestCensusReadsAbsentAndComplements(t *testing.T) {
 		t.Errorf("discount note = %q", reads[0].note)
 	}
 }
+
+// The canonical Wilder ATR seam (live/atr.py, unified
+// 9a224e1): textbook seeding, <14 bars unmeasured, pandas
+// EWM skip semantics for non-finite true ranges. The Go rung
+// kept the pre-unification causal-EWM ruler after Python
+// moved; these pin atrLast to the canonical ruler directly.
+func TestAtrLastCanonicalWilder(t *testing.T) {
+	// Bars with flat closes and the given ranges: every true
+	// range equals its bar's range (prev_close is the flat
+	// close, inside the range; bar 0 reads its own close).
+	mk := func(ranges ...float64) []Bar {
+		bars := make([]Bar, len(ranges))
+		for i, r := range ranges {
+			o, h, l, c := 3899.8, 3900+r/2, 3900-r/2, 3900.0
+			bars[i] = Bar{T: i, O: &o, H: &h, L: &l, C: &c}
+		}
+		return bars
+	}
+	flat := func(n int, r float64) []float64 {
+		out := make([]float64, n)
+		for i := range out {
+			out[i] = r
+		}
+		return out
+	}
+	near := func(name string, bars []Bar, want float64) {
+		t.Helper()
+		got := atrLast(bars)
+		if got == nil {
+			t.Errorf("%s: atrLast = nil, want %v", name, want)
+			return
+		}
+		if math.Abs(*got-want) > 1e-12 {
+			t.Errorf("%s: atrLast = %v, want %v",
+				name, *got, want)
+		}
+	}
+	// Fewer than 14 bars is unmeasured, however strong the
+	// leg — the old EWM ruler measured from 2 bars.
+	if got := atrLast(mk(flat(13, 2)...)); got != nil {
+		t.Errorf("13 bars: atrLast = %v, want nil", *got)
+	}
+	if got := atrLast(mk(flat(2, 2)...)); got != nil {
+		t.Errorf("2 bars: atrLast = %v, want nil", *got)
+	}
+	// The seed bar: mean of the first 14 true ranges.
+	near("seed", mk(flat(14, 2)...), 2)
+	seedRanges := append(flat(13, 2), 30)
+	near("seed mean", mk(seedRanges...), 4)
+	// Recursion: (13*2 + 16)/14 = 3.
+	near("recursion", mk(append(flat(14, 2), 16)...), 3)
+	// Zero range: ATR 0 is unmeasured, never a divisor.
+	if got := atrLast(mk(flat(20, 0)...)); got != nil {
+		t.Errorf("zero range: atrLast = %v, want nil", *got)
+	}
+	// A NaN high inside the seed window: the seed is
+	// non-finite and skipped; the first finite true range
+	// after bar 13 seeds the recursion.
+	bars := mk(flat(20, 2)...)
+	bars[5].H = nil
+	near("nan seed recovery", bars, 2)
+	// A NaN true range inside the recursion is skipped with
+	// the old weight decayed — pandas EWM ignore_na=False:
+	// [seed 2, NaN, TR 4] lands on 2.153005464480874, not
+	// the held-flat (13*2+4)/14.
+	bars = mk(append(flat(14, 2), 2, 4)...)
+	bars[14].H = nil
+	near("nan recursion skip", bars, 2.153005464480874)
+	// The open never enters the true range.
+	bars = mk(flat(20, 2)...)
+	for i := range bars {
+		bars[i].O = nil
+	}
+	near("nil opens ignored", bars, 2)
+}

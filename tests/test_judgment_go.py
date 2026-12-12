@@ -346,6 +346,118 @@ def test_fuzz_matches():
         _assert_same(py, go)
 
 
+def test_atr_seam_boundaries_match():
+    """The canonical Wilder ATR seam (live/atr.py, unified
+    9a224e1): textbook seeding — mean of the first 14 true
+    ranges at bar 13, recursion after — and fewer than 14
+    bars is unmeasured, so the reaction reads are absent.
+    The Go rung kept the pre-unification causal-EWM ruler
+    (seeded from bar 0, measured from 2 bars), which is the
+    divergence test_fuzz_matches caught: Go took trades
+    Python abstained on for want of a measured read. These
+    shapes pin the seam's edges on both rungs."""
+    leg = [3901.0, 3903.0, 3905.0]
+    # 13 bars: no ATR, no reaction reads — absent, not weak.
+    py, go = _judge_both(
+        frames={"H1": core._frame([3900.0] * 10 + leg)},
+        entry_tf="H1")
+    assert py["structure"]["displacement"] == "absent"
+    assert py["structure"]["displacement_atr"] is None
+    _assert_same(py, go)
+    # 14 bars: the seed bar itself measures.
+    py, go = _judge_both(
+        frames={"H1": core._frame([3900.0] * 11 + leg)},
+        entry_tf="H1")
+    assert py["structure"]["displacement"] == "strong"
+    _assert_same(py, go)
+    # Zero range: ATR 0.0 is unmeasured, never a divisor.
+    py, go = _judge_both(
+        frames={"H1": core._frame([3900.0] * 20, rng=0.0)},
+        entry_tf="H1")
+    assert py["structure"]["displacement"] == "absent"
+    _assert_same(py, go)
+    # First close outside its range: the first true range
+    # reads prev_close as the bar's own close.
+    frame = core._frame([3900.0] * 17 + leg)
+    frame.loc[0, "close"] = 3950.0
+    py, go = _judge_both(frames={"H1": frame}, entry_tf="H1")
+    _assert_same(py, go)
+    # A NaN inside the seed window (before the chart tail):
+    # the seed is non-finite, pandas' EWM skips it, and the
+    # first finite true range after bar 13 seeds the
+    # recursion — measured, identically on both rungs. A
+    # NaN open never enters the true range at all.
+    for col in ("high", "low", "close", "open"):
+        frame = core._frame([3900.0] * 27 + leg)
+        frame.loc[5, col] = float("nan")
+        py, go = _judge_both(frames={"H1": frame},
+                             entry_tf="H1")
+        assert py["structure"]["displacement"] == "strong"
+        _assert_same(py, go)
+    # A NaN true range inside the recursion is skipped with
+    # the old weight decayed (pandas EWM ignore_na=False),
+    # not held flat and not fatal.
+    frame = core._frame([3900.0] * 37 + leg)
+    frame.loc[20, "high"] = float("inf")
+    py, go = _judge_both(frames={"H1": frame}, entry_tf="H1")
+    _assert_same(py, go)
+
+
+def test_atr_seam_fuzz_matches():
+    """Seeded fuzz concentrated on the ATR seam: bar counts
+    straddling the 14-bar seed, per-bar ranges, entries
+    placed to land the displacement near its 1.0/1.5 ATR
+    thresholds, and NaN/Inf bars inside the seed/recursion
+    region (outside the chart tail — a non-finite tail bar
+    is the chart encoding's seam, not the ATR's)."""
+    rng = random.Random(20261212)
+    absent = measured = 0
+    for case in range(240):
+        n_bars = rng.choice([2, 3, 5, 12, 13, 14, 15, 16,
+                             20, 21, 27, 28, 40, 80])
+        closes = [3900.0]
+        for _ in range(n_bars - 1):
+            closes.append(closes[-1] + rng.uniform(-6, 6))
+        rows = []
+        for close in closes:
+            half = rng.uniform(0, 3)
+            rows.append({"open": close - rng.uniform(-1, 1),
+                         "high": close + half,
+                         "low": close - half,
+                         "close": close, "volume": 100})
+        frame = pd.DataFrame(rows)
+        if n_bars > 12 and rng.random() < 0.35:
+            pos = rng.randrange(n_bars - 12)
+            col = rng.choice(["open", "high", "low", "close"])
+            frame.loc[pos, col] = rng.choice(
+                [float("nan"), float("inf"), float("-inf")])
+        direction = rng.choice([1, -1])
+        entry = closes[-1] + rng.uniform(-8, 8)
+        stop = entry - direction * rng.uniform(2, 20)
+        cand = core._candidate(
+            direction=direction, entry=entry, stop=stop,
+            targets=[entry + direction * 20.0])
+        ev = core._evidence(
+            observed={"entry": entry, "stop": stop,
+                      "stop_dist": abs(entry - stop),
+                      "bias_d1": rng.choice([1, -1, None]),
+                      "bias_h4": rng.choice([1, -1, None]),
+                      "session_bucket": "overlap"})
+        py, go = _judge_both(candidate=cand, evidence=ev,
+                             frames={"H1": frame},
+                             entry_tf="H1")
+        _assert_same(py, go)
+        if py["structure"]["displacement"] == "absent":
+            absent += 1
+        else:
+            measured += 1
+    # The corpus really straddles the seam: both the
+    # unmeasured (<14 bars) and measured sides are exercised
+    # in bulk, not by a token case.
+    assert absent >= 40, absent
+    assert measured >= 80, measured
+
+
 def test_go_missing_falls_back():
     """No binary -> the Python rung decides, same verdict.
     (The binary path is monkeypatched away; the global cache

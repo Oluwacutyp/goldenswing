@@ -1,6 +1,6 @@
 // The GoldenSwing judgment core, ported from
 // goldenswing/execution/judgment.py + live/displacement.py
-// (measure_reaction) + reader/indicators.py (Wilder ATR).
+// (measure_reaction) + live/atr.py (canonical Wilder ATR).
 //
 // This is a transliteration, not a reimplementation: same
 // inputs, same branches, same reason strings, same rounding —
@@ -254,59 +254,85 @@ func structureClass(regime map[string]*string, inferred map[string]any) string {
 
 // ------------------------------------------------------------ the reaction measure
 
-// trueRange + Wilder ATR(14) via causal EWM, mirroring
-// reader/indicators.py: tr.ewm(alpha=1/14, adjust=False,
-// min_periods=1). pandas skips NaN observations (keeps the
-// previous value); the first bar's TR is high-low.
+// atrPeriod is the canonical ATR period (live/atr.py ATR_N).
+const atrPeriod = 14
+
+// trueRange + Wilder ATR(14), mirroring the canonical ruler
+// (live/atr.py atr_series, reached through
+// reader/indicators.py atr): textbook seeding — the first
+// value, at bar 13, is the mean of the first 14 true ranges,
+// then Wilder's recursion. Fewer than 14 bars is unmeasured
+// (the Python series is 0.0 there and _reaction_atr_last
+// reads that as absent), never an EWM seeded from bar 0 —
+// that was the pre-unification ruler (reader/indicators.py
+// before 9a224e1) and this rung kept it after Python moved,
+// which is the parity bug this shape fixes.
+//
+// The canonical recursion is a prepended pandas EWM:
+// Series([seed, tr[14:]...]).ewm(alpha=1/14, adjust=False).
+// pandas skips NaN and ±Inf observations, decaying the old
+// weight by (1-alpha) per skipped bar, so the next finite
+// value lands as (f*oldWt*acc + alpha*v)/(f*oldWt + alpha)
+// with oldWt reset to 1 after it; a non-finite seed (a NaN
+// or Inf true range inside the first 14) is skipped the
+// same way and the first finite true range after it seeds
+// the recursion. A nil bar field is exactly a NaN/Inf on
+// the Python frame (the JSON boundary maps both to null),
+// so nils feed the same skip path. The open never enters
+// the true range. The first bar's prev_close is its own
+// close (live/atr.py true_range).
 func atrLast(bars []Bar) *float64 {
-	if len(bars) < 2 {
+	if len(bars) < atrPeriod {
 		return nil
 	}
 	n := len(bars)
 	tr := make([]float64, n)
 	for i, b := range bars {
-		if b.O == nil || b.H == nil || b.L == nil || b.C == nil {
+		pc := b.C
+		if i > 0 {
+			pc = bars[i-1].C
+		}
+		if b.H == nil || b.L == nil || pc == nil {
 			tr[i] = math.NaN()
 			continue
 		}
 		hl := *b.H - *b.L
-		if i == 0 {
-			tr[i] = hl
-			continue
-		}
-		pc := bars[i-1].C
-		if pc == nil {
-			tr[i] = hl
-			continue
-		}
 		a := math.Abs(*b.H - *pc)
 		c := math.Abs(*b.L - *pc)
 		tr[i] = math.Max(hl, math.Max(a, c))
 	}
-	// EWM adjust=False, alpha = 1/14, min_periods=1.
-	const alpha = 1.0 / 14.0
-	var acc float64
-	haveAcc := false
-	var last float64
-	haveLast := false
-	for _, v := range tr {
-		if math.IsNaN(v) {
-			// pandas skips NaN: the value stays what it was.
-			continue
-		}
-		if !haveAcc {
-			acc = v
-			haveAcc = true
-		} else {
-			acc = alpha*v + (1.0-alpha)*acc
-		}
-		last = acc
-		haveLast = true
+	// Textbook seed: mean of the first 14 true ranges. A
+	// NaN/Inf true range makes the seed non-finite, which
+	// the EWM below skips exactly as pandas does.
+	seed := 0.0
+	for _, v := range tr[:atrPeriod] {
+		seed += v
 	}
-	if !haveLast || last <= 0 {
+	seed /= atrPeriod
+	const alpha = 1.0 / atrPeriod
+	const f = 1.0 - alpha
+	acc := math.NaN()
+	oldWt := 1.0
+	feed := func(v float64) {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			oldWt *= f
+			return
+		}
+		if math.IsNaN(acc) {
+			acc = v
+		} else {
+			acc = (f*oldWt*acc + alpha*v) / (f*oldWt + alpha)
+		}
+		oldWt = 1.0
+	}
+	feed(seed)
+	for _, v := range tr[atrPeriod:] {
+		feed(v)
+	}
+	if math.IsNaN(acc) || acc <= 0 {
 		return nil
 	}
-	return &last
+	return &acc
 }
 
 // reaction is measure_reaction's output (live/displacement.py),
