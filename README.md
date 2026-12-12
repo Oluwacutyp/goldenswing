@@ -201,11 +201,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-<<<<<<< HEAD
-before anything earns a wire. The test suite (5,079 test
-=======
 before anything earns a wire. The test suite (5,081 test
->>>>>>> 236294d (Desk audit: lifecycle never loses outcome, attainable_r wired, expectancy by risk class)
 functions in 429 files — pinned against the tree by
 `tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.
