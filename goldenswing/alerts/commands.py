@@ -1452,6 +1452,11 @@ def _state_bundle_files(ctx: CommandContext, data_dir: Path,
     if det_dir is not None:
         names.append(det_dir / "deterministic.gsj")
         names.append(det_dir / "deterministic_snapshots" / "manifest.json")
+        # Merkle anchor log + its published copy: the epoch chain
+        # that covers the deterministic journal travels with it.
+        # (The engine secret never does — it is not listed here.)
+        names.append(det_dir / "anchors.jsonl")
+        names.append(det_dir / "anchor_publish" / "local" / "epochs.jsonl")
     seen: set[str] = set()
     out: list[Path] = []
     for p in names:
@@ -1508,6 +1513,25 @@ def build_state_bundle(ctx: CommandContext, *,
     det_chain: str | None = None
     if det_path is not None and det_path.is_file():
         det_frames, det_chain = verify_deterministic_journal(det_path)
+    anchor_epochs: int | None = None
+    anchor_through: int | None = None
+    anchor_path = det_dir / "anchors.jsonl" if det_dir else None
+    if anchor_path is not None and anchor_path.is_file():
+        # Structure verified here (roots, epoch links, seq); the
+        # threshold signatures are verified on the box by the
+        # runtime, which holds the secret — the secret itself is
+        # never exported, and STATE.md says so.
+        from goldenswing.live.anchor import AnchorStore
+        _ok, _reason = AnchorStore(str(anchor_path)).verify_chain(
+            check_signatures=False)
+        if not _ok:
+            raise StateBundleError(
+                f"anchor chain integrity check failed: {_reason} "
+                f"— export refused")
+        _records = AnchorStore(str(anchor_path)).records()
+        anchor_epochs = len(_records)
+        anchor_through = (_records[-1].get("journal_to")
+                          if _records else 0)
     files = _state_bundle_files(ctx, data_dir, journal_path)
     for p in files:
         if p.suffix == ".jsonl" and p != journal_path:
@@ -1571,6 +1595,8 @@ def build_state_bundle(ctx: CommandContext, *,
             "journal_records": records,
             "deterministic_frames": det_frames,
             "deterministic_head_chain": det_chain,
+            "anchor_epochs": anchor_epochs,
+            "anchor_journal_through": anchor_through,
             "files": entries,
             "zip_bytes": 0,
         }
@@ -1585,6 +1611,16 @@ def build_state_bundle(ctx: CommandContext, *,
                 f"chain verified, head {det_chain[:12]}…")
         else:
             md_lines.append("deterministic journal: not present")
+        if anchor_epochs is not None:
+            md_lines.append(
+                f"journal anchors: {anchor_epochs} Merkle epoch(s), "
+                f"covering journal through seq {anchor_through}; "
+                f"epoch chain structure verified before packing "
+                f"(threshold signatures verified on the box — the "
+                f"engine secret is never exported)")
+        elif det_frames is not None:
+            md_lines.append(
+                "journal anchors: none yet — no epoch written")
         md_lines += ["", "## Files in this bundle", ""]
         for e in entries:
             md_lines.append(f"- {e['arcname']} ({e['bytes']} bytes, "
@@ -2184,6 +2220,15 @@ def _health(ctx: CommandContext, args: list[str]) -> CommandResult:
                       f"head={fmt_code(det.get('head'))} "
                       f"commit={fmt_code(det.get('commit_index'))} "
                       f"unresolved={det.get('unresolved')}"]
+            anchor = det.get("anchor") or {}
+            if anchor:
+                lines.append(
+                    f"journal anchors: {anchor.get('verdict')} "
+                    f"({anchor.get('epochs')} epoch(s), "
+                    f"{anchor.get('trust')})")
+                for key in ("error", "publish_error"):
+                    if anchor.get(key):
+                        lines.append(f"anchor problem: {anchor[key]}")
         except Exception:
             pass
     if ctx.journal is not None:

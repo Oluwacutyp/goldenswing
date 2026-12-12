@@ -2172,6 +2172,9 @@ class MT5Runner:
         # the failure is noted — the live loop never dies on it.
         self.deterministic = None
         self._det_error: str | None = None
+        #: Last anchor failure already journaled as a note, so a
+        #: persistent anchoring failure is named once, not per frame.
+        self._anchor_error_journaled: str | None = None
         if getattr(self.cfg, "use_deterministic_engine", True):
             try:
                 det_dir = self.cfg.deterministic_dir or (
@@ -7938,8 +7941,10 @@ class MT5Runner:
         if self.deterministic is None:
             return None
         try:
-            return self.deterministic.journal_event(
+            meta = self.deterministic.journal_event(
                 kind, data, idempotency_key=idempotency_key)
+            self._journal_anchor_failure()
+            return meta
         except Exception as exc:  # noqa: BLE001 - dual-write is best-effort
             try:
                 self.journal.log_note(f"mt5: deterministic journal failed: {exc}")
@@ -7948,6 +7953,27 @@ class MT5Runner:
                     'det_journal_note',
                     'deterministic-journal failure note (journal write itself failed)', exc)
             return None
+
+    def _journal_anchor_failure(self) -> None:
+        """Name an anchoring failure in the trade journal, once per
+        distinct failure.  Anchoring never blocks trading; this note
+        (plus the anchor verdict on /health) is how it stays visible
+        instead of silent."""
+        try:
+            anchor = self.deterministic.anchor_status()
+        except Exception:  # noqa: BLE001 - status read is best-effort
+            return
+        error = anchor.get("error") or anchor.get("publish_error")
+        if error and error != self._anchor_error_journaled:
+            self._anchor_error_journaled = error
+            try:
+                self.journal.log_note(
+                    f"mt5: journal anchoring: {anchor.get('verdict')} "
+                    f"— {error}")
+            except Exception:  # noqa: BLE001,S110 - note is best-effort;
+                pass  # the /health anchor verdict still names it
+        elif not error:
+            self._anchor_error_journaled = None
 
     def deterministic_status(self) -> dict:
         if self.deterministic is None:

@@ -250,7 +250,7 @@ def _signing_message(record: dict) -> bytes:
     Covers every chain-relevant field EXCEPT the signatures themselves, so
     verify_chain() can recompute it from the stored record alone.
     """
-    canonical = "|".join([
+    parts = [
         str(record["anchor_seq"]),
         str(record["merkle_root"]),
         str(record["epoch_root"]),
@@ -258,8 +258,16 @@ def _signing_message(record: dict) -> bytes:
         str(record["timestamp"]),
         str(record["leaf_count"]),
         ",".join(record["leaves"]),
-    ])
-    return canonical.encode("utf-8")
+    ]
+    # Journal range (live wiring): covered by the signature when
+    # present, so the watermark an epoch claims cannot be edited
+    # after the fact.  Records written before the wiring carry no
+    # range and sign exactly as they always did.
+    if record.get("journal_from") is not None or \
+            record.get("journal_to") is not None:
+        parts.append(f"journal:{record.get('journal_from')}"
+                     f"-{record.get('journal_to')}")
+    return "|".join(parts).encode("utf-8")
 
 
 class AnchorStore:
@@ -296,12 +304,22 @@ class AnchorStore:
         records = self._read_all()
         return records[-1] if records else None
 
+    def records(self) -> list[dict]:
+        """Every epoch record, oldest first (raises on unreadable log)."""
+        return self._read_all()
+
     def append_epoch(self, leaves: list[str] | list[dict],
-                     timestamp: str | None = None) -> dict:
+                     timestamp: str | None = None,
+                     journal_from: int | None = None,
+                     journal_to: int | None = None) -> dict:
         """Anchor one epoch and append its record to the log.
 
         ``leaves`` may be leaf-hash hex strings, or entry dicts (converted
-        via leaves_from_entries). Returns the epoch record.
+        via leaves_from_entries). ``journal_from``/``journal_to`` name the
+        journal seq range the leaves cover (live wiring); when given they
+        are stored on the record and covered by the threshold signature,
+        so a restart can resume the anchored watermark from the log alone.
+        Returns the epoch record.
         """
         if leaves and isinstance(leaves[0], dict):
             leaf_hashes = leaves_from_entries(leaves)  # type: ignore[arg-type]
@@ -322,6 +340,9 @@ class AnchorStore:
             "leaf_count": len(leaf_hashes),
             "leaves": leaf_hashes,
         }
+        if journal_from is not None or journal_to is not None:
+            record["journal_from"] = journal_from
+            record["journal_to"] = journal_to
         record["signatures"] = self.signer.sign(_signing_message(record))
         # Append-only: open in append mode, write one line, fsync. Never
         # rewrite the file — a rewrite would destroy the tamper evidence
@@ -332,7 +353,7 @@ class AnchorStore:
             os.fsync(f.fileno())
         return record
 
-    def verify_chain(self) -> tuple[bool, str]:
+    def verify_chain(self, check_signatures: bool = True) -> tuple[bool, str]:
         """Recompute EVERYTHING and report the first break, if any.
 
         Checks, in order per epoch: seq monotonic from 1, merkle root
@@ -341,6 +362,10 @@ class AnchorStore:
         rule, and >= M valid threshold signatures over the canonical
         message. Any mismatch -> (False, reason). Never auto-picks a
         "correct" side — the caller decides what a break means.
+        ``check_signatures=False`` verifies structure only (roots,
+        links, seq) for readers that must not hold signer material —
+        e.g. the journal export, which never carries the engine
+        secret; callers must say signatures were not checked.
         """
         try:
             records = self._read_all()
@@ -377,7 +402,8 @@ class AnchorStore:
                 msg = _signing_message(rec)
             except KeyError as exc:
                 return False, f"epoch {expect_seq}: record missing field {exc}"
-            if not self.signer.verify(msg, rec.get("signatures") or {}):
+            if check_signatures and not self.signer.verify(
+                    msg, rec.get("signatures") or {}):
                 return False, (
                     f"epoch {expect_seq}: threshold signature check failed "
                     f"(need >= {self.signer.m} valid signatures)")
