@@ -309,7 +309,15 @@ def test_resting_limit_abstention_refuses(tmp_path):
     """The abstention refuses the placement under
     judgment.abstain — the approach's one funnel record
     terminates refused, and nothing rests."""
-    runner = _az_drive(tmp_path, structure="down")
+    # Census live, this drive's discount read (longs only)
+    # breaks the reaction tie for the long and the limit
+    # rests — census votes in the governing verdict.  The
+    # abstention pin below isolates the seam refusal with
+    # the census consumer off.
+    live = _az_drive(tmp_path / "live", structure="down")
+    assert live._pending_orders != {}
+    runner = _az_drive(tmp_path / "off", structure="down",
+                       census_off=True)
     assert runner._pending_orders == {}
     evals = _evals(runner, "arrival_zone")
     assert len(evals) == 1

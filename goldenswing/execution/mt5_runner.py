@@ -4683,13 +4683,21 @@ class MT5Runner:
         # families (chart patterns, premium/discount, breaker/
         # mitigation, relative strength, engulfing, named
         # candlestick taxonomy) are read causally off the frames
-        # in scope and recorded on the record as evidence.
-        # Observation-only: this never feeds a decision, and a
+        # in scope and recorded on the record as evidence.  The
+        # two measured families (premium/discount, taxonomy)
+        # also vote in the judgment — governing and tap alike,
+        # attached in _judgment_evaluate; a precomputed
+        # governing verdict carries its exact snapshot in its
+        # bundle, and THAT snapshot rides this record (never a
+        # later bar's read beside an earlier verdict).  A
         # failure degrades to no snapshot (the assessment then
         # marks the wiring without a per-record read).
-        census = self._census_for_record(
-            intended_tf=intended_tf,
-            actual_input_tf=actual_input_tf, source=source)
+        census = (precomputed_judgment or {}).get("census") \
+            if isinstance(precomputed_judgment, dict) else None
+        if census is None:
+            census = self._census_for_record(
+                intended_tf=intended_tf,
+                actual_input_tf=actual_input_tf, source=source)
         if census is not None:
             evidence = {**(evidence or {}), "census": census}
         if decision is not None:
@@ -5002,13 +5010,14 @@ class MT5Runner:
                         # Census honesty: the snapshot on the
                         # evaluation record vs whether census
                         # reads actually voted in THIS verdict.
-                        # A governing verdict is computed at the
-                        # seam before _emit_eval attaches the
-                        # snapshot, so its census block reads
-                        # absent even when a snapshot exists —
-                        # this field names that instead of
-                        # letting the record imply the census
-                        # was measured into the verdict.
+                        # The snapshot is attached in
+                        # _judgment_evaluate, so governing and
+                        # tap verdicts both read it; in_verdict
+                        # is False only when no census could be
+                        # measured into the verdict (not_recorded
+                        # / absent) — this field names that
+                        # instead of letting the record imply a
+                        # vote that never happened.
                         "census_record": {
                             "snapshot_status": (
                                 (evidence or {}).get("census")
@@ -5276,6 +5285,35 @@ class MT5Runner:
             _reversal = False
         candidate = dict(candidate or {})
         candidate["reversal"] = _reversal
+        # Census in the GOVERNING verdict (census-weight ship
+        # 6688404 + round-3 reader-journal find): the measured
+        # census families (premium/discount, named-candle
+        # taxonomy — one read each, context reads for the
+        # reversal rule) vote in judgment.measure_decision_
+        # structure, but the snapshot used to be attached only
+        # inside _emit_eval, after the seam had computed the
+        # governing verdict from census-less evidence — census
+        # voted only in passive tap verdicts.  Attach it HERE,
+        # the one entry point the seam and the tap share, when
+        # the caller's evidence does not already carry it (the
+        # tap's evidence does: _emit_eval attached it).  The
+        # snapshot is cached per frame state, so the governing
+        # verdict and the evaluation record read the same
+        # census; the bundle also carries it, and _emit_eval
+        # journals THAT snapshot beside a precomputed verdict
+        # even if a new bar landed between seam and emit.
+        # _census_for_record never raises: no frame in scope
+        # reads not_recorded on the structure, no read cast —
+        # the honest absence, never an invented vote.
+        _census = (evidence or {}).get("census") \
+            if isinstance(evidence, dict) else None
+        if not _census:
+            _census = self._census_for_record(
+                intended_tf=intended_tf, actual_input_tf=None,
+                source=None)
+            if _census is not None:
+                evidence = {**(evidence or {}),
+                            "census": _census}
         feed_block, judgment_evidence = self._forecast_feed_for(
             candidate=candidate, evidence=evidence,
             intended_tf=intended_tf, eval_now=eval_now)
@@ -5375,6 +5413,12 @@ class MT5Runner:
             judgment["authority"] = "live"
         return {"judgment": judgment,
                 "forecast_evidence": feed_block,
+                # The exact census snapshot this verdict read
+                # (or None when none could be measured):
+                # _emit_eval journals it beside a precomputed
+                # governing verdict, so the record's snapshot
+                # is the verdict's snapshot, never a later bar's.
+                "census": _census,
                 # Record completeness (additive): the full reader
                 # measurement beside the verdict, or its named
                 # absence — routes that never run the reader say
@@ -7051,7 +7095,9 @@ class MT5Runner:
         NOTHING (their evaluated bar is historical — a
         last-bar read stamped on them would misdescribe the
         evidence), and records with no frame in scope say so.
-        Never raises; never a decision input."""
+        Never raises.  The two measured families vote in the
+        judgment (execution/census_reads.py); the rest ride
+        the snapshot recorded-only."""
         try:
             from ..live.census_evidence import (
                 census_snapshot, census_unavailable)

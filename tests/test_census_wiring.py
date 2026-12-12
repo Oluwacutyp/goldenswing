@@ -18,8 +18,11 @@ Pins:
   assessment markers FLIP to the recorded reads, and the
   rendered assessment shows the census section;
 - warmup evaluations record an explicit not_recorded census;
-- the wiring is observation-only: decisions are identical
-  with the census consumer disabled (no-consumer regression).
+- on THIS drive decisions are identical with the census
+  consumer disabled (no-consumer regression for this drive;
+  census generally votes in the judgment — the two measured
+  families, governing verdict included, see
+  test_census_governing.py).
 """
 from __future__ import annotations
 
@@ -380,10 +383,12 @@ def test_warmup_records_mark_census_not_recorded(tmp_path):
 
 
 def test_census_wiring_changes_no_decision(tmp_path):
-    """No-consumer regression pin: the identical drive with
-    the census consumer disabled produces the identical
-    decision projection and the identical order count — the
-    wiring is observation-only by construction."""
+    """No-consumer regression pin for THIS drive: with the
+    census consumer disabled the identical drive produces the
+    identical decision projection and order count.  (Census
+    generally votes — premium/discount + taxonomy, governing
+    verdict included; on this drive its reads do not move
+    the outcome.)"""
     def projection(runner):
         out = []
         for r in runner.journal.records():

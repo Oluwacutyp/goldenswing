@@ -375,7 +375,7 @@ def test_hot_scalp_shadow_mode_still_journals(tmp_path):
 
 # ------------------------------------------------ arrival_zone
 
-def _az_drive(tmp_path, *, structure="up"):
+def _az_drive(tmp_path, *, structure="up", census_off=False):
     runner = _az_runner(tmp_path, resting_limit_enabled=True)
     frames = _point3_frames()
     if structure == "up":
@@ -395,6 +395,13 @@ def _az_drive(tmp_path, *, structure="up"):
             4116.8, 4122.8, 4126.8, 4130.8]
         frames["H1"] = h1
     runner._stack = SimpleNamespace(frames=frames)
+    if census_off:
+        # Isolate the seam-refusal pin from the census vote:
+        # with census live, this drive's discount read
+        # (longs only) breaks the reaction tie FOR the long
+        # and the governing verdict takes (census votes in
+        # the governing verdict — test_census_governing.py).
+        runner._census_for_record = lambda **kw: None
     zone = StructuralZone(
         tf="H4", side="support", level=4110.0, top=4122.0,
         bottom=4098.0, score=85.0, tier="MAJOR", status="active",
@@ -451,7 +458,8 @@ def test_arrival_zone_abstain_is_journaled_and_refuses(
     forced by structure: the point-3 H1 closes linger inside
     the band after a down-leg (absorption, no upward
     displacement), so the long fights the measured reaction."""
-    runner = _az_drive(tmp_path, structure="down")
+    runner = _az_drive(tmp_path, structure="down",
+                       census_off=True)
     assert runner._pending_orders == {}
     j = _judged(runner, "arrival_zone")[0]["judgment"]
     assert j["decision"] == "abstain"
