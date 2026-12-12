@@ -46,7 +46,10 @@ def summarize(trades: list[dict], *, period: str = "",
         "profit_factor": (gross_win / gross_loss) if gross_loss > 0
         else (float("inf") if gross_win > 0 else 0.0),
         "max_drawdown_r": maxdd,
-        "total_pnl": sum(float(t.get("pnl", 0.0) or 0.0) for t in trades),
+        "total_pnl": sum(float(t["pnl"]) for t in trades
+                         if t.get("pnl") is not None),
+        "pnl_unknown": sum(1 for t in trades
+                           if t.get("pnl") is None),
         "period": period,
         "d1_bars": d1_bars,
         "d1_stale": bool(d1_stale),
@@ -65,7 +68,9 @@ def format_summary(summary: dict) -> str:
         f"profit factor: {summary['profit_factor']:.2f}"
         if summary['profit_factor'] != float('inf') else "profit factor: inf",
         f"max drawdown: {summary['max_drawdown_r']:.2f}R",
-        f"total PnL: {summary['total_pnl']:+.2f}",
+        f"total PnL: {summary['total_pnl']:+.2f}"
+        + (f" (+{summary['pnl_unknown']} PnL unknown, excluded)"
+           if summary.get("pnl_unknown") else ""),
     ]
     if summary.get("d1_bars") is not None:
         lines.append(f"D1 bars: {summary['d1_bars']}")

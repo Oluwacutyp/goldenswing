@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .learning import TradeJournal, _join_open_close
+from .learning import TradeJournal, _join_open_close, known_pnl
 
 #: Where /report writes its document (overwritten each run).
 REPORTS_DIRNAME = "reports"
@@ -134,13 +134,15 @@ def _stats(rows: list[dict]) -> dict:
     wins = [r for r in rs if r > 0]
     gross_win = sum(wins)
     gross_loss = abs(sum(r for r in rs if r <= 0))
+    total_pnl, pnl_unknown = known_pnl(rows)
     return {
         "trades": n,
         "win_rate": 100.0 * len(wins) / n,
         "total_r": sum(rs),
         "avg_r": sum(rs) / n,
         "pf": gross_win / gross_loss if gross_loss > 0 else float("inf"),
-        "total_pnl": sum(r["pnl_money"] for r in rows),
+        "total_pnl": total_pnl,
+        "pnl_unknown": pnl_unknown,
     }
 
 
@@ -204,6 +206,10 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             f"**{b['pf']:.2f}** | **{b['total_pnl']:+.2f}** |")
     else:
         lines.append("| (no closed paper trades yet) | | | | | | |")
+    if b.get("pnl_unknown"):
+        lines.append(
+            f"PnL unknown for {b['pnl_unknown']} closed trade(s) — "
+            "excluded from every pnl total above, never booked $0.")
     lines += [
         "",
         f"Open positions: {stats.get('open_count', 0)}",
@@ -302,7 +308,9 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         f"Trades: {stats['trades']} · Wins: {wins} · "
         f"Losses: {losses} · Win%: {stats['win_rate']:.0f} · "
         f"Total: {stats['total_r']:+.2f}R · PF: "
-        f"{_pf_fmt(stats['pf'])} · PnL: {stats['total_pnl']:+.2f}",
+        f"{_pf_fmt(stats['pf'])} · PnL: {stats['total_pnl']:+.2f}"
+        + (f" (+{stats['pnl_unknown']} trade(s) PnL unknown, "
+           "excluded)" if stats.get("pnl_unknown") else ""),
         "",
         "## Per playbook",
         "",
@@ -326,10 +334,11 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     for t in trades:
         side = "LONG" if t["direction"] > 0 else "SHORT"
         mark = "✅" if t["r_net"] > 0 else "❌"
+        pnl_s = ("pnl unknown" if t.get("pnl_money") is None
+                 else f"pnl {t['pnl_money']:+.2f}")
         lines.append(
             f"- {mark} {t['closed_ts'] or '?'} {t['playbook']} {side} "
-            f"{t['r_net']:+.2f}R ({t['reason']}) "
-            f"pnl {t['pnl_money']:+.2f}")
+            f"{t['r_net']:+.2f}R ({t['reason']}) {pnl_s}")
     lines.append("")
     return "\n".join(lines)
 
@@ -367,6 +376,7 @@ def monthly_target_progress(journal: TradeJournal, day, *,
     return {
         "monthly_target": tgt,
         "month_pnl": pnl,
+        "month_pnl_unknown": int(stats.get("pnl_unknown", 0)),
         "month_trades": int(stats.get("trades", 0)),
         "month_pct": (100.0 * pnl / tgt) if tgt > 0 else None,
         "month_label": f"{_MONTH_ABBR[day.month]} {day.year}",
@@ -396,7 +406,9 @@ def build_daily_recap(journal: TradeJournal, day, *,
     line = (f"Month target ({prog['month_label']}): "
             f"{prog['month_pnl']:+,.2f} of "
             f"{prog['monthly_target']:,.2f} — {pct_s} · "
-            f"{prog['month_trades']} closed trades this month")
+            f"{prog['month_trades']} closed trades this month"
+            + (f" (+{prog['month_pnl_unknown']} PnL unknown, "
+               "excluded)" if prog.get("month_pnl_unknown") else ""))
     return text + line + "\n"
 
 
@@ -440,6 +452,7 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
         "wins": wins,
         "losses": n - wins,
         "pnl": float(stats.get("total_pnl") or 0.0),
+        "pnl_unknown": int(stats.get("pnl_unknown", 0)),
         "r_net": float(stats.get("total_r") or 0.0),
         "win_rate": (float(stats["win_rate"]) if n else None),
         "open_positions": open_count,

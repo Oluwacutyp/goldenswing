@@ -997,7 +997,8 @@ def analyze(journal_path: Path, runner, stats: dict,
         if close is not None:
             closed_r = float(close["r_net"])
             ticket_r += closed_r * (max(remaining, 0.0) / total_vol)
-            ticket_dollar += float(close["pnl_money"])
+            if close.get("pnl_money") is not None:
+                ticket_dollar += float(close["pnl_money"])
         tickets.append({
             "ticket": ticket, "playbook": base["playbook"],
             "direction": direction, "entry": entry,

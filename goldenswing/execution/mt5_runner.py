@@ -9429,7 +9429,7 @@ class MT5Runner:
                         # remainder only and the banked profit was
                         # invisible.  A FAILED partial books
                         # nothing (below) — retry next tick.
-                        leg = 0.0
+                        leg = None
                         if pos is not None:
                             leg = self._book_partial_leg(
                                 ticket, pos, volume=action.volume,
@@ -9439,7 +9439,7 @@ class MT5Runner:
                         self.journal.log_note(
                             f"mt5 tick: ticket {ticket} partial close "
                             f"{action.volume} lots at {price:.2f} "
-                            f"(banked ${leg:+.2f})")
+                            f"(banked {self._fmt_leg_money(leg)})")
                         self._send_alert(
                             f"MT5 PARTIAL {pb} ticket {ticket}: banked "
                             f"{action.volume} lots @ {price:.2f} "
@@ -9473,7 +9473,7 @@ class MT5Runner:
                     # before apply pops it), not the base entry.
                     res = self.executor.close_position(ticket, action.volume)
                     if res.ok:
-                        leg = 0.0
+                        leg = None
                         if pos is not None:
                             layer = next(
                                 (ly for ly in
@@ -9494,7 +9494,7 @@ class MT5Runner:
                             f"mt5 tick: ticket {ticket} layer stop "
                             f"{action.volume} lots at {price:.2f} "
                             f"(layer SL {action.level:.2f}, "
-                            f"banked ${leg:+.2f})")
+                            f"banked {self._fmt_leg_money(leg)})")
                         self._send_alert(
                             f"MT5 LAYER STOP {pb} ticket {ticket}: "
                             f"closed {action.volume} lots @ {price:.2f} "
@@ -10073,38 +10073,45 @@ class MT5Runner:
             return None, {}
 
     def _signed_leg_pnl(self, *, direction: int, price: float,
-                        entry: float, volume: float) -> float:
+                        entry: float,
+                        volume: float) -> float | None:
         """Signed money of one leg: money_for_move abs()es the
         distance, so sign it by hand — a long below entry (or a
         short above) is a LOSS.  Booking the unsigned value would
-        count every losing leg as a win.  0.0 when the spec is
-        unreadable (fail-open: the volume bookkeeping still
-        happens) — and the $0 booking is alerted here, because
-        the caller path does not note it: day/week money and
-        the RiskGuards partial record understate the leg."""
+        count every losing leg as a win.  None (UNKNOWN) when the
+        spec is unreadable — never a lying $0: every book that
+        reads the leg excludes unknown money and counts it
+        (RiskGuards unknown counters, journal pnl_money null).
+        Alerted here, because the caller path does not note it."""
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
             pnl = spec.money_for_move(price - entry, volume)
             if direction * (price - entry) < 0:
                 pnl = -pnl
             return float(pnl)
-        except Exception as exc:  # noqa: BLE001 — booked $0
+        except Exception as exc:  # noqa: BLE001 — booked unknown
             self._swallow_note(
                 'signed_leg_pnl',
-                'partial-leg PnL money (leg booked $0 — '
-                'day/week and RiskGuards understate it)',
+                'partial-leg PnL money (leg booked unknown — '
+                'excluded from day/week and counted, never $0)',
                 exc, alert=True)
-            return 0.0
+            return None
+
+    @staticmethod
+    def _fmt_leg_money(leg: float | None) -> str:
+        """A banked leg's money for notes: unknown says unknown."""
+        return ("unknown" if leg is None else f"${leg:+.2f}")
 
     def _book_partial_leg(self, ticket: int, pos, *, volume: float,
                           price: float, entry: float,
-                          stop: float) -> float:
+                          stop: float) -> float | None:
         """Book one executed partial leg: its money into day/week
         (RiskGuards record_partial — NOT a closed trade, so
         trades_today / the loss streak are untouched) and onto
         the position for the close total.  Never breaks the
         caller: a booking failure is noted, the volume reduction
-        still applies.  Returns the leg money."""
+        still applies.  Returns the leg money, or None when it is
+        unknown (booked unknown everywhere, never $0)."""
         leg = self._signed_leg_pnl(direction=pos.direction, price=price,
                                    entry=entry, volume=volume)
         try:
@@ -10118,7 +10125,8 @@ class MT5Runner:
             balance = float(self.feed.account_state().get("balance", 0.0)) \
                 if self.feed is not None else 0.0
             if balance > 0:
-                self.guards.record_partial(float(leg), balance)
+                self.guards.record_partial(
+                    None if leg is None else float(leg), balance)
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: partial P&L not booked for ticket {ticket}: "
@@ -10198,7 +10206,7 @@ class MT5Runner:
         # the banked legs — PNL-PARTIAL: before this fix the
         # close booked the remainder only and the banked legs
         # vanished from every book.
-        remainder_pnl = 0.0
+        remainder_pnl: float | None = None
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
             # money_for_move abs()es the distance, so sign it by
@@ -10211,16 +10219,19 @@ class MT5Runner:
             if d * (price - pos.entry_price) < 0:
                 remainder_pnl = -remainder_pnl
         except Exception as exc:  # noqa: BLE001 — booked money
-            # The remainder books $0 below: the journal total, the
-            # recaps and the RiskGuards outcome all understate this
-            # close.  That must never be silent (alert: money).
+            # The remainder books UNKNOWN below: the journal total
+            # is null and every aggregate excludes + counts it —
+            # never a lying $0.  Still alerted (money).
             self._swallow_note(
                 "close_remainder_pnl",
                 f"close remainder PnL for ticket {ticket} "
-                "(remainder booked $0 — money total understated)",
+                "(remainder booked unknown — excluded from money "
+                "totals and counted, never $0)",
                 exc, alert=True)
-        pnl_money = float(getattr(pos, "banked_pnl", 0.0) or 0.0) \
-            + float(remainder_pnl)
+        _banked = getattr(pos, "banked_pnl", 0.0)
+        pnl_money = (None if _banked is None
+                     or remainder_pnl is None
+                     else float(_banked) + float(remainder_pnl))
         # Volume-weighted total R (live/exit.realized_r — the same
         # formula the paper path uses): banked fractions at their
         # leg R plus the remainder fraction at the final R.
@@ -10250,12 +10261,12 @@ class MT5Runner:
         display = self._classify_close(pos, price, reason)
         self.journal.log_close(
             alert_id=pos.alert_id, ticket=ticket, exit_price=price,
-            reason=reason, pnl_money=float(pnl_money), r_net=float(total_r),
+            reason=reason, pnl_money=pnl_money, r_net=float(total_r),
             hold_bars=0, partial_taken=pos.partial_done)
         self._det_journal("trade_closed", {
             "alert_id": pos.alert_id, "ticket": ticket,
             "exit": price, "reason": reason,
-            "pnl_money": float(pnl_money), "r_net": float(total_r),
+            "pnl_money": pnl_money, "r_net": float(total_r),
             # Step 18: the horizon + policy that managed the
             # position, named on its close record.
             "management_horizon": str(
@@ -10280,7 +10291,7 @@ class MT5Runner:
                     tick=None,
                     fields={"ticket": ticket, "exit_price": price,
                             "reason": reason,
-                            "pnl_money": float(pnl_money),
+                            "pnl_money": pnl_money,
                             "r_net": float(total_r)})
                 # COMPLETION-03: the parent thesis record tracks
                 # the close too — its remaining children and their
@@ -10427,7 +10438,9 @@ class MT5Runner:
         try:
             balance = float(self.feed.account_state().get("balance", 0.0))
             if balance > 0:
-                self.guards.record_outcome(float(remainder_pnl), balance)
+                self.guards.record_outcome(
+                    None if remainder_pnl is None
+                    else float(remainder_pnl), balance)
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: risk outcome not booked for ticket {ticket}: "
@@ -12565,7 +12578,7 @@ class MT5Runner:
             ticket, pos, reason,
             f"mt5 {reason}: ticket {ticket} banked "
             f"{vol:.2f} lots ({frac:.0%} of the position) @ "
-            f"{price:.2f} (${leg:+.2f})")
+            f"{price:.2f} ({self._fmt_leg_money(leg)})")
         return True
 
     def _day_levels(self) -> list:

@@ -83,7 +83,9 @@ class TrackedPosition:
     #: record_partial); the full close then books the remainder
     #: only, and the trade total is banked + remainder.  Without
     #: this, banked legs were invisible to every book.
-    banked_pnl: float = 0.0
+    #: None once any banked leg's money is unknown — the total
+    #: is then unknown, never a partial sum posing as the total.
+    banked_pnl: float | None = 0.0
     #: Banked legs, each {"volume", "price", "entry", "stop",
     #: "pnl"} — the audit trail for the close total and the
     #: volume-weighted total R (live/exit.realized_r).

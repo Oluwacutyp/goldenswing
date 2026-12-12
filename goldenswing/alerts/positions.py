@@ -47,12 +47,15 @@ class PositionNotifier:
 
     def on_partial(self, *, ticket: int, direction: int,
                    fill_price: float, volume_closed: float,
-                   pnl_money: float, instrument: str = "XAUUSD") -> str:
+                   pnl_money: float | None,
+                   instrument: str = "XAUUSD") -> str:
         arrow = "▲" if direction == 1 else "▼"
+        pnl_s = ("PnL unknown" if pnl_money is None
+                 else f"PnL {pnl_money:+.2f}")
         text = (
             f"🔔 PARTIAL {arrow} {instrument} (ticket {ticket})\n"
             f"banked {volume_closed:.2f} lots @ {_fmt(fill_price)} · "
-            f"PnL {pnl_money:+.2f}")
+            f"{pnl_s}")
         return self._send(text, silent=True)
 
     def on_breakeven(self, *, ticket: int, direction: int,
@@ -70,16 +73,19 @@ class PositionNotifier:
         return self._send(text, silent=True)
 
     def on_close(self, *, ticket: int, direction: int, exit_price: float,
-                 reason: str, pnl_money: float, r_net: float,
+                 reason: str, pnl_money: float | None, r_net: float,
                  hold_bars: int, instrument: str = "XAUUSD") -> str:
         arrow = "▲" if direction == 1 else "▼"
-        icon = "💰" if pnl_money >= 0 else "💸"
+        icon = ("⚪" if pnl_money is None
+                else "💰" if pnl_money >= 0 else "💸")
         reason_txt = {"stop": "stopped", "trail": "trailed stop",
                       "timeout": "time stop"}.get(reason, reason)
+        pnl_s = ("PnL unknown" if pnl_money is None
+                 else f"PnL {pnl_money:+.2f}")
         text = (
             f"{icon} CLOSED {arrow} {instrument} (ticket {ticket})\n"
-            f"{reason_txt} @ {_fmt(exit_price)} · "
-            f"PnL {pnl_money:+.2f} · {r_net:+.2f}R · held {hold_bars} bars")
+            f"{reason_txt} @ {_fmt(exit_price)} · {pnl_s}"
+            f" · {r_net:+.2f}R · held {hold_bars} bars")
         # closes buzz — the outcome is what the human waits for
         return self._send(text, silent=False)
 

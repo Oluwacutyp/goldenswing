@@ -234,8 +234,12 @@ class RiskGuards:
         return {
             "day": _day_key(today), "day_start_balance": None,
             "day_realized": 0.0,
+            # Legs/closes whose money could not be computed book
+            # UNKNOWN (None), never a lying $0: day/week realized
+            # excludes them and these counters say how many.
+            "day_pnl_unknown": 0,
             "week": _week_key(today), "week_start_balance": None,
-            "week_realized": 0.0,
+            "week_realized": 0.0, "week_pnl_unknown": 0,
             "peak_balance": None,
             "consecutive_losses": 0,
             "halted": False, "halt_reason": "",
@@ -275,7 +279,8 @@ class RiskGuards:
         changed = False
         if self._state["day"] != _day_key(today):
             self._state.update(day=_day_key(today), day_start_balance=None,
-                               day_realized=0.0, trades_today=0)
+                               day_realized=0.0, day_pnl_unknown=0,
+                               trades_today=0)
             # A drawdown halt belongs to its day (owner correction
             # 2026-11-09): the stored halt necessarily latched on a
             # previous day (the roll runs before any of today's
@@ -292,7 +297,8 @@ class RiskGuards:
             changed = True
         if self._state["week"] != _week_key(today):
             self._state.update(week=_week_key(today),
-                               week_start_balance=None, week_realized=0.0)
+                               week_start_balance=None, week_realized=0.0,
+                               week_pnl_unknown=0)
             changed = True
         if changed:
             self._save()
@@ -422,18 +428,27 @@ class RiskGuards:
                         f"{start:.2f} >= {self.cfg.max_drawdown_pct:.0%})")
         return ""
 
-    def record_partial(self, pnl_money: float, balance: float) -> None:
+    def record_partial(self, pnl_money: float | None,
+                       balance: float) -> None:
         """Book one partial leg's realised P&L into day/week
         totals.  NOT a closed trade: trades_today and the
         consecutive-loss streak are untouched (the position is
         still open — only the full close counts as a trade
         outcome).  Without this, banked legs never entered any
         book and day/week understated realized P&L by exactly the
-        banked amount."""
+        banked amount.  ``pnl_money=None`` is UNKNOWN money (the
+        spec was unreadable): day/week are NOT moved by a fake
+        zero — the unknown counters record the leg instead."""
         self.note_balance(balance)
         st = self._state
-        st["day_realized"] += pnl_money
-        st["week_realized"] += pnl_money
+        if pnl_money is None:
+            st["day_pnl_unknown"] = int(
+                st.get("day_pnl_unknown", 0)) + 1
+            st["week_pnl_unknown"] = int(
+                st.get("week_pnl_unknown", 0)) + 1
+        else:
+            st["day_realized"] += pnl_money
+            st["week_realized"] += pnl_money
         reason = self._drawdown_reason(balance)
         if reason and not st["halted"]:
             st["halted"] = True
@@ -441,18 +456,29 @@ class RiskGuards:
             st["halt_causes"] = ["drawdown"]
         self._save()
 
-    def record_outcome(self, pnl_money: float, balance: float) -> None:
+    def record_outcome(self, pnl_money: float | None,
+                       balance: float) -> None:
         """Book one closed trade's realised P/L.  Trips (and latches)
         the halt when the daily drawdown or the consecutive-loss
-        limit is breached."""
+        limit is breached.  ``pnl_money=None`` is UNKNOWN money:
+        the trade still counts, day/week exclude it (counted in
+        the unknown counters, never booked $0), and the loss
+        streak is untouched — unknown sign moves no streak.  The
+        balance-based drawdown check still runs."""
         self.note_balance(balance)
         st = self._state
-        st["day_realized"] += pnl_money
-        st["week_realized"] += pnl_money
+        if pnl_money is None:
+            st["day_pnl_unknown"] = int(
+                st.get("day_pnl_unknown", 0)) + 1
+            st["week_pnl_unknown"] = int(
+                st.get("week_pnl_unknown", 0)) + 1
+        else:
+            st["day_realized"] += pnl_money
+            st["week_realized"] += pnl_money
         st["trades_today"] += 1
-        if pnl_money < 0:
+        if pnl_money is not None and pnl_money < 0:
             st["consecutive_losses"] += 1
-        elif pnl_money > 0:
+        elif pnl_money is not None and pnl_money > 0:
             st["consecutive_losses"] = 0
         reasons = []
         causes = []

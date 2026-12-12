@@ -38,6 +38,31 @@ def _to_float(value, default=0.0) -> float:
         return default
 
 
+def pnl_or_none(value) -> float | None:
+    """A journal pnl_money as money-or-unknown: None (or an
+    unreadable value) stays None — unknown PnL is NEVER coerced
+    to a lying $0.  Aggregates exclude it and count it."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def known_pnl(rows, key="pnl_money") -> tuple[float, int]:
+    """(sum of KNOWN pnl, count of unknown) over trade rows.
+    Unknown money is excluded from the sum and counted, so every
+    aggregate can say what it left out instead of silently
+    treating unknown as zero."""
+    total, unknown = 0.0, 0
+    for r in rows:
+        v = pnl_or_none(r.get(key)) if isinstance(r, dict) else None
+        if v is None:
+            unknown += 1
+        else:
+            total += v
+    return total, unknown
+
+
 def _join_open_close(o: dict, r: dict) -> dict:
     """One closed trade joined to its open record — the shape
     :func:`goldenswing.execution.reporting.iter_paper_trades`
@@ -57,7 +82,7 @@ def _join_open_close(o: dict, r: dict) -> dict:
         "risk_money": _to_float(o.get("risk_money")),
         "exit": _to_float(r.get("exit")),
         "reason": r.get("reason", "?"),
-        "pnl_money": _to_float(r.get("pnl_money")),
+        "pnl_money": pnl_or_none(r.get("pnl_money")),
         "r_net": _to_float(r.get("r_net")),
         "hold_bars": int(r.get("hold_bars") or 0),
         "opened_ts": o.get("ts"),
@@ -202,7 +227,8 @@ class TradeJournal:
         return self.append(record)
 
     def log_close(self, *, alert_id: str, ticket: int | None = None,
-                  exit_price: float, reason: str, pnl_money: float,
+                  exit_price: float, reason: str,
+                  pnl_money: float | None,
                   r_net: float, hold_bars: int = 0,
                   partial_taken: bool = False) -> dict:
         return self.append({
@@ -638,12 +664,13 @@ def _stats(rows: list[dict]) -> dict:
     n = len(rows)
     if n == 0:
         return {"trades": 0, "win_rate": 0.0, "total_r": 0.0, "avg_r": 0.0,
-                "pf": 0.0, "total_pnl": 0.0}
+                "pf": 0.0, "total_pnl": 0.0, "pnl_unknown": 0}
     rs = [r["r_net"] for r in rows]
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r <= 0]
     gross_win = sum(wins)
     gross_loss = abs(sum(losses))
+    total_pnl, pnl_unknown = known_pnl(rows)
     return {
         "trades": n,
         "win_rate": 100.0 * len(wins) / n,
@@ -651,7 +678,8 @@ def _stats(rows: list[dict]) -> dict:
         "avg_r": float(sum(rs) / n),
         "pf": float(gross_win / gross_loss) if gross_loss > 0
               else float("inf"),
-        "total_pnl": float(sum(r["pnl_money"] for r in rows)),
+        "total_pnl": float(total_pnl),
+        "pnl_unknown": pnl_unknown,
     }
 
 
@@ -673,7 +701,8 @@ class PerformanceBook:
                 "source": o.get("source", "unknown"),
                 "direction": o.get("direction", 0),
                 "score": o.get("score", 0.0),
-                "r_net": r["r_net"], "pnl_money": r["pnl_money"],
+                "r_net": r["r_net"],
+                "pnl_money": pnl_or_none(r.get("pnl_money")),
                 "reason": r.get("reason", ""),
                 "hold_bars": r.get("hold_bars", 0),
             })

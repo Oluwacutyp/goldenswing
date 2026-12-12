@@ -128,13 +128,19 @@ def fmt_r(r: float) -> str:
     return f"➖ {r:+.2f}R"
 
 
-def fmt_pnl(pnl: float) -> str:
-    """A money P&L with a sign-coloured marker."""
+def fmt_pnl(pnl: float | None, unknown: int = 0) -> str:
+    """A money P&L with a sign-coloured marker.  ``unknown`` is
+    the count of trades whose PnL is unknown and excluded from
+    the sum — named, never silently zeroed."""
+    if pnl is None:
+        return "⚪ PnL unknown"
+    suffix = (f" (+{unknown} PnL unknown, excluded)"
+              if unknown else "")
     if pnl > 0:
-        return f"🟢 +{pnl:.2f}"
+        return f"🟢 +{pnl:.2f}{suffix}"
     if pnl < 0:
-        return f"🔴 {pnl:+.2f}"
-    return f"➖ +{pnl:.2f}"
+        return f"🔴 {pnl:+.2f}{suffix}"
+    return f"➖ +{pnl:.2f}{suffix}"
 
 
 def fmt_code(value) -> str:
@@ -506,10 +512,14 @@ def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
     todays = [t for t in trades
               if (t["closed_ts"] or "")[:10] == today]
     day_r = sum(t["r_net"] for t in todays)
-    day_pnl = sum(t["pnl_money"] for t in todays)
+    _known = [t["pnl_money"] for t in todays
+              if t.get("pnl_money") is not None]
+    day_pnl = sum(_known)
+    day_pnl_unknown = len(todays) - len(_known)
     lines += ["", fmt_section("📅", "Today (UTC)"),
               f"today (UTC): {len(todays)} closed, "
-              f"{fmt_r(day_r)} ({fmt_pnl(day_pnl)})"]
+              f"{fmt_r(day_r)} "
+              f"({fmt_pnl(day_pnl, day_pnl_unknown)})"]
     last_open = None
     if ctx.journal:
         journal = ctx.journal
@@ -1099,21 +1109,27 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
                   f"total_R: {book.get('total_r', 0):+.2f}R",
                   f"avg_R: {book.get('avg_r', 0):+.2f}R",
                   f"profit_factor: {book.get('pf', 0)}",
-                  f"total_pnl: {book.get('total_pnl', 0):+.2f}",
+                  f"total_pnl: {book.get('total_pnl', 0):+.2f}"
+                  + (f" (+{book['pnl_unknown']} PnL unknown, excluded)"
+                     if book.get('pnl_unknown') else ""),
                   f"open_positions: {stats.get('open_count', 0)}", "",
                   "### Per playbook", ""]
         for pb, s in (stats.get("per_playbook") or {}).items():
             lines.append(f"- {pb}: {s.get('trades', 0)} trades, "
                          f"{s.get('win_rate', 0):.1f}% win, "
                          f"{s.get('total_r', 0):+.2f}R, "
-                         f"PnL {s.get('total_pnl', 0):+.2f}")
+                         f"PnL {s.get('total_pnl', 0):+.2f}"
+                         + (f" (+{s['pnl_unknown']} unknown)"
+                            if s.get('pnl_unknown') else ""))
         trades = iter_paper_trades(ctx.journal)
         today = datetime.now(timezone.utc).date().isoformat()
         todays = [t for t in trades if (t.get("closed_ts") or "")[:10] == today]
         lines += ["", f"### Today (UTC {today})", "",
                   f"closed: {len(todays)}, "
                   f"total_R: {sum(t['r_net'] for t in todays):+.2f}R, "
-                  f"PnL: {sum(t['pnl_money'] for t in todays):+.2f}", "",
+                  f"PnL: {sum(t['pnl_money'] for t in todays if t.get('pnl_money') is not None):+.2f}"
+                  + (f" (+{sum(1 for t in todays if t.get('pnl_money') is None)} PnL unknown, excluded)"
+                     if any(t.get('pnl_money') is None for t in todays) else ""), "",
                   "### Last 10 closed trades", ""]
         for t in trades[-10:]:
             side = "LONG" if t["direction"] > 0 else "SHORT"
@@ -1752,7 +1768,7 @@ def _backtest_rows_from_journal(ctx: CommandContext) -> list[dict]:
             "playbook": t.get("playbook", "?"),
             "direction": t.get("direction", 0),
             "r_net": t.get("r_net", 0.0),
-            "pnl": t.get("pnl_money", 0.0),
+            "pnl": t.get("pnl_money"),
             "reason": t.get("reason", ""),
         })
     return rows

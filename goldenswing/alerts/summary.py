@@ -34,8 +34,12 @@ def build_daily_summary(*, day: str | None = None,
     opens = [r for r in todays if r.get("type") == "open"]
     closes = [r for r in todays if r.get("type") == "close"]
     skips = [r for r in todays if r.get("type") == "skip"]
-    wins = [c for c in closes if (c.get("pnl_money") or 0) >= 0]
-    pnl = sum(c.get("pnl_money") or 0 for c in closes)
+    # Unknown PnL (None) is excluded from the net and counted —
+    # never treated as $0, and neither a win nor a loss.
+    known = [c for c in closes if c.get("pnl_money") is not None]
+    pnl_unknown = len(closes) - len(known)
+    wins = [c for c in known if c["pnl_money"] >= 0]
+    pnl = sum(c["pnl_money"] for c in known)
     r_net = sum(c.get("r_net") or 0 for c in closes)
 
     icon = "🟢" if pnl >= 0 else "🔴"
@@ -44,7 +48,9 @@ def build_daily_summary(*, day: str | None = None,
         "",
         f"{icon} Net: {pnl:+.2f}  ({r_net:+.2f}R)",
         f"Trades closed: {len(closes)} "
-        f"({len(wins)}W / {len(closes) - len(wins)}L)",
+        f"({len(wins)}W / {len(known) - len(wins)}L"
+        + (f" / {pnl_unknown} PnL unknown, excluded from net"
+           if pnl_unknown else "") + ")",
         f"Opened: {len(opens)} · skipped: {len(skips)} · "
         f"alerts sent: {alerts_sent}",
     ]
@@ -58,7 +64,7 @@ def build_daily_summary(*, day: str | None = None,
         lines.append("")
         lines.append(f"⛔ RISK HALT ACTIVE — {halt_reason or 'no reason given'}")
         lines.append("new risk denied until a human resets the halt")
-    elif closes:
-        wr = len(wins) / len(closes)
+    elif known:
+        wr = len(wins) / len(known)
         lines.append(f"Win rate today: {wr:.0%}")
     return "\n".join(lines)

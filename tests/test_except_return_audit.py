@@ -65,11 +65,13 @@ def _boom(*_a, **_k):
 # --- money / order-path swallows now surface -------------------------
 
 def test_signed_leg_pnl_zero_booking_alerts():
+    # Round 5: unknown money books None (unknown), never $0 —
+    # the alert stays, the lying zero is gone.
     r = _runner()
     r.executor = SimpleNamespace(symbol_spec=_boom)
     assert r._signed_leg_pnl(direction=1, price=2001.0,
-                             entry=2000.0, volume=0.1) == 0.0
-    assert any("booked $0" in n for n in r.journal.notes)
+                             entry=2000.0, volume=0.1) is None
+    assert any("booked unknown" in n for n in r.journal.notes)
     assert len(r.alerts) == 1  # booked money: owner hears it
 
 
@@ -179,7 +181,9 @@ def test_except_return_census():
         n.body[-1], (ast.Return, ast.Continue, ast.Break,
                       ast.Raise))]
     # 149 at census: 136 return/continue + 13 raise, 0 break.
-    assert len(ending) == 149
+    # 151 after round-5 baseline + MACD dashboard wiring landed
+    # (2 benign single-statement handlers, both reasoned).
+    assert len(ending) == 151
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -189,10 +193,10 @@ def test_except_return_census():
 
     single = [n for n in ending if len(n.body) == 1 and isinstance(
         n.body[0], (ast.Return, ast.Continue))]
-    # Exactly the 51 benign sites remain single-statement; the 29
+    # Exactly the 53 benign sites remain single-statement; the 29
     # fixed swallows all gained a surfacing statement.  Every
     # benign site carries its named reason.
-    assert len(single) == 51
+    assert len(single) == 53
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

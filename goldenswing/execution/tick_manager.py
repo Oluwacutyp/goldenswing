@@ -665,7 +665,8 @@ class TickManager:
         return True
 
     def bank_leg(self, ticket: int, *, volume: float, price: float,
-                 entry: float, stop: float, pnl_money: float) -> bool:
+                 entry: float, stop: float,
+                 pnl_money: float | None) -> bool:
         """Record one banked partial leg's realized P&L on the
         position (live MT5 path).  The runner computes the leg
         money (it owns the symbol spec); this only stores it, so
@@ -679,8 +680,13 @@ class TickManager:
         st.pos.banked_legs.append({
             "volume": float(volume), "price": float(price),
             "entry": float(entry), "stop": float(stop),
-            "pnl": float(pnl_money)})
-        st.pos.banked_pnl += float(pnl_money)
+            "pnl": (None if pnl_money is None
+                    else float(pnl_money))})
+        if pnl_money is None or st.pos.banked_pnl is None:
+            # One unknown leg makes the banked total unknown.
+            st.pos.banked_pnl = None
+        else:
+            st.pos.banked_pnl += float(pnl_money)
         st.events.append({
             "kind": "partial", "ts": time.time(),
             "price": float(price), "volume": float(volume)})

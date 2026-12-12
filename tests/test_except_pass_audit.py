@@ -194,8 +194,9 @@ def test_except_pass_census_is_the_benign_set_only():
     # 34 (a)-class sites + the helper's 2 last-resort guards
     # + 1 anchor-wiring guard + 2 reader-journal guards (counter
     # + _swallow_note already surfaced the failure; the journal
-    # note is best-effort on top). Every site carries its reason.
-    assert len(sites) == 39
+    # note is best-effort on top) + 1 round-5 baseline guard.
+    # Every site carries its reason.
+    assert len(sites) == 40
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
