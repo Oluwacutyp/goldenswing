@@ -751,15 +751,6 @@ class ConsolidatedDesk:
             self.ledger.record(proposal, "REJECT", decision.reason,
                                risk.risk_class)
             return decision
-        if proposal.open_positions >= MAX_POSITIONS:
-            decision = DeskDecision(
-                "REJECT",
-                f"position cap reached ({MAX_POSITIONS})",
-                risk, proposal, ledger=self.ledger,
-                conviction=conviction)
-            self.ledger.record(proposal, "REJECT", decision.reason,
-                               risk.risk_class)
-            return decision
         # The unified assessment's entry decision: a "wait" holds
         # the proposal (the setup waits for confirmation — it is
         # recorded, not deleted, and re-evaluated when the next
@@ -776,31 +767,30 @@ class ConsolidatedDesk:
             self.ledger.record(proposal, "HOLD", decision.reason,
                                risk.risk_class)
             return decision
-        # Conflict resolution against active proposals.
+        # Conflict resolution against EVERY active proposal
+        # (concurrency audit 2026-12-12: the old loop broke on
+        # the first active the newcomer beat or tied, so equal-
+        # risk same-direction duplicates all proposed — a flood
+        # of correlated downside earners stacked one thesis —
+        # and a newcomer worse than a later active was never
+        # checked against it).
+        _supersede: list[str] = []
         for name, active in list(self._active.items()):
             if name == proposal.playbook:
-                # A playbook never absorbs/conflicts ITSELF: its
-                # newest proposal supersedes its own active entry
-                # (seam replay 2026-10-05..09 — owner_shape
-                # absorbed by owner_shape x3, sweep_reversal
-                # conflict-lost to itself, because a PROPOSE whose
-                # order died downstream stayed active; only a
-                # position close cleared it).  The PROPOSE below
-                # overwrites _active[playbook] with this proposal.
                 continue
             if not self._overlaps(proposal, active):
                 continue
             active_risk = classify_trade_risk(active)
+            _mine = _risk_rank(risk.risk_class)
+            _theirs = _risk_rank(active_risk.risk_class)
             if proposal.direction == active.direction:
-                # Same direction, same level: the better risk class
-                # wins; the worse one is absorbed (recorded, not
-                # deleted, not traded).
-                if _risk_rank(risk.risk_class) > _risk_rank(
-                        active_risk.risk_class):
+                if _mine >= _theirs:
+                    # Equal or worse: first thesis stands, the
+                    # duplicate is absorbed (recorded, not traded).
                     decision = DeskDecision(
                         "ABSORBED",
                         f"same-direction overlap with {name} "
-                        f"({active_risk.risk_class} beats "
+                        f"({active_risk.risk_class} stands over "
                         f"{risk.risk_class})",
                         risk, proposal, ledger=self.ledger,
                         conviction=conviction)
@@ -808,12 +798,9 @@ class ConsolidatedDesk:
                         proposal, "ABSORBED", decision.reason,
                         risk.risk_class)
                     return decision
-                break
-            # Opposite direction, same level: better risk wins;
-            # equal risk holds the newcomer (the desk does not
-            # flip a coin — the first proposal stands).
-            if _risk_rank(risk.risk_class) > _risk_rank(
-                    active_risk.risk_class):
+                _supersede.append(name)
+                continue
+            if _mine > _theirs:
                 decision = DeskDecision(
                     "CONFLICT_LOST",
                     f"opposite-direction conflict with {name} "
@@ -825,8 +812,7 @@ class ConsolidatedDesk:
                     proposal, "CONFLICT_LOST", decision.reason,
                     risk.risk_class)
                 return decision
-            if _risk_rank(risk.risk_class) == _risk_rank(
-                    active_risk.risk_class):
+            if _mine == _theirs:
                 decision = DeskDecision(
                     "HOLD",
                     f"opposite-direction conflict with {name} at "
@@ -836,7 +822,29 @@ class ConsolidatedDesk:
                 self.ledger.record(proposal, "HOLD", decision.reason,
                                    risk.risk_class)
                 return decision
-            break
+            _supersede.append(name)
+        # Cap counts active proposals too (concurrency audit
+        # 2026-12-12): a same-bar flood all read open_positions=0
+        # and every one proposed.  Actives are capital committed
+        # to a thesis; load is max(filled, active) — filled are
+        # also active, so no double count.  Checked after
+        # conflict resolution so a better newcomer superseding
+        # an active is not cap-rejected for the slot it frees.
+        _active_n = len([n for n in self._active
+                         if n != proposal.playbook]) - len(_supersede)
+        if max(proposal.open_positions, _active_n) >= MAX_POSITIONS:
+            decision = DeskDecision(
+                "REJECT",
+                f"position cap reached ({MAX_POSITIONS})",
+                risk, proposal, ledger=self.ledger,
+                conviction=conviction)
+            self.ledger.record(proposal, "REJECT", decision.reason,
+                               risk.risk_class)
+            return decision
+        for _name in _supersede:
+            # Better newcomer wins the level: superseded actives
+            # leave the active set (their ledger entries stand).
+            self._active.pop(_name, None)
         # Proposed: record it active for future conflict checks.
         self._active[proposal.playbook] = proposal
         decision = DeskDecision("PROPOSE", risk.reason, risk, proposal,
