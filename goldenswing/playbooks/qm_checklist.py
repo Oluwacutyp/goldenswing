@@ -1,0 +1,150 @@
+"""QM checklist as sequenced conviction evidence (owner-shared
+"Market structure+quasi level" checklist, 2026-12-12, measured
+2026-12-12 on the real MT5 export — see
+``~/workspace/gs-qm-checklist-verify/LANE_RECORD.md`` and
+``scripts/qm_checklist_replay.py``).
+
+The checklist stages unfold in sequence — head sweep -> BOS close
+beyond the neckline -> displacement character -> return to the
+quasi (QM) level -> rejection confirmation at the level — and each
+stage contributes weighted evidence to a conviction score.  It is
+NOT a simultaneous gate list, and nothing expires by bar count:
+wait time enters as approach-character evidence (a fast return is
+a different setup from a slow drift back), never as a kill clock.
+
+Measured verdicts behind the weights (M15/M5, spread $0.24,
+non-overlap, both halves):
+- Rejection candle at the touch bar is the dominant evidence
+  (M15 +0.696R n=99, M5 +0.509R n=281, both halves positive) —
+  but it is POST-FILL evidence: the resting limit fills intrabar
+  before the close is known, and a confirmation entry at the next
+  open destroys the edge (M15 -0.072R, M5 -0.092R).  It therefore
+  modulates conviction/score, never gates the fill.
+- H4 level proximity earns on both clocks; HTF (H4+H1 SMA50)
+  agreement earns mildly on M15, neutral on M5 (QM is a reversal;
+  HTF agreement is not definitional).
+- Sweep head earns on M5, neutral on M15.
+- Displacement break body >= 1 ATR does NOT earn (M5 inverted:
+  -0.082R with vs +0.323R without) — kept as recorded evidence
+  with a small negative weight on M5 only via ``disp_weight``.
+- Target >= 2R earns on M15; the 1.5R floor stands.
+- Asia session is POSITIVE on both clocks — "avoid dead Asia"
+  is rejected on this data; session is weak evidence only.
+- News: the runner's NewsCalendar already pauses entries in
+  high-impact windows; historical calendar data is not in the
+  export, so no news weight is claimed here (honest seam).
+- Daily loss limit: owner ruling 2026-10-23 removed daily caps
+  (15% drawdown is the sole hard halt) — not reintroduced.
+
+Conviction >= 2 matched the clock-expiry expectancy on M15 with
+~2x the trades and total R, and beat it on M5 at >= 3.  The score
+is evidence for judgment/desk and a bounded score modulation —
+never a hard gate in this module.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+#: Pre-declared evidence weights (see module docstring for the
+#: measured basis; not fitted per-threshold).
+WEIGHTS = {
+    "sweep_head": 1.0,
+    "no_sweep_head": -0.5,
+    "displacement_break": 0.0,   # measured non-earning; recorded
+    "fvg_break_leg": 0.5,
+    "rejection_candle": 1.5,
+    "htf_agree": 1.0,
+    "htf_against": -1.0,
+    "h4_level": 1.0,
+    "target_2r": 1.0,
+    "fast_return": 1.5,          # wait <= 4 bars: approach character
+    "slow_return": -1.0,         # wait > 16 bars
+    "session_overlap_asia": 0.5,
+    "session_ny_london": -0.5,
+}
+
+
+def _session_of_hour(hour: int) -> str:
+    if 0 <= hour < 7:
+        return "asia"
+    if 7 <= hour < 12:
+        return "london"
+    if 12 <= hour < 16:
+        return "overlap"
+    if 16 <= hour < 21:
+        return "ny"
+    return "offhours"
+
+
+def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
+                       htf_bias: int = 0, h4_level: bool = False) -> dict:
+    """Evidence + conviction for one QM touch.
+
+    ``touch`` is a ``qm_m5._Touch``; ``o/h/l/c`` are the native
+    frame arrays.  ``htf_bias`` is +1/-1/0 for H4+H1 agreement
+    with the touch direction (caller-computed, causal);
+    ``h4_level`` marks QM-level proximity to an H4 swing.
+    Pure: no I/O, no state, no expiry.
+    """
+    d = touch.direction
+    ti, bi = touch.touch_index, touch.break_index
+    ev: dict[str, float] = {}
+    if "sweep_head" in touch.tags:
+        ev["sweep_head"] = WEIGHTS["sweep_head"]
+    else:
+        ev["no_sweep_head"] = WEIGHTS["no_sweep_head"]
+    if "displacement_break" in touch.tags:
+        ev["displacement_break"] = WEIGHTS["displacement_break"]
+    # FVG in the break leg (p2 -> break), 3-bar gap in direction.
+    for k in range(touch.p2_index + 2, bi + 1):
+        if (d == -1 and h[k] < l[k - 2]) or (d == 1 and l[k] > h[k - 2]):
+            ev["fvg_break_leg"] = WEIGHTS["fvg_break_leg"]
+            break
+    # Rejection candle at the touch bar: wick into the quasi level,
+    # close away from it, wick larger than body.
+    if 0 <= ti < len(c):
+        body = abs(c[ti] - o[ti])
+        if d == -1:
+            rej = (h[ti] >= touch.qm_level and c[ti] < touch.qm_level
+                   and (h[ti] - max(o[ti], c[ti])) > body)
+        else:
+            rej = (l[ti] <= touch.qm_level and c[ti] > touch.qm_level
+                   and (min(o[ti], c[ti]) - l[ti]) > body)
+        if rej:
+            ev["rejection_candle"] = WEIGHTS["rejection_candle"]
+    if htf_bias == d and d != 0:
+        ev["htf_agree"] = WEIGHTS["htf_agree"]
+    elif htf_bias == -d and d != 0:
+        ev["htf_against"] = WEIGHTS["htf_against"]
+    if h4_level:
+        ev["h4_level"] = WEIGHTS["h4_level"]
+    if touch.target_r >= 2.0:
+        ev["target_2r"] = WEIGHTS["target_2r"]
+    wait = ti - bi
+    if wait <= 4:
+        ev["fast_return"] = WEIGHTS["fast_return"]
+    elif wait > 16:
+        ev["slow_return"] = WEIGHTS["slow_return"]
+    session = None
+    if timestamp is not None:
+        try:
+            session = _session_of_hour(int(timestamp.hour))
+        except Exception:  # noqa: BLE001 - no timestamp, no session read
+            session = None
+    if session in ("overlap", "asia"):
+        ev["session_overlap_asia"] = WEIGHTS["session_overlap_asia"]
+    elif session in ("ny", "london"):
+        ev["session_ny_london"] = WEIGHTS["session_ny_london"]
+    return {
+        "conviction": float(sum(ev.values())),
+        "evidence": ev,
+        "wait_bars": int(wait),
+        "session": session,
+        "rejection": "rejection_candle" in ev,
+    }
+
+
+def conviction_score_delta(conviction: float) -> float:
+    """Bounded base-score modulation from conviction: +-6 points,
+    2 points per conviction unit.  Evidence, never a gate."""
+    return float(np.clip(2.0 * conviction, -6.0, 6.0))

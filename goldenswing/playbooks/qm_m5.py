@@ -79,6 +79,7 @@ from ..live.atr import FrameAtr
 from ..live.atr import atr_at as _atr_canonical
 from ..live.shared_mechanisms import declare_ladder
 from .base import Candidate, EngineContext, Playbook
+from .qm_checklist import checklist_evidence, conviction_score_delta
 
 #: M5 trigger swing_n (SCALP config: M5 trigger, swing_n=3).
 SWING_N = 3
@@ -544,10 +545,14 @@ def _arrays(df):
     )
 
 
-def _to_signal(touch: _Touch, timestamp, p: QMParams) -> GoldenSignal:
+def _to_signal(touch: _Touch, timestamp, p: QMParams,
+               checklist: dict | None = None) -> GoldenSignal:
+    score = p.base_score
+    if checklist is not None:
+        score += conviction_score_delta(checklist["conviction"])
     sig = GoldenSignal(
         index=touch.touch_index, timestamp=timestamp,
-        direction=touch.direction, score=p.base_score,
+        direction=touch.direction, score=score,
         kind=p.kind,
         factors=[p.kind] + list(touch.tags),
         entry_zone=(touch.qm_level, touch.qm_level),
@@ -563,6 +568,7 @@ def _to_signal(touch: _Touch, timestamp, p: QMParams) -> GoldenSignal:
         "p0_index": touch.p0_index, "p1_index": touch.p1_index,
         "p2_index": touch.p2_index, "direction": touch.direction,
         "target_r": touch.target_r, "tags": list(touch.tags),
+        "qm_checklist": checklist,
     }
     return sig
 
@@ -605,8 +611,11 @@ class QMPlaybookBase(Playbook):
                 if sim is None:
                     continue
                 entry, stop, target, r, exit_idx, reason = sim
-                sig = _to_signal(touch, ctx.df.index[touch.touch_index],
-                                 self.params)
+                sig = _to_signal(
+                    touch, ctx.df.index[touch.touch_index], self.params,
+                    checklist=checklist_evidence(
+                        touch, o, h, l, c,
+                        timestamp=ctx.df.index[touch.touch_index]))
                 outcome = Outcome(
                     signal=sig, entry_index=touch.touch_index,
                     exit_index=exit_idx, exit_reason=reason, r_net=r,
@@ -694,7 +703,10 @@ class QMPlaybookBase(Playbook):
         for t2 in range(self._processed + 1, t + 1):
             for touch in self._engine.process(o, h, l, c, t2,
                                               collect=(t2 == t)):
-                out.append(_to_signal(touch, df.index[t2], self.params))
+                out.append(_to_signal(
+                    touch, df.index[t2], self.params,
+                    checklist=checklist_evidence(
+                        touch, o, h, l, c, timestamp=df.index[t2])))
         self._processed = t
         return out
 

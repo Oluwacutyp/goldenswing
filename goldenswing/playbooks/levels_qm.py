@@ -109,6 +109,7 @@ import pandas as pd
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from .base import Candidate, EngineContext
+from .qm_checklist import checklist_evidence
 from .qm_m5 import (
     QMParams,
     QMPlaybookBase,
@@ -347,8 +348,12 @@ class LevelsQMPlaybook(QMPlaybookBase):
                 if sim is None:
                     continue
                 entry, stop, target, r, exit_idx, reason = sim
-                sig = _to_signal(touch, ctx.df.index[touch.touch_index],
-                                 self.params)
+                sig = _to_signal(
+                    touch, ctx.df.index[touch.touch_index], self.params,
+                    checklist=checklist_evidence(
+                        touch, o, h, l, c,
+                        timestamp=ctx.df.index[touch.touch_index],
+                        h4_level=True))
                 sig.live_context.update({
                     "h4_level": h4_ctx.level_price,
                     "h4_level_bar": h4_ctx.level_bar,
@@ -432,7 +437,11 @@ class LevelsQMPlaybook(QMPlaybookBase):
                     tags.append("reclaimed")
                 if h4_ctx.structure_up:
                     tags.append("h4_higher_lows")
-                sig = _to_signal(touch, df.index[t2], self.params)
+                sig = _to_signal(
+                    touch, df.index[t2], self.params,
+                    checklist=checklist_evidence(
+                        touch, o, h, l, c, timestamp=df.index[t2],
+                        h4_level=True))
                 sig.live_context.update({
                     "h4_level": h4_ctx.level_price,
                     "h4_level_bar": h4_ctx.level_bar,
