@@ -113,6 +113,14 @@ def _runner(tmp_path, **cfg_kw):
         index=pd.date_range("2026-01-01", periods=30, freq="h",
                             tz="UTC"))
     runner._stack = TimeframeStack.from_frames({"H1": h1})
+    # Pinned Wednesday tick: with no tick the order path falls
+    # back to the wall clock and refuses "market closed" on
+    # weekends (the accepted-emission test failed every
+    # Saturday/Sunday; same pin test_p3_trader._runner carries).
+    runner._last_tick = {"mid": 2000.0, "bid": 1999.9,
+                         "ask": 2000.1, "spread": 0.2,
+                         "time": pd.Timestamp(
+                             "2026-01-07 09:00:00", tz="UTC")}
     return runner, h1
 
 
@@ -150,18 +158,23 @@ def test_below_floor_emission_gets_signal_record(tmp_path):
                   _StubEngine(), zone_d=zone_d)
     assert len(recs) == 1
     rec = recs[0]
-    assert rec["decision"] == "below_floor"
+    # Rebuild 2026-11-28 (a45896e): the asymmetry floor is
+    # EVIDENCE, never a veto — a below-floor emission is
+    # accepted, journaled with its breakdown, and ordered;
+    # the floor verdict rides the journal note + the judgment
+    # evidence, not a "below_floor" decision.
+    assert rec["decision"] == "accepted"
     assert rec["playbook"] == "fvg_midline"
     assert rec["score"] == pytest.approx(40.0)
-    # New reason contract: the flat min_score gate is gone; the
-    # record's reason IS the asymmetry-floor verdict (the legacy
-    # "min_score" prefix survives only in blocked-leg bookkeeping,
-    # never in the signal record's reason).
-    assert rec["reason"].startswith("asymmetry_floor")
     assert "min_score" not in rec["reason"]
     assert rec["score_breakdown"]["total"] < 50.0  # ZONE_PATH floor
     assert rec["signal_id"] == "MT5-fvg_midline-29"
-    assert runner.executor.orders == []  # still dropped, just recorded
+    notes = [r["text"] for r in runner.journal.records()
+             if r.get("type") == "note"]
+    assert any("below floor" in n
+               and "weighed as evidence, not a veto" in n
+               for n in notes)
+    assert len(runner.executor.orders) == 1
 
 
 def test_gated_emission_gets_signal_record_with_reason(tmp_path):
@@ -169,10 +182,19 @@ def test_gated_emission_gets_signal_record_with_reason(tmp_path):
     recs = _drive(runner, h1, _StubPlaybook("fvg_midline", 80.0),
                   _StubEngine(gate=(False, "hierarchy: h4_zone")))
     assert len(recs) == 1
-    assert recs[0]["decision"] == "gated"
-    assert recs[0]["reason"] == "hierarchy: h4_zone"
+    # Rebuild 2026-11-28 (a45896e): hard lines are EVIDENCE,
+    # never gates — only the owner's risk rules gate.  A
+    # failed hard line is journaled by name and the emission
+    # is accepted and ordered; there is no "gated" decision
+    # on this path any more.
+    assert recs[0]["decision"] == "accepted"
     assert recs[0]["hierarchy"]["bias_h4"] == 1
-    assert runner.executor.orders == []
+    notes = [r["text"] for r in runner.journal.records()
+             if r.get("type") == "note"]
+    assert any("hard_line: hierarchy: h4_zone" in n
+               and "weighed as evidence, not a veto" in n
+               for n in notes)
+    assert len(runner.executor.orders) == 1
 
 
 class _FakeScore:

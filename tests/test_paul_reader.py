@@ -325,10 +325,23 @@ def test_descent_routing_hunt_and_setup():
     # H4-born descends to H1 / M30 / M15.
     assert DESCENT["H4"] == ("H1", "M30", "M15")
     assert DESCENT["H1"] == ("M15", "M5")
-    # No lower TF confirms: the setup's own entry is used.
+    # No lower TF confirms: WAIT for confirmation — never the
+    # setup's own entry (owner case 2026-12-11, shipped in
+    # 94231c1: the old setup fallback entered the Dec 2-3 OB
+    # long unconfirmed and was swept).
     cold = {tf: hand_read(tf, bias=1) for tf in READER_TFS}
     hunt_tf, decision, _ = reader.descent_route(
         "D1", cold, direction=1, confluence=conf)
+    assert (hunt_tf, decision) == ("D1", "wait")
+    # The two setup fallbacks that remain: no lower TF readable
+    # at all (absent frames — degraded data, never a block),
+    # and first-touch execution declared AND validated.
+    hunt_tf, decision, _ = reader.descent_route(
+        "D1", {}, direction=1, confluence=conf)
+    assert (hunt_tf, decision) == ("D1", "setup")
+    hunt_tf, decision, _ = reader.descent_route(
+        "D1", cold, direction=1, confluence=conf,
+        first_touch_declared=True, first_touch_validated=True)
     assert (hunt_tf, decision) == ("D1", "setup")
     # A conflicting lower TF is skipped, not hunted.
     mixed = dict(reads)
@@ -805,21 +818,26 @@ def test_runner_alert_discipline(tmp_path):
     _drive_one(runner2, _StubPlaybook("order_block", sig2), h1b,
                verdict=_verdict(-1), zone_d=dict(_ZONE_D))
     assert [t for t in sent2 if t.startswith("✅ TAKE")] == []
-    # The refusal IS in the journal — as the evaluation record
-    # carrying reason_code judgment.abstain (the shape the
-    # funnel records a seam refusal in).
-    def _has_abstain(records):
+    # The refusal IS in the journal.  Since the wait semantics
+    # shipped (owner case 2026-12-11, 94231c1) this short —
+    # 9 TFs conflicting, no lower TF confirming — is refused
+    # BEFORE judgment as path.wait_for_confirmation; it never
+    # reaches the judgment seam, so judgment.abstain is no
+    # longer the code this case journals.  The discipline pin
+    # is unchanged: no TAKE alert, refusal journaled by name.
+    def _has_code(records, code):
         for r in records:
-            if r.get("reason_code") == "judgment.abstain":
+            if r.get("reason_code") == code:
                 return True
             dec = r.get("decision")
             if isinstance(dec, dict) and dec.get(
-                    "reason_code") == "judgment.abstain":
+                    "reason_code") == code:
                 return True
         return False
-    assert _has_abstain(runner2.journal.records()), \
-        "no judgment.abstain in the journal — the abstain case " \
-        "never reached judgment"
+    assert _has_code(runner2.journal.records(),
+                     "path.wait_for_confirmation"), \
+        "no path.wait_for_confirmation in the journal — the " \
+        "unconfirmed case was not refused by name"
 
 
 def test_runner_reader_chart_page_builds(tmp_path):

@@ -71,9 +71,16 @@ def _order_runner(tmp_path, *, news=None, posture=None, alignment=None,
 
 
 def _sig():
+    # Target 88.0, not 90.0: the S1 shared R floor (b90a23e,
+    # owner order 2026-12-07) refuses a first target paying
+    # < 1.50R NET on the fill — 90.0 paid exactly 1.50R gross
+    # (1.41R net of the 0.2 spread) and every order here was
+    # refused at gate_r_floor before sizing could be read.
+    # 88.0 pays 2.0R gross; the sizing math (stop distance
+    # 4.5, doctrine 0.22 lots) is unchanged.
     return SimpleNamespace(
         direction=-1, index=0, score=60.0, entry_ref=96.0,
-        invalidation=100.0, targets=[90.0], atr=2.0, factors=[],
+        invalidation=100.0, targets=[88.0], atr=2.0, factors=[],
         kind="qm")
 
 

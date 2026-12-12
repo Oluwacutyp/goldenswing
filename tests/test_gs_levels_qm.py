@@ -215,8 +215,17 @@ def test_clean_levels_qm_fires():
     assert sig.entry_ref == pytest.approx(104.0)        # QM level
     assert sig.targets == [pytest.approx(111.0)]        # neckline target
     assert 99.0 < sig.invalidation < 100.0               # head - 0.25 ATR
-    assert c.outcome.exit_reason == "target"
-    assert c.outcome.r_net == pytest.approx(1.58, rel=0.1)
+    # Ladder simulation (NATIVE slice 0e0585b): the candidate
+    # works the declared ladder, not the single neckline
+    # target — TP1 (neckline 111, 50%) banks bar 34, TP2
+    # (115.48, 25%) banks bar 44, the runner (119.96, 25%)
+    # never reaches inside the 16-bar hold, so the remainder
+    # exits at the bar-47 close (117.0): exit "timeout",
+    # r = 0.5x1.562 + 0.25x2.562 + 0.25x(13/4.481) = 2.147.
+    assert c.outcome.exit_reason == "timeout"
+    assert c.outcome.exit_index == 47
+    assert c.outcome.hold_bars == 16
+    assert c.outcome.r_net == pytest.approx(2.147, rel=0.01)
     assert c.context["head"] == pytest.approx(100.0)
     assert c.context["neckline"] == pytest.approx(111.0)
     assert c.context["qm_level"] == pytest.approx(104.0)
