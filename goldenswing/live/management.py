@@ -326,6 +326,7 @@ def evaluate_management(*, plan: dict, direction: int,
                         volume_ratio: float | None = None,
                         structure_level: float | None = None,
                         already_taken: tuple = (),
+                        current_sl: float | None = None,
                         profile=None, tf_state: dict | None = None,
                         best_r: float | None = None,
                         elapsed_mgmt_bars: int | None = None
@@ -391,9 +392,14 @@ def evaluate_management(*, plan: dict, direction: int,
                           "full exit")
         return action
 
-    # Time-stop: exit when elapsed H1 reaches the plan.
+    # Time-stop (conviction-gated, measured 2026-12-12: pure
+    # clock exit added +0.0008R noise over ladder+BE; owner
+    # doctrine validity by conviction never clock): the clock
+    # only arms review — exit only when thesis evidence is
+    # absent (no partial banked, price at/below entry).
     if check_time_stop(elapsed_h1,
-                       int(plan.get("time_stop_h1", 12))):
+                       int(plan.get("time_stop_h1", 12))) \
+            and current_r <= 0 and not already_taken:
         action.exit = "time_stop"
         action.log.append(
             f"STATE 6: time stop — {elapsed_h1} H1 elapsed, "
@@ -440,12 +446,16 @@ def evaluate_management(*, plan: dict, direction: int,
     # Trailing / breakeven SL: candidates in favour only —
     # entry (breakeven) and structure trailing — capped at
     # the opposing barrier.  SL never moves against.
-    candidates = [stop]
+    # Trailing never regresses: candidates compete against
+    # the CURRENT stop (breakeven/trailing already applied),
+    # not the original fill stop.
+    cur_sl = stop if current_sl is None else float(current_sl)
+    candidates = [cur_sl]
     if action.breakeven:
         candidates.append(entry_price)
     if structure_level is not None and atr > 0:
         trail = compute_trailing_stop(
-            direction=direction, current_sl=stop,
+            direction=direction, current_sl=cur_sl,
             structure_level=structure_level, atr=atr,
             trail_step_atr=float(
                 action.plan.get("trail_step_atr", 0.5)),
@@ -455,7 +465,7 @@ def evaluate_management(*, plan: dict, direction: int,
         new_sl = max(candidates)
     else:
         new_sl = min(candidates)
-    if new_sl != stop:
+    if new_sl != cur_sl:
         action.new_sl = new_sl
         action.log.append(f"STATE 6: SL -> {new_sl:.2f}")
     return action

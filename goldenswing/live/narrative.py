@@ -1126,7 +1126,11 @@ def _advance_once(state: NarrativeState, frames: dict,
                 atr=atr, atr_ratio=state.atr_ratio,
                 choch_extreme=state.invalidation,
                 fvg_mitigated=False,
-                structure_level=struct)
+                structure_level=struct,
+                already_taken=tuple(state.management.get(
+                    "partials_taken", ())),
+                current_sl=state.management.get(
+                    "trailing_stop"))
             state.management = action.plan
             if action.breakeven and not state.management.get(
                     "breakeven_moved"):
