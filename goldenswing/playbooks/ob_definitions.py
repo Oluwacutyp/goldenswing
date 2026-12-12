@@ -113,12 +113,21 @@ def _bias_at(times, bias, ts) -> int:
     return int(bias[j]) if j >= 0 else 0
 
 
-def find_setups(df: pd.DataFrame, htf: pd.DataFrame | None = None):
+def find_setups(df: pd.DataFrame, htf: pd.DataFrame | None = None,
+                displacement_gate: bool = True):
     """All OB formations with validity evidence (causal).
 
     Returns list of dicts: direction, zone top/bottom/mid, formed
     bar (displacement bar), evidence dict of criterion -> 0/1,
     plus raw measures for ablation honesty.
+
+    ``displacement_gate=False`` (strictness lane 2026-12-12):
+    displacement becomes evidence, not existence — any close
+    beyond the last confirmed swing forms the zone.  Measured:
+    OB midpoint score>=4 M15 +0.69R n=225 (gated +0.57R n=178),
+    H1 +0.82R n=49 (gated +0.97R n=46); total R roughly doubles
+    on M15.  Breaker measured WORSE loose — breaker producers
+    keep the gate.
     """
     o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
@@ -135,7 +144,8 @@ def find_setups(df: pd.DataFrame, htf: pd.DataFrame | None = None):
         if atr[i] <= 0:
             continue
         avg_body = float(np.mean(bodies[i - 20:i]))
-        if bodies[i] < max(1.0 * atr[i], 1.5 * avg_body):
+        if displacement_gate and \
+                bodies[i] < max(1.0 * atr[i], 1.5 * avg_body):
             continue
         d = 1 if c[i] > o[i] else -1
         # Structure break: CLOSE beyond last confirmed swing.

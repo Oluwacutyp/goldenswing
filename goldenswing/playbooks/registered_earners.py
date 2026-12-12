@@ -715,7 +715,11 @@ class _ObMidpointBase(_EarnerBase):
             htf_bias_series,
         )
         htf = self._h1 if self._scan_tf == "M15" else self._h4
-        obs = find_setups(scan, htf)
+        # Strictness lane 2026-12-12: displacement gate starved
+        # OB (loose score>=4 doubles total R, expectancy holds);
+        # breaker measured worse loose, keeps the gate.
+        obs = find_setups(scan, htf,
+                          displacement_gate=self.kind != "ob")
         if self.kind == "breaker":
             setups = breaker_setups(scan, obs)
             times, bias = htf_bias_series(htf)
