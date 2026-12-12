@@ -2662,6 +2662,12 @@ class MT5Runner:
         self._config_fingerprint_cache: str | None = None
         self._funnel_seq: int = 0
         self._funnel_counts: dict[str, dict] = {}
+        # Coverage depth (owner doctrine: always ready, any
+        # session): the session/playbook/diversity fold over the
+        # same evaluation records the funnel counters read.
+        # Restart resets it; the journal is the durable record.
+        from . import coverage_depth as _coverage_depth
+        self._coverage_depth_state = _coverage_depth.new_state()
         # Judgment records journaled this run, per playbook —
         # the accruing judged history the manifest's per-route
         # table reports (each route's verdicts + their S3
@@ -3481,6 +3487,24 @@ class MT5Runner:
                                    "pending": 0,
                                    "avoidable_cost_r": 0.0,
                                    "recent": []}
+        # Coverage depth: session presence / participation /
+        # diversity verdict — guarded like the missed summary.
+        try:
+            _report = self.coverage_depth_report()
+            stats["coverage_depth"] = {
+                "verdict_line": _report["verdict_line"],
+                "evaluations": _report["evaluations"],
+                "absent_sessions": _report["absent_sessions"],
+                "playbooks_by_class": {
+                    k: len(v) for k, v in
+                    _report["playbooks_by_class"].items()},
+                "diversity": _report["diversity"],
+            }
+        except Exception:  # noqa: BLE001 — hub must never break
+            stats["coverage_depth"] = {
+                "verdict_line": "coverage depth unavailable",
+                "evaluations": 0, "absent_sessions": [],
+                "playbooks_by_class": {}, "diversity": {}}
         return stats
 
     # ------------------------------------------------ FUNNEL (§1)
@@ -4848,6 +4872,14 @@ class MT5Runner:
                     "— the record was NOT journaled")
             except Exception:  # noqa: BLE001, S110 — counter stands
                 pass
+        # Coverage-depth fold: same record, session axis.
+        # Observation-only; a fold failure never breaks the path.
+        try:
+            from . import coverage_depth as _coverage_depth
+            _coverage_depth.fold_record(
+                self._coverage_depth_state, record)
+        except Exception:  # noqa: BLE001, S110 — measurement only
+            pass
         # In-memory counters for /status (restart resets them; the
         # journal is the durable record).
         if kind == "trigger_event":
@@ -10864,6 +10896,41 @@ class MT5Runner:
                     registered_names=_ledger.ALL_ROUTES)))
         except Exception as exc:  # noqa: BLE001 — status must not die
             return f"lifecycle: unavailable ({exc})"
+
+    def coverage_depth_report(self) -> dict:
+        """The coverage-depth measurement (execution/
+        coverage_depth.py): session presence, per-playbook
+        participation vs opportunity, diversity of takes, missed
+        and expectancy splits — folded from this run's evaluation
+        records, the missed tracker and the desk ledger."""
+        from . import coverage_depth as _coverage_depth
+        from .playbook_registry import PLAYBOOK_REGISTRY
+        missed = getattr(self, "_missed", None)
+        desk = getattr(self, "_desk", None)
+        return _coverage_depth.measure(
+            self._coverage_depth_state,
+            registered=[(s.name, s.route)
+                        for s in PLAYBOOK_REGISTRY],
+            missed=[m.to_dict() for m in missed.all()]
+            if missed is not None else [],
+            outcomes=[{"playbook": o.playbook,
+                       "risk_class": o.risk_class,
+                       "session": o.session, "r": o.r}
+                      for o in desk.ledger.outcomes()]
+            if desk is not None else [])
+
+    def coverage_depth_line(self) -> str:
+        """One /status block: is the desk present in every
+        session, which playbooks never fire or fire and never
+        order, and how concentrated the takes are.  Verdict
+        first; absent sessions and zero rows are named/collapsed,
+        never silent."""
+        try:
+            from . import coverage_depth as _coverage_depth
+            return "\n".join(_coverage_depth.render_lines(
+                self.coverage_depth_report()))
+        except Exception as exc:  # noqa: BLE001 — status must not die
+            return f"coverage depth: unavailable ({exc})"
 
     def coverage_report_line(self) -> str:
         """One /status Coverage block (Pass 9): the standing

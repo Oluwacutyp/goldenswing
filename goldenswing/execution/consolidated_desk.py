@@ -294,11 +294,16 @@ class LedgerEntry:
 @dataclass
 class TradeOutcome:
     """One closed trade, recorded against its strategy AND its
-    risk class (the lifecycle's final step)."""
+    risk class (the lifecycle's final step).  ``session`` is the
+    proposal's own desk-clock session (asian / london / new_york
+    / late_ny — the runner's fixed-hour read), kept verbatim so
+    expectancy can split by session without conflating it with
+    the funnel stamp's DST-aware vocabulary (coverage_depth)."""
     playbook: str
     risk_class: str
     r: float
     result: str  # "win" / "loss" / "breakeven"
+    session: str = "unknown"
 
 
 @dataclass
@@ -331,9 +336,11 @@ class OpportunityLedger:
         return entry
 
     def record_outcome(self, playbook: str, risk_class: str,
-                       r: float) -> TradeOutcome:
+                       r: float,
+                       session: str = "unknown") -> TradeOutcome:
         result = "win" if r > 0 else ("loss" if r < 0 else "breakeven")
-        outcome = TradeOutcome(playbook, risk_class, r, result)
+        outcome = TradeOutcome(playbook, risk_class, r, result,
+                               session or "unknown")
         self._outcomes.append(outcome)
         return outcome
 
@@ -686,7 +693,8 @@ class TradeLifecycle:
         if nxt == "CLOSED" and self._ledger is not None \
                 and r is not None:
             self._ledger.record_outcome(
-                self.proposal.playbook, self.risk_class, r)
+                self.proposal.playbook, self.risk_class, r,
+                session=self.proposal.session)
         return note
 
 

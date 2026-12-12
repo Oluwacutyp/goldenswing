@@ -871,6 +871,19 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             lines.append(fmt_section("🧭", "Coverage"))
             lines.append(coverage_report())
             lines.append("")
+    # Coverage depth: session presence (is the engine evaluating
+    # in Asia / London / overlap / New York / off-hours), which
+    # playbooks never fire or fire and never order, and how
+    # concentrated the takes are — from the runner's
+    # coverage_depth_line.  Guarded — old runners lack it.
+    if ctrl is not None:
+        coverage_depth = getattr(ctrl,
+                                 "coverage_depth_line",
+                                 None)
+        if callable(coverage_depth):
+            lines.append(fmt_section("🌍", "Session Coverage"))
+            lines.append(coverage_depth())
+            lines.append("")
     # Audit P2 lifecycle: every route's full lifecycle counts
     # (evaluated through fully graded, with reason codes and
     # the live/analytical split) — from the runner's

@@ -217,7 +217,7 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
 
 def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
                            playbook="levels_h4", as_of=None,
-                           reader=None) -> dict:
+                           reader=None, coverage=None) -> dict:
     """The signal-web model from the engine's own measurements.
 
     ``frames`` is TF -> closed bars (at least H1; M15/M30/H4 feed
@@ -364,7 +364,19 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         # The evidence map (execution/evidence_map.py) on its one
         # human surface — built from the map itself, never copied.
         "evidence": _evidence_model(),
+        # Coverage depth, route slice (execution/coverage_depth):
+        # where in the day this route constructs candidates and
+        # what they earned there.  A caller-measured full report
+        # wins; otherwise measured here from the candidate rows
+        # themselves — never invented.
+        "coverage": coverage if coverage is not None
+        else _route_coverage(rows),
     }
+
+
+def _route_coverage(rows) -> dict:
+    from ..execution.coverage_depth import candidate_sessions
+    return candidate_sessions(rows)
 
 
 _PAGE_TEMPLATE = """<!DOCTYPE html>
@@ -586,6 +598,11 @@ footer b{color:var(--hud-text)}
     <h2>What carries weight — the evidence map</h2>
     <div class="mut">Which playbooks carry a measured number, which are unvalidated, and which census families vote versus stay recorded only — each by measurement, with the reason. Open a playbook for what it reads and who may order.</div>
     %%EVIDENCE_SECTION%%
+  </section>
+  <section class="span12 card" data-spot>
+    <h2>Always ready — where in the day this route actually fires</h2>
+    <div class="mut">Session coverage measured from the route's own candidates (Asia, London, the overlap, New York, off-hours — DST-aware). A session with no candidate is named, not hidden: abstaining there cannot hide behind the win rate.</div>
+    %%COVERAGE_SECTION%%
   </section>
   <section class="span12 card" data-spot>
     <h2>Every finished trade</h2>
@@ -858,6 +875,47 @@ def _reader_section(model: dict) -> str:
         f"<tbody>{''.join(rows)}</tbody></table></div>{as_of}")
 
 
+def _coverage_section(model: dict) -> str:
+    """Session coverage in this surface's own HUD language:
+    verdict first (serif), then only the sessions with something
+    to say; absent sessions collapse into one named line."""
+    cov = model.get("coverage")
+    if not cov:
+        return ('<p class="reader-verdict">Coverage: no '
+                'measurement on this page.</p>')
+    rows = []
+    for s in cov.get("sessions") or []:
+        if not s.get("present"):
+            continue
+        exp = s.get("expectancy")
+        cls = "up" if (exp or 0) >= 0 else "dn"
+        rows.append(
+            f"<tr><td>{html.escape(s['plain'])}</td>"
+            f"<td>{s['candidates']}</td>"
+            f"<td>{s['finished']}</td>"
+            f"<td class=\"{cls}\">{s['total_r']:+.2f}R</td>"
+            f"<td>{'—' if exp is None else f'{exp:+.2f}R'}</td></tr>")
+    absent = cov.get("absent_sessions") or []
+    absent_line = ""
+    if absent:
+        from ..execution.coverage_depth import SESSION_PLAIN
+        absent_line = (
+            '<p class="mut">No candidate constructed in '
+            + html.escape(", ".join(
+                SESSION_PLAIN.get(s, s) for s in absent))
+            + " — blind there on this replay.</p>")
+    table = ""
+    if rows:
+        table = (
+            '<div class="tblwrap"><table class="reader"><thead><tr>'
+            "<th>Session</th><th>Candidates</th><th>Finished</th>"
+            "<th>Total</th><th>Per trade</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>")
+    return (f'<p class="reader-verdict">'
+            f"{html.escape(cov.get('verdict_line') or '')}</p>"
+            f"{table}{absent_line}")
+
+
 def build_signal_web_page(model: dict) -> str:
     """The self-contained signal-web page for a model dict."""
     lwc = _LWC_BUNDLE.read_text(encoding="utf-8")
@@ -904,6 +962,8 @@ def build_signal_web_page(model: dict) -> str:
     page = page.replace("%%READER_SECTION%%", _reader_section(model))
     page = page.replace("%%EVIDENCE_SECTION%%",
                         _evidence_section(model))
+    page = page.replace("%%COVERAGE_SECTION%%",
+                        _coverage_section(model))
     page = page.replace("%%OUTCOME_BARS%%", _outcome_bars(model))
     page = page.replace("%%GROUP_CARDS%%", _group_cards(model))
     page = page.replace("%%CAND_ROWS%%", _cand_rows(model))
