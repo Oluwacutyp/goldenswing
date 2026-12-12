@@ -970,6 +970,33 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "Registered 2026-12-12 (patterns-mtf lane). "
                  "+0.392R PF 1.97 n=15 both halves +; thin sample caveat.",
     },
+    "trend_breakout_hold": {
+        "route": "trend_breakout_hold_native",
+        "detector": "D1/H4 trend conviction >= 2.5, H1 BOS "
+                    "close + next-bar hold",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12. Fixed 3R +0.545R "
+                 "PF 1.88 n=41 halves +0.992/+0.400.",
+    },
+    "trend_combined_choch": {
+        "route": "trend_combined_choch_native",
+        "detector": "M15 combined trend entries in D1/H4 "
+                    "conviction >= 2.5",
+        "authority": "desk-native M15 route, trend-management "
+                     "CHoCH exit organ",
+        "notes": "Registered 2026-12-12. CHoCH exit +0.223R; "
+                 "no broker TP / ladder — organ owns exit.",
+    },
+    "trend_ema_bounce_trail": {
+        "route": "trend_ema_bounce_trail_native",
+        "detector": "M5 EMA20/50 bounce rejection in D1/H4 "
+                    "conviction >= 2.5",
+        "authority": "desk-native M5 route, trend-management "
+                     "trail exit organ",
+        "notes": "Registered 2026-12-12. Swing-trail exit "
+                 "+0.107R; no broker TP / ladder — organ "
+                 "owns exit.",
+    },
 }
 
 

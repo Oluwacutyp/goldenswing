@@ -64,6 +64,9 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          SessionOpeningBreakoutPlaybook,
                          SessionOpeningFailurePlaybook,
                          SweepReclaimAPlaybook,
+                         TrendBreakoutHoldPlaybook,
+                         TrendCombinedChochPlaybook,
+                         TrendEmaBounceTrailPlaybook,
                          SweepReversalPlaybook, TwoTouchSeqPlaybook,
                          TrendImpulsePullbackPlaybook,
                          TrendMomentumAccelerationPlaybook,
@@ -598,6 +601,25 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  entry_thesis="market"),
     PlaybookSpec("rectangle_dn_h4", RectangleDnH4Playbook,
                  "H4", ROUTE_NATIVE,
+                 management_horizon="intraday",
+                 entry_thesis="market"),
+    # Trend-following earners (trend lane 2026-12-12):
+    # breakout_hold H1 fixed3 +0.545R PF 1.88; combined M15
+    # CHoCH exit +0.223R and ema_bounce M5 trail exit +0.107R
+    # managed live by the trend-management organ
+    # (live/trend_management.py) — live system = measured system.
+    PlaybookSpec("trend_breakout_hold", TrendBreakoutHoldPlaybook,
+                 "H1", ROUTE_NATIVE,
+                 management_horizon="intraday",
+                 entry_thesis="market"),
+    PlaybookSpec("trend_combined_choch",
+                 TrendCombinedChochPlaybook,
+                 "M15", ROUTE_NATIVE,
+                 management_horizon="intraday",
+                 entry_thesis="market"),
+    PlaybookSpec("trend_ema_bounce_trail",
+                 TrendEmaBounceTrailPlaybook,
+                 "M5", ROUTE_NATIVE,
                  management_horizon="intraday",
                  entry_thesis="market"),
 )

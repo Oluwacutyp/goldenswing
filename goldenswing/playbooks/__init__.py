@@ -45,6 +45,9 @@ from .registered_earners import (AbcdLooseBiasPlaybook,
                                  TripleTopM5Playbook,
                                  TwoTouchSeqPlaybook)
 from .levels_h4 import LevelsH4SupBuyPlaybook
+from .trend_following import (TrendBreakoutHoldPlaybook,
+                              TrendCombinedChochPlaybook,
+                              TrendEmaBounceTrailPlaybook)
 from .qm_d1 import QMD1Playbook
 from .qm_m15 import QMM15Playbook
 from .qm_m15_daily import QMM15DailyPlaybook
@@ -160,5 +163,8 @@ __all__ = [
     "DiamondDnM15Playbook",
     "TriangleBreakDnH1Playbook",
     "RectangleDnH4Playbook",
+    "TrendBreakoutHoldPlaybook",
+    "TrendCombinedChochPlaybook",
+    "TrendEmaBounceTrailPlaybook",
     "NarrativePlaybook",
 ]

@@ -216,7 +216,11 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          RangeSweepReclaimPlaybook,
                          RetracementTrapPlaybook,
                          SweepReclaimAPlaybook,
-                         SweepReversalPlaybook, TrendlineRetestPlaybook,
+                         SweepReversalPlaybook,
+                         TrendBreakoutHoldPlaybook,
+                         TrendCombinedChochPlaybook,
+                         TrendEmaBounceTrailPlaybook,
+                         TrendlineRetestPlaybook,
                          TurtleSoupPlaybook, TwoTouchSeqPlaybook,
                          VReversalPlaybook)
 from ..playbooks.base import EngineContext
@@ -2411,7 +2415,10 @@ class MT5Runner:
                         "two_touch_seq", "mm_displacement",
                         "kijun_bounce", "double_top",
                         "sweep_reclaim_a", "rectangle_dn_bias",
-                        "diamond_dn", "abcd_loose_bias"):
+                        "diamond_dn", "abcd_loose_bias",
+                        "trend_breakout_hold",
+                        "trend_combined_choch",
+                        "trend_ema_bounce_trail"):
             setattr(self, f"_{_earner}_last_logged", -1)
             setattr(self, f"_{_earner}_disabled_noted", False)
         # Journal-derived restart idempotency (afresh: no sidecar,
@@ -15597,6 +15604,70 @@ class MT5Runner:
                                 f"stop -> {_trail:.2f} under "
                                 f"{_src} (validity stop_belongs_at "
                                 f"{_reader_validity.stop_belongs_at:.2f})")
+            # (4b) trend-management organ (live/trend_management
+            # .py): opted-in sleeves trail behind new HL/LH and/or
+            # exit on CHoCH against the trend, on the position's
+            # own clock — the exact measured exit rules.  Every
+            # trail move and exit reason is journaled.  Trail
+            # only tightens (guarded modify); CHoCH only closes.
+            _tm = ctx.get("trend_management") or (
+                (ctx.get("live_context") or {}).get(
+                    "trend_management"))
+            if _tm:
+                _tm_frame = (self._stack.frames.get(clock_tf)
+                             if self._stack else None)
+                _cur_sl = self.tick_manager.effective_stop(
+                    int(ticket))
+                if _tm_frame is not None and len(_tm_frame) \
+                        and _cur_sl is not None:
+                    from ..live.trend_management import evaluate as _tm_eval
+                    _verdict = _tm_eval(
+                        _tm_frame, direction=d,
+                        current_stop=float(_cur_sl),
+                        mode=str(_tm.get("mode") or ""),
+                        bars_since_entry=int(now_mgmt) - int(
+                            ctx.get("entry_mgmt_bar",
+                                    ctx["entry_bar"])))
+                    if _verdict["action"] == "exit":
+                        res = self.executor.close_position(
+                            int(ticket))
+                        if res.ok:
+                            self._log_management(
+                                ticket, pos, "trend_choch_exit",
+                                f"mt5 trend CHoCH exit: ticket "
+                                f"{ticket} {_verdict['reason']} "
+                                f"(mode {_tm.get('mode')}, "
+                                f"{clock_tf} close)")
+                            self._record_close(
+                                int(ticket), mid,
+                                "trend_choch_exit", stats)
+                        continue
+                    if _verdict["action"] == "trail":
+                        _new_sl = float(_verdict["new_stop"])
+                        from .tick_manager import TickAction as _TA2
+                        _res = self._guarded_modify_sl(
+                            int(ticket), _new_sl)
+                        if _res.ok:
+                            self.tick_manager.apply(
+                                int(ticket),
+                                _TA2("modify_sl", level=_new_sl,
+                                     reason="trend_trail"))
+                            _pool = self._pools.get(int(ticket))
+                            if _pool is not None:
+                                try:
+                                    _pool.move_stop(
+                                        str(pos.alert_id), _new_sl)
+                                except Exception as exc:  # noqa: BLE001
+                                    self.journal.log_note(
+                                        f"mt5 trend trail: pool "
+                                        f"move_stop failed for "
+                                        f"ticket {ticket}: {exc}")
+                            self._log_management(
+                                ticket, pos, "trend_trail",
+                                f"mt5 trend trail: ticket "
+                                f"{ticket} {_verdict['reason']} "
+                                f"(mode {_tm.get('mode')}, "
+                                f"{clock_tf} close)")
             # (5) bank into the opposing zone (A8): price reaches
             # the magnet — take half off at the level the ladder
             # named, once.
@@ -19948,6 +20019,12 @@ class MT5Runner:
             "progress_trimmed": False, "progress_trim_bar": None,
             "drift_trimmed": False, "preprint_key": None,
             "zone_banked": False, "adr_banked": False,
+            # Trend-management opt-in (live/trend_management.py):
+            # declared on the candidate's live_context, enacted
+            # on this position's own clock closes.
+            "trend_management": (
+                (parked.get("live_context") or {}).get(
+                    "trend_management")),
         }
         # Pass 6: the position's declared management plan (the
         # same builder that stamps candidates at proposal, fed
@@ -24151,6 +24228,21 @@ class MT5Runner:
         # or none), so no target level is invented for the
         # broker.
         _take_profit = float(_targets[0]) if _targets else None
+        _trend_mgmt = (getattr(sig, "live_context", None)
+                       or {}).get("trend_management")
+        if _trend_mgmt:
+            # Measured exit is trail/CHoCH, no fixed target: a
+            # broker TP or ladder bank would make live a
+            # different system than the one measured.  The stop
+            # (trailed by the organ) is the safety net.
+            _take_profit = None
+            _ladder_exec = None
+            if signal_ctx is not None:
+                signal_ctx.pop("ladder", None)
+            self.journal.log_note(
+                f"mt5 trend management: {pb.name} mode "
+                f"{_trend_mgmt.get('mode')} — no broker TP, no "
+                "ladder banking; trail/CHoCH organ owns the exit")
         if _ladder_exec is not None:
             _exec_legs = _ladder_exec.get("legs") or []
             if _exec_legs and str(
@@ -28498,6 +28590,11 @@ class MT5Runner:
         "diamond_dn_m15": (DiamondDnM15Playbook, "M15"),
         "triangle_break_dn_h1": (TriangleBreakDnH1Playbook, "H1"),
         "rectangle_dn_h4": (RectangleDnH4Playbook, "H4"),
+        "trend_breakout_hold": (TrendBreakoutHoldPlaybook, "H1"),
+        "trend_combined_choch": (TrendCombinedChochPlaybook,
+                                 "M15"),
+        "trend_ema_bounce_trail": (TrendEmaBounceTrailPlaybook,
+                                   "M5"),
     }
 
     def _run_earner(self, name, stats: dict | None = None, *,

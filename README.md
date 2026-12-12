@@ -27,7 +27,7 @@ it runs there.
   stops are trade-existence facts only (location, friction,
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
-- **Registry: 57 playbooks, all live on demo, no shadow tier.**
+- **Registry: 60 playbooks, all live on demo, no shadow tier.**
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
   killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
@@ -44,7 +44,8 @@ it runs there.
   diamond_dn, abcd_loose_bias, pennant_m5, triple_top_m5,
   bump_run_dn_m5, triangle_break_dn_m5, double_top_m15,
   abcd_strict_m15, triangle_break_dn_m15, bump_run_dn_m15,
-  diamond_dn_m15, triangle_break_dn_h1, rectangle_dn_h4.
+  diamond_dn_m15, triangle_break_dn_h1, rectangle_dn_h4,
+  trend_breakout_hold, trend_combined_choch, trend_ema_bounce_trail.
   The per-playbook kill switch (`/set playbook.<name> off`) is the
   opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
 - **Consolidated desk** (`execution/consolidated_desk.py`): one
@@ -88,7 +89,7 @@ it runs there.
 ## Registered earners (2026-12-12)
 
 Measured earners registered live in the desk (registry
-36 -> 43 -> 46 -> 57), each desk-native through
+36 -> 43 -> 46 -> 57 -> 60), each desk-native through
 judgment/desk/journal: `owner_shape` +0.091R, `breaker_seq`
 +0.170R, `two_touch_seq` +0.179R, `mm_displacement` +0.390R
 PF 2.01, `kijun_bounce` +0.181R, `double_top` +0.385R,
@@ -198,7 +199,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (5,035 test
-functions in 420 files — pinned against the tree by
+before anything earns a wire. The test suite (5,039 test
+functions in 421 files — pinned against the tree by
 `tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

@@ -677,7 +677,7 @@ def test_registry_partition_covers_session():
         s.name for s in REVERSION_SPECS} | {
         s.name for s in SESSION_SPECS} == {
         s.name for s in PLAYBOOK_REGISTRY}
-    assert len(PLAYBOOK_REGISTRY) == 57
+    assert len(PLAYBOOK_REGISTRY) == 60
     # Slice S6: 36, not 31 — the registry grew by five
     # specs on main since this pin was written (ROSTER 16,
     # NATIVE 7, VOL 2, TREND 2, AUCTION 3, REVERSION 2,

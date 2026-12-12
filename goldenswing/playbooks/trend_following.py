@@ -430,21 +430,98 @@ def earner_triggers(frames: dict, entry_tf: str, method: str,
 
 
 # ------------------------------------------------------- registration shape
-# Measured earner wired registration-ready (not in registry yet —
-# parent registers; registry counts are moving under parallel lanes):
-# H1 breakout_hold, primary gate, fixed 3R exit: +0.545R PF 1.88
-# n=41, halves +0.992/+0.400, ex-top3 +0.351R.  Trail/CHoCH shapes
-# earn more on paper but their totals are 85-118% top-3 trades and
-# live management does not yet trail behind HL/LH or exit on CHoCH
-# for this sleeve — registering them as fixed-target would be a
-# different system than the one measured.  They stay organs until
-# management carries the exit honestly.
+# Registered live 2026-12-12 (trend register lane).  Three measured
+# shapes, each desk-native, live system = measured system:
+# - trend_breakout_hold: H1 breakout_hold, primary gate, fixed 3R
+#   exit: +0.545R PF 1.88 n=41, halves +0.992/+0.400.
+# - trend_combined_choch: M15 combined entries, CHoCH exit
+#   +0.223R — management organ live/trend_management.py enacts the
+#   measured exit (no broker TP, no ladder banking).
+# - trend_ema_bounce_trail: M5 ema_bounce entries, swing-trail exit
+#   +0.107R — same organ, trail mode.
 from goldenswing.playbooks.registered_earners import _EarnerBase
 
 
-class TrendBreakoutHoldPlaybook(_EarnerBase):
+class _TrendEarnerBase(_EarnerBase):
+    _scan_tf = "H1"
+    method = "breakout_hold"
+    exit_mode = "fixed3"
+    management_mode = None  # None = fixed target; else organ mode
+
+    def _ctx(self, scan):
+        return TrendContext(
+            {"D1": self._d1, "H4": self._h4, self._scan_tf: scan},
+            self._scan_tf)
+
+    def _triggers(self, scan):
+        ctx = self._ctx(scan)
+        pairs = []
+        for t in gen_entries(ctx, "primary")[self.method]:
+            risk = abs(t.entry - t.stop)
+            trig = Trigger(t.kind, t.index, t.direction, t.entry,
+                           t.stop,
+                           t.entry + t.direction
+                           * self.target_r * risk)
+            pairs.append((trig, {
+                "trigger": self.method,
+                "trend_score": round(float(ctx.score[t.index]), 2),
+                "components": {k: round(float(v[t.index]), 2)
+                               for k, v in ctx.comp.items()},
+                "exit_mode": self.exit_mode,
+            }))
+        return pairs
+
+    def candidates(self, ctx):
+        # r_net must stay the lane's: simulate the measured exit
+        # over its measured horizon, not the earner base's
+        # unified 96-bar fixed-target shape.
+        out = super().candidates(ctx)
+        from goldenswing.playbooks.registered_earners import _norm
+        frame = _norm(ctx.df)
+        if frame is None:
+            return out
+        full = TrendContext(
+            {"D1": self._d1, "H4": self._h4,
+             self._scan_tf: frame}, self._scan_tf)
+        for cand in out:
+            trig = Trigger(self.name, cand.signal_index,
+                           cand.direction, cand.context["entry"],
+                           cand.context["stop"],
+                           cand.context["target"])
+            sim = simulate_exit(full, trig, self.exit_mode,
+                                spread=self.spread)
+            if sim is not None and cand.outcome.exit_reason != "open":
+                cand.outcome.r_net = float(sim["r"])
+                cand.outcome.exit_index = int(sim["exit"])
+                cand.outcome.exit_reason = str(sim["why"])
+                cand.outcome.hold_bars = int(sim["hold"])
+            if self.management_mode:
+                # Opt into the live trend-management organ: the
+                # measured exit has no fixed target, so placement
+                # carries no broker TP / ladder banking and the
+                # bar-close pass trails / CHoCH-exits instead.
+                block = {"mode": self.management_mode,
+                         "clock_tf": self._scan_tf}
+                cand.context["trend_management"] = dict(block)
+                cand.outcome.signal.live_context[
+                    "trend_management"] = dict(block)
+        return out
+
+    def _check_evidence(self, ev, d):
+        if abs(float(ev.get("trend_score", 0))) < 2.5:
+            return False, "trend conviction below measured gate 2.5"
+        if ev.get("exit_mode") != self.exit_mode:
+            return False, (
+                f"exit mode is not the measured {self.exit_mode} "
+                "shape")
+        return True, ""
+
+
+class TrendBreakoutHoldPlaybook(_TrendEarnerBase):
     name = "trend_breakout_hold"
     _scan_tf = "H1"
+    method = "breakout_hold"
+    exit_mode = "fixed3"
     target_r = 3.0
     measured = ("H1 breakout+hold in D1/H4 trend conviction, fixed "
                 "3R: +0.545R PF 1.88 n=41 halves +0.992/+0.400 "
@@ -457,54 +534,39 @@ class TrendBreakoutHoldPlaybook(_EarnerBase):
         "H1 entries, any session. Without threaded D1/H4 frames "
         "it produces nothing — trend is never guessed.")
 
-    def _ctx(self, scan):
-        return TrendContext(
-            {"D1": self._d1, "H4": self._h4, "H1": scan}, "H1")
 
-    def _triggers(self, scan):
-        ctx = self._ctx(scan)
-        pairs = []
-        for t in gen_entries(ctx, "primary")["breakout_hold"]:
-            risk = abs(t.entry - t.stop)
-            trig = Trigger(t.kind, t.index, t.direction, t.entry,
-                           t.stop,
-                           t.entry + t.direction * 3.0 * risk)
-            pairs.append((trig, {
-                "trigger": "breakout_hold",
-                "trend_score": round(float(ctx.score[t.index]), 2),
-                "components": {k: round(float(v[t.index]), 2)
-                               for k, v in ctx.comp.items()},
-                "exit_mode": "fixed3",
-            }))
-        return pairs
+class TrendCombinedChochPlaybook(_TrendEarnerBase):
+    name = "trend_combined_choch"
+    _scan_tf = "M15"
+    method = "combined"
+    exit_mode = "choch"
+    management_mode = "choch"
+    target_r = 2.0  # nominal geometry only; exit is CHoCH
+    measured = ("M15 combined trend entries, CHoCH exit: "
+                "+0.223R (trend lane)")
+    description = ("Trend combined entries (pullback zone / EMA "
+                   "bounce / breakout-hold) in D1/H4 trend "
+                   "conviction >= 2.5 on M15; exit on CHoCH close "
+                   "through last HL/LH via trend-management organ")
+    context_description = (
+        "M15 entries, any session. Without threaded D1/H4 frames "
+        "it produces nothing — trend is never guessed. Managed "
+        "by trend_management choch mode: no fixed target.")
 
-    def candidates(self, ctx):
-        # Measured exit is fixed3 over a 240-H1-bar horizon, not
-        # the earner base's unified 96 — r_net must stay the lane's.
-        out = super().candidates(ctx)
-        from goldenswing.playbooks.registered_earners import _norm
-        frame = _norm(ctx.df)
-        if frame is None:
-            return out
-        full = TrendContext(
-            {"D1": self._d1, "H4": self._h4, "H1": frame}, "H1")
-        for cand in out:
-            trig = Trigger("trend_breakout_hold", cand.signal_index,
-                           cand.direction, cand.context["entry"],
-                           cand.context["stop"],
-                           cand.context["target"])
-            sim = simulate_exit(full, trig, "fixed3",
-                                spread=self.spread)
-            if sim is not None and cand.outcome.exit_reason != "open":
-                cand.outcome.r_net = float(sim["r"])
-                cand.outcome.exit_index = int(sim["exit"])
-                cand.outcome.exit_reason = str(sim["why"])
-                cand.outcome.hold_bars = int(sim["hold"])
-        return out
 
-    def _check_evidence(self, ev, d):
-        if abs(float(ev.get("trend_score", 0))) < 2.5:
-            return False, "trend conviction below measured gate 2.5"
-        if ev.get("exit_mode") != "fixed3":
-            return False, "exit mode is not the measured fixed3 shape"
-        return True, ""
+class TrendEmaBounceTrailPlaybook(_TrendEarnerBase):
+    name = "trend_ema_bounce_trail"
+    _scan_tf = "M5"
+    method = "ema_bounce"
+    exit_mode = "trail"
+    management_mode = "trail"
+    target_r = 2.0  # nominal geometry only; exit is swing trail
+    measured = ("M5 EMA-bounce trend entries, swing-trail exit: "
+                "+0.107R (trend lane)")
+    description = ("Trend EMA20/50 bounce rejection in D1/H4 "
+                   "trend conviction >= 2.5 on M5; stop trails "
+                   "behind new HL/LH via trend-management organ")
+    context_description = (
+        "M5 entries, any session. Without threaded D1/H4 frames "
+        "it produces nothing — trend is never guessed. Managed "
+        "by trend_management trail mode: no fixed target.")
