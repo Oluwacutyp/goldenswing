@@ -520,7 +520,7 @@ def _help(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @command("/status", "loop health: feed, open positions, today's P&L, last signal")
 def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
-    from goldenswing.execution.reporting import iter_paper_trades
+    from goldenswing.execution.reporting import trade_book_scan
     fs = ctx.feed_status or {}
 
     lines = [fmt_section("📊", "PAPER LOOP STATUS"), "",
@@ -529,10 +529,9 @@ def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
              fmt_section("📈", "Open Paper Positions")]
     lines += _open_position_lines(ctx)
 
-    trades = iter_paper_trades(ctx.journal) if ctx.journal else []
     today = _today_utc()
-    todays = [t for t in trades
-              if (t["closed_ts"] or "")[:10] == today]
+    todays = trade_book_scan(ctx.journal, today)[0] \
+        if ctx.journal else []
     day_r = sum(t["r_net"] for t in todays)
     _known = [t["pnl_money"] for t in todays
               if t.get("pnl_money") is not None]
@@ -573,14 +572,14 @@ def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @command("/trades", "last N paper trades with R multiples (default 5)")
 def _trades(ctx: CommandContext, args: list[str]) -> CommandResult:
-    from goldenswing.execution.reporting import iter_paper_trades
+    from goldenswing.execution.reporting import recent_trades
     try:
         n = max(1, min(20, int(args[0]))) if args else 5
     except (ValueError, IndexError):
         return CommandResult(text="usage: /trades [n]  (1–20)")
     if ctx.journal is None:
         return CommandResult(text="no journal attached.")
-    trades = iter_paper_trades(ctx.journal)[-n:]
+    trades = recent_trades(ctx.journal, n)
     if not trades:
         return CommandResult(text="no closed paper trades yet.")
     lines = [fmt_section("📊", f"last {len(trades)} paper trades:"), ""]
@@ -1111,8 +1110,7 @@ def _harvest_filter(paths: list[Path], scope: str) -> list[Path]:
 def _harvest_results_md(ctx: CommandContext, scope: str,
                         manifest: dict) -> str:
     """Human-readable RESULTS.md — the summary inside the ZIP."""
-    from goldenswing.execution.reporting import (
-        iter_paper_trades, open_positions, paper_book_stats)
+    from goldenswing.execution.reporting import report_bundle
     lines = ["# GoldenSwing harvest", "",
              f"harvested_utc: {manifest['harvested_utc']}",
              f"scope: {scope}",
@@ -1123,7 +1121,8 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
     if ctx.journal is None:
         lines += ["## Results", "", "(no journal attached — no trade stats)", ""]
     else:
-        stats = paper_book_stats(ctx.journal)
+        _today = datetime.now(timezone.utc).date().isoformat()
+        stats = report_bundle(ctx.journal, _today)
         book = stats.get("book", {}) or {}
         lines += ["## Results (from journal)", "",
                   f"trades: {book.get('trades', 0)}",
@@ -1143,9 +1142,9 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
                          f"PnL {s.get('total_pnl', 0):+.2f}"
                          + (f" (+{s['pnl_unknown']} unknown)"
                             if s.get('pnl_unknown') else ""))
-        trades = iter_paper_trades(ctx.journal)
-        today = datetime.now(timezone.utc).date().isoformat()
-        todays = [t for t in trades if (t.get("closed_ts") or "")[:10] == today]
+        trades = stats["recent"]
+        today = _today
+        todays = stats["todays"]
         lines += ["", f"### Today (UTC {today})", "",
                   f"closed: {len(todays)}, "
                   f"total_R: {sum(t['r_net'] for t in todays):+.2f}R, "
@@ -1158,7 +1157,7 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
             lines.append(f"- {(t.get('closed_ts') or '?')[:16]} "
                          f"{t['playbook']} {side} {t['r_net']:+.2f}R "
                          f"({t['reason']})")
-        opens = open_positions(ctx.journal)
+        opens = stats["opens"]
         lines += ["", "### Open positions", ""]
         if not opens:
             lines.append("(none)")

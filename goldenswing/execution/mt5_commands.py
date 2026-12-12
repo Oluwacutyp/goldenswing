@@ -1341,14 +1341,14 @@ def _mt5_set(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @mt5_command("/trades", "last N MT5 trades with R multiples (default 5)")
 def _mt5_trades(ctx: CommandContext, args: list[str]) -> CommandResult:
-    from ..execution.reporting import iter_paper_trades
+    from ..execution.reporting import recent_trades
     try:
         n = max(1, min(20, int(args[0]))) if args else 5
     except (ValueError, IndexError):
         return CommandResult(text="usage: /trades [n]  (1–20)")
     if ctx.journal is None:
         return CommandResult(text="no journal attached.")
-    trades = iter_paper_trades(ctx.journal)[-n:]
+    trades = recent_trades(ctx.journal, n)
     if not trades:
         # Designed empty state (design absorption #6): the same
         # header + next-step keyboard as the populated screen,
@@ -2334,7 +2334,9 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
     if ctx.journal is None:
         lines += ["## Results", "", "(no journal attached — no trade stats)", ""]
     else:
-        stats = paper_book_stats(ctx.journal)
+        _today = datetime.now(timezone.utc).date().isoformat()
+        from ..execution.reporting import report_bundle
+        stats = report_bundle(ctx.journal, _today)
         book = stats.get("book", {}) or {}
         lines += ["## Results (from MT5 journal)", "",
                   f"trades: {book.get('trades', 0)}",
@@ -2354,9 +2356,9 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
                          f"PnL {s.get('total_pnl', 0):+.2f}"
                          + (f" (+{s['pnl_unknown']} unknown)"
                             if s.get('pnl_unknown') else ""))
-        trades = iter_paper_trades(ctx.journal)
-        today = datetime.now(timezone.utc).date().isoformat()
-        todays = [t for t in trades if (t.get("closed_ts") or "")[:10] == today]
+        trades = stats["recent"]
+        today = _today
+        todays = stats["todays"]
         lines += ["", f"### Today (UTC {today})", "",
                   f"closed: {len(todays)}, "
                   f"total_R: {sum(t['r_net'] for t in todays):+.2f}R, "
@@ -2369,7 +2371,7 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
             lines.append(f"- {(t.get('closed_ts') or '?')[:16]} "
                          f"{t['playbook']} {side} {t['r_net']:+.2f}R "
                          f"({t['reason']})")
-        opens = open_positions(ctx.journal)
+        opens = stats["opens"]
         lines += ["", "### Open positions", ""]
         if not opens:
             lines.append("(none)")

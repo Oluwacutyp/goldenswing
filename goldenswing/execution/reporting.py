@@ -51,7 +51,7 @@ def iter_paper_trades(journal: TradeJournal) -> list[dict]:
     always precedes its close; a close for an unknown alert is
     dropped, as before.
     """
-    if _use_index(journal):
+    if _use_index(journal) and not journal.index_closed_truncated():
         trades = journal.index_closed_trades()
         trades.sort(key=lambda t: t["closed_ts"] or "")
         return trades
@@ -61,7 +61,7 @@ def iter_paper_trades(journal: TradeJournal) -> list[dict]:
         if r.get("type") == "open":
             opens[r["alert_id"]] = r
         elif r.get("type") == "close" and r.get("alert_id") in opens:
-            trades.append(_join_open_close(opens[r["alert_id"]], r))
+            trades.append(_join_open_close(opens.pop(r["alert_id"]), r))
     trades.sort(key=lambda t: t["closed_ts"] or "")
     return trades
 
@@ -76,13 +76,12 @@ def open_positions(journal: TradeJournal) -> list[dict]:
     if _use_index(journal):
         return journal.index_open_positions()
     opens: dict = {}
-    closed_ids: set = set()
     for r in journal.iter_records():
         if r.get("type") == "open":
             opens[r["alert_id"]] = r
-        elif r.get("type") == "close" and r.get("alert_id") in opens:
-            closed_ids.add(r["alert_id"])
-    return [opens[a] for a in opens if a not in closed_ids]
+        elif r.get("type") == "close":
+            opens.pop(r.get("alert_id"), None)
+    return list(opens.values())
 
 
 def trade_book_scan(journal: TradeJournal, today: str
@@ -110,7 +109,6 @@ def trade_book_scan(journal: TradeJournal, today: str
         return (todays, journal.index_open_positions(),
                 journal.index_bad_lines())
     opens: dict = {}
-    closed_ids: set = set()
     todays: list[dict] = []
     for r in journal.iter_records():
         if r.get("type") == "open":
@@ -118,11 +116,11 @@ def trade_book_scan(journal: TradeJournal, today: str
         elif r.get("type") == "close":
             aid = r.get("alert_id")
             if aid in opens:
-                closed_ids.add(aid)
+                joined = _join_open_close(opens.pop(aid), r)
                 if (r.get("ts") or "")[:10] == today:
-                    todays.append(_join_open_close(opens[aid], r))
+                    todays.append(joined)
     todays.sort(key=lambda t: t["closed_ts"] or "")
-    return todays, [opens[a] for a in opens if a not in closed_ids], \
+    return todays, list(opens.values()), \
         getattr(journal, "last_read_bad_lines", 0)
 
 
@@ -146,19 +144,98 @@ def _stats(rows: list[dict]) -> dict:
     }
 
 
-def paper_book_stats(journal: TradeJournal) -> dict:
-    """Per-playbook + whole-book stats from closed paper trades."""
-    by_pb: dict[str, list[dict]] = defaultdict(list)
-    for t in iter_paper_trades(journal):
-        by_pb[t["playbook"]].append(t)
-    per_playbook = {pb: _stats(rows) for pb, rows in sorted(by_pb.items())}
+class _Agg:
+    """Streaming trade-stats accumulator: O(1) memory."""
+
+    def __init__(self):
+        self.n = 0; self.wins = 0; self.total_r = 0.0
+        self.gross_win = 0.0; self.gross_loss = 0.0
+        self.total_pnl = 0.0; self.pnl_unknown = 0
+
+    def add(self, t: dict) -> None:
+        r = t["r_net"]; self.n += 1; self.total_r += r
+        if r > 0:
+            self.wins += 1; self.gross_win += r
+        else:
+            self.gross_loss += abs(r)
+        if t.get("pnl_money") is None:
+            self.pnl_unknown += 1
+        else:
+            self.total_pnl += t["pnl_money"]
+
+    def stats(self) -> dict:
+        if self.n == 0:
+            return {"trades": 0}
+        return {
+            "trades": self.n,
+            "win_rate": 100.0 * self.wins / self.n,
+            "total_r": self.total_r,
+            "avg_r": self.total_r / self.n,
+            "pf": self.gross_win / self.gross_loss
+                  if self.gross_loss > 0 else float("inf"),
+            "total_pnl": self.total_pnl,
+            "pnl_unknown": self.pnl_unknown,
+        }
+
+
+def _scan(journal, *, today: str | None = None,
+          recent_n: int = 0) -> dict:
+    """ONE streaming pass: per-playbook + book aggregates,
+    today's closes, recent closes, open positions. Memory
+    O(opens + today + recent), never O(journal)."""
+    from collections import deque
+    per_pb: dict[str, _Agg] = {}
+    book = _Agg(); todays: list[dict] = []
+    recent: deque = deque(maxlen=recent_n or None)
+    opens: dict = {}
+    for r in journal.iter_records():
+        if r.get("type") == "open":
+            opens[r["alert_id"]] = r
+        elif r.get("type") == "close" and r.get("alert_id") in opens:
+            t = _join_open_close(opens.pop(r["alert_id"]), r)
+            per_pb.setdefault(t["playbook"], _Agg()).add(t)
+            book.add(t)
+            if today and (t.get("closed_ts") or "")[:10] == today:
+                todays.append(t)
+            if recent_n:
+                recent.append(t)
     return {
-        "per_playbook": per_playbook,
-        "book": _stats([t for rows in by_pb.values() for t in rows]),
-        "open_count": len(open_positions(journal)),
+        "per_playbook": {pb: a.stats()
+                         for pb, a in sorted(per_pb.items())},
+        "book": book.stats(),
+        "open_count": len(opens),
+        "opens": list(opens.values()),
+        "todays": todays,
+        "recent": list(recent),
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "journal": str(journal.path),
     }
+
+
+def recent_trades(journal: TradeJournal, n: int) -> list[dict]:
+    """Last n closed trades, bounded memory (index window or
+    streaming deque — never the whole book)."""
+    if _use_index(journal):
+        trades = journal.index_closed_trades()
+        trades.sort(key=lambda t: t["closed_ts"] or "")
+        return trades[-n:]
+    return _scan(journal, recent_n=n)["recent"]
+
+
+def report_bundle(journal: TradeJournal, today: str) -> dict:
+    """Stats + today + recent + opens in ONE pass (/report,
+    harvest — replaces the old triple full-load)."""
+    return _scan(journal, today=today, recent_n=10)
+
+
+
+def paper_book_stats(journal: TradeJournal) -> dict:
+    """Per-playbook + whole-book stats, one streaming pass,
+    aggregates only — trades are never retained."""
+    scan = _scan(journal)
+    return {k: scan[k] for k in
+            ("per_playbook", "book", "open_count",
+             "generated_utc", "journal")}
 
 
 def load_measured_oos(path: str | Path | None = None) -> list[dict]:
@@ -503,8 +580,10 @@ def build_report_file(journal: TradeJournal, *,
     out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     path = out / (name or f"goldenswing-report-{stamp}.md")
-    stats = paper_book_stats(journal)
-    trades = iter_paper_trades(journal)
+    bundle = report_bundle(
+        journal, datetime.now(timezone.utc).date().isoformat())
+    stats = bundle
+    trades = bundle["recent"]
     if measured_oos is None:
         measured_oos = load_measured_oos()
     path.write_text(

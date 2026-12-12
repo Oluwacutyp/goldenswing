@@ -476,11 +476,10 @@ def test_trade_book_index_matches_full_scan(tmp_path):
     assert reporting.iter_paper_trades(journal) == base_trades
     assert reporting.open_positions(journal) == base_opens
     assert reporting.trade_book_scan(journal, "2026-11-10") == base_scan
-    # The joined close keeps the FIRST close for a1 (the
-    # duplicate is a second close for the same alert — the
-    # full scan joins every close whose open it knows, so
-    # both land; the pin is equality, not a shape claim).
-    assert len(base_trades) == 2
+    # Memory bound (2026-12-12): a closed open is dropped in
+    # BOTH folds, so the duplicate second close for a1 joins
+    # nothing — first close wins, index and scan agree.
+    assert len(base_trades) == 1
     assert {o["alert_id"] for o in base_opens} == {"a2"}
     assert base_scan[2] == 1  # one bad line
 

@@ -90,6 +90,11 @@ def _join_open_close(o: dict, r: dict) -> dict:
     }
 
 
+#: Joined closes retained in the journal index. Full-history
+#: consumers stream; the index is a bounded recent window.
+INDEX_CLOSED_CAP = 5000
+
+
 class TradeJournal:
     def __init__(self, path: str | Path, provenance: dict | None = None):
         self.path = Path(path)
@@ -135,6 +140,7 @@ class TradeJournal:
         self._index_opens: dict[str, dict] = {}
         self._index_closed_ids: set[str] = set()
         self._index_closed: list[dict] = []
+        self._index_closed_total = 0
         self._index_last_open: dict | None = None
         self._index_latest_eval: dict[str, dict] = {}
         #: Subscribers fed each newly parsed record, inline
@@ -408,6 +414,7 @@ class TradeJournal:
         self._index_opens = {}
         self._index_closed_ids = set()
         self._index_closed = []
+        self._index_closed_total = 0
         self._index_last_open = None
         self._index_latest_eval = {}
         for sub in list(self._index_subscribers):
@@ -450,9 +457,16 @@ class TradeJournal:
         elif rtype == "close":
             aid = rec.get("alert_id")
             if aid is not None and str(aid) in into["opens"]:
-                into["closed_ids"].add(str(aid))
+                # Memory bound (2026-12-12): a closed open is
+                # dropped, never retained for the process life;
+                # joined closes are capped to the recent window
+                # (full-history consumers stream the journal).
                 into["closed"].append(
-                    _join_open_close(into["opens"][str(aid)], rec))
+                    _join_open_close(into["opens"].pop(str(aid)), rec))
+                into["closed_total"] = into.get("closed_total", 0) + 1
+                if len(into["closed"]) > INDEX_CLOSED_CAP:
+                    del into["closed"][:len(into["closed"])
+                                        - INDEX_CLOSED_CAP]
         elif rtype == "evaluation" and rec.get("kind") in (
                 None, "playbook_eval"):
             name = rec.get("playbook")
@@ -576,7 +590,7 @@ class TradeJournal:
         into: dict = {
             "record_count": 0, "bad_lines": 0,
             "last_record": None, "opens": {},
-            "closed_ids": set(), "closed": [],
+            "closed_ids": set(), "closed": [], "closed_total": 0,
             "last_open": None, "latest_eval": {},
         }
         if not fresh:
@@ -589,6 +603,7 @@ class TradeJournal:
             into["opens"] = dict(self._index_opens)
             into["closed_ids"] = set(self._index_closed_ids)
             into["closed"] = list(self._index_closed)
+            into["closed_total"] = self._index_closed_total
             into["last_open"] = self._index_last_open
             into["latest_eval"] = dict(self._index_latest_eval)
         end = self.path.stat().st_size
@@ -615,6 +630,7 @@ class TradeJournal:
             self._index_opens = into["opens"]
             self._index_closed_ids = into["closed_ids"]
             self._index_closed = into["closed"]
+            self._index_closed_total = into.get("closed_total", 0)
             self._index_last_open = into["last_open"]
             self._index_latest_eval = into["latest_eval"]
             self._index_offset = consumed
@@ -643,9 +659,15 @@ class TradeJournal:
         return list(self._index_closed)
 
     def index_open_positions(self) -> list[dict]:
-        """Opens with no matching close, in open order."""
-        return [o for aid, o in self._index_opens.items()
-                if aid not in self._index_closed_ids]
+        """Opens with no matching close, in open order (closed
+        opens are dropped from the index at close)."""
+        return list(self._index_opens.values())
+
+    def index_closed_total(self) -> int:
+        return self._index_closed_total
+
+    def index_closed_truncated(self) -> bool:
+        return self._index_closed_total > len(self._index_closed)
 
     def index_opens(self) -> dict:
         """alert_id -> open record (every open, closed or not)."""
@@ -656,7 +678,7 @@ class TradeJournal:
         return dict(self._index_latest_eval)
 
     def performance(self) -> "PerformanceBook":
-        return PerformanceBook(self.records())
+        return PerformanceBook(self.iter_records())
 
 
 # ------------------------------------------------------------- aggregation
@@ -686,13 +708,22 @@ def _stats(rows: list[dict]) -> dict:
 class PerformanceBook:
     """Closed trades joined from journal records, with aggregates."""
 
-    def __init__(self, records: list[dict]):
-        opens = {r["alert_id"]: r for r in records if r.get("type") == "open"}
+    def __init__(self, records):
+        # Single streaming pass: records may be a generator
+        # (journal.iter_records) — never materialized whole.
+        opens: dict = {}
         self.rows: list[dict] = []
+        self.skips: list[dict] = []
         for r in records:
+            if r.get("type") == "open":
+                opens[r["alert_id"]] = r
+                continue
+            if r.get("type") == "skip":
+                self.skips.append(r)
+                continue
             if r.get("type") != "close":
                 continue
-            o = opens.get(r["alert_id"], {})
+            o = opens.pop(r["alert_id"], {})
             self.rows.append({
                 "alert_id": r["alert_id"],
                 "phase": o.get("phase", "unknown"),
@@ -706,7 +737,6 @@ class PerformanceBook:
                 "reason": r.get("reason", ""),
                 "hold_bars": r.get("hold_bars", 0),
             })
-        self.skips = [r for r in records if r.get("type") == "skip"]
 
     def aggregate(self) -> dict:
         groups: dict[str, list[dict]] = {}
