@@ -3,7 +3,11 @@
 Configuration (environment):
 
 - ``GS_TELEGRAM_BOT_TOKEN`` — bot token from BotFather
-- ``GS_TELEGRAM_CHAT_ID``   — destination chat id
+- ``GS_TELEGRAM_CHAT_ID``   — destination chat id (the owner)
+- ``GS_TELEGRAM_ALERT_CHAT_IDS`` — extra alert/signal recipients,
+  comma-separated; they receive alerts and signals only, never
+  command authority (owner gate unchanged).  Default includes
+  1271362249 (owner order 2026-12-12).
 - ``GS_ALERT_OUTBOX``       — outbox dir for offline mode (optional)
 
 With both credentials present the sender is LIVE; otherwise every send
@@ -107,6 +111,16 @@ class TelegramSender:
             "GS_TELEGRAM_BOT_TOKEN") or None
         self.chat_id = chat_id or os.environ.get(
             "GS_TELEGRAM_CHAT_ID") or None
+        # Extra alert/signal recipients (owner order 2026-12-12):
+        # they receive every alert and signal; command authority
+        # stays owner-gated (alerts/commands.py untouched), and
+        # their copies carry no Execute/Paper/Skip keyboard.
+        _extra = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS",
+                                "1271362249")
+        self.extra_chat_ids = [
+            c.strip() for c in str(_extra).split(",")
+            if c.strip() and c.strip() != str(self.chat_id)]
+        self._fanning_out = False
         self.outbox_dir = outbox.resolve_outbox(outbox_dir)
         self._session = session        # injectable for tests
         self.timeout = timeout
@@ -263,7 +277,85 @@ class TelegramSender:
         return False, f"gave up after {attempts} attempt(s): {last_error}"
 
     # ------------------------------------------------------------- API
+
+    def _fan_out(self, primary_result, method_name, *args, **kwargs):
+        """Mirror an alert/signal to extra recipients.
+
+        Primary (owner) result is the contract; extra copies are
+        best-effort, keyboard-stripped, and never change the
+        returned result.  Guard flag stops fallback recursion
+        (photo -> text) from double-sending to extras.
+        """
+        if self._fanning_out or not self.extra_chat_ids:
+            return primary_result
+        if self.mode == "outbox":
+            return primary_result
+        self._fanning_out = True
+        owner_chat = self.chat_id
+        try:
+            for extra in self.extra_chat_ids:
+                self.chat_id = extra
+                kw = dict(kwargs)
+                kw.pop("reply_markup", None)
+                try:
+                    getattr(self, f"_primary_{method_name}")(
+                        *args, **kw)
+                except Exception:  # noqa: BLE001 - extra copy is
+                    pass           # best-effort, never sinks owner
+        finally:
+            self.chat_id = owner_chat
+            self._fanning_out = False
+        return primary_result
+
     def send_text(self, text: str, *, silent: bool = False,
+                  reply_markup: dict | None = None) -> SendResult:
+        return self._fan_out(
+            self._primary_send_text(
+                text, silent=silent, reply_markup=reply_markup),
+            "send_text", text, silent=silent)
+
+    def send_document(self, path: str | Path, *,
+                      caption: str | None = None,
+                      reply_markup: dict | None = None) -> SendResult:
+        return self._fan_out(
+            self._primary_send_document(
+                path, caption=caption, reply_markup=reply_markup),
+            "send_document", path, caption=caption)
+
+    def send_photo(self, png: bytes, caption: str | None = None, *,
+                   filename: str = "chart.png",
+                   reply_markup: dict | None = None) -> SendResult:
+        return self._fan_out(
+            self._primary_send_photo(
+                png, caption, filename=filename,
+                reply_markup=reply_markup),
+            "send_photo", png, caption, filename=filename)
+
+    def send(self, alert: Alert) -> SendResult:
+        # Alert keyboard (Execute/Paper/Skip) is owner-only: extra
+        # recipients get the chart + thesis as a photo, no buttons.
+        result = self._primary_send(alert)
+        if self._fanning_out or not self.extra_chat_ids:
+            return result
+        if self.mode == "outbox":
+            return result
+        self._fanning_out = True
+        owner_chat = self.chat_id
+        try:
+            for extra in self.extra_chat_ids:
+                self.chat_id = extra
+                try:
+                    self._primary_send_photo(
+                        alert.chart_png, alert.text,
+                        filename=f"{alert.alert_id}.png")
+                except Exception:  # noqa: BLE001 - best-effort copy
+                    pass
+        finally:
+            self.chat_id = owner_chat
+            self._fanning_out = False
+        return result
+
+    def _primary_send_text(self, text: str, *, silent: bool = False,
                   reply_markup: dict | None = None) -> SendResult:
         """A text message (position updates, summaries, errors).
 
@@ -303,7 +395,7 @@ class TelegramSender:
                               f"sent ({len(parts)} parts)")
         return SendResult("telegram", True, "live", detail)
 
-    def send_document(self, path: str | Path, *,
+    def _primary_send_document(self, path: str | Path, *,
                       caption: str | None = None,
                       reply_markup: dict | None = None) -> SendResult:
         """Send a file as a Telegram document (reports, the journal DB).
@@ -360,7 +452,7 @@ class TelegramSender:
         return SendResult("telegram", ok, "live",
                           f"sendDocument {p.name}: {detail}")
 
-    def send_photo(self, png: bytes, caption: str | None = None, *,
+    def _primary_send_photo(self, png: bytes, caption: str | None = None, *,
                    filename: str = "chart.png",
                    reply_markup: dict | None = None) -> SendResult:
         """Send raw PNG bytes as a Telegram photo (MT5 signal/fill charts).
@@ -404,7 +496,7 @@ class TelegramSender:
             f"{'sent' if text_res.delivered else 'failed'}: "
             f"{text_res.detail}")
 
-    def send(self, alert: Alert) -> SendResult:
+    def _primary_send(self, alert: Alert) -> SendResult:
         if self.mode == "outbox":
             paths = outbox.write_alert(self.outbox_dir, alert, "telegram")
             return SendResult(
