@@ -278,10 +278,23 @@ def order_blocks(df: pd.DataFrame, *, lookback: int = 60) -> list[dict]:
                         and float(np.min(later)) < bottom - 0.5 * atr:
                     mitigated = True
                 break
+        # Touch count: distinct visits into the band after the
+        # displacement bar (first touch is the friend's validity
+        # criterion; measured 2026-12-12, gs-ob-definitions-verify:
+        # first-touch fills beat multi-touch on H1 OB/breaker).
+        touches = 0
+        in_band = False
+        for k in range(i + 1, len(sub)):
+            now_in = l[k] <= top and h[k] >= bottom
+            if now_in and not in_band:
+                touches += 1
+            in_band = now_in
         out.append({"kind": "bullish_ob" if direction > 0
                     else "bearish_ob", "direction": direction,
                     "top": top, "bottom": bottom,
                     "level": (top + bottom) / 2.0,
+                    "midpoint": (top + bottom) / 2.0,
+                    "touches": touches,
                     "bar_index": int(i),
                     "ts": sub.index[i], "mitigated": mitigated,
                     "score": 55.0 if not mitigated else 20.0})
