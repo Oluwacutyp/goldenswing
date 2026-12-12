@@ -310,7 +310,11 @@ def _session_multipliers_from_env() -> dict:
         for key, value in parsed.items():
             out[str(key)] = float(value)
         return out
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        # Operator-set config silently ignored is a swallow: the
+        # defaults stand, but the bad value is named in the log.
+        _log.warning("GS_SESSION_MULTIPLIERS unparseable (%s) "
+                     "— session-multiplier defaults stand", exc)
         return dict(DEFAULT_SESSION_MULTIPLIERS)
 
 
@@ -327,7 +331,9 @@ def _time_exit_bars_from_env() -> dict | None:
         if not isinstance(parsed, dict):
             return dict(DEFAULT_TIME_EXIT_BARS)
         return {str(key): int(value) for key, value in parsed.items()}
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        _log.warning("GS_TIME_EXIT_BARS unparseable (%s) "
+                     "— time-exit defaults stand", exc)
         return dict(DEFAULT_TIME_EXIT_BARS)
 
 
@@ -343,6 +349,7 @@ def _tick_now_utc(last_tick: dict | None) -> datetime | None:
             ts = ts.tz_localize("UTC")
         return ts.tz_convert("UTC").to_pydatetime()
     except Exception:
+        # benign: no usable tick time: None, callers fall back to wall clock
         return None
 
 
@@ -1478,6 +1485,7 @@ def _safe_atr(frame) -> float:
         value = float(atr14(frame))
         return value if math.isfinite(value) and value > 0 else 0.0
     except Exception:
+        # benign: observational evidence only: 0.0 reads as no ATR measured
         return 0.0
 
 
@@ -1489,6 +1497,7 @@ def _measured_bias(value) -> int | None:
     try:
         v = int(value)
     except (TypeError, ValueError):
+        # benign: unparseable bias is absent, never invented (docstring)
         return None
     return v if v in (1, -1, 0) else None
 
@@ -1553,6 +1562,7 @@ def _tg_age_str(epoch: float | None) -> str:
     try:
         age = time.time() - float(epoch)
     except (TypeError, ValueError):
+        # benign: render only: an unreadable epoch ages as 'never'
         return "never"
     age = max(age, 0)
     if age < 60:
@@ -1689,6 +1699,7 @@ def _desk_h4_structure_block(ctx: dict) -> dict:
         try:
             return float(ctx.get(key, default))
         except (TypeError, ValueError):
+            # benign: record-layer parse: missing/malformed renders as default
             return float(default)
 
     def _txt(key, default="unmeasured"):
@@ -1767,6 +1778,7 @@ def _desk_h4_supporting(ctx: dict) -> list[str]:
         try:
             return float(ctx.get(key, default))
         except (TypeError, ValueError):
+            # benign: record-layer parse: missing/malformed renders as default
             return float(default)
 
     price = _num("level_price")
@@ -3134,8 +3146,13 @@ class MT5Runner:
             return None
         try:
             now = self._evaluation_now()
-        except Exception:  # noqa: BLE001 — the opportunity record
-            # must never break the order path
+        except Exception as exc:  # noqa: BLE001 — the opportunity
+            # record must never break the order path, but a
+            # transition silently not recorded is a ledger gap
+            self._swallow_note(
+                'opp_transition_now',
+                'refused-opportunity transition clock read '
+                '(transition unrecorded)', exc)
             return None
         try:
             key = self._opportunity_key(
@@ -3230,8 +3247,13 @@ class MT5Runner:
             key = self._opportunity_key(
                 str(getattr(pb, "name", "") or ""), sig)
             return tracker.link_candidate(key)
-        except Exception:  # noqa: BLE001 — the link is a
-            # journaled fact; it must never break the order path
+        except Exception as exc:  # noqa: BLE001 — the link is a
+            # journaled fact; it must never break the order path,
+            # and a failed link must not read as "no link"
+            self._swallow_note(
+                'opp_link',
+                'refused-opportunity re-evaluation link '
+                '(link unrecorded)', exc)
             return None
 
     def _sweep_refused_opportunities(self) -> None:
@@ -3243,9 +3265,13 @@ class MT5Runner:
             return
         try:
             now = self._evaluation_now()
-        except Exception:  # noqa: BLE001 — the sweep is
+        except Exception as exc:  # noqa: BLE001 — the sweep is
             # best-effort cleanup; it must never break the bar
-            # close
+            # close, but a sweep that never runs expires nothing
+            self._swallow_note(
+                'opp_sweep_now',
+                'refused-opportunity sweep clock read '
+                '(nothing expired this bar)', exc)
             return
         try:
             for opp in tracker.sweep(now):
@@ -3283,8 +3309,13 @@ class MT5Runner:
             return None
         try:
             now = self._evaluation_now()
-        except Exception:  # noqa: BLE001 — the miss record
-            # must never break the order path
+        except Exception as exc:  # noqa: BLE001 — the miss
+            # record must never break the order path, but a miss
+            # silently unrecorded is a coverage-ledger gap
+            self._swallow_note(
+                'opp_miss_now',
+                'missed-opportunity clock read '
+                '(miss unrecorded)', exc)
             return None
         try:
             key = self._opportunity_key(
@@ -3329,8 +3360,14 @@ class MT5Runner:
                 f"entry {miss.entry_ref:.2f} not taken — "
                 f"{reason_code}: {reason_detail}")
             return miss
-        except Exception:  # noqa: BLE001 — the miss record
-            # must never break the order path
+        except Exception as exc:  # noqa: BLE001 — the miss
+            # record must never break the order path, but its
+            # failure is a coverage-ledger gap, never silent
+            # (the from-opportunity sibling already notes it)
+            self._swallow_note(
+                'opp_miss_record',
+                'missed-opportunity record '
+                '(coverage ledger gap)', exc)
             return None
 
     def _record_missed_from_opportunity(self, opp) -> None:
@@ -3392,8 +3429,14 @@ class MT5Runner:
                 "low": float(row["low"]),
                 "close": float(row["close"]),
             } for idx, row in frame.iterrows()]
-        except Exception:  # noqa: BLE001 — resolution is
-            # best-effort; a bad frame is re-tried next close
+        except Exception as exc:  # noqa: BLE001 — resolution
+            # is best-effort; a bad frame is re-tried next close,
+            # but a frame that always fails leaves every miss
+            # unresolved forever — named, throttled
+            self._swallow_note(
+                'opp_miss_resolve_frame',
+                'missed-opportunity resolution frame read '
+                '(counterfactuals stay open)', exc)
             return
         try:
             for miss in tracker.open():
@@ -3574,6 +3617,7 @@ class MT5Runner:
         try:
             return keeper.latest_id()
         except Exception:  # noqa: BLE001
+            # benign: observation id absent reads as no snapshot stamped
             return None
 
     def _current_situation(self) -> dict | None:
@@ -3588,6 +3632,7 @@ class MT5Runner:
         try:
             return keeper.latest()
         except Exception:  # noqa: BLE001
+            # benign: observation snapshot absent; scans corroborate without it
             return None
 
     # ------------------------------------------------ BOOK (Pass 2)
@@ -3778,13 +3823,25 @@ class MT5Runner:
         there).  Best-effort; never raises."""
         try:
             tickets = self.tick_manager.tickets()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — book is
+            # observation-only, but scenarios then never learn
+            # their ticket and the book silently diverges
+            self._swallow_note(
+                'book_sync_tickets',
+                'scenario-book ticket sync '
+                '(scenarios stay unentered in the book)', exc)
             return
         identity = getattr(self, "_open_identity", {}) or {}
         for ticket in tickets or []:
             try:
                 pos = self.tick_manager.position(ticket)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 — one
+                # unreadable position skips its scenario only;
+                # named so the divergence is not silent
+                self._swallow_note(
+                    'book_sync_position',
+                    'scenario-book position read '
+                    '(scenario stays unentered in the book)', exc)
                 continue
             if pos is None:
                 continue
@@ -4686,6 +4743,7 @@ class MT5Runner:
                 _s, _kz = session_of(pd.Timestamp(ts))
                 return {"session": _s, "killzone": _kz}
             except Exception:
+                # benign: session annotation absent on the record, never invented
                 return None
         record["session"] = {
             "candidate_bar": _sess(last_bar_ts),
@@ -5426,8 +5484,13 @@ class MT5Runner:
             return None
         try:
             from ..live.tf_reader import TFReader
-        except Exception:  # noqa: BLE001 — the reader import
-            # is optional; without it there is no reader, never a read
+        except Exception as exc:  # noqa: BLE001 — without the
+            # reader there is no read, never an invented one;
+            # but reader_enabled with a broken import must not
+            # silently read as "reader off" forever
+            self._swallow_note(
+                'reader_import',
+                'TF reader import (reader absent this run)', exc)
             return None
         if self._tf_reader is None:
             self._tf_reader = TFReader(self._stack.frames)
@@ -5440,8 +5503,13 @@ class MT5Runner:
         if self._reentry_book is None:
             try:
                 from ..live.reentry import ReentryBook
-            except Exception:  # noqa: BLE001 — the book import
-                # is optional; without it there is no re-entry
+            except Exception as exc:  # noqa: BLE001 — without
+                # the book there is no re-entry; a broken import
+                # silently disabling re-entry is named, throttled
+                self._swallow_note(
+                    'reentry_book_import',
+                    're-entry book import '
+                    '(re-entry absent this run)', exc)
                 return None
             self._reentry_book = ReentryBook()
         return self._reentry_book
@@ -6142,6 +6210,7 @@ class MT5Runner:
                     value = float(candidate.get(key))
                     return value if value == value else None
                 except (TypeError, ValueError):
+                    # benign: candidate field absent/unparseable reads as None
                     return None
 
             entry = _f("entry")
@@ -6288,6 +6357,7 @@ class MT5Runner:
                 fresh=fresh, book_view=book_view)
             return block, merge_into_evidence(evidence, block)
         except Exception:  # noqa: BLE001 - never bend the shadow
+            # benign: forecast is evidence, never an order-path dependency
             return None, evidence
 
     def _forecast_cal_state_path(self):  # type: ignore[no-untyped-def]
@@ -6702,7 +6772,13 @@ class MT5Runner:
                 MIN_USABLE_ROWS_TRAIN, build_mtf_frame)
             try:
                 usable = len(build_mtf_frame(frames))
-            except Exception:  # noqa: BLE001 — retried next cycle
+            except Exception as exc:  # noqa: BLE001 — retried
+                # next cycle, but a frame build that always
+                # fails wedges retraining off silently
+                self._swallow_note(
+                    'forecast_f2_usable',
+                    'forecast F2 usable-rows frame build '
+                    '(retrain skipped this cycle)', exc)
                 return
             if usable < MIN_USABLE_ROWS_TRAIN:
                 return
@@ -7019,6 +7095,7 @@ class MT5Runner:
             cache[key] = snap
             return snap
         except Exception:
+            # benign: census is observation-only; absent snapshot, no decision input
             return None
 
     def _announce_assessment(self, record: dict | None) -> None:
@@ -7109,6 +7186,7 @@ class MT5Runner:
         try:
             return bool(pd.Timestamp(expiry) <= bar_ts)
         except Exception:
+            # benign: record labelling only; routing itself fails closed inline
             return False
 
     def _emit_trigger_binding(self, *, direction: int, verdict,
@@ -8092,7 +8170,14 @@ class MT5Runner:
         instead of silent."""
         try:
             anchor = self.deterministic.anchor_status()
-        except Exception:  # noqa: BLE001 - status read is best-effort
+        except Exception as exc:  # noqa: BLE001 — anchoring
+            # never blocks trading, but an unreadable anchor
+            # status is exactly the failure this method exists
+            # to name; returning silently defeats it
+            self._swallow_note(
+                'anchor_status',
+                'journal anchor status read '
+                '(anchoring failure unreported)', exc)
             return
         error = anchor.get("error") or anchor.get("publish_error")
         if error and error != self._anchor_error_journaled:
@@ -9478,6 +9563,7 @@ class MT5Runner:
         try:
             deal = getter(int(ticket))
         except Exception:
+            # benign: fallback price returned WITH its named reason (counted)
             return fallback, (
                 f"mt5 close: ticket {ticket} exit priced from "
                 f"the tick snapshot @ {fallback:.2f} — closing-"
@@ -9890,14 +9976,21 @@ class MT5Runner:
         short above) is a LOSS.  Booking the unsigned value would
         count every losing leg as a win.  0.0 when the spec is
         unreadable (fail-open: the volume bookkeeping still
-        happens; the money gap is noted by the caller path)."""
+        happens) — and the $0 booking is alerted here, because
+        the caller path does not note it: day/week money and
+        the RiskGuards partial record understate the leg."""
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
             pnl = spec.money_for_move(price - entry, volume)
             if direction * (price - entry) < 0:
                 pnl = -pnl
             return float(pnl)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — booked $0
+            self._swallow_note(
+                'signed_leg_pnl',
+                'partial-leg PnL money (leg booked $0 — '
+                'day/week and RiskGuards understate it)',
+                exc, alert=True)
             return 0.0
 
     def _book_partial_leg(self, ticket: int, pos, *, volume: float,
@@ -10459,7 +10552,12 @@ class MT5Runner:
             if ts.tzinfo is None:
                 ts = ts.tz_localize("UTC")
             day = ts.tz_convert("UTC").date()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — same failure
+            # the no-sender branch already notes: a tick clock
+            # that never parses means the recap never sends
+            self._swallow_note(
+                'rollover_date',
+                'rollover date advance (recap clock stale)', exc)
             return
         prev = self._last_tick_date
         self._last_tick_date = day
@@ -11853,6 +11951,7 @@ class MT5Runner:
                         ts = ts.tz_convert("UTC")
                     return ts
                 except Exception:
+                    # benign: unparseable clock: caller returns clock.invalid, gate off
                     return None
 
             tick = getattr(self, "_last_tick", None) or {}
@@ -12139,6 +12238,7 @@ class MT5Runner:
                 "session": session, "context": dict(context or {}),
             }
         except Exception as exc:
+            # benign: unavailable dict names the build error; gate stays off
             return {"status": "unavailable", "reason_code": "shared_evidence.build_error",
                     "error": f"{type(exc).__name__}: {exc}",
                     "playbook": str(playbook), "execution_gate": False}
@@ -12607,6 +12707,7 @@ class MT5Runner:
                 pass
             bad_lines = self.journal.last_read_bad_lines
         except Exception as exc:
+            # benign: untrustworthy verdict returned WITH the journal reason
             return False, f"journal corrupt: {exc}"
         if bad_lines:
             return False, (f"journal corrupt: {bad_lines} unreadable "
@@ -12616,6 +12717,7 @@ class MT5Runner:
         try:
             self.executor.positions()
         except Exception as exc:
+            # benign: untrustworthy verdict returned WITH the broker reason
             return False, f"MT5 positions unreadable: {exc}"
         return True, ""
 
@@ -14316,6 +14418,7 @@ class MT5Runner:
             anchor_top = float(anchor.get("top"))
             anchor_bottom = float(anchor.get("bottom"))
         except (TypeError, ValueError):
+            # benign: no hold, with the unreadable-anchor reason returned
             return False, "anchor unreadable"
         frame = frames.get(str(anchor.get("tf") or clock_tf))
         d = int(pos.direction)
@@ -14903,7 +15006,14 @@ class MT5Runner:
             return False
         try:
             nxt = self.news.next_event(self._tick_datetime())
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — False here
+            # means NO pre-print protection into an extreme
+            # title; a dead news calendar must not read as
+            # "no event coming"
+            self._swallow_note(
+                'preprint_news',
+                'pre-print news-calendar read '
+                '(position unsecured into the print)', exc)
             return False
         if nxt is None:
             return False
@@ -15520,7 +15630,14 @@ class MT5Runner:
         try:
             zone_top = float(anchor.get("top"))
             zone_bottom = float(anchor.get("bottom"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            # The hunt was confirmed; an unreadable anchor ends
+            # the re-entry idea — journaled like the not-hunted
+            # branch above, never a silent end
+            self._swallow_note(
+                'reentry_anchor_parse',
+                're-entry anchor parse '
+                '(confirmed hunt not re-entered)', exc)
             return
         anchor_kind = str((anchor or {}).get("kind") or "zone")
         zone_atr = None
@@ -15867,7 +15984,13 @@ class MT5Runner:
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
             acct = self.feed.account_state()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — the resting
+            # limit is simply not placed; that missed placement
+            # is named, not silent
+            self._swallow_note(
+                'resting_spec_account',
+                'resting-limit spec/account read '
+                '(limit not placed)', exc)
             return
         stop0 = TickManager.planned_stop(
             OrderRequest(symbol=self.cfg.symbol, direction=direction,
@@ -17733,7 +17856,14 @@ class MT5Runner:
             return None
         try:
             rng = RangeDef.from_dict(setup["range"])
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — a confirmed
+            # breakout that cannot package retries every tick
+            # and never fires while /status shows it ARMED;
+            # named, throttled
+            self._swallow_note(
+                'breakout_range_parse',
+                'breakout range packaging '
+                '(confirmed breakout not fired)', exc)
             return None
         direction = int(setup.get("direction", 0) or 0)
         if direction not in (1, -1):
@@ -18352,6 +18482,7 @@ class MT5Runner:
                 float(price), session=session_of(timestamp)[0],
                 zone=zone, frame=frame)
         except Exception:
+            # benign: verdict annotation absent; never a gate (docstring)
             return None
 
     # --------------------------------------- rework decision helpers
@@ -18484,7 +18615,13 @@ class MT5Runner:
             try:
                 d = min(abs(float(z.top) - float(top)),
                         abs(float(z.bottom) - float(bottom)))
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 — a zone
+                # with unreadable bounds is skipped in matching
+                # (score reads the armed band instead); named
+                self._swallow_note(
+                    'zone_dict_match',
+                    'zone bound read in verdict-zone matching '
+                    '(zone skipped)', exc)
                 continue
             if best_d is None or d < best_d:
                 best, best_d = z, d
@@ -18517,7 +18654,13 @@ class MT5Runner:
                 return None
             opp = opposing_zone_for(zones, price, direction)
             return dict(opp) if opp else None
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — None reads
+            # as "no magnet ahead" to scoring, journey geometry
+            # and the resting-limit target; a broken read is
+            # not the same fact, and is named, throttled
+            self._swallow_note(
+                'opposing_dict',
+                'opposing-zone read (no draw magnet read)', exc)
             return None
 
     def _adr_gauge_valid(self, atr: float) -> bool:
@@ -18765,7 +18908,13 @@ class MT5Runner:
         for z in (self._structural_zones or []):
             try:
                 out.append(z.to_dict())
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 — the
+                # zone silently leaves every decision-flow read
+                # (TP targets, journey, opposing); named
+                self._swallow_note(
+                    'zone_dicts',
+                    'zone dict read (zone dropped from '
+                    'decision-flow reads)', exc)
                 continue
         return out
 
@@ -18800,7 +18949,12 @@ class MT5Runner:
                 self.journal.log_note(
                     "mt5 tp ladder: " + "; ".join(ladder["log"]))
             return targets
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — [] also
+            # means "no zone ahead, playbook targets stand";
+            # a failed ladder computation is a different fact
+            self._swallow_note(
+                'zone_tp_targets',
+                'zone TP ladder (playbook targets stand)', exc)
             return []
 
     def _journey_context(self, *, direction: int, price: float,
@@ -18863,6 +19017,7 @@ class MT5Runner:
                 try:
                     zi = _TF_ORDER.index(str(z.get("tf")))
                 except ValueError:
+                    # benign: unknown TF zone cannot prove nesting; skipped by name
                     continue
                 if zi > mag_idx and float(z.get("bottom", 0.0)) \
                         - 0.5 * atr <= price \
@@ -18967,7 +19122,13 @@ class MT5Runner:
             try:
                 tiers.append((float(leg.get("r_multiple")),
                               float(leg.get("fraction"))))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                # A declared TP leg silently dropped never
+                # banks; named so the ladder gap is visible
+                self._swallow_note(
+                    'ladder_tier_parse',
+                    'declared ladder tier parse '
+                    '(TP leg dropped)', exc)
                 continue
         return tuple(tiers)
 
@@ -19128,7 +19289,14 @@ class MT5Runner:
             spec = self.executor.symbol_spec(self.cfg.symbol)
             acct = self.feed.account_state()
             equity = float(acct.get("equity", 0.0) or 0.0)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — the position
+            # FILLED and now has no pool ledger: layer headroom
+            # and pool exposure read absent, never silent (the
+            # layer-booking sibling already notes its shape)
+            self._swallow_note(
+                'pool_for_open',
+                f'pool creation for filled ticket {ticket} '
+                '(position has no pool ledger)', exc)
             return None
         if equity <= 0:
             return None
@@ -21035,6 +21203,7 @@ class MT5Runner:
         try:
             live = self.executor.positions()
         except Exception as exc:
+            # benign: unknown broker state returned WITH its reason
             return None, f"broker positions unreadable: {exc}"
         try:
             parent = None
@@ -21070,6 +21239,7 @@ class MT5Runner:
                 "broker_volume": broker_volume,
             }, None
         except Exception as exc:
+            # benign: malformed snapshot returned WITH its reason
             return None, f"broker snapshot malformed: {exc}"
 
     def _layer_policy_gate(self, *, ticket: int, pos, layers,
@@ -21269,9 +21439,11 @@ class MT5Runner:
         # Total risk cap: base risk money x max_mult, across all layers.
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
-        except Exception:
-            self.journal.log_note(f"mt5: layer skipped {pb.name}: "
-                                  f"no symbol spec")
+        except Exception as exc:  # noqa: BLE001 — surfaced,
+            # with the actual cause named (not a bare label)
+            self.journal.log_note(
+                f"mt5: layer skipped {pb.name}: symbol spec "
+                f"unreadable ({type(exc).__name__}: {exc})")
             return
         # The layer's own stop (buffered, like a base order).
         stop0 = TickManager.planned_stop(
@@ -21754,6 +21926,7 @@ class MT5Runner:
             else:
                 return False, f"unknown staged action {action!r} — not acted"
         except Exception as exc:
+            # benign: command failure returned to the owner WITH its reason
             return False, (f"{action} FAILED: {type(exc).__name__}: {exc}")
         if ok:
             # A mutating action changed the state the cached live
@@ -21794,6 +21967,7 @@ class MT5Runner:
         try:
             ok, reason = fn()
         except Exception as exc:
+            # benign: fail closed: market reads shut, WITH the check reason
             return False, f"market_open check failed: {exc}"
         if ok:
             try:
@@ -21960,6 +22134,7 @@ class MT5Runner:
             # refusing the candidate as unanswerable solvency.
             raise
         except Exception as exc:
+            # benign: fail closed: no order, WITH the solvency-check reason
             return False, (
                 f"decision-stage solvency check could not run "
                 f"({type(exc).__name__}: {exc}) — fail closed, "
@@ -22070,6 +22245,7 @@ class MT5Runner:
                 stop=float(planned_stop),
                 spread_price=spread_price)
         except Exception:  # noqa: BLE001 — best-effort gate, never raise
+            # benign: order path re-checks friction fail-closed (_entry_friction_veto)
             return None
         if not verdict.refused or verdict.ratio is None:
             return None
@@ -24375,7 +24551,12 @@ class MT5Runner:
             bid = float(tick.get("bid") or 0.0)
             ask = float(tick.get("ask") or 0.0)
             tick_time = pd.Timestamp(tick["time"])
-        except Exception:  # noqa: BLE001 - no tick, no desks
+        except Exception as exc:  # noqa: BLE001 — no tick, no
+            # desks this close; a tick that never parses kills
+            # every desk silently, so it is named, throttled
+            self._swallow_note(
+                'run_desks_tick',
+                'desk tick read (desks skipped this close)', exc)
             return
         if price <= 0:
             return
@@ -27524,6 +27705,7 @@ class MT5Runner:
                 try:
                     _b = int(_b)
                 except (TypeError, ValueError):
+                    # benign: render only: unmeasured bias words as flat, never invented
                     return "flat (no measured bias)"
                 return {1: "long (+1)", -1: "short (-1)",
                         0: "flat (no measured bias)"}.get(
@@ -29266,7 +29448,13 @@ class MT5Runner:
                 marker.unlink(missing_ok=True)
             else:
                 text = ""
-        except Exception:  # noqa: BLE001 - marker is best-effort
+        except Exception as exc:  # noqa: BLE001 — the marker
+            # is the previous death's only report; failing to
+            # read it and returning silently buries that death
+            self._swallow_note(
+                'death_marker_read',
+                'previous-death marker read '
+                '(previous death unreported)', exc, alert=True)
             return
         if text:
             # The named death supersedes the heartbeat: drop a
@@ -29293,6 +29481,7 @@ class MT5Runner:
         try:
             hb = self._read_process_heartbeat()
         except Exception:  # noqa: BLE001 - heartbeat is best-effort
+            # benign: _read_process_heartbeat never raises; dead guard, kept total
             return
         if not hb:
             return
@@ -29301,7 +29490,14 @@ class MT5Runner:
 
             last_beat = float(hb.get("last_beat_at") or 0.0)
             stale_s = _time.time() - last_beat
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            # A heartbeat exists but its beat is unreadable:
+            # the hard-kill evidence is there and unusable —
+            # named, not read as "no death"
+            self._swallow_note(
+                'heartbeat_beat_parse',
+                'process heartbeat beat parse '
+                '(hard-kill check skipped)', exc)
             return
         if stale_s <= _PROCESS_HEARTBEAT_STALE_S:
             return  # fresh heartbeat: a live engine owns it

@@ -1,0 +1,215 @@
+"""Except-return/continue census (2026-12-12): silent returns surface.
+
+Follow-up to the except-pass audit (tests/test_except_pass_audit.py).
+mt5_runner.py carried 149 handlers ending in return / continue /
+raise (0 break): 80 single-statement return/continue (75 + 5),
+56 multi-statement return/continue, 13 raise-endings (7 bare
+re-raises, 1 raise-from, 5 report-then-raise).
+
+Classification of the 80 single-statement sites:
+- 51 benign — parse guards reading absent as unknown, render/status
+  lines returning "unavailable (exc)", fail-closed verdicts returned
+  WITH their reason, evidence/annotation absence.  Left in place;
+  every one now carries its named reason in a comment.
+- 29 swallowed a real failure — a confirmed breakout that never
+  fires, a filled position with no pool ledger, a partial leg
+  booked $0, pre-print protection silently off, coverage-ledger
+  gaps, a previous death buried.  Now routed through the existing
+  ``_swallow_note`` (log + journal, throttled; alert where money or
+  the death report is at stake), control flow unchanged.  The two
+  module-level env-config parses surface via ``_log.warning`` (no
+  runner/journal exists there).  One already-surfacing multi site
+  (layer spec) now names its actual exception instead of a bare
+  label.  The other 55 multi-statement sites already surfaced
+  (journal note / log / returned reason) and are pinned as such.
+
+No deliberate behaviour change: every fixed site returns/continues
+exactly as before; it just says so now.
+"""
+import ast
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+
+from goldenswing.execution.mt5_runner import (
+    MT5Runner,
+    _session_multipliers_from_env,
+    _time_exit_bars_from_env,
+)
+
+RUNNER_SRC = (Path(__file__).resolve().parents[1]
+              / "goldenswing" / "execution" / "mt5_runner.py")
+
+
+class _Journal:
+    def __init__(self):
+        self.notes = []
+
+    def log_note(self, text):
+        self.notes.append(text)
+
+
+def _runner():
+    r = MT5Runner.__new__(MT5Runner)
+    r.journal = _Journal()
+    r.alerts = []
+    r._send_alert = r.alerts.append
+    r.cfg = SimpleNamespace(symbol="XAUUSD")
+    return r
+
+
+def _boom(*_a, **_k):
+    raise RuntimeError("dead")
+
+
+# --- money / order-path swallows now surface -------------------------
+
+def test_signed_leg_pnl_zero_booking_alerts():
+    r = _runner()
+    r.executor = SimpleNamespace(symbol_spec=_boom)
+    assert r._signed_leg_pnl(direction=1, price=2001.0,
+                             entry=2000.0, volume=0.1) == 0.0
+    assert any("booked $0" in n for n in r.journal.notes)
+    assert len(r.alerts) == 1  # booked money: owner hears it
+
+
+def test_pool_for_open_failure_surfaces():
+    r = _runner()
+    r._register_position_ctx = lambda *a, **k: {}
+    r._pools = {}
+    r.executor = SimpleNamespace(symbol_spec=_boom)
+    r.feed = SimpleNamespace(account_state=_boom)
+    assert r._pool_for_open(7, lots=0.1, entry=2000.0, stop=1990.0,
+                            direction=1, alert_id="a") is None
+    assert any("no pool ledger" in n for n in r.journal.notes)
+
+
+def test_preprint_news_failure_surfaces():
+    r = _runner()
+    r.cfg = SimpleNamespace(news_pause_enabled=True)
+    r.news = SimpleNamespace(next_event=_boom)
+    r._tick_datetime = lambda: None
+    assert r._preprint_for_position(7, object(), {}, 2000.0,
+                                    1.0, {}) is False
+    assert any("pre-print" in n for n in r.journal.notes)
+
+
+def test_breakout_packaging_failure_surfaces():
+    r = _runner()
+    r._stack = object()
+    assert r._breakout_fired({"range": {"junk": 1}}, {}, None) is None
+    assert any("breakout" in n for n in r.journal.notes)
+
+
+def test_ladder_tier_drop_surfaces():
+    r = _runner()
+    r._signal_ctx = {"a": {"ladder": {"legs": [
+        {"role": "tp1", "r_multiple": "junk", "fraction": 0.5},
+        {"role": "tp2", "r_multiple": 2.0, "fraction": 0.5}]}}}
+    assert r._ladder_tiers_for("a") == ((2.0, 0.5),)
+    assert any("TP leg dropped" in n for n in r.journal.notes)
+
+
+def test_resting_limit_spec_failure_surfaces():
+    # Exercised through the census pin + the shared helper; the
+    # full resting path needs a live zone/score stack.  The
+    # zone-targets sibling below covers the same shape end to end.
+    r = _runner()
+    sig = SimpleNamespace(entry_ref="junk", invalidation=1990.0,
+                          direction=1)
+    assert r._zone_tp_targets(sig, None) == []
+    assert any("TP ladder" in n for n in r.journal.notes)
+
+
+def test_opposing_dict_failure_surfaces():
+    r = _runner()
+    r._structural_zones = [SimpleNamespace(to_dict=_boom)]
+    r._last_tick = {"mid": 2000.0}
+    assert r._opposing_dict(1) is None
+    assert any("opposing-zone" in n for n in r.journal.notes)
+
+
+# --- ledger / death-report swallows ----------------------------------
+
+def test_record_missed_clock_failure_surfaces():
+    r = _runner()
+    r._missed = object()
+    r._evaluation_now = _boom
+    assert r._record_missed(object(), object(),
+                            reason_code="x") is None
+    assert any("miss unrecorded" in n for n in r.journal.notes)
+
+
+def test_death_marker_read_failure_alerts(tmp_path, monkeypatch):
+    r = _runner()
+    r.cfg = SimpleNamespace(journal_path=tmp_path / "journal.jsonl")
+    marker = r._death_marker_path()
+    marker.write_text("2026-12-12T00:00:00Z RuntimeError: died\n")
+
+    def _read_text(self, **_k):
+        raise OSError("locked")
+
+    monkeypatch.setattr(Path, "read_text", _read_text)
+    r._report_previous_death()
+    assert any("previous death unreported" in n
+               for n in r.journal.notes)
+    assert len(r.alerts) == 1
+
+
+def test_env_config_parse_failure_is_logged(monkeypatch, caplog):
+    monkeypatch.setenv("GS_SESSION_MULTIPLIERS", "{not json")
+    monkeypatch.setenv("GS_TIME_EXIT_BARS", "{not json")
+    with caplog.at_level(logging.WARNING):
+        assert _session_multipliers_from_env()
+        assert _time_exit_bars_from_env()
+    text = caplog.text
+    assert "GS_SESSION_MULTIPLIERS unparseable" in text
+    assert "GS_TIME_EXIT_BARS unparseable" in text
+
+
+# --- the census pin ----------------------------------------------------
+
+def test_except_return_census():
+    src = RUNNER_SRC.read_text()
+    lines = src.splitlines()
+    tree = ast.parse(src)
+    handlers = [n for n in ast.walk(tree)
+                if isinstance(n, ast.ExceptHandler)]
+    ending = [n for n in handlers if isinstance(
+        n.body[-1], (ast.Return, ast.Continue, ast.Break,
+                      ast.Raise))]
+    # 149 at census: 136 return/continue + 13 raise, 0 break.
+    assert len(ending) == 149
+    assert not [n for n in ending
+                if isinstance(n.body[-1], ast.Break)]
+    bare_raise = [n for n in ending if len(n.body) == 1
+                  and isinstance(n.body[0], ast.Raise)
+                  and n.body[0].exc is None]
+    assert len(bare_raise) == 7  # named propagations, all reasoned
+
+    single = [n for n in ending if len(n.body) == 1 and isinstance(
+        n.body[0], (ast.Return, ast.Continue))]
+    # Exactly the 51 benign sites remain single-statement; the 29
+    # fixed swallows all gained a surfacing statement.  Every
+    # benign site carries its named reason.
+    assert len(single) == 51
+    for node in single:
+        window = lines[node.lineno - 1:node.body[0].lineno + 1]
+        assert any("#" in line for line in window), (
+            f"except-return/continue at line {node.lineno} "
+            "carries no reason")
+
+    multi = [n for n in ending if len(n.body) > 1 and isinstance(
+        n.body[-1], (ast.Return, ast.Continue))]
+    assert len(multi) == 85
+    # Every multi-statement handler surfaces somehow: journal/log/
+    # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
+    tokens = ("log_note", "_log.", "_swallow_note", "append(",
+              "_emit", "_record_blocked", "_chain", "error",
+              "veto", "detail", "_note_tick_error", "_send",
+              "print(")
+    for node in multi:
+        body = ast.unparse(node)
+        assert any(t in body for t in tokens), (
+            f"multi-statement handler at line {node.lineno} "
+            "returns/continues without surfacing")
