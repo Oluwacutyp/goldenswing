@@ -25,6 +25,25 @@ canvas{width:100%;height:170px;display:block}
 #side table{width:100%;border-collapse:collapse}
 #side td{padding:1px 0}#side td:last-child{text-align:right}
 .small{font-size:11.5px}
+/* Ported: Magic UI Border Beam (MIT) — a beam of light travels the
+   live pill's border (offset-path rect, 6s loop); Stocks Dashboard
+   (Moumen Soliman / UI TripleD, MIT) status cards; Tremor BarList
+   (Apache-2.0) for probability rows; Magic UI Number Ticker (MIT)
+   count-up for the big numbers. */
+#status{position:relative}
+#status.beam::after{content:"";position:absolute;inset:-1px;border-radius:999px;pointer-events:none;
+  width:44px;height:14px;offset-path:rect(0 auto auto 0 round 999px);
+  background:linear-gradient(90deg,#f0b90b,#7c3aed,transparent);animation:beam 6s linear infinite}
+@keyframes beam{from{offset-distance:0%}to{offset-distance:100%}}
+.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:6px}
+.kpi{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
+.kpi .lbl{font-size:11px;color:var(--mut)}
+.kpi .val{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums}
+.barlist .row{display:grid;grid-template-columns:110px 1fr 44px;gap:8px;align-items:center;margin:5px 0;font-size:12px}
+.barlist .bar{height:8px;border-radius:99px;background:var(--line);overflow:hidden}
+.barlist .bar i{display:block;height:100%;border-radius:99px}
+.barlist .n{text-align:right;font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){#status.beam::after{animation:none;display:none}}
 </style>
 </head>
 <body>
@@ -78,6 +97,32 @@ function draw(cv,d){
   g.fillStyle=acc; g.font="11px system-ui"; g.fillText(f2(last),W+2,Y(last)-3);
 }
 
+/* Stocks Dashboard status cards + Magic UI Number Ticker, ported:
+   a KPI card's big number counts up only when the value actually
+   changes (first paint and unchanged values render final text, so
+   the 1s poll never re-animates a steady number). */
+const lastKpi={};
+function kpiHtml(key,label,val,dec,suf){
+  const v=(val==null||!isFinite(val))?null:Number(val);
+  const txt=v==null?"-":v.toFixed(dec)+(suf||"");
+  return '<div class="kpi"><div class="lbl">'+label+'</div><div class="val" data-kpi="'+key+'" data-v="'+(v==null?"":v)+'" data-dec="'+dec+'" data-suf="'+(suf||"")+'">'+txt+'</div></div>';
+}
+function runTickers(){
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.querySelectorAll("[data-kpi]").forEach(el=>{
+    const key=el.dataset.kpi, target=parseFloat(el.dataset.v);
+    if(!isFinite(target)) return;
+    const prev=lastKpi[key]; lastKpi[key]=target;
+    if(prev===undefined||Math.abs(prev-target)<1e-9) return;
+    const dec=parseInt(el.dataset.dec||"0",10), suf=el.dataset.suf||"";
+    const t0=performance.now();
+    const step=t=>{const k=Math.min(1,(t-t0)/600), e=1-Math.pow(1-k,3);
+      el.textContent=(prev+(target-prev)*e).toFixed(dec)+suf;
+      if(k<1) requestAnimationFrame(step);};
+    requestAnimationFrame(step);
+  });
+}
+
 function render(b){
   document.getElementById("sym").textContent=b.symbol||"";
   document.getElementById("clk").textContent=b.clk?new Date((b.clk-(b.server_offset||0))*1000).toISOString().slice(11,19)+" UTC":"";
@@ -92,12 +137,19 @@ function render(b){
   let h="";
   if(b.trader){
     const t=b.trader;
-    h+='<div class="panel"><h3>Desks <span class="mut">'+(t.enabled?'trading on demo':'trading OFF')+'</span></h3><table class="small">'+
-       '<tr><td>Equity / today</td><td>'+(t.have_account?f2(t.equity)+' / '+(t.day_pnl_pct>=0?'+':'')+f2(t.day_pnl_pct)+'%':'no account data')+(t.halted?' <b class="dn">HALTED</b>':'')+'</td></tr>'+
-       '<tr><td>Risk per trade</td><td>'+t.risk_pct+'%</td></tr>';
+    h+='<div class="panel"><h3>Desks <span class="mut">'+(t.enabled?'trading on demo':'trading OFF')+'</span></h3>';
+    if(t.have_account){
+      h+='<div class="kpis">'+
+        kpiHtml("equity","Equity",t.equity,2,"")+
+        kpiHtml("day","Today",t.day_pnl_pct,2,"%")+
+        kpiHtml("risk","Risk per trade",t.risk_pct,2,"%")+
+        '</div>';
+      if(t.halted) h+='<div class="dn small"><b>HALTED</b></div>';
+    } else h+='<div class="mut small">no account data</div>';
+    h+='<table class="small">';
     for(const d of t.desks){
       const p=d.position;
-      h+='<tr><td><b>'+d.desk+'</b> '+(p?('<span class="'+(p.dir>0?'up':'dn')+'">'+(p.dir>0?'LONG':'SHORT')+'</span> @'+f2(p.entry)+' P/L '+f2(p.profit):'<span class="mut">flat</span>')+'</td><td>'+d.n+' trades, '+(d.n?Math.round(100*d.wins/d.n)+'%':'-')+', '+(d.sum_r>=0?'+':'')+f2(d.sum_r)+'R</td></tr>';
+      h+='<tr><td><b>'+d.desk+'</b> '+(p?('<span class="'+(p.dir>0?'up':'dn')+'">'+(p.dir>0?'LONG':'SHORT')+'</span> @'+f2(p.entry)+' P/L '+f2(p.profit)):'<span class="mut">flat</span>')+'</td><td>'+d.n+' trades, '+(d.n?Math.round(100*d.wins/d.n)+'%':'-')+', '+(d.sum_r>=0?'+':'')+f2(d.sum_r)+'R</td></tr>';
       if(d.note) h+='<tr><td colspan="2" class="mut" style="font-size:11px">'+d.note+'</td></tr>';
     }
     h+='</table></div>';
@@ -108,10 +160,11 @@ function render(b){
       '<tr><td>High of window: typical / 1-in-10</td><td class="up">'+f2(px+f.up_q[2])+' / '+f2(px+f.up_q[4])+'</td></tr>'+
       '<tr><td>Low of window: typical / 1-in-10</td><td class="dn">'+f2(px-f.dn_q[2])+' / '+f2(px-f.dn_q[4])+'</td></tr>'+
       '<tr><td>Ends higher</td><td>'+pct(f.p_net_pos)+'</td></tr>'+
-      '<tr><td>Big move (&ge;'+f.big_atr+' ATR = '+Math.round(f.big_atr*f.atr)+' pts) either way</td><td><b>'+pct(f.p_big)+'</b> <span class="mut">(normal '+pct(f.p_big_base)+')</span></td></tr>';
-    for(const [lv,p] of f.touch_up.slice(0,3)) h+='<tr><td>&#9650; touch '+f2(lv)+'</td><td>'+pct(p)+'</td></tr>';
-    for(const [lv,p] of f.touch_dn.slice(0,3)) h+='<tr><td>&#9660; touch '+f2(lv)+'</td><td>'+pct(p)+'</td></tr>';
-    h+='</table></div>';
+      '<tr><td>Big move (&ge;'+f.big_atr+' ATR = '+Math.round(f.big_atr*f.atr)+' pts) either way</td><td><b>'+pct(f.p_big)+'</b> <span class="mut">(normal '+pct(f.p_big_base)+')</span></td></tr></table>'+
+      '<div class="barlist">';
+    for(const [lv,p] of f.touch_up.slice(0,3)) h+='<div class="row"><span>&#9650; touch '+f2(lv)+'</span><span class="bar"><i style="width:'+Math.round(100*p)+'%;background:var(--up)"></i></span><span class="n">'+pct(p)+'</span></div>';
+    for(const [lv,p] of f.touch_dn.slice(0,3)) h+='<div class="row"><span>&#9660; touch '+f2(lv)+'</span><span class="bar"><i style="width:'+Math.round(100*p)+'%;background:var(--dn)"></i></span><span class="n">'+pct(p)+'</span></div>';
+    h+='</div></div>';
   }
   if(!b.forecast.length) h+='<div class="panel mut small">Forecast needs about 600 H1 bars of history.</div>';
   h+='<div class="panel"><h3>Live scorecard <span class="mut">(display only)</span></h3><table class="small">'+
@@ -119,14 +172,16 @@ function render(b){
   for(const c of b.scorecard) h+='<tr><td>'+c.hz+'h, n='+c.n+'</td><td>'+(c.n?pct(c.cov_up[4])+' / '+pct(c.cov_dn[4]):'-')+'</td></tr>';
   h+='</table><div class="small mut">Ideal is 90%. Dashed lines on charts: red = liquidity above, green = below; shaded = open fair-value gaps.</div></div>';
   side.innerHTML=h;
+  runTickers();
 }
 
 async function tick(){
+  const st=document.getElementById("status");
   try{
     const r=await fetch("/api/board",{cache:"no-store"}); const b=await r.json();
-    if(b.tfs){render(b); document.getElementById("status").textContent="live";}
-    else document.getElementById("status").textContent="waiting for data";
-  }catch(e){document.getElementById("status").textContent="disconnected";}
+    if(b.tfs){render(b); st.textContent="live"; st.classList.add("beam");}
+    else {st.textContent="waiting for data"; st.classList.remove("beam");}
+  }catch(e){st.textContent="disconnected"; st.classList.remove("beam");}
 }
 setInterval(tick,1000); tick();
 </script>
