@@ -4,7 +4,7 @@ Same textbook QM series as test_qm_m5.py, read as DAILY bars: head
 100 (bar 10) -> neckline 89 (bar 17) -> failed rally to QM level 96
 (bar 23) -> close below the neckline (bar 27) -> retracement touch
 of 96 (bar 31) -> neckline target 89 (bar 34).  The D1 expiries
-(60 / 20 / 20) all clear this series (head->break 17, break->touch
+(60 / 20 / 16) all clear this series (head->break 17, break->touch
 4, touch->target 3), so the clean series fires identically — the D1
 params change the WINDOWS, not the structure.
 
@@ -135,14 +135,14 @@ def test_d1_params_are_calendar_equivalents_not_blind_scales():
     assert D1_PARAMS.min_leg_atr == M5_PARAMS.min_leg_atr == 0.5
     assert D1_PARAMS.min_fail_atr == M5_PARAMS.min_fail_atr == 0.25
     assert D1_PARAMS.stop_buffer_atr == M5_PARAMS.stop_buffer_atr == 0.25
-    assert D1_PARAMS.min_target_r == M5_PARAMS.min_target_r == 1.0
+    assert D1_PARAMS.min_target_r == M5_PARAMS.min_target_r == 1.50
     assert D1_PARAMS.swing_n == M5_PARAMS.swing_n == 3
     assert D1_PARAMS.atr_n == M5_PARAMS.atr_n == 14
     # Bar-count expiries are the D1 calendar equivalents (quarter /
-    # month / month), NOT the M5 counts.
+    # month / live plan validity), NOT the M5 counts.
     assert D1_PARAMS.max_pattern_bars == 60
     assert D1_PARAMS.max_retrace_bars == 20
-    assert D1_PARAMS.max_hold_bars == 20
+    assert D1_PARAMS.max_hold_bars == 16
     assert (D1_PARAMS.max_pattern_bars,
             D1_PARAMS.max_retrace_bars,
             D1_PARAMS.max_hold_bars) != (
@@ -163,8 +163,14 @@ def test_clean_bearish_qm_fires_on_daily():
     assert sig.entry_ref == pytest.approx(96.0)
     assert sig.targets == [pytest.approx(89.0)]
     assert sig.invalidation == pytest.approx(100.37, abs=0.15)
-    assert c.outcome.exit_reason == "target"
-    assert c.outcome.r_net == pytest.approx(1.60, rel=0.05)
+    # Ladder execution (NATIVE slice) on the 16-bar D1 validity
+    # window: TP1 banks 50% at the 89 neckline (bar 34), TP2 banks
+    # 25% at the next R rung (bar 44), the runner never reaches
+    # its rung — the remaining 25% exits at the timeout (bar 47).
+    assert c.outcome.exit_reason == "timeout"
+    assert c.outcome.exit_index == 47
+    assert c.outcome.hold_bars == 16
+    assert c.outcome.r_net == pytest.approx(2.17, abs=0.10)
     assert c.context["head"] == pytest.approx(100.0)
     assert c.context["break_index"] == 27
 
@@ -176,7 +182,11 @@ def test_clean_bullish_qm_fires_mirrored():
     assert cands[0].direction == 1
     assert cands[0].signal_index == 31
     assert cands[0].outcome.signal.entry_ref == pytest.approx(104.0)
-    assert cands[0].outcome.exit_reason == "target"
+    # Ladder mirror of the bearish fire: same legs, same blend.
+    assert cands[0].outcome.exit_reason == "timeout"
+    assert cands[0].outcome.exit_index == 47
+    assert cands[0].outcome.hold_bars == 16
+    assert cands[0].outcome.r_net == pytest.approx(2.17, abs=0.10)
 
 
 # ------------------------------------------------------------- D1 expiries

@@ -1238,6 +1238,7 @@ _PLAN_STEP_BY_REASON: dict[str, str] = {
     "tp_zone": "partial_schedule",
     "adr_bank": "partial_schedule",
     "thesis_exit": "thesis_exit",
+    "time_stop": "time_stop",
 }
 
 
@@ -13802,6 +13803,9 @@ class MT5Runner:
                         self._record_close(int(ticket), mid,
                                            "thesis_exit", stats)
                     continue
+                _elapsed_mgmt6 = int(now_mgmt) - int(ctx.get(
+                    "entry_mgmt_bar", ctx["entry_bar"]))
+                _validity_expired6 = False
                 try:
                     _keeper6 = getattr(
                         self, "_situation_keeper", None)
@@ -13812,14 +13816,14 @@ class MT5Runner:
                     _tf_state6 = ((_latest6 or {}).get("per_tf")
                                   or {}).get(clock_tf) \
                         if _latest6 else None
-                    _elapsed_mgmt6 = int(now_mgmt) - int(ctx.get(
-                        "entry_mgmt_bar", ctx["entry_bar"]))
                     _verdicts6 = _structural_verdicts(
                         profile, direction=d,
                         elapsed_mgmt_bars=_elapsed_mgmt6,
                         best_r=float(pos.best_r),
                         tf_state=_tf_state6,
                         targets_open=bool(pos.targets))
+                    _validity_expired6 = bool(
+                        _verdicts6["validity_expired"])
                     _record6 = {
                         "type": "management_verdict",
                         "ts": str(time.time()),
@@ -13851,6 +13855,33 @@ class MT5Runner:
                     _log.warning(
                         "mt5: management verdict failed for "
                         "ticket %s: %s", ticket, _v6_exc)
+                # (c) the plan's TIME stop: the validity window
+                # is the plan's declared max hold — when the
+                # elapsed management-clock bars reach it, the
+                # position exits on the time stop, whatever its
+                # progress.  No hold yields past validity (the
+                # hold gates progress/drift exits only, and it
+                # runs below this block).  This is the live
+                # counterpart of the playbooks' batch timeout:
+                # the old code journaled validity_expired and
+                # kept holding.  Fixed-bracket positions never
+                # reach this block (D7).
+                if _validity_expired6:
+                    res = self.executor.close_position(
+                        int(ticket))
+                    if res.ok:
+                        self._log_management(
+                            ticket, pos, "time_stop",
+                            f"mt5 time stop: ticket {ticket} "
+                            f"{_elapsed_mgmt6} {clock_tf} bars "
+                            f">= validity window "
+                            f"{int(profile.validity_window_bars)}"
+                            " — the plan's max hold is done; "
+                            "exit on the time stop, not the "
+                            "stop (Pass 6 plan validity expiry)")
+                        self._record_close(int(ticket), mid,
+                                           "time_stop", stats)
+                    continue
             # Earned profit-lock (hot_scalp): ACCEPTANCE earns
             # the lock — an M5 close beyond the position's first
             # target in its favour (acceptance-by-closes, the
@@ -22547,6 +22578,9 @@ class MT5Runner:
                                management_policy_id=str(
                                    _mgmt.get("management_policy_id")
                                    or ""),
+                               ladder_tiers=self._ladder_tiers_for(
+                                   request.alert_id,
+                                   fallback=_mgmt.get("ladder")),
                                **_narr_kwargs)
         # Consolidated desk: the fill ACTIVATES the trade —
         # the lifecycle's third step, and the alert that
@@ -25403,8 +25437,19 @@ class MT5Runner:
         stop = float(sig.invalidation)
         atr_d1 = float(sig.atr or atr14(d1_df))
         alert_id = f"MT5-qm_d1-{sig.index}"
+        # The verdict's HTF fields come from the desk's live setup
+        # — the same read qm_m5 uses — never from the candidate
+        # itself.  The old line stamped "bias_d1": direction, the
+        # candidate's own direction as the D1 bias, so the score
+        # agreed with itself by construction (a circular verdict:
+        # every touch got free alignment points).  No new numbers:
+        # the fields are the desk's real read, absent stays absent.
+        _setup = self._live_setup or {}
         verdict = {
-            "bias_d1": direction, "bias_h4": 0, "regime": "trend",
+            "bias_d1": int(_setup.get("bias_d1", 0) or 0),
+            "bias_h4": int(_setup.get("bias_h4", 0) or 0),
+            "h4_context": str(_setup.get("h4_context", "") or ""),
+            "regime": str(_setup.get("regime", "trend") or "trend"),
             "direction": direction, "zone": None,
             "major_zone": None, "trigger": "qm_d1",
             "entry_clock": "D1", "amd_phase": "unknown",
@@ -25442,13 +25487,13 @@ class MT5Runner:
         # qm_d1 candidate as "evidence too thin to judge",
         # whatever its merit — an evidence-starvation kill
         # switch nobody ordered.  The vector is built from the
-        # route's own weighed facts only: this route's verdict
-        # carries bias_d1 = the candidate's OWN direction (order
-        # -path machinery), so the observed HTF fields carry the
-        # desk's live-setup read instead — absent stays absent,
-        # never manufactured from the candidate itself.
+        # route's own weighed facts only: the verdict above
+        # carries the desk's live-setup read (fixed 2026-12-11 —
+        # it used to stamp the candidate's own direction as the
+        # D1 bias), so the observed HTF fields carry the same
+        # desk read instead — absent stays absent, never
+        # manufactured from the candidate itself.
         lc = dict(getattr(sig, "live_context", None) or {})
-        _setup = self._live_setup or {}
         _tags = list(lc.get("tags") or [])
         _ev_sup: list[str] = []
         _ev_con: list[str] = []

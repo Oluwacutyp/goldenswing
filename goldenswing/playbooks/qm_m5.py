@@ -29,12 +29,14 @@ system):
     dead), or a close beyond the head while working the trade.
   - Target: the broken neckline level (the practitioner target: "the
     structural level that price broke").  The setup only qualifies if
-    the neckline sits >= 1.0R from the QM level — a compressed pattern
-    that cannot pay is skipped, not re-targeted.
+    the neckline sits >= 1.50R from the QM level — a compressed pattern
+    that cannot pay is skipped, not re-targeted (the S1 R floor:
+    live already refuses a neckline under 1.50R net on the fill).
   - Expiry: break must come within 120 bars of the head (an M5 QM is
     an intraday structure; slower formations mix sessions), the
-    retracement within 48 bars of the break, the trade within 48 bars
-    of the touch (the fvg_limit MAX_HOLD precedent).
+    retracement within 48 bars of the break, the trade within 24 bars
+    of the touch (the live plan's validity window: management
+    profile "scalp", 2 x 12 progress bars).
   - Confluence TAGS (never gates, never vetoes): ``sweep_head`` when
     the head wicked above the prior swing high (the head leg itself
     was the sweep); ``displacement_break`` when the break bar's body
@@ -75,6 +77,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import FrameAtr
 from ..live.atr import atr_at as _atr_canonical
+from ..live.shared_mechanisms import declare_ladder
 from .base import Candidate, EngineContext, Playbook
 
 #: M5 trigger swing_n (SCALP config: M5 trigger, swing_n=3).
@@ -89,14 +92,24 @@ MIN_LEG_ATR = 0.5
 MIN_FAIL_ATR = 0.25
 #: Structural stop buffer beyond the head (repo standard).
 STOP_BUFFER_ATR = 0.25
-#: The neckline target must pay >= 1.0R or the setup is skipped.
-MIN_TARGET_R = 1.0
+#: The neckline target must pay >= 1.50R or the setup is skipped.
+#: The S1 R floor (shared_mechanisms.R_FLOOR, the hot-scalp
+#: standard — a conservative fallback, NOT a measured Paul/Nina
+#: number): the live order path already refuses a neckline under
+#: 1.50R net on the actual fill, so a batch floor of 1.0R counted
+#: trades live never takes.  The batch gate is a gross proxy —
+#: live enforces the floor net of half-spread on the fill.
+MIN_TARGET_R = 1.50
 #: Formation window: head -> break (M5: 120 bars ~= 10h, one session).
 MAX_PATTERN_BARS = 120
 #: Retracement window: break -> first touch of the QM level.
 MAX_RETRACE_BARS = 48
-#: Maximum hold after the touch (fvg_limit MAX_HOLD precedent).
-MAX_HOLD_BARS = 48
+#: Maximum hold after the touch: 24 M5 bars — the live plan's own
+#: validity window (management profile "scalp": 2 x 12 progress
+#: bars), so batch and live now enforce the same number.  The old
+#: 48 (the fvg_limit MAX_HOLD precedent) was a judgment call the
+#: live side never enforced at all.
+MAX_HOLD_BARS = 24
 #: Break-bar body >= 1.0x ATR counts as displacement (Phase-2 rule).
 DISPLACEMENT_BODY_ATR = 1.0
 #: Stop-distance band re-verified by check_live_signal (trendline
@@ -276,45 +289,78 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     (target pays < min_target_r — checked again here so the batch path
     can never drift from the live gate).
 
-    Entry is the QM level (resting limit, fills on touch).  Walk
-    forward from the touch bar: buffered stop first (harness
-    convention — stop wins same-bar ties), then close-beyond-head
-    invalidation at the close, then the neckline target.  Timeout
-    exits at the close, booked (not dropped).
+    Entry is the QM level (resting limit, fills on touch).  The
+    trade works the DECLARED ladder — the same
+    ``shared_mechanisms.declare_ladder`` the live order path
+    declares on the executed geometry, so batch and live bank the
+    same legs: TP1 is the neckline itself (50%), TP2 the next R
+    rung (25%), the runner the rung after that (25%, the broker
+    TP).  Walk forward from the touch bar: buffered stop first
+    (harness convention — stop wins same-bar ties), then
+    close-beyond-head invalidation at the close, then the TP legs
+    in order (a leg banks when the bar's extreme reaches its
+    level; a leg that banks never banks twice).  The remainder
+    exits at the stop, at the invalidation close, or at the
+    timeout close; when every leg has banked the exit reason is
+    "target".  Timeout exits at the close, booked (not dropped).
     """
     n = len(c)
     if touch.risk <= 0 or touch.target_r < touch.min_target_r:
         return None
     entry, stop, target = touch.qm_level, touch.stop, touch.neckline
     d = touch.direction
+    ladder = declare_ladder(entry=entry, stop=stop, direction=d,
+                            targets=[target])
+    legs = list(ladder.legs) if ladder is not None else []
+    if not legs:
+        # A ladder that cannot be declared falls back to the old
+        # single-target trade (unreachable with a valid risk and
+        # direction, but never silently empty).
+        legs = [{"role": "tp1", "price": target, "fraction": 1.0,
+                 "r_multiple": touch.target_r}]
+    banked, remaining = 0.0, 1.0
+    banked_roles: set[str] = set()
     r, exit_idx, reason = None, None, None
     last = min(touch.touch_index + touch.max_hold_bars, n - 1)
     for k in range(touch.touch_index + 1, last + 1):
         if d == 1:
             if l[k] <= stop:
-                r, exit_idx, reason = (stop - entry) / touch.risk, k, "stop"
+                r = banked + remaining * (stop - entry) / touch.risk
+                exit_idx, reason = k, "stop"
                 break
             if c[k] < touch.head:
-                r, exit_idx, reason = (c[k] - entry) / touch.risk, k, \
-                    "invalidation"
+                r = banked + remaining * (c[k] - entry) / touch.risk
+                exit_idx, reason = k, "invalidation"
                 break
-            if h[k] >= target:
-                r, exit_idx, reason = touch.target_r, k, "target"
-                break
+            extreme = h[k]
         else:
             if h[k] >= stop:
-                r, exit_idx, reason = (entry - stop) / touch.risk, k, "stop"
+                r = banked + remaining * (entry - stop) / touch.risk
+                exit_idx, reason = k, "stop"
                 break
             if c[k] > touch.head:
-                r, exit_idx, reason = (entry - c[k]) / touch.risk, k, \
-                    "invalidation"
+                r = banked + remaining * (entry - c[k]) / touch.risk
+                exit_idx, reason = k, "invalidation"
                 break
-            if l[k] <= target:
-                r, exit_idx, reason = touch.target_r, k, "target"
-                break
+            extreme = l[k]
+        for leg in legs:
+            role = leg["role"]
+            if role in banked_roles:
+                continue
+            reached = (extreme >= leg["price"] if d == 1
+                       else extreme <= leg["price"])
+            if not reached:
+                continue
+            banked += leg["fraction"] * leg["r_multiple"]
+            remaining -= leg["fraction"]
+            banked_roles.add(role)
+        if remaining <= 0:
+            r, exit_idx, reason = banked, k, "target"
+            break
     if r is None:
-        r, exit_idx, reason = (d * (c[last] - entry) / touch.risk), last, \
-            "timeout"
+        close_r = d * (c[last] - entry) / touch.risk
+        r = banked + remaining * close_r
+        exit_idx, reason = last, "timeout"
     return entry, stop, target, r, exit_idx, reason
 
 
@@ -567,6 +613,9 @@ class QMPlaybookBase(Playbook):
                     hold_bars=exit_idx - touch.touch_index,
                 )
                 side = "long" if touch.direction == 1 else "short"
+                ladder = declare_ladder(
+                    entry=entry, stop=stop, direction=touch.direction,
+                    targets=[target])
                 thesis = (
                     f"{self.name} {side} (touch bar {touch.touch_index}): "
                     f"head {touch.head:.1f} (bar {touch.p0_index}) -> "
@@ -577,6 +626,9 @@ class QMPlaybookBase(Playbook):
                     f"-> limit at QM level {entry:.1f}, stop {stop:.1f}, "
                     f"target neckline {target:.1f} "
                     f"({touch.target_r:.2f}R)"
+                    f", ladder TP1 {ladder.tp1:.1f} (50%) / TP2 "
+                    f"{ladder.tp2:.1f} (25%) / runner "
+                    f"{ladder.runner:.1f} (25%)"
                     + (f", tags: {','.join(touch.tags)}"
                        if touch.tags else "")
                 )

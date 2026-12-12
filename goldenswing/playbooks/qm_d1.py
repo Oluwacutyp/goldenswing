@@ -21,8 +21,9 @@ blind rescalings of the M5 bar counts):
 
 - The ATR-relative thresholds are scale-free, so they are UNCHANGED
   from M5: both legs >= 0.5 ATR, failed rally short of the head by
-  >= 0.25 ATR, stop = head +/- 0.25 ATR, neckline target >= 1.0R,
-  stop band 0.25–3.5 ATR, displacement break body >= 1.0x ATR,
+  >= 0.25 ATR, stop = head +/- 0.25 ATR, neckline target >= 1.50R
+  (the S1 R floor — live already refuses a neckline under 1.50R
+  net on the fill), stop band 0.25–3.5 ATR, displacement break body >= 1.0x ATR,
   14-bar ATR, fractal swing_n = 3 (a D1 pivot confirms after 3
   daily bars — the same fractal definition as M5, with a 3-day
   confirmation lag instead of 15 minutes).
@@ -38,10 +39,12 @@ blind rescalings of the M5 bar counts):
     retracement must arrive promptly after the break.  D1
     equivalent: within ONE MONTH ~= 20 trading days.
     ``MAX_RETRACE_BARS = 20``.
-  - M5 ``MAX_HOLD_BARS = 48`` ~= 4h (the fvg_limit precedent):
-    the trade must resolve promptly after the touch.  D1
-    equivalent: within ONE MONTH ~= 20 trading days.
-    ``MAX_HOLD_BARS = 20``.
+  - M5 ``MAX_HOLD_BARS = 24`` (the live plan's validity window:
+    management profile "scalp", 2 x 12 progress bars): the trade
+    must resolve promptly after the touch.  D1 equivalent is the
+    live plan's own window — management profile "trend", 2 x 8
+    bars — ``MAX_HOLD_BARS = 16``.  The old 20 ("one month") was
+    a judgment call the live side never enforced.
 
   These three counts are judgment calls from market structure, not
   measured optima — the validation script reports the measured
@@ -70,7 +73,7 @@ from .qm_m5 import M5_PARAMS, QMParams, QMPlaybookBase
 
 #: D1 parameter row: ATR-relative thresholds identical to M5
 #: (scale-free); bar-count expiries are the D1 calendar-structural
-#: equivalents derived in the module docstring (60 / 20 / 20).
+#: equivalents derived in the module docstring (60 / 20 / 16).
 D1_PARAMS = QMParams(
     swing_n=M5_PARAMS.swing_n,
     atr_n=M5_PARAMS.atr_n,
@@ -80,7 +83,7 @@ D1_PARAMS = QMParams(
     min_target_r=M5_PARAMS.min_target_r,
     max_pattern_bars=60,   # one quarter: formation must complete
     max_retrace_bars=20,   # one month: retracement must arrive
-    max_hold_bars=20,      # one month: trade must resolve
+    max_hold_bars=16,      # live plan validity: trend 2 x 8 bars
     displacement_body_atr=M5_PARAMS.displacement_body_atr,
     min_stop_atr=M5_PARAMS.min_stop_atr,
     max_stop_atr=M5_PARAMS.max_stop_atr,
