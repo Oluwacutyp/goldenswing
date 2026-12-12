@@ -893,6 +893,83 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "Registered 2026-12-12. +0.379R PF 1.84 n=18 "
                  "both halves positive; thin sample caveat.",
     },
+    "pennant_m5": {
+        "route": "pennant_m5_native",
+        "detector": "M5 pennant continuation breakout, ungated",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.133R PF 1.25 n=152 both halves +; earns M5 only.",
+    },
+    "triple_top_m5": {
+        "route": "triple_top_m5_native",
+        "detector": "M5 triple top neckline break, short only",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.202R PF 1.42 n=39 both halves +; triple bottom catastrophic, not produced.",
+    },
+    "bump_run_dn_m5": {
+        "route": "bump_run_dn_m5_native",
+        "detector": "M5 bump-and-run breakdown, M15 SMA down-bias, short only",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.106R PF 1.20 n=79 both halves +.",
+    },
+    "triangle_break_dn_m5": {
+        "route": "triangle_break_dn_m5_native",
+        "detector": "M5 triangle breakdown, M15 SMA down-bias, short only",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.084R PF 1.15 n=296 both halves +.",
+    },
+    "double_top_m15": {
+        "route": "double_top_m15_native",
+        "detector": "M15 double top neckline break, H1 SMA down-bias, short only",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.380R PF 1.92 n=45 both halves +; double bottom dead every TF.",
+    },
+    "abcd_strict_m15": {
+        "route": "abcd_strict_m15_native",
+        "detector": "M15 ABCD strict tolerance, D-zone confirmation, H1 SMA bias",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.246R PF 1.50 n=60 both halves +.",
+    },
+    "triangle_break_dn_m15": {
+        "route": "triangle_break_dn_m15_native",
+        "detector": "M15 triangle breakdown, ungated, short only",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.109R PF 1.20 n=203 halves +0.109/+0.109.",
+    },
+    "bump_run_dn_m15": {
+        "route": "bump_run_dn_m15_native",
+        "detector": "M15 bump-and-run breakdown, ungated, short only",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.130R PF 1.25 n=86 both halves +.",
+    },
+    "diamond_dn_m15": {
+        "route": "diamond_dn_m15_native",
+        "detector": "M15 diamond breakdown, H1 SMA down-bias, short only",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.081R PF 1.14 n=89 both halves +.",
+    },
+    "triangle_break_dn_h1": {
+        "route": "triangle_break_dn_h1_native",
+        "detector": "H1 triangle breakdown, ungated, short only",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.146R PF 1.27 n=53 both halves +.",
+    },
+    "rectangle_dn_h4": {
+        "route": "rectangle_dn_h4_native",
+        "detector": "H4 rectangle breakdown, ungated, short only",
+        "authority": "desk-native H4 route",
+        "notes": "Registered 2026-12-12 (patterns-mtf lane). "
+                 "+0.392R PF 1.97 n=15 both halves +; thin sample caveat.",
+    },
 }
 
 

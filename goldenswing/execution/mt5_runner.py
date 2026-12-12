@@ -191,7 +191,13 @@ from ..live.regime import classify_regime
 from ..live.volume import volume_features
 from ..reader.session_timeframes import (
     compose as _compose_session, session_of)
-from ..playbooks import (AbcdLooseBiasPlaybook,
+from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
+                         BumpRunDnM15Playbook, BumpRunDnM5Playbook,
+                         DiamondDnM15Playbook, DoubleTopM15Playbook,
+                         PennantM5Playbook, RectangleDnH4Playbook,
+                         TriangleBreakDnH1Playbook,
+                         TriangleBreakDnM15Playbook,
+                         TriangleBreakDnM5Playbook, TripleTopM5Playbook,
                          BreakerSeqPlaybook, DiamondDnPlaybook,
                          DoubleTopPlaybook,
                          FVGEdgeM15Playbook, FVGLimitPlaybook,
@@ -11722,6 +11728,7 @@ class MT5Runner:
                 # scanner is gone.
                 self._run_qm_m5(self._stack.frames.get("M5"),
                                 stats)
+                self._run_earners("M5", stats)
             if tf == "D1":
                 self._run_qm_d1(
                     self._stack.frames.get("D1"), stats)
@@ -11746,6 +11753,8 @@ class MT5Runner:
             if tf == "H1":
                 h1_accepted += accepted
                 self._run_earners("H1", stats)
+            if tf == "H4":
+                self._run_earners("H4", stats)
         # Phase 2b — the derived owned frames (audit P4): H2 from
         # the freshly closed H1 bars, M3 from the freshly closed
         # M1 bars.  Same refresh, same as_of: a lower close
@@ -28475,6 +28484,20 @@ class MT5Runner:
         "rectangle_dn_bias": (RectangleDnBiasPlaybook, "H1"),
         "diamond_dn": (DiamondDnPlaybook, "H1"),
         "abcd_loose_bias": (AbcdLooseBiasPlaybook, "H1"),
+        # Multi-TF pattern earners (patterns-mtf lane): pattern
+        # x TF shapes on their own clocks, bias one TF up.
+        "pennant_m5": (PennantM5Playbook, "M5"),
+        "triple_top_m5": (TripleTopM5Playbook, "M5"),
+        "bump_run_dn_m5": (BumpRunDnM5Playbook, "M5"),
+        "triangle_break_dn_m5": (TriangleBreakDnM5Playbook, "M5"),
+        "double_top_m15": (DoubleTopM15Playbook, "M15"),
+        "abcd_strict_m15": (AbcdStrictM15Playbook, "M15"),
+        "triangle_break_dn_m15": (TriangleBreakDnM15Playbook,
+                                  "M15"),
+        "bump_run_dn_m15": (BumpRunDnM15Playbook, "M15"),
+        "diamond_dn_m15": (DiamondDnM15Playbook, "M15"),
+        "triangle_break_dn_h1": (TriangleBreakDnH1Playbook, "H1"),
+        "rectangle_dn_h4": (RectangleDnH4Playbook, "H4"),
     }
 
     def _run_earner(self, name, stats: dict | None = None, *,
@@ -28490,7 +28513,8 @@ class MT5Runner:
             pb.set_frames(self._stack.frames.get("M5"),
                           self._stack.frames.get("H1"),
                           self._stack.frames.get("H4"),
-                          self._stack.frames.get("D1"))
+                          self._stack.frames.get("D1"),
+                          m15_df=self._stack.frames.get("M15"))
         except TypeError:
             # owner_shape's set_frames takes (m5, h1, h4).
             pb.set_frames(self._stack.frames.get("M5"),

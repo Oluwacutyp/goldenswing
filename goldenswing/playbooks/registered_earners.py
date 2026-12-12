@@ -25,6 +25,13 @@ of its lane — definitions are imported, never redefined:
   chart-pattern sheet earners (patterns lane: +0.610R PF 2.88
   n=30 / +0.228R PF 1.48 n=51 / +0.379R PF 1.84 n=18, all both
   halves positive; upside mirrors measured dead, never produced).
+- Multi-TF pattern earners (patterns-mtf lane 2026-12-12, owner
+  correction "the H1 bullshit"): patterns are TF-specific organs.
+  M5 pennant/triple_top/bump_run_dn/triangle_break_dn, M15
+  double_top/abcd_strict/triangle_break_dn/bump_run_dn/diamond_dn,
+  H1 triangle_break_dn, H4 rectangle_dn (thin n=15) — each
+  ``<pattern>_<tf>`` on its own clock, bias one TF up, exact
+  measured pipeline (chart_patterns_mtf.earner_triggers_mtf).
 
 ``owner_shape`` (+0.091R) lives in owner_shape.py.  The MACD
 momentum engine stays UNREGISTERED: measured -0.046R — registering
@@ -48,6 +55,8 @@ refusal stays with the desk.
 """
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pandas as pd
 
 from ..backtest.harness import Outcome
@@ -56,6 +65,7 @@ from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
 from .chart_patterns import earner_triggers as pattern_triggers
+from .chart_patterns_mtf import earner_triggers_mtf
 from .market_maker import build_context, gen_pools, gen_triggers
 from .owner_method import Trigger, simulate
 from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
@@ -74,7 +84,11 @@ def _norm(df):
     if df is None or len(df) == 0:
         return None
     if "time" in df.columns:
-        return df
+        if pd.api.types.is_datetime64_any_dtype(df["time"]):
+            return df
+        out = df.copy()
+        out["time"] = pd.to_datetime(df["time"], utc=True)
+        return out
     out = df.copy()
     out["time"] = pd.DatetimeIndex(df.index)
     return out
@@ -98,12 +112,13 @@ class _EarnerBase(Playbook):
 
     def __init__(self, *, spread: float = 0.24) -> None:
         self.spread = float(spread)
-        self._m5 = self._h1 = self._h4 = self._d1 = None
+        self._m5 = self._m15 = self._h1 = self._h4 = self._d1 = None
 
     def set_frames(self, m5_df=None, h1_df=None, h4_df=None,
-                   d1_df=None) -> None:
+                   d1_df=None, m15_df=None) -> None:
         self._m5, self._h1 = _norm(m5_df), _norm(h1_df)
         self._h4, self._d1 = _norm(h4_df), _norm(d1_df)
+        self._m15 = _norm(m15_df)
 
     @property
     def frames_threaded(self) -> bool:
@@ -553,3 +568,123 @@ class AbcdLooseBiasPlaybook(_ChartPatternBase):
         "H1 entries, any session. Fires only on D-zone "
         "confirmation inside H4 bias; without threaded frames "
         "it produces nothing.")
+
+
+class _MtfPatternBase(_EarnerBase):
+    """Multi-TF chart-pattern earner: exact measured pipeline
+    (chart_patterns_mtf.earner_triggers_mtf, 1.5R, 48-bar
+    timeout of the pattern TF, bias one TF up)."""
+    timeout = 48
+    earner_key = ""
+    variant = ""
+    short_only = False
+    _bias_attr: ClassVar[dict] = {"M5": "_m15", "M15": "_h1",
+                  "H1": "_h4", "H4": "_d1"}
+
+    @property
+    def frames_threaded(self) -> bool:
+        bias = getattr(self, self._bias_attr[self._scan_tf], None)
+        return bias is not None and len(bias) > 0
+
+    def _triggers(self, scan):
+        bias = getattr(self, self._bias_attr[self._scan_tf])
+        return earner_triggers_mtf(self.earner_key, self._scan_tf,
+                                   scan, bias)
+
+    def _check_evidence(self, ev, d):
+        if ev.get("variant") != self.variant:
+            return False, (f"variant {ev.get('variant')!r} != "
+                           f"{self.variant!r} — the measured shape")
+        if ev.get("tf") != self._scan_tf:
+            return False, (f"tf {ev.get('tf')!r} != "
+                           f"{self._scan_tf!r} — pattern x TF shape")
+        if self.short_only and d != -1:
+            return False, (f"{self.name} is short-only by "
+                           f"construction; upside mirror measured "
+                           f"dead, never produced")
+        return True, ""
+
+
+def _mtf_class(name, key, tf, variant, measured, description,
+               short_only=False):
+    return type(
+        "".join(w.capitalize() for w in name.split("_"))
+        + "Playbook",
+        (_MtfPatternBase,),
+        {"name": name, "earner_key": key, "_scan_tf": tf,
+         "variant": variant, "short_only": short_only,
+         "measured": measured, "description": description,
+         "context_description": (
+             f"{tf} entries, any session"
+             + (", short only by construction" if short_only
+                else "")
+             + ". Bias one TF up; without threaded frames it "
+               "produces nothing.")})
+
+
+PennantM5Playbook = _mtf_class(
+    "pennant_m5", "pennant", "M5", "pennant",
+    "+0.133R PF 1.25 n=152 both halves + (patterns-mtf lane)",
+    "M5 pennant continuation: converging post-pole range, "
+    "breakout close in pole direction; earns M5 only, bias "
+    "variant measured worse, ungated")
+TripleTopM5Playbook = _mtf_class(
+    "triple_top_m5", "triple_top", "M5", "triple_top",
+    "+0.202R PF 1.42 n=39 both halves + (patterns-mtf lane)",
+    "M5 triple top: three swing highs, neckline break close, "
+    "stop beyond the highs; triple bottom measured catastrophic, "
+    "never produced", short_only=True)
+BumpRunDnM5Playbook = _mtf_class(
+    "bump_run_dn_m5", "bump_run_dn", "M5", "bump_run_dn_bias",
+    "+0.106R PF 1.20 n=79 both halves + (patterns-mtf lane)",
+    "M5 bump-and-run breakdown short inside M15 SMA down-bias; "
+    "bump_run_up measured dead, never produced",
+    short_only=True)
+TriangleBreakDnM5Playbook = _mtf_class(
+    "triangle_break_dn_m5", "triangle_break_dn", "M5",
+    "triangle_break_dn_bias",
+    "+0.084R PF 1.15 n=296 both halves + (patterns-mtf lane)",
+    "M5 triangle breakdown short inside M15 SMA down-bias; "
+    "upside break measured dead on M5, never produced",
+    short_only=True)
+DoubleTopM15Playbook = _mtf_class(
+    "double_top_m15", "double_top", "M15", "double_top_bias",
+    "+0.380R PF 1.92 n=45 both halves + (patterns-mtf lane)",
+    "M15 double top neckline break short inside H1 SMA "
+    "down-bias; double bottom dead on every TF, never produced",
+    short_only=True)
+AbcdStrictM15Playbook = _mtf_class(
+    "abcd_strict_m15", "abcd_strict", "M15", "abcd_strict_bias",
+    "+0.246R PF 1.50 n=60 both halves + (patterns-mtf lane)",
+    "M15 ABCD harmonic strict tolerance, D-zone confirmation "
+    "inside H1 SMA bias; ABCD earns M15/H1 with bias only")
+TriangleBreakDnM15Playbook = _mtf_class(
+    "triangle_break_dn_m15", "triangle_break_dn", "M15",
+    "triangle_break_dn",
+    "+0.109R PF 1.20 n=203 halves +0.109/+0.109 "
+    "(patterns-mtf lane)",
+    "M15 triangle breakdown short, ungated; upside break "
+    "measured dead, never produced", short_only=True)
+BumpRunDnM15Playbook = _mtf_class(
+    "bump_run_dn_m15", "bump_run_dn", "M15", "bump_run_dn",
+    "+0.130R PF 1.25 n=86 both halves + (patterns-mtf lane)",
+    "M15 bump-and-run breakdown short, ungated; bump_run_up "
+    "measured dead, never produced", short_only=True)
+DiamondDnM15Playbook = _mtf_class(
+    "diamond_dn_m15", "diamond_dn", "M15", "diamond_dn_bias",
+    "+0.081R PF 1.14 n=89 both halves + (patterns-mtf lane)",
+    "M15 diamond breakdown short inside H1 SMA down-bias; "
+    "diamond-up dead, never produced", short_only=True)
+TriangleBreakDnH1Playbook = _mtf_class(
+    "triangle_break_dn_h1", "triangle_break_dn", "H1",
+    "triangle_break_dn",
+    "+0.146R PF 1.27 n=53 both halves + (patterns-mtf lane)",
+    "H1 triangle breakdown short, ungated; upside break "
+    "measured dead, never produced", short_only=True)
+RectangleDnH4Playbook = _mtf_class(
+    "rectangle_dn_h4", "rectangle_dn", "H4", "rectangle_dn",
+    "+0.392R PF 1.97 n=15 both halves + (patterns-mtf lane; "
+    "thin sample caveat)",
+    "H4 rectangle breakdown short, ungated (H4 bias halves not "
+    "comparable, verdict rests on ungated); rectangle-up "
+    "measured weak, never produced", short_only=True)

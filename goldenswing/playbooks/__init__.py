@@ -25,13 +25,24 @@ from .narrative import NarrativePlaybook
 from .order_block import OrderBlockPlaybook
 from .owner_shape import OwnerShapePlaybook
 from .registered_earners import (AbcdLooseBiasPlaybook,
+                                 AbcdStrictM15Playbook,
                                  BreakerSeqPlaybook,
+                                 BumpRunDnM15Playbook,
+                                 BumpRunDnM5Playbook,
+                                 DiamondDnM15Playbook,
                                  DiamondDnPlaybook,
+                                 DoubleTopM15Playbook,
                                  DoubleTopPlaybook,
                                  KijunBouncePlaybook,
                                  MMDisplacementPlaybook,
+                                 PennantM5Playbook,
                                  RectangleDnBiasPlaybook,
+                                 RectangleDnH4Playbook,
                                  SweepReclaimAPlaybook,
+                                 TriangleBreakDnH1Playbook,
+                                 TriangleBreakDnM15Playbook,
+                                 TriangleBreakDnM5Playbook,
+                                 TripleTopM5Playbook,
                                  TwoTouchSeqPlaybook)
 from .levels_h4 import LevelsH4SupBuyPlaybook
 from .qm_d1 import QMD1Playbook
@@ -138,5 +149,16 @@ __all__ = [
     "RectangleDnBiasPlaybook",
     "DiamondDnPlaybook",
     "AbcdLooseBiasPlaybook",
+    "PennantM5Playbook",
+    "TripleTopM5Playbook",
+    "BumpRunDnM5Playbook",
+    "TriangleBreakDnM5Playbook",
+    "DoubleTopM15Playbook",
+    "AbcdStrictM15Playbook",
+    "TriangleBreakDnM15Playbook",
+    "BumpRunDnM15Playbook",
+    "DiamondDnM15Playbook",
+    "TriangleBreakDnH1Playbook",
+    "RectangleDnH4Playbook",
     "NarrativePlaybook",
 ]

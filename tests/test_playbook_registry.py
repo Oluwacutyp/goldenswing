@@ -1,6 +1,6 @@
 """Pin the registry and standing rules.
 
-- Executing (46): ALL registered playbooks — there is NO shadow
+- Executing (57): ALL registered playbooks — there is NO shadow
   tier (owner order 2026-12-10: no shadow means no shadow, under
   any name — not a grading tier, not a holding pen, not "flagged
   off").  A playbook is live and trading, or it is being fixed
@@ -24,7 +24,7 @@
   missing from the hand-maintained list (14), which made them
   unkillable via Telegram and silently dropped their persisted
   kill entries — the registry derivation is the fix, and this
-  test pins the full 46.
+  test pins the full 57.
 - No shadow tier exists.  A playbook leaves execution only via
   the per-playbook kill switch (``disabled_playbooks``), an
   operator control — never silently, never by a rule.
@@ -61,7 +61,7 @@ from goldenswing.reader import session_timeframes
 
 
 def test_full_roster_executes_and_is_live():
-    """All 46 registered playbooks execute and are live — no
+    """All 57 registered playbooks execute and are live — no
     shadow tier (owner order 2026-12-10)."""
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
@@ -104,7 +104,13 @@ def test_full_roster_executes_and_is_live():
         "mm_displacement", "kijun_bounce", "double_top",
         "sweep_reclaim_a",
         # Chart-pattern sheet earners 2026-12-12.
-        "rectangle_dn_bias", "diamond_dn", "abcd_loose_bias")
+        "rectangle_dn_bias", "diamond_dn", "abcd_loose_bias",
+        # Multi-TF pattern earners 2026-12-12 (pattern x TF).
+        "pennant_m5", "triple_top_m5", "bump_run_dn_m5",
+        "triangle_break_dn_m5", "double_top_m15",
+        "abcd_strict_m15", "triangle_break_dn_m15",
+        "bump_run_dn_m15", "diamond_dn_m15",
+        "triangle_break_dn_h1", "rectangle_dn_h4")
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
                 KillzoneOpenPlaybook,

@@ -14,14 +14,25 @@ from goldenswing.execution.playbook_registry import (
 )
 from goldenswing.playbooks import (
     AbcdLooseBiasPlaybook,
+    AbcdStrictM15Playbook,
     BreakerSeqPlaybook,
+    BumpRunDnM5Playbook,
+    BumpRunDnM15Playbook,
+    DiamondDnM15Playbook,
     DiamondDnPlaybook,
+    DoubleTopM15Playbook,
     DoubleTopPlaybook,
     KijunBouncePlaybook,
     MMDisplacementPlaybook,
     OwnerShapePlaybook,
+    PennantM5Playbook,
     RectangleDnBiasPlaybook,
+    RectangleDnH4Playbook,
     SweepReclaimAPlaybook,
+    TriangleBreakDnH1Playbook,
+    TriangleBreakDnM5Playbook,
+    TriangleBreakDnM15Playbook,
+    TripleTopM5Playbook,
     TwoTouchSeqPlaybook,
 )
 from goldenswing.playbooks.base import EngineContext
@@ -30,16 +41,29 @@ from goldenswing.playbooks.killzone_open import OPEN_SESSIONS
 EARNERS = ("owner_shape", "breaker_seq", "two_touch_seq",
            "mm_displacement", "kijun_bounce", "double_top",
            "sweep_reclaim_a", "rectangle_dn_bias", "diamond_dn",
-           "abcd_loose_bias")
-CLASSES = (OwnerShapePlaybook, BreakerSeqPlaybook,
+           "abcd_loose_bias",
+           # Multi-TF pattern earners (patterns-mtf lane): H1
+           # rectangle/diamond/abcd above not duplicated.
+           "pennant_m5", "triple_top_m5", "bump_run_dn_m5",
+           "triangle_break_dn_m5", "double_top_m15",
+           "abcd_strict_m15", "triangle_break_dn_m15",
+           "bump_run_dn_m15", "diamond_dn_m15",
+           "triangle_break_dn_h1", "rectangle_dn_h4")
+CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
+           BumpRunDnM5Playbook, TriangleBreakDnM5Playbook,
+           DoubleTopM15Playbook, AbcdStrictM15Playbook,
+           TriangleBreakDnM15Playbook, BumpRunDnM15Playbook,
+           DiamondDnM15Playbook, TriangleBreakDnH1Playbook,
+           RectangleDnH4Playbook,
+           OwnerShapePlaybook, BreakerSeqPlaybook,
            TwoTouchSeqPlaybook, MMDisplacementPlaybook,
            KijunBouncePlaybook, DoubleTopPlaybook,
            SweepReclaimAPlaybook, RectangleDnBiasPlaybook,
            DiamondDnPlaybook, AbcdLooseBiasPlaybook)
 
 
-def test_registry_46_earners_native_macd_absent():
-    assert len(PLAYBOOK_NAMES) == 46
+def test_registry_57_earners_native_macd_absent():
+    assert len(PLAYBOOK_NAMES) == 57
     for name in EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
@@ -132,3 +156,25 @@ def test_runner_earner_routes_match_registry():
         spec = spec_for(name)
         assert spec.playbook_class is cls
         assert spec.native_tf == clock
+
+
+def test_mtf_pattern_clocks_and_no_duplicates():
+    clocks = {"pennant_m5": "M5", "triple_top_m5": "M5",
+              "bump_run_dn_m5": "M5",
+              "triangle_break_dn_m5": "M5",
+              "double_top_m15": "M15",
+              "abcd_strict_m15": "M15",
+              "triangle_break_dn_m15": "M15",
+              "bump_run_dn_m15": "M15",
+              "diamond_dn_m15": "M15",
+              "triangle_break_dn_h1": "H1",
+              "rectangle_dn_h4": "H4"}
+    for name, tf in clocks.items():
+        spec = spec_for(name)
+        assert spec is not None and spec.route == ROUTE_NATIVE
+        assert spec.native_tf == tf, (name, spec.native_tf)
+    # Same family, different clocks coexist; H1 shapes once each.
+    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 57
+    for name in ("rectangle_dn_bias", "diamond_dn",
+                 "abcd_loose_bias"):
+        assert PLAYBOOK_NAMES.count(name) == 1
