@@ -48,6 +48,17 @@ own fix — action runs in place, busy state, success folds away,
 error stays with retry) offers the token-auth'd clearance through
 ``POST /api/divergences/resolve``. No divergence, no banner. There
 is still no order or command endpoint for the page to call.
+
+Design (2026-12-12 charts lane, design-first hunt): Trading Desk
+terminal style (Emergent Mind
+https://www.emergentmind.com/chart-prompts/trading-desk — amber
+brand block, mono type, hairlines, filled active tab), trading-
+terminal design system (cyan/coral data colours, dense panels),
+Dribbble Crypto Trading Platform dark UI
+(https://dribbble.com/shots/27517302-Crypto-Trading-Platform-Dark-Web3-UI).
+Per-surface font: IBM Plex Mono stack — distinct from signal web
+serif and signal page Roboto Mono. Light default kept (owner
+reference chart); dark theme is the amber-on-black terminal.
 """
 from __future__ import annotations
 
@@ -56,45 +67,63 @@ TERMINAL_PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GoldenSwing terminal</title>
 <style>
-body{background:var(--bg);color:var(--txt);font-family:system-ui,sans-serif;margin:0;padding:12px}
-body[data-theme="dark"]{--bg:#11141a;--txt:#e0e0e0;--panel:#0b0e13;--line:#3a4356;--muted:#aaa;--gold:#f7b924;--btn:#1e2530;--live:#26a69a;--stale:#ef5350}
-body[data-theme="light"]{--bg:#f6f7f9;--txt:#1a1d23;--panel:#ffffff;--line:#c9ced6;--muted:#5a6472;--gold:#8a6d00;--btn:#e8ecf1;--live:#00897b;--stale:#d32f2f}
-h1{font-size:18px;margin:0 0 4px}
-#fresh{font-size:14px;margin-bottom:8px}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--txt);margin:0;padding:0;
+ font-family:'IBM Plex Mono','Cascadia Mono',ui-monospace,monospace}
+body[data-theme="dark"]{--bg:#000000;--txt:#e8e8e8;--panel:#0a0a0a;--line:#3a3a3a;--grid:#242424;--muted:#8c8c8c;--gold:#ffa028;--btn:#141414;--live:#1fd65f;--stale:#ff4040;--chip:#141414}
+body[data-theme="light"]{--bg:#f4f5f7;--txt:#131722;--panel:#ffffff;--line:#c9ced6;--grid:#e3e7ee;--muted:#5a6472;--gold:#b45309;--btn:#eceff4;--live:#00897b;--stale:#d32f2f;--chip:#ffffff}
+#cmdbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+ padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+#brand{background:var(--gold);color:#000;font-weight:700;font-size:13px;
+ letter-spacing:.08em;padding:4px 10px;text-transform:uppercase}
+h1{font-size:15px;margin:0;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+h1 .inst{color:var(--gold)}
+#fresh{margin-left:auto;font-size:13px;font-weight:700;letter-spacing:.03em}
 #fresh .live{color:var(--live)}#fresh .stale{color:var(--stale)}
-#prov{color:var(--muted);font-size:13px;margin-bottom:10px}
-#missing{color:var(--muted);font-size:13px;margin-bottom:10px}
-button.tf,button#theme-btn,button.nav{background:var(--btn);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px 14px;margin:0 6px 8px 0;font-size:15px}
-button.tf.on{background:var(--gold);color:#111;border-color:var(--gold)}
-#toggles{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
-#toggles label{display:flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:8px;font-size:14px}
-#toggles input{width:18px;height:18px}
-#controls{margin-bottom:10px}
-#controls summary{cursor:pointer;color:var(--muted);font-size:13px;padding:4px 0}
-#controls summary:hover{color:var(--txt)}
-#mtf{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
-#mtf .chip{border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:13px;cursor:pointer;background:var(--panel)}
-#mtf .chip.on{border-color:var(--gold)}
-#mtf .chip .t{font-weight:700}
-#navrow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
-#navrow input{padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--txt);font-size:14px}
-#wrap{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+main{padding:12px 16px;max-width:1440px;margin:0 auto}
+#prov{color:var(--muted);font-size:12px;margin-bottom:4px}
+#missing{color:var(--muted);font-size:12px;margin-bottom:10px}
+#controls{margin-bottom:10px;border:1px solid var(--line);background:var(--panel);padding:8px 12px}
+#controls summary{cursor:pointer;color:var(--gold);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:4px 0}
+#tfs{display:inline-flex;border:1px solid var(--line);margin:8px 12px 8px 0}
+button.tf{background:transparent;color:var(--muted);border:0;border-right:1px solid var(--line);
+ padding:8px 16px;font:inherit;font-size:13px;font-weight:700;cursor:pointer;min-height:40px}
+button.tf:last-child{border-right:0}
+button.tf.on{background:var(--gold);color:#000}
+button#theme-btn,button.nav{background:var(--btn);color:var(--txt);border:1px solid var(--line);
+ padding:8px 14px;margin:8px 6px 8px 0;font:inherit;font-size:13px;cursor:pointer;min-height:40px}
+button#theme-btn:hover,button.nav:hover{border-color:var(--gold);color:var(--gold)}
+#toggles{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+#toggles label{display:flex;align-items:center;gap:6px;min-height:40px;padding:0 12px;
+ border:1px solid var(--line);background:var(--chip);font-size:12px;cursor:pointer;color:var(--muted)}
+#toggles label:has(input:checked){border-color:var(--gold);color:var(--gold);font-weight:700}
+#toggles input{accent-color:var(--gold);width:16px;height:16px}
+#mtf{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+#mtf .chip{border:1px solid var(--line);padding:6px 10px;font-size:12px;cursor:pointer;background:var(--chip);color:var(--muted)}
+#mtf .chip.on{border-color:var(--gold);color:var(--txt)}
+#mtf .chip .t{font-weight:700;color:var(--gold)}
+#navrow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}
+#navrow input{padding:8px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font:inherit;font-size:13px;min-height:40px}
+#hist{color:var(--muted);font-size:12px}
+#wrap{position:relative;background:var(--panel);border:1px solid var(--line)}
 canvas{display:block;width:100%;height:620px;touch-action:none}
-#readout{font-family:monospace;font-size:13px;color:var(--gold);min-height:18px;margin:6px 0}
-#foot{color:var(--muted);font-size:12px;margin-top:10px}
-#divergences{display:none;border:1px solid var(--stale);border-radius:8px;padding:10px 12px;margin-bottom:10px;background:var(--panel)}
+#readout{font-size:13px;color:var(--gold);min-height:20px;margin:8px 0;font-weight:700}
+#foot{color:var(--muted);font-size:11px;margin-top:10px;line-height:1.6;border-top:1px solid var(--line);padding-top:8px}
+#divergences{display:none;border:1px solid var(--stale);padding:12px;margin:12px 16px 0;background:var(--panel)}
 #divergences .dtitle{font-weight:700;color:var(--stale);margin-bottom:6px}
 #divergences .drow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
 #divergences .dnote{flex:1 1 100%;font-size:13px}
-#divergences input{padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--txt);font-size:14px}
-#divergences button{background:var(--stale);color:#fff;border:0;border-radius:6px;padding:8px 14px;font-size:14px;cursor:pointer}
+#divergences input{padding:8px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font:inherit;font-size:13px}
+#divergences button{background:var(--stale);color:#fff;border:0;padding:8px 14px;font:inherit;font-size:13px;font-weight:700;cursor:pointer}
 #divergences button:disabled{opacity:.55;cursor:wait}
 #divergences .derr{color:var(--stale);font-size:13px}
 #divergences .dok{color:var(--live);font-size:13px}
 </style></head><body data-theme="light">
-<h1 id="title">GoldenSwing terminal · __INSTRUMENT__</h1>
+<header id="cmdbar"><span id="brand">GoldenSwing</span>
+<h1 id="title">Terminal · <span class="inst">__INSTRUMENT__</span></h1>
+<div id="fresh">Connecting…</div></header>
 <div id="divergences" role="alert"></div>
-<div id="fresh">Connecting…</div>
+<main>
 <div id="prov"></div>
 <div id="missing"></div>
 <details id="controls"><summary>Chart controls</summary>
@@ -107,6 +136,7 @@ canvas{display:block;width:100%;height:620px;touch-action:none}
 <div id="wrap"><canvas id="cv" width="900" height="620"></canvas></div>
 <div id="readout">Hover a candle for its values. Scroll to zoom, drag to pan, double-click to reset.</div>
 <div id="foot">Read-only view — it never trades; the one write is a token-auth'd divergence clearance when the banner shows. Orders stay on the engine / Telegram path. Polls every 30s; a stale feed is labeled stale, never shown as live. The expected path joins measured swings to the named session target — an annotation, not a forecast.</div>
+</main>
 <script>
 const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
 const PALETTES={dark:{UP:'#26a69a',DN:'#ef5350',GOLD:'#f7b924',TXT:'#e0e0e0',GRID:'#2a3242',PANEL:'#0b0e13'},

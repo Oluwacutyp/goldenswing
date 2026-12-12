@@ -188,7 +188,8 @@ def test_session_spans_shape():
 
 def test_terminal_page_builder_instrument():
     html = build_terminal_page(instrument="XAUUSD")
-    assert "GoldenSwing terminal · XAUUSD" in html
+    assert 'id="brand">GoldenSwing' in html
+    assert '<span class="inst">XAUUSD</span>' in html
 
 
 def test_runner_config_terminal_defaults_and_env(monkeypatch):
