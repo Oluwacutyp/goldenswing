@@ -9173,8 +9173,8 @@ class MT5Runner:
             for _earner in self._EARNERS:
                 self._warmup_step(
                     _earner,
-                    lambda stats, _n=_earner: self._run_earner(
-                        _n, stats, source="warmup_scan"),
+                    lambda stats, _n=_earner, source="warmup_scan":
+                        self._run_earner(_n, stats, source=source),
                     stats, source="warmup_scan")
             # Phase 2 (P0-3): the scheduled roster evaluations run
             # once at warm start too — every playbook's evaluation
