@@ -1,4 +1,9 @@
-"""Survey 4.3-remainder: the QM native routes' upstream refusal.
+"""Survey 4.3-remainder, SUPERSEDED by audit 2026-12-08 (4bd5a5d):
+stamped QM candidates are OBSERVATION ONLY — hard refusal,
+order path skipped.  These pins were re-pointed at that shape
+(baseline map 2026-12-12); the drives are unchanged.
+
+Original survey 4.3-remainder: the QM native routes' upstream refusal.
 
 Lane 23 removed the fail-closed refusals at the shared order
 boundary (_place_live_order): a candidate stamped
@@ -60,7 +65,9 @@ def test_warmup_scan_fresh_touch_proceeds_to_order(tmp_path):
     boundary's evidence note names the stamp."""
     runner = _wire(_qm_runner(tmp_path), _m5_fixture())
     runner._run_qm_m5(_m5_fixture(), {}, source="warmup_scan")
-    assert len(runner.executor.orders) == 1
+    # Audit shape: observation only — no order, no candidate
+    # record; the stamp annotation is the only record.
+    assert runner.executor.orders == []
     stamps = _stamp_records(runner)
     assert len(stamps) == 1
     rec = stamps[0]
@@ -69,16 +76,9 @@ def test_warmup_scan_fresh_touch_proceeds_to_order(tmp_path):
     assert rec["decision"]["execution_eligible"] is False
     assert rec["decision"]["order_result"] == "attempted"
     assert rec["evaluation_source"] == "warmup_scan"
-    # The census counts the candidate ONCE, on the executor's
-    # terminal record — never on the stamp annotation.
-    cand = _candidate_records(runner)
-    assert len(cand) == 1
-    assert cand[0]["decision"]["result"] == "accepted"
-    assert cand[0]["decision"]["order_result"] in (
-        "filled", "placed_pending")
+    assert _candidate_records(runner) == []
     text = _journal_text(tmp_path)
-    assert "order proceeding qm_m5 despite execution-ineligible " \
-        "stamp (path.warmup_ineligible)" in text
+    assert "observation only, order path skipped" in text
 
 
 def test_expired_history_touches_proceed_to_order(tmp_path):
@@ -93,7 +93,8 @@ def test_expired_history_touches_proceed_to_order(tmp_path):
     runner = _wire(_qm_runner(tmp_path), _history_frame())
     out = runner._run_qm_m5(_history_frame(), {})
     assert len(out) == 2
-    assert len(runner.executor.orders) == 1
+    # Audit shape: both expired touches observation-only.
+    assert runner.executor.orders == []
     stamps = _stamp_records(runner)
     assert len(stamps) == 2
     for rec in stamps:
@@ -101,17 +102,9 @@ def test_expired_history_touches_proceed_to_order(tmp_path):
         assert rec["decision"]["reason_code"] == "gate.data"
         assert rec["decision"]["execution_eligible"] is False
         assert rec["decision"]["order_result"] == "attempted"
-    cand = _candidate_records(runner)
-    assert len(cand) == 2
-    by_result = {r["decision"]["result"]: r for r in cand}
-    assert by_result["refused"]["decision"]["reason_code"] == \
-        "judgment.abstain"
-    assert by_result["accepted"]["decision"]["order_result"] in (
-        "filled", "placed_pending")
+    assert _candidate_records(runner) == []
     text = _journal_text(tmp_path)
-    assert text.count(
-        "order proceeding qm_m5 despite execution-ineligible "
-        "stamp (gate.data)") == 1
+    assert text.count("observation only, order path skipped") == 2
 
 
 def test_stamped_candidate_consumed_on_friction(tmp_path):
@@ -138,7 +131,7 @@ def test_stamped_candidate_consumed_on_friction(tmp_path):
     # Consumed: a second scan finds nothing new to evaluate.
     runner._run_qm_m5(m5, {}, source="warmup_scan")
     assert len(_stamp_records(runner)) == 1
-    assert len(_candidate_records(runner)) == 1
+    assert _candidate_records(runner) == []
     # Control: the same touch, discovered on a live close, is
     # held alive by RULING 6 and re-evaluated on the next scan.
     runner2 = _wire(_qm_runner(tmp_path / "control"), m5)
@@ -161,8 +154,10 @@ def test_census_counts_stamped_candidate_once_as_ordered(tmp_path):
                _journal_text(tmp_path).splitlines() if line.strip()]
     summ = summarize_evaluations(records)
     slot = summ["by_playbook"]["qm_m5"]
-    assert slot["candidates"] == 1
-    assert slot["terminal"]["ordered"] == 1
+    # Observation-only: the stamp annotation is not a candidate
+    # and nothing ordered.
+    assert slot["candidates"] == 0
+    assert slot["terminal"]["ordered"] == 0
     assert slot["terminal"]["ineligible"] == 0
     assert slot["terminal"]["unresolved"] == 0
 
@@ -182,9 +177,10 @@ def test_d1_warmup_touch_reaches_executor(tmp_path):
     assert stamps[0]["decision"]["reason_code"] == \
         "path.warmup_ineligible"
     assert stamps[0]["decision"]["order_result"] == "attempted"
-    cand = _candidate_records(runner, playbook="qm_d1")
-    assert len(cand) == 1
-    assert "NOT routed" not in _journal_text(tmp_path)
+    assert _candidate_records(runner, playbook="qm_d1") == []
+    assert runner.executor.orders == []
+    assert "observation only, order path skipped" in \
+        _journal_text(tmp_path)
 
 
 def test_stamp_record_render_does_not_claim_never_routed(tmp_path):

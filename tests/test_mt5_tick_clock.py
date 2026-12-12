@@ -994,6 +994,11 @@ def test_runner_full_live_path_places_order(tmp_path):
     the layering pipeline, which is a different test.
     """
     runner = _runner(tmp_path, m15_n=23, shift_hours=-2)
+    # Manipulation filter isolated: the rebuilt M15 leg reads
+    # as a swept Asia high to that filter; subject here is the
+    # live clock end-to-end (filter pinned in layering tests).
+    runner.cfg.manipulation_filter = False
+    runner.cfg.reader_enabled = False  # reader wait gate isolated
     # The H1 frame must carry the long's own structure: the last
     # closes rise through the 2001.8 entry (displacement up,
     # acceptance above the entry, follow-through held) — the

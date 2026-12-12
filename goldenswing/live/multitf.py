@@ -927,12 +927,13 @@ def _evaluate(multitf_bars: dict[str, pd.DataFrame],
     zone_highs, zone_lows = find_swings(
         zone_bars["high"], zone_bars["low"], preset.swing_n)
     zone_atr = atr14(zone_bars)
-    support = _zone("support", zone_lows[-1][1], zone_lows[-1][0],
-                    zone_atr) if zone_lows and zone_atr > 0 else None
-    resistance = _zone("resistance", zone_highs[-1][1],
-                       zone_highs[-1][0], zone_atr) \
-        if zone_highs and zone_atr > 0 else None
-    poi = support if bias == 1 else resistance
+    # Tradeable-side POI (poi_for_direction): the most recent
+    # swing can sit on the wrong side of price after a trend
+    # leg, and pairing against that stale band makes the
+    # entry-in-band gate unpassable — the live gate death the
+    # selector was built for.  Never fall back to wrong-side.
+    poi = poi_for_direction(zone_bars, bias,
+                            swing_n=preset.swing_n)
     if poi is None:
         return _no_signal("no_poi", bias=bias, zone_atr=zone_atr)
 

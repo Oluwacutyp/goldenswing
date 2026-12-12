@@ -29,7 +29,8 @@ def _frame(tf_minutes, start, count, *, base=100.0):
     k = np.arange(count, dtype=float)
     close = base + 0.025 * np.sin(k / 2.0)
     open_ = close - 0.02 * np.cos(k)
-    high = np.full(count, 103.0)
+    # 104: opposing high must clear the 1.50R planned floor
+    high = np.full(count, 104.0)
     low = np.full(count, 99.0)
     high = np.maximum(high, np.maximum(open_, close) + 0.1)
     low = np.minimum(low, np.minimum(open_, close) - 0.1)

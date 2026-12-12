@@ -27,16 +27,26 @@ def _bars(tmp_path):
     return p
 
 
-def test_shadow_journals_separate_file_only(tmp_path):
-    # Slice the real OANDA CSV around the known 2025-03-11 swing long
-    # so the replay produces >=1 trade without a 35s full-file run.
-    import pandas as pd
-    real = pd.read_csv("data/OANDA_XAU_USD_H1_20241001_20261012.csv",
-                       parse_dates=["ts"])
-    # From file start so HTF resampling has full warmup for the March trade.
-    sl = real[(real["ts"] >= "2024-10-01") & (real["ts"] < "2025-04-01")]
-    csv_path = tmp_path / "slice.csv"
-    sl.to_csv(csv_path, index=False)
+def test_shadow_journals_separate_file_only(tmp_path, monkeypatch):
+    # Subject is journal separation, not strategy output: the
+    # swing engine honestly produces zero trades on the old
+    # 2024-10..2025-04 slice under current gates, so the trade
+    # source is stubbed with one known trade and the journal
+    # contract is pinned exactly (and fast).
+    import scripts.paper_mtf12_shadow as shadow_mod
+    trade = {"direction": 1, "entry": 2000.0, "stop": 1990.0,
+             "exit_price": 2020.0, "exit_reason": "target",
+             "r_net": 1.955, "fractional_units": 0.012,
+             "oanda_1unit_feasible": False, "session": "London",
+             "regime": "trend"}
+    monkeypatch.setattr(
+        shadow_mod, "run_mtf12_backtest",
+        lambda frames, preset, start_balance=12.0: {
+            "trades": [trade],
+            "summary": {"total_trades": 1, "total_R": 1.955,
+                        "dollar_pnl": 0.2346},
+            "feasible_1unit": {"total_trades": 0}})
+    csv_path = _bars(tmp_path)
     shadow = tmp_path / "shadow.jsonl"
     live = tmp_path / "live.jsonl"
     live.write_text('{"type": "trade", "trade_id": "t-1"}\n')

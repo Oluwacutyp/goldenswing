@@ -199,7 +199,7 @@ def test_risk_guard_max_positions_blocks_live_order(tmp_path):
                                  fill_price=2000.0, entry_bar=6)
     _place(runner)
     assert runner.executor.orders == []
-    assert "max positions" in _journal_text(tmp_path)
+    assert "position cap reached" in _journal_text(tmp_path)
 
 
 def test_risk_guard_unstopped_position_blocks_live_order(tmp_path):

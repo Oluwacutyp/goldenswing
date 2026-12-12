@@ -193,7 +193,8 @@ from ..playbooks import (FVGEdgeM15Playbook, FVGLimitPlaybook,
                          FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
                          KillzoneOpenPlaybook,
-                         LevelsH4SupBuyPlaybook, NarrativePlaybook,
+                         LevelsH4SupBuyPlaybook, LevelsQMPlaybook,
+                         NarrativePlaybook,
                          OrderBlockPlaybook, QMD1Playbook,
                          QMM15DailyPlaybook, QMM15Playbook,
                          QMM5Playbook,
@@ -2281,10 +2282,12 @@ class MT5Runner:
         self._qm_m15_daily_last_logged: int = -1
         self._levels_h4_last_logged: int = -1
         self._fvg_edge_m15_last_logged: int = -1
+        self._levels_qm_last_logged: int = -1
         self._qm_m15_disabled_noted: bool = False
         self._qm_m15_daily_disabled_noted: bool = False
         self._levels_h4_disabled_noted: bool = False
         self._fvg_edge_m15_disabled_noted: bool = False
+        self._levels_qm_disabled_noted: bool = False
         # Journal-derived restart idempotency (afresh: no sidecar,
         # no marks) — the set of instance keys this engine has
         # already routed, derived from the journal's own
@@ -3597,6 +3600,24 @@ class MT5Runner:
                 now_ref = pd.Timestamp(tick["time"])
         except Exception:
             now_ref = None
+        if now_ref is None:
+            # No tick yet: the stack's latest bar is the data
+            # clock (replay / warmup / test drives on weekday
+            # data must not read the wall clock — a Saturday
+            # run refused every order as "weekly close" even
+            # though the data was midweek).  Live, frames are
+            # current, so this is ~now; the tick takes over as
+            # soon as one lands.
+            try:
+                frames = getattr(
+                    getattr(self, "_stack", None), "frames", None)
+                stamps = [f.index[-1] for f in
+                          (frames or {}).values()
+                          if f is not None and len(f)]
+                if stamps:
+                    now_ref = pd.Timestamp(max(stamps))
+            except Exception:  # noqa: BLE001 — no data clock
+                now_ref = None
         if now_ref is None:
             now_ref = pd.Timestamp.now(tz="UTC")
         if now_ref.tzinfo is None:
@@ -8866,6 +8887,10 @@ class MT5Runner:
             self._warmup_step("fvg_edge_m15", self._run_fvg_edge_m15,
                               self._stack.frames.get("M15"), stats,
                               source="warmup_scan")
+            self._warmup_step("levels_qm", self._run_levels_qm,
+                              self._stack.frames.get("M15"),
+                              self._stack.frames.get("H4"), stats,
+                              source="warmup_scan")
             # Phase 2 (P0-3): the scheduled roster evaluations run
             # once at warm start too — every playbook's evaluation
             # (or its honest not_eligible reason) is on record from
@@ -11394,6 +11419,9 @@ class MT5Runner:
                     self._stack.frames.get("H4"), stats)
                 self._run_fvg_edge_m15(self._stack.frames.get("M15"),
                                        stats)
+                self._run_levels_qm(
+                    self._stack.frames.get("M15"),
+                    self._stack.frames.get("H4"), stats)
             if tf == "H1":
                 h1_accepted += accepted
         # Phase 2b — the derived owned frames (audit P4): H2 from
@@ -18785,7 +18813,8 @@ class MT5Runner:
             price = float((self._last_tick or {}).get("mid") or 0.0)
             if not zones or price <= 0:
                 return None
-            opp = opposing_zone_for(zones, price, direction)
+            opp = opposing_zone_for(zones, entry_price=price,
+                                    direction=direction)
             return dict(opp) if opp else None
         except Exception as exc:  # noqa: BLE001 — None reads
             # as "no magnet ahead" to scoring, journey geometry
@@ -23384,7 +23413,10 @@ class MT5Runner:
         # them unchanged.
         _geometry = None
         _ladder_exec = None
-        if not is_layer:
+        # An invalid selection (zone failed) has no fill to
+        # assess: it must reach the invalidated terminal below,
+        # not die as an r_floor refusal on a 0.00 fill.
+        if not is_layer and kind != "invalid":
             _fill = float(price) if kind == "market" \
                 else float(level)
             _tick = self._last_tick or {}
@@ -27653,6 +27685,22 @@ class MT5Runner:
                     cursor = max(cursor, int(cand.signal_index))
                     setattr(self, cursor_attr, cursor)
                     continue
+            if not out:
+                # Evaluated on the native close, no fresh
+                # candidate — the record that distinguishes
+                # "evaluated, nothing there" from "never
+                # called" (the docstring's promise; mirrors
+                # _run_qm_m5's no-touch emit).
+                self._emit_eval(
+                    playbook=name,
+                    evaluation_clock=f"{clock.lower()}_close",
+                    intended_tf=clock, actual_input_tf=clock,
+                    last_bar_ts=last_bar_ts,
+                    data_freshness_s=freshness_s,
+                    outcome="no_setup",
+                    reason=f"evaluated on the {clock} frame at "
+                           f"{clock} close — no fresh candidate",
+                    source=source)
             return out
         except Exception as _route_exc:  # noqa: BLE001
             # A route SETUP failure never breaks the tick loop —
@@ -27734,6 +27782,30 @@ class MT5Runner:
             stats, source=source,
             cursor_attr="_fvg_edge_m15_last_logged",
             disabled_attr="_fvg_edge_m15_disabled_noted",
+            style_key="intraday")
+
+    def _run_levels_qm(self, m15_df, h4_df,
+                       stats: dict | None = None, *,
+                       source: str = _lifecycle.SOURCE_LIVE_CLOSE
+                       ) -> list[dict]:
+        """levels_qm REAL order path: bullish M15 QM at a
+        confirmed H4 level (registered LIVE native, measured —
+        it had NO live runner call: registered but never
+        evaluated, baseline map 2026-12-12).  The REAL H4
+        frame threads in via set_h4_frame; the scan runs on
+        the REAL M15 frame through the desk-native route."""
+        pb = LevelsQMPlaybook()
+        try:
+            pb.set_h4_frame(h4_df)
+        except Exception as exc:  # noqa: BLE001 — H4 threading
+            self._swallow_note(
+                'levels_qm_h4',
+                'levels_qm H4 frame set (scan runs without it — '
+                'no H4, no signal by the playbook contract)', exc)
+        return self._run_desk_native(
+            "levels_qm", pb, m15_df, "M15", stats,
+            source=source, cursor_attr="_levels_qm_last_logged",
+            disabled_attr="_levels_qm_disabled_noted",
             style_key="intraday")
 
     def _execute_consolidated_candidate(self, pb, sig, df, stats, *,

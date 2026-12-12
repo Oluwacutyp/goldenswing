@@ -78,13 +78,17 @@ def _up_m5_frame():
     closes rise 99.6 -> 101.6 on tight ranges, so the judgment
     measures strong displacement up, acceptance above the entry
     and follow-through held for a long candidate."""
-    idx = pd.date_range("2026-10-27T00:00:00Z", periods=10,
+    # 24 bars: Wilder ATR needs >=14 or reaction is absent;
+    # early high keeps price in discount for the census read.
+    idx = pd.date_range("2026-10-26T23:00:00Z", periods=24,
                         freq="5min")
-    close = np.linspace(99.6, 101.6, 10)
+    close = np.concatenate([
+        np.linspace(104.0, 99.6, 14),
+        np.linspace(99.8, 101.6, 10)])
     return pd.DataFrame(
         {"open": close - 0.05, "high": close + 0.1,
          "low": close - 0.1, "close": close,
-         "volume": np.full(10, 100.0)}, index=idx)
+         "volume": np.full(24, 100.0)}, index=idx)
 
 
 class _MarketExec:
@@ -161,7 +165,8 @@ def _hs_runner(tmp_path, *, live=True, positions=None,
 
 
 def _hs_cand(runner, *, claimant="process-A", entry=100.30, stop=99.0,
-             target=102.0, direction=1, spread=0.02, score=60.0):
+             # target clears the 1.50R floor (102.0 paid 1.28R net)
+             target=103.5, direction=1, spread=0.02, score=60.0):
     setup = {
         "setup_id": "hs-test-parent-1", "symbol": "XAUUSD",
         "strategy": "breakout_retest", "direction": direction,
@@ -281,7 +286,7 @@ def test_hot_scalp_placement_journals_funnel_and_core(tmp_path):
     assert cand_block["direction"] == 1
     assert cand_block["entry"] == pytest.approx(100.30)
     assert cand_block["stop"] == pytest.approx(99.0)
-    assert cand_block["targets"] == [102.0]
+    assert cand_block["targets"] == [103.5]
     # Phase-2 naming honesty: sleeve base score, no asymmetry.
     assert cand_block["asymmetry_score"] is None
     assert cand_block["sleeve_base_score"] == pytest.approx(60.0)
@@ -565,7 +570,7 @@ def test_pending_trigger_is_a_waiting_state_not_a_strand(
     # selection both times and declines by record.
     for _ in range(2):
         runner._emit_trigger_binding(
-            direction=-1, verdict={"entry": 2000.0}, h1=h1,
+            direction=-1, verdict={"entry": 2000.0}, frame=h1,
             t=len(h1) - 1, armed_all=store.active(),
             candidates={}, rules={})
     bindings = [r for r in runner.journal.records()

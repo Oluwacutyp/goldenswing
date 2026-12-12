@@ -23,9 +23,9 @@ from goldenswing.live.hierarchy import TimeframeStack  # noqa: E402
 from mt5_fakes import FakeMT5  # noqa: E402
 
 
-def _frame(n, freq, base):
+def _frame(n, freq, base, step=0.5):
     idx = pd.date_range("2026-10-14", periods=n, freq=freq, tz="UTC")
-    close = [base + (i % 9) * 0.5 for i in range(n)]
+    close = [base + (i % 9) * step for i in range(n)]
     return pd.DataFrame(
         {"open": close, "high": [c + 0.4 for c in close],
          "low": [c - 0.4 for c in close], "close": close,
@@ -147,10 +147,28 @@ def _runner(tmp_path, **cfg_kw):
         risk_state_path=tmp_path / "mt5_risk_state.json",
         kill_switch_path=tmp_path / "mt5_KILL",
         charts_dir=tmp_path / "mt5_charts", **cfg_kw)
-    feed = MT5Feed(MT5FeedConfig(), mt5_module=FakeMT5())
+    feed = MT5Feed(MT5FeedConfig(), mt5_module=FakeMT5(base_price=3950.0))
     feed.connect()
     runner = MT5Runner(cfg, feed=feed, executor=_FakeExecutor())
     runner._stack = TimeframeStack.from_frames(feed.warm_start_all())
+    # Align panel prices at the signal's level: FakeMT5 drifts
+    # +0.1/bar, so TFs with different bar counts end hundreds
+    # apart and chart review (audit P3) rejects every level as
+    # outside some panel's ylim.  Real TFs share one price.
+    frames = dict(runner._stack.frames)
+    for tf, n, freq in (("D1", 90, "D"), ("H4", 220, "4h"),
+                        ("H1", 220, "h"), ("M30", 220, "30min"),
+                        ("M15", 220, "15min"), ("M5", 220, "5min"),
+                        ("M1", 300, "min")):
+        if tf in frames:
+            frames[tf] = _frame(n, freq, 4142.0, step=4.0)
+    runner._stack = TimeframeStack.from_frames(frames)
+    # Situation snapshot: chart review sources pool overlays
+    # from it (audit P3); live, closes refresh it before any
+    # signal chart is built.
+    runner._situation_on_closes(
+        set(frames), {"time": "2026-10-14T12:00:00+00:00",
+                      "mid": 4155.0})
     return runner
 
 

@@ -2329,33 +2329,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
         _remove_supervisor_pid_file(pid_file)
 
 
-def _run_engine(argv: list[str]) -> int:
-    """The engine fate: run the MT5 engine directly (no
-    re-exec, no supervise loop — the supervisor already did
-    that).  Engine imports are LAZY here so this module's top
-    level stays stdlib-only and the supervisor process never
-    imports engine code."""
-    # The code version is the FIRST console line of every engine
-    # child — before the lazy engine imports, before dotenv, before
-    # anything (2026-12-07 round 3: the box ran stale code after a
-    # ship and no line on screen could say which code it was on).
-    # After this, any screenshot settles it in one glance.
-    print(f"MT5 startup: code version: {_engine_code_version()}",
-          flush=True)
-    from goldenswing.execution.gs_memory import MemoryWatch, memory_line
-    from goldenswing.execution.mt5_isolated import isolated_pair
-    from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
-    from goldenswing.feed.mt5 import MT5FeedConfig
-    # Memory: log the line at startup and start the watch (a
-    # daemon thread: a line every 5 minutes, a TIGHT warning when
-    # memory runs low). The next crash names OOM — or rules it
-    # out — instead of going silent (OOM + RDP-survival fix,
-    # 2026-12-10). The watch never kills the engine: a failure
-    # here is suppressed, never fatal.
-    with contextlib.suppress(Exception):
-        print(memory_line("startup"), flush=True)
-        MemoryWatch().start()
-
+def _engine_arg_parser() -> argparse.ArgumentParser:
+    """The engine child's CLI, stdlib-only so the supervisor
+    fate can validate argv BEFORE spawning: an unknown flag
+    (e.g. the dead --fixed-lots) must reject at the console
+    with argparse's error, not die inside the detached engine
+    child and restart-loop on it."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--symbol", default=None,
                     help="broker gold symbol (default: XAUUSD with "
@@ -2385,6 +2364,37 @@ def _run_engine(argv: list[str]) -> int:
     ap.add_argument("--no-tick-log", dest="tick_log",
                     action="store_false", default=True,
                     help="do NOT log per-day tick CSVs")
+    return ap
+
+
+def _run_engine(argv: list[str]) -> int:
+    """The engine fate: run the MT5 engine directly (no
+    re-exec, no supervise loop — the supervisor already did
+    that).  Engine imports are LAZY here so this module's top
+    level stays stdlib-only and the supervisor process never
+    imports engine code."""
+    # The code version is the FIRST console line of every engine
+    # child — before the lazy engine imports, before dotenv, before
+    # anything (2026-12-07 round 3: the box ran stale code after a
+    # ship and no line on screen could say which code it was on).
+    # After this, any screenshot settles it in one glance.
+    print(f"MT5 startup: code version: {_engine_code_version()}",
+          flush=True)
+    from goldenswing.execution.gs_memory import MemoryWatch, memory_line
+    from goldenswing.execution.mt5_isolated import isolated_pair
+    from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
+    from goldenswing.feed.mt5 import MT5FeedConfig
+    # Memory: log the line at startup and start the watch (a
+    # daemon thread: a line every 5 minutes, a TIGHT warning when
+    # memory runs low). The next crash names OOM — or rules it
+    # out — instead of going silent (OOM + RDP-survival fix,
+    # 2026-12-10). The watch never kills the engine: a failure
+    # here is suppressed, never fatal.
+    with contextlib.suppress(Exception):
+        print(memory_line("startup"), flush=True)
+        MemoryWatch().start()
+
+    ap = _engine_arg_parser()
     args = ap.parse_args(argv)
 
     if args.journal:
@@ -2481,6 +2491,12 @@ def main(argv: list[str] | None = None) -> int:
     if ENGINE_CHILD_FLAG in argv:
         engine_argv = [a for a in argv if a != ENGINE_CHILD_FLAG]
         return _run_engine(engine_argv)
+    # Validate the engine argv up front (legacy supervisor
+    # flags and --detach are supervisor-fate, not engine args):
+    # unknown flags reject here, never in the detached child.
+    _engine_arg_parser().parse_args(
+        [a for a in _strip_legacy_supervisor_flags(list(argv))
+         if a != "--detach"])
     if ("--detach" in argv
             and os.environ.get("GS_MT5_DETACHED") != "1"):
         argv = [a for a in argv if a != "--detach"]

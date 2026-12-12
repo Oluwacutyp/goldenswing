@@ -25,6 +25,9 @@ class _Journal:
     def records(self):
         return list(self._records)
 
+    def iter_records(self):
+        return iter(list(self._records))
+
 
 def _record(text):
     return {"type": "evaluation", "kind": "playbook_eval",

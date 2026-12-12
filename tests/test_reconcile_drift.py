@@ -156,11 +156,13 @@ def test_external_sl_drift_journaled_and_record_synced(tmp_path):
     tm = runner.tick_manager
     assert tm.effective_stop(7) == 4030.00
     assert tm.last_sl_reason(7) == "external"
-    # Step 13 is untouched: the ENGINE still may not book a
-    # modify for this fixed-bracket position.
+    # Slice S1 (2026-12-08): qm_m5 left the fixed-bracket list
+    # (rides the declared ladder), so an ENGINE modify books
+    # normally again — the external sync above is a ledger
+    # correction, not a lock.
     tm.apply(7, TickAction(kind="modify_sl", level=4038.0,
                            reason="trail"))
-    assert tm.effective_stop(7) == 4030.00
+    assert tm.effective_stop(7) == 4038.0
 
 
 def test_sl_drift_notes_once_per_episode(tmp_path):

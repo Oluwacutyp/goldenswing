@@ -396,7 +396,7 @@ def _runner(tmp_path, **cfg_kw):
         journal_path=tmp_path / "mt5_journal.jsonl",
         risk_state_path=tmp_path / "mt5_risk.json",
         kill_switch_path=tmp_path / "mt5_KILL",
-        news_pause_enabled=False, **cfg_kw)
+        news_pause_enabled=False, reader_enabled=False, **cfg_kw)
     runner = MT5Runner(cfg, feed=_feed(), executor=_FakeExecutor())
     runner._send_alert = lambda *a, **k: None
     runner._build_chart = lambda *a, **k: (None, None)

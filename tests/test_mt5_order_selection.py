@@ -437,7 +437,10 @@ def test_runner_breakout_places_stop(tmp_path):
     runner = _runner(tmp_path)
     stats: dict = {}
     # Entry level 2020 sits ABOVE current price 2000: breakout setup.
-    _place(runner, _sig(entry_ref=2020.0), _verdict(), stats, price=2000.0)
+    # Target 2070: 2040 pays only 0.65R from the 2020 fill
+    # against the 1990 stop — below the 1.50R floor.
+    _place(runner, _sig(entry_ref=2020.0, targets=[2070.0]),
+           _verdict(), stats, price=2000.0)
     assert runner.executor.sent_kinds == ["stop"]
     assert len(runner._pending_orders) == 1
     state = next(iter(runner._pending_orders.values()))

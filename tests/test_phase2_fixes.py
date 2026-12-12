@@ -470,10 +470,13 @@ def _full_stack_runner(tmp_path):
     h4 = _frame([(95.0, 95.5, 94.5, 95.0)] * 60, freq="4h")
     d1 = _frame([(95.0, 95.5, 94.5, 95.0)] * 40, freq="1d")
     m5 = _m5_fixture()
+    m15 = _frame([(95.0, 95.5, 94.5, 95.0)] * 60, freq="15min")
     runner._stack = SimpleNamespace(
-        frames={"H1": h1, "H4": h4, "D1": d1, "M5": m5})
+        frames={"H1": h1, "H4": h4, "D1": d1, "M5": m5,
+                "M15": m15})
     runner._last_tick = _fresh_tick(m5)
-    return runner, {"H1": h1, "D1": d1, "M5": m5}
+    return runner, {"H1": h1, "H4": h4, "D1": d1, "M5": m5,
+                    "M15": m15}
 
 
 def test_all_20_evaluate_on_their_clocks_without_trigger(tmp_path):
@@ -509,6 +512,15 @@ def test_all_20_evaluate_on_their_clocks_without_trigger(tmp_path):
         ("M15", "M5"), {}, source="live_close")
     runner._run_session_range_family(
         ("H1",), {}, source="live_close")
+    # Consolidated-desk natives (94231c1): same contract.
+    runner._run_qm_m15(frames["M15"], {}, source="live_close")
+    runner._run_qm_m15_daily(
+        frames["M15"], frames["D1"], {}, source="live_close")
+    runner._run_levels_h4(
+        frames["M15"], frames["H4"], {}, source="live_close")
+    runner._run_fvg_edge_m15(frames["M15"], {}, source="live_close")
+    runner._run_levels_qm(
+        frames["M15"], frames["H4"], {}, source="live_close")
     summary = summarize_evaluations(runner.journal.records(),
                                     PLAYBOOK_NAMES)
     assert summary["not_called"] == []
@@ -713,7 +725,7 @@ def test_decision_solvency_places_minimum_under_new_ruling(tmp_path):
     assert detail["min_override"] is True
     assert detail["lots"] == pytest.approx(0.01)
     assert detail["estimated_stop_exposure"] == \
-        pytest.approx(4.7429, rel=1e-3)
+        pytest.approx(4.8357, rel=1e-3)  # Wilder ATR ruler (Dec 11 unification)
     assert detail["drag"] < 0
 
 

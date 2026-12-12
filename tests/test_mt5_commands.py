@@ -455,10 +455,28 @@ def test_chart_png_carries_real_levels():
 
 
 def test_runner_build_chart_saves_png(tmp_path):
-    feed = MT5Feed(MT5FeedConfig(), mt5_module=FakeMT5())
+    # base 1800: bars drift +0.1/bar, last H1 bars land ~2000
+    # at the signal entry (chart review ylim gate).
+    feed = MT5Feed(MT5FeedConfig(),
+                   mt5_module=FakeMT5(base_price=1800.0))
     feed.connect()
     runner = _runner(tmp_path, feed=feed, executor=FakeExecutor())
     runner._stack = TimeframeStack.from_frames(feed.warm_start_all())
+    # Align panel prices at the signal level + situation
+    # snapshot for pool sourcing (chart review, audit P3) —
+    # same fixture shape as test_mt5_mtf_charts._runner.
+    from test_mt5_mtf_charts import _frame as _chart_frame
+    frames = dict(runner._stack.frames)
+    for tf, n, freq in (("D1", 90, "D"), ("H4", 220, "4h"),
+                        ("H1", 220, "h"), ("M30", 220, "30min"),
+                        ("M15", 220, "15min"), ("M5", 220, "5min"),
+                        ("M1", 300, "min")):
+        if tf in frames:
+            frames[tf] = _chart_frame(n, freq, 1987.0, step=4.0)
+    runner._stack = TimeframeStack.from_frames(frames)
+    runner._situation_on_closes(
+        set(frames), {"time": "2026-10-14T12:00:00+00:00",
+                      "mid": 2000.0})
     sig = SimpleNamespace(direction=1, score=80.0, entry_ref=2000.0,
                           invalidation=1990.0, targets=[2030.0], atr=10.0,
                           index=100)

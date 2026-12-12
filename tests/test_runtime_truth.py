@@ -129,10 +129,18 @@ def test_feed_line_legacy_callers_unchanged():
         None, None)
 
 
-def test_runner_journals_no_breach_on_closed_market(tmp_path):
+def test_runner_journals_no_breach_on_closed_market(tmp_path,
+                                                     monkeypatch):
     """Runner-level before/after: the same stale tick journals
     ZERO tick_stale breaches while the market is closed and ONE
     when it is open (new-breach-only journaling)."""
+    # Isolate the broker flag: on a real weekend the weekly
+    # calendar alone forces closed_expected, so the broker-open
+    # half could never journal.  Calendar behaviour is pinned
+    # by the HealthMonitor tests above with explicit times.
+    import goldenswing.live.health as _health_mod
+    monkeypatch.setattr(_health_mod, "xauusd_market_open",
+                        lambda now=None: True)
     runner = _runner(tmp_path)
     runner._health.note_tick(
         datetime.now(timezone.utc) - timedelta(seconds=2501))

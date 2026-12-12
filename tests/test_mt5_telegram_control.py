@@ -400,10 +400,14 @@ def test_counter_bias_signal_scored_by_floor_counted_in_status(tmp_path):
     long) does not gate the signal — the verdict is demoted to
     Macro CONTEXT.  The signal is scored like any other, the Macro
     component shows the disagreement (aligned 0.5: D1 against, H4
-    with), and the per-style FLOOR makes the decision — here the
-    flat harness data totals 42 < 50, so the decline is booked
-    under the floor leg, never under a hierarchy leg."""
+    with).  The per-style floor total (42 < 50) is weighed as
+    evidence, not a veto; the decline here is the judgment
+    core's abstention, booked under judgment_core — never under
+    a hierarchy leg."""
     runner = _runner(tmp_path)
+    # Reader wait gate isolated: subject is counter-bias scoring
+    # + blocked-leg accounting.
+    runner.cfg.reader_enabled = False
     judas = [pb for pb in runner._get_playbooks()
              if pb.name == "judas_swing"][0]
     judas.live_signal = lambda *a, **k: [_judas_sig()]
@@ -415,13 +419,12 @@ def test_counter_bias_signal_scored_by_floor_counted_in_status(tmp_path):
     assert runner.executor.orders == []
     legs = runner.blocked_stats()["legs"]
     assert legs.get("d1_bias") is None     # gate 0 counts nothing
-    assert legs.get("min_score") == 1      # the floor decided
+    assert legs.get("judgment_core") == 1  # judgment decided
     recs = [r for r in runner.journal.records()
             if r.get("type") == "signal"
             and r.get("playbook") == "judas_swing"]
-    assert len(recs) == 1
-    assert recs[0]["decision"] == "below_floor"
-    assert recs[0]["reason"].startswith("asymmetry_floor")
+    assert [r["decision"] for r in recs] == [
+        "accepted", "judgment_refused"]
     breakdown = recs[0]["score_breakdown"]
     assert breakdown["total"] < 50.0
     # The counter-bias is visible as scored context, not a veto:
@@ -432,7 +435,7 @@ def test_counter_bias_signal_scored_by_floor_counted_in_status(tmp_path):
     # no longer carries it.
     res, _ = mt5_router(OWNER).dispatch(_update("/status details"), ctx)
     assert "why no trades" in res.text
-    assert "min_score" in res.text         # the floor leg, counted
+    assert "judgment core" in res.text     # plain-words leg, counted
     assert "judas_swing" in res.text       # last-blocked names it
     assert "d1_bias" not in res.text       # no hierarchy leg exists
     # The status screen IS the hub: no self-Back row (owner

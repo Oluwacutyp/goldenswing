@@ -376,9 +376,13 @@ def test_signal_path_allows_retest_after_sweep(tmp_path):
         (101.5, 102.0, 101.0, 101.8),
     ])
     runner = _signal_path_runner(tmp_path, h1)
+    # Subject is the manipulation filter: governing census
+    # reads split on this sweep shape and judgment abstains,
+    # so isolate judgment authority for this one drive.
+    runner.cfg.judgment_mode = "shadow"
     sig = SimpleNamespace(direction=1, score=80.0, entry_ref=102.0,
-                          invalidation=100.0, targets=[105.0], atr=1.0,
-                          index=len(h1) - 1)
+                          invalidation=100.0, targets=[106.0], atr=1.0,
+                          index=len(h1) - 1)  # 106 clears 1.50R floor
     pb = SimpleNamespace(name="fvg_midline", live=True,
                          live_signal=lambda states, t, df: [sig])
     runner._get_playbooks = lambda: [pb]

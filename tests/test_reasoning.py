@@ -197,6 +197,8 @@ def test_runner_accepted_signal_carries_reasoning_and_study(tmp_path):
         risk_state_path=tmp_path / "mt5_risk.json",
         kill_switch_path=tmp_path / "mt5_KILL",
         execute_playbooks=("fvg_midline",),
+        # Reader wait gate isolated: subject is reasoning/chart.
+        reader_enabled=False,
         # News pause OFF: the order path's news check reads the
         # REAL wall-clock calendar — this test must not fail on
         # a real news day (e.g. PPI).  The pause itself is covered
@@ -214,7 +216,23 @@ def test_runner_accepted_signal_carries_reasoning_and_study(tmp_path):
          "spread": [30] * 60},
         index=pd.date_range("2026-01-01", periods=60, freq="h",
                             tz="UTC"))
-    runner._stack = TimeframeStack.from_frames({"H1": h1})
+    # Chart review (audit P3) rejects levels outside panel
+    # ylims: stack frames must span stop..target at the
+    # signal's price, with a situation snapshot for pools —
+    # same fixture shape as test_mt5_mtf_charts._runner.
+    from test_mt5_mtf_charts import _frame as _chart_frame
+    _frames = {tf: _chart_frame(n, freq, 1985.0, step=6.0)
+               for tf, n, freq in (("D1", 90, "D"),
+                                   ("H4", 220, "4h"),
+                                   ("H1", 220, "h"),
+                                   ("M30", 220, "30min"),
+                                   ("M15", 220, "15min"),
+                                   ("M5", 220, "5min"),
+                                   ("M1", 300, "min"))}
+    runner._stack = TimeframeStack.from_frames(_frames)
+    runner._situation_on_closes(
+        set(_frames), {"time": "2026-01-05T10:00:00+00:00",
+                       "mid": 2000.0})
     runner._last_tick = {"mid": 2000.0, "bid": 1999.8, "ask": 2000.2,
                          "time": pd.Timestamp(
                              "2026-01-05 10:00", tz="UTC"

@@ -759,17 +759,23 @@ def _verdicts(result: dict) -> dict:
         ex = {e["id"]: e for e in legs["hot_scalp"]["exhibits"]}
         a, b = ex.get("A"), ex.get("B")
         geo = legs["hot_scalp"]["geometry_blocked_by_direction"]
+        # Owner order 2026-12-07: 1.50R planned-objective floor.
+        # Exhibit A still candidates — its first leg (1.456R) is
+        # rejected and the continuation objective (3.03R) is the
+        # selected planned target.  Exhibit B's one true
+        # objective (1.126R) is below the floor, so it stays
+        # blocked with the named geometry reason; no target is
+        # invented and the floor is not lowered for the exhibit.
         ok_a = bool(a and a.get("event") == "candidate"
-                    and a.get("legs") and a["legs"][0]["net_rr"] >= 1.20)
-        # Survey finding 1.4: the 1.20R floor no longer kills a
-        # setup.  Exhibit B's one true objective prices at 1.126R
-        # net — below the old floor, a real scalp — so the current
-        # engine promotes it with the measured reward carried, and
-        # the legacy shadow still records the old block.
-        ok_b = bool(b and b.get("event") == "candidate"
-                    and b.get("plan_kind") == "standard"
-                    and b.get("legs") and b["legs"][0]["net_rr"] > 0
-                    and b["legs"][0]["net_rr"] < 1.20)
+                    and a.get("legs")
+                    and any(leg.get("verdict") == "selected"
+                            and leg["net_rr"] >= 1.50
+                            for leg in a["legs"]))
+        ok_b = bool(b and b.get("event") == "candidate_blocked"
+                    and b.get("reason_code")
+                    == "geometry.below_planned_floor"
+                    and b.get("legs")
+                    and 0 < b["legs"][0]["net_rr"] < 1.50)
         out["WS2 Hot Scalp targets"] = {
             "verdict": "DEMONSTRATED" if (ok_a and ok_b) else "PARTIAL",
             "evidence": (
@@ -780,13 +786,14 @@ def _verdicts(result: dict) -> dict:
                 f"engine emits {a.get('event') if a else '?'}, plan "
                 f"{a.get('plan_kind') if a else '?'}, legs "
                 f"{a.get('legs') if a else '?'}; Exhibit B "
-                f"(hs-ade06913): current engine promotes it "
-                f"({b.get('event') if b else '?'}), its one true "
-                f"objective pricing "
+                f"(hs-ade06913): current engine blocks it "
+                f"({b.get('event') if b else '?'}, "
+                f"{b.get('reason_code') if b else '?'}), its one "
+                f"true objective pricing "
                 f"{(b.get('legs') or [{}])[0].get('net_rr') if b else '?'} "
-                f"— below the old 1.20 floor, a real scalp; the "
-                f"measured reward rides the candidate and the "
-                f"system-wide cost gate judges it downstream")}
+                f"— below the 1.50R planned floor (owner order "
+                f"2026-12-07); the block is named, no target "
+                f"invented")}
     if "handoff" in legs:
         finals = legs["handoff"]["finals"]
         named = all(f["terminal"] for f in finals.values())

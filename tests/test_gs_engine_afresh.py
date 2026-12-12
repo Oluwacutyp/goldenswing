@@ -177,6 +177,13 @@ def test_warmup_eval_hard_dies_is_skipped_and_pump_starts(
     runner = _runner(tmp_path, monkeypatch, feed=feed,
                      executor=executor)
     _open_floor(monkeypatch)
+    # The eval must reach the native order leg: warmup_scan
+    # provenance is observation-only since the audit hard
+    # refusal (no native call to kill), so drive it as a live
+    # close with judgment shadow + market open isolated.
+    runner.cfg.judgment_mode = "shadow"
+    import goldenswing.live.market_hours as _mh
+    monkeypatch.setattr(_mh, "xauusd_market_open", lambda dt: True)
     try:
         # The stack the eval + order path need, fetched through
         # the worker (history fetch through the proxy).
@@ -187,7 +194,7 @@ def test_warmup_eval_hard_dies_is_skipped_and_pump_starts(
         feed.client.call("die_next", {})
         # The step must NOT raise: skipped-by-name, continue.
         runner._warmup_step("qm_d1", runner._run_qm_d1, frame, stats,
-                            source="warmup_scan")
+                            source="live_close")
         journal = _journal_text(tmp_path)
         assert "warmup qm_d1 skipped" in journal, journal[-2000:]
         # The kill itself was named (method + args) by the proxy.
@@ -255,7 +262,7 @@ def test_full_warmup_status_order_on_fake_mt5(tmp_path, monkeypatch,
     res = _mt5_status(ctx, [])
     assert "MT5 ENGINE STATUS" in res.text
     assert "🟢 LIVE" in res.text
-    assert "bars (last closed" in res.text
+    assert "timeframe" in res.text and "last bar" in res.text
     # Order path: a crafted D1 frame with real touches, through
     # the SAME executor + risk path (no injected FakeExecutor).
     # The floor is opened so the touches reach the order leg.
@@ -272,8 +279,10 @@ def test_full_warmup_status_order_on_fake_mt5(tmp_path, monkeypatch,
     feed, executor = runner.feed, runner.executor
     frame = make_d1_frame()
     stats2: dict = {}
+    # Live-close provenance: warmup_scan is observation-only
+    # since the audit hard refusal and never reaches the broker.
     runner._warmup_step("qm_d1", runner._run_qm_d1, frame, stats2,
-                        source="warmup_scan")
+                        source="live_close")
     journal2 = _journal_text(tmp_path)
     assert "qm_d1" in journal2 and "touch" in journal2
     # The order reached the broker: a market fill is a position,

@@ -100,13 +100,19 @@ def _up_m5_frame():
     measures strong displacement up, acceptance above the entry
     and follow-through held for a long candidate."""
     import numpy as np
-    idx = pd.date_range("2026-10-27T00:00:00Z", periods=10,
+    # 24 bars: Wilder ATR (one ruler) needs >=14 bars or the
+    # reaction read is absent and judgment abstains on census
+    # alone; the early high keeps price in discount (EQ above
+    # the last close) so the governing census read agrees long.
+    idx = pd.date_range("2026-10-26T23:00:00Z", periods=24,
                         freq="5min")
-    close = np.linspace(99.6, 101.6, 10)
+    close = np.concatenate([
+        np.linspace(104.0, 99.6, 14),
+        np.linspace(99.8, 101.6, 10)])
     return pd.DataFrame(
         {"open": close - 0.05, "high": close + 0.1,
          "low": close - 0.1, "close": close,
-         "volume": np.full(10, 100.0)}, index=idx)
+         "volume": np.full(24, 100.0)}, index=idx)
 
 
 def _runner(tmp_path, *, equity=1100.0):
@@ -465,7 +471,7 @@ def test_global_max_positions_still_caps_the_sleeve(tmp_path):
                              chain_id="hs-a")
     assert refused and refused[-1]["reason_code"] == \
         "execution.order_path_refused"
-    assert "max positions reached (3/3)" in _notes(runner)
+    assert "position cap reached (3)" in _notes(runner)
     assert _status(runner, "hs-a") == "touched"
 
 

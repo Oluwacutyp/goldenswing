@@ -56,7 +56,10 @@ def _zigzag(direction, n, start, slope, amp, idx):
     return _frame(prices, idx)
 
 
-def _pullback_stack(*, h4_slope=0.4, forming_open="2026-10-14 08:00"):
+def _pullback_stack(*, h4_slope=0.1, forming_open="2026-10-14 08:00"):
+    # h4_slope 0.1: a pullback, not a first break — at 0.4 the
+    # H4 leg CHoCH/MSB-flips the D1 bias (survey 2.4 faster-clock
+    # correction) and the setup arms LONG continuation instead.
     """D1 -1, H4 +1 (pullback), H1 swing high nested in H4 resistance.
 
     H1 is shifted vertically so its most recent confirmed swing high
@@ -393,8 +396,8 @@ def test_status_shows_setup_state(tmp_path):
                          journal=runner.journal, mt5_control=runner)
     text = _mt5_status(ctx, []).text
     assert "Live Setup" in text
-    assert "ARMED SHORT" in text
+    assert "**ARMED** SHORT" in text  # hub bolds the verdict word
     assert "pullback" in text
     # The old screenshot showed only the H1 last bar; the stack
     # line proves all six TFs are live.
-    assert "bars (last closed, UTC)" in text
+    assert "timeframe" in text and "last bar" in text  # feed table (clarity pass)

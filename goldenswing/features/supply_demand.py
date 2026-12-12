@@ -83,7 +83,12 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
             base: list[int] = []
             j = t - 1
             while j >= 0 and len(base) < cfg.sd_base_max_bars:
-                b_atr = states[j].atr if states[j].atr > 0 else 1e-9
+                # Warm-up bars carry no Wilder ATR yet; judge the
+                # base against the departure bar's ATR (the ruler
+                # that qualified the departure), never 1e-9 —
+                # that made every base body "too big" and no zone
+                # could form in the first ATR window.
+                b_atr = states[j].atr if states[j].atr > 1e-9 else atr_t
                 if abs(close[j] - open_[j]) <= cfg.sd_base_body_atr * b_atr:
                     base.append(j)
                     j -= 1

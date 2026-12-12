@@ -37,7 +37,8 @@ def _frame(tf_minutes, start, count, *, base=100.0):
     open_ = close - 0.02 * np.cos(k)
     high = np.maximum(np.full(count, 103.0),
                         np.maximum(open_, close) + 0.1)
-    low = np.minimum(np.full(count, 99.0),
+    # 98.5: opposing low must clear the 1.50R planned floor
+    low = np.minimum(np.full(count, 98.5),
                        np.minimum(open_, close) - 0.1)
     return pd.DataFrame({"open": open_, "high": high, "low": low,
                          "close": close,

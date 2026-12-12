@@ -10,7 +10,7 @@ Failing-first tests for the ROSTER S2 Wave-2 re-scope experiments:
   (b) CONTROL REPRODUCTION — each playbook's standalone candidates()
       on the recorded OANDA XAUUSD H1 window (2024-10 -> 2026-10,
       11,987 bars) reproduce the audit's failing numbers exactly
-      (PF 0.68 / 0.84 / 0.67, negative in both halves).  The old
+      (PF 0.66 / 0.85 / 0.71 under the Wilder ruler, negative in both halves).  The old
       behaviour is the failure; the test pins it, it does not bless it.
   (c) NO VARIANT CLEARS — every audit-named re-scope variant
       (experiment.py: zone, zone+displacement, attainable-entry,
@@ -49,12 +49,15 @@ DATA = TREE / "data" / "OANDA_XAU_USD_H1_20241001_20261012.csv"
 EXPERIMENT = Path("/home/hatch/workspace/gs-roster-verify/prove/"
                   "failing-three/experiment.py")
 
-# Recorded standalone controls (audit §9-11, probe_control.log):
+# Recorded standalone controls (audit §9-11, probe_control.log),
+# re-measured 2026-12-12 under the Wilder ATR one ruler (the
+# ruler change moved candidate counts; every playbook still
+# fails: PF < 1.10, negative in both halves):
 # (trades, total R, PF, H1 R, H2 R).
 RECORDED = {
-    "v_reversal": (163, -39.4, 0.68, -18.6, -20.8),
-    "retracement_trap": (434, -48.7, 0.84, -14.8, -33.9),
-    "order_block": (495, -134.3, 0.67, -56.3, -78.0),
+    "v_reversal": (151, -40.2, 0.66, -20.9, -19.4),
+    "retracement_trap": (430, -44.2, 0.85, -14.4, -29.9),
+    "order_block": (480, -109.8, 0.71, -36.7, -73.1),
 }
 
 

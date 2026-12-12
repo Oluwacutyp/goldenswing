@@ -19,9 +19,10 @@ These tests pin, on journal-exact fixtures
   never produced;
 - WS2: the episode's two journal-exact Hot Scalp exhibits —
   the blocked long whose continuation objective was there all
-  along becomes a candidate (TP1 net R/R 1.456), and the one
-  whose only objective prices 1.126 stays blocked (the 1.20
-  floor was not lowered, no target invented);
+  along becomes a candidate (1.456R first leg rejected under
+  the 1.50R planned floor, 3.03R continuation selected), and
+  the one whose only objective prices 1.126 stays blocked
+  (floor not lowered, no target invented);
 - WS3: both of the window's scan candidates — live
   disposition observed / not_attempted, then silence — are
   preserved as tracked instances and end in named terminals
@@ -165,28 +166,31 @@ def test_hot_scalp_leg_exhibits(tmp_path):
     a = ex["A"]
     # Live: blocked at net_rr 0.0764 against a spent
     # micro-swing.  Current engine: the creation hierarchy is
-    # priced instead — TP1 selected at 1.456 net R/R.
+    # priced instead.  Under the 1.50R planned floor (owner
+    # order 2026-12-07) the 1.456R first leg is rejected and
+    # the continuation objective is the selected target.
     assert a["event"] == "candidate"
     assert a["hierarchy"] == [3955.51, 3964.50]
     assert a["legs"][0]["price"] == 3955.51
-    assert a["legs"][0]["verdict"] == "selected"
+    assert a["legs"][0]["verdict"] == "rejected"
     assert a["legs"][0]["net_rr"] == pytest.approx(1.4562, abs=1e-3)
-    assert a["legs"][1]["verdict"] == "viable"
+    assert a["legs"][1]["verdict"] == "selected"
+    assert a["legs"][1]["net_rr"] == pytest.approx(3.0318, abs=1e-3)
     assert a["legacy"]["net_rr"] == pytest.approx(0.0764, abs=1e-3)
     assert a["legacy"]["verdict"] == "blocked"
     b = ex["B"]
-    # Survey finding 1.4: B's one true objective prices at 1.126R
-    # net — below the old 1.20R floor, a real scalp.  The floor no
-    # longer kills the setup; the candidate promotes with the
-    # measured reward carried (the legacy shadow still records the
-    # old block at 0.096R).
-    assert b["event"] == "candidate"
-    assert b["plan_kind"] == "standard"
-    assert b["legs"] == [{"price": 4022.522, "verdict": "selected",
+    # B's one true objective prices at 1.126R net — below the
+    # 1.50R planned floor (owner order 2026-12-07, superseding
+    # survey finding 1.4's promote-anyway shape).  It stays
+    # blocked with the named geometry reason; the legacy shadow
+    # still records the old block at 0.096R.
+    assert b["event"] == "candidate_blocked"
+    assert b["reason_code"] == "geometry.below_planned_floor"
+    assert b["plan_kind"] == "blocked"
+    assert b["legs"] == [{"price": 4022.522, "verdict": "rejected",
                           "net_rr": pytest.approx(1.1264, abs=1e-3)}]
     assert b["legacy"]["verdict"] == "blocked"
     assert b["legacy"]["net_rr"] == pytest.approx(0.0963, abs=1e-3)
-    assert "headline_net_rr" not in b
     # The window census behind the exhibits (journal facts).
     assert facts["geometry_blocked_by_direction"] == {"1": 78, "-1": 9}
     assert facts["geometry_blocked_total"] == 121

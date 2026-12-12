@@ -396,18 +396,16 @@ def test_clear_ignores_age_young_and_old(tmp_path):
 
 
 def test_two_starts_both_clear_the_other_and_spawn(tmp_path):
-    """[FF] Two supervisors starting seconds apart BOTH clear
-    the other and spawn — neither yields. (Was
-    test_simultaneous_starts_converge_to_one_engine: the
-    engine-claim convergence half is DELETED with the claim —
-    there is no second mechanism anymore. The known edge,
-    named not hidden: two starts in the SAME instant could
-    clear each other and leave nothing running; starting again
-    recovers. No machinery is built for it.)"""
+    """Two supervisors starting seconds apart converge on the
+    NEWEST start (2026-12-08 mutual-kill fix): the older start
+    never clears the younger one (both clearing each other left
+    nothing running), and the younger start clears the older.
+    Neither yields or exits — both spawn; the clear is the only
+    duplicate mechanism."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
-    # Older start (self 10s old, other 5s old = newer): clears
-    # the newer one and proceeds.
+    # Older start (self 10s old, other 5s old = newer): does
+    # NOT clear the newer one, still spawns.
     rows = [_cim_row(os.getpid(),
                      _wmi_ts(now - timedelta(seconds=10)), _SUP_CMD),
             _cim_row(5555,
@@ -418,7 +416,7 @@ def test_two_starts_both_clear_the_other_and_spawn(tmp_path):
                              max_attempts=1)
     assert rc == 1
     assert len(spawn.calls) == 1
-    assert fake.taskkills == [5555]
+    assert fake.taskkills == []
     # Newer start (self 5s old, other 10s old = older): clears
     # the older one and proceeds too.
     rows = [_cim_row(os.getpid(),
@@ -432,16 +430,15 @@ def test_two_starts_both_clear_the_other_and_spawn(tmp_path):
     assert rc == 1
     assert len(spawn.calls) == 1
     assert fake.taskkills == [5555]
-    assert len(_clear_records(tmp_path)) == 2
+    assert len(_clear_records(tmp_path)) == 1
 
 
 def test_dateless_other_is_cleared(tmp_path):
-    """[FF] A dateless other supervisor (no CreationDate — the
-    live box has produced dateless rows) is CLEARED like any
-    other: an unprovable age is no veto and no yield. (Was
-    test_takeover_dateless_other_yields: the takeover record's
-    other_age_seconds goes with the machinery — the clear
-    record just names the kill.)"""
+    """A dateless other supervisor (no CreationDate — the live
+    box has produced dateless rows) is NEVER a clear target
+    (2026-12-08): it proves no age, so it cannot be proven
+    older; clearing it risks the mutual kill. It is named and
+    skipped, and this start spawns anyway — no veto, no yield."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD),
@@ -452,10 +449,8 @@ def test_dateless_other_is_cleared(tmp_path):
                              max_attempts=1)
     assert rc == 1
     assert len(spawn.calls) == 1
-    assert fake.taskkills == [4444]
-    recs = _clear_records(tmp_path)
-    assert len(recs) == 1
-    assert recs[0]["terminated"] == [4444]
+    assert fake.taskkills == []
+    assert 4444 in fake.live
     assert [r for r in _journal_records(tmp_path)
             if r.get("type") == "supervisor_already_running"] == []
 
@@ -530,12 +525,10 @@ def test_partial_table_missing_stale_supervisor_still_converges(
 
 
 def test_dateless_and_dated_supervisors_both_cleared(tmp_path):
-    """[FF] A dateless other supervisor vetoes NOTHING anymore
-    — it is cleared in the same sweep as the genuinely stale
-    dated one (dateless sorts first, so it goes first), and
-    the start spawns. (Was
-    test_dateless_row_does_not_veto_stale_takeover: one clear
-    record now, not one takeover record per supervisor.)"""
+    """A dateless other supervisor vetoes NOTHING — the
+    genuinely stale dated one is cleared in the same sweep,
+    the dateless row is named and skipped (age unprovable,
+    2026-12-08), and the start spawns."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
     old = now - timedelta(hours=8)
@@ -548,12 +541,12 @@ def test_dateless_and_dated_supervisors_both_cleared(tmp_path):
                              max_attempts=1)
     assert rc == 1
     assert len(spawn.calls) == 1
-    assert fake.taskkills == [4444, 5555]
-    assert 4444 not in fake.live
+    assert fake.taskkills == [5555]
+    assert 4444 in fake.live
     assert 5555 not in fake.live
     recs = _clear_records(tmp_path)
     assert len(recs) == 1
-    assert recs[0]["terminated"] == [4444, 5555]
+    assert recs[0]["terminated"] == [5555]
 
 
 def test_three_stale_supervisors_all_cleared(tmp_path):

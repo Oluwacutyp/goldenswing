@@ -82,7 +82,7 @@ def _order_runner(tmp_path, *, tick_time="2026-10-14 14:25:00",
 def _sig():
     return SimpleNamespace(
         direction=-1, index=0, score=60.0, entry_ref=96.0,
-        invalidation=100.0, targets=[90.0], atr=2.0, factors=[],
+        invalidation=100.0, targets=[89.0], atr=2.0, factors=[],  # 1.50R floor: 90 paid 1.41R net
         kind="qm")
 
 

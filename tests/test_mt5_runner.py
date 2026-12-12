@@ -75,7 +75,22 @@ def _runner(tmp_path, *, feed=None, executor=None, **cfg_kw):
         # by test_news_calendar.py.
         news_pause_enabled=False,
         **cfg_kw)
-    return MT5Runner(cfg, feed=feed, executor=executor)
+    runner = MT5Runner(cfg, feed=feed, executor=executor)
+    # Weekend clock pin: with no tick in hand the order path's
+    # market-open calendar reads the wall clock, so a Saturday
+    # run refuses every order as "weekly close" (the same class
+    # as the news-pause pin above).  Pin the evaluation tick to
+    # a midweek instant only when the real market is closed;
+    # weekday runs are untouched.  Tests that drive their own
+    # tick overwrite _last_tick as before.
+    from datetime import datetime, timezone
+
+    from goldenswing.live.market_hours import xauusd_market_open
+    if not xauusd_market_open(datetime.now(timezone.utc)):
+        runner._last_tick = {
+            "time": "2026-10-14T12:00:00+00:00",
+            "mid": 2000.0, "bid": 1999.85, "ask": 2000.15}
+    return runner
 
 
 def test_demo_guard_refuses_real_account(tmp_path):
@@ -142,8 +157,11 @@ def test_refresh_bars_only_on_boundary_cross(tmp_path):
         def __init__(self):
             self.fetches = 0
 
-        def fetch_new_all(self, cursors):
-            self.fetches += 1
+        def fetch_new_all(self, cursors, tfs=None):
+            # M1 refreshes on its own minute clock (audit P4);
+            # this test counts H1 boundary fetches only.
+            if tfs is None or "H1" in tfs:
+                self.fetches += 1
             empty = pd.DataFrame(
                 columns=["open", "high", "low", "close", "volume",
                          "real_volume", "spread"])

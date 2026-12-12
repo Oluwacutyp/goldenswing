@@ -150,7 +150,8 @@ def _funnel_runner(tmp_path):
     unrelated to the gates under test (entry 2001.8 chases a swept
     Asia high on the flat frame).  Its own behaviour is pinned by
     its own tests elsewhere."""
-    return _runner(tmp_path, manipulation_filter=False)
+    return _runner(tmp_path, manipulation_filter=False,
+                   reader_enabled=False)
 
 
 def _drive_one(runner, pb, *, zone_d=None, verdict=None, score=None,
@@ -430,7 +431,7 @@ def test_risk_guard_still_caps_at_three(tmp_path):
         _StubPlaybook(), _sig(), {}, verdict=_verdict(), entry_bar=29,
         score=_high_score(), zone_d=_zone_d())
     assert len(runner.executor.orders) == 0
-    assert "max positions" in (tmp_path / "mt5_journal.jsonl").read_text()
+    assert "position cap reached" in (tmp_path / "mt5_journal.jsonl").read_text()
 
 
 def test_layer_skips_the_max_positions_leg_only(tmp_path):

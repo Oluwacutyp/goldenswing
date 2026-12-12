@@ -83,7 +83,8 @@ def _frames_with_structure(frames):
     """Same frames, but the last M5 bar prints a high beyond the
     zone edge — structure has formed, so a hierarchy exists."""
     m5 = frames["M5"].copy()
-    m5.iloc[-1] = [100.6, 101.0, 100.5, 100.8, 100.0]
+    # high 103: target must clear the 1.50R planned floor
+    m5.iloc[-1] = [100.6, 103.0, 100.5, 100.8, 100.0]
     return {**frames, "M5": m5}
 
 
@@ -127,7 +128,7 @@ def test_no_target_defers_instead_of_terminating(tmp_path):
                   and e.get("setup_id") == _SID]
     assert len(candidates) == 1, \
         f"deferred setup never promoted: {candidates}"
-    assert candidates[0]["target_reference"] == 101.0
+    assert candidates[0]["target_reference"] == 103.0
 
 
 def test_repeated_no_target_ticks_emit_one_deferral(tmp_path):
@@ -172,7 +173,7 @@ def test_no_target_defers_on_legacy_path_too(tmp_path):
                   and e.get("setup_id") == _SID]
     assert len(candidates) == 1, \
         f"deferred setup never promoted: {candidates}"
-    assert candidates[0]["target_reference"] == 101.0
+    assert candidates[0]["target_reference"] == 103.0
 
 
 def test_hierarchy_present_still_promotes_without_deferral(tmp_path):

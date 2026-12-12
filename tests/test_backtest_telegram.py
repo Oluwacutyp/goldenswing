@@ -25,6 +25,9 @@ class _FakeJournal:
     def records(self):
         return list(self._records)
 
+    def iter_records(self):
+        return iter(list(self._records))
+
 
 def _open_close_records():
     return [

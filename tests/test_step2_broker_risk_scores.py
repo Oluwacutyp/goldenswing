@@ -106,7 +106,7 @@ def test_decay_skips_no_floor_route_and_keeps_pending(tmp_path):
     skip_notes = [n for n in _notes(runner)
                   if "decay skipped" in n.get("text", "")]
     assert skip_notes, "exemption must be journalled, never silent"
-    assert "no score floor" in skip_notes[0]["text"]
+    assert "not re-scoreable" in skip_notes[0]["text"]
 
 
 # ------------------------------------------------- fill-open record truth

@@ -318,9 +318,9 @@ def test_setup_zone_on_wide_charts_lines_on_tight_charts():
             f"{tf} must not carry three crammed setup lines")
         zone = next(ov for ov in bundle.charts[tf].overlays
                     if ov.kind == "zone")
-        assert zone.price == pytest.approx(4320.64, abs=0.01)
+        assert zone.price == pytest.approx(4320.66, abs=0.01)  # Wilder-buffered stop
         assert zone.price_end == pytest.approx(4330.395, abs=0.01)
-        assert "4320.64" in zone.label and "4330.40" in zone.label
+        assert "4320.66" in zone.label and "4330.40" in zone.label
     for tf in ("M15", "M5"):
         kinds = {ov.kind for ov in bundle.charts[tf].overlays}
         assert {"entry", "stop", "target"} <= kinds, (

@@ -193,6 +193,22 @@ def _place(tmp_path, **runner_kw):
     return runner, stats
 
 
+def _halted_state():
+    """Latched daily-drawdown halt dated TODAY: a drawdown halt
+    belongs to its day and the day roll clears it (owner
+    correction 2026-11-09), so a fixed 2026-12-04 state stops
+    being halted the next morning."""
+    today = datetime.now(timezone.utc).date()
+    return {"day": today.isoformat(), "day_start_balance": 59.28,
+            "day_realized": 0.0,
+            "week": today.strftime("%G-W%V"),
+            "week_start_balance": 59.28, "week_realized": 0.0,
+            "peak_balance": 59.28, "consecutive_losses": 0,
+            "halted": True, "halt_reason": "drawdown 15.1% "
+            "from day start", "halt_causes": ["drawdown"],
+            "trades_today": 0}
+
+
 # ------------------------------------------------------- control
 def test_live_shaped_take_places_limit_at_3725(tmp_path):
     """CONTROL (failing-first): the card's TAKE becomes a resting
@@ -241,13 +257,7 @@ def test_real_news_calendar_is_open_at_1504_utc(tmp_path):
 def test_halted_risk_state_refuses_the_take(tmp_path):
     """A latched halt on the live risk-state file refuses every
     take inside the order path — after the TAKE alert was sent."""
-    halted = {"day": "2026-12-04", "day_start_balance": 59.28,
-              "day_realized": 0.0, "week": "2026-W49",
-              "week_start_balance": 59.28, "week_realized": 0.0,
-              "peak_balance": 59.28, "consecutive_losses": 0,
-              "halted": True, "halt_reason": "drawdown 15.1% "
-              "from day start", "halt_causes": ["drawdown"],
-              "trades_today": 0}
+    halted = _halted_state()
     runner, stats = _place(tmp_path, halted_state=halted)
     assert runner.executor.orders == []
     assert stats.get("pending", 0) == 0
@@ -362,13 +372,7 @@ def test_refused_take_reaches_owner_with_reason(tmp_path):
     "rejected" and _announce_assessment drops it — the owner
     sees the TAKE alert and then silence, and the reason sits
     only in the EC2 journal."""
-    halted = {"day": "2026-12-04", "day_start_balance": 59.28,
-              "day_realized": 0.0, "week": "2026-W49",
-              "week_start_balance": 59.28, "week_realized": 0.0,
-              "peak_balance": 59.28, "consecutive_losses": 0,
-              "halted": True, "halt_reason": "drawdown 15.1% "
-              "from day start", "halt_causes": ["drawdown"],
-              "trades_today": 0}
+    halted = _halted_state()
     sender = RecordingSender()
     runner, record, ores, ocode = _refused_terminal_record(
         tmp_path, sender, halted)
