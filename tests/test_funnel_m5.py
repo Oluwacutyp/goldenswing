@@ -462,7 +462,7 @@ def test_registry_consistency_and_killability(tmp_path):
     # the partition is roster ∪ native ∪ vol ∪ trend ∪ auction (the
     # scheduled-shadow families sit deliberately outside
     # the trigger path).
-    assert len(PLAYBOOK_NAMES) == 36  # +2 Pass 7a vol family, +2 Pass 7b trend family, +3 Pass 7c auction family, +2 Pass 7d mean reversion family, +4 Pass 7e session family, +3 consolidated-desk (qm_m15, qm_m15_daily, levels_h4_sup_buy), +1 FvgGold FVG (fvg_edge_m15), +1 levels_qm (was missing from the evidence map)
+    assert len(PLAYBOOK_NAMES) == 43  # +2 Pass 7a vol family, +2 Pass 7b trend family, +3 Pass 7c auction family, +2 Pass 7d mean reversion family, +4 Pass 7e session family, +3 consolidated-desk (qm_m15, qm_m15_daily, levels_h4_sup_buy), +1 FvgGold FVG (fvg_edge_m15), +1 levels_qm (was missing from the evidence map), +7 registered earners 2026-12-12 (owner_shape, breaker_seq, two_touch_seq, mm_displacement, kijun_bounce, double_top, sweep_reclaim_a)
     assert {s.name for s in ROSTER_SPECS} | {
         s.name for s in NATIVE_SPECS} | {
         s.name for s in TREND_SPECS} | {

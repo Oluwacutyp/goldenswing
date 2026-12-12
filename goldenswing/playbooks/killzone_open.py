@@ -3,13 +3,16 @@
 Definition (precise, causal, no repainting):
 
 The day partitions into DST-aware sessions (reader/session_timeframes:
-asia -> london -> overlap -> newyork -> off).  Two opens drive the
-day: London open and New York open (the first OVERLAP bar).  Each
-open trades the same structure:
+asia -> london -> overlap -> newyork -> off).  Every session open
+trades the same structure (extension measured 2026-12-12,
+gs-coverage-blind-verify: asia extras 83 +34.26R, newyork 26
++22.24R, both halves positive; off-hours stays gated, n=8 with
+a negative second half):
 
   1. PRE-RANGE — the high/low of the session block that just ended:
-     Asia block for the London open, London block for the NY open
-     (first overlap bar).  The pre-range is fixed at the session
+     the block that just ended (off block for the Asia open, Asia
+     for London, London for overlap, overlap for New York).  The
+     pre-range is fixed at the session
      boundary, before any open-drive bar can touch it.
   2. BREAKOUT — in the opening session, a bar CLOSES beyond the
      pre-range edge with displacement (body >= 0.5 x ATR14).  The
@@ -32,7 +35,7 @@ without a retest — an open drive that never retests is not chased.
 Why this is not trendline_retest: trendline retest enters on a
 return touch of a broken TRENDLINE (a diagonal, any session).  The
 killzone open enters on a return touch of a SESSION-RANGE edge at a
-session open (a horizontal, two opens only).  Different levels,
+session open (a horizontal).  Different levels,
 different clock.
 
 Exits: shared discipline (common.py) — stop = invalidation +/- 0.25
@@ -102,8 +105,10 @@ BREAKOUT_BODY_ATR = 0.5
 RETEST_BARS = 6
 #: Retest wick tolerance below the broken edge (x ATR).
 RETEST_TOLERANCE_ATR = 0.5
-#: Sessions that arm an open-drive setup (London open, NY open).
-OPEN_SESSIONS = ("london", "overlap")
+#: Sessions that arm an open-drive setup.  Extended 2026-12-12
+#: (owner order; coverage-blind A/B: asia +34.26R n=83, newyork
+#: +22.24R n=26 extras, both halves positive).  Off stays gated.
+OPEN_SESSIONS = ("asia", "london", "overlap", "newyork")
 #: Default exit arm for candidates(): "control" (fixed 1.5R, the
 #: validated exit) or "ladder" (Nina ladder).  Set by the Wave-1
 #: Group A A/B in tests/test_gs_roster_killzone_judas.py — the

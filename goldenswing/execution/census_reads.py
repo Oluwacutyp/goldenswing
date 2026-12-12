@@ -97,6 +97,11 @@ RECORDED_ONLY_REASONS = {
         "re-measured 2026-12-12)"),
     "relative_strength": (
         "not measurable — no DXY peer in the replay population"),
+    "internal_external_structure": (
+        "downside-filter evidence only — counter-internal "
+        "pullback trap -0.104R both halves negative, fractal "
+        "align 0/+4 chasing (breadth lane 2026-12-12); rides "
+        "candidate context, never a vote"),
     "engulfing": (
         "no weight earned — too rare (levels: for n=3) and the "
         "against read moved the wrong way (+0.24R)"),

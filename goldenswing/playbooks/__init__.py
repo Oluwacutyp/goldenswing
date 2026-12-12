@@ -23,6 +23,13 @@ from .levels_qm import LevelsQMPlaybook
 from .macd_momentum import MacdMomentumPlaybook
 from .narrative import NarrativePlaybook
 from .order_block import OrderBlockPlaybook
+from .owner_shape import OwnerShapePlaybook
+from .registered_earners import (BreakerSeqPlaybook,
+                                 DoubleTopPlaybook,
+                                 KijunBouncePlaybook,
+                                 MMDisplacementPlaybook,
+                                 SweepReclaimAPlaybook,
+                                 TwoTouchSeqPlaybook)
 from .levels_h4 import LevelsH4SupBuyPlaybook
 from .qm_d1 import QMD1Playbook
 from .qm_m15 import QMM15Playbook
@@ -118,5 +125,12 @@ __all__ = [
     "KillzoneOpenPlaybook",
     "LevelsQMPlaybook",
     "MacdMomentumPlaybook",
+    "OwnerShapePlaybook",
+    "BreakerSeqPlaybook",
+    "TwoTouchSeqPlaybook",
+    "MMDisplacementPlaybook",
+    "KijunBouncePlaybook",
+    "DoubleTopPlaybook",
+    "SweepReclaimAPlaybook",
     "NarrativePlaybook",
 ]

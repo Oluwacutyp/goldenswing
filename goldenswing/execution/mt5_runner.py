@@ -58,6 +58,7 @@ import os
 import math
 import secrets
 import subprocess
+from typing import ClassVar
 import threading
 import time
 import uuid
@@ -190,21 +191,25 @@ from ..live.regime import classify_regime
 from ..live.volume import volume_features
 from ..reader.session_timeframes import (
     compose as _compose_session, session_of)
-from ..playbooks import (FVGEdgeM15Playbook, FVGLimitPlaybook,
+from ..playbooks import (BreakerSeqPlaybook, DoubleTopPlaybook,
+                         FVGEdgeM15Playbook, FVGLimitPlaybook,
                          FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
-                         KillzoneOpenPlaybook,
+                         KillzoneOpenPlaybook, KijunBouncePlaybook,
                          LevelsH4SupBuyPlaybook, LevelsQMPlaybook,
-                         NarrativePlaybook,
-                         OrderBlockPlaybook, QMD1Playbook,
+                         MMDisplacementPlaybook, NarrativePlaybook,
+                         OrderBlockPlaybook, OwnerShapePlaybook,
+                         QMD1Playbook,
                          QMM15DailyPlaybook, QMM15Playbook,
                          QMM5Playbook,
                          RangeCompressionBreakoutPlaybook,
                          RangeMeanReversionPlaybook, RangeQMPlaybook,
                          RangeSweepReclaimPlaybook,
                          RetracementTrapPlaybook,
+                         SweepReclaimAPlaybook,
                          SweepReversalPlaybook, TrendlineRetestPlaybook,
-                         TurtleSoupPlaybook, VReversalPlaybook)
+                         TurtleSoupPlaybook, TwoTouchSeqPlaybook,
+                         VReversalPlaybook)
 from ..playbooks.base import EngineContext
 from .entry_gates import (
     DEFAULT_SESSION_MULTIPLIERS, EntryGate, EntryGateConfig,
@@ -2359,6 +2364,14 @@ class MT5Runner:
         self._levels_h4_disabled_noted: bool = False
         self._fvg_edge_m15_disabled_noted: bool = False
         self._levels_qm_disabled_noted: bool = False
+        # Registered earners (owner order 2026-12-12): measured
+        # composition shapes live on desk-native routes.
+        for _earner in ("owner_shape", "breaker_seq",
+                        "two_touch_seq", "mm_displacement",
+                        "kijun_bounce", "double_top",
+                        "sweep_reclaim_a"):
+            setattr(self, f"_{_earner}_last_logged", -1)
+            setattr(self, f"_{_earner}_disabled_noted", False)
         # Journal-derived restart idempotency (afresh: no sidecar,
         # no marks) — the set of instance keys this engine has
         # already routed, derived from the journal's own
@@ -9041,6 +9054,12 @@ class MT5Runner:
                               self._stack.frames.get("M15"),
                               self._stack.frames.get("H4"), stats,
                               source="warmup_scan")
+            for _earner in self._EARNERS:
+                self._warmup_step(
+                    _earner,
+                    lambda stats, _n=_earner: self._run_earner(
+                        _n, stats, source="warmup_scan"),
+                    stats, source="warmup_scan")
             # Phase 2 (P0-3): the scheduled roster evaluations run
             # once at warm start too — every playbook's evaluation
             # (or its honest not_eligible reason) is on record from
@@ -11593,8 +11612,10 @@ class MT5Runner:
                 self._run_levels_qm(
                     self._stack.frames.get("M15"),
                     self._stack.frames.get("H4"), stats)
+                self._run_earners("M15", stats)
             if tf == "H1":
                 h1_accepted += accepted
+                self._run_earners("H1", stats)
         # Phase 2b — the derived owned frames (audit P4): H2 from
         # the freshly closed H1 bars, M3 from the freshly closed
         # M1 bars.  Same refresh, same as_of: a lower close
@@ -28088,6 +28109,49 @@ class MT5Runner:
             source=source, cursor_attr="_levels_qm_last_logged",
             disabled_attr="_levels_qm_disabled_noted",
             style_key="intraday")
+
+    #: Registered earners: name -> (class, clock).  Owner order
+    #: 2026-12-12 — measured composition shapes, live desk-native.
+    _EARNERS: ClassVar[dict] = {
+        "owner_shape": (OwnerShapePlaybook, "M15"),
+        "breaker_seq": (BreakerSeqPlaybook, "M15"),
+        "two_touch_seq": (TwoTouchSeqPlaybook, "M15"),
+        "mm_displacement": (MMDisplacementPlaybook, "M15"),
+        "kijun_bounce": (KijunBouncePlaybook, "M15"),
+        "double_top": (DoubleTopPlaybook, "H1"),
+        "sweep_reclaim_a": (SweepReclaimAPlaybook, "M15"),
+    }
+
+    def _run_earner(self, name, stats: dict | None = None, *,
+                    source: str = _lifecycle.SOURCE_LIVE_CLOSE
+                    ) -> list[dict]:
+        """One registered earner on its native clock: REAL frames
+        threaded via set_frames (M5/H1/H4/D1), scan on its own
+        clock's frame, desk-native route (geometry floor +
+        judgment + desk like every native route)."""
+        cls, clock = self._EARNERS[name]
+        pb = cls()
+        try:
+            pb.set_frames(self._stack.frames.get("M5"),
+                          self._stack.frames.get("H1"),
+                          self._stack.frames.get("H4"),
+                          self._stack.frames.get("D1"))
+        except TypeError:
+            # owner_shape's set_frames takes (m5, h1, h4).
+            pb.set_frames(self._stack.frames.get("M5"),
+                          self._stack.frames.get("H1"),
+                          self._stack.frames.get("H4"))
+        return self._run_desk_native(
+            name, pb, self._stack.frames.get(clock), clock, stats,
+            source=source, cursor_attr=f"_{name}_last_logged",
+            disabled_attr=f"_{name}_disabled_noted",
+            style_key="intraday")
+
+    def _run_earners(self, clock, stats: dict | None = None, *,
+                     source: str = _lifecycle.SOURCE_LIVE_CLOSE):
+        for name, (_cls, earner_clock) in self._EARNERS.items():
+            if earner_clock == clock:
+                self._run_earner(name, stats, source=source)
 
     def _execute_consolidated_candidate(self, pb, sig, df, stats, *,
                                 name: str, clock: str,

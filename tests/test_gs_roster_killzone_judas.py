@@ -64,10 +64,15 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
 # window, so the killzone retest tolerance (0.5x ATR) is tighter
 # and 9 candidates no longer pass; the judas sweep gate drops 1.
 #   killzone_open: 182 trades, +107.4R, PF 2.32, halves +52.2/+55.2
+# Session extension 2026-12-12 (owner order; coverage-blind A/B on
+# the MT5 export: asia +34.26R / newyork +22.24R extras, both halves
+# positive; off gated): OPEN_SESSIONS asia/london/overlap/newyork.
+# Re-measured on this OANDA window: 391 trades, +249.5R, PF 2.53,
+# halves +133.2/+116.3 (asia 141, london 80, overlap 102, NY 68).
 #   judas_swing:    97 trades,  +48.2R, PF 2.01, halves +21.5/+26.7
 RECORDED = {
-    "killzone_open": {"trades": 182, "total_r": 107.4, "pf": 2.32,
-                      "h1": 52.2, "h2": 55.2},
+    "killzone_open": {"trades": 391, "total_r": 249.5, "pf": 2.53,
+                      "h1": 133.2, "h2": 116.3},
     "judas_swing": {"trades": 97, "total_r": 48.2, "pf": 2.01,
                     "h1": 21.5, "h2": 26.7},
 }

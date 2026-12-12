@@ -1,0 +1,479 @@
+"""Registered earners — measured producers wired live 2026-12-12.
+
+Owner order (2026-12-12 07:00 MST): "When we are building we are
+building everything to actually work. I'm not interested in keeping
+anything for decorations."  The shapes that measured positive in
+composition (never solo pass/fail theatre) are registered into the
+live desk here, each producer running the EXACT measured pipeline
+of its lane — definitions are imported, never redefined:
+
+- ``breaker_seq`` / ``two_touch_seq``: conviction-sequenced
+  triggers (sequence lane: breaker +0.170R n=70, two_touch
+  +0.179R n=62, threshold 3.0, HTF bias, validity by conviction).
+- ``mm_displacement``: market-maker pool sweep -> draw-on-liquidity
+  bias -> displacement entry with structure+confirmation
+  re-judgment (+0.390R PF 2.01 n=34, both halves positive).
+- ``kijun_bounce``: H1 Kijun level bounce inside HTF SMA bias
+  (+0.181R PF 1.34 n=91; Ichimoku's own bias score measured
+  harmful and is NOT used).
+- ``double_top``: H1 double-top neckline break (+0.385R PF 2.01
+  n=20; double bottom measured negative and is NOT produced).
+- ``sweep_reclaim_a``: sweep-reclaim strict A+-only (+0.085R
+  n=212 both halves positive; B grade measured -0.23R and is
+  never produced).
+
+``owner_shape`` (+0.091R) lives in owner_shape.py.  The MACD
+momentum engine stays UNREGISTERED: measured -0.046R — registering
+a losing engine is not "working", it is bleeding; its surface
+stays, its orders never exist.
+
+Internal/external structure (breadth lane) rides every candidate
+as downside-filter EVIDENCE (external with the trade + internal
+BOS against = the measured trap state -0.104R; fractal alignment
+0/+4 = chasing) and as a census recorded-only family.  It is not
+a hard gate: the measured cells were on other populations, and
+gating would change the shapes that earned.
+
+Live scan window: producers scan the last ``SCAN_BARS`` bars of
+their clock (definitions unchanged inside the window; indices are
+offset back to frame coordinates).  Without threaded frames a
+producer returns [] — direction/structure cannot be measured,
+never guessed.  One active trade at a time (the non-overlap shape
+every lane measured).  Geometry floor legs ride the candidate;
+refusal stays with the desk.
+"""
+from __future__ import annotations
+
+import pandas as pd
+
+from ..backtest.harness import Outcome
+from ..contextmap import HuntingGround
+from ..golden.detector import GoldenSignal
+from ..live.atr import atr_series
+from .base import Candidate, EngineContext, Playbook
+from .market_maker import build_context, gen_pools, gen_triggers
+from .owner_method import Trigger, simulate
+from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
+from .sequence_composition import conviction_sequence_triggers, mm2_triggers
+from .strategy_breadth import chart_pattern_trades, ichimoku_trades, structure_states
+from .sweep_reclaim import detect as sweep_detect
+from .sweep_reclaim import simulate as sweep_simulate
+
+SCAN_BARS = 1600
+_TIMEOUT = 96
+
+
+def _norm(df):
+    """Frame with a real ``time`` column (runner frames carry a
+    DatetimeIndex; lane pipelines read df["time"])."""
+    if df is None or len(df) == 0:
+        return None
+    if "time" in df.columns:
+        return df
+    out = df.copy()
+    out["time"] = pd.DatetimeIndex(df.index)
+    return out
+
+
+def _times(df) -> pd.DatetimeIndex:
+    if isinstance(df.index, pd.DatetimeIndex):
+        return df.index
+    return pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True))
+
+
+class _EarnerBase(Playbook):
+    live = True
+    live_threshold = 0.0
+    session_scope = "any"
+    hunting_ground = HuntingGround()
+    regime_scope = "both"
+    target_r = 1.5
+    measured = ""
+
+    def __init__(self, *, spread: float = 0.24) -> None:
+        self.spread = float(spread)
+        self._m5 = self._h1 = self._h4 = self._d1 = None
+
+    def set_frames(self, m5_df=None, h1_df=None, h4_df=None,
+                   d1_df=None) -> None:
+        self._m5, self._h1 = _norm(m5_df), _norm(h1_df)
+        self._h4, self._d1 = _norm(h4_df), _norm(d1_df)
+
+    @property
+    def frames_threaded(self) -> bool:
+        return all(f is not None and len(f) for f in
+                   (self._m5, self._h1, self._h4))
+
+    # -- subclass hook: (frame, offset, [(Trigger, evidence), ...])
+    def _triggers(self, frame):  # pragma: no cover - overridden
+        raise NotImplementedError
+
+    def _structure_evidence(self, m15, offset):
+        """Internal/external downside-filter read per M15 bar."""
+        if not self.frames_threaded:
+            return None
+        try:
+            ext, internal, align = structure_states(
+                m15, self._m5, self._h1, self._h4)
+        except Exception:  # noqa: BLE001 — evidence only; absence labelled None
+            return None
+        return ext, internal, align
+
+    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        frame = _norm(ctx.df)
+        if frame is None or len(frame) < 320:
+            return []
+        if not self.frames_threaded:
+            return []
+        offset = max(0, len(frame) - SCAN_BARS)
+        scan = frame.iloc[offset:].reset_index(drop=True)
+        if "time" not in scan.columns:
+            scan = _norm(frame.iloc[offset:])
+            scan = scan.reset_index(drop=True)
+        try:
+            pairs = self._triggers(scan)
+        except Exception:  # noqa: BLE001 — fail closed, never guess
+            return []
+        times = _times(frame)
+        atr = atr_series(frame["high"].to_numpy(float),
+                         frame["low"].to_numpy(float),
+                         frame["close"].to_numpy(float))
+        struct = (self._structure_evidence(scan, offset)
+                  if self._scan_tf == "M15" else None)
+        out: list[Candidate] = []
+        active_until = -1
+        for trig, evidence in sorted(pairs, key=lambda p: p[0].index):
+            i = trig.index + offset
+            d = trig.direction
+            if i <= active_until or i >= len(frame):
+                continue
+            full = Trigger(trig.kind, i, d, trig.entry, trig.stop,
+                           trig.target, trig.zone)
+            sim = simulate(frame, full, spread=self.spread,
+                           timeout=_TIMEOUT)
+            if sim is None:
+                if i != len(frame) - 1:
+                    continue
+                risk = abs(full.entry - full.stop)
+                sim = {"r": -self.spread / risk if risk > 0 else 0.0,
+                       "exit": i, "why": "open"}
+            exit_idx, why = int(sim["exit"]), str(sim["why"])
+            if (why == "timeout" and exit_idx == len(frame) - 1
+                    and i + 1 + _TIMEOUT > len(frame)):
+                why = "open"
+            active_until = exit_idx
+            atr_i = float(atr[i])
+            legs = floor_legs(full.entry, full.stop, full.target,
+                              d, atr_i)
+            ev = dict(evidence)
+            ev["measured"] = self.measured
+            if struct is not None and trig.index < len(struct[0]):
+                ext, internal, align = (int(struct[0][trig.index]),
+                                        int(struct[1][trig.index]),
+                                        int(struct[2][trig.index]))
+                ev["structure"] = {
+                    "external": ext, "internal": internal,
+                    "fractal_align": align,
+                    "trap_counter_internal": bool(
+                        ext == d and internal == -d),
+                    "chasing_align": bool(align * d in (0, 4)),
+                }
+            context = {
+                "entry": full.entry, "stop": full.stop,
+                "target": full.target, "targets": [full.target],
+                "direction": d, **legs,
+                self.name: ev,
+                "score": SLEEVE_BASE_SCORE,
+                "score_kind": "sleeve_placeholder",
+            }
+            verdict = ("signal" if legs["floor_passed"]
+                       else "rejected")
+            context["assessment"] = {
+                "verdict": verdict,
+                "render": (
+                    f"{verdict.upper()} {self.name} "
+                    f"{'LONG' if d > 0 else 'SHORT'} @ "
+                    f"{full.entry:.2f} stop {full.stop:.2f} "
+                    f"target {full.target:.2f} "
+                    f"({self.target_r:.1f}R) — {self.measured}"),
+            }
+            sig = GoldenSignal(
+                index=i, timestamp=times[i], direction=d,
+                score=SLEEVE_BASE_SCORE, kind=self.name,
+                factors=[self.name, str(ev.get("trigger", trig.kind))],
+                entry_zone=(full.entry, full.entry),
+                entry_ref=full.entry, invalidation=full.stop,
+                targets=[full.target], atr=atr_i)
+            sig.live_context = dict(context)
+            out.append(Candidate(
+                playbook=self.name,
+                outcome=Outcome(
+                    signal=sig, entry_index=i, exit_index=exit_idx,
+                    exit_reason=why, r_net=float(sim["r"]),
+                    hold_bars=exit_idx - i),
+                base_score=SLEEVE_BASE_SCORE,
+                thesis=context["assessment"]["render"] + (
+                    f"; exit {why} {sim['r']:+.3f}R net"),
+                context=context))
+        return out
+
+    def check_live_signal(self, signal, ctx: EngineContext,
+                          context: dict | None = None
+                          ) -> tuple[bool, str]:
+        c = context or getattr(signal, "live_context", None) or {}
+        need = ("entry", "stop", "target", "direction", self.name)
+        missing = [k for k in need if k not in c]
+        if missing:
+            return False, f"missing setup facts: {missing}"
+        d = int(c["direction"])
+        if d not in (1, -1):
+            return False, f"direction must be +/-1, got {d}"
+        entry, stop, target = (float(c["entry"]), float(c["stop"]),
+                               float(c["target"]))
+        risk = (entry - stop) * d
+        if risk <= 0:
+            return False, f"stop on the wrong side (risk {risk:.4f})"
+        if abs((target - entry) * d
+               - self.target_r * risk) > 1e-6 * risk:
+            return False, (
+                f"target distance {(target - entry) * d:.4f} != "
+                f"{self.target_r}R — the measured shape")
+        return self._check_evidence(c[self.name] or {}, d)
+
+    def _check_evidence(self, ev: dict, d: int) -> tuple[bool, str]:
+        return True, ""
+
+    def live_signal(self, states: list, t: int, df=None) -> list:
+        if df is None or t < 0 or t >= len(df):
+            return []
+        sub = df.iloc[:t + 1]
+        ctx = EngineContext(df=sub, states=[], years=0.0)
+        return [cand.outcome.signal
+                for cand in self.candidates(ctx)
+                if cand.signal_index == t]
+
+
+class _ConvictionSeqBase(_EarnerBase):
+    _scan_tf = "M15"
+    trigger_kind = ""
+
+    def _triggers(self, scan):
+        ctx = build_context(scan, self._m5, self._h1, self._h4)
+        raw = [t for t in gen_triggers(scan)
+               if t.kind == self.trigger_kind]
+        seq, _funnel, journal = conviction_sequence_triggers(
+            scan, ctx, raw, threshold=3.0)
+        entered = {j["entry_bar"]: j for j in journal
+                   if j["outcome"] == "entered"}
+        pairs = []
+        for trig in seq:
+            j = entered.get(trig.index, {})
+            pairs.append((trig, {
+                "trigger": self.trigger_kind,
+                "trigger_bar_offset": (trig.index
+                                       - j.get("trigger_bar",
+                                               trig.index)),
+                "conviction": j.get("conviction"),
+                "evidence": [[int(b), str(n), float(w)]
+                             for b, n, w in j.get("evidence", [])],
+            }))
+        return pairs
+
+    def _check_evidence(self, ev, d):
+        if ev.get("trigger") != self.trigger_kind:
+            return False, (f"trigger {ev.get('trigger')!r} != "
+                           f"{self.trigger_kind!r}")
+        conv = ev.get("conviction")
+        if conv is None or float(conv) < 3.0:
+            return False, (f"conviction {conv} below advance "
+                           f"threshold 3.0 — scanner regression")
+        return True, ""
+
+
+class BreakerSeqPlaybook(_ConvictionSeqBase):
+    name = "breaker_seq"
+    trigger_kind = "breaker"
+    measured = "conviction-seq +0.170R n=70 (sequence lane)"
+    description = ("Breaker block trigger sequenced: HTF bias, "
+                   "arrival, M5 structure + confirmation in either "
+                   "order, conviction re-judged every bar, entry "
+                   "on advance at conviction >= 3")
+    context_description = (
+        "M15 entries, any session. Fires only where a breaker "
+        "trigger completes its sequence with conviction >= 3; "
+        "without threaded M5/H1/H4 frames it produces nothing.")
+
+
+class TwoTouchSeqPlaybook(_ConvictionSeqBase):
+    name = "two_touch_seq"
+    trigger_kind = "two_touch"
+    measured = "conviction-seq +0.179R n=62 (sequence lane)"
+    description = ("Two-touch liquidity fade trigger sequenced "
+                   "with conviction re-judgment, entry on advance "
+                   "at conviction >= 3")
+    context_description = (
+        "M15 entries, any session. Fires only where a two-touch "
+        "trigger completes its sequence with conviction >= 3; "
+        "without threaded M5/H1/H4 frames it produces nothing.")
+
+
+class MMDisplacementPlaybook(_EarnerBase):
+    name = "mm_displacement"
+    _scan_tf = "M15"
+    measured = "+0.390R PF 2.01 n=34 both halves + (sequence lane)"
+    description = ("Market-maker model: liquidity pool swept, "
+                   "draw-on-liquidity bias, displacement entry "
+                   "after structure+confirmation re-judgment; "
+                   "retest is the add, never the entry")
+    context_description = (
+        "M15 entries, any session. Needs threaded M5/H1/H4/D1 "
+        "frames (pools read D1); without them it produces "
+        "nothing — never guessed.")
+
+    @property
+    def frames_threaded(self) -> bool:
+        return super().frames_threaded and self._d1 is not None \
+            and len(self._d1) > 0
+
+    def _triggers(self, scan):
+        ctx = build_context(scan, self._m5, self._h1, self._h4)
+        pools = gen_pools(scan, self._d1)
+        trigs, funnel = mm2_triggers(scan, ctx, pools,
+                                     entry_mode="displacement")
+        return [(t, {"trigger": "mm2_displacement",
+                     "funnel": {k: int(v) for k, v in funnel.items()}})
+                for t in trigs]
+
+    def _check_evidence(self, ev, d):
+        if ev.get("trigger") != "mm2_displacement":
+            return False, ("not a displacement entry — retest entry "
+                           "measured negative, never produced")
+        return True, ""
+
+
+class KijunBouncePlaybook(_EarnerBase):
+    name = "kijun_bounce"
+    _scan_tf = "M15"
+    measured = "+0.181R PF 1.34 n=91 both halves + (breadth lane)"
+    description = ("H1 Kijun line as a level inside HTF SMA bias: "
+                   "M15 touch + reclaim + confirmation candle; "
+                   "Ichimoku bias score measured harmful, unused")
+    context_description = (
+        "M15 entries, any session. Fires only inside HTF SMA "
+        "bias; without threaded M5/H1/H4 frames it produces "
+        "nothing.")
+
+    def _triggers(self, scan):
+        trades = ichimoku_trades(scan, self._h1, self._h4)[
+            "kijun_bounce_smagate"]
+        close = scan["close"].to_numpy(float)
+        pairs = []
+        for i, d, stop, pat in trades:
+            entry = float(close[i])
+            risk = abs(entry - stop)
+            if risk <= 0:
+                continue
+            pairs.append((Trigger("kijun_bounce", int(i), int(d),
+                                  entry, float(stop),
+                                  entry + d * 1.5 * risk),
+                          {"trigger": "kijun_bounce",
+                           "pattern": str(pat),
+                           "bias": "htf_sma"}))
+        return pairs
+
+
+class DoubleTopPlaybook(_EarnerBase):
+    name = "double_top"
+    _scan_tf = "H1"
+    measured = "+0.385R PF 2.01 n=20 both halves + (breadth lane)"
+    description = ("H1 double top: two swing highs within "
+                   "0.25ATR, neckline break close, stop beyond "
+                   "the highs; double bottom measured negative, "
+                   "never produced")
+    context_description = (
+        "H1 entries, any session, short only by construction. "
+        "Without threaded frames it produces nothing.")
+
+    def _triggers(self, scan):
+        trades = chart_pattern_trades(scan, self._h4).get(
+            "double_top", [])
+        close = scan["close"].to_numpy(float)
+        pairs = []
+        for i, d, stop, _tag in trades:
+            entry = float(close[i])
+            risk = abs(entry - stop)
+            if risk <= 0:
+                continue
+            pairs.append((Trigger("double_top", int(i), int(d),
+                                  entry, float(stop),
+                                  entry + d * 1.5 * risk),
+                          {"trigger": "double_top"}))
+        return pairs
+
+    def _check_evidence(self, ev, d):
+        if d != -1:
+            return False, "double_top is short-only by construction"
+        return True, ""
+
+
+class SweepReclaimAPlaybook(_EarnerBase):
+    name = "sweep_reclaim_a"
+    _scan_tf = "M15"
+    target_r = 2.0
+    measured = "strict A+-only +0.085R n=212 both halves + "\
+               "(mining lane)"
+    description = ("Sweep reclaim strict A+-only: level swept "
+                   "0.05-0.80ATR, reclaim close with force, "
+                   "chart+H1 EMA200 bias, score >= 80, 2ATR stop, "
+                   "2R target; B grade measured -0.23R, never "
+                   "produced")
+    context_description = (
+        "M15 entries, any session. Fires only on A+ grade with "
+        "bias; without threaded frames it produces nothing.")
+
+    def _triggers(self, scan):
+        pairs = []
+        for sig in sweep_detect(scan, self._h1, min_score=80.0):
+            if sig.grade != "A+":
+                continue
+            trig = Trigger("sweep_reclaim_a", sig.index,
+                           sig.direction, sig.entry, sig.stop,
+                           sig.target,
+                           (min(sig.level, sig.extreme),
+                            max(sig.level, sig.extreme)))
+            pairs.append((trig, {
+                "trigger": "sweep_reclaim",
+                "grade": sig.grade, "score": round(sig.score, 2),
+                "level": sig.level, "extreme": sig.extreme,
+                "components": {k: round(float(v), 2)
+                               for k, v in sig.components.items()},
+            }))
+        return pairs
+
+    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        # Measured exit machinery is the sweep simulate (64-bar
+        # hold), not the unified 96 — r_net must stay the lane's.
+        out = super().candidates(ctx)
+        frame = _norm(ctx.df)
+        for cand in out:
+            ev = cand.context[self.name]
+            from .sweep_reclaim import ReclaimSignal
+            sig = ReclaimSignal(
+                index=cand.signal_index, direction=cand.direction,
+                entry=cand.context["entry"],
+                stop=cand.context["stop"],
+                target=cand.context["target"],
+                level=ev.get("level", cand.context["entry"]),
+                extreme=ev.get("extreme", cand.context["stop"]),
+                score=ev.get("score", 80.0), grade="A+",
+                components=ev.get("components", {}))
+            if cand.outcome.exit_reason != "open":
+                cand.outcome.r_net = float(sweep_simulate(
+                    frame, sig, spread=self.spread))
+        return out
+
+    def _check_evidence(self, ev, d):
+        if ev.get("grade") != "A+":
+            return False, (f"grade {ev.get('grade')!r} != A+ — "
+                           f"strict A+-only is the measured shape")
+        return True, ""

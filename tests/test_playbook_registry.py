@@ -1,6 +1,6 @@
 """Pin the registry and standing rules.
 
-- Executing (36): ALL registered playbooks — there is NO shadow
+- Executing (43): ALL registered playbooks — there is NO shadow
   tier (owner order 2026-12-10: no shadow means no shadow, under
   any name — not a grading tier, not a holding pen, not "flagged
   off").  A playbook is live and trading, or it is being fixed
@@ -9,7 +9,9 @@
   fvg_limit, killzone_open, judas_swing, range_sweep_reclaim),
   then the scheduled families and the native-clock playbooks
   (qm_m5, qm_m15, qm_m15_daily, levels_h4_sup_buy, qm_d1,
-  levels_qm, fvg_edge_m15) — all live=True, including the ten
+  levels_qm, fvg_edge_m15, owner_shape, breaker_seq,
+  two_touch_seq, mm_displacement, kijun_bounce, double_top,
+  sweep_reclaim_a) — all live=True, including the ten
   playbooks the ROSTER/TREND audits had demoted (inversion,
   turtle_soup, v_reversal, retracement_trap, order_block,
   range_qm, range_mean_reversion, range_compression_breakout,
@@ -21,7 +23,7 @@
   missing from the hand-maintained list (14), which made them
   unkillable via Telegram and silently dropped their persisted
   kill entries — the registry derivation is the fix, and this
-  test pins the full 36.
+  test pins the full 43.
 - No shadow tier exists.  A playbook leaves execution only via
   the per-playbook kill switch (``disabled_playbooks``), an
   operator control — never silently, never by a rule.
@@ -58,7 +60,7 @@ from goldenswing.reader import session_timeframes
 
 
 def test_full_roster_executes_and_is_live():
-    """All 36 registered playbooks execute and are live — no
+    """All 43 registered playbooks execute and are live — no
     shadow tier (owner order 2026-12-10)."""
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
@@ -94,7 +96,12 @@ def test_full_roster_executes_and_is_live():
         # Levels H4 QM Buy M15 (see tests/test_gs_levels_qm.py).
         "levels_qm",
         # FvgGold entry shape on M15 (see tests/test_fvg_edge_m15.py).
-        "fvg_edge_m15")
+        "fvg_edge_m15",
+        # Registered earners 2026-12-12 (owner order: nothing for
+        # decorations) — measured composition shapes, desk-native.
+        "owner_shape", "breaker_seq", "two_touch_seq",
+        "mm_displacement", "kijun_bounce", "double_top",
+        "sweep_reclaim_a")
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
                 KillzoneOpenPlaybook,

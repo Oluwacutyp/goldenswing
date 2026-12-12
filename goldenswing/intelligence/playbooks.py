@@ -433,6 +433,13 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
             pb.set_h4_frame(frames["H4"])
         if hasattr(pb, "set_formation_tf"):
             pb.set_formation_tf(formation_tf)
+        if hasattr(pb, "set_frames"):
+            try:
+                pb.set_frames(frames.get("M5"), frames.get("H1"),
+                              frames.get("H4"), frames.get("D1"))
+            except TypeError:
+                pb.set_frames(frames.get("M5"), frames.get("H1"),
+                              frames.get("H4"))
         # Narrative reads the slice's frames from the trigger
         # frame's attrs (real M15/M5, never fabricated).  Copy so
         # the shared frame is not mutated.

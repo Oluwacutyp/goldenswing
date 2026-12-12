@@ -594,6 +594,7 @@ func censusRecordedOnly() oj {
 		{"breaker_blocks", "no weight earned — re-measured 2026-12-12 with the corrected definition (polarity was inverted): levels for -0.03R (wrong direction), against -0.04R (below the 0.10R bar); inversions against -0.21R"},
 		{"mitigation_blocks", "no weight earned — failed confirmation (levels against -0.35R, inversions +0.11R, reversed; re-measured 2026-12-12)"},
 		{"relative_strength", "not measurable — no DXY peer in the replay population"},
+		{"internal_external_structure", "downside-filter evidence only — counter-internal pullback trap -0.104R both halves negative, fractal align 0/+4 chasing (breadth lane 2026-12-12); rides candidate context, never a vote"},
 		{"engulfing", "no weight earned — too rare (levels: for n=3) and the against read moved the wrong way (+0.24R)"},
 	}
 }

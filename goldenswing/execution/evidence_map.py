@@ -62,6 +62,7 @@ CENSUS_EVIDENCE_ONLY = (
     "mitigation_blocks",
     "relative_strength",
     "engulfing",
+    "internal_external_structure",
 )
 
 #: What the shared h1_trigger path adds beyond the detector
@@ -802,6 +803,69 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "runner is treated as authority here; the "
                  "docstring needs reconciling, not silent "
                  "editing.",
+    },
+    "owner_shape": {
+        "route": "owner_shape_native",
+        "detector": "SMA200/50 all-align H4/H1/M15 + break-retest/"
+                    "breaker trigger + M15 confirmation + M5 "
+                    "structure shift; 1.5R, one active",
+        "authority": "desk-native M15 route; geometry floor + "
+                     "judgment + desk govern takes",
+        "notes": "Registered 2026-12-12 (owner order). Measured "
+                 "+0.091R PF 1.16 n=134 non-overlap.",
+    },
+    "breaker_seq": {
+        "route": "breaker_seq_native",
+        "detector": "breaker trigger sequenced with conviction "
+                    "re-judgment (advance >= 3); structure + "
+                    "confirmation either order",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12. Conviction-seq +0.170R "
+                 "n=70.",
+    },
+    "two_touch_seq": {
+        "route": "two_touch_seq_native",
+        "detector": "two-touch fade trigger sequenced with "
+                    "conviction re-judgment (advance >= 3)",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12. Conviction-seq +0.179R "
+                 "n=62.",
+    },
+    "mm_displacement": {
+        "route": "mm_displacement_native",
+        "detector": "liquidity pool sweep + draw-on-liquidity "
+                    "bias + displacement entry after structure/"
+                    "confirmation re-judgment",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12. +0.390R PF 2.01 n=34 "
+                 "both halves positive; retest entry measured "
+                 "negative, never produced.",
+    },
+    "kijun_bounce": {
+        "route": "kijun_bounce_native",
+        "detector": "H1 Kijun level touch/reclaim inside HTF SMA "
+                    "bias + confirmation candle",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12. +0.181R PF 1.34 n=91; "
+                 "Ichimoku bias score measured harmful, unused.",
+    },
+    "double_top": {
+        "route": "double_top_native",
+        "detector": "H1 double top neckline break, stop beyond "
+                    "the highs, short only",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12. +0.385R PF 2.01 n=20; "
+                 "double bottom measured negative, not produced.",
+    },
+    "sweep_reclaim_a": {
+        "route": "sweep_reclaim_a_native",
+        "detector": "sweep reclaim strict A+-only (score >= 80), "
+                    "chart+H1 EMA200 bias, 2ATR stop, 2R target",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12. Strict A+ +0.085R n=212 "
+                 "both halves positive; B grade -0.23R never "
+                 "produced. MACD engine stays unregistered "
+                 "(-0.046R measured).",
     },
 }
 

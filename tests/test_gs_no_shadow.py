@@ -36,8 +36,8 @@ def test_all_34_playbooks_live_and_executable(tmp_path):
         "the shadow tier must not exist, under any name"
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == tuple(
         s.name for s in PLAYBOOK_REGISTRY), \
-        "EXECUTE must be the whole registry — all 36"
-    assert len(EXECUTE_PLAYBOOK_NAMES) == 36
+        "EXECUTE must be the whole registry — all 43"
+    assert len(EXECUTE_PLAYBOOK_NAMES) == 43
     for spec in PLAYBOOK_REGISTRY:
         assert spec.playbook_class.live is True, \
             f"{spec.name} is not live"

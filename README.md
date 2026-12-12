@@ -26,7 +26,7 @@ it runs there.
   stops are trade-existence facts only (location, friction,
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
-- **Registry: 36 playbooks, all live on demo, no shadow tier.**
+- **Registry: 43 playbooks, all live on demo, no shadow tier.**
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit,
   inversion, killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
@@ -74,23 +74,20 @@ it runs there.
   Unknown PnL stays unknown (None, excluded and counted in
   aggregates — never invented as zero).
 
-## Measured but unregistered (owner's call)
+## Registered earners (2026-12-12)
 
-Five families are built and measured but **not** in the registry.
-Registration is the owner's decision on these numbers; each has a
-standing evidence read on `/status` (`execution/unregistered_reads.py`)
-so registration is one `PlaybookSpec` line when called:
+Seven measured earners registered live in the desk (registry
+36 -> 43), each desk-native through judgment/desk/journal:
+`owner_shape` +0.091R, `breaker_seq` +0.170R, `two_touch_seq`
++0.179R, `mm_displacement` +0.390R PF 2.01, `kijun_bounce`
++0.181R, `double_top` +0.385R, `sweep_reclaim_a` strict A+-only
++0.085R. killzone_open sessions extended to
+asia/london/overlap/newyork. MACD momentum stays unregistered:
+measured -0.046R (n=316, grade inverted) — registering a losing
+engine is bleeding, not working; its surface stays as evidence.
 
-| Family | Measured verdict (real export, $0.24 spread) |
-|---|---|
-| `macd_momentum` | Owner method primary: n=316, −0.046R, PF 0.89, grade inverted |
-| `owner_method` | All-align SMA + break-retest/breaker + confirmation + M5 structure: +0.102R, PF 1.19, n=520, both halves + |
-| `sweep_reclaim` | +0.079R, n=407, PF 1.13; A+ +0.105 both halves + (strict A+-only is the live shape) |
-| `sequence_composition` | Conviction-sequenced: breaker +0.170 (n=70), two_touch +0.179 (n=62), ob_retest rescued −0.066 solo → +0.076 sequenced |
-| `market_maker` | Displacement entry +0.390R, PF 2.01, n=34, both halves + (draw-on-liquidity bias); retest entry gives it back |
-
-Composition doctrine behind the last two: components are measured
-by marginal contribution inside a sequenced system, never solo
+Composition doctrine behind them: components are measured by
+marginal contribution inside a sequenced system, never solo
 pass/fail; validity is conviction re-judged against current
 context, never bar-count expiry or a fixed condition list.
 
@@ -165,14 +162,14 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 
 - `scripts/run_mt5.py` — supervisor + engine entry.
 - `goldenswing/execution/mt5_runner.py` — the engine loop.
-- `goldenswing/execution/playbook_registry.py` — the 36.
+- `goldenswing/execution/playbook_registry.py` — the 43.
 - `goldenswing/execution/consolidated_desk.py` — the desk.
 - `goldenswing/execution/judgment.py` — fixed-code judgment.
 - `goldenswing/execution/census_reads.py`, `conviction.py`,
   `evidence_map.py`, `coverage_report.py`, `unregistered_reads.py`.
 - `goldenswing/live/` — hierarchy, census evidence, reader surface,
   ATR (Wilder, one ruler), patterns, anchor, divergence API.
-- `goldenswing/playbooks/` — playbooks incl. the unregistered five.
+- `goldenswing/playbooks/` — playbooks incl. registered earners.
 - `goldenswing/charts/` — signal/fill charts, terminal, signal web.
 - `goldenswing/forecast/` — offline forecast + governance gate.
 - `gs-core/` — Rust nine-timeframe reference + MQL5 bridge. The live

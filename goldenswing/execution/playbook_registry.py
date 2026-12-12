@@ -31,13 +31,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..playbooks import (AuctionLVNTraversalPlaybook,
+                         BreakerSeqPlaybook, DoubleTopPlaybook,
                          AuctionValueAcceptancePlaybook,
                          AuctionValueRejectionPlaybook,
                          FVGEdgeM15Playbook, FVGLimitPlaybook,
                          FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
                          KillzoneOpenPlaybook,
-                         LevelsQMPlaybook,
+                         KijunBouncePlaybook, LevelsQMPlaybook,
+                         MMDisplacementPlaybook, OwnerShapePlaybook,
                          MeanReversionExtensionFadePlaybook,
                          MeanReversionFailedContinuationPlaybook,
                          NarrativePlaybook,
@@ -52,7 +54,8 @@ from ..playbooks import (AuctionLVNTraversalPlaybook,
                          SessionDriveReversalPlaybook,
                          SessionOpeningBreakoutPlaybook,
                          SessionOpeningFailurePlaybook,
-                         SweepReversalPlaybook,
+                         SweepReclaimAPlaybook,
+                         SweepReversalPlaybook, TwoTouchSeqPlaybook,
                          TrendImpulsePullbackPlaybook,
                          TrendMomentumAccelerationPlaybook,
                          TrendlineRetestPlaybook,
@@ -491,6 +494,35 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # M15 desk route, like the other M15 reference-bot routes.
     PlaybookSpec("fvg_edge_m15", FVGEdgeM15Playbook, "M15",
                  ROUTE_NATIVE, management_horizon="intraday"),
+    # Registered earners (owner order 2026-12-12 07:00 MST:
+    # "building everything to actually work — nothing for
+    # decorations").  Each measured positive IN COMPOSITION;
+    # producers run the exact lane pipelines
+    # (playbooks/registered_earners.py, owner_shape.py).
+    # MACD momentum stays unregistered: measured -0.046R.
+    PlaybookSpec("owner_shape", OwnerShapePlaybook, "M15",
+                 ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market"),
+    PlaybookSpec("breaker_seq", BreakerSeqPlaybook, "M15",
+                 ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
+    PlaybookSpec("two_touch_seq", TwoTouchSeqPlaybook, "M15",
+                 ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
+    PlaybookSpec("mm_displacement", MMDisplacementPlaybook,
+                 "M15", ROUTE_NATIVE,
+                 management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
+    PlaybookSpec("kijun_bounce", KijunBouncePlaybook, "M15",
+                 ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market"),
+    PlaybookSpec("double_top", DoubleTopPlaybook, "H1",
+                 ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
+    PlaybookSpec("sweep_reclaim_a", SweepReclaimAPlaybook,
+                 "M15", ROUTE_NATIVE,
+                 management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
 )
 
 _BY_NAME: dict[str, PlaybookSpec] = {s.name: s
