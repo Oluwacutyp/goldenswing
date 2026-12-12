@@ -1,0 +1,543 @@
+"""Composition + market-maker model (2026-12-12, owner correction).
+
+Owner: stop consuming indicators and testing them singularly;
+become the trader/market maker — design from market mechanics,
+compose components into a system, measure the SYSTEM.  A component
+failing solo does not make it useless; passing solo does not make
+it good.  This module is that design, unregistered.
+
+PRE-DECLARED RULES (fixed before measuring; ablations labelled):
+
+PART 1 — composed re-measure.  Context C(i, dir), all required:
+  bias      all-align SMA direction (H4+H1+M15, owner_method
+            direction_series, causal as-of bar close) == dir
+  keylevel  price within 0.25xH4-ATR of a recent H4 fractal swing
+            or unfilled H4 FVG (owner-method definition, unchanged)
+  confirm   confirmation candle (owner_method) at trigger bar
+  struct    M5 BOS in dir within last 12 M5 bars, no opposite
+            BOS after it (owner-method definition, unchanged)
+Triggers (event definitions faithful to the lanes that measured
+them solo; exits UNIFIED so marginal contribution is comparable:
+entry trigger-bar close, target 1.5R, timeout 96 M15 bars,
+stop-first, spread charged):
+  ob_retest    BOS+displacement OB, retest rejection close out
+               (mining lane study2 definition)
+  reaction     impulse-born zone, first-touch sweep+wick reaction
+               (mining lane study2; stop beyond zone +0.1ATR)
+  cisd         delivery run >=3 consecutive opposite candles;
+               close beyond first candle's open in dir (ICT CISD,
+               labelled approximation of tradewsamet HTF CISD)
+  two_touch    swing level touched, second touch (>=8 bars later)
+               rejection close back; fade (mining lane shape)
+  breaker      control: failed OB retest flipped (owner-method)
+  break_retest control: swing break, retest hold (owner-method)
+Cells per trigger: solo / composed (full context) / and one
+context-without-trigger baseline (first confirm+struct bar under
+bias+keylevel, 1.0ATR stop, 1.5R).  Non-overlap one-at-a-time is
+the headline shape (live-honest); overlapping counts also kept.
+
+PART 2 — market-maker model.  Think like the other side: retail
+stops rest beyond obvious levels; price is drawn to pools, the
+sweep fills the other side, displacement proves intent, the
+retest is the entry the sweep paid for.  Components are STATES,
+not signals:
+  POOL       named liquidity: equal highs/lows (two fractal swings
+             within 0.08ATR), prior-day H/L, completed session
+             extremes (Asia 00-08, London 08-13, NY 13-21 UTC)
+  INDUCEMENT an obvious nearer swing on the pool's side was swept
+             within the prior 48 bars before the pool sweep
+             (retail got taken first, then the real pool)
+  ARMED      bias (all-align) points away from the pool side and
+             price is in discount (long) / premium (short) of the
+             H4 dealing range (last-60-H4 swing H/L midpoint)
+  SWEPT      wick 0.02-0.8ATR beyond pool, close back inside
+             within 3 bars (reclaim)
+  DISPLACED  within 6 bars of reclaim: body >=0.5ATR in bias dir
+  RETEST     within 20 bars: touch of displacement zone, close
+             back in bias dir, confirmation candle + M5 structure
+  ENTRY      retest close; stop beyond sweep extreme +0.1ATR;
+             target nearest opposing pool capped [1R, 3R],
+             else 1.5R; timeout 96 bars; stop-first.
+Ablations (labelled, one state removed at a time): no_bias,
+no_premium_discount, no_inducement, no_displacement (enter at
+reclaim), no_retest (enter at displacement), no_confirm_struct,
+any_swing_pool (every swing is a pool — unnamed liquidity),
+fixed_target (1.5R always).
+
+AMENDMENT (labelled, after first run, rationale not tuning): the
+full AND-composition and all-align MM fired ~never (n=0-18/cell).
+Cause is structural, not parametric: M15 SMA alignment fights the
+sweep/pullback that creates the entry — bias belongs on HTF, entry
+on LTF, and composition is a SEQUENCE (level visited, then
+confirm+structure) not simultaneity at one bar.  Variants measured
+under that amendment: composed_seq (HTF bias H4+H1, keylevel within
+prior 12 bars, confirm within prior 4, struct) and htf_* MM cells.
+Original cells reported unchanged beside them.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.owner_method import (
+    Trigger,
+    bos_events,
+    confirmation_candle,
+    direction_series,
+    fvg_zones,
+    simulate,
+    swings,
+)
+
+DUR = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
+
+
+def asof_series(htf: pd.DataFrame, values: np.ndarray, tf: str,
+                times: pd.Series) -> np.ndarray:
+    end = (htf["time"] + pd.Timedelta(minutes=DUR[tf])).to_numpy()
+    q = (times + pd.Timedelta(minutes=15)).to_numpy()
+    idx = np.searchsorted(end, q, side="right") - 1
+    out = np.full(len(times), np.nan)
+    ok = idx >= 0
+    out[ok] = values[idx[ok]]
+    return out
+
+
+@dataclass
+class Context:
+    bias: np.ndarray          # all-align direction per M15 bar
+    keylevel: np.ndarray      # bool
+    struct: dict              # (bar, dir) -> bool via last BOS
+    bos_by_bar: dict = field(default_factory=dict)
+    dealing_mid: np.ndarray = None
+    bias_htf: np.ndarray = None  # H4+H1 align (amendment)
+
+    def struct_ok(self, i: int, d: int) -> bool:
+        last = None
+        for k in range(max(0, i - 3), i + 1):  # 12 M5 bars = 4 M15
+            for bd in self.bos_by_bar.get(k, []):
+                last = bd
+        return last == d
+
+    def ok_seq(self, df, i: int, d: int) -> bool:
+        # Amendment (labelled, rationale in record): composition as
+        # SEQUENCE not simultaneity — HTF bias, key level visited
+        # within prior 12 bars, confirm+struct within prior 4.
+        if self.bias_htf[i] != d:
+            return False
+        if not self.keylevel[max(0, i - 12):i + 1].any():
+            return False
+        conf = any(confirmation_candle(df, k, d) is not None
+                   for k in range(max(1, i - 3), i + 1))
+        return conf and self.struct_ok(i, d)
+
+    def ok(self, df, i: int, d: int) -> bool:
+        return (self.bias[i] == d and self.keylevel[i]
+                and confirmation_candle(df, i, d) is not None
+                and self.struct_ok(i, d))
+
+
+def build_context(m15, m5, h1, h4) -> Context:
+    d15 = direction_series(m15)
+    d1 = asof_series(h1, direction_series(h1).astype(float), "H1",
+                     m15["time"])
+    d4 = asof_series(h4, direction_series(h4).astype(float), "H4",
+                     m15["time"])
+    bias = np.zeros(len(m15), dtype=int)
+    bias[(d15 == 1) & (d1 == 1) & (d4 == 1)] = 1
+    bias[(d15 == -1) & (d1 == -1) & (d4 == -1)] = -1
+
+    h = h4["high"].to_numpy(float); lo = h4["low"].to_numpy(float)
+    c = h4["close"].to_numpy(float)
+    atr4 = atr_series(h, lo, c)
+    sw = swings(h, lo); fvgs = fvg_zones(h4)
+    price = m15["close"].to_numpy(float)
+    end = (h4["time"] + pd.Timedelta(minutes=240)).to_numpy()
+    q = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
+    key = np.zeros(len(m15), dtype=bool)
+    mid4 = np.full(len(h4), np.nan)
+    for k in range(len(h4)):
+        lv = [p for (i, p, kd) in sw if k - 60 <= i and i + 2 <= k]
+        hi = [p for (i, p, kd) in sw if k - 60 <= i and i + 2 <= k
+              and kd > 0]
+        lw = [p for (i, p, kd) in sw if k - 60 <= i and i + 2 <= k
+              and kd < 0]
+        if hi and lw:
+            mid4[k] = (max(hi) + min(lw)) / 2
+        _ = lv
+    for n in range(len(m15)):
+        k = np.searchsorted(end, q[n], side="right") - 1
+        if k < 0 or not np.isfinite(atr4[k]) or atr4[k] <= 0:
+            continue
+        tol = 0.25 * atr4[k]
+        levels = [p for (i, p, _) in sw if k - 60 <= i and i + 2 <= k]
+        if any(abs(price[n] - p) <= tol for p in levels):
+            key[n] = True
+            continue
+        for (i, d, zlo, zhi) in fvgs:
+            if i > k or i < k - 60:
+                continue
+            seg = slice(i + 1, k + 1)
+            filled = (lo[seg] <= zlo).any() if d > 0 else \
+                (h[seg] >= zhi).any()
+            if not filled and zlo - tol <= price[n] <= zhi + tol:
+                key[n] = True
+                break
+    bos_by_bar: dict[int, list[int]] = {}
+    m5_end = (m5["time"] + pd.Timedelta(minutes=5)).to_numpy()
+    m15_end = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
+    for (bi, bd) in bos_events(m5):
+        k = int(np.searchsorted(m15_end, m5_end[bi], side="left"))
+        if k < len(m15):
+            bos_by_bar.setdefault(k, []).append(bd)
+    bias_htf = np.zeros(len(m15), dtype=int)
+    bias_htf[(d1 == 1) & (d4 == 1)] = 1
+    bias_htf[(d1 == -1) & (d4 == -1)] = -1
+    return Context(bias=bias, bias_htf=bias_htf, keylevel=key,
+                   struct={},
+                   bos_by_bar=bos_by_bar,
+                   dealing_mid=asof_series(h4, mid4, "H4", m15["time"]))
+
+
+# ---------------- Part 1 triggers ----------------
+
+def gen_triggers(m15) -> list[Trigger]:
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    N = len(c)
+    trig: list[Trigger] = []
+
+    def add(kind, i, d, stop):
+        if i < 210 or i >= N - 2 or not np.isfinite(atr[i]) \
+                or atr[i] <= 0:
+            return
+        risk = abs(c[i] - stop)
+        if risk < 0.2 * atr[i] or (stop - c[i]) * d >= 0:
+            return
+        trig.append(Trigger(kind, i, d, float(c[i]), float(stop),
+                            float(c[i] + d * 1.5 * risk)))
+
+    sw = swings(h, lo)
+    # break_retest + two_touch from swing levels
+    for (si, lvl, kind) in sw:
+        d = kind
+        for j in range(si + 3, min(N, si + 40)):
+            if (c[j] > lvl if d > 0 else c[j] < lvl):
+                for k in range(j + 1, min(N, j + 11)):
+                    touched = lo[k] <= lvl + 0.05 * atr[k] if d > 0 \
+                        else h[k] >= lvl - 0.05 * atr[k]
+                    back = c[k] > lvl if d > 0 else c[k] < lvl
+                    if touched and back:
+                        stop = min(lo[j:k + 1]) - 0.1 * atr[k] if d > 0 \
+                            else max(h[j:k + 1]) + 0.1 * atr[k]
+                        add("break_retest", k, d, stop)
+                        break
+                break
+        # two-touch fade: touches of the level, 2nd rejection
+        touches = []
+        for k in range(si + 3, min(N, si + 200)):
+            near = abs((h[k] if kind > 0 else lo[k]) - lvl) \
+                <= 0.08 * atr[k]
+            broke = c[k] > lvl + 0.35 * atr[k] if kind > 0 \
+                else c[k] < lvl - 0.35 * atr[k]
+            if broke:
+                break
+            if near and (not touches or k - touches[-1] >= 8):
+                touches.append(k)
+                if len(touches) == 2:
+                    d2 = -kind
+                    rej = c[k] < o[k] if d2 < 0 else c[k] > o[k]
+                    if rej:
+                        stop = lvl + 0.25 * atr[k] if d2 < 0 \
+                            else lvl - 0.25 * atr[k]
+                        add("two_touch", k, d2, stop)
+                    break
+    # breaker (owner-method definition)
+    for i in range(210, N - 45):
+        if not np.isfinite(atr[i]) or abs(c[i] - o[i]) < 1.5 * atr[i]:
+            continue
+        d = 1 if c[i] > o[i] else -1
+        ob = next((j for j in range(i - 1, i - 4, -1)
+                   if (c[j] < o[j]) == (d > 0)), None)
+        if ob is None:
+            continue
+        zlo, zhi = float(lo[ob]), float(h[ob])
+        failed = next((k for k in range(i + 1, min(N, i + 41))
+                       if (c[k] < zlo if d > 0 else c[k] > zhi)), None)
+        if failed is None:
+            continue
+        nd = -d
+        for k in range(failed + 1, min(N, failed + 21)):
+            if lo[k] <= zhi and h[k] >= zlo and \
+                    (c[k] < zhi if nd < 0 else c[k] > zlo):
+                add("breaker", k, nd,
+                    zhi + 0.1 * atr[k] if nd < 0 else zlo - 0.1 * atr[k])
+                break
+    # ob_retest (mining study2)
+    watch = None; sh = []; sl = []
+    for i in range(300, N - 70):
+        p = i - 5
+        if h[p] == h[p - 5:p + 6].max():
+            sh.append((p, h[p]))
+        if lo[p] == lo[p - 5:p + 6].min():
+            sl.append((p, lo[p]))
+        if watch is None:
+            if sh and c[i] > sh[-1][1] and c[i - 1] <= sh[-1][1] \
+                    and abs(c[i] - o[i]) >= 0.5 * atr[i]:
+                seg = slice(sh[-1][0], i)
+                ob_i = sh[-1][0] + int(np.argmin(lo[seg]))
+                watch = [1, lo[ob_i], h[ob_i], i]; sh.pop()
+            elif sl and c[i] < sl[-1][1] and c[i - 1] >= sl[-1][1] \
+                    and abs(c[i] - o[i]) >= 0.5 * atr[i]:
+                seg = slice(sl[-1][0], i)
+                ob_i = sl[-1][0] + int(np.argmax(h[seg]))
+                watch = [-1, lo[ob_i], h[ob_i], i]; sl.pop()
+        else:
+            d, zlo, zhi, born = watch
+            if i - born > 32 or (c[i] < zlo if d > 0 else c[i] > zhi):
+                watch = None; continue
+            if lo[i] <= zhi and h[i] >= zlo and \
+                    (c[i] > zhi and c[i] > o[i] if d > 0
+                     else c[i] < zlo and c[i] < o[i]):
+                add("ob_retest", i, d,
+                    zlo - 0.1 * atr[i] if d > 0 else zhi + 0.1 * atr[i])
+                watch = None
+    # reaction (mining study2, stop beyond zone +0.1ATR)
+    zones = []
+    for i in range(300, N - 70):
+        p = i - 3
+        if lo[p] == lo[p - 3:p + 4].min():
+            nxt = p + 1
+            if h[nxt] - lo[nxt] >= 0.8 * atr[nxt] and \
+                    c[nxt] - o[nxt] >= 0.35 * atr[nxt]:
+                zones.append([lo[p], lo[p] + 0.35 * atr[p], 1, 0, i])
+        if h[p] == h[p - 3:p + 4].max():
+            nxt = p + 1
+            if h[nxt] - lo[nxt] >= 0.8 * atr[nxt] and \
+                    o[nxt] - c[nxt] >= 0.35 * atr[nxt]:
+                zones.append([h[p] - 0.35 * atr[p], h[p], -1, 0, i])
+        keep = []
+        for z in zones:
+            zlo, zhi, d, touches, born = z
+            if i - born > 500:
+                continue
+            if (c[i] < zlo - 0.25 * atr[i] if d > 0
+                    else c[i] > zhi + 0.25 * atr[i]):
+                continue
+            if lo[i] <= zhi and h[i] >= zlo and i > born:
+                z[3] += 1
+                if z[3] == 1:
+                    rng = max(h[i] - lo[i], 1e-9)
+                    if d > 0:
+                        ok = lo[i] < lo[i - 10:i].min() and \
+                            (min(o[i], c[i]) - lo[i]) / rng >= 0.25 and \
+                            c[i] > o[i] and c[i] > (zlo + zhi) / 2
+                        stop = zlo - 0.1 * atr[i]
+                    else:
+                        ok = h[i] > h[i - 10:i].max() and \
+                            (h[i] - max(o[i], c[i])) / rng >= 0.25 and \
+                            c[i] < o[i] and c[i] < (zlo + zhi) / 2
+                        stop = zhi + 0.1 * atr[i]
+                    if ok:
+                        add("reaction", i, d, stop)
+                if z[3] >= 2:
+                    continue
+            keep.append(z)
+        zones = keep[-60:]
+    # cisd: delivery run >=3, close beyond first open
+    i = 300
+    while i < N - 70:
+        d = 1 if c[i] > o[i] else -1 if c[i] < o[i] else 0
+        if d == 0:
+            i += 1; continue
+        j = i
+        while j + 1 < N and (c[j + 1] - o[j + 1]) * d > 0:
+            j += 1
+        if j - i + 1 >= 3:
+            nd = -d
+            for k in range(j + 1, min(N, j + 7)):
+                if (c[k] - o[i]) * nd > 0 and (c[k] - o[k]) * nd > 0:
+                    ext = lo[i:j + 1].min() if nd > 0 \
+                        else h[i:j + 1].max()
+                    add("cisd", k, nd, ext - nd * 0.1 * atr[k])
+                    break
+                if (c[k] - o[k]) * d > 0:
+                    break
+        i = j + 1
+    return trig
+
+
+def run_cell(m15, triggers, spread=0.24):
+    """Non-overlap one-at-a-time; returns (stats, trades)."""
+    trades = []
+    busy_until = -1
+    for t in sorted(triggers, key=lambda x: x.index):
+        if t.index <= busy_until:
+            continue
+        r = simulate(m15, t, spread=spread)
+        if r is None:
+            continue
+        trades.append((t, r))
+        busy_until = r["exit"]
+    return stats([r["r"] for _, r in trades]), trades
+
+
+def stats(rs):
+    if not rs:
+        return {"n": 0}
+    a = np.array(rs, float)
+    half = len(a) // 2
+    wins = a[a > 0].sum(); losses = -a[a < 0].sum()
+    return {"n": len(a), "exp": round(float(a.mean()), 3),
+            "pf": round(float(wins / losses), 2) if losses else None,
+            "total": round(float(a.sum()), 1),
+            "h1": round(float(a[:half].mean()), 3) if half else None,
+            "h2": round(float(a[half:].mean()), 3) if half else None}
+
+
+# ---------------- Part 2 market-maker ----------------
+
+@dataclass
+class Pool:
+    level: float
+    side: int        # +1 buy-side (above highs), -1 sell-side
+    avail: int       # first M15 bar index pool is known
+    kind: str
+
+
+def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    times = m15["time"]
+    pools: list[Pool] = []
+    sw = swings(h, lo)
+    if any_swing:
+        for (i, p, kd) in sw:
+            pools.append(Pool(p, kd, i + 2, "swing"))
+    else:
+        for a in range(len(sw)):
+            for b in range(a + 1, min(len(sw), a + 6)):
+                ia, pa, ka = sw[a]; ib, pb, kb = sw[b]
+                if ka == kb or ib - ia > 96:
+                    continue
+                if abs(pa - pb) <= 0.08 * atr[ib]:
+                    pools.append(Pool((pa + pb) / 2, ka, ib + 2,
+                                      "equal"))
+    # prior-day H/L
+    day_end = (d1["time"] + pd.Timedelta(days=1)).to_numpy()
+    q = times.to_numpy()
+    for n in range(len(d1)):
+        k = int(np.searchsorted(q, day_end[n], side="left"))
+        if k < len(m15):
+            pools.append(Pool(float(d1["high"].iloc[n]), 1, k, "pdh"))
+            pools.append(Pool(float(d1["low"].iloc[n]), -1, k, "pdl"))
+    # session extremes, available at session end
+    hour = times.dt.hour.to_numpy()
+    date = times.dt.date.to_numpy()
+    for name, (a, b) in {"asia": (0, 8), "london": (8, 13),
+                         "ny": (13, 21)}.items():
+        mask = (hour >= a) & (hour < b)
+        days = {}
+        for i in np.where(mask)[0]:
+            days.setdefault(date[i], []).append(i)
+        for idxs in days.values():
+            k = idxs[-1] + 1
+            if k < len(m15):
+                pools.append(Pool(float(h[idxs].max()), 1, k, name))
+                pools.append(Pool(float(lo[idxs].min()), -1, k, name))
+    return pools
+
+
+def mm_triggers(m15, ctx: Context, pools: list[Pool],
+                ablate: str = "", bias_arr=None) -> list[Trigger]:
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    N = len(c)
+    sw = swings(h, lo)
+    out: list[Trigger] = []
+    opp = sorted(pools, key=lambda p: p.avail)
+    for pool in pools:
+        d = -pool.side  # trade away from swept pool
+        start = max(pool.avail, 300)
+        for i in range(start, min(N - 100, pool.avail + 480)):
+            pen = (h[i] - pool.level) if pool.side > 0 \
+                else (pool.level - lo[i])
+            if pen < 0.02 * atr[i]:
+                # invalidation: close far beyond without sweep shape
+                if (c[i] - pool.level) * pool.side > 0.8 * atr[i]:
+                    break
+                continue
+            if pen > 0.8 * atr[i]:
+                break  # blown through, not a sweep
+            # reclaim within 3 bars
+            rec = next((k for k in range(i, min(N, i + 4))
+                        if (c[k] - pool.level) * d > 0), None)
+            if rec is None:
+                break
+            ext = h[i:rec + 1].max() if pool.side > 0 \
+                else lo[i:rec + 1].min()
+            if ablate != "no_bias" and \
+                    (bias_arr if bias_arr is not None
+                     else ctx.bias)[rec] != d:
+                break
+            mid = ctx.dealing_mid[rec]
+            if ablate != "no_premium_discount" and np.isfinite(mid) \
+                    and (c[rec] - mid) * d > 0:
+                break
+            if ablate != "no_inducement":
+                ind = any(kd == pool.side and i - 48 <= si + 2 < i
+                          and (pool.level - p) * pool.side > 0.1 * atr[i]
+                          and ((h[si + 2:i] > p).any() if kd > 0
+                               else (lo[si + 2:i] < p).any())
+                          for (si, p, kd) in sw)
+                if not ind:
+                    break
+            stop = ext + pool.side * 0.1 * atr[rec]
+
+            def emit(bar, entry, d=d, stop=stop):
+                risk = abs(entry - stop)
+                if risk < 0.2 * atr[bar]:
+                    return
+                target = entry + d * 1.5 * risk
+                if ablate != "fixed_target":
+                    cands = [p.level for p in opp
+                             if p.side == d and p.avail <= bar
+                             and (p.level - entry) * d >= 1.0 * risk]
+                    if cands:
+                        t = min(cands, key=lambda x: abs(x - entry))
+                        target = entry + d * min(
+                            abs(t - entry), 3.0 * risk)
+                out.append(Trigger("mm_" + (ablate or "full"), bar, d,
+                                   float(entry), float(stop),
+                                   float(target)))
+
+            if ablate == "no_displacement":
+                emit(rec, c[rec]); break
+            disp = next((k for k in range(rec, min(N, rec + 7))
+                         if (c[k] - o[k]) * d >= 0.5 * atr[k]), None)
+            if disp is None:
+                break
+            if ablate == "no_retest":
+                emit(disp, c[disp]); break
+            zlo, zhi = float(lo[disp]), float(h[disp])
+            for k in range(disp + 1, min(N, disp + 21)):
+                if (c[k] - zlo) * d < 0 and d > 0 or \
+                        (c[k] - zhi) * d < 0 and d < 0:
+                    break
+                touch = lo[k] <= zhi and h[k] >= zlo
+                back = (c[k] > zlo) if d > 0 else (c[k] < zhi)
+                if touch and back and (c[k] - o[k]) * d > 0:
+                    if ablate != "no_confirm_struct" and not (
+                            confirmation_candle(m15, k, d)
+                            and ctx.struct_ok(k, d)):
+                        continue
+                    emit(k, c[k])
+                    break
+            break
+    return out

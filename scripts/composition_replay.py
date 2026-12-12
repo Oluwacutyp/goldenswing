@@ -1,0 +1,125 @@
+"""Composition + market-maker replay on the real export (gold).
+
+Rules pre-declared in goldenswing/playbooks/market_maker.py.
+Spread $0.24, stop-first, non-overlap headline.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pandas as pd
+
+from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.market_maker import (
+    build_context,
+    gen_pools,
+    gen_triggers,
+    mm_triggers,
+    run_cell,
+    stats,
+)
+from goldenswing.playbooks.owner_method import (
+    Trigger,
+    confirmation_candle,
+)
+
+EXP = Path.home() / "workspace/gs-mt5-export-20261211"
+KINDS = ["ob_retest", "reaction", "cisd", "two_touch",
+         "breaker", "break_retest"]
+
+
+def load(tf):
+    df = pd.read_csv(EXP / f"mt5-{tf}-20251201-20261211.csv",
+                     parse_dates=["time"])
+    return df.sort_values("time").reset_index(drop=True)
+
+
+def main():
+    m15, m5, h1, h4, d1 = (load(t) for t in
+                           ("M15", "M5", "H1", "H4", "D1"))
+    ctx = build_context(m15, m5, h1, h4)
+    atr = atr_series(m15["high"].to_numpy(float),
+                     m15["low"].to_numpy(float),
+                     m15["close"].to_numpy(float))
+    c = m15["close"].to_numpy(float)
+    trig = gen_triggers(m15)
+    out = {"part1": {}, "part2": {}}
+
+    # context-without-trigger baseline
+    base = []
+    for i in range(300, len(m15) - 100):
+        d = ctx.bias[i]
+        if d == 0 or not ctx.keylevel[i]:
+            continue
+        if confirmation_candle(m15, i, d) and ctx.struct_ok(i, d):
+            base.append(Trigger("context_only", i, d, float(c[i]),
+                                float(c[i] - d * atr[i]),
+                                float(c[i] + d * 1.5 * atr[i])))
+    out["part1"]["context_only"] = run_cell(m15, base)[0]
+
+    pooled_solo, pooled_comp = [], []
+    for kind in KINDS:
+        ts = [t for t in trig if t.kind == kind]
+        comp = [t for t in ts if ctx.ok(m15, t.index, t.direction)]
+        seq = [t for t in ts if ctx.ok_seq(m15, t.index, t.direction)]
+        # context pieces separately, to see which piece does work
+        pieces = {}
+        for name, fn in [
+                ("bias", lambda t: ctx.bias[t.index] == t.direction),
+                ("keylevel", lambda t: ctx.keylevel[t.index]),
+                ("confirm", lambda t: confirmation_candle(
+                    m15, t.index, t.direction) is not None),
+                ("struct", lambda t: ctx.struct_ok(t.index,
+                                                   t.direction))]:
+            pieces[name] = run_cell(m15, [t for t in ts if fn(t)])[0]
+        solo_s, _ = run_cell(m15, ts)
+        comp_s, comp_trades = run_cell(m15, comp)
+        out["part1"][kind] = {
+            "solo": solo_s, "composed": comp_s,
+            "composed_seq": run_cell(m15, seq)[0],
+            "pieces": pieces,
+            "composed_long": stats([r["r"] for t, r in comp_trades
+                                    if t.direction > 0]),
+            "composed_short": stats([r["r"] for t, r in comp_trades
+                                     if t.direction < 0])}
+        pooled_solo += ts
+        pooled_comp += comp
+    out["part1"]["pooled"] = {
+        "solo": run_cell(m15, pooled_solo)[0],
+        "composed": run_cell(m15, pooled_comp)[0]}
+
+    pools = gen_pools(m15, d1)
+    swing_pools = gen_pools(m15, d1, any_swing=True)
+    out["part2"]["pool_count"] = len(pools)
+    for ablate in ["", "no_bias", "no_premium_discount",
+                   "no_inducement", "no_displacement", "no_retest",
+                   "no_confirm_struct", "fixed_target"]:
+        ts = mm_triggers(m15, ctx, pools, ablate)
+        s, trades = run_cell(m15, ts)
+        s["long"] = stats([r["r"] for t, r in trades
+                           if t.direction > 0])
+        s["short"] = stats([r["r"] for t, r in trades
+                            if t.direction < 0])
+        out["part2"][ablate or "full"] = s
+    for ablate in ["", "no_premium_discount", "no_inducement",
+                   "no_displacement", "no_retest",
+                   "no_confirm_struct", "fixed_target"]:
+        ts = mm_triggers(m15, ctx, pools, ablate,
+                         bias_arr=ctx.bias_htf)
+        s, trades = run_cell(m15, ts)
+        s["long"] = stats([r["r"] for t, r in trades
+                           if t.direction > 0])
+        s["short"] = stats([r["r"] for t, r in trades
+                            if t.direction < 0])
+        out["part2"]["htf_" + (ablate or "full")] = s
+    ts = mm_triggers(m15, ctx, swing_pools, "any_swing_pool",
+                     bias_arr=ctx.bias_htf)
+    out["part2"]["htf_any_swing_pool"] = run_cell(m15, ts)[0]
+    ts = mm_triggers(m15, ctx, swing_pools, "any_swing_pool")
+    out["part2"]["any_swing_pool"] = run_cell(m15, ts)[0]
+    print(json.dumps(out, indent=1, default=str))
+
+
+if __name__ == "__main__":
+    main()
