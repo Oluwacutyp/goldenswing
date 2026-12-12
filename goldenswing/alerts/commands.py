@@ -300,7 +300,7 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
     the legacy chat-id check.  Fail closed either way: unconfigured
     (no user id AND no chat id) = nobody.
     """
-    msg = update.get("message") or {}
+    msg = update.get("message") or update.get("edited_message") or {}
     sender = (msg.get("from") or {}).get("id")
     if owner_user_id not in (None, ""):
         return str(sender) == str(owner_user_id)
@@ -372,7 +372,10 @@ class CommandRouter:
                  ) -> tuple[CommandResult | None, str | None]:
         """Return (result, reply_chat_id).  ``(None, None)`` = ignore
         silently (not a command, not the owner, nothing to say)."""
-        msg = update.get("message") or {}
+        # Edited commands count: the owner fixing a typo in a
+        # command he just sent is a command, not silence.
+        msg = update.get("message") or \
+            update.get("edited_message") or {}
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
             alias = self.aliases.get(text.lower())

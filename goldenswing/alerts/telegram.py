@@ -305,19 +305,17 @@ class TelegramSender:
         if self.mode == "outbox":
             return primary_result
         self._fanning_out = True
-        owner_chat = self.chat_id
         try:
             for extra in self.extra_chat_ids:
-                self.chat_id = extra
                 kw = dict(kwargs)
                 kw.pop("reply_markup", None)
+                kw["chat_id"] = extra
                 try:
                     getattr(self, f"_primary_{method_name}")(
                         *args, **kw)
                 except Exception:  # noqa: BLE001 - extra copy is
                     pass           # best-effort, never sinks owner
         finally:
-            self.chat_id = owner_chat
             self._fanning_out = False
         return primary_result
 
@@ -366,23 +364,22 @@ class TelegramSender:
         if self.mode == "outbox":
             return result
         self._fanning_out = True
-        owner_chat = self.chat_id
         try:
             for extra in self.extra_chat_ids:
-                self.chat_id = extra
                 try:
                     self._primary_send_photo(
                         alert.chart_png, alert.text,
-                        filename=f"{alert.alert_id}.png")
+                        filename=f"{alert.alert_id}.png",
+                        chat_id=extra)
                 except Exception:  # noqa: BLE001 - best-effort copy
                     pass
         finally:
-            self.chat_id = owner_chat
             self._fanning_out = False
         return result
 
     def _primary_send_text(self, text: str, *, silent: bool = False,
-                  reply_markup: dict | None = None) -> SendResult:
+                  reply_markup: dict | None = None,
+                  chat_id: str | None = None) -> SendResult:
         """A text message (position updates, summaries, errors).
 
         ``silent`` maps to Telegram's ``disable_notification`` — the
@@ -405,7 +402,8 @@ class TelegramSender:
                 "text not queued (outbox is for chart alerts)")
         parts = render_messages(text)
         for idx, part in enumerate(parts):
-            payload: dict = {"chat_id": self.chat_id, "text": part,
+            payload: dict = {"chat_id": chat_id or self.chat_id,
+                             "text": part,
                              "parse_mode": "HTML",
                              "disable_notification": silent}
             if reply_markup is not None and idx == len(parts) - 1:
@@ -423,7 +421,8 @@ class TelegramSender:
 
     def _primary_send_document(self, path: str | Path, *,
                       caption: str | None = None,
-                      reply_markup: dict | None = None) -> SendResult:
+                      reply_markup: dict | None = None,
+                      chat_id: str | None = None) -> SendResult:
         """Send a file as a Telegram document (reports, the journal DB).
 
         Same retry/backoff contract as the other sends.  Bot API limit
@@ -448,7 +447,7 @@ class TelegramSender:
                 f"{_DOCUMENT_LIMIT_MB}MB bot document limit")
         from .markup import caption_parts
         cap_html, cap_overflow = caption_parts(caption or "")
-        data: dict = {"chat_id": self.chat_id,
+        data: dict = {"chat_id": chat_id or self.chat_id,
                       "disable_notification": True}
         if cap_html:
             data["caption"] = cap_html
@@ -465,7 +464,8 @@ class TelegramSender:
             # The caption did not fit the caption limit: the file
             # went bare and the FULL text follows as messages —
             # captions are never sliced.
-            text_res = self.send_text(cap_overflow)
+            text_res = self._primary_send_text(
+                cap_overflow, chat_id=chat_id)
             if not text_res.delivered:
                 return SendResult(
                     "telegram", False, "live",
@@ -480,7 +480,8 @@ class TelegramSender:
 
     def _primary_send_photo(self, png: bytes, caption: str | None = None, *,
                    filename: str = "chart.png",
-                   reply_markup: dict | None = None) -> SendResult:
+                   reply_markup: dict | None = None,
+                   chat_id: str | None = None) -> SendResult:
         """Send raw PNG bytes as a Telegram photo (MT5 signal/fill charts).
 
         Same retry/backoff contract as the other sends.  A photo that
@@ -496,7 +497,8 @@ class TelegramSender:
                 "photo not queued (outbox is for chart alerts)")
         from .markup import caption_parts
         cap_html, cap_overflow = caption_parts(caption or "")
-        data: dict = {"chat_id": self.chat_id, "caption": cap_html}
+        data: dict = {"chat_id": chat_id or self.chat_id,
+                      "caption": cap_html}
         if cap_html:
             data["parse_mode"] = "HTML"
         if reply_markup is not None:
@@ -507,7 +509,8 @@ class TelegramSender:
             files={"photo": (filename, png, "image/png")})
         if ok:
             if cap_overflow:
-                text_res = self.send_text(cap_overflow)
+                text_res = self._primary_send_text(
+                cap_overflow, chat_id=chat_id)
                 return SendResult(
                     "telegram", text_res.delivered, "live",
                     f"sendPhoto {detail}; caption delivered as "
@@ -515,7 +518,8 @@ class TelegramSender:
                     f"({'sent' if text_res.delivered else 'failed'})")
             return SendResult("telegram", True, "live",
                               f"sendPhoto {detail}")
-        text_res = self.send_text(caption or "")
+        text_res = self._primary_send_text(
+                caption or "", chat_id=chat_id)
         return SendResult(
             "telegram", text_res.delivered, "live",
             f"photo failed ({detail}); text fallback "
@@ -542,7 +546,8 @@ class TelegramSender:
                              "image/png")})
         if ok:
             if cap_overflow:
-                text_res = self.send_text(cap_overflow)
+                text_res = self._primary_send_text(
+                cap_overflow)
                 return SendResult(
                     "telegram", text_res.delivered, "live",
                     f"sendPhoto {detail}; caption delivered as "

@@ -32349,7 +32349,7 @@ class MT5Runner:
         resolves it (reply-keyboard alias -> slash command, ``@bot``
         stripped, name lowercased) — the command a live-page tap
         re-renders.  None when the update is not a command."""
-        msg = upd.get("message") or {}
+        msg = upd.get("message") or upd.get("edited_message") or {}
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
             alias = router.aliases.get(text.lower())
@@ -32575,12 +32575,15 @@ class MT5Runner:
         started is fresh: a live command, not pre-ownership
         backlog.
         """
-        date = None
-        msg = upd.get("message") or {}
-        date = msg.get("date")
-        if date is None:
-            cb = upd.get("callback_query") or {}
-            date = (cb.get("message") or {}).get("date")
+        # A callback tap carries no tap timestamp — only the
+        # tapped message's date, which may be days old.  Judging
+        # staleness by it drains a fresh tap on an old status
+        # message unanswered (restart window).  Taps are
+        # owner-gated downstream; treat them as fresh.
+        if upd.get("callback_query") is not None:
+            return False
+        msg = upd.get("message") or upd.get("edited_message") or {}
+        date = msg.get("edit_date") or msg.get("date")
         try:
             ts = float(date) if date is not None else None
         except (TypeError, ValueError):
