@@ -37,6 +37,7 @@ import pandas as pd
 import pytest
 
 from goldenswing.golden.detector import GoldenSignal
+from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.fvg_edge_m15 import (
     POINT,
@@ -47,7 +48,6 @@ from goldenswing.playbooks.fvg_edge_m15 import (
     _EdgeMachine,
     _run_stream,
     _times_s,
-    _wilder_atr,
 )
 
 PAD = 14            # flat bars before the gap triple
@@ -138,21 +138,22 @@ def _ctx(df):
 # ---------------------------------------------------------------- ATR
 
 
-def test_wilder_atr_constant_range():
+def test_canonical_atr_constant_range():
     n = 30
     h = np.full(n, 108.0)
     l = np.full(n, 100.0)
     c = np.full(n, 104.0)
-    atr = _wilder_atr(h, l, c, 14)
-    assert np.isnan(atr[:13]).all()
+    atr = atr_series(h, l, c)
+    # Canonical convention: 0.0 where unmeasured (bars < 13).
+    assert (atr[:13] == 0.0).all()
     assert (atr[13:] == 8.0).all()
 
 
-def test_wilder_atr_short_frame_is_all_nan_not_a_crash():
-    atr = _wilder_atr(np.array([1.0, 2.0]), np.array([0.5, 1.5]),
-                      np.array([1.0, 1.8]), 14)
+def test_canonical_atr_short_frame_is_zero_not_a_crash():
+    atr = atr_series(np.array([1.0, 2.0]), np.array([0.5, 1.5]),
+                     np.array([1.0, 1.8]))
     assert len(atr) == 2
-    assert np.isnan(atr).all()
+    assert (atr == 0.0).all()
 
 
 # ---------------------------------------------------------------- detection
@@ -386,7 +387,7 @@ def test_candidates_floor_legs_match_signal_atr():
     assert len(cands) == 1
     sig = cands[0].outcome.signal
     _, h, l, c = _arrays(df)
-    atr = _wilder_atr(h, l, c, 14)
+    atr = atr_series(h, l, c)
     assert sig.atr == pytest.approx(float(atr[PLACE]))
     assert cands[0].context["floor_inv_x"] == pytest.approx(
         4.5 / sig.atr, abs=5e-4)

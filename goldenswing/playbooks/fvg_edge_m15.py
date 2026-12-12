@@ -86,6 +86,7 @@ import pandas as pd
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
+from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
 
 #: Validated instruments (XAUUSD M15, MT5 XAUUSDm feed).
@@ -117,23 +118,13 @@ SPREAD_R = SPREAD / RISK_DIST
 SLEEVE_BASE_SCORE = 60.0
 
 
-def _wilder_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray,
-                n: int = 14) -> np.ndarray:
-    """MQL5 iATR: seed = SMA of the first n true ranges, then Wilder
-    smoothing.  Verbatim from the port — the same ATR the BE rule
-    and the floor's signal ATR use, so the three can never drift
-    apart inside this playbook."""
-    prev = np.roll(close, 1)
-    prev[0] = close[0]
-    tr = np.maximum(high - low,
-                    np.maximum(np.abs(high - prev), np.abs(low - prev)))
-    out = np.full(len(tr), np.nan)
-    if len(tr) < n:
-        return out  # too short to seed: every bar stays NaN
-    out[n - 1] = tr[:n].mean()
-    for i in range(n, len(tr)):
-        out[i] = (out[i - 1] * (n - 1) + tr[i]) / n
-    return out
+#: ATR is the canonical Wilder series (``goldenswing.live.atr``):
+#: 0.0 where unmeasured (bars < 13), never NaN.  The BE rule
+#: therefore requires ``a > 0`` wherever it reads the series —
+#: the old local ``_wilder_atr`` returned NaN there, which the
+#: ``math.isfinite`` guard caught; 0.0 is finite, so the guard
+#: alone would arm BE on the first bars.  ``a > 0`` keeps the
+#: exact old semantics (BE never arms on an unmeasured bar).
 
 
 def _detect_triples(o: np.ndarray, h: np.ndarray,
@@ -242,7 +233,7 @@ class _EdgeMachine:
         (import_state({})), never a rebind."""
         self.o, self.h, self.l, self.c = o, h, l, c
         self.times = times_s
-        self.atr = _wilder_atr(h, l, c, 14)
+        self.atr = atr_series(h, l, c)
         self.triples = _detect_triples(o, h, l)
 
     # ------------------------------------------------------- one bar
@@ -308,7 +299,7 @@ class _EdgeMachine:
                 closed = "sl"
             elif self.h[j] >= tp:
                 closed = "tp"
-            elif (pos["be_sl"] is None and math.isfinite(a)
+            elif (pos["be_sl"] is None and math.isfinite(a) and a > 0
                     and (self.h[j] - entry) >= BE_ATR_MULT * a):
                 pos["be_sl"] = entry + BE_OFFSET_POINTS * POINT
         else:
@@ -317,7 +308,7 @@ class _EdgeMachine:
                 closed = "sl"
             elif self.l[j] <= tp:
                 closed = "tp"
-            elif (pos["be_sl"] is None and math.isfinite(a)
+            elif (pos["be_sl"] is None and math.isfinite(a) and a > 0
                     and (entry - self.l[j]) >= BE_ATR_MULT * a):
                 pos["be_sl"] = entry - BE_OFFSET_POINTS * POINT
         if closed is None:
@@ -355,10 +346,10 @@ class _EdgeMachine:
             self.pending = None
             return
         be = None
-        if d == 1 and math.isfinite(a) \
+        if d == 1 and math.isfinite(a) and a > 0 \
                 and (self.h[j] - entry) >= BE_ATR_MULT * a:
             be = entry + BE_OFFSET_POINTS * POINT
-        elif d == -1 and math.isfinite(a) \
+        elif d == -1 and math.isfinite(a) and a > 0 \
                 and (entry - self.l[j]) >= BE_ATR_MULT * a:
             be = entry - BE_OFFSET_POINTS * POINT
         self.pos = dict(p, be_sl=be, fill_idx=j)
@@ -513,7 +504,7 @@ class FVGEdgeM15Playbook(Playbook):
         the live execution is the desk's."""
         o, h, l, c = _arrays(ctx.df)
         times = _times_s(ctx.df)
-        atr = _wilder_atr(h, l, c, 14)
+        atr = atr_series(h, l, c)
         res = _run_stream(o, h, l, c, times, start=0)
         out: list[Candidate] = []
         for tr in res["trades"]:
