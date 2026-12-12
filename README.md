@@ -27,7 +27,7 @@ it runs there.
   stops are trade-existence facts only (location, friction,
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
-- **Registry: 74 playbooks, all live on demo, no shadow tier.**
+- **Registry: 70 playbooks, all live on demo, no shadow tier.**
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
   killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
@@ -48,9 +48,7 @@ it runs there.
   trend_breakout_hold, trend_combined_choch, trend_ema_bounce_trail,
   ob_midpoint_m15, ob_midpoint_h1, breaker_midpoint_m15,
   breaker_midpoint_h1, fvg_limit_h4, macd_hier_m1,
-  cisd_ha_hier, cloud_hier_m1, cloud_ha_hier, fib_hier_m1,
-  sweep_reversal_ha_hier, inversion_hier_m1, qm_m5_hier_m1,
-  owner_shape_ha_hier.
+  cisd_ha_hier, cloud_hier_m1, cloud_ha_hier, fib_hier_m1.
   The per-playbook kill switch (`/set playbook.<name> off`) is the
   opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
 - **Consolidated desk** (`execution/consolidated_desk.py`): one
@@ -204,7 +202,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (5,122 test
-functions in 439 files — pinned against the tree by
+before anything earns a wire. The test suite (5,133 test
+functions in 440 files — pinned against the tree by
 `tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

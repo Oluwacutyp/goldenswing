@@ -15,8 +15,21 @@ Usage:
 
 Devon start command: GS_DEVON_START_CMD env override, else the
 Devon venv python with ``-m nomorals`` in GS_DEVON_DIR
-(default C:\\devon\\nomorals-2.0).  Devon liveness: a process
-whose command line references the Devon directory.
+(default C:\\devon\\nomorals-2.0).
+
+Liveness (duplicate-start fix, owner 2026-12-12, fourth time):
+a full process scan matched on the ENTRYPOINT — run_mt5.py for
+GS, ``-m nomorals`` / nomorals entry for Devon — regardless of
+directory spelling.  The old Devon check required the Devon
+dir in the command line; a manually started Devon (relative
+venv python, ``-m nomorals``) read as dead and the watchdog
+started a second one beside the live one.  The GS pid file is
+cross-checked against the scanned process identity (pid reuse
+and stale incarnations named, never trusted alone), ticks hold
+a single-instance lock so concurrent watchdog runs cannot race
+a start, and every alive/dead verdict is journaled WITH its
+evidence.  A failed scan is UNKNOWN, never dead: no start on
+unknown evidence.
 """
 from __future__ import annotations  # noqa: I001 console guard imports precede this block
 
@@ -35,8 +48,10 @@ for _stream in (_sys.stdout, _sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 import argparse
+import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -64,30 +79,221 @@ def pid_alive(pid: int, *, killer=os.kill) -> bool:
 
 
 def gs_supervisor_pid(journal_dir: Path) -> int | None:
+    rec = gs_pid_record(journal_dir)
+    return rec["pid"] if rec else None
+
+
+def gs_pid_record(journal_dir: Path) -> dict | None:
     try:
         text = (journal_dir / "mt5_SUPERVISOR").read_text(
             encoding="utf-8")
+        rec = json.loads(text)
+        pid = int(rec.get("pid"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return {"pid": pid,
+            "started_at": rec.get("started_at"),
+            "run_id": rec.get("run_id")}
+
+
+class Verdict:
+    """Liveness verdict with the evidence that decided it."""
+
+    def __init__(self, alive: bool, evidence: str,
+                 pids: list[int] | None = None):
+        self.alive = alive
+        self.evidence = evidence
+        self.pids = pids or []
+
+
+def _norm(cmdline: str) -> str:
+    return (cmdline or "").replace("\\", "/").lower()
+
+
+def is_gs_cmdline(cmdline: str) -> bool:
+    c = _norm(cmdline)
+    return ("run_mt5.py" in c
+            and "autostart_watchdog" not in c)
+
+
+def is_devon_cmdline(cmdline: str) -> bool:
+    c = _norm(cmdline)
+    if "autostart_watchdog" in c:
+        return False
+    if re.search(r"(?:^|\s)-m\s+nomorals(?:\s|$|[\"'])", c):
+        return True
+    if re.search(r"nomorals/__main__\.py(?:\s|$|[\"'])", c):
+        return True
+    return bool(re.search(
+        r"(?:^|[/\s\"'])nomorals\.exe(?:\s|$)", c))
+
+
+def scan_processes(runner=lib.run_ps,
+                   platform: str | None = None
+                   ) -> list[dict] | None:
+    """Every process as {pid, cmdline, created}; None when the
+    scan itself failed (UNKNOWN — never read as dead)."""
+    plat = platform or sys.platform
+    if plat == "win32":
+        script = (
+            "Get-CimInstance Win32_Process | Select-Object "
+            "ProcessId, CommandLine, "
+            "@{Name='CreationDate';Expression={"
+            "if ($_.CreationDate) { "
+            "$_.CreationDate.ToUniversalTime().ToString('o') } "
+            "else { $null }}} | ConvertTo-Json -Compress")
+        try:
+            res = runner(script)
+        except Exception:  # noqa: BLE001 - scan unknown
+            return None
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return None
+        try:
+            rows = json.loads(res.stdout)
+        except ValueError:
+            return None
+        if isinstance(rows, dict):
+            rows = [rows]
+        return [{"pid": int(r["ProcessId"]),
+                 "cmdline": r.get("CommandLine") or "",
+                 "created": r.get("CreationDate")}
+                for r in rows if r.get("ProcessId")]
+    # POSIX: /proc cmdlines (dev/test boxes; same matchers).
+    procs = []
+    try:
+        entries = list(Path("/proc").iterdir())
     except OSError:
         return None
-    try:
-        pid = json.loads(text).get("pid")
-        return int(pid) if pid else None
-    except (ValueError, TypeError, AttributeError):
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        procs.append({
+            "pid": int(entry.name),
+            "cmdline": raw.replace(b"\0", b" ").decode(
+                "utf-8", "replace").strip(),
+            "created": None})
+    return procs
+
+
+def _parse_time(text) -> float | None:
+    if not text:
         return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(
+            str(text).replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def gs_verdict(procs: list[dict] | None,
+               pid_file: dict | None) -> Verdict:
+    if procs is None:
+        return Verdict(False, "scan FAILED — liveness unknown, "
+                              "refusing to start on no evidence")
+    me = os.getpid()
+    hits = [p for p in procs
+            if p["pid"] != me and is_gs_cmdline(p["cmdline"])]
+    notes = []
+    if pid_file:
+        pid = pid_file["pid"]
+        row = next((p for p in procs if p["pid"] == pid), None)
+        if row is None:
+            notes.append(f"pid file pid {pid} not in scan "
+                         f"(stale pid file)")
+        elif not is_gs_cmdline(row["cmdline"]):
+            notes.append(f"pid file pid {pid} is not run_mt5 "
+                         f"(pid reuse): {row['cmdline'][:80]!r}")
+        else:
+            born = _parse_time(row.get("created"))
+            filed = _parse_time(pid_file.get("started_at"))
+            if born and filed and abs(born - filed) > 300:
+                notes.append(
+                    f"pid file stale incarnation: pid {pid} "
+                    f"created {row.get('created')} vs filed "
+                    f"{pid_file.get('started_at')}")
+    if hits:
+        pids = [p["pid"] for p in hits]
+        ev = (f"scan: {len(procs)} processes, run_mt5.py "
+              f"entrypoint pid(s) {pids}")
+        if notes:
+            ev += "; " + "; ".join(notes)
+        return Verdict(True, ev, pids)
+    ev = (f"scan: {len(procs)} processes, no run_mt5.py "
+          f"entrypoint")
+    if notes:
+        ev += "; " + "; ".join(notes)
+    elif pid_file:
+        ev += f"; pid file pid {pid_file['pid']} unverified"
+    return Verdict(False, ev)
+
+
+def devon_verdict(procs: list[dict] | None) -> Verdict:
+    if procs is None:
+        return Verdict(False, "scan FAILED — liveness unknown, "
+                              "refusing to start on no evidence")
+    me = os.getpid()
+    hits = [p for p in procs
+            if p["pid"] != me and is_devon_cmdline(p["cmdline"])]
+    if hits:
+        pids = [p["pid"] for p in hits]
+        return Verdict(
+            True,
+            f"scan: {len(procs)} processes, nomorals "
+            f"entrypoint pid(s) {pids}: "
+            f"{hits[0]['cmdline'][:120]!r}",
+            pids)
+    return Verdict(
+        False,
+        f"scan: {len(procs)} processes, no nomorals entrypoint")
 
 
 def devon_running(runner=lib.run_ps,
                   platform: str | None = None) -> bool:
-    if (platform or sys.platform) != "win32":
-        return False
-    d = str(lib.devon_dir()).replace("'", "''")
-    script = (
-        "Get-CimInstance Win32_Process | Where-Object { "
-        f"$_.CommandLine -like '*{d}*' -and "
-        "$_.CommandLine -notlike '*autostart_watchdog*' } | "
-        "Select-Object -First 1 -ExpandProperty ProcessId")
-    res = runner(script)
-    return bool((res.stdout or "").strip().isdigit())
+    return devon_verdict(
+        scan_processes(runner=runner, platform=platform)).alive
+
+
+LOCK_STALE_S = 120.0
+
+
+@contextlib.contextmanager
+def tick_lock(journal_dir: Path, name: str):
+    """Single-instance lock per system.  Yields True when held
+    by us, False when another tick holds it (fresh).  A lock
+    older than LOCK_STALE_S is broken (crashed tick)."""
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    lock = journal_dir / f"autostart_{name.lower()}.lock"
+    fd = None
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL
+                         | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - lock.stat().st_mtime
+            except OSError:
+                age = LOCK_STALE_S + 1
+            if age <= LOCK_STALE_S:
+                yield False
+                return
+            with contextlib.suppress(OSError):
+                lock.unlink()
+    if fd is None:
+        yield False
+        return
+    try:
+        os.write(fd, f"{os.getpid()} {time.time():.0f}".encode())
+        yield True
+    finally:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            lock.unlink()
 
 
 def backoff_wait_s(starts: list[float], now: float) -> float:
@@ -135,31 +341,54 @@ def spawn_detached(argv: list[str], cwd: Path,
         return subprocess.Popen(argv, **kwargs).pid
 
 
-def check_and_start(name: str, alive: bool, argv: list[str],
+def check_and_start(name: str, alive, argv: list[str],
                     cwd: Path, journal_dir: Path, *,
                     now: float | None = None,
+                    evidence: str = "",
                     spawner=spawn_detached) -> str:
-    """One watchdog decision.  Returns 'alive', 'started', or
-    'backoff'.  Journaled either way when it acts."""
-    if alive:
-        return "alive"
-    now = time.time() if now is None else now
-    state = journal_dir / f"autostart_{name.lower()}_starts.json"
-    starts = _load_starts(state)
-    wait = backoff_wait_s(starts, now)
-    if wait > 0:
+    """One watchdog decision under the single-instance lock.
+    ``alive`` may be a bool or a callable returning a Verdict,
+    evaluated INSIDE the lock so a tick that waited cannot act
+    on a stale dead verdict after another tick started the
+    system.  Returns 'alive', 'started', 'backoff', 'locked',
+    or 'unknown'.  Every verdict journaled with evidence."""
+    with tick_lock(journal_dir, name) as held:
+        if not held:
+            lib.journal(journal_dir,
+                        f"{name}: tick locked by another "
+                        f"watchdog run — not starting")
+            return "locked"
+        if callable(alive):
+            verdict = alive()
+            alive, evidence = verdict.alive, verdict.evidence
+            if evidence.startswith("scan FAILED"):
+                lib.journal(journal_dir,
+                            f"{name}: {evidence}")
+                return "unknown"
+        if alive:
+            lib.journal(journal_dir,
+                        f"{name}: alive — {evidence or 'liveness confirmed'}")
+            return "alive"
+        now = time.time() if now is None else now
+        state = journal_dir / f"autostart_{name.lower()}_starts.json"
+        starts = _load_starts(state)
+        wait = backoff_wait_s(starts, now)
+        if wait > 0:
+            lib.journal(journal_dir,
+                        f"{name}: dead ({evidence}) but "
+                        f"crash-loop backoff ({wait:.0f}s left, "
+                        f"{len(starts)} recent starts) — not "
+                        f"starting this tick")
+            return "backoff"
+        pid = spawner(argv, cwd,
+                      journal_dir / "autostart_spawn.log")
+        starts.append(now)
+        _save_starts(state, starts)
         lib.journal(journal_dir,
-                    f"{name}: dead but crash-loop backoff "
-                    f"({wait:.0f}s left, {len(starts)} recent "
-                    f"starts) — not starting this tick")
-        return "backoff"
-    pid = spawner(argv, cwd, journal_dir / "autostart_spawn.log")
-    starts.append(now)
-    _save_starts(state, starts)
-    lib.journal(journal_dir,
-                f"{name}: was dead — started detached "
-                f"(pid {pid}): {' '.join(argv)}")
-    return "started"
+                    f"{name}: was dead — started detached "
+                    f"(pid {pid}): {' '.join(argv)} "
+                    f"[evidence: {evidence}]")
+        return "started"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -171,10 +400,10 @@ def main(argv: list[str] | None = None) -> int:
     repo = lib.repo_root()
     journal_dir = repo / "data"
     if args.gs:
-        pid = gs_supervisor_pid(journal_dir)
-        alive = pid is not None and pid_alive(pid)
         result = check_and_start(
-            "GoldenSwing", alive,
+            "GoldenSwing",
+            lambda: gs_verdict(scan_processes(),
+                               gs_pid_record(journal_dir)),
             [str(lib.venv_python(repo)),
              str(repo / "scripts" / "run_mt5.py"), "--detach"],
             repo, journal_dir)
@@ -184,7 +413,9 @@ def main(argv: list[str] | None = None) -> int:
         start = (cmd.split() if cmd else
                  [str(lib.venv_python(d)), "-m", "nomorals"])
         result = check_and_start(
-            "Devon", devon_running(), start, d, journal_dir)
+            "Devon",
+            lambda: devon_verdict(scan_processes()),
+            start, d, journal_dir)
     print(f"autostart watchdog: {result}")
     return 0
 

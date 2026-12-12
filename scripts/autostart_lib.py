@@ -10,7 +10,8 @@ genuine wall.  Design:
   logon, and a 5-minute repetition watchdog trigger.
 - The task action is NOT the engine directly.  It is
   ``scripts/autostart_watchdog.py``: check liveness first
-  (supervisor pid file for GS, process cmdline for Devon),
+  (entrypoint process scan for both; GS pid file
+  cross-checked against process identity),
   start the supervisor detached only when dead, journal every
   decision, exit.  A blind repetition trigger on the engine
   itself would invoke the single-engine field-clear every
