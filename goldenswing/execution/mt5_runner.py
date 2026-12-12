@@ -2344,7 +2344,13 @@ class MT5Runner:
         # stage is notified.  One desk instance for the run:
         # its active set IS the conflict state, so it must
         # not be rebuilt per order.
-        self._desk = ConsolidatedDesk()
+        # Durable desk ledger beside the trade journal: coverage,
+        # outcomes and missed-review verdicts fold back on start,
+        # so a restart never resets the desk's memory (desk audit
+        # seam 2026-12-12).
+        self._desk = ConsolidatedDesk(
+            ledger_path=self.cfg.journal_path.parent
+            / "desk_ledger.jsonl")
         # alert_id -> TradeLifecycle for desk-proposed trades
         # (keyed by alert_id at order time, advanced at fill /
         # TP1 / breakeven / TP2 / close).
@@ -3697,6 +3703,29 @@ class MT5Runner:
             self._swallow_note(
                 'opp_miss_resolve',
                 'missed-opportunity resolution (counterfactuals may stay open)', exc)
+        # Desk ledger missed review, same bar close, same M15 bars
+        # (desk audit seam 2026-12-12: review_missed was never
+        # called live).  Resolved verdicts journal + persist in
+        # the desk ledger; unresolved entries stay pending.
+        desk = getattr(self, "_desk", None)
+        if desk is not None:
+            try:
+                epoch_bars = []
+                for bar in bars:
+                    ts = pd.Timestamp(bar["time"])
+                    if ts.tzinfo is None:
+                        ts = ts.tz_localize("UTC")
+                    epoch_bars.append(
+                        (ts.timestamp(), bar["high"], bar["low"]))
+                for review in desk.ledger.review_missed_bars(
+                        epoch_bars):
+                    self.journal.log_note(
+                        f"mt5 desk review: {review.playbook} "
+                        f"{review.verdict} — {review.reason}")
+            except Exception as exc:  # noqa: BLE001 — never break
+                self._swallow_note(
+                    'desk_review_missed',
+                    'desk missed review (verdicts stay pending)', exc)
 
     def blocked_stats(self) -> dict:
         """Snapshot for /status: why no trades."""

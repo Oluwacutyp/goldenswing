@@ -44,7 +44,11 @@ not enforce it.  See LANE_RECORD.md for what is NOT known.
 """
 from __future__ import annotations
 
+import json
+import time
+import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 
 # ---------------------------------------------------------------- risk classes
 
@@ -289,6 +293,11 @@ class LedgerEntry:
     risk_class: str
     reviewed: bool = False
     review_verdict: str | None = None
+    #: Stable id + epoch seconds — the journal fold joins review
+    #: verdicts to entries by id, and live review only judges bars
+    #: after the opportunity existed.
+    entry_id: str = ""
+    ts: float = 0.0
 
 
 @dataclass
@@ -325,14 +334,154 @@ class OpportunityLedger:
     from a win rate alone (a high win rate from abstaining is
     useless — owner clarification 2026-12-11)."""
 
-    def __init__(self) -> None:
+    #: Retained reviewed entries / outcomes in memory.  Totals live
+    #: in counters + aggregates, so coverage never resets and never
+    #: grows unbounded (memory lane 2026-12-12).
+    RETAIN_CAP = 5000
+
+    def __init__(self, path: str | Path | None = None) -> None:
         self._entries: list[LedgerEntry] = []
         self._outcomes: list[TradeOutcome] = []
+        self._decision_counts: dict[str, int] = {}
+        self._verdict_counts = {"MISSED": 0, "JUSTIFIED": 0}
+        self._outcome_agg: dict[str, dict[str, list]] = {
+            "risk_class": {}, "playbook": {}}
+        self._closed = 0
+        self._sum_r = 0.0
+        self._wins = 0
+        #: Append-only desk journal (JSONL beside the trade journal).
+        #: Every entry/outcome/verdict is appended as it happens and
+        #: folded back on construction — coverage survives restart
+        #: (desk audit seam, 2026-12-12).  None = in-memory only
+        #: (tests, replay).
+        self._path = Path(path) if path else None
+        self.restore_bad_lines = 0
+        self.write_failures = 0
+        if self._path is not None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._restore()
+
+    # -- durability -------------------------------------------------
+    def _append(self, record: dict) -> None:
+        if self._path is None:
+            return
+        try:
+            with self._path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record) + "\n")
+        except Exception:  # noqa: BLE001 — counted, never silent,
+            self.write_failures += 1  # never blocks trading
+
+    def _restore(self) -> None:
+        """Fold the desk journal back into memory, streaming.
+        Torn/corrupt lines are skipped and counted, never fatal."""
+        if not self._path.exists():
+            return
+        by_id: dict[str, LedgerEntry] = {}
+        with self._path.open("rb") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    self.restore_bad_lines += 1
+                    continue
+                if not isinstance(rec, dict):
+                    self.restore_bad_lines += 1
+                    continue
+                kind = rec.get("type")
+                if kind == "desk_ledger_entry":
+                    entry = self._fold_entry(rec)
+                    if entry is not None:
+                        by_id[entry.entry_id] = entry
+                elif kind == "desk_ledger_outcome":
+                    self._fold_outcome(rec)
+                elif kind == "desk_ledger_review":
+                    entry = by_id.get(str(rec.get("entry_id", "")))
+                    verdict = rec.get("verdict")
+                    if entry is not None and not entry.reviewed \
+                            and verdict in self._verdict_counts:
+                        entry.reviewed = True
+                        entry.review_verdict = verdict
+                        self._verdict_counts[verdict] += 1
+        self._trim()
+
+    def _fold_entry(self, rec: dict) -> LedgerEntry | None:
+        try:
+            proposal = DeskProposal(
+                playbook=str(rec["playbook"]),
+                direction=int(rec["direction"]),
+                entry=float(rec["entry"]), stop=float(rec["stop"]),
+                tp1=float(rec["tp1"]),
+                session=str(rec.get("session", "unknown")))
+            entry = LedgerEntry(
+                proposal, str(rec["decision"]),
+                str(rec.get("reason", "")),
+                str(rec.get("risk_class", "")),
+                entry_id=str(rec.get("entry_id", "")),
+                ts=float(rec.get("ts", 0.0)))
+        except (KeyError, TypeError, ValueError):
+            self.restore_bad_lines += 1
+            return None
+        self._entries.append(entry)
+        self._decision_counts[entry.decision] = \
+            self._decision_counts.get(entry.decision, 0) + 1
+        return entry
+
+    def _fold_outcome(self, rec: dict) -> None:
+        try:
+            r = float(rec["r"])
+            outcome = TradeOutcome(
+                str(rec["playbook"]), str(rec["risk_class"]), r,
+                "win" if r > 0 else ("loss" if r < 0 else "breakeven"),
+                str(rec.get("session", "unknown")))
+        except (KeyError, TypeError, ValueError):
+            self.restore_bad_lines += 1
+            return
+        self._apply_outcome(outcome)
+
+    def _apply_outcome(self, outcome: TradeOutcome) -> None:
+        self._outcomes.append(outcome)
+        self._closed += 1
+        self._sum_r += outcome.r
+        if outcome.result == "win":
+            self._wins += 1
+        for split, key in (("risk_class", outcome.risk_class),
+                           ("playbook", outcome.playbook)):
+            agg = self._outcome_agg[split].setdefault(
+                key, [0, 0.0, 0])  # closed, sum_r, wins
+            agg[0] += 1
+            agg[1] += outcome.r
+            agg[2] += 1 if outcome.result == "win" else 0
+
+    def _trim(self) -> None:
+        """Bound retained memory: unreviewed entries always stay
+        (they still owe a verdict); reviewed entries and outcomes
+        keep the most recent RETAIN_CAP.  Counters keep totals."""
+        reviewed = [e for e in self._entries if e.reviewed]
+        if len(reviewed) > self.RETAIN_CAP:
+            drop = {id(e) for e in reviewed[:-self.RETAIN_CAP]}
+            self._entries = [e for e in self._entries
+                             if id(e) not in drop]
+        if len(self._outcomes) > self.RETAIN_CAP:
+            self._outcomes = self._outcomes[-self.RETAIN_CAP:]
 
     def record(self, proposal: DeskProposal, decision: str,
                reason: str, risk_class: str) -> LedgerEntry:
-        entry = LedgerEntry(proposal, decision, reason, risk_class)
+        entry = LedgerEntry(
+            proposal, decision, reason, risk_class,
+            entry_id=uuid.uuid4().hex, ts=time.time())
         self._entries.append(entry)
+        self._decision_counts[decision] = \
+            self._decision_counts.get(decision, 0) + 1
+        self._append({
+            "type": "desk_ledger_entry", "entry_id": entry.entry_id,
+            "ts": entry.ts, "playbook": proposal.playbook,
+            "direction": proposal.direction, "entry": proposal.entry,
+            "stop": proposal.stop, "tp1": proposal.tp1,
+            "session": proposal.session, "decision": decision,
+            "reason": reason, "risk_class": risk_class})
         return entry
 
     def record_outcome(self, playbook: str, risk_class: str,
@@ -341,7 +490,12 @@ class OpportunityLedger:
         result = "win" if r > 0 else ("loss" if r < 0 else "breakeven")
         outcome = TradeOutcome(playbook, risk_class, r, result,
                                session or "unknown")
-        self._outcomes.append(outcome)
+        self._apply_outcome(outcome)
+        self._trim()
+        self._append({
+            "type": "desk_ledger_outcome", "playbook": playbook,
+            "risk_class": risk_class, "r": r,
+            "session": outcome.session})
         return outcome
 
     # -- views ------------------------------------------------------
@@ -364,36 +518,28 @@ class OpportunityLedger:
     def stats(self) -> dict:
         """Coverage, participation and expectancy — measured from
         recorded opportunities, not from win rate alone."""
-        evaluated = len(self._entries)
-        proposed = sum(1 for e in self._entries
-                       if e.decision == "PROPOSE")
-        rejected = sum(1 for e in self._entries
-                       if e.decision == "REJECT")
-        outcomes = self._outcomes
-        expectancy = (sum(o.r for o in outcomes) / len(outcomes)
-                      if outcomes else 0.0)
-        wins = sum(1 for o in outcomes if o.result == "win")
+        counts = self._decision_counts
+        evaluated = sum(counts.values())
+        proposed = counts.get("PROPOSE", 0)
         return {
             "evaluated": evaluated,
             "proposed": proposed,
-            "rejected": rejected,
-            "absorbed": sum(1 for e in self._entries
-                            if e.decision == "ABSORBED"),
-            "held": sum(1 for e in self._entries
-                        if e.decision == "HOLD"),
+            "rejected": counts.get("REJECT", 0),
+            "absorbed": counts.get("ABSORBED", 0),
+            "held": counts.get("HOLD", 0),
             "participation_rate": (proposed / evaluated
                                    if evaluated else 0.0),
-            "expectancy": expectancy,
-            "win_rate": (wins / len(outcomes) if outcomes else 0.0),
-            "closed": len(outcomes),
-            "by_risk_class": _expectancy_split(
-                outcomes, lambda o: o.risk_class),
-            "by_playbook": _expectancy_split(
-                outcomes, lambda o: o.playbook),
-            "missed": sum(1 for e in self._entries
-                          if e.review_verdict == "MISSED"),
-            "justified": sum(1 for e in self._entries
-                             if e.review_verdict == "JUSTIFIED"),
+            "expectancy": (self._sum_r / self._closed
+                           if self._closed else 0.0),
+            "win_rate": (self._wins / self._closed
+                         if self._closed else 0.0),
+            "closed": self._closed,
+            "by_risk_class": _agg_split(
+                self._outcome_agg["risk_class"]),
+            "by_playbook": _agg_split(
+                self._outcome_agg["playbook"]),
+            "missed": self._verdict_counts["MISSED"],
+            "justified": self._verdict_counts["JUSTIFIED"],
         }
 
     def review_missed(self, highs: list[float],
@@ -437,10 +583,69 @@ class OpportunityLedger:
                         verdict = "MISSED"
                         reason = "price reached TP1 without touching the stop"
                         break
-            entry.reviewed = True
-            entry.review_verdict = verdict
+            self._apply_verdict(entry, verdict)
             reviews.append(MissedReview(p.playbook, verdict, reason))
+        self._trim()
         return reviews
+
+    def _apply_verdict(self, entry: LedgerEntry, verdict: str) -> None:
+        entry.reviewed = True
+        entry.review_verdict = verdict
+        self._verdict_counts[verdict] += 1
+        self._append({"type": "desk_ledger_review",
+                      "entry_id": entry.entry_id,
+                      "verdict": verdict})
+
+    def review_missed_bars(
+            self, bars: list[tuple[float, float, float]]
+    ) -> list[MissedReview]:
+        """Live missed review against timestamped bars
+        ``(epoch, high, low)``.  Each unreviewed rejected/
+        unexecuted entry is judged only on bars AFTER it existed,
+        and only a RESOLVED path earns a verdict: TP1 touched
+        before stop = MISSED, stop first = JUSTIFIED.  An
+        unresolved entry stays pending — never aged into a verdict
+        by bar count (owner 2026-12-12)."""
+        reviews: list[MissedReview] = []
+        for entry in self._entries:
+            if entry.reviewed or entry.decision not in (
+                    "REJECT", "ABSORBED", "HOLD", "CONFLICT_LOST"):
+                continue
+            p = entry.proposal
+            for ts, hi, lo in bars:
+                if ts <= entry.ts:
+                    continue
+                if p.direction > 0:
+                    hit_stop, hit_tp = lo <= p.stop, hi >= p.tp1
+                else:
+                    hit_stop, hit_tp = hi >= p.stop, lo <= p.tp1
+                if hit_stop:  # stop-first within a bar, as live
+                    verdict, reason = (
+                        "JUSTIFIED", "price hit the stop first")
+                elif hit_tp:
+                    verdict, reason = (
+                        "MISSED",
+                        "price reached TP1 without touching the stop")
+                else:
+                    continue
+                self._apply_verdict(entry, verdict)
+                reviews.append(
+                    MissedReview(p.playbook, verdict, reason))
+                break
+        self._trim()
+        return reviews
+
+
+def _agg_split(agg: dict) -> dict:
+    """Expectancy split from running aggregates (closed, sum_r,
+    wins) — same shape as _expectancy_split, survives trimming."""
+    return {
+        name: {"closed": closed,
+               "expectancy": sum_r / closed if closed else 0.0,
+               "win_rate": wins / closed if closed else 0.0,
+               "total_r": sum_r}
+        for name, (closed, sum_r, wins) in sorted(agg.items())
+    }
 
 
 def _expectancy_split(outcomes, key) -> dict:
@@ -476,8 +681,8 @@ class ConsolidatedDesk:
     arrives, whatever the session.
     """
 
-    def __init__(self) -> None:
-        self.ledger = OpportunityLedger()
+    def __init__(self, ledger_path: str | Path | None = None) -> None:
+        self.ledger = OpportunityLedger(ledger_path)
         # Active (proposed, not yet closed) proposals, for conflict
         # resolution.  Keyed by playbook name.
         self._active: dict[str, DeskProposal] = {}
