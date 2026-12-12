@@ -6,19 +6,19 @@ The channel strategy, cracked on real MT5 data (M15 + H4,
 — only H4 bars CLOSED before the decision bar count):
 
   M15 QM alone (bullish, first-touch, stop head - 0.25 ATR, neckline
-  target, hold 16): n=100, win 58.0%, +26.42R net of spread
-  (+55.67R gross), PF 1.51, exp 0.264.
+  target, hold 16): n=100, win 58.0%, +52.74R net of spread
+  (median $0.24/trade; +55.67R gross), PF 2.29, exp 0.527.
   QM level within 0.48 H4-ATR of a recent CONFIRMED H4 swing low
-  ("at_level"): n=22, win 68.2%, +9.44R net (+15.98R gross),
-  PF 2.06, exp 0.429 — the H4 component adds +63% expectancy
-  per trade net, positive in both halves (H1 0.185, H2 0.569),
+  ("at_level"): n=22, win 68.2%, +15.32R net (+15.98R gross),
+  PF 3.13, exp 0.696 — the H4 component adds +32% expectancy
+  per trade net, positive in both halves (H1 0.401, H2 0.866),
   Asia 6/7 wins.  (Original measurement on the 2025-12-01 ->
   2026-12-10 export at the 0.5 legacy tolerance.  Re-calibrated
   under Wilder 2026-12-11, fresh export to 2026-12-11: tolerance
   0.48, at_level n=21, win 66.7%, exp 0.692; +structure n=10,
   exp 1.099 — see gs-atr-recalib-verify/LANE_RECORD.md.)
   After-reclaim (variant 4) does NOT add value at the default stop
-  (exp 0.078 < baseline 0.264 net) — it is evidence, never a gate.
+  (exp 0.333 < baseline 0.527 net) — it is evidence, never a gate.
   Variant C (sweep AND reclaim) fires only 3 times in 10 months —
   too rare to gate on.  Confirmation entry costs most of the
   opportunity (n 100 -> 23) for no per-trade gain — first-touch

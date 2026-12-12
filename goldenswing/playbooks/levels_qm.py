@@ -10,7 +10,11 @@ bars CLOSED before the decision bar count; an earlier replay run
 that used bars with open <= T leaked unconfirmed pivots and
 overstated the reclaim variant — the numbers below are the
 causal run, NET of spread: the export's spread column, median
-$2.40/trade, deducted per trade in units of that trade's risk.
+240 points = $0.24/trade (XAUUSDm point = 0.001; corrected
+2026-12-11 — the first run deducted $2.40/trade at a 0.01 point,
+10x the real cost, and every net figure below was re-measured at
+$0.24; see gs-levels-qm-verify/PARENT_VERIFY.md), deducted per
+trade in units of that trade's risk.
 Gross R is shown in parentheses where the parity matters — the
 playbook's own r_net is gross, because the live engine's friction
 gate handles costs at order time):
@@ -21,7 +25,7 @@ gate handles costs at order time):
    (re-calibrated under Wilder 2026-12-11; was 0.5 on the legacy
    mean-TR ruler).
    A second definition also works: the previous DAY low (n=24,
-   exp 0.538 net) — recorded as a hierarchy rung, not this
+   exp 0.859 net) — recorded as a hierarchy rung, not this
    playbook's gate.  Equal lows fired NEVER (n=0) under the
    tested definition — untested, not disproven.  H4 bullish order
    block needs an OB detector and is untested.
@@ -31,50 +35,50 @@ gate handles costs at order time):
    (calendar-structural equivalents of the M5 counts).
 3. LOCATION: the QM level must be AT the level.  After-sweep is a
    SUBSET of at_level (all 8 swept touches were at_level) — tag,
-   never gate.  After-reclaim does NOT add value (exp 0.078 net
-   < baseline 0.264) — tag, never gate.  Variant C, the full
+   never gate.  After-reclaim does NOT add value (exp 0.333 net
+   < baseline 0.527) — tag, never gate.  Variant C, the full
    sweep-AND-reclaim chain the independent corroboration preferred,
-   fires only 3 times in 10 months (exp 0.369 net) — too rare to
+   fires only 3 times in 10 months (exp 0.575 net) — too rare to
    gate on, and no better per trade than at_level alone.
 4. CONFIRMATION: first-touch entry (resting limit at the QM level).
    A confirmation entry costs most of the opportunity (qm_alone
-   n 100 -> 23, exp 0.245 vs 0.264 net; at_level n 22 -> 6,
-   exp 0.437 vs 0.429 net) for no per-trade gain.
+   n 100 -> 23, exp 0.483 vs 0.527 net; at_level n 22 -> 6,
+   exp 0.645 vs 0.696 net) for no per-trade gain.
 5. MANAGEMENT: stop = head - 0.25 M15 ATR (engine default);
    target = the broken neckline (>= 1.0R gate); max hold 16 M15
-   bars (4h — hold 32 adds nothing: at_level exp 0.401 vs 0.429).
+   bars (4h — hold 32 adds nothing: at_level exp 0.669 vs 0.696).
    MEASURED alternatives, all in-sample and NOT implemented
    (switching on this data would be curve-fitting — a future
-   out-of-sample A/B): 0.15 ATR stop (at_level exp 0.525, n=22);
-   0.5 ATR stop (exp 0.653, win 80.0%, n=15); stop below the
-   lower of head and H4 level at 0.5 ATR (exp 0.818, win 91.7%,
+   out-of-sample A/B): 0.15 ATR stop (at_level exp 0.827, n=22);
+   0.5 ATR stop (exp 0.879, win 80.0%, n=15); stop below the
+   lower of head and H4 level at 0.5 ATR (exp 1.021, win 91.7%,
    n=12).
 
 MEASURED (causal H4, first-touch, stop 0.25 ATR, neckline, hold 16,
 NET of spread; gross in parentheses):
-  M15 QM alone:            n=100, win 58.0%, +26.42R, PF 1.51, exp 0.264
+  M15 QM alone:            n=100, win 58.0%, +52.74R, PF 2.29, exp 0.527
                            (gross +55.67R, PF 2.40, exp 0.557)
-  at_level (THIS playbook): n=22, win 68.2%, +9.44R, PF 2.06, exp 0.429
+  at_level (THIS playbook): n=22, win 68.2%, +15.32R, PF 3.13, exp 0.696
                            (gross +15.98R, PF 3.28, exp 0.726)
-    halves: H1 exp 0.185 (n=8), H2 exp 0.569 (n=14) — positive both.
-    sessions: Asia 6/7 wins (exp 0.916), overlap exp 0.314 (n=14),
+    halves: H1 exp 0.401 (n=8), H2 exp 0.866 (n=14) — positive both.
+    sessions: Asia 6/7 wins (exp 1.237), overlap exp 0.550 (n=14),
     London n=0, NY n=0 — the reference trade was Asia 03:15 UTC.
-  after_sweep:             n=8,  win 75.0%, +4.94R,  PF 2.99, exp 0.617
+  after_sweep:             n=8,  win 75.0%, +6.88R,  PF 4.36, exp 0.859
                            (gross +7.09R, PF 4.55, exp 0.886)
     (subset of at_level — no additional filtering value)
-  after_reclaim:           n=20, win 55.0%, +1.55R,  PF 1.15, exp 0.078
+  after_reclaim:           n=20, win 55.0%, +6.66R,  PF 1.82, exp 0.333
                            (gross +8.23R, PF 2.20, exp 0.433)
-    (BELOW baseline — not a gate; spread nearly kills it)
-  sweep_reclaim (Variant C): n=3, win 66.7%, +1.11R, PF 1.85,
-    exp 0.369 — the full chain is RARE, not a gate.
-  prev_day_low (2nd H4 definition): n=24, win 66.7%, +12.91R,
-    PF 2.21, exp 0.538.
-  H4 higher lows (variant 3, structure): n=58, win 62.1%, +25.69R,
-    PF 1.95, exp 0.443 (gross +43.86R, PF 3.18, exp 0.769) —
+    (BELOW baseline — not a gate)
+  sweep_reclaim (Variant C): n=3, win 66.7%, +1.72R, PF 2.67,
+    exp 0.575 — the full chain is RARE, not a gate.
+  prev_day_low (2nd H4 definition): n=24, win 66.7%, +20.61R,
+    PF 3.49, exp 0.859.
+  H4 higher lows (variant 3, structure): n=58, win 62.1%, +41.14R,
+    PF 2.90, exp 0.709 (gross +43.86R, PF 3.18, exp 0.769) —
     supported as a SEPARATE variant, recorded in the discovery
     ledger; not this playbook's gate.
-  at_level+structure:     n=10, win 80.0%, +7.98R, PF 4.20,
-    exp 0.798 — best per-trade combination, n too small to gate on.
+  at_level+structure:     n=10, win 80.0%, +11.01R, PF 6.37,
+    exp 1.101 — best per-trade combination, n too small to gate on.
 
 DISTINCTNESS: genuinely distinct from qm_m5 and qm_d1 — a different
 timeframe (M15) AND a different filter (H4 level).  qm_m5 has no H4
@@ -279,14 +283,14 @@ class LevelsQMPlaybook(QMPlaybookBase):
     context_description = (
         "Levels H4 QM Buy M15, MEASURED on MT5 XAUUSD M15+H4 "
         "2025-12-01 -> 2026-12-10 (causal H4, net of spread): "
-        "at_level n=22, win 68.2%, +9.44R, PF 2.06, exp 0.429 vs "
-        "M15 QM alone n=100, win 58.0%, +26.42R, PF 1.51, "
-        "exp 0.264 — the H4 level adds +63% expectancy per trade, "
-        "positive in both halves (H1 0.185, H2 0.569), Asia 6/7 "
+        "at_level n=22, win 68.2%, +15.32R, PF 3.13, exp 0.696 vs "
+        "M15 QM alone n=100, win 58.0%, +52.74R, PF 2.29, "
+        "exp 0.527 — the H4 level adds +32% expectancy per trade, "
+        "positive in both halves (H1 0.401, H2 0.866), Asia 6/7 "
         "wins.  First-touch entry; confirmation costs the "
         "opportunity.  Stop head - 0.25 M15 ATR, target the broken "
         "neckline (>= 1.0R), max hold 16 M15 bars.  Reclaim is "
-        "evidence only (exp 0.078 < baseline at the default stop); "
+        "evidence only (exp 0.333 < baseline at the default stop); "
         "sweep-and-reclaim fires only 3x in 10 months.  Long only."
     )
     session_scope = "any"
