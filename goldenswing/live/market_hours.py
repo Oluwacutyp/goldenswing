@@ -1,42 +1,36 @@
 """XAUUSD market calendar — the engine's OWN calendar.
 
-The engine previously trusted the broker's market-state flag for
-"is the market open" (health.tick_state: unknown state fails loud
-as stale). This module states the known weekly session directly:
-XAUUSD trades Sunday 22:00 UTC through Friday 21:00 UTC. The
-Friday 21:00 UTC -> Sunday 22:00 UTC window is the weekly close —
-an old tick inside it is the expected calendar pause, never a
-feed failure. This is the calendar the Saturday fix needs;
-feed-freshness reporting uses it, and health.tick_state treats
-calendar-closed as known-closed (with broker-vs-calendar
-disagreement surfaced in the health line).
+Anchored to New York time, proven against the real MT5 export
+(2026-12-12 session lane): Sunday first bar 18:00 ET, Friday
+close 17:00 ET, daily break 17:00-18:00 ET, all year — in UTC
+that is 23:00/22:00 winter and 22:00/21:00 summer. The previous
+fixed-UTC calendar (Fri 21:00 / Sun 22:00 UTC) was an hour wrong
+all winter: it refused live Friday-evening trading as "weekly
+close" and called Sunday open an hour before the first bar.
+Feed-freshness uses it; health.tick_state treats calendar-closed
+as known-closed, broker-vs-calendar disagreement surfaced.
 """
-
 from __future__ import annotations
 
 from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo
 
-# Weekly close: Friday 21:00 UTC -> Sunday 22:00 UTC.
-_CLOSE_START = (4, time(21, 0))  # Friday 21:00 UTC
-_OPEN_START = (6, time(22, 0))  # Sunday 22:00 UTC
+_NY = ZoneInfo("America/New_York")
+_CLOSE = time(17, 0)   # ET daily + Friday close
+_OPEN = time(18, 0)    # ET daily + Sunday open
 
 
 def xauusd_market_open(now: datetime | None = None) -> bool:
-    """True when XAUUSD is in its weekly session at ``now`` (UTC).
-
-    Closed exactly: Friday from 21:00 UTC, all of Saturday, and
-    Sunday before 22:00 UTC. Open at exactly Sunday 22:00 UTC and
-    Friday up to 21:00 UTC. Naive datetimes are read as UTC.
-    """
+    """True when XAUUSD trades at ``now`` (naive read as UTC)."""
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    now = now.astimezone(timezone.utc)
-    weekday, t = now.weekday(), now.time()
-    if weekday == 4:  # Friday
-        return t < _CLOSE_START[1]
-    if weekday == 5:  # Saturday
+    ny = now.astimezone(_NY)
+    weekday, t = ny.weekday(), ny.time()
+    if weekday == 5:  # Saturday ET
         return False
-    if weekday == 6:  # Sunday
-        return t >= _OPEN_START[1]
-    return True
+    if weekday == 6:  # Sunday ET: opens 18:00
+        return t >= _OPEN
+    if weekday == 4:  # Friday ET: closes 17:00, no reopen
+        return t < _CLOSE
+    return not (_CLOSE <= t < _OPEN)  # daily break

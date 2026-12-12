@@ -236,17 +236,21 @@ class NewsCalendar:
         return sorted(events, key=lambda e: e.time)
 
     def _fallback_events(self, now: datetime) -> list[NewsEvent]:
-        """Synthetic NFP: first Friday of the month, 13:30 UTC, next
+        """Synthetic NFP: first Friday, 08:30 ET (13:30 UTC winter,
+        12:30 summer — fixed UTC paused an hour late all summer), next
         7 days (the owner's _generate_major fallback — CPI dates are
         not computable, so only NFP is synthesized)."""
         events: list[NewsEvent] = []
         for i in range(7):
             day = now + timedelta(days=i)
             if day.weekday() == 4 and day.day <= 7:
+                from zoneinfo import ZoneInfo
+                et = day.astimezone(ZoneInfo("America/New_York"))
+                when = et.replace(hour=8, minute=30, second=0,
+                                  microsecond=0)
                 events.append(NewsEvent(
                     title="NFP",
-                    time=day.replace(hour=13, minute=30, second=0,
-                                     microsecond=0),
+                    time=when.astimezone(timezone.utc),
                     impact="high"))
         return events
 
