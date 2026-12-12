@@ -22,13 +22,15 @@ The contract this module owns:
   freshness never makes an old setup fresh: eligibility is
   computed from the TOUCH's age, not the frame's freshness.
 
-- VALIDITY: each playbook declares how many bars after the
-  touch a candidate stays live-order eligible (its validity
-  window).  For the QM routes the window is 1 bar: the touch
-  bar itself, plus the single re-evaluation close the RULING 6
-  friction rule needs (a friction refusal does not consume the
-  setup — it is re-evaluated on the NEXT close, then the
-  window closes).
+- VALIDITY: owner correction 2026-12-12 — a TRACKED setup
+  does not expire because bars passed; its validity is
+  continuous re-judgment (execution/validity.py) and it can
+  rest three days and still fill.  This module's age stamp is
+  a different fact: a candidate FIRST DISCOVERED aged on a
+  batch scan was never tracked live, carries no conviction
+  state, and is observation-only (audit 2026-12-08 burst
+  protection) — provenance, not setup expiry.  The declared
+  window is the discovery horizon, recorded as evidence.
 
 - SOURCE ELIGIBILITY: candidates produced by warmup scans,
   restart catch-up, replay or backfill are STAMPED
@@ -69,9 +71,10 @@ CODE_WARMUP_INELIGIBLE = "path.warmup_ineligible"
 #: established or exceeds its validity window (a data fact).
 CODE_STALE_CANDIDATE = "gate.data"
 
-#: Default validity window (bars after the touch) for the QM
-#: native routes: the touch bar + the one re-evaluation close
-#: the RULING 6 friction rule requires.
+#: Discovery horizon (bars after the touch) for the QM native
+#: routes: a touch first discovered older than this was never
+#: tracked live and is observation-only.  Tracked setups and
+#: pendings are validity-re-judged, never aged out.
 QM_VALIDITY_WINDOW_BARS = 1
 
 
@@ -122,15 +125,18 @@ def assess_eligibility(*, source: str, touch_age_bars,
                 "evidence, not a refusal)")
     if int(touch_age_bars) > int(validity_window_bars):
         return (False, CODE_STALE_CANDIDATE,
-                f"candidate expired: touch is {int(touch_age_bars)}"
-                f" bars older than the evaluated bar (validity "
-                f"window {int(validity_window_bars)} bar(s)) — "
-                "the evaluated bar's freshness does not revive "
-                "an old setup; stamped ineligible (survey 4.3: "
-                "evidence, not a refusal)")
+                f"candidate first discovered aged: touch is "
+                f"{int(touch_age_bars)} bars older than the "
+                f"evaluated bar (discovery horizon "
+                f"{int(validity_window_bars)} bar(s)) — it was "
+                "never tracked live, so it is observation-only; "
+                "a tracked setup's validity is re-judged by "
+                "conviction, never aged out (owner 2026-12-12)")
     return (True, None,
-            f"live-close candidate inside its validity window "
-            f"(touch age {int(touch_age_bars)} bar(s))")
+            f"live-close candidate (touch age "
+            f"{int(touch_age_bars)} bar(s), declared horizon "
+            f"{int(validity_window_bars)} bar(s) — age is "
+            "evidence, validity is re-judged, never aged out)")
 
 
 def provenance_block(*, key: str, formation_ts, touch_ts,

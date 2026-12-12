@@ -153,24 +153,38 @@ def test_keeper_supersedes_on_decisive_rival():
     assert keeper.active is not None
 
 
-def test_keeper_expires_on_ttl():
+def test_keeper_never_expires_on_ttl():
+    # Owner 2026-12-12: age is evidence with value zero.  A
+    # thesis re-read against a context that still argues for
+    # it lives past any TTL.
     keeper = ThesisKeeper(ThesisConfig(ttl_hours=1.0))
     a = assess_market(context=UP_TREND, flow={})
     keeper.update(a, ts=1000.0)
-    events = keeper.update(a, ts=1000.0 + 2 * 3600.0)
-    assert any(e["event"] == "thesis_expired" for e in events)
+    events = keeper.update(a, ts=1000.0 + 72 * 3600.0)
+    assert not any(e["event"] == "thesis_expired"
+                   for e in events)
+    assert keeper.active is not None
 
 
-def test_keeper_range_challenges_fade_thesis():
+def test_keeper_range_challenges_erode_conviction():
+    # Owner 2026-12-12: no challenge-count kill.  Sustained
+    # range context is contrary evidence; conviction falls
+    # monotonically and the thesis dies only on collapse.
     keeper = ThesisKeeper(ThesisConfig(range_challenge_limit=2))
     up = assess_market(context=UP_TREND, flow={})
     keeper.update(up, ts=1000.0)
     rng = assess_market(context=RANGE_CTX, flow={})
-    keeper.update(rng, ts=1100.0)
-    assert keeper.active is not None
-    events = keeper.update(rng, ts=1200.0)
-    assert any(e["event"] == "thesis_expired" for e in events)
+    convictions = []
+    events = []
+    for i in range(30):
+        events = keeper.update(rng, ts=1100.0 + i * 100.0)
+        if keeper.active is None:
+            break
+        convictions.append(
+            keeper.active["conviction"])
+    assert convictions == sorted(convictions, reverse=True)
     assert keeper.active is None
+    assert any(e["event"] == "thesis_expired" for e in events)
 
 
 def test_status_shape():

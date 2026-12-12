@@ -288,7 +288,7 @@ def test_expired_d1_render_shows_freshness_and_stale_label():
     assert "pattern touch: 2025-07-30" in text
     assert "source warmup_scan" in text
     assert "touch 296 bar(s)" in text
-    assert "validity window 30 bar(s)" in text
+    assert "declared horizon 30 bar(s)" in text
     assert "execution eligibility: REFUSED " \
            "(path.warmup_ineligible)" in text
 

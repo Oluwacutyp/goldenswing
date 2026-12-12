@@ -167,7 +167,7 @@ from ..live.hierarchy import (LEG_ORDER, TimeframeStack, TF_MINUTES,
                               live_setup, live_setup_hold_state,
                               live_setup_reason, log_feed_error,
                               log_hold_state, qm_annotation,
-                              resolve_setup_for_touch, zones_by_side)
+                              resolve_setup_for_touch)
 from ..live.derived_frames import DERIVATIONS, derive_owned_new
 from ..live.exit import partial_r, realized_r
 from ..live.multitf import atr14
@@ -237,6 +237,7 @@ from . import setup_lifecycle as _setup_lc
 from .opportunity import OPP_EXPIRED as _OPP_EXPIRED
 from .opportunity import MissedTracker as _MissedTracker
 from .opportunity import OpportunityTracker as _OpportunityTracker
+from . import validity as _validity
 from .setup_lifecycle import (SetupLifecycleStore as _SetupStore,
                               TrackedSetup as _TrackedSetup)
 from .friction_gate import (
@@ -472,8 +473,9 @@ class MT5RunnerConfig:
     # A6: resting limits at FRESH MAJOR POIs, placed ahead of
     # arrival at the zone's proximal edge.
     resting_limit_enabled: bool = True
-    # §5 PullbackWatch: H1 bars a runaway watch survives awaiting
-    # the pullback before it lapses.
+    # DEPRECATED (owner 2026-12-12): PullbackWatch no longer
+    # lapses after N H1 bars — validity conviction re-judged
+    # each H1 close decides.  Kept so old configs load.
     pullback_watch_bars: int = 12
     signal_gap_bars: int = 0
     journal_path: Path = DATA_DIR / "mt5_journal.jsonl"
@@ -731,12 +733,14 @@ class MT5RunnerConfig:
     tick_csv_retain_days: int = 30
     charts_dir: Path | None = None  # default: <journal parent>/mt5_charts
     chart_style: str = "classic"  # MT5 chart class: classic | blueprint
-    # Pending-order expiry: a pending LIMIT / STOP that has not
-    # filled after this many H1 bar closes is cancelled (the setup
-    # went stale — a real trader does not leave a limit resting at
-    # a dead zone).  Session-end expiry is NOT used: a pending
-    # placed late in a session must not die on a clock boundary
-    # before the pullback has had a chance to arrive.
+    # DEPRECATED (owner correction 2026-12-12): pendings no
+    # longer expire by bar count.  A pending LIMIT / STOP lives
+    # while its setup's validity conviction holds under
+    # continuous re-judgment (execution/validity.py) — three
+    # days resting is fine if the context still argues for it,
+    # and it dies the bar conviction collapses, whenever that
+    # is.  This field is kept so old config files load; nothing
+    # in the order path reads it as a kill.
     pending_expiry_bars: int = 4
     # Layering / scale-in (one position, several layers): a new
     # confirming setup in the same direction adds a layer only when
@@ -893,32 +897,31 @@ class MT5RunnerConfig:
     # env only — deliberately NOT /set-editable.
     dxy_enabled: bool = True
     dxy_symbol: str = "DXYm"  # owner's bot correlation_symbol
-    # Pending-order score decay (owner's-bot PendingOrderTracker):    # on each H1 close the originating playbook is re-evaluated; a
-    # pending whose setup no longer emits a same-direction signal at
-    # this level scoring at/above the decay floor accrues a decay
-    # bar, and at score_decay_bars it is cancelled.  Floor None =
-    # min_score (the floor that would have blocked it at birth).
+    # Pending validity re-judgment (owner correction
+    # 2026-12-12, replacing score-decay bar counting): on each
+    # entry-clock close the setup is re-read against full
+    # current context — the playbook re-score is one evidence
+    # input among many (execution/validity.py) — and the
+    # pending dies when conviction collapses, never after N
+    # bars below a floor.  score_decay_enabled now switches the
+    # re-judgment itself; score_decay_floor is the re-score
+    # evidence's reference floor (None = min_score);
+    # score_decay_bars is deprecated and unread.
     # Config-file / env only — deliberately NOT /set-editable.
     score_decay_enabled: bool = True
     score_decay_floor: float | None = None
     score_decay_bars: int = 2
-    # Armed-state TTL (owner rule, 2026-10-15, reworked 2026-11-27):
-    # an armed zone touch disarms as stale after armed_ttl_bars
-    # ENTRY-TF bars without confirmation.  Counted in entry-TF bars
-    # (the state machine runs on the entry clock), not wall clock.
-    # The number is 3, not 2: the confirmation family can need a
-    # 3rd entry bar (sweep + reclaim + confirm), and a TTL of 2
-    # killed every setup before its 3rd bar arrived — the armed
-    # setups in the 25–27 Nov live statuses died at 2/3, never
-    # firing.  The TTL is the confirmation window: the confirm
-    # shot runs BEFORE the TTL increment on each close, so a
-    # confirming 3rd bar fires before the TTL disarms it.
-    # Config-file / env only.
+    # DEPRECATED (owner correction 2026-12-12): the armed touch
+    # no longer disarms by TTL bar count.  Lingering in the zone
+    # without reacting is absorption EVIDENCE that grows each
+    # bar; the touch disarms when validity conviction collapses
+    # (execution/validity.py).  Kept so old configs load.
     armed_ttl_bars: int = 3
     # Multi-zone limit ladder (owner's-bot floor): a LIMIT order's
     # size staggers across rungs from the playbook level to the
     # adverse zone edge; only rung 0 is placed, the next rung
-    # advances on expiry.  Default OFF: it changes fill behavior
+    # advances when validity evidence says the rung's level
+    # is consumed but the thesis still holds.  Default OFF: it changes fill behavior
     # (smaller first rung), so it is opt-in.  Config-file / env
     # only — deliberately NOT /set-editable.
     ladder_enabled: bool = False
@@ -1351,12 +1354,15 @@ class PendingOrderState:
     """One pending LIMIT / STOP the engine is responsible for.
 
     The broker holds the order; this record is the engine's memory
-    of WHY it exists, so invalidation / expiry / bias-flip cancels
-    can fire without re-deriving the setup.  ``zone`` is the H4 POI
-    band the setup was built on (None for a pending adopted at
-    restart, where only the broker SL is known).  ``placed_bar`` is
-    the forming-H1-bar index at placement; ``expiry_bar`` is the
-    first H1-close index at which the pending dies unfilled.
+    of WHY it exists, so validity re-judgment can fire without
+    re-deriving the setup.  ``zone`` is the H4 POI band the setup
+    was built on (None for a pending adopted at restart, where
+    only the broker SL is known).  ``placed_bar`` is the
+    forming-H1-bar index at placement.  ``expiry_bar`` /
+    ``entry_expiry_bar`` are DEPRECATED bar-count fields (owner
+    2026-12-12): declared-horizon evidence on the record, never
+    read as a kill — the pending lives while ``validity``
+    conviction holds and dies when it collapses.
 
     Step 4 (2026-10-27) route-aware fields: ``premise`` records
     WHICH setup the pending belongs to — "h1" for pendings under
@@ -1388,25 +1394,29 @@ class PendingOrderState:
     premise: str = "h1"             # "h1" | "native" (step 4)
     entry_clock: str = "H1"         # playbook generation clock (step 4)
     entry_placed_bar: int = 0       # forming-bar index on entry clock
-    entry_expiry_bar: int = 0       # first entry-clock close index at
-                                    # which the pending dies unfilled
+    entry_expiry_bar: int = 0       # deprecated horizon evidence
     track_request: object = None    # OrderRequest for TickManager on fill
     sig: object = None              # playbook signal (fill chart/alert)
     verdict: dict | None = None     # hierarchy verdict (fill chart)
     is_layer: bool = False          # pending fills onto the held position
-    # Score-decay (owner's-bot PendingOrderTracker): the DECISION
-    # score at placement (Asymmetry total when the Score object
-    # exists — never the sleeve-base placeholder, step 2
-    # 2026-10-27) + consecutive H1 closes on which a re-evaluation
-    # found no same-direction signal at this level scoring at/above
-    # the decay floor.  At score_decay_bars the pending is cancelled
-    # (the setup died while the order rested — a real trader does
-    # not leave a limit at a dead setup).
+    # Validity (owner correction 2026-12-12): the DECISION score
+    # at placement (Asymmetry total when the Score object exists
+    # — never the sleeve-base placeholder, step 2 2026-10-27)
+    # seeds the conviction prior; ``validity`` is the living
+    # re-judgment state, updated every entry-clock close against
+    # full current context.  ``decay_bars`` is the deprecated
+    # consecutive-below-floor counter, unread.
     placed_score: float = 0.0
     decay_bars: int = 0
+    validity: object = None      # validity.ValidityState
+    touches: int = 0             # zone penetrations since placement
+    bars_in_zone: int = 0        # closes inside the zone
+    last_verdict: dict | None = None
     # Limit ladder: remaining rungs (levels + lots) after the live
-    # rung.  On expiry the next rung advances; on fill the rest are
-    # discarded (further entries go through layers, not the ladder).
+    # rung.  The next rung advances when validity evidence says
+    # this rung's level is consumed but the thesis holds; on fill
+    # the rest are discarded (further entries go through layers,
+    # not the ladder).
     ladder_levels: list = field(default_factory=list)
     ladder_lots: list = field(default_factory=list)
 
@@ -2150,6 +2160,28 @@ class MT5Runner:
         # candidates are never store-registered, so the setup
         # lifecycle store cannot be the single mechanism here).
         self._opportunities = _OpportunityTracker()
+        # Validity re-judgment (owner correction 2026-12-12):
+        # learned evidence weights persist beside the journal so
+        # outcome feedback survives restarts; killed setups are
+        # watched counterfactually until they resolve, so a kill
+        # that was wrong teaches the weights too.
+        self._validity_weights_path = (
+            self.cfg.journal_path.parent / "validity_weights.json")
+        self._validity_weights = _validity.EvidenceWeights()
+        try:
+            if self._validity_weights_path.exists():
+                self._validity_weights = (
+                    _validity.EvidenceWeights.from_dict(json.loads(
+                        self._validity_weights_path.read_text())))
+        except Exception as _vw_exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+            self.journal.log_note(
+                "validity: learned weights unreadable "
+                f"({_vw_exc}) — research priors stand")
+        self._validity_watches: list = []
+        # Validity snapshots of filled pendings, by position
+        # ticket: the evidence/conviction that kept the setup
+        # alive until fill, learned from at close.
+        self._validity_fills: dict = {}
         # Missed-opportunity tracking (P2, owner order
         # 2026-12-11): every non-taken candidate is recorded
         # here with its reason, then resolved once enough bars
@@ -3313,9 +3345,9 @@ class MT5Runner:
                 # best-effort evidence; an unparseable timestamp
                 # records as unknown, never breaks the transition
                 age_s = None
-            # Validity window: 6 entry-clock bars (the setup
-            # lifecycle's own default), in seconds — only when
-            # the strategy's own clock is known.
+            # Declared horizon evidence only (owner 2026-12-12:
+            # no validity window expires anything; conviction
+            # re-judgment decides).
             window_s = None
             if trigger_tf and trigger_tf in TF_MINUTES:
                 window_s = 6 * float(TF_MINUTES[trigger_tf]) * 60.0
@@ -3350,9 +3382,9 @@ class MT5Runner:
                 f"(bid {opp.bid}, ask {opp.ask}); re-evaluated: "
                 f"{opp.state} — {opp.validity_reason}")
             if opp.state == _OPP_EXPIRED:
-                # Refused and expired at once (invalidation
-                # breached, aged out, or the re-evaluation
-                # bound): the opportunity is over without
+                # Refused and dead at once (invalidation
+                # breached or conviction collapsed): the
+                # opportunity is over without
                 # placement — a miss, recorded from the
                 # opportunity's own facts.
                 self._record_missed_from_opportunity(opp)
@@ -3395,9 +3427,10 @@ class MT5Runner:
             return None
 
     def _sweep_refused_opportunities(self) -> None:
-        """Expire awaiting-confirmation opportunities whose
-        validity window lapsed — on the bar close, journaled,
-        never silent."""
+        """Re-judge awaiting-confirmation opportunities against
+        current context on the bar close (owner 2026-12-12: no
+        validity window lapses — conviction collapse expires,
+        journaled with the evidence, never silent)."""
         tracker = getattr(self, "_opportunities", None)
         if tracker is None:
             return
@@ -3411,16 +3444,53 @@ class MT5Runner:
                 'refused-opportunity sweep clock read '
                 '(nothing expired this bar)', exc)
             return
+        def _rejudge_opp(opp):
+            if getattr(opp, "validity", None) is None:
+                opp.validity = _validity.ValidityState(prior=0.6)
+            clock = opp.trigger_tf or "H1"
+            stack = getattr(self, "_stack", None)
+            frame = (stack.frames.get(clock)
+                     if stack is not None else None)
+            atr = float(opp.atr or 0.0)
+            if atr <= 0 and frame is not None and len(frame):
+                try:
+                    atr = float(atr14(frame))
+                except Exception:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+                    atr = 0.0
+            target = None
+            if opp.targets:
+                try:
+                    target = float(opp.targets[0])
+                except (TypeError, ValueError):
+                    target = None
+            ctx = self._validity_ctx(
+                direction=opp.direction, level=opp.entry_ref,
+                invalidation=opp.invalidation, zone=None,
+                target=target, atr=atr, entry_tf=clock,
+                age_bars=opp.validity.bars_judged)
+            evidence = _validity.gather_evidence(ctx)
+            verdict = _validity.rejudge(
+                opp.validity, evidence, self._weights())
+            if not verdict.alive:
+                self._watch_killed_setup(
+                    label=f"opportunity {opp.key}",
+                    direction=opp.direction,
+                    level=opp.entry_ref,
+                    invalidation=opp.invalidation, target=target,
+                    evidence=evidence,
+                    conviction=verdict.conviction)
+            return verdict.conviction, verdict.detail
+
         try:
-            for opp in tracker.sweep(now):
+            for opp in tracker.sweep(now, rejudge=_rejudge_opp):
                 self.journal.log_note(
                     f"mt5 opportunity {opp.key}: expired — "
                     f"{opp.validity_reason}")
-                # A wrong-sided opportunity that lapsed without
-                # placement is a MISS: it was refused, never
-                # placed, and the window is gone.  Recorded
-                # here, at expiry — not at refusal, while it
-                # could still have been placed.
+                # A wrong-sided opportunity whose conviction
+                # collapsed without placement is a MISS: it was
+                # refused, never placed, and the setup died.
+                # Recorded here — not at refusal, while it could
+                # still have been placed.
                 self._record_missed_from_opportunity(opp)
         except Exception as exc:  # noqa: BLE001 — the sweep is
             # best-effort cleanup; a failing key is re-swept on
@@ -7438,15 +7508,17 @@ class MT5Runner:
 
     @staticmethod
     def _binding_expired(setup, bar_ts) -> bool:
-        """Expiry as the routing selection sees it: the
-        persisted expiry at or before the fire's bar.  An
-        unparseable expiry never counts as expired (the routing
-        block's own try/except semantics)."""
-        expiry = getattr(setup, "expiry_ts", None)
-        if expiry is None:
+        """Dead as the routing selection sees it (owner
+        2026-12-12): validity conviction collapsed, never the
+        persisted expiry timestamp — age is evidence only.  A
+        setup never re-judged yet (no log-odds) is alive."""
+        log_odds = getattr(setup, "conviction_log_odds", None)
+        if log_odds is None:
             return False
         try:
-            return bool(pd.Timestamp(expiry) <= bar_ts)
+            import math as _math
+            conviction = 1.0 / (1.0 + _math.exp(-float(log_odds)))
+            return conviction < _validity.KILL_CONVICTION
         except Exception:
             # benign: record labelling only; routing itself fails closed inline
             return False
@@ -7755,10 +7827,11 @@ class MT5Runner:
             self._transition_setup(
                 setup, _setup_lc.STAGE_ARMED,
                 f"armed: trigger {setup.trigger_kind} "
-                f"(same-direction {setup.trigger_kind} fire) within "
-                f"{setup.validity_bars} {setup.trigger_tf} bars; "
+                f"(same-direction {setup.trigger_kind} fire); "
                 f"invalidation {setup.invalidation:.2f}; "
-                f"expiry {setup.expiry_ts}")
+                "validity conviction re-judged every bar "
+                f"(declared horizon {setup.validity_bars} "
+                f"{setup.trigger_tf} bars is evidence only)")
 
     def _register_scan_setup_handoff(self, spec, sig, prov, *,
                                      frame, t, formation_ts,
@@ -7804,10 +7877,11 @@ class MT5Runner:
             "holds no order authority)")
         armed_detail = (
             f"armed: trigger {setup.trigger_kind} "
-            f"(same-direction {setup.trigger_kind} fire) within "
-            f"{setup.validity_bars} {setup.trigger_tf} bars; "
+            f"(same-direction {setup.trigger_kind} fire); "
             f"invalidation {setup.invalidation:.2f}; "
-            f"expiry {setup.expiry_ts}")
+            "validity conviction re-judged every bar "
+            f"(declared horizon {setup.validity_bars} "
+            f"{setup.trigger_tf} bars is evidence only)")
         if setup.thesis_id:
             detected_detail += (
                 f"; parent thesis {setup.thesis_id} "
@@ -7819,40 +7893,82 @@ class MT5Runner:
         return setup
 
     def _upkeep_setups(self, h1) -> None:
-        """Per-H1-close lifecycle upkeep: a tracked setup whose
-        invalidation level has been CLOSED beyond, or whose
-        validity window has lapsed, leaves the active set
-        through a journaled terminal transition — never a
-        silent drop.  Runs on every roster close-eval cycle,
-        including the warm-start cycle (setups persisted across
-        a restart meet their expiry here, journaled)."""
+        """Per-H1-close lifecycle upkeep: every armed tracked
+        setup is validity re-judged against current context
+        (owner correction 2026-12-12).  It leaves the active
+        set only when conviction collapses — a close beyond
+        invalidation is overwhelming evidence and collapses it
+        the same bar, journaled as INVALIDATED with the
+        evidence; other collapses journal as EXPIRED with the
+        movers.  ``expiry_ts`` / ``validity_bars`` are declared-
+        horizon evidence on the record, never a kill: a setup
+        persisted across a restart, or resting three days,
+        lives while the context argues for it.  Runs on every
+        roster close-eval cycle, including warm start."""
         if self._setup_store is None or h1 is None or not len(h1):
             return
-        last_bar = h1.index[-1]
         close = float(h1.iloc[-1]["close"])
         for setup in self._setup_store.active(armed_only=True):
-            if setup.expiry_ts is not None:
-                try:
-                    if pd.Timestamp(last_bar) >= pd.Timestamp(
-                            setup.expiry_ts):
-                        self._transition_setup(
-                            setup, _setup_lc.STAGE_EXPIRED,
-                            f"validity window lapsed: touch "
-                            f"{setup.touch_ts}, expiry "
-                            f"{setup.expiry_ts}, last closed bar "
-                            f"{last_bar}")
-                        continue
-                except Exception as exc:
-                    self._swallow_note(
-                        'setup_expiry_upkeep',
-                        'setup expiry transition (setup stays armed past validity)', exc)
-            inv = float(setup.invalidation)
-            if (int(setup.direction) > 0 and close < inv) or \
-                    (int(setup.direction) < 0 and close > inv):
+            try:
+                state = _validity.ValidityState(
+                    prior=float(getattr(
+                        setup, "conviction_prior", 0.6) or 0.6),
+                    log_odds=getattr(
+                        setup, "conviction_log_odds", None),
+                    bars_judged=int(getattr(
+                        setup, "conviction_bars_judged", 0) or 0))
+                zone = None
+                if setup.entry_zone and len(setup.entry_zone) == 2:
+                    zone = {"bottom": float(min(setup.entry_zone)),
+                            "top": float(max(setup.entry_zone))}
+                target = None
+                targets = _targets_as_prices(setup.targets)
+                if targets:
+                    target = float(targets[0])
+                ctx = self._validity_ctx(
+                    direction=int(setup.direction),
+                    level=float(setup.entry_ref),
+                    invalidation=float(setup.invalidation),
+                    zone=zone, target=target,
+                    atr=float(setup.atr or 0.0),
+                    entry_tf=str(setup.trigger_tf or "H1"),
+                    age_bars=state.bars_judged,
+                    price_override=close)
+                evidence = _validity.gather_evidence(ctx)
+                verdict = _validity.rejudge(
+                    state, evidence, self._weights())
+                setup.conviction_log_odds = float(state.log_odds)
+                setup.conviction_bars_judged = state.bars_judged
+                setup.conviction_detail = verdict.detail
+                self._setup_store.save()
+                if verdict.alive:
+                    continue
+                inv = float(setup.invalidation)
+                breached = (
+                    (int(setup.direction) > 0 and close < inv)
+                    or (int(setup.direction) < 0 and close > inv))
+                self._watch_killed_setup(
+                    label=f"setup {setup.setup_id} "
+                          f"{setup.playbook}",
+                    direction=int(setup.direction),
+                    level=float(setup.entry_ref),
+                    invalidation=inv, target=target,
+                    evidence=evidence,
+                    conviction=verdict.conviction)
                 self._transition_setup(
-                    setup, _setup_lc.STAGE_INVALIDATED,
-                    f"close rule: {setup.trigger_tf} close "
-                    f"{close:.2f} beyond invalidation {inv:.2f}")
+                    setup,
+                    _setup_lc.STAGE_INVALIDATED if breached
+                    else _setup_lc.STAGE_EXPIRED,
+                    f"validity conviction collapsed: "
+                    f"{verdict.kill_detail()} (touch "
+                    f"{setup.touch_ts}; declared horizon "
+                    f"{setup.expiry_ts} is evidence, not the "
+                    "reason)")
+            except Exception as exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+                self._swallow_note(
+                    'setup_validity_upkeep',
+                    'setup validity re-judgment (setup stays '
+                    'armed; next close re-judges)', exc)
 
     @staticmethod
     def _candidate_dict(sig, breakdown: dict | None = None,
@@ -10433,6 +10549,16 @@ class MT5Runner:
         except Exception:
             total_r = float(pnl_r)
             partials = []
+        # Validity outcome feedback: the evidence that kept this
+        # setup alive until fill learns from the result.
+        _vf = getattr(self, "_validity_fills", {}).pop(
+            int(ticket), None)
+        if _vf is not None:
+            self._learn_validity(
+                _vf["evidence"], _vf["conviction"],
+                outcome_valid=float(total_r) > 0,
+                label=f"{_vf['label']} closed "
+                      f"{float(total_r):+.2f}R")
         # Classify BEFORE remove(): the classifier reads the live
         # effective stop from the TickManager.
         display = self._classify_close(pos, price, reason)
@@ -11746,16 +11872,18 @@ class MT5Runner:
             # Confirm shot FIRST: a confirming close fires, and
             # confirm always wins over TTL on the same bar.
             self._evaluate_pending_entry(tick, stats)
-            # Armed TTL (owner rule, 2026-10-15): if still armed,
-            # these entry bars closed without confirmation.
-            # At armed_ttl_bars the touch is stale (price lingered
-            # without reacting: absorbed, edge decayed) and disarms
-            # as ``stale``, distinct from exit/invalidation.
+            # Armed validity (owner corrections 2026-10-15 +
+            # 2026-12-12): lingering in the zone without reacting
+            # is absorption EVIDENCE that grows each entry bar;
+            # the touch disarms as ``stale`` only when validity
+            # conviction collapses under full-context
+            # re-judgment — never at a TTL bar count.  Confirm
+            # still wins on the same bar (shot ran above).
             # Re-arm needs exit + re-entry (see _stale_zone).
             if self._pending is pend and pend.get("armed"):
                 pend["armed_bars"] = pend.get("armed_bars", 0) + \
                     appended_counts.get(pend["entry_clock"], 0)
-                if pend["armed_bars"] >= self.cfg.armed_ttl_bars:
+                if self._armed_conviction_collapsed(pend):
                     self._disarm_stale(stats)
         # Store setups fire on their OWN triggers (origination):
         # an armed family setup watches its own entry zone on its
@@ -11765,21 +11893,19 @@ class MT5Runner:
         # close.
         self._evaluate_store_setup_triggers(
             tick, appended, appended_counts, stats)
-        # Refused opportunities expire on their own window
-        # (owner correction 2026-12-11): an
-        # awaiting-confirmation opportunity whose validity window
-        # lapsed expires here, on the bar close — journaled,
-        # never silent.
+        # Refused opportunities are validity re-judged on the
+        # bar close (owner corrections 2026-12-11/12): conviction
+        # collapse expires here, journaled, never silent; age
+        # alone never does.
         self._sweep_refused_opportunities()
         # Missed opportunities resolve on their own bars (P2):
         # what price actually did after each non-taken
         # candidate, and whether the miss was avoidable.
         self._resolve_missed_opportunities()
-        # H1-3/H1-4 (rebuild 2026-11-28): entry-clock pending
-        # guards for every appended non-H1 clock — score decay
-        # first (mirroring the H1 close, which decays before
-        # expiry), then expiry + invalidation.  A non-H1 pending
-        # is governed on its own clock, never by the H1 close.
+        # Entry-clock validity re-judgment for every appended
+        # non-H1 clock (owner 2026-12-12): a non-H1 pending is
+        # re-judged on its own clock, never by the H1 close,
+        # and dies only on conviction collapse.
         # M5/D1 double-run with the native routes (which call
         # _check_native_pendings before evaluation) — harmless:
         # cancelled pendings are already gone from the dict and
@@ -13862,14 +13988,16 @@ class MT5Runner:
                     f"{len(st['layers'])} layer(s) booked")
         for w in self._pullback_watches:
             zone = w["zone"]
-            left = int(self.cfg.pullback_watch_bars) \
-                - (self._current_h1_bar() - int(w["bar0"]))
+            age = self._current_h1_bar() - int(w["bar0"])
+            conv = w.get("conviction")
             out += (f"\nwatch: {w['playbook']} "
                     f"{'+' if w['direction'] > 0 else '-'}1 "
                     f"pullback watch on {zone.get('tf', '?')} zone "
                     f"{float(zone['bottom']):.1f}–"
-                    f"{float(zone['top']):.1f} · {max(left, 0)} H1 "
-                    "bars left")
+                    f"{float(zone['top']):.1f} · validity "
+                    + (f"conviction {conv:.2f}" if conv is not None
+                       else "conviction unjudged yet")
+                    + f" · resting {age} H1 bars (evidence only)")
         return out
 
     def day_line(self) -> str:
@@ -14264,39 +14392,330 @@ class MT5Runner:
             return None, str(exc)
         return None, None
 
+    # --------------------------------- validity re-judgment
+    # Owner correction 2026-12-12: a pending lives while its
+    # setup is still valid, judged continuously against full
+    # current context — never cancelled because N bars passed,
+    # and never by a fixed invalidation checklist either.
+    # Evidence producers (execution/validity.py, open registry)
+    # read bias, structure, displacement, level integrity,
+    # distance/approach, session, volatility, the playbook
+    # re-score, regime, absorption; conviction moves with the
+    # evidence; the pending dies when conviction collapses.
+    # Every kill/keep journals the movers that did it, and
+    # outcomes (fills, counterfactual kills) teach the weights.
+    def _validity_frames(self) -> dict:
+        frames = {}
+        if getattr(self, "_stack", None) is None:
+            return frames
+        for tf, frame in (self._stack.frames or {}).items():
+            if frame is None or not len(frame):
+                continue
+            sub = frame.iloc[-300:]
+            frames[tf] = {k: sub[k].values for k in
+                          ("open", "high", "low", "close")
+                          if k in sub.columns}
+        return frames
+
+    def _weights(self):
+        """Learned validity weights, lazily created for runners
+        constructed outside __init__ (tests, bare harnesses)."""
+        w = getattr(self, "_validity_weights", None)
+        if w is None:
+            w = _validity.EvidenceWeights()
+            self._validity_weights = w
+        return w
+
+    def _validity_ctx(self, *, direction, level, invalidation,
+                      zone, target, atr, entry_tf, age_bars,
+                      kind="limit",
+                      touches=0, bars_in_zone=0,
+                      current_score="absent", score_floor=0.0,
+                      price_override=None):
+        price = price_override
+        if price is None:
+            tick = getattr(self, "_last_tick", None) or {}
+            price = tick.get("mid")
+        frames = self._validity_frames()
+        if price is None:
+            frame = frames.get(entry_tf) or frames.get("H1") or {}
+            closes = frame.get("close")
+            if closes is not None and len(closes):
+                price = float(closes[-1])
+        hour = None
+        try:
+            hour = self._evaluation_now().hour
+        except Exception:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+            hour = None
+        setup = getattr(self, "_live_setup", None) or {}
+        regime_dir = None
+        regime = str(setup.get("regime", ""))
+        if regime in ("trend", "breakout_trend"):
+            regime_dir = int(setup.get("direction", 0) or 0)
+        elif regime == "hold":
+            regime_dir = 0
+        zone_pair = None
+        if zone:
+            try:
+                zone_pair = (float(zone["bottom"]),
+                             float(zone["top"]))
+            except (KeyError, TypeError, ValueError):
+                zone_pair = None
+        ctx = {
+            "direction": int(direction), "level": float(level),
+            "invalidation": float(invalidation),
+            "zone": zone_pair, "target": target,
+            "atr": float(atr or 0.0), "price": price,
+            "frames": frames, "entry_tf": entry_tf,
+            "hour_utc": hour, "age_bars": int(age_bars),
+            "touches": int(touches),
+            "bars_in_zone": int(bars_in_zone),
+            "regime_direction": regime_dir, "kind": kind,
+            "score_floor": float(score_floor or 0.0)}
+        if current_score != "absent":
+            ctx["current_score"] = current_score
+        return ctx
+
+    def _save_validity_weights(self) -> None:
+        try:
+            path = self._validity_weights_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(
+                self._weights().to_dict()))
+            tmp.replace(path)
+        except Exception as exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+            self._swallow_note(
+                'validity_weights_save',
+                'learned validity weights persist (in-memory '
+                'weights stand)', exc)
+
+    def _learn_validity(self, evidence, conviction, *,
+                        outcome_valid, label) -> None:
+        """Outcome feedback: evidence weights learn from what
+        actually happened, journaled with the deltas."""
+        try:
+            deltas = self._weights().learn(
+                evidence, conviction=float(conviction),
+                outcome_valid=bool(outcome_valid))
+            self._save_validity_weights()
+            self.journal.log_note(
+                f"mt5 validity learn ({label}): outcome "
+                f"{'valid' if outcome_valid else 'invalid'} vs "
+                f"conviction {float(conviction):.2f}; weight "
+                f"deltas {deltas or 'none'} "
+                f"({self._weights().outcomes} outcomes)")
+        except Exception as exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+            self._swallow_note(
+                'validity_learn',
+                'validity weight learning (verdict stands)', exc)
+
+    def _watch_killed_setup(self, *, label, direction, level,
+                            invalidation, target, evidence,
+                            conviction) -> None:
+        """A killed setup is watched counterfactually: if price
+        later fills the level and reaches target before
+        invalidation, the kill was wrong and the weights learn
+        that; if it invalidates first or never fills, the kill
+        was right.  Resolution is by price facts, never by a
+        bar count — a watch resolves when the market answers."""
+        if getattr(self, "_validity_watches", None) is None:
+            self._validity_watches = []
+        self._validity_watches.append({
+            "label": label, "direction": int(direction),
+            "level": float(level),
+            "invalidation": float(invalidation),
+            "target": (float(target) if target else None),
+            "evidence": list(evidence),
+            "conviction": float(conviction),
+            "filled": False})
+
+    def _resolve_validity_watches(self) -> None:
+        """Resolve counterfactual watches on current price."""
+        if not getattr(self, "_validity_watches", None):
+            return
+        tick = getattr(self, "_last_tick", None) or {}
+        price = tick.get("mid")
+        if price is None:
+            return
+        price = float(price)
+        survivors = []
+        for w in self._validity_watches:
+            d = w["direction"]
+            if not w["filled"]:
+                if (d > 0 and price <= w["level"]) or \
+                        (d < 0 and price >= w["level"]):
+                    w["filled"] = True
+                elif (d > 0 and price <= w["invalidation"]) or \
+                        (d < 0 and price >= w["invalidation"]):
+                    self._learn_validity(
+                        w["evidence"], w["conviction"],
+                        outcome_valid=False,
+                        label=f"{w['label']} kill right: "
+                              "invalidated without filling")
+                    continue
+            if w["filled"]:
+                if (d > 0 and price <= w["invalidation"]) or \
+                        (d < 0 and price >= w["invalidation"]):
+                    self._learn_validity(
+                        w["evidence"], w["conviction"],
+                        outcome_valid=False,
+                        label=f"{w['label']} kill right: "
+                              "counterfactual stopped out")
+                    continue
+                if w["target"] is not None and (
+                        (d > 0 and price >= w["target"]) or
+                        (d < 0 and price <= w["target"])):
+                    self._learn_validity(
+                        w["evidence"], w["conviction"],
+                        outcome_valid=True,
+                        label=f"{w['label']} kill WRONG: "
+                              "counterfactual reached target")
+                    continue
+            survivors.append(w)
+        self._validity_watches = survivors
+
+    def _rejudge_pending(self, state, *, clock, stats,
+                         playbooks=None, states=None,
+                         frame=None) -> bool:
+        """One entry-clock close of validity re-judgment for a
+        resting pending.  Returns True when the pending was
+        cancelled (conviction collapsed).  A re-judgment crash
+        never cancels — the pending is left alone and the
+        failure journalled (fail-open: a failed read is not
+        evidence against the setup)."""
+        if getattr(state, "validity", None) is None:
+            state.validity = _validity.ValidityState.from_score(
+                state.placed_score or None)
+        # One judgment per entry-clock close: several callers
+        # (refresh hook, native routes, H1 close) can reach the
+        # same close; evidence must argue once per bar.
+        judged_key = (clock, len(frame) if frame is not None
+                      else None)
+        if getattr(state, "_last_judged_key", None) == judged_key \
+                and frame is not None:
+            return False
+        state._last_judged_key = judged_key
+        # Zone consumption bookkeeping from the entry frame.
+        price = None
+        tick = getattr(self, "_last_tick", None) or {}
+        price = tick.get("mid")
+        if state.zone and price is not None:
+            try:
+                in_zone = float(state.zone["bottom"]) \
+                    <= float(price) <= float(state.zone["top"])
+                if in_zone:
+                    state.bars_in_zone += 1
+                    if not getattr(state, "_was_in_zone", False):
+                        state.touches += 1
+                state._was_in_zone = in_zone
+            except (KeyError, TypeError, ValueError):
+                pass
+        # Playbook re-score as ONE evidence input (absorbs the
+        # old score-decay counter).  Native routes whose
+        # live_signal is touch-only abstain: absence of a
+        # re-emission proves nothing about a resting limit.
+        current_score = "absent"
+        floor = self.cfg.score_decay_floor \
+            if self.cfg.score_decay_floor is not None \
+            else self.cfg.min_score
+        if playbooks is not None and states is not None \
+                and frame is not None \
+                and state.playbook in playbooks \
+                and not _decay_exempt(state.playbook):
+            current, crash = self._pending_current_score(
+                state, playbooks, states, len(frame) - 1, frame)
+            if crash is not None:
+                self.journal.log_note(
+                    f"mt5: validity re-score failed for ticket "
+                    f"{state.ticket} (evidence abstains): {crash}")
+            else:
+                current_score = current
+        age = 0
+        if frame is not None and len(frame):
+            age = max(0, len(frame) - 1 - int(state.entry_placed_bar))
+        atr = 0.0
+        try:
+            atr = float(atr14(frame)) \
+                if frame is not None and len(frame) else 0.0
+        except Exception:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+            atr = 0.0
+        if atr <= 0:
+            sig = getattr(state, "sig", None)
+            atr = float(getattr(sig, "atr", 0.0) or 0.0)
+        ctx = self._validity_ctx(
+            direction=state.direction, level=state.level,
+            invalidation=state.invalidation, zone=state.zone,
+            target=state.tp, atr=atr, entry_tf=clock,
+            age_bars=age, touches=state.touches,
+            bars_in_zone=state.bars_in_zone,
+            current_score=current_score, score_floor=floor,
+            kind=state.kind)
+        evidence = _validity.gather_evidence(ctx)
+        verdict = _validity.rejudge(
+            state.validity, evidence, self._weights())
+        state.last_verdict = {
+            "conviction": round(verdict.conviction, 3),
+            "alive": verdict.alive,
+            "detail": verdict.detail,
+            "weakest": verdict.weakest(),
+            "movers": verdict.movers[:5],
+            "age_bars": age}
+        if verdict.alive:
+            self.journal.log_note(
+                f"mt5: pending ticket {state.ticket} "
+                f"({state.playbook}) validity re-judged on "
+                f"{clock}: {verdict.detail}; weakest: "
+                f"{verdict.weakest()} (age {age} bars, "
+                "evidence only)")
+            return False
+        # Conviction collapsed.  Ladder: if the level itself is
+        # consumed but bias/regime still argue for the thesis,
+        # advance the next rung instead of killing the idea.
+        movers = {m["name"]: m for m in verdict.movers}
+        level_dead = any(
+            movers.get(n, {}).get("contribution", 0) < -0.3
+            for n in ("level_integrity", "zone_consumption",
+                      "absorption"))
+        thesis_alive = any(
+            movers.get(n, {}).get("contribution", 0) > 0
+            for n in ("bias_alignment", "regime", "rescore"))
+        if state.ladder_levels and state.ladder_lots \
+                and level_dead and thesis_alive:
+            next_level = state.ladder_levels.pop(0)
+            next_lots = state.ladder_lots.pop(0)
+            if self._cancel_pending(
+                    state.ticket,
+                    f"validity: rung level consumed "
+                    f"({verdict.kill_detail()}) — ladder "
+                    f"advancing to {next_level:.2f}, thesis "
+                    "evidence still holds", stats):
+                self._place_ladder_rung(
+                    state, next_level, next_lots,
+                    self._current_h1_bar(), stats)
+                return True
+            return False
+        self._watch_killed_setup(
+            label=f"pending {state.ticket} {state.playbook}",
+            direction=state.direction, level=state.level,
+            invalidation=state.invalidation, target=state.tp,
+            evidence=evidence, conviction=verdict.conviction)
+        self._cancel_pending(
+            state.ticket,
+            f"validity_collapse: {verdict.kill_detail()} "
+            f"(age {age} {clock} bars — evidence, not the "
+            "reason)", stats)
+        return True
+
     def _check_pending_score_decay(self, stats: dict,
                                    clock: str | None = None) -> None:
-        """Score-decay cancellation (owner's-bot PendingOrderTracker):
-        on each close of a pending's ENTRY clock, re-evaluate the
-        originating playbook ON THAT CLOCK; a pending whose setup
-        no longer emits a same-direction signal at this level
-        scoring at/above the decay floor accrues a decay bar, and
-        at the wall-duration threshold it is cancelled.
-
-        Rebuild 2026-11-28 (H1-4): the decay ran only on H1
-        closes and re-scored on the H1 frame, so it could kill a
-        live M15 order that still scored on M15.  Now
-        ``clock=None`` means the H1 close (the _on_h1_close call,
-        unchanged) and any other clock means that clock's close
-        (called from _refresh_bars after the store triggers).
-        The threshold preserves the WALL duration of
-        ``score_decay_bars`` H1 bars counted in entry-clock bars
-        (ceil): 2 H1 bars, 8 M15 bars, 24 M5 bars, 1 D1 bar.
-
-        The skip keys on the PLAYBOOK, not the premise: a pending
-        whose playbook is not re-scoreable (not in
-        _get_playbooks() — the native routes qm_m5 / qm_d1, whose
-        live_signal is touch-only and cursor-based, so absence of
-        a re-emission proves nothing) or carries no score floor
-        (_decay_exempt) never decays by re-emission.  An M15
-        store pending IS re-scoreable — its playbook is in the
-        registry — so it decays on M15 closes like any other.
-
-        A re-evaluation crash never cancels: the pending is left
-        alone and the failure is journalled (fail-open — decay is
-        an optimisation, not a safety rule; invalidation/expiry/
-        bias-flip still guard a truly dead setup).
-        """
+        """Validity re-judgment of resting pendings on their
+        entry clock (owner correction 2026-12-12; replaces the
+        score-decay bar counter — the method name is kept for
+        its callers).  Each pending on this clock is re-read
+        against full current context; it dies only when
+        conviction collapses.  Neutral context holds it at its
+        prior indefinitely: three days resting is fine."""
         clock = str(clock or "H1")
         if not self.cfg.score_decay_enabled \
                 or not self._pending_orders \
@@ -14304,93 +14723,37 @@ class MT5Runner:
             return
         if not any(state.entry_clock == clock
                    for state in self._pending_orders.values()):
-            # No pending on this clock — nothing to decay, and no
-            # featurization cost (this runs on every M5 close).
             return
         frame = self._stack.frames.get(clock)
         if frame is None or len(frame) == 0:
             return
-        floor = self.cfg.score_decay_floor \
-            if self.cfg.score_decay_floor is not None \
-            else self.cfg.min_score
-        try:
-            states = read_and_featurize(frame, None)
-        except Exception as exc:
-            self.journal.log_note(
-                f"mt5: score-decay check skipped (featurize failed): "
-                f"{exc}")
-            return
-        t = len(frame) - 1
-        _minutes = {"M5": 5, "M15": 15, "M30": 30, "D1": 1440,
-                    "H1": 60}.get(clock, 60)
-        threshold = max(1, (int(self.cfg.score_decay_bars) * 60
-                            + _minutes - 1) // _minutes)
+        states = None
         playbooks = {pb.name: pb for pb in self._get_playbooks()}
+        if any(state.entry_clock == clock
+               and state.playbook in playbooks
+               and not _decay_exempt(state.playbook)
+               for state in self._pending_orders.values()):
+            try:
+                states = read_and_featurize(frame, None)
+            except Exception as exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+                self.journal.log_note(
+                    "mt5: validity re-score featurize failed "
+                    f"({exc}) — re-score evidence abstains, "
+                    "other evidence still judges")
         for ticket, state in list(self._pending_orders.items()):
             if state.entry_clock != clock:
                 continue
-            if state.playbook not in playbooks:
-                # Not re-scoreable: the playbook is not in the
-                # registry (a native route — qm_m5 / qm_d1 — whose
-                # live_signal is touch-only and cursor-based, so
-                # absence of a re-emission proves nothing about a
-                # resting limit).  Guarded by entry-clock expiry +
-                # invalidation instead (see _check_native_pendings).
-                self.journal.log_note(
-                    f"mt5: pending ticket {ticket} decay skipped "
-                    f"({state.playbook} not re-scoreable — no "
-                    "registry playbook; entry-clock expiry/"
-                    "invalidation guard it)")
-                continue
-            if _decay_exempt(state.playbook):
-                # Step 2: this route carries NO score floor, so the
-                # legacy-floor decay must not touch it.
-                self.journal.log_note(
-                    f"mt5: pending ticket {ticket} decay skipped "
-                    f"({state.playbook} carries no score floor — "
-                    "legacy-floor decay does not apply)")
-                continue
             try:
-                current, crash = self._pending_current_score(
-                    state, playbooks, states, t, frame)
-                if crash is not None:
-                    # Fail-open: a re-evaluation crash never cancels.
-                    self.journal.log_note(
-                        f"mt5: score-decay check failed for ticket "
-                        f"{ticket} (pending left alone): {crash}")
-                    continue
-                if current is not None and current >= floor:
-                    if state.decay_bars:
-                        self.journal.log_note(
-                            f"mt5: pending ticket {ticket} score "
-                            f"recovered ({current:.0f} >= floor "
-                            f"{floor:.0f}) — decay reset")
-                    state.decay_bars = 0
-                    continue
-                state.decay_bars += 1
-                if state.decay_bars >= threshold:
-                    self._cancel_pending(
-                        ticket,
-                        f"score_decay: setup re-scored "
-                        f"{current if current is not None else 'gone'} "
-                        f"vs floor {floor:.0f} for "
-                        f"{state.decay_bars} {clock} closes "
-                        f"(placed score {state.placed_score:.0f})",
-                        stats)
-                else:
-                    self.journal.log_note(
-                        f"mt5: pending ticket {ticket} decay "
-                        f"{state.decay_bars}/"
-                        f"{threshold} "
-                        f"(re-score "
-                        f"{current if current is not None else 'gone'} "
-                        f"vs floor {floor:.0f})")
+                self._rejudge_pending(
+                    state, clock=clock, stats=stats,
+                    playbooks=playbooks, states=states,
+                    frame=frame)
             except Exception as exc:
                 self.journal.log_note(
-                    f"mt5: score-decay check failed for ticket "
-                    f"{ticket} (pending left alone): {exc}")
+                    f"mt5: validity re-judgment failed for "
+                    f"ticket {ticket} (pending left alone): {exc}")
+        self._resolve_validity_watches()
 
-    # ------------------------------------------- PendingOrderAudit
     def _audit_pending_orders(self, stats: dict | None = None
                               ) -> dict:
         """Audit resting pending orders on resume from a regime pause.
@@ -14409,17 +14772,16 @@ class MT5Runner:
            Broker-cancelled (neither resting nor filled) ->
            dropped, counted ``broker_cancelled``.
         2. Re-validate each survivor against CURRENT state (never
-           pre-pause state): expiry (``pending_expiry_bars``),
-           POI still valid (price not through POI + buffer, POI
-           level still in the current H4 zones), distance
-           (entry vs price > 2.0x ATR14, or price already through
-           the entry — would fill instantly at a bad price),
-           regime still supports the direction, score /
-           manipulation re-evaluated on current bars.
+           pre-pause state): validity conviction re-judged
+           against full current context (owner 2026-12-12 —
+           downtime never expires a pending; regime and
+           re-score are evidence inputs), plus the safety legs
+           (unverifiable POI, price through POI + buffer, price
+           already through the entry, manipulation chase).
         3. Cancel stale via MT5 + journal with reason codes
-           (``stale_poi`` / ``expired`` / ``distance`` /
-           ``regime_flip`` / ``score_drop`` /
-           ``filled_during_downtime``) + Telegram per cancel.
+           (``stale_poi`` / ``validity_collapse`` / ``distance``
+           / ``score_drop`` / ``filled_during_downtime``) +
+           Telegram per cancel.
            Keep valid only if ALL checks pass, logged "Pending X
            kept on resume, still valid".  NEVER reprice: the
            pending price IS the POI — if the POI moved, cancel +
@@ -14544,41 +14906,19 @@ class MT5Runner:
 
     def _audit_pending_reason(self, state, h1, price, atr
                               ) -> tuple[str, str] | None:
-        """First failing re-validation for one pending, or None (keep).
+        """Resume audit for one pending, or None (keep).
 
-        Check order (first failure wins the reason): expiry ->
-        POI -> distance/through -> regime -> score/manipulation.
+        Owner correction 2026-12-12: downtime does not expire a
+        pending.  The audit re-judges validity against CURRENT
+        context (conviction collapse cancels, with the evidence
+        journaled); regime and re-score are evidence inputs to
+        that judgment, not separate checklist legs.  The only
+        hard legs left are safety facts a judgment cannot fix:
+        an unverifiable POI (adopted pending, no zone to judge),
+        price through the POI + buffer, price already through
+        the entry (would fill instantly at a bad price), and
+        the manipulation chase block on the entry clock.
         """
-        # Expiry: pending_expiry_bars (config) elapsed during
-        # downtime -> stale.  Step 4: a native pending is audited
-        # on its own clock when that frame is available, and the
-        # H1 check is then SKIPPED for it — otherwise the H1 pair
-        # would still kill a daily pending after 4h at audit time,
-        # which is exactly the units bug entry-clock expiry fixes.
-        # The H1 pair is the fallback only when the native frame
-        # is missing (or the pending is H1 / adopted).
-        _native_audited = False
-        if getattr(state, "entry_clock", "H1") != "H1" \
-                and self._stack is not None:
-            _nframe = self._stack.frames.get(state.entry_clock)
-            if _nframe is not None and len(_nframe):
-                _native_audited = True
-                _nidx = len(_nframe) - 1
-                if _nidx >= state.entry_expiry_bar:
-                    return ("expired",
-                            f"entry_expiry_bar "
-                            f"{state.entry_expiry_bar} passed on "
-                            f"{state.entry_clock} (now {_nidx})")
-        if not _native_audited:
-            last_bar_index = len(h1) - 1 \
-                if h1 is not None and len(h1) else 0
-            if last_bar_index >= state.expiry_bar:
-                return ("expired",
-                        f"expiry_bar {state.expiry_bar} passed "
-                        f"(now {last_bar_index})")
-        # POI still valid?  Price through the POI + buffer kills
-        # it; a POI level that no longer exists in the current H4
-        # zones is a dead setup (never reprice silently).
         zone = state.zone
         if zone is None:
             return ("stale_poi",
@@ -14590,40 +14930,13 @@ class MT5Runner:
                 return ("stale_poi",
                         f"price {float(price):.2f} through POI "
                         f"support {float(zone['bottom']):.2f} "
-                        f"+ buffer")
+                        "+ buffer")
             if state.direction < 0 \
                     and price > float(zone["top"]) + buf:
                 return ("stale_poi",
                         f"price {float(price):.2f} through POI "
                         f"resistance {float(zone['top']):.2f} "
-                        f"+ buffer")
-        try:
-            h4 = self._stack.frames.get("H4") \
-                if self._stack is not None else None
-            if h4 is not None and len(h4):
-                zones = zones_by_side(h4, swing_n=3)
-                want = "support" if state.direction > 0 \
-                    else "resistance"
-                cur = zones.get(want)
-                tol = 0.5 * atr if atr > 0 else 0.0
-                if cur is None or abs(
-                        float(cur["level"])
-                        - float(zone["level"])) > max(tol, 1e-9):
-                    return ("stale_poi",
-                            f"POI level {float(zone['level']):.2f} "
-                            f"no longer in current H4 {want} zones")
-        except Exception as exc:
-            self._swallow_note(
-                'pending_stale_poi',
-                'resume-audit stale-POI recompute (check failed open, pending kept)', exc)
-        # Distance: entry too far from current price (setup gone),
-        # or price already through the entry (would fill
-        # instantly at a bad price).
-        if price is not None and atr > 0:
-            if abs(float(price) - state.level) > 2.0 * atr:
-                return ("distance",
-                        f"entry {state.level:.2f} vs price "
-                        f"{float(price):.2f} > 2.0x ATR")
+                        "+ buffer")
             through = (
                 (state.direction > 0 and state.kind == "limit"
                  and price <= state.level)
@@ -14637,60 +14950,9 @@ class MT5Runner:
                 return ("distance",
                         f"price {float(price):.2f} already "
                         f"through entry {state.level:.2f} — would "
-                        f"fill instantly at a bad price")
-        # Regime still supports the direction?
-        setup = self._live_setup or {}
-        regime = str(setup.get("regime", ""))
-        if not regime or regime == "hold":
-            return ("regime_flip",
-                    "no live setup post-rebuild (HOLD)")
-        if regime in ("trend", "breakout_trend"):
-            if int(setup.get("direction", 0) or 0) != state.direction:
-                return ("regime_flip",
-                        f"rebuilt {regime} direction "
-                        f"{setup.get('direction')} vs pending "
-                        f"{state.direction:+d}")
-        elif regime == "range":
-            confirmed = set(
-                (self._boundary_snapshot or {}).get(
-                    "sweep_confirmed_edges") or [])
-            if state.direction > 0 and "high" in confirmed:
-                return ("regime_flip",
-                        "rebuilt RANGE has SHORT sweep armed, "
-                        "pending is LONG")
-            if state.direction < 0 and "low" in confirmed:
-                return ("regime_flip",
-                        "rebuilt RANGE has LONG sweep armed, "
-                        "pending is SHORT")
-        # Score / manipulation re-evaluated on current bars.
-        if h1 is not None and len(h1):
-            floor = self.cfg.score_decay_floor \
-                if self.cfg.score_decay_floor is not None \
-                else self.cfg.min_score
-            try:
-                states = read_and_featurize(h1, None)
-            except Exception:
-                states = None
-            if states is not None:
-                current, crash = self._pending_current_score(
-                    state,
-                    {pb.name: pb for pb in self._get_playbooks()},
-                    states, len(h1) - 1, h1)
-                if crash is None and (current is None
-                                      or current < floor):
-                    return ("score_drop",
-                            f"re-scored {current} vs floor "
-                            f"{floor:.0f}")
+                        "fill instantly at a bad price")
         # Manipulation re-evaluated on the pending's OWN entry
-        # clock (survey finding 2.2), not H1 — and outside the
-        # H1 guard above, so a pending whose entry frame exists
-        # still gets the check when H1 is missing.  The
-        # thresholds scale with the entry frame's own ATR
-        # (atr14 on that frame); a missing entry frame means
-        # no chase evidence, never an H1 substitute — the
-        # check is skipped and the pending is kept on this
-        # leg (finding 2.1's rule: no measurement, never a
-        # substitute).
+        # clock (survey finding 2.2): a safety leg, kept.
         entry_tf = getattr(state, "entry_clock", "H1") or "H1"
         entry_frame = (self._stack.frames.get(entry_tf)
                        if self._stack is not None else None)
@@ -14706,28 +14968,80 @@ class MT5Runner:
                     atr_entry, tf=entry_tf)
                 if blocked:
                     return ("score_drop",
-                            f"manipulation filter ON [{entry_tf}]: {why}")
+                            f"manipulation filter ON "
+                            f"[{entry_tf}]: {why}")
+        # Validity re-judgment against current context: the
+        # headline.  Downtime age is evidence with value zero;
+        # only conviction collapse cancels.
+        if getattr(state, "validity", None) is None:
+            state.validity = _validity.ValidityState.from_score(
+                state.placed_score or None)
+        floor = self.cfg.score_decay_floor \
+            if self.cfg.score_decay_floor is not None \
+            else self.cfg.min_score
+        current_score = "absent"
+        playbooks = {pb.name: pb for pb in self._get_playbooks()}
+        if entry_frame is not None and len(entry_frame) \
+                and state.playbook in playbooks \
+                and not _decay_exempt(state.playbook):
+            try:
+                states = read_and_featurize(entry_frame, None)
+            except Exception:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+                states = None
+            if states is not None:
+                current, crash = self._pending_current_score(
+                    state, playbooks, states,
+                    len(entry_frame) - 1, entry_frame)
+                if crash is None:
+                    current_score = current
+        age = 0
+        if entry_frame is not None and len(entry_frame):
+            age = max(0, len(entry_frame) - 1
+                      - int(state.entry_placed_bar))
+        ctx = self._validity_ctx(
+            direction=state.direction, level=state.level,
+            invalidation=state.invalidation, zone=zone,
+            target=state.tp, atr=atr, entry_tf=entry_tf,
+            age_bars=age, touches=state.touches,
+            bars_in_zone=state.bars_in_zone,
+            current_score=current_score, score_floor=floor,
+            kind=state.kind)
+        evidence = _validity.gather_evidence(ctx)
+        verdict = _validity.rejudge(
+            state.validity, evidence, self._weights())
+        state.last_verdict = {
+            "conviction": round(verdict.conviction, 3),
+            "alive": verdict.alive, "detail": verdict.detail,
+            "weakest": verdict.weakest(),
+            "movers": verdict.movers[:5], "age_bars": age}
+        if not verdict.alive:
+            self._watch_killed_setup(
+                label=f"pending {state.ticket} {state.playbook} "
+                      "(resume audit)",
+                direction=state.direction, level=state.level,
+                invalidation=state.invalidation, target=state.tp,
+                evidence=evidence,
+                conviction=verdict.conviction)
+            return ("validity_collapse", verdict.kill_detail())
         return None
 
     # --------------------------------------- P3 bar-close management
     def _reader_validity_for(self, ticket, pos, ctx, elapsed):
         """The position's validity state, re-measured on the
         current frames (slice 5).  Returns the SetupValidity,
-        or None when the reader is off, the position carries no
-        confluence zone to judge, or the position is past its
-        validity window — None means "no hold, no reader trail",
-        never a fabricated hold.  The validity is the ONE object
+        or None when the reader is off or the position carries
+        no confluence zone to judge — None means "no hold, no
+        reader trail", never a fabricated hold.  Elapsed bars
+        never retire the read (owner 2026-12-12): validity is
+        re-measured on current frames however long the position
+        has held; the profile's validity window is declared-
+        horizon evidence.  The validity is the ONE object
         hold / move-stop / re-enter all read, so the reason for
         any of those moves is readable in the journal."""
         if not getattr(self.cfg, "reader_enabled", True):
             return None
         zone_d = (ctx or {}).get("zone_d")
         if not zone_d:
-            return None
-        profile = (ctx or {}).get("profile")
-        window = int(getattr(profile, "validity_window_bars", 0)
-                     or 0) if profile is not None else 0
-        if window > 0 and int(elapsed) > window:
             return None
         reader = self._ensure_reader()
         if reader is None:
@@ -14772,10 +15086,11 @@ class MT5Runner:
         anchor = (ctx or {}).get("reentry_anchor")
         if not anchor:
             return False, "no structural anchor to judge"
-        profile = (ctx or {}).get("profile")
-        window = int(getattr(profile, "validity_window_bars", 0)
-                     or 0) if profile is not None else 0
-        within = True if window <= 0 else int(elapsed) <= window
+        # Owner 2026-12-12: elapsed bars never end validity.
+        # The hold is judged on thesis/structure/invalidation
+        # evidence alone; the profile window is horizon
+        # evidence on the record.
+        within = True
         clock_tf = str(ctx.get("management_clock")
                        or ctx.get("clock_tf") or "H1")
         frames = (self._stack.frames
@@ -14799,6 +15114,7 @@ class MT5Runner:
             frame, direction=d, anchor_top=anchor_top,
             anchor_bottom=anchor_bottom, atr=atr)
         structure_intact = True
+        profile = (ctx or {}).get("profile")
         if profile is not None:
             try:
                 keeper = getattr(self, "_situation_keeper", None)
@@ -14992,30 +15308,26 @@ class MT5Runner:
                     _log.warning(
                         "mt5: management verdict failed for "
                         "ticket %s: %s", ticket, _v6_exc)
-                # (c) the plan's TIME stop: the validity window
-                # is the plan's declared max hold — when the
-                # elapsed management-clock bars reach it, the
-                # position exits on the time stop, whatever its
-                # progress.  No hold yields past validity (the
-                # hold gates progress/drift exits only, and it
-                # runs below this block).  This is the live
-                # counterpart of the playbooks' batch timeout:
-                # the old code journaled validity_expired and
-                # kept holding.  Fixed-bracket positions never
-                # reach this block (D7).
+                # (c) validity close review (owner 2026-12-12):
+                # reaching the declared horizon is evidence,
+                # never an exit by clock.  The position exits
+                # here only when horizon evidence agrees with
+                # stall/structure evidence (structural_verdicts
+                # owns that judgment).  Fixed-bracket positions
+                # never reach this block (D7).
                 if _validity_expired6:
                     res = self.executor.close_position(
                         int(ticket))
                     if res.ok:
                         self._log_management(
                             ticket, pos, "time_stop",
-                            f"mt5 time stop: ticket {ticket} "
+                            f"mt5 validity exit: ticket {ticket} "
                             f"{_elapsed_mgmt6} {clock_tf} bars "
-                            f">= validity window "
-                            f"{int(profile.validity_window_bars)}"
-                            " — the plan's max hold is done; "
-                            "exit on the time stop, not the "
-                            "stop (Pass 6 plan validity expiry)")
+                            f">= declared horizon "
+                            f"{int(profile.validity_window_bars)} "
+                            "with stall/structure evidence — "
+                            "conviction in the plan is done; "
+                            "exit on validity, not the clock")
                         self._record_close(int(ticket), mid,
                                            "time_stop", stats)
                     continue
@@ -15084,13 +15396,13 @@ class MT5Runner:
                         or pos.closed:
                     continue
             # Paul reader hold (slice 5): the validity state says
-            # hold — the zone and the thesis are both intact and
-            # the position is inside its validity window — so the
-            # progress/drift exits are skipped this pass.  The
-            # hold is the reader's, journaled when it engages and
-            # when it releases; it never extends past the
-            # validity window, and the zone/ADR banks below are
-            # unaffected (the hold gates exits, not banking).
+            # hold — the zone and the thesis are both intact on
+            # current frames — so the progress/drift exits are
+            # skipped this pass.  The hold is the reader's,
+            # journaled when it engages and when it releases;
+            # elapsed bars never retire it (owner 2026-12-12),
+            # and the zone/ADR banks below are unaffected (the
+            # hold gates exits, not banking).
             _reader_validity = self._reader_validity_for(
                 ticket, pos, ctx, elapsed)
             _reader_hold = bool(
@@ -15530,46 +15842,14 @@ class MT5Runner:
         except Exception as exc:
             _log.warning("mt5 bar-close management failed: %s",
                          exc)
-        # Pending-order expiry: unfilled past expiry_bar dies — the
-        # setup went stale (a real trader does not leave a limit
-        # resting at a dead zone).
-        # Score decay runs BEFORE expiry: a setup that died on
-        # re-evaluation is cancelled as score_decay (more
-        # informative than expired), and decay at 2 bars fires
-        # before the 4-bar expiry anyway.
+        # Pending validity (owner correction 2026-12-12): no
+        # bar-count expiry.  Each H1 pending is re-judged
+        # against full current context on the H1 close; it
+        # dies only when conviction collapses (ladder rungs
+        # advance when the level is consumed but the thesis
+        # evidence holds).  Native pendings re-judge on their
+        # own entry clock, never on H1 units.
         self._check_pending_score_decay(stats)
-        for ticket, state in list(self._pending_orders.items()):
-            if state.premise == "native":
-                # Step 4: native pendings expire on their own clock
-                # (_check_native_pendings, called from the native
-                # routes) — the H1-close loop must not kill them on
-                # H1 units, or entry-clock expiry is dead code.
-                continue
-            if last_bar_index >= state.expiry_bar:
-                if state.ladder_levels and state.ladder_lots:
-                    # Ladder: this rung expired — cancel it and
-                    # advance the next rung (one live pending at a
-                    # time).  Score decay already ran first: a dead
-                    # setup is cancelled as score_decay, never
-                    # advanced.  A failed cancel keeps the rung
-                    # (do not place a second pending).
-                    next_level = state.ladder_levels.pop(0)
-                    next_lots = state.ladder_lots.pop(0)
-                    if self._cancel_pending(
-                            ticket,
-                            f"expired: no fill after "
-                            f"{self.cfg.pending_expiry_bars} H1 bars "
-                            f"— ladder advancing to {next_level:.2f}",
-                            stats):
-                        self._place_ladder_rung(
-                            state, next_level, next_lots,
-                            last_bar_index, stats)
-                else:
-                    self._cancel_pending(
-                        ticket,
-                        f"expired: no fill after "
-                        f"{self.cfg.pending_expiry_bars} H1 bars",
-                        stats)
         # An armed pending is NOT expired by the H1 close (rework
         # 2026-11-27): the pending belongs to its own entry clock,
         # and the H1 close used to kill every armed touch after one
@@ -15577,8 +15857,9 @@ class MT5Runner:
         # 2/3 confirmations, never firing.  The pending lives until
         # its own entry-clock TTL disarms it as stale (phase 3) or
         # a genuine invalidation kills it (Close Rule, left zone,
-        # bias flip).  Native pendings were already exempt the same
-        # way (their own clock, above).
+        # bias flip).  Since 2026-12-12 the armed touch itself is
+        # validity-judged the same way (absorption evidence, not
+        # a TTL).
         # The new forming H1 bar starts with this tick (the tick that
         # crossed the boundary belongs to the new bar).  Volume
         # starts at zero: _evaluate_live_tick owns accumulation, so
@@ -15592,76 +15873,36 @@ class MT5Runner:
 
     def _check_native_pendings(self, clock: str,
                                stats: dict) -> None:
-        """Entry-clock pending guards (step 4), run on entry-clock
-        closes.
+        """Entry-clock pending guard, run on entry-clock closes.
 
-        Called from the native routes (``_run_qm_m5`` / ``_run_qm_d1``)
-        before candidate evaluation, and from ``_refresh_bars`` for
-        every other appended entry clock (M15 store pendings —
-        rebuild 2026-11-28, H1-3), so an expired pending never
-        blocks the order path.  Two guards, both counted on the
-        entry clock:
-
-        * expiry — the closed entry-clock index reached
-          ``entry_expiry_bar`` (entry-clock bars since placement,
-          wall duration preserved from ``pending_expiry_bars``);
-        * invalidation — any closed entry-clock bar since placement
-          traded through the structural invalidation.  In
-          continuous trading a fill precedes such a breach (price
-          must cross the entry to reach the invalidation), so a
-          still-resting pending past its invalidation is a dead
-          setup (gap / fill miss), never a live one.
-
-        A guard failure never crashes the route: it is journalled
-        and the pending is left for the next close.  H1 pendings
-        are untouched here — the H1-close loop governs them.  A
-        still-resting M15 store pending past its invalidation is
-        guarded here too (new in the _refresh_bars hook: H1
-        pendings never had this invalidation guard, but the
-        method's own docstring states a still-resting pending
-        past its invalidation is a dead setup).
+        Owner correction 2026-12-12: no entry-clock bar expiry.
+        A native pending is validity re-judged on its OWN clock
+        (the _refresh_bars hook already re-judges every appended
+        non-H1 clock; the native routes call this before
+        candidate evaluation so a conviction-collapsed pending
+        never blocks the order path).  A close through the
+        structural invalidation enters as overwhelming evidence
+        and collapses conviction the same bar — through the
+        judge, journaled as evidence, not as a separate rule.
+        H1 pendings are untouched here; the H1 close governs
+        them.  A guard failure never crashes the route.
         """
         if self._stack is None:
             return
         frame = self._stack.frames.get(clock)
         if frame is None or len(frame) == 0:
             return
-        idx = len(frame) - 1
         for ticket, state in list(self._pending_orders.items()):
             if state.entry_clock != clock:
                 continue
             try:
-                if idx >= state.entry_expiry_bar:
-                    self._cancel_pending(
-                        ticket,
-                        f"expired: no fill after "
-                        f"{state.entry_expiry_bar - state.entry_placed_bar} "
-                        f"{clock} bars",
-                        stats)
-                    continue
-                inv = float(state.invalidation or 0.0)
-                if inv and "high" in frame.columns \
-                        and "low" in frame.columns:
-                    try:
-                        bars = frame.iloc[state.entry_placed_bar:]
-                    except Exception:
-                        bars = frame.iloc[0:0]
-                    if len(bars):
-                        if state.direction > 0:
-                            breached = bool((bars["low"] < inv).any())
-                        else:
-                            breached = bool((bars["high"] > inv).any())
-                        if breached:
-                            self._cancel_pending(
-                                ticket,
-                                f"invalidated: price through "
-                                f"invalidation {inv:.2f} on {clock} "
-                                f"close",
-                                stats)
+                self._rejudge_pending(
+                    state, clock=clock, stats=stats, frame=frame)
             except Exception as exc:
                 self.journal.log_note(
-                    f"mt5: native pending check failed for ticket "
-                    f"{ticket} (pending left alone): {exc}")
+                    f"mt5: native pending validity check failed "
+                    f"for ticket {ticket} (pending left alone): "
+                    f"{exc}")
 
     def _check_pending_bias(self, stats: dict) -> None:
         """D1/H4 close flipped the bias (or un-armed the setup): the
@@ -15743,13 +15984,71 @@ class MT5Runner:
             f"{'+' if pend['direction'] > 0 else '-'}1 "
             f"@ {pend['entry']:.2f}")
 
-    def _disarm_stale(self, stats: dict) -> None:
-        """TTL expiry: the armed touch lingered without confirmation.
+    def _armed_conviction_collapsed(self, pend) -> bool:
+        """Validity re-judgment of the armed touch on its entry
+        clock.  Absorption (bars in zone without reaction) is
+        one evidence input among bias/structure/displacement/
+        level integrity; collapse disarms.  A failed read never
+        disarms."""
+        try:
+            if pend.get("validity") is None:
+                pend["validity"] = \
+                    _validity.ValidityState(prior=0.6)
+            zone = pend["zone"]
+            clock = pend.get("entry_clock") or "H1"
+            frame = (self._stack.frames.get(clock)
+                     if self._stack is not None else None)
+            atr = 0.0
+            if frame is not None and len(frame):
+                try:
+                    atr = float(atr14(frame))
+                except Exception:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+                    atr = 0.0
+            level = float(pend.get("entry")
+                          or zone.get("level") or 0.0)
+            inv = float(pend.get("invalidation")
+                        or (zone["bottom"]
+                            if int(pend["direction"]) > 0
+                            else zone["top"]))
+            ctx = self._validity_ctx(
+                direction=int(pend["direction"]), level=level,
+                invalidation=inv, zone=zone, target=None,
+                atr=atr, entry_tf=clock,
+                age_bars=int(pend.get("armed_bars", 0)),
+                bars_in_zone=int(pend.get("armed_bars", 0)))
+            evidence = _validity.gather_evidence(ctx)
+            verdict = _validity.rejudge(
+                pend["validity"], evidence,
+                self._weights())
+            pend["conviction"] = verdict.conviction
+            if not verdict.alive:
+                self._watch_killed_setup(
+                    label="armed touch", direction=int(
+                        pend["direction"]), level=level,
+                    invalidation=inv, target=None,
+                    evidence=evidence,
+                    conviction=verdict.conviction)
+                self.journal.log_note(
+                    "mt5: armed touch validity collapsed — "
+                    f"{verdict.kill_detail()} (armed "
+                    f"{pend.get('armed_bars', 0)} entry bars, "
+                    "evidence only)")
+            return not verdict.alive
+        except Exception as exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+            self._swallow_note(
+                'armed_validity',
+                'armed-touch validity re-judgment (touch stays '
+                'armed)', exc)
+            return False
 
-        Owner rule (2026-10-15): a zone price lingers in without
-        reacting is being absorbed — its edge decays, it doesn't
-        grow; a confirmation firing hours later would trigger on
-        stale context.  Journaled as ``stale`` (distinct from
+    def _disarm_stale(self, stats: dict) -> None:
+        """Validity collapse: the armed touch's conviction died.
+
+        Owner rules (2026-10-15 + 2026-12-12): a zone price
+        lingers in without reacting is being absorbed — that is
+        evidence, graded each bar, and the touch disarms when
+        conviction collapses under full-context re-judgment,
+        never at a TTL.  Journaled as ``stale`` (distinct from
         exit/invalidation), and re-arm is blocked until price
         EXITS this zone and re-enters.
         """
@@ -15864,12 +16163,12 @@ class MT5Runner:
                               score, funding) -> None:
         """Park a runaway setup in PullbackWatch (spec §5): the
         DO NOT CHASE reset is gone on the arrival path — the setup
-        is not dismantled, the watch awaits the pullback for up to
-        ``pullback_watch_bars`` H1 bars, dying early only on a
-        close through the zone's far edge (the idea is dead, not
-        merely late).  P3: MULTI-SLOT — each parked setup carries
-        its own zone, expiry and invalidation; a re-print of the
-        same setup refreshes its slot instead of stacking."""
+        is not dismantled, the watch awaits the pullback while
+        validity conviction holds (owner 2026-12-12: no bar
+        budget lapses it; a close through the zone's far edge is
+        overwhelming evidence and collapses conviction).  P3:
+        MULTI-SLOT — each parked setup carries its own zone and
+        conviction state; a re-print refreshes its slot."""
         key = (pb.name, int(sig.direction),
                round(float(zone_d.get("level", 0.0)), 1))
         for w in self._pullback_watches:
@@ -15895,9 +16194,9 @@ class MT5Runner:
             f"{'+' if sig.direction > 0 else '-'}1 runaway from "
             f"{zone_d.get('tf', '?')} zone "
             f"{float(zone_d['bottom']):.1f}-{float(zone_d['top']):.1f} "
-            f"— PullbackWatch armed for "
-            f"{self.cfg.pullback_watch_bars} H1 bars (asym "
-            f"{score.total:.0f}); the setup is parked, not reset")
+            f"— PullbackWatch armed, validity re-judged each "
+            f"H1 close (asym {score.total:.0f}); the setup is "
+            "parked, not reset")
 
     def _hookup_reentry(self, ticket, pos, price, reason,
                         total_r, stats) -> None:
@@ -16160,8 +16459,8 @@ class MT5Runner:
             self._reentry_attempts[parent] = attempts + 1
             self._transition_setup(
                 setup, _setup_lc.STAGE_ARMED,
-                f"re-entry armed: trigger {setup.trigger_kind} "
-                f"within {validity_bars} {trigger_tf} bars; "
+                f"re-entry armed: trigger {setup.trigger_kind}; "
+                "validity conviction re-judged every bar; "
                 f"invalidation {setup.invalidation:.2f}; attempt "
                 f"{attempts + 1}/2 (parent {parent})")
             self.journal.log_note(
@@ -16173,10 +16472,13 @@ class MT5Runner:
     def _maintain_pullback_watch(self, mid: float) -> None:
         """Per-tick watch upkeep, per slot: pullback arrival
         clears that slot (the live setup re-arms through the
-        normal trigger machinery — nothing was dismantled); a
-        close through the far edge kills that slot; the bar
-        budget lapses it.  A filled position clears every slot —
-        the watches were alternatives to being in."""
+        normal trigger machinery — nothing was dismantled); on
+        each new H1 close the watch is validity re-judged and
+        dies only on conviction collapse (a close through the
+        far edge is overwhelming evidence).  No bar budget
+        lapses it (owner 2026-12-12).  A filled position clears
+        every slot — the watches were alternatives to being
+        in."""
         if not self._pullback_watches:
             return
         if self.tick_manager.tickets():
@@ -16219,13 +16521,45 @@ class MT5Runner:
                     "close through the zone's far edge; the idea "
                     "is dead, not late (§5 probe-death rule)")
                 continue
-            if self._current_h1_bar() - int(w["bar0"]) \
-                    > int(self.cfg.pullback_watch_bars):
-                self.journal.log_note(
-                    f"mt5 watch: lapsed ({w['playbook']}) after "
-                    f"{self.cfg.pullback_watch_bars} H1 bars "
-                    "without a pullback")
-                continue
+            # Validity re-judgment once per H1 close.
+            bar_now = self._current_h1_bar()
+            if w.get("last_judged_bar") != bar_now:
+                w["last_judged_bar"] = bar_now
+                if w.get("validity") is None:
+                    w["validity"] = \
+                        _validity.ValidityState.from_score(
+                            w.get("score_total"))
+                level = float(zone.get("level")
+                              or (float(zone["bottom"])
+                                  + float(zone["top"])) / 2.0)
+                inv = float(zone["bottom"]) if d > 0 \
+                    else float(zone["top"])
+                ctx = self._validity_ctx(
+                    direction=d, level=level, invalidation=inv,
+                    zone=zone, target=None,
+                    atr=float(zone.get("atr")
+                              or self._last_zone_atr or 0.0),
+                    entry_tf="H1",
+                    age_bars=bar_now - int(w["bar0"]))
+                evidence = _validity.gather_evidence(ctx)
+                verdict = _validity.rejudge(
+                    w["validity"], evidence,
+                    self._weights())
+                w["conviction"] = verdict.conviction
+                if not verdict.alive:
+                    self._watch_killed_setup(
+                        label=f"watch {w['playbook']}",
+                        direction=d, level=level,
+                        invalidation=inv, target=None,
+                        evidence=evidence,
+                        conviction=verdict.conviction)
+                    self.journal.log_note(
+                        f"mt5 watch: validity collapsed "
+                        f"({w['playbook']}) — "
+                        f"{verdict.kill_detail()} (resting "
+                        f"{bar_now - int(w['bar0'])} H1 bars, "
+                        "evidence only)")
+                    continue
             survivors.append(w)
         self._pullback_watches = survivors
 
@@ -20076,8 +20410,9 @@ class MT5Runner:
         # armed scan-detected setups in the fired direction are
         # evaluated in this pass from their PERSISTED candidates
         # (oldest first, one per playbook per fire — the store
-        # owns identity).  Expired-but-not-yet-upkept setups are
-        # skipped here and expire on the next close's upkeep.
+        # owns identity).  Conviction-collapsed setups are
+        # skipped here and transitioned on the next close's
+        # upkeep; age never skips a setup.
         # WS3 (2026-11-04): with the handoff on and several
         # instances of one playbook armed, the fire binds the
         # CORRESPONDING instance (entry-zone bracket, then
@@ -20101,23 +20436,13 @@ class MT5Runner:
                 _by_playbook: dict = {}
                 for _s in self._setup_store.active(
                         direction=_lc_dir, armed_only=True):
-                    if _s.expiry_ts is not None:
-                        try:
-                            if pd.Timestamp(_s.expiry_ts) \
-                                    <= frame.index[t]:
-                                continue
-                        except Exception as exc:  # noqa: BLE001
-                            # Unreadable expiry: fail CLOSED for
-                            # this setup — an expired setup must
-                            # never bind a fire because its expiry
-                            # could not be parsed.  Upkeep expires
-                            # it on the next close.
-                            self._swallow_note(
-                                "setup_expiry_parse",
-                                "setup expiry parse in lifecycle "
-                                "routing (setup skipped this fire)",
-                                exc)
-                            continue
+                    # Owner 2026-12-12: a setup binds while its
+                    # validity conviction holds — never skipped
+                    # because a timestamp passed.  Collapsed
+                    # setups are skipped here and transitioned
+                    # on the next close's upkeep.
+                    if self._binding_expired(_s, frame.index[t]):
+                        continue
                     _by_playbook.setdefault(
                         _s.playbook, []).append(_s)
                 for _pb_name, _group in _by_playbook.items():
@@ -22325,16 +22650,27 @@ class MT5Runner:
                         "next tick"))
 
     def pending_orders_snapshot(self) -> list[dict]:
-        """Resting pendings for /status / /pending (no secrets)."""
+        """Resting pendings for /status / /pending (no secrets):
+        validity conviction, the evidence holding it, and the
+        weakest evidence arguing against it — what would kill
+        it is the live weakest read, never a bar countdown."""
         out = []
         for state in self._pending_orders.values():
+            verdict = state.last_verdict or {}
+            conviction = verdict.get("conviction")
+            if conviction is None and state.validity is not None:
+                conviction = round(state.validity.conviction, 3)
             out.append({"ticket": state.ticket, "kind": state.kind,
                         "direction": state.direction,
                         "level": state.level, "volume": state.volume,
                         "sl": state.sl, "playbook": state.playbook,
-                        "expiry_bar": state.expiry_bar,
                         "alert_id": state.alert_id,
-                        "ladder_remaining": len(state.ladder_levels)})
+                        "ladder_remaining": len(state.ladder_levels),
+                        "conviction": conviction,
+                        "validity_detail": verdict.get("detail"),
+                        "weakest_evidence": verdict.get("weakest"),
+                        "age_bars": verdict.get("age_bars"),
+                        "entry_clock": state.entry_clock})
         return out
 
     # ------------------------------------------------- confirm handshake
@@ -24124,15 +24460,12 @@ class MT5Runner:
         tracking point, so every caller — H1 path, native
         routes, layers, restart adoption — classifies the pending
         the same way without new arguments threaded through the
-        order path.  A non-H1 pending's entry window preserves the
-        H1 window's WALL duration (``pending_expiry_bars`` H1 bars)
-        counted in entry-clock bars (ceil): qm_m5 gets 48 M5 bars
-        (4h, same duration as before, finer granularity); qm_d1
-        gets 1 D1 bar (its route cannot be evaluated more finely
-        than daily closes — the old 4h H1 kill of a daily setup
-        was the units bug).  The entry-placed index is the forming
-        index on the entry clock (len of that clock's frame), the
-        same convention as ``_current_h1_bar``.
+        order path.  The entry-placed index is the forming index
+        on the entry clock (len of that clock's frame), the same
+        convention as ``_current_h1_bar``.  Owner 2026-12-12:
+        no expiry window is computed — ``expiry_bar`` fields are
+        declared-horizon evidence; validity conviction seeded
+        from the decision score governs the pending's life.
         """
         entry_clock = _trigger_tf_of(playbook) or "H1"
         premise = "native" if entry_clock != "H1" else "h1"
@@ -24170,6 +24503,8 @@ class MT5Runner:
                           else float(getattr(sig, "score", 0.0) or 0.0)),
             ladder_levels=list(ladder_levels or []),
             ladder_lots=list(ladder_lots or []))
+        state.validity = _validity.ValidityState.from_score(
+            state.placed_score or None)
         self._pending_orders[state.ticket] = state
         return state
 
@@ -24327,7 +24662,9 @@ class MT5Runner:
             f"{'+' if sig.direction > 0 else '-'}1 "
             f"{request.volume} lots @ {level:.2f} "
             f"(ticket {res.ticket}) SL {request.stop_loss:.2f} "
-            f"expires {state.entry_clock} bar {state.entry_expiry_bar}")
+            f"validity conviction "
+            f"{state.validity.conviction:.2f} prior, re-judged "
+            f"every {state.entry_clock} close — no bar expiry")
         # Pending chart + alert, marked PENDING: the entry line IS
         # the pending level (sig.entry_ref), the fill line comes
         # only when the market reaches it.
@@ -24524,6 +24861,17 @@ class MT5Runner:
                     f"{getattr(pos, 'ticket', '?')}",
                     ticket=int(getattr(pos, "ticket", 0) or 0)
                     or None)
+        # Validity outcome feedback: snapshot the evidence that
+        # kept this setup alive until fill; _record_close learns
+        # from the trade's result.
+        if getattr(state, "validity", None) is not None:
+            if getattr(self, "_validity_fills", None) is None:
+                self._validity_fills = {}
+            self._validity_fills[int(pos.ticket)] = {
+                "evidence": list(state.validity.last_evidence),
+                "conviction": state.validity.conviction,
+                "label": f"pending {state.ticket} "
+                         f"{state.playbook} filled"}
         # Slippage: adverse fill vs the pending level (long filled
         # above it, short below it), in ATR units.  Adopted pendings
         # (restart) have no signal — no ATR, no sample.

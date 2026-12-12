@@ -518,49 +518,69 @@ def test_h1_close_does_not_kill_an_m15_pending(tmp_path):
     assert state.ticket in runner._pending_orders
 
 
-def test_m15_pending_expires_on_its_own_clock(tmp_path):
-    """H1-3: _check_native_pendings is the entry-clock expiry +
-    invalidation guard — an M15 pending dies at its
-    entry_expiry_bar on an M15 close, not at 4 H1 bars."""
+def test_m15_pending_rejudged_on_its_own_clock_never_aged_out(
+        tmp_path):
+    """Owner 2026-12-12: no entry-clock expiry.  An M15 pending
+    past its old entry_expiry_bar is validity re-judged on M15
+    closes and lives while conviction holds."""
     runner = _runner(tmp_path)
     state = _track(runner, "auction_value_acceptance")
     m15 = runner._stack.frames["M15"]
     state.entry_expiry_bar = len(m15) - 1
     _with_cancel(runner)
     runner._check_native_pendings("M15", {})
-    assert state.ticket not in runner._pending_orders
+    assert state.ticket in runner._pending_orders
+    assert state.last_verdict is not None
 
 
-def test_m15_pending_decays_on_m15_closes_not_h1(tmp_path):
-    """H1-4: _check_pending_score_decay re-scored on H1 only and
-    skipped premise-'native' pendings — an M15 pending could never
-    decay on its own frame, and an H1 close could kill it.  Rebuild:
-    decay runs on the pending's entry clock; an H1 close leaves an
-    M15 pending untouched, an M15 close accrues decay."""
+def _grow_m15(runner):
+    m15 = runner._stack.frames["M15"]
+    nxt = m15.index[-1] + pd.Timedelta(minutes=15)
+    runner._stack.frames["M15"] = pd.concat([m15, pd.DataFrame(
+        {"open": [2001.0], "high": [2002.0], "low": [2000.0],
+         "close": [2001.5], "volume": [100], "real_volume": [0],
+         "spread": [30]}, index=[nxt])])
+
+
+def test_m15_pending_rejudged_on_m15_closes_not_h1(tmp_path):
+    """Validity re-judgment runs on the pending's entry clock:
+    an H1 close leaves an M15 pending untouched; an M15 close
+    re-reads it (setup gone = contrary evidence, conviction
+    falls)."""
     runner = _runner(tmp_path)
     runner._get_playbooks = lambda: [
         _GonePlaybook("auction_value_acceptance")]
     state = _track(runner, "auction_value_acceptance")
     runner._check_pending_score_decay({})
-    assert state.decay_bars == 0  # H1 close: not its clock
+    assert state.validity is None or \
+        state.validity.bars_judged == 0
+    _grow_m15(runner)
     runner._check_pending_score_decay({}, clock="M15")
-    assert state.decay_bars == 1  # M15 close: re-scored, setup gone
+    assert state.validity.bars_judged == 1
+    assert "rescore" in state.last_verdict["weakest"]
 
 
-def test_m15_pending_cancelled_after_wall_duration_decay(tmp_path):
-    """H1-4: the decay threshold preserves WALL duration — 2 H1
-    bars (2h) is 8 M15 bars, not 2 M15 bars (30 min would make
-    decay 4x more aggressive in wall time).  Eight M15 closes with
-    the setup gone cancel the pending."""
+def test_m15_pending_conviction_erodes_not_wall_time(tmp_path):
+    """Owner 2026-12-12: no wall-duration decay threshold.
+    Sustained contrary evidence (setup gone + regime flipped)
+    erodes conviction on M15 closes — it dies only if the
+    evidence agrees enough to collapse it, never at a bar
+    count."""
     runner = _runner(tmp_path)
     runner._get_playbooks = lambda: [
         _GonePlaybook("auction_value_acceptance")]
+    runner._live_setup = {"regime": "trend", "direction": -1}
     state = _track(runner, "auction_value_acceptance")
     _with_cancel(runner)
-    for _ in range(8):
+    convictions = []
+    for _ in range(30):
+        if state.ticket not in runner._pending_orders:
+            break
+        _grow_m15(runner)
         runner._check_pending_score_decay({}, clock="M15")
-    assert state.ticket not in runner._pending_orders
-    assert "M15 closes" in (tmp_path / "mt5_journal.jsonl").read_text()
+        convictions.append(state.validity.conviction)
+    assert convictions[-1] < convictions[0]
+    assert state.validity.bars_judged >= 10
 
 
 def test_native_route_pending_never_decays_by_re_emission(tmp_path):

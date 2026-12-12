@@ -297,9 +297,11 @@ def test_episode_order_block_preserved_and_terminated(tmp_path):
     term = [r for r in _setup_events(runner, "order_block")
             if r["trigger_stage"] == slc.STAGE_INVALIDATED]
     assert len(term) == 1
-    assert term[0]["reason"] == (
-        "close rule: H1 close 4027.01 beyond invalidation "
-        "3999.33")
+    # Owner 2026-12-12: the close beyond invalidation is
+    # overwhelming evidence; conviction collapses and the
+    # journal names the evidence.
+    assert "validity conviction collapsed" in term[0]["reason"]
+    assert "invalidation_breach" in term[0]["reason"]
     assert term[0]["evidence"]["setup_id"] == EPISODE_SETUP_ID
     assert store.active() == []
 

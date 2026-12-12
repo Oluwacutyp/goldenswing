@@ -552,9 +552,9 @@ def test_pending_trigger_is_a_waiting_state_not_a_strand(
     scan-registered LONG setup reads order_result
     "pending_trigger"; opposite-direction fires journal binder
     records declining it (direction_mismatch) and it stays
-    armed; when its validity lapses, upkeep terminates it with
-    a journaled expired transition.  Nothing is stranded: every
-    state change is a record."""
+    armed; upkeep validity-re-judges it (owner 2026-12-12: no
+    lapse by clock — a neutral context keeps it armed, waiting
+    is a state with a conviction record, never a strand)."""
     runner, h1 = _scan_runner(tmp_path)
     _sweep(runner, h1, direction=1)
     scans = [r for r in _evals(runner, "fvg_midline")
@@ -583,13 +583,13 @@ def test_pending_trigger_is_a_waiting_state_not_a_strand(
         assert inst[0]["disposition"] == "other_direction"
     # Still armed — waiting is the state, not a disappearance.
     assert store.get(setup.setup_id).stage == "setup_armed"
-    # Validity lapse: a later frame's close runs upkeep, which
-    # terminates the instance with a journaled transition.
+    # Upkeep re-judges validity on a later frame: neutral
+    # context, conviction holds, still armed — with the
+    # judgment on the record.  Nothing stranded, nothing
+    # expired by a clock.
     longer = _flat_h1(60, 2000.0)
     runner._upkeep_setups(longer)
-    assert store.get(setup.setup_id).stage == "expired"
-    events = [r for r in runner.journal.records()
-              if r.get("kind") == "setup_event"
-              and (r.get("evidence") or {}).get(
-                  "lifecycle_stage") == "expired"]
-    assert events
+    setup_after = store.get(setup.setup_id)
+    assert setup_after.stage == "setup_armed"
+    assert setup_after.conviction_bars_judged >= 1
+

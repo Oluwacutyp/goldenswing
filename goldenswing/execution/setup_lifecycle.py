@@ -138,8 +138,16 @@ class TrackedSetup:
     #: (derived in __post_init__ when not given explicitly).
     trigger_kind: str = ""
     trigger_tf: str = "H1"
+    # Declared horizon evidence (owner 2026-12-12): validity_bars
+    # / expiry_ts no longer expire the setup.  Conviction under
+    # continuous re-judgment (execution/validity.py) decides;
+    # the state below persists it across restarts.
     validity_bars: int = 6
     expiry_ts: str | None = None
+    conviction_prior: float = 0.6
+    conviction_log_odds: float | None = None
+    conviction_bars_judged: int = 0
+    conviction_detail: str = ""
     stage: str = STAGE_DETECTED
     alert_id: str | None = None
     ticket: int | None = None

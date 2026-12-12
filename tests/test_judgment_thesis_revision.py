@@ -307,15 +307,13 @@ def test_happy_path_event_sequence_unchanged():
     assert _kinds(keeper.update(up, ts=1200.0)) == \
         ["thesis_maintained"]
     events = keeper.update(up, ts=1000.0 + 25 * 3600.0)
-    # expiry, then the still-directional read re-forms a fresh
-    # thesis in the same cycle (the legacy fall-through) — the
-    # expired thesis itself shows no revision machinery at all
-    assert _kinds(events) == ["thesis_expired", "thesis_created"]
-    thesis = keeper.history[-1]
-    assert thesis["status"] == "expired"
-    assert thesis["version"] == 1
-    assert thesis["revisions"] == []
-    assert thesis["children"] == []
+    # Owner 2026-12-12: no TTL expiry — 25h on, the context
+    # still argues for the thesis, so it is maintained, never
+    # expired-and-reformed by the clock.
+    assert _kinds(events) == ["thesis_maintained"]
+    assert keeper.active is not None
+    assert keeper.active["version"] == 1
+    assert keeper.active["revisions"] == []
 
 
 # ─── The episode fixture (journal records, 2026-11-03) ───────

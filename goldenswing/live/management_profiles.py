@@ -380,7 +380,13 @@ def structural_verdicts(profile: ManagementProfile, *,
         "below_r": profile.progress_floor_r}
     stall = int(elapsed_mgmt_bars) >= int(stall_def["by_bar"]) \
         and float(best_r) < float(stall_def["below_r"])
-    validity = int(profile.validity_window_bars or 0) > 0 \
+    # Owner 2026-12-12: reaching the validity window is
+    # evidence, never an exit by itself.  The close review
+    # fires only when the horizon evidence agrees with
+    # progress/structure evidence (stall or structure break,
+    # computed below) — a position still working past its
+    # declared horizon is re-judged, not timed out.
+    horizon_reached = int(profile.validity_window_bars or 0) > 0 \
         and int(elapsed_mgmt_bars) \
         >= int(profile.validity_window_bars)
     event = (tf_state or {}).get("last_structure_event") or {}
@@ -390,6 +396,8 @@ def structural_verdicts(profile: ManagementProfile, *,
         and ev_dir is not None \
         and int(ev_dir) == -int(direction)
     preserve = (not structure_break) and bool(targets_open)
+    validity = bool(horizon_reached
+                    and (stall or structure_break))
     facts: list[str] = []
     if stall:
         facts.append(
@@ -397,11 +405,14 @@ def structural_verdicts(profile: ManagementProfile, *,
             f">= by_bar {int(stall_def['by_bar'])} with best_r "
             f"{float(best_r):.2f} < {float(stall_def['below_r'])}R "
             "— reduce evidence (plan reduce rule)")
-    if validity:
+    if horizon_reached:
         facts.append(
-            f"validity expired: {int(elapsed_mgmt_bars)} "
+            f"declared horizon reached: {int(elapsed_mgmt_bars)} "
             f"management bars >= validity window "
-            f"{int(profile.validity_window_bars)} — close review")
+            f"{int(profile.validity_window_bars)} — evidence "
+            + ("with stall/structure evidence: close review"
+               if validity else
+               "alone: position re-judged, not timed out"))
     if structure_break:
         facts.append(
             f"structure break: {kind} against the position on "

@@ -98,7 +98,9 @@ _NON_LIVE_SOURCES = ("warmup_scan", "replay", "backfill")
 def freshness_lines(record: dict) -> list[str]:
     """Runtime Truth item 3: the per-candidate freshness facts —
     source bar, pattern touch, creation, evaluated bar, age vs
-    the validity window (the expiry), and the eligibility reason
+    the declared horizon (evidence only — owner 2026-12-12:
+    age never expires a setup; validity conviction decides),
+    and the eligibility reason
     — rendered from the record's own provenance, never invented.
     An EXPIRED verdict leads the section: a historical record
     must not read as the current market assessment.
@@ -138,11 +140,12 @@ def freshness_lines(record: dict) -> list[str]:
     age = prov.get("touch_age_bars")
     window = prov.get("validity_window_bars")
     if age is not None and window is not None:
-        state = ("EXPIRED — touch is past the validity window"
+        state = ("past the declared horizon — age is evidence, "
+                 "validity conviction decides"
                  if int(age) > int(window) else
-                 "inside the validity window")
+                 "inside the declared horizon")
         lines.append(f"  age: touch {age} bar(s) before the "
-                     f"evaluated bar · validity window {window} "
+                     f"evaluated bar · declared horizon {window} "
                      f"bar(s) → {state}")
     if "execution_eligible" in prov:
         if prov.get("execution_eligible"):

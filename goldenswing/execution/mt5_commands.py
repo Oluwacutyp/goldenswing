@@ -415,7 +415,7 @@ def _pending_lines(ctx: CommandContext) -> list[str]:
         return ["➖ nothing resting — no pending orders.  A "
                 "limit/stop order appears here when a playbook "
                 "arms an entry away from price, carrying its "
-                "expiry H1 bar."]
+                "validity conviction."]
     lines = []
     for p in pendings:
         side = ("LONG 🟢" if (p.get("direction") or 0) > 0
@@ -428,7 +428,14 @@ def _pending_lines(ctx: CommandContext) -> list[str]:
                      f"@ {fmt_code(f'{level:,.1f}')} "
                      f"({float(p.get('volume') or 0)} lots) "
                      f"SL {fmt_code(f'{sl:,.1f}')} "
-                     f"expires H1 bar {fmt_code(p.get('expiry_bar', '?'))}")
+                     f"validity conviction "
+                     f"{fmt_code(p.get('conviction', '?'))}"
+                     + (f" · weakest: {p['weakest_evidence']}"
+                        if p.get('weakest_evidence') else "")
+                     + (f" · resting {p['age_bars']} "
+                        f"{p.get('entry_clock', 'H1')} bars "
+                        "(evidence only)"
+                        if p.get('age_bars') is not None else ""))
     return lines
 
 
@@ -439,7 +446,7 @@ def _config_text(ctx: CommandContext) -> str:
     if ctrl is None:
         return ("live config unavailable (no live runner attached).\n"
                 "Safe keys: max_layers, manipulation_filter, "
-                "pending_expiry_bars, monthly_target, "
+                "monthly_target, "
                 "playbook.<name>.")
     cfg = ctrl.get_live_config()
     _k = cfg.get('risk_pct')
@@ -452,8 +459,8 @@ def _config_text(ctx: CommandContext) -> str:
              f"`max_layers` = {fmt_code(cfg.get('max_layers'))}",
              f"`manipulation_filter` = "
              f"{fmt_code('on' if cfg.get('manipulation_filter') else 'off')}",
-             f"`pending_expiry_bars` = "
-             f"{fmt_code(cfg.get('pending_expiry_bars'))}",
+             "`pending_validity` = "
+             f"{fmt_code('conviction re-judged every bar — no bar expiry')}",
              f"`monthly_target` = {fmt_code(_mt_s)} "
              f"(display-only: desk / recap progress line)",
              f"`paused` = {fmt_code('yes' if cfg.get('paused') else 'no')}",
@@ -961,7 +968,8 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             f"`max_layers=`{fmt_code(cfg.get('max_layers'))} "
             f"`manipulation_filter=`"
             f"{fmt_code('on' if cfg.get('manipulation_filter') else 'off')} "
-            f"`pending_expiry=`{fmt_code(cfg.get('pending_expiry_bars'))} bars")
+            "`pending_validity=`"
+            f"{fmt_code('conviction re-judged every bar')}")
         lines.append("")
     # Why no trades: blocked-leg stats + per-playbook signal counts.
     # Clarity pass (owner 2026-12-11): verdict first in plain
@@ -1308,7 +1316,7 @@ def _mt5_set(ctx: CommandContext, args: list[str]) -> CommandResult:
         return CommandResult(
             text="usage: /set <key> <value>\n"
                  "safe keys: max_layers (0–3), "
-                 "manipulation_filter (on/off), pending_expiry_bars (1–24), "
+                 "manipulation_filter (on/off), "
                  "monthly_target (amount or off — display-only), "
                  "playbook.<name> (on/off).  Sizing is dynamic-only "
                  "(risk rule) — there is no lots key.  Pause is not "

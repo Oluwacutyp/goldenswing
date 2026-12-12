@@ -183,6 +183,11 @@ def test_except_return_census():
     # 149 at census: 136 return/continue + 13 raise, 0 break.
     # 152 after round-5 baseline + MACD dashboard + pool-gate
     # wiring landed (benign handlers, all reasoned).
+    # 151 after the validity lane: the bar-expiry handler left
+    # with the expiry loop it guarded (net -1 ending handler;
+    # new validity handlers surface via _swallow_note).
+    # 152 on merged main 2026-12-12: registration/wiring/FX
+    # ships added one net ending handler after the lane base.
     assert len(ending) == 152
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
@@ -196,7 +201,8 @@ def test_except_return_census():
     # Exactly the 53 benign sites remain single-statement; the 29
     # fixed swallows all gained a surfacing statement.  Every
     # benign site carries its named reason.
-    assert len(single) == 53
+    # 54 on merged main 2026-12-12 (registration/wiring/FX ships).
+    assert len(single) == 54
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -205,8 +211,9 @@ def test_except_return_census():
 
     multi = [n for n in ending if len(n.body) > 1 and isinstance(
         n.body[-1], (ast.Return, ast.Continue))]
-    # 85 at census/main + heal_pool's surfacing continue.
-    assert len(multi) == 86
+    # 85 at census/main + heal_pool's surfacing continue
+    # - 1 validity lane (expiry-loop handler removed).
+    assert len(multi) == 85
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     tokens = ("log_note", "_log.", "_swallow_note", "append(",

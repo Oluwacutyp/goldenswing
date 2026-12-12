@@ -16,15 +16,16 @@ States:
 - ``ENTRY_LEVEL_ALREADY_CROSSED`` — the level was crossed at
   refusal time.  The recorded fact of the refusal, with the P0
   evidence.  Non-terminal.
-- ``awaiting_confirmation`` — the re-evaluation found the setup
-  still valid (invalidation not breached, candidate inside its
-  validity window, re-evaluation bound not reached).  The
+- ``awaiting_confirmation`` — validity conviction holds under
+  continuous re-judgment against current context.  The
   opportunity waits for the strategy's own next evaluation on
   its OWN trigger clock (from the registry spec — M15 for
   levels_h4_sup_buy — never a generic H1).  Non-terminal.
-- ``expired`` (terminal) — the setup is invalid (invalidation
-  breached by the live price), the candidate aged past its
-  validity window, or the re-evaluation bound was reached.
+- ``expired`` (terminal) — validity conviction collapsed:
+  the evidence (invalidation breach as overwhelming evidence,
+  bias/structure/regime turning, level consumed, repeated
+  refusals at the level as consumption evidence) argued the
+  setup dead.  Never because bars passed or a count was hit.
 
 This tracker is the order path's own record.  It is NOT the
 setup lifecycle store, and that is deliberate: desk-native
@@ -38,31 +39,29 @@ resting-limit) because every pending placement funnels through
 from scans; this tracker tracks refused ORDER opportunities.
 The journal is the audit trail; the tracker is the live state.
 
-Bounds (retries stay bounded):
-- Validity window: 6 entry-clock bars — the setup lifecycle's
-  own default (``validity_bars = 6``), reused, not invented.
-  The window anchors at the FIRST refusal; re-entries never
-  extend it.
-- Re-evaluation cap: 3 re-entries per opportunity — a setup
-  refused 3 times at the same level is oscillating on it.  A
-  4th refusal expires it.
+Validity (owner correction 2026-12-12): no 6-bar window, no
+3-refusal cap.  Age and refusal count are evidence inputs —
+repeated refusals at the same level argue the level is being
+consumed, with growing weight — and the opportunity dies only
+when conviction collapses under re-judgment
+(execution/validity.py).  It can wait days if the context
+still argues for it.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 #: The level was crossed at refusal time (the recorded fact).
 OPP_ENTRY_CROSSED = "entry_level_already_crossed"
 #: Setup still valid; waits for the strategy's own next
 #: evaluation on its own trigger clock.
 OPP_AWAITING_CONFIRMATION = "awaiting_confirmation"
-#: Terminal: invalid, aged out, or the re-evaluation bound hit.
+#: Terminal: validity conviction collapsed.
 OPP_EXPIRED = "expired"
 
-#: Re-evaluations allowed per opportunity (a 4th refusal
-#: expires it).  The validity window is the primary bound;
-#: this stops a level-oscillation from cycling the full window.
+#: DEPRECATED (owner 2026-12-12): the old re-evaluation cap.
+#: Refusals are consumption evidence now, never a count kill.
 MAX_RE_EVALUATIONS = 3
 
 
@@ -93,6 +92,8 @@ class Opportunity:
     message: str = ""
     re_evaluations: int = 0
     history: list = field(default_factory=list)
+    validity: object = None      # validity.ValidityState
+    last_verdict: dict | None = None
 
     def _record(self, state: str, now: datetime, detail: str = "") -> None:
         self.state = state
@@ -102,17 +103,23 @@ class Opportunity:
 
 def classify(*, direction: int, invalidation: float,
              live_bid: float | None, live_ask: float | None,
-             age_s: float | None, validity_window_s: float | None,
-             re_evaluations: int) -> tuple[str, bool, str]:
-    """Re-evaluate a refused opportunity under the strategy's
-    own structural facts.  Returns (state, valid_at_execution,
-    reason).  Pure: no state, no I/O — the strategy's entry
-    contract (its invalidation, its entry clock, its declared
-    intent) is the authority; nothing here invents a new entry
-    or changes an order type."""
-    # The setup is dead when the live price breached the
-    # invalidation: a long sells at the bid, a short buys at the
-    # ask — the side that would exit the trade is the judge.
+             age_s: float | None = None,
+             validity_window_s: float | None = None,
+             re_evaluations: int = 0,
+             conviction: float | None = None
+             ) -> tuple[str, bool, str]:
+    """Re-evaluate a refused opportunity.  Returns (state,
+    valid_at_execution, reason).
+
+    Owner correction 2026-12-12: age and refusal count never
+    expire anything — they are evidence on the record.  The
+    opportunity dies when validity conviction collapses
+    (``conviction`` from execution/validity.py re-judgment)
+    or when the live price has breached the invalidation —
+    overwhelming evidence that collapses conviction through
+    the same arithmetic.  ``age_s`` / ``validity_window_s``
+    are accepted for record compatibility and never kill.
+    """
     breached = False
     if direction > 0 and live_bid is not None:
         breached = float(live_bid) <= float(invalidation)
@@ -121,17 +128,14 @@ def classify(*, direction: int, invalidation: float,
     if breached:
         return (OPP_EXPIRED, False,
                 ("invalidation breached at execution: live price "
-                 f"through {float(invalidation):.2f}"))
-    if age_s is not None and validity_window_s is not None \
-            and float(age_s) > float(validity_window_s):
+                 f"through {float(invalidation):.2f} — "
+                 "overwhelming evidence, conviction collapsed"))
+    if conviction is not None and float(conviction) < 0.35:
         return (OPP_EXPIRED, True,
-                ("aged past validity window: candidate age "
-                 f"{float(age_s):.0f}s over "
-                 f"{float(validity_window_s):.0f}s"))
-    if int(re_evaluations) >= MAX_RE_EVALUATIONS:
-        return (OPP_EXPIRED, True,
-                ("re-evaluation bound reached: refused "
-                 f"{int(re_evaluations) + 1} times at the same level"))
+                (f"validity conviction collapsed to "
+                 f"{float(conviction):.2f} under re-judgment "
+                 f"(age {age_s}s, {int(re_evaluations)} "
+                 "re-evaluations — evidence, not the reason)"))
     return (OPP_AWAITING_CONFIRMATION, True,
             ("setup still valid; awaits the strategy's own next "
              "evaluation on its own trigger clock"))
@@ -166,11 +170,13 @@ class OpportunityTracker:
                        validity_window_s: float | None,
                        now: datetime) -> Opportunity:
         """A wrong-sided refusal: enter ENTRY_LEVEL_ALREADY_CROSSED
-        and re-evaluate at once.  A re-entry on a live
-        opportunity keeps the ORIGINAL expiry (the window
-        anchors at the first refusal); an expired opportunity
-        re-opens as a new cycle (a fresh candidate, freshly
-        emitted by the playbook)."""
+        and re-evaluate at once.  No expiry is anchored — the
+        opportunity lives while validity conviction holds.
+        Each re-refusal at the same level is consumption
+        evidence fed into the conviction state (the level is
+        being spent), never a count cap.  An expired
+        opportunity re-opens as a new cycle (a fresh candidate,
+        freshly emitted by the playbook)."""
         existing = self._live.get(key)
         if existing is not None and existing.state != OPP_EXPIRED:
             opp = existing
@@ -191,14 +197,32 @@ class OpportunityTracker:
                 setup_key=setup_key, refused_at=now,
                 bid=bid, ask=ask, order_type=order_type,
                 age_s=age_s, reason_code="order.wrong_sided_price")
-            if validity_window_s is not None:
-                opp.expires_at = now + timedelta(
-                    seconds=float(validity_window_s))
+            # expires_at stays None: nothing expires by clock.
+            # validity_window_s is recorded evidence only.
+            opp.expires_at = None
             if existing is not None:
                 opp.history.append(
                     {"state": OPP_EXPIRED, "ts": now.isoformat(),
                      "detail": "re-opened after expiry: new cycle"})
             self._live[key] = opp
+        if opp.validity is None:
+            from .validity import ValidityState
+            opp.validity = ValidityState(prior=0.6)
+        if opp.re_evaluations > 0:
+            # Repeated refusal at the level: consumption
+            # evidence, growing with each oscillation.
+            from .validity import Evidence, EvidenceWeights, rejudge
+            verdict = rejudge(
+                opp.validity,
+                [Evidence(
+                    "zone_consumption",
+                    -min(0.9, 0.3 * opp.re_evaluations),
+                    f"refused {opp.re_evaluations + 1}x at the "
+                    "same level — level being consumed")],
+                EvidenceWeights())
+            opp.last_verdict = {
+                "conviction": round(verdict.conviction, 3),
+                "detail": verdict.detail}
         opp._record(OPP_ENTRY_CROSSED, now,
                     "pending refused order.wrong_sided_price: "
                     f"{order_type} at {float(entry_ref):.2f} "
@@ -207,7 +231,9 @@ class OpportunityTracker:
             direction=int(direction), invalidation=float(invalidation),
             live_bid=bid, live_ask=ask, age_s=age_s,
             validity_window_s=validity_window_s,
-            re_evaluations=opp.re_evaluations)
+            re_evaluations=opp.re_evaluations,
+            conviction=(opp.validity.conviction
+                        if opp.validity is not None else None))
         opp.valid_at_execution = valid
         opp.validity_reason = reason
         opp._record(state, now, reason)
@@ -221,19 +247,33 @@ class OpportunityTracker:
             return opp
         return None
 
-    def sweep(self, now: datetime) -> list[Opportunity]:
-        """Expire awaiting-confirmation opportunities whose
-        validity window lapsed.  Returns the newly expired."""
+    def sweep(self, now: datetime, rejudge=None
+              ) -> list[Opportunity]:
+        """Re-judge awaiting-confirmation opportunities.
+
+        Owner correction 2026-12-12: the sweep never expires by
+        clock.  ``rejudge`` (runner-supplied) reads current
+        context and returns a conviction (or None to abstain);
+        collapse expires, journaled with the evidence.  Without
+        a rejudge callback nothing expires — time alone is not
+        a verdict.  Returns the newly expired.
+        """
         expired: list[Opportunity] = []
+        if rejudge is None:
+            return expired
         for opp in list(self._live.values()):
             if opp.state != OPP_AWAITING_CONFIRMATION:
                 continue
-            if opp.expires_at is not None and now > opp.expires_at:
-                opp._record(
-                    OPP_EXPIRED, now,
-                    "validity window lapsed with no fresh candidate")
-                opp.validity_reason = (
-                    "validity window lapsed with no fresh candidate")
+            verdict = rejudge(opp)
+            if verdict is None:
+                continue
+            conviction, detail = verdict
+            opp.last_verdict = {
+                "conviction": round(float(conviction), 3),
+                "detail": detail}
+            if float(conviction) < 0.35:
+                opp._record(OPP_EXPIRED, now, detail)
+                opp.validity_reason = detail
                 expired.append(opp)
         return expired
 

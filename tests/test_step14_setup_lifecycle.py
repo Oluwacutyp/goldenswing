@@ -281,8 +281,11 @@ def test_opposite_direction_fire_does_not_route(tmp_path):
                 if (r.get("evidence") or {}).get("lifecycle_routed")]
 
 
-def test_expired_setup_is_not_routed_and_upkeep_expires_it(
-        tmp_path):
+def test_zero_horizon_setup_is_rejudged_not_expired(tmp_path):
+    # Owner 2026-12-12: validity_bars=0 declares a horizon, it
+    # does not expire the setup.  Upkeep re-judges conviction;
+    # in a neutral context the setup stays armed past its
+    # declared horizon.
     runner, h1 = _fire_runner(tmp_path)
     spec = SimpleNamespace(
         name="fvg_midline", route="h1_roster", validity_bars=0,
@@ -291,18 +294,12 @@ def test_expired_setup_is_not_routed_and_upkeep_expires_it(
     runner._sweep_eval_one(
         spec, h1, clock="h1_close", intended_tf="H1",
         actual_tf="H1", source="live_close")
-    routing: dict = {}
-    stats = {"signals": 0, "gated": 0}
-    runner._run_signal_path(h1, len(h1) - 1, [], 1.0, _verdict(1),
-                            stats, lifecycle_routing=routing)
-    assert routing == {}
     runner._upkeep_setups(h1)
     s = runner._setup_store.get(
         runner._setup_store._setups and
         list(runner._setup_store._setups)[0])
-    assert s.stage == slc.STAGE_EXPIRED
-    assert [r["trigger_stage"] for r in _setup_events(runner)][-1] \
-        == slc.STAGE_EXPIRED
+    assert s.stage != slc.STAGE_EXPIRED
+    assert s.conviction_bars_judged >= 1
 
 
 def test_upkeep_invalidates_on_close_beyond_stop(tmp_path):

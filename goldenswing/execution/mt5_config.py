@@ -190,7 +190,7 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
     if key not in SAFE_SCALAR_KEYS:
         return None, (f"{key!r} is not a safe /set key.  Safe keys: "
                       f"max_layers, manipulation_filter, "
-                      f"pending_expiry_bars, monthly_target, "
+                      f"monthly_target, "
                       f"playbook.<name>.")
     if key == "max_layers":
         try:
@@ -207,14 +207,14 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
             return None, "manipulation_filter takes on/off."
         return {"field": "manipulation_filter", "value": enabled}, None
     if key == "pending_expiry_bars":
-        try:
-            val = int(raw_value)
-        except ValueError:
-            return None, "pending_expiry_bars takes a whole number (1–24)."
-        if not PENDING_EXPIRY_MIN <= val <= PENDING_EXPIRY_MAX:
-            return None, (f"pending_expiry_bars out of range "
-                          f"({PENDING_EXPIRY_MIN}–{PENDING_EXPIRY_MAX}).")
-        return {"field": "pending_expiry_bars", "value": val}, None
+        # Owner correction 2026-12-12: pendings never expire by
+        # bar count.  The key is deprecated — explain, never
+        # silently accept a setting that does nothing.
+        return None, ("pending_expiry_bars is retired: a pending "
+                      "lives while its setup's validity conviction "
+                      "holds under re-judgment every bar, and dies "
+                      "when conviction collapses — never after N "
+                      "bars.  Nothing to set.")
     if key == "monthly_target":
         if raw_value.strip().lower() in ("off", "none", "clear"):
             return {"field": "monthly_target", "value": None}, None

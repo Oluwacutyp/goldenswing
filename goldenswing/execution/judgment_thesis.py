@@ -17,7 +17,9 @@ desk's own candidate flow — and maintains ONE live thesis:
 - the thesis is MAINTAINED across cycles: refreshed while it
   keeps winning, invalidated the cycle its named conditions are
   observed, superseded when a rival scenario wins decisively,
-  expired on its horizon or after repeated range challenges.
+  expired when validity conviction collapses under continuous
+  re-judgment (owner 2026-12-12: never on a horizon clock or a
+  range-challenge count — age and challenges are evidence).
   Every transition is a journal event; history is preserved,
   never silently overwritten.
 
@@ -99,7 +101,8 @@ DIRECTIONAL = ("bullish", "bearish", "reversal", "continuation")
 PRIORS = {"bullish": 0.22, "bearish": 0.22, "range": 0.24,
           "reversal": 0.14, "continuation": 0.18}
 
-#: Scenario TTL / challenge defaults.
+#: DEPRECATED horizon/challenge defaults (owner 2026-12-12):
+#: kept so old configs load; neither expires a thesis.
 DEFAULT_TTL_HOURS = 24.0
 DEFAULT_MIN_MARGIN = 0.08
 DEFAULT_SWITCH_MARGIN = 0.05
@@ -988,6 +991,63 @@ class ThesisKeeper:
         if event is not None:
             events.append(event)
 
+    def _rejudge_conviction(self, assessment: dict, winner,
+                            margin: float) -> str | None:
+        """Validity conviction re-judgment for the live thesis
+        (owner 2026-12-12).  Each cycle's assessment is evidence:
+        the thesis scenario's own probability vs its prior, who
+        won and by how much, range reads accumulating.  Age is
+        evidence with value zero.  Returns the collapse detail
+        when conviction dies, else None.  The state rides the
+        thesis record so a restart resumes the same conviction.
+        """
+        from .validity import Evidence, EvidenceWeights, ValidityState, rejudge
+        thesis = self.active
+        if thesis is None:
+            return None
+        state = ValidityState(
+            prior=float(thesis.get("conviction_prior") or 0.6),
+            log_odds=thesis.get("conviction_log_odds"),
+            bars_judged=int(thesis.get("conviction_cycles") or 0))
+        probs = _scenario_probs(assessment)
+        scenario = thesis["scenario"]
+        p_now = float(probs.get(scenario) or 0.0)
+        prior_p = float(PRIORS.get(scenario) or 0.2)
+        evidence = [
+            Evidence(
+                "scenario_probability",
+                max(-1.0, min(1.0, (p_now - prior_p) * 4.0)),
+                f"{scenario} p={p_now:.3f} vs prior "
+                f"{prior_p:.2f}"),
+            Evidence(
+                "winner_agreement",
+                0.7 if winner == scenario else
+                -0.45 if winner == "range" else -0.8,
+                f"winner {winner} margin {margin:.3f}"),
+            Evidence(
+                "range_challenges",
+                -min(0.6, 0.15 * self._range_challenges),
+                f"{self._range_challenges} range reads "
+                "accumulated (evidence, not a count kill)"),
+            Evidence("age", 0.0,
+                     f"thesis age {thesis.get('age_h')}h "
+                     "(evidence only)"),
+        ]
+        weights = EvidenceWeights.from_dict(
+            thesis.get("conviction_weights"))
+        verdict = rejudge(state, evidence, weights)
+        thesis["conviction_prior"] = state.prior
+        thesis["conviction_log_odds"] = float(state.log_odds)
+        thesis["conviction_cycles"] = state.bars_judged
+        thesis["conviction"] = round(verdict.conviction, 4)
+        thesis["conviction_detail"] = verdict.detail
+        if verdict.alive:
+            return None
+        return (f"validity conviction collapsed: "
+                f"{verdict.kill_detail()} (thesis age "
+                f"{thesis.get('age_h')}h — evidence, not the "
+                "reason)")
+
     def _revise_standing(self, assessment: dict, ts: float,
                          events: list[dict]) -> None:
         """Revision bookkeeping for a SURVIVING thesis: track
@@ -1174,36 +1234,40 @@ class ThesisKeeper:
         margin = float(assessment.get("margin") or 0.0)
 
         if self.active is not None:
-            age_h = (ts - float(self.active["created_ts"])) / 3600.0
-            if age_h > cfg.ttl_hours:
+            # Owner 2026-12-12: no horizon TTL.  Age is recorded
+            # evidence; the thesis dies on invalidation facts or
+            # validity conviction collapse (below), never hours.
+            self.active["age_h"] = round(
+                (ts - float(self.active["created_ts"])) / 3600.0, 2)
+            fired = _triggers_fired(self.active, assessment)
+            price_fact = self._price_fact(price)
+            if price_fact:
+                fired = fired + [price_fact]
+            if fired:
                 ev = self._close(
-                    "expired", ts,
-                    f"horizon reached ({age_h:.1f}h > "
-                    f"{cfg.ttl_hours:.0f}h)",
-                    evidence=self._close_evidence(assessment))
+                    "invalidated", ts,
+                    "invalidation observed: "
+                    + "; ".join(fired),
+                    evidence=self._close_evidence(
+                        assessment, fired=fired, price=price))
                 events.append(ev)
                 self._orphan_event(events, ev, ts)
-            else:
-                fired = _triggers_fired(self.active, assessment)
-                price_fact = self._price_fact(price)
-                if price_fact:
-                    fired = fired + [price_fact]
-                if fired:
-                    ev = self._close(
-                        "invalidated", ts,
-                        "invalidation observed: "
-                        + "; ".join(fired),
-                        evidence=self._close_evidence(
-                            assessment, fired=fired, price=price))
-                    events.append(ev)
-                    self._orphan_event(events, ev, ts)
         if self.active is not None:
             # Revision: a surviving thesis is re-priced against
             # the fresh assessment EVERY cycle — erosion short
             # of a structural break is a weakening, journaled,
             # never silence (the Nov 3 failure mode).
             self._revise_standing(assessment, ts, events)
-            if winner == self.active["scenario"]:
+            collapsed = self._rejudge_conviction(
+                assessment, winner, margin)
+            if collapsed is not None:
+                ev = self._close(
+                    "expired", ts, collapsed,
+                    evidence=self._close_evidence(assessment))
+                events.append(ev)
+                self._orphan_event(events, ev, ts)
+                # fall through: a fresh thesis may form below
+            elif winner == self.active["scenario"]:
                 self._range_challenges = 0
                 self.active["updated_ts"] = ts
                 self.active["winner_p"] = assessment.get("winner_p")
@@ -1220,23 +1284,16 @@ class ThesisKeeper:
                         "assessment": assessment})
                 self._adopt(events, candidate, playbook, ts)
                 return events
-            if winner == "range":
+            elif winner == "range":
+                # Range reads are evidence against the thesis,
+                # counted on the record and fed into conviction
+                # above — never a challenge-count kill.
                 self._range_challenges += 1
-                if self._range_challenges >= \
-                        cfg.range_challenge_limit:
-                    ev = self._close(
-                        "expired", ts,
-                        "faded: repeated range reads — the "
-                        "directional thesis no longer describes "
-                        "the market",
-                        evidence=self._close_evidence(assessment))
-                    events.append(ev)
-                    self._orphan_event(events, ev, ts)
-                    # fall through: a fresh thesis may form below
-                else:
-                    self.active["updated_ts"] = ts
-                    self._adopt(events, candidate, playbook, ts)
-                    return events
+                self.active["updated_ts"] = ts
+                self.active["range_challenges"] = \
+                    self._range_challenges
+                self._adopt(events, candidate, playbook, ts)
+                return events
             elif winner in DIRECTIONAL and margin >= cfg.min_margin:
                 active_p = float(self.active.get("winner_p") or 0.0)
                 if float(assessment.get("winner_p") or 0.0) \

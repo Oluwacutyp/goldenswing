@@ -209,17 +209,20 @@ def test_h1_pending_cancelled_on_direction_flip_native_survives(tmp_path):
 
 
 # ------------------------------------------------------- native-clock expiry
-def test_native_expiry_fires_on_m5_close_not_h1_units(tmp_path):
+def test_native_pending_rejudged_on_m5_clock_never_aged_out(
+        tmp_path):
+    # Owner 2026-12-12: no entry-clock expiry.  Advancing the
+    # M5 frame far past the old 48-bar expiry re-judges the
+    # pending on its own clock; a neutral context keeps it.
     runner = _runner(tmp_path, m5=_m5_frame(100))
     state = _track(runner, "qm_m5")
-    assert state.entry_expiry_bar == 148
-    # Advance the M5 frame past entry expiry (H1 frame untouched).
     runner._stack = TimeframeStack.from_frames(
-        {"H1": _h1_frame(), "M5": _m5_frame(150)})
+        {"H1": _h1_frame(), "M5": _m5_frame(400)})
     runner._check_native_pendings("M5", {})
-    assert state.ticket not in runner._pending_orders
-    assert state.ticket in runner.executor.cancelled
-    assert "48 M5 bars" in _note_text(runner)
+    assert state.ticket in runner._pending_orders
+    assert state.ticket not in runner.executor.cancelled
+    assert state.last_verdict is not None
+    assert state.last_verdict["age_bars"] >= 250
 
 
 def test_h1_close_loop_skips_native_pending(tmp_path):
@@ -244,25 +247,24 @@ def test_native_invalidation_fires_on_m5_close(tmp_path):
         {"H1": _h1_frame(), "M5": _m5_frame(101, breach_high=4022.0)})
     runner._check_native_pendings("M5", {})
     assert state.ticket not in runner._pending_orders
-    assert "invalidated" in _note_text(runner)
+    assert "invalidation_breach" in _note_text(runner)
 
 
-def test_audit_uses_native_clock_for_native_pending(tmp_path):
+def test_audit_never_expires_on_any_clock(tmp_path):
+    # Owner 2026-12-12: neither the H1 pair nor the native pair
+    # expiring cancels a pending at audit; validity conviction
+    # is the headline.
     runner = _runner(tmp_path, m5=_m5_frame(100))
     state = _track(runner, "qm_m5")
-    # H1 pair passed, native pair not passed: audit must NOT call
-    # it expired (it falls through to the POI check instead).
     state.expiry_bar = 10
     result = runner._audit_pending_reason(
         state, _h1_frame(), 4017.5, 1.0)
-    assert result is not None and result[0] != "expired"
-    # Native pair passed: audit calls it expired on the M5 clock.
+    assert result is None or result[0] != "expired"
     runner._stack = TimeframeStack.from_frames(
-        {"H1": _h1_frame(), "M5": _m5_frame(150)})
+        {"H1": _h1_frame(), "M5": _m5_frame(400)})
     result = runner._audit_pending_reason(
         state, _h1_frame(), 4017.5, 1.0)
-    assert result is not None and result[0] == "expired"
-    assert "M5" in result[1]
+    assert result is None or result[0] != "expired"
 
 
 def test_audit_judges_manipulation_on_entry_clock(tmp_path):

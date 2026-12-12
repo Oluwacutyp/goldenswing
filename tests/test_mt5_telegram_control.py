@@ -474,7 +474,7 @@ def test_config_shows_safe_keys_only(tmp_path):
     assert "fixed_lots" not in res.text
     assert "max_layers" in res.text
     assert "manipulation_filter" in res.text
-    assert "pending_expiry_bars" in res.text
+    assert "pending_validity" in res.text
     assert "judas_swing: on" in res.text
     for banned in ("token", "secret", "password", "allow_live",
                    "GS_TELEGRAM", "api_key", "login"):
@@ -516,14 +516,20 @@ def test_set_playbook_and_filter_persist(tmp_path):
     assert "judas_swing" in runner.cfg.disabled_playbooks
     _set_and_confirm(runner, "/set manipulation_filter off")
     assert runner.cfg.manipulation_filter is False
-    _set_and_confirm(runner, "/set pending_expiry_bars 12")
-    assert runner.cfg.pending_expiry_bars == 12
+    # Owner 2026-12-12: bar-count expiry is gone — /set refuses
+    # the key with the reason, never silently accepts a no-op.
+    ctx = CommandContext(journal=runner.journal,
+                         mt5_control=runner)
+    res, _ = mt5_router(OWNER).dispatch(
+        _update("/set pending_expiry_bars 12"), ctx)
+    assert "validity" in res.text
+    assert res.reply_markup is None
     _set_and_confirm(runner, "/set max_layers 1")
     assert runner.cfg.layer_max_layers == 1
     runner2 = _runner(tmp_path)
     assert "judas_swing" in runner2.cfg.disabled_playbooks
     assert runner2.cfg.manipulation_filter is False
-    assert runner2.cfg.pending_expiry_bars == 12
+    assert runner2.cfg.pending_expiry_bars == 4  # deprecated
     assert runner2.cfg.layer_max_layers == 1
 
 

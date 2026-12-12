@@ -118,7 +118,9 @@ def test_refusal_crossed_then_awaiting_when_valid():
     assert opp.state == OPP_AWAITING_CONFIRMATION
     assert [h["state"] for h in opp.history] == [
         OPP_ENTRY_CROSSED, OPP_AWAITING_CONFIRMATION]
-    assert opp.expires_at == NOW + timedelta(seconds=WINDOW_S)
+    # Owner 2026-12-12: no expiry is anchored — conviction
+    # re-judgment governs, never a window.
+    assert opp.expires_at is None
     assert opp.valid_at_execution is True
     assert opp.re_evaluations == 0
 
@@ -132,46 +134,63 @@ def test_refusal_expires_when_invalidation_breached():
     assert "breach" in opp.validity_reason
 
 
-def test_refusal_expires_when_aged_out():
+def test_refusal_never_expires_by_age():
+    # Owner 2026-12-12: age is evidence, never a kill — a
+    # candidate older than the old window still awaits while
+    # conviction holds.
     tracker = OpportunityTracker()
-    opp = tracker.record_refusal(**_refusal(age_s=WINDOW_S + 1))
-    assert opp.state == OPP_EXPIRED
-    assert "aged" in opp.validity_reason
+    opp = tracker.record_refusal(**_refusal(age_s=WINDOW_S * 100))
+    assert opp.state == OPP_AWAITING_CONFIRMATION
 
 
-def test_reentry_bound_expires_on_fourth_refusal():
-    # Three refusals keep it awaiting (re-evaluations 0, 1, 2);
-    # the fourth refusal hits the bound and expires it.
+def test_repeated_refusals_erode_conviction_not_a_cap():
+    # Owner 2026-12-12: no re-evaluation cap.  Each refusal at
+    # the level is consumption evidence; conviction falls
+    # monotonically and the opportunity dies only when it
+    # collapses — not on the fourth refusal by count.
     tracker = OpportunityTracker()
-    states = [tracker.record_refusal(**_refusal()).state
-              for _ in range(4)]
-    assert states == [OPP_AWAITING_CONFIRMATION,
-                      OPP_AWAITING_CONFIRMATION,
-                      OPP_AWAITING_CONFIRMATION, OPP_EXPIRED]
+    convictions = []
+    for _ in range(4):
+        opp = tracker.record_refusal(**_refusal())
+        convictions.append(opp.validity.conviction)
+    assert convictions == sorted(convictions, reverse=True)
+    assert convictions[-1] < convictions[0]
     opp = tracker.get("levels_h4_sup_buy:+1:3720.80")
     assert opp.re_evaluations == 3
-    assert "bound" in opp.validity_reason
+    # Sustained oscillation eventually collapses conviction.
+    for _ in range(30):
+        opp = tracker.record_refusal(**_refusal())
+        if opp.state == OPP_EXPIRED:
+            break
+    assert opp.state == OPP_EXPIRED
+    assert "conviction" in opp.validity_reason
 
 
-def test_reentry_keeps_original_expiry():
-    # The validity window anchors at the FIRST refusal — a
-    # re-entry never extends it.
+def test_reentry_never_anchors_an_expiry():
     tracker = OpportunityTracker()
     first = tracker.record_refusal(**_refusal())
     second = tracker.record_refusal(**_refusal(
-        now=NOW + timedelta(seconds=100)))
-    assert second.expires_at == first.expires_at
+        now=NOW + timedelta(days=3)))
+    assert first.expires_at is None
+    assert second.expires_at is None
     assert second.re_evaluations == 1
 
 
-def test_sweep_expires_lapsed():
+def test_sweep_never_expires_by_clock():
+    # Owner 2026-12-12: a sweep with no re-judgment expires
+    # nothing, however much time passed; conviction collapse
+    # under re-judgment expires, once.
     tracker = OpportunityTracker()
     tracker.record_refusal(**_refusal())
-    expired = tracker.sweep(NOW + timedelta(seconds=WINDOW_S + 1))
+    assert tracker.sweep(NOW + timedelta(days=30)) == []
+    expired = tracker.sweep(
+        NOW + timedelta(days=30),
+        rejudge=lambda opp: (0.2, "conviction collapsed: test"))
     assert len(expired) == 1
     assert expired[0].state == OPP_EXPIRED
-    # A second sweep does not re-report it.
-    assert tracker.sweep(NOW + timedelta(seconds=WINDOW_S + 2)) == []
+    assert tracker.sweep(
+        NOW + timedelta(days=31),
+        rejudge=lambda opp: (0.2, "again")) == []
 
 
 def test_link_candidate_matches_awaiting():
@@ -180,7 +199,12 @@ def test_link_candidate_matches_awaiting():
     assert tracker.link_candidate(
         "levels_h4_sup_buy:+1:3720.80") is not None
     assert tracker.link_candidate("other:+1:1.00") is None
-    tracker.sweep(NOW + timedelta(seconds=WINDOW_S + 1))
+    tracker.sweep(NOW + timedelta(days=3))
+    # Still awaiting after three days: age never expires it.
+    assert tracker.link_candidate(
+        "levels_h4_sup_buy:+1:3720.80") is not None
+    tracker.sweep(NOW + timedelta(days=3),
+                  rejudge=lambda opp: (0.1, "collapsed"))
     assert tracker.link_candidate(
         "levels_h4_sup_buy:+1:3720.80") is None
 
@@ -191,9 +215,10 @@ def test_expired_opportunity_reopens_on_new_refusal():
     # resurrection of the dead one.
     tracker = OpportunityTracker()
     tracker.record_refusal(**_refusal())
-    tracker.sweep(NOW + timedelta(seconds=WINDOW_S + 1))
+    tracker.sweep(NOW + timedelta(days=1),
+                  rejudge=lambda opp: (0.1, "collapsed"))
     opp = tracker.record_refusal(**_refusal(
-        now=NOW + timedelta(seconds=WINDOW_S + 10)))
+        now=NOW + timedelta(days=1, seconds=10)))
     assert opp.state == OPP_AWAITING_CONFIRMATION
     assert opp.re_evaluations == 0
 
@@ -291,7 +316,7 @@ def test_runner_transition_uses_registry_trigger_tf():
         _transition_sig(), None, "limit", 3720.80, res, {})
     assert opp is not None
     assert opp.trigger_tf == "M15"
-    assert opp.expires_at == NOW + timedelta(seconds=6 * 15 * 60)
+    assert opp.expires_at is None  # no window, ever
     assert opp.state == OPP_AWAITING_CONFIRMATION
 
 

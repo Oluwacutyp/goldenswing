@@ -535,14 +535,15 @@ def test_reentry_book_caps_arrival_and_death():
     assert book.maintain(mid=4300.0, frame_h1=dead_frame,
                          current_h1_bar=105) == []
     assert book.slots == []
-    # The bar budget lapses the slot.
+    # Owner 2026-12-12: no bar budget lapses the slot — 25
+    # bars on with the zone intact it still waits.
     book.arm(playbook="order_block", direction=1,
              zone_top=4270.0, zone_bottom=4250.0, zone_tf="H1",
              invalidation=4245.0, entry_level=4260.0, bar0=100,
              parent_alert_id="MT5-test-4")
     assert book.maintain(mid=4300.0, frame_h1=zigzag_frame(),
                          current_h1_bar=100 + 25) == []
-    assert book.slots == []
+    assert len(book.slots) == 1
     # A fill clears every slot.
     book.arm(playbook="order_block", direction=1,
              zone_top=4270.0, zone_bottom=4250.0, zone_tf="H1",
@@ -1013,10 +1014,11 @@ def test_runner_reader_validity_for_hold_input(tmp_path):
     runner._stack.frames["H1"] = h1
     assert runner._reader_validity_for(
         101, pos, ctx, elapsed=5).holds is False
-    # Past the validity window: no hold either.
+    # Owner 2026-12-12: past the declared horizon the hold is
+    # re-judged on evidence, never ended by elapsed bars.
     runner._stack.frames["H1"] = zigzag_frame()
-    assert runner._reader_validity_for(
-        101, pos, ctx, elapsed=25) is None
+    past = runner._reader_validity_for(101, pos, ctx, elapsed=25)
+    assert past is not None and past.holds is True
 
 
 def test_runner_reentry_hookup_and_rearm(tmp_path):

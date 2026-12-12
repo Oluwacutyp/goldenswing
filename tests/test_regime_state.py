@@ -269,14 +269,18 @@ def _audit_runner(tmp_path, executor=None):
     return runner, ex
 
 
-def test_audit_expired_cancelled(tmp_path):
+def test_audit_never_expires_by_bar_count(tmp_path):
+    # Owner 2026-12-12: downtime past the old expiry_bar does
+    # not cancel a pending whose validity conviction holds.
     runner, ex = _audit_runner(tmp_path)
     runner._pending_orders[777] = _pending(expiry_bar=0)
     ex._pending.append(SimpleNamespace(ticket=777))
+    runner._live_setup = {"regime": "trend", "direction": 1}
     summary = runner._audit_pending_orders()
-    assert summary["cancelled"].get("expired") == 1
-    assert 777 not in runner._pending_orders
-    assert 777 in ex.cancelled
+    assert summary["cancelled"].get("expired") is None
+    assert summary["kept"] == 1
+    assert 777 in runner._pending_orders
+    assert 777 not in ex.cancelled
 
 
 def test_audit_poi_invalidated_cancelled(tmp_path):
@@ -349,18 +353,29 @@ def test_audit_through_price_cancelled(tmp_path):
     assert 777 not in runner._pending_orders
 
 
-def test_audit_regime_flip_cancelled(tmp_path):
+def test_audit_regime_flip_is_evidence_not_a_leg(tmp_path):
+    # Owner 2026-12-12: a flipped regime argues against the
+    # pending inside validity re-judgment; one audit read does
+    # not cancel by checklist — conviction must collapse under
+    # sustained contrary evidence (the D1/H4 bias check and
+    # per-bar re-judgment own that path).
     runner, ex = _audit_runner(tmp_path)
-    runner._pending_orders[777] = _pending(direction=1)
+    state = _pending(direction=1)
+    runner._pending_orders[777] = state
     ex._pending.append(SimpleNamespace(ticket=777))
     runner._live_setup = {"regime": "trend", "direction": -1}
     summary = runner._audit_pending_orders()
-    assert summary["cancelled"].get("regime_flip") == 1
+    assert summary["cancelled"].get("regime_flip") is None
+    assert state.last_verdict is not None
+    assert any(m["name"] == "regime"
+               and m["contribution"] < 0
+               for m in state.last_verdict["movers"])
 
 
-def test_audit_score_drop_cancelled(tmp_path):
-    """Setup gone on current bars (flat H1, no playbook signal) ->
-    score_drop cancel."""
+def test_audit_score_gone_is_evidence_not_a_leg(tmp_path):
+    """Setup gone on current bars (flat H1, no playbook signal):
+    the re-score argues against inside validity re-judgment;
+    one audit read does not cancel by checklist."""
     runner, ex = _audit_runner(tmp_path)
     h4_rows = _flat(60, close=4250.0, high=4260.0, low=4240.0)
     h4_rows[10] = [4240.0, 4260.0, 4200.0, 4240.0, 1000.0]
@@ -376,14 +391,18 @@ def test_audit_score_drop_cancelled(tmp_path):
     runner._pending_orders[777] = state
     ex._pending.append(SimpleNamespace(ticket=777))
     summary = runner._audit_pending_orders()
-    assert summary["cancelled"].get("score_drop") == 1
-    assert 777 not in runner._pending_orders
+    assert summary["cancelled"].get("score_drop") is None
+    assert state.last_verdict is not None
+    assert any(m["name"] == "rescore"
+               and m["contribution"] < 0
+               for m in state.last_verdict["movers"])
 
 
 def test_audit_summary_line_in_status(tmp_path):
     runner, ex = _audit_runner(tmp_path)
-    runner._pending_orders[777] = _pending(expiry_bar=0)
+    runner._pending_orders[777] = _pending(zone=None)
     ex._pending.append(SimpleNamespace(ticket=777))
     runner._audit_pending_orders()
     line = runner.boundary_line()
-    assert "Pending audit on resume: 1 cancelled (1 expired)" in line
+    assert ("Pending audit on resume: 1 cancelled "
+            "(1 stale_poi)") in line

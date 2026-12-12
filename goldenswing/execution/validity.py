@@ -1,0 +1,764 @@
+"""Setup validity as continuous re-judgment (owner, 2026-12-12).
+
+The old shape killed setups by the clock: a pending limit died
+after ``pending_expiry_bars`` H1 bars, a refused opportunity
+after a 6-bar window or 3 re-evaluations, a tracked setup at
+``expiry_ts``, an armed touch at its TTL.  The owner killed that
+shape twice over:
+
+1. "You use conviction — is the signal still valid, is the
+   setup still valid, that's how you know what expires and what
+   stays.  A setup could take three days before price arrives
+   at the pending limit and still be valid; cancelling after
+   four H1 bars makes no sense."
+2. "There could be different reasons for things to stay valid —
+   are you telling me you know every single reason a setup
+   would stay valid?"  A fixed invalidation checklist is the
+   same flaw in new clothes.
+
+So validity here is NOT a rule list and NOT a clock.  It is a
+conviction state, re-judged every bar against the full current
+context:
+
+- Evidence producers read the present market (bias alignment,
+  structure, opposing displacement, level/zone integrity,
+  distance and approach character, session, volatility,
+  playbook re-score, regime, absorption, ...) and each emits a
+  signed reading in [-1, +1]: + supports the setup, - argues
+  against it, 0 / absent is neutral.  The producer registry is
+  OPEN — ``register_producer`` adds a reason a setup can stay
+  valid or die; nobody claims the shipped set is exhaustive.
+  Named conditions (level break, bias flip, zone consumed)
+  are evidence inputs with weights, never branches.
+- The judge folds the evidence into a log-odds conviction
+  state with memory: conviction moves with the evidence,
+  drifts back toward the setup's own prior when the evidence
+  is neutral, and collapses when the evidence turns.  Time
+  alone never kills: age is recorded as evidence with value
+  exactly 0.  A setup whose context stays neutral or
+  supportive lives three days or three weeks; a setup whose
+  context turns dies the bar the conviction collapses — which
+  can be earlier than any bar-count expiry would have fired.
+- Overwhelming facts (a close through the invalidation) enter
+  as evidence with ``force`` — log-odds added directly — so
+  they collapse conviction in one bar through the same
+  arithmetic as everything else, journaled as the evidence
+  that did it, not as a special-case rule.
+- Every re-judgment returns the movers: the evidence items
+  that actually moved conviction, with their contributions.
+  Kill/keep decisions journal those movers verbatim.
+- Outcomes feed back: when a setup resolves (a kept setup
+  fills and wins/loses; a killed setup's counterfactual
+  resolves target-first or invalidation-first), the evidence
+  weights learn by online logistic gradient — evidence that
+  argued for setups that proved valid gains weight, evidence
+  that argued wrong loses it.  Weights are bounded and
+  persisted; the learning is journaled by the caller.
+
+The kill floor is a conviction level, pre-declared
+(``KILL_CONVICTION``), not a tuned bar count.  Sensitivity to
+it is measured in ``scripts/validity_replay.py`` with labelled
+variants; the floor itself is doctrine (below ~1/3 conviction
+the setup is more likely dead than alive), not a fit.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+#: Conviction below this = the setup is dead.  Doctrine, not a
+#: fit: at 0.35 the evidence says the setup is roughly twice as
+#: likely dead as alive.
+KILL_CONVICTION = 0.35
+
+#: Log-odds memory: each bar keeps this fraction of the state
+#: and the rest decays toward neutral (0), NOT back to the
+#: prior — the prior is the starting belief, not perpetual
+#: evidence re-arguing every bar.  Neutral context therefore
+#: holds conviction near 0.5 (alive) forever, while sustained
+#: contrary evidence collapses it regardless of how strong
+#: the setup looked at placement.
+DECAY = 0.55
+
+#: How hard one bar's evidence moves log-odds.  The update is
+#: GAIN * sum(w*v) / sqrt(sum(w)): evidence accumulates (many
+#: readings arguing the same way move conviction more than one
+#: — a plain mean would let weak neutral readings dilute a
+#: strong contrary context into never killing anything), with
+#: sqrt damping so producer count alone cannot dominate.
+GAIN = 0.45
+
+#: Weight bounds for learning: evidence can fade toward
+#: irrelevance or grow to dominance, never flip sign (a
+#: producer's semantics are its sign; magnitude is learned).
+WEIGHT_MIN = 0.05
+WEIGHT_MAX = 4.0
+
+#: Online learning rate for outcome feedback.
+LEARN_LR = 0.03
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    e = math.exp(x)
+    return e / (1.0 + e)
+
+
+def _logit(p: float) -> float:
+    p = min(0.95, max(0.05, float(p)))
+    return math.log(p / (1.0 - p))
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """One signed reading of the current context.
+
+    ``value`` in [-1, +1] (+ supports the setup).  ``force``
+    is log-odds added directly for overwhelming facts; it is
+    still evidence — weighted, journaled, and learnable in
+    magnitude via the same weight — never a rule branch.
+    """
+
+    name: str
+    value: float
+    detail: str = ""
+    force: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "value",
+            max(-1.0, min(1.0, float(self.value))))
+
+
+#: Starting weights: research priors, replaced by learned
+#: weights as outcomes accumulate.  A producer not listed here
+#: starts at 1.0 — new reasons enter at full voice and earn or
+#: lose weight from outcomes, they are not pre-muted.
+DEFAULT_WEIGHTS: dict[str, float] = {
+    "bias_alignment": 1.2,
+    "structure": 1.0,
+    "opposing_displacement": 1.0,
+    "level_integrity": 1.4,
+    "invalidation_breach": 1.0,
+    "distance_approach": 0.9,
+    "session": 0.4,
+    "volatility": 0.5,
+    "rescore": 1.2,
+    "regime": 1.0,
+    "absorption": 0.8,
+    "zone_consumption": 0.9,
+    "liquidity": 0.8,
+    "age": 0.0,
+}
+
+
+@dataclass
+class EvidenceWeights:
+    """Learnable evidence magnitudes, persisted by the caller."""
+
+    weights: dict = field(
+        default_factory=lambda: dict(DEFAULT_WEIGHTS))
+    outcomes: int = 0
+
+    def weight(self, name: str) -> float:
+        return float(self.weights.get(name, 1.0))
+
+    def learn(self, evidence: list, *, conviction: float,
+              outcome_valid: bool,
+              lr: float = LEARN_LR) -> dict:
+        """Online logistic gradient from one resolved outcome.
+
+        ``evidence`` is the snapshot that produced
+        ``conviction``; ``outcome_valid`` is what actually
+        happened (the setup proved valid or it did not).
+        Evidence that argued the right way gains magnitude;
+        evidence that argued wrong loses it.  Returns the
+        per-name deltas actually applied (journaled).
+        """
+        err = (1.0 if outcome_valid else 0.0) - float(conviction)
+        deltas: dict[str, float] = {}
+        for ev in evidence:
+            if ev.name == "age":
+                continue  # time never learns a voice
+            w = self.weight(ev.name)
+            step = lr * err * float(ev.value)
+            new = max(WEIGHT_MIN, min(WEIGHT_MAX, w + step))
+            if new != w:
+                self.weights[ev.name] = new
+                deltas[ev.name] = round(new - w, 4)
+        self.outcomes += 1
+        return deltas
+
+    def to_dict(self) -> dict:
+        return {"weights": dict(self.weights),
+                "outcomes": int(self.outcomes)}
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> EvidenceWeights:
+        if not d:
+            return cls()
+        w = dict(DEFAULT_WEIGHTS)
+        for k, v in (d.get("weights") or {}).items():
+            try:
+                w[str(k)] = max(WEIGHT_MIN,
+                                min(WEIGHT_MAX, float(v)))
+            except (TypeError, ValueError):
+                continue
+        return cls(weights=w,
+                   outcomes=int(d.get("outcomes") or 0))
+
+
+@dataclass
+class ValidityState:
+    """One setup's living conviction.
+
+    ``prior`` is the setup's own starting conviction (from its
+    decision score / calibrated conviction at placement);
+    neutral evidence decays the state toward 0.5 — alive
+    indefinitely, never aged out.
+    """
+
+    prior: float = 0.6
+    log_odds: float | None = None
+    bars_judged: int = 0
+    last_evidence: list = field(default_factory=list)
+    last_movers: list = field(default_factory=list)
+    history: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.prior = min(0.95, max(0.05, float(self.prior)))
+        if self.log_odds is None:
+            self.log_odds = _logit(self.prior)
+
+    @property
+    def conviction(self) -> float:
+        return _sigmoid(float(self.log_odds))
+
+    @property
+    def alive(self) -> bool:
+        return self.conviction >= KILL_CONVICTION
+
+    @classmethod
+    def from_score(cls, score: float | None) -> ValidityState:
+        """Prior from a 0-100 decision score; unmeasured setups
+        start at a plain 0.6 — placed, therefore believed, but
+        not strongly."""
+        if score is None:
+            return cls()
+        try:
+            s = float(score)
+        except (TypeError, ValueError):
+            return cls()
+        if s <= 0:
+            return cls()
+        return cls(prior=min(0.9, max(0.4, s / 100.0)))
+
+    def to_dict(self) -> dict:
+        return {
+            "prior": round(self.prior, 4),
+            "conviction": round(self.conviction, 4),
+            "log_odds": round(float(self.log_odds), 4),
+            "bars_judged": int(self.bars_judged),
+            "alive": bool(self.alive),
+            "movers": list(self.last_movers),
+        }
+
+
+@dataclass
+class Verdict:
+    conviction: float
+    alive: bool
+    movers: list          # [{name, value, weight, contribution, detail}]
+    evidence: list        # the Evidence snapshot judged
+    detail: str
+
+    def kill_detail(self) -> str:
+        """The journal line for a kill: the actual evidence."""
+        neg = [m for m in self.movers if m["contribution"] < 0]
+        neg.sort(key=lambda m: m["contribution"])
+        bits = "; ".join(
+            f"{m['name']} {m['value']:+.2f} (w{m['weight']:.2f})"
+            + (f" — {m['detail']}" if m["detail"] else "")
+            for m in neg[:4])
+        return (f"conviction collapsed to "
+                f"{self.conviction:.2f} (< {KILL_CONVICTION}): "
+                f"{bits or 'no single mover — sustained drift'}")
+
+    def keep_detail(self) -> str:
+        pos = [m for m in self.movers if m["contribution"] > 0]
+        pos.sort(key=lambda m: -m["contribution"])
+        bits = "; ".join(
+            f"{m['name']} {m['value']:+.2f}"
+            for m in pos[:3])
+        return (f"conviction {self.conviction:.2f} holds"
+                + (f" on {bits}" if bits else " (neutral context)"))
+
+    def weakest(self) -> str:
+        """What is currently arguing hardest against the setup —
+        the honest 'what would kill it' for /status: the live
+        weakest evidence, not an exhaustive list."""
+        neg = [m for m in self.movers if m["contribution"] < 0]
+        if not neg:
+            return "nothing arguing against it right now"
+        neg.sort(key=lambda m: m["contribution"])
+        m = neg[0]
+        return (f"{m['name']} {m['value']:+.2f}"
+                + (f" — {m['detail']}" if m["detail"] else ""))
+
+
+def rejudge(state: ValidityState, evidence: list,
+            weights: EvidenceWeights) -> Verdict:
+    """One bar's re-judgment.  Pure arithmetic, no branches on
+    condition names: every reading argues through its weight."""
+    total_w = 0.0
+    weighted = 0.0
+    force = 0.0
+    movers = []
+    for ev in evidence:
+        w = weights.weight(ev.name)
+        contrib = w * float(ev.value)
+        total_w += w
+        weighted += contrib
+        f = w * float(ev.force)
+        force += f
+        movers.append({
+            "name": ev.name, "value": round(float(ev.value), 3),
+            "weight": round(w, 3),
+            "contribution": round(contrib + f, 4),
+            "detail": ev.detail})
+    accum = (weighted / math.sqrt(total_w)
+             if total_w > 0 else 0.0)
+    state.log_odds = (DECAY * float(state.log_odds)
+                      + GAIN * accum + force)
+    state.bars_judged += 1
+    state.last_evidence = list(evidence)
+    movers.sort(key=lambda m: -abs(m["contribution"]))
+    state.last_movers = movers
+    conv = state.conviction
+    verdict = Verdict(
+        conviction=conv, alive=conv >= KILL_CONVICTION,
+        movers=movers, evidence=list(evidence), detail="")
+    verdict.detail = (verdict.keep_detail() if verdict.alive
+                      else verdict.kill_detail())
+    state.history.append({
+        "bars_judged": state.bars_judged,
+        "conviction": round(conv, 4),
+        "alive": verdict.alive,
+        "top_mover": movers[0]["name"] if movers else None})
+    if len(state.history) > 200:
+        state.history = state.history[-200:]
+    return verdict
+
+
+# ------------------------------------------------------- evidence producers
+# Open registry: a producer reads the context dict and returns
+# Evidence or None (abstain).  Registering a new producer is
+# adding a new reason a setup can live or die — the shipped set
+# is a starting vocabulary, never claimed exhaustive.
+#
+# Context contract (all optional except direction/level):
+#   direction: +1/-1        level: entry price
+#   invalidation: float     zone: (bottom, top) | None
+#   target: float | None    atr: float (entry-clock Wilder ATR)
+#   frames: {tf: {"open","high","low","close": array-like,
+#                 "hour": array-like | None}}  last bar = closed
+#   entry_tf: str           price: float (last close/mid)
+#   current_score, score_floor, placed_score
+#   regime_direction: int   age_bars: int (evidence only)
+#   bars_in_zone: int       touches: int (zone penetrations)
+#   extra: list[Evidence]   caller-supplied readings
+
+_PRODUCERS: list = []
+
+
+def register_producer(fn):
+    _PRODUCERS.append(fn)
+    return fn
+
+
+def producers() -> list:
+    return list(_PRODUCERS)
+
+
+def gather_evidence(ctx: dict) -> list:
+    """Every registered producer reads the current context.
+    A producer that crashes abstains — a failed read is not
+    evidence against the setup."""
+    out: list = []
+    for fn in _PRODUCERS:
+        try:
+            ev = fn(ctx)
+        except Exception:  # noqa: BLE001 — producer abstains;
+            # a crashed read is not evidence against the setup
+            ev = None
+        if ev is not None:
+            out.append(ev)
+    out.extend(ctx.get("extra") or [])
+    return out
+
+
+def _arr(frame: dict, key: str):
+    v = frame.get(key) if frame else None
+    if v is None:
+        return None
+    try:
+        return [float(x) for x in v]
+    except (TypeError, ValueError):
+        return None
+
+
+def _ema(vals: list, n: int) -> float | None:
+    if not vals or len(vals) < 5:
+        return None
+    k = 2.0 / (min(n, len(vals)) + 1.0)
+    e = vals[0]
+    for v in vals[1:]:
+        e = v * k + e * (1.0 - k)
+    return e
+
+
+@register_producer
+def _bias_alignment(ctx: dict):
+    """Higher-TF bias vs the setup's direction, graded per TF:
+    price vs EMA200 and EMA50-vs-EMA200 on D1/H4/H1."""
+    frames = ctx.get("frames") or {}
+    d = int(ctx["direction"])
+    # HTF only: entry-TF bias deteriorates precisely as price
+    # pulls back into a resting limit — that deterioration is
+    # the fill mechanism, not the thesis dying.  The thesis
+    # lives on D1/H4.
+    reads = []
+    for tf, w in (("D1", 1.0), ("H4", 0.8)):
+        closes = _arr(frames.get(tf) or {}, "close")
+        if not closes or len(closes) < 30:
+            continue
+        e50 = _ema(closes, 50)
+        e200 = _ema(closes, 200)
+        if e50 is None or e200 is None:
+            continue
+        atr = float(ctx.get("atr") or 0.0) or 1.0
+        pos = max(-1.0, min(1.0, (closes[-1] - e200) / (2.0 * atr)))
+        trend = max(-1.0, min(1.0, (e50 - e200) / (2.0 * atr)))
+        reads.append((w, d * (0.6 * pos + 0.4 * trend), tf))
+    if not reads:
+        return None
+    val = sum(w * v for w, v, _ in reads) / sum(
+        w for w, _, _ in reads)
+    detail = ", ".join(f"{tf} {v:+.2f}" for _, v, tf in reads)
+    return Evidence("bias_alignment", val, detail)
+
+
+@register_producer
+def _structure(ctx: dict):
+    """Recent swing structure on H4 (the thesis clock): HH/HL
+    argues for longs, LH/LL against — graded by swing
+    progression.  Entry-clock structure against the setup is
+    the pullback that fills a resting limit, not evidence the
+    thesis died."""
+    frames = ctx.get("frames") or {}
+    tf = "H4" if frames.get("H4") else str(
+        ctx.get("entry_tf") or "H1")
+    frame = frames.get(tf) or frames.get("H1") or {}
+    highs, lows = _arr(frame, "high"), _arr(frame, "low")
+    if not highs or not lows or len(highs) < 40:
+        return None
+    d = int(ctx["direction"])
+    window = 60
+    h, l = highs[-window:], lows[-window:]
+    # Swing extremes in thirds: progression of highs and lows.
+    n = len(h)
+    thirds = [(h[i * n // 3:(i + 1) * n // 3],
+               l[i * n // 3:(i + 1) * n // 3]) for i in range(3)]
+    hh = [max(t[0]) for t in thirds]
+    ll = [min(t[1]) for t in thirds]
+    atr = float(ctx.get("atr") or 0.0) or 1.0
+    high_prog = (hh[2] - hh[0]) / (2.0 * atr)
+    low_prog = (ll[2] - ll[0]) / (2.0 * atr)
+    val = max(-1.0, min(1.0, d * 0.5 * (high_prog + low_prog)))
+    return Evidence(
+        "structure", val,
+        f"{tf} swing highs {hh[0]:.0f}->{hh[2]:.0f}, "
+        f"lows {ll[0]:.0f}->{ll[2]:.0f}")
+
+
+@register_producer
+def _opposing_displacement(ctx: dict):
+    """Displacement character on recent entry-clock bars.
+    For a resting LIMIT, displacement toward the level is
+    liquidity arriving — the fill mechanism, mildly supportive;
+    what argues against is displacement that has already
+    carried price through the level (level_integrity's read).
+    For a STOP (breakout) pending, displacement in the setup's
+    direction is the trigger forming; against it, the breakout
+    is failing.  ``kind`` in ctx selects the reading; absent
+    kind reads as limit (the resting-order default)."""
+    frames = ctx.get("frames") or {}
+    tf = str(ctx.get("entry_tf") or "H1")
+    frame = frames.get(tf) or frames.get("H1") or {}
+    o, c = _arr(frame, "open"), _arr(frame, "close")
+    if not o or not c or len(c) < 6:
+        return None
+    d = int(ctx["direction"])
+    atr = float(ctx.get("atr") or 0.0) or 1.0
+    bodies = [(c[i] - o[i]) / atr for i in range(len(c) - 5, len(c))]
+    # Signed displacement in the setup's direction, recent
+    # bars weighted heavier; opposing displacement is negative.
+    wsum = sum(1.0 + 0.5 * i for i in range(len(bodies)))
+    disp = sum(b * (1.0 + 0.5 * i)
+               for i, b in enumerate(bodies)) / wsum
+    if str(ctx.get("kind") or "limit") == "stop":
+        val = max(-1.0, min(1.0, d * disp))
+    else:
+        # Toward the level = against direction for a limit.
+        val = max(-1.0, min(1.0, -0.5 * d * disp))
+    return Evidence(
+        "opposing_displacement", val,
+        f"last-5 {tf} bodies net {disp:+.2f} ATR "
+        f"({ctx.get('kind') or 'limit'} reading)")
+
+
+@register_producer
+def _invalidation_breach(ctx: dict):
+    """A close through the invalidation: overwhelming evidence.
+    It enters with force so conviction collapses this bar —
+    through the same arithmetic, journaled as evidence."""
+    inv = ctx.get("invalidation")
+    price = ctx.get("price")
+    if inv is None or price is None:
+        return None
+    d = int(ctx["direction"])
+    atr = float(ctx.get("atr") or 0.0) or 1.0
+    through = (float(inv) - float(price)) * d  # >0 = breached
+    if through <= 0:
+        # Traded through intraday but closed back: the
+        # invalidation was touched by the market — strong
+        # evidence against, mitigated by the close-back.
+        frames = ctx.get("frames") or {}
+        frame = frames.get(str(ctx.get("entry_tf") or "H1")) \
+            or {}
+        extreme = None
+        if d > 0 and frame.get("low") is not None \
+                and len(frame["low"]):
+            extreme = float(frame["low"][-1])
+        elif d < 0 and frame.get("high") is not None \
+                and len(frame["high"]):
+            extreme = float(frame["high"][-1])
+        if extreme is not None and \
+                (float(inv) - extreme) * d > 0:
+            return Evidence(
+                "invalidation_breach", -0.85,
+                f"traded through invalidation {float(inv):.2f} "
+                f"(extreme {extreme:.2f}), closed back "
+                f"{float(price):.2f}",
+                force=-2.5)
+        # Intact is neutral, not support: evidence is centered
+        # so a quiet context holds conviction at the prior
+        # instead of inflating it every bar.
+        dist = -through / atr
+        return Evidence(
+            "invalidation_breach", 0.0,
+            f"invalidation {float(inv):.2f} intact "
+            f"({dist:.1f} ATR away)")
+    return Evidence(
+        "invalidation_breach", -1.0,
+        f"close {float(price):.2f} through invalidation "
+        f"{float(inv):.2f}",
+        force=-4.0)
+
+
+@register_producer
+def _level_integrity(ctx: dict):
+    """The entry level/zone itself: a close through the zone's
+    far edge, graded by how far, argues the level is consumed;
+    price respecting the zone argues it still holds."""
+    zone = ctx.get("zone")
+    price = ctx.get("price")
+    if not zone or price is None:
+        return None
+    bottom, top = float(zone[0]), float(zone[1])
+    d = int(ctx["direction"])
+    atr = float(ctx.get("atr") or 0.0) or 1.0
+    far = bottom if d > 0 else top
+    through = (far - float(price)) * d
+    if through > 0:
+        val = -min(1.0, 0.4 + through / atr)
+        return Evidence(
+            "level_integrity", val,
+            f"close {float(price):.2f} through zone far edge "
+            f"{far:.2f} by {through / atr:.2f} ATR",
+            force=-2.0 * min(1.0, through / atr + 0.3))
+    inside = bottom <= float(price) <= top
+    return Evidence(
+        "level_integrity", 0.1 if inside else 0.0,
+        f"zone {bottom:.2f}-{top:.2f} intact"
+        + (" (price inside, respecting it)" if inside else ""))
+
+
+@register_producer
+def _zone_consumption(ctx: dict):
+    """Repeated penetrations/touches of the zone without the
+    setup firing: each test spends the level's orders."""
+    touches = ctx.get("touches")
+    if touches is None:
+        return None
+    t = int(touches)
+    if t <= 0:
+        return Evidence("zone_consumption", 0.0,
+                        "zone untested since placement")
+    val = -min(0.9, 0.25 * t)
+    return Evidence("zone_consumption", val,
+                    f"zone penetrated {t}x since placement")
+
+
+@register_producer
+def _distance_approach(ctx: dict):
+    """Distance and approach character: price travelling
+    toward the level in an orderly pullback supports waiting;
+    price running away toward the target without filling
+    (opportunity consumed) or drifting far argues against."""
+    price, level = ctx.get("price"), ctx.get("level")
+    if price is None or level is None:
+        return None
+    d = int(ctx["direction"])
+    atr = float(ctx.get("atr") or 0.0) or 1.0
+    dist = abs(float(price) - float(level)) / atr
+    frames = ctx.get("frames") or {}
+    tf = str(ctx.get("entry_tf") or "H1")
+    closes = _arr(frames.get(tf) or frames.get("H1") or {},
+                  "close")
+    approach = 0.0
+    if closes and len(closes) >= 6:
+        # Movement toward the level over recent bars, in ATR.
+        toward = (abs(closes[-6] - float(level))
+                  - abs(closes[-1] - float(level))) / atr
+        approach = max(-1.0, min(1.0, toward))
+    target = ctx.get("target")
+    consumed = 0.0
+    if target is not None:
+        # Price already travelled most of the way to target
+        # without us: the move the setup wanted is happening
+        # without the fill.
+        span = abs(float(target) - float(level))
+        if span > 0:
+            travelled = (float(price) - float(level)) * d / span
+            consumed = max(0.0, min(1.0, travelled))
+    val = 0.5 * approach - 0.7 * consumed
+    if dist > 3.0:
+        val -= min(0.4, (dist - 3.0) / 5.0)
+    return Evidence(
+        "distance_approach", max(-1.0, min(1.0, val)),
+        f"{dist:.1f} ATR from level, approach {approach:+.2f}, "
+        f"target travelled {consumed:.0%}")
+
+
+@register_producer
+def _session(ctx: dict):
+    """Session character: London/NY/overlap carry the flow
+    that fills and follows through; off-hours argue mildly
+    against a setup completing — never enough alone to kill."""
+    hour = ctx.get("hour_utc")
+    if hour is None:
+        return None
+    h = int(hour) % 24
+    if 12 <= h < 16:
+        val, name = 0.5, "London/NY overlap"
+    elif 7 <= h < 12:
+        val, name = 0.35, "London"
+    elif 16 <= h < 21:
+        val, name = 0.3, "New York"
+    elif 0 <= h < 7:
+        val, name = -0.15, "Asia/off-hours"
+    else:
+        val, name = -0.25, "late NY/off-hours"
+    return Evidence("session", val, name)
+
+
+@register_producer
+def _volatility(ctx: dict):
+    """Volatility regime: expansion in the setup's direction
+    supports; expansion against it argues the move is the
+    other side's.  Caller supplies atr_ratio (current ATR vs
+    its own recent mean) and recent signed move."""
+    ratio = ctx.get("atr_ratio")
+    if ratio is None:
+        return None
+    move = float(ctx.get("recent_move_atr") or 0.0)
+    d = int(ctx["direction"])
+    expansion = max(-1.0, min(1.0, float(ratio) - 1.0))
+    val = expansion * max(-1.0, min(1.0, d * move))
+    return Evidence(
+        "volatility", val,
+        f"ATR ratio {float(ratio):.2f}, recent move "
+        f"{move:+.2f} ATR")
+
+
+@register_producer
+def _rescore(ctx: dict):
+    """The originating playbook re-read on current bars: still
+    emitting this setup at/above its floor supports; gone or
+    below floor argues against.  (This absorbs the old
+    score-decay bar counter — the reading argues every bar,
+    conviction decides.)"""
+    if "current_score" not in ctx:
+        return None
+    cur = ctx.get("current_score")
+    floor = float(ctx.get("score_floor") or 0.0)
+    if cur is None:
+        return Evidence(
+            "rescore", -0.7,
+            "playbook no longer emits this setup at this level")
+    cur = float(cur)
+    if floor > 0:
+        val = max(-1.0, min(1.0, (cur - floor) / max(floor, 1.0)
+                            * 2.0 + 0.3))
+    else:
+        val = 0.3
+    return Evidence(
+        "rescore", val,
+        f"re-scored {cur:.0f} vs floor {floor:.0f}")
+
+
+@register_producer
+def _regime(ctx: dict):
+    """The live regime read vs the setup's direction."""
+    rd = ctx.get("regime_direction")
+    if rd is None:
+        return None
+    d = int(ctx["direction"])
+    rd = int(rd)
+    if rd == 0:
+        return Evidence("regime", -0.2,
+                        "regime HOLD — no directional premise")
+    return Evidence(
+        "regime", 0.6 if rd == d else -0.8,
+        f"regime direction {rd:+d} vs setup {d:+d}")
+
+
+@register_producer
+def _absorption(ctx: dict):
+    """Price lingering inside the zone without reacting: the
+    level is being absorbed, its edge decays.  Graded by bars
+    in zone — evidence that grows, not a TTL that fires."""
+    bars = ctx.get("bars_in_zone")
+    if bars is None:
+        return None
+    b = int(bars)
+    if b <= 0:
+        return None
+    val = -min(0.9, 0.18 * b)
+    return Evidence(
+        "absorption", val,
+        f"price in zone {b} bars without reaction")
+
+
+@register_producer
+def _age(ctx: dict):
+    """Age is evidence with value exactly zero, forever.
+    Recorded so the journal shows time-in-force; it never
+    argues, never learns a voice, never kills."""
+    age = ctx.get("age_bars")
+    if age is None:
+        return None
+    return Evidence("age", 0.0,
+                    f"{int(age)} bars resting (evidence only)")

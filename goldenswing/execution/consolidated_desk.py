@@ -715,7 +715,8 @@ class TradeLifecycle:
 #:   RE_ENTRY_CANDIDATE — after invalidation, price reclaimed and
 #:     formed a NEW sweep+reclaim setup.  It is a separate
 #:     candidate with its own entry/stop/risk (its own setup_id).
-#:   EXPIRED — the setup aged out without firing.
+#:   EXPIRED — validity conviction collapsed without firing
+#:     (owner 2026-12-12: never aged out by bar count).
 SETUP_STATES = ("READY", "WAIT_FOR_CONFIRMATION", "WAIT_FOR_RECLAIM",
                 "INVALIDATED", "RE_ENTRY_CANDIDATE", "EXPIRED")
 
@@ -744,7 +745,7 @@ class SetupLifecycle:
                  ob_top: float, ob_bottom: float,
                  atr: float = 0.0,
                  initial_state: str = "READY",
-                 max_age_bars: int = 100) -> None:
+                 max_age_bars: int | None = None) -> None:
         self.setup_id = setup_id
         self.playbook = playbook
         self.direction = int(direction)
@@ -756,8 +757,13 @@ class SetupLifecycle:
         self.ob_bottom = float(ob_bottom)
         self.atr = float(atr)
         self.state = initial_state
-        self.max_age_bars = int(max_age_bars)
+        # Deprecated (owner 2026-12-12): age no longer expires a
+        # setup.  Kept on the record as the declared horizon
+        # evidence; death is conviction collapse via on_bar's
+        # validity verdict, or invalidation.
+        self.max_age_bars = max_age_bars
         self._age = 0
+        self.conviction: float | None = None
         self._sweep_low: float | None = None
         self._sweep_high: float | None = None
         self._booked: dict | None = None
@@ -793,14 +799,18 @@ class SetupLifecycle:
                                     else max(self._sweep_high, high))
 
     # ---------------------------------------------------------- driving
-    def on_bar(self, bar: dict) -> str:
+    def on_bar(self, bar: dict, *, conviction: float | None = None,
+               kill_floor: float = 0.35) -> str:
         """Drive the setup through one H1 bar; return the state.
 
         An H1 close through the far edge INVALIDATES the setup —
         terminally.  An intraday sweep past invalidation that does
         NOT close through puts the setup in WAIT_FOR_RECLAIM.  A
-        reclaim close (back inside) returns it to READY.  Ageing
-        past max_age_bars without firing EXPIRES it.
+        reclaim close (back inside) returns it to READY.  The
+        setup EXPIRES only when validity conviction (re-judged
+        each bar by execution/validity.py, passed in here)
+        collapses below the floor — never because bars passed
+        (owner 2026-12-12).  Age is counted as evidence only.
         """
         if self.state == "INVALIDATED":
             # Terminal — never resurrected.  But keep tracking the
@@ -824,10 +834,10 @@ class SetupLifecycle:
             return self.state
         if self.state == "WAIT_FOR_RECLAIM" and self._reclaimed(bar):
             self.state = "READY"
-            return self.state
-        if self._age > self.max_age_bars:
-            self.state = "EXPIRED"
-            return self.state
+        if conviction is not None:
+            self.conviction = float(conviction)
+            if float(conviction) < float(kill_floor):
+                self.state = "EXPIRED"
         return self.state
 
     # ---------------------------------------------------------- reclaim

@@ -412,7 +412,7 @@ def test_runner_wrongsided_expiry_records_miss():
     assert miss.entry_ref == pytest.approx(3720.80)
 
 
-def test_runner_sweep_expiry_records_miss():
+def test_runner_sweep_conviction_collapse_records_miss():
     from goldenswing.execution.opportunity import OpportunityTracker
 
     runner = _bare_runner()
@@ -428,8 +428,15 @@ def test_runner_sweep_expiry_records_miss():
         {"entry_clock": "M15"}, "limit", 3720.80, res, {})
     assert opp.state == "awaiting_confirmation"
     assert runner._missed.get(opp.key) is None
-    # Move past the 6-bar window and sweep: expiry records it.
-    runner._evaluation_now = lambda: NOW + timedelta(seconds=5401)
+    # Owner 2026-12-12: time passing records nothing — three
+    # days on, a sweep in a neutral context keeps it awaiting.
+    runner._evaluation_now = lambda: NOW + timedelta(days=3)
+    runner._sweep_refused_opportunities()
+    assert runner._missed.get(opp.key) is None
+    # Price closes through the invalidation: conviction
+    # collapses, the sweep expires it and records the miss.
+    runner._last_tick = {"bid": 3700.0, "ask": 3700.25,
+                         "mid": 3700.12}
     runner._sweep_refused_opportunities()
     miss = runner._missed.get(opp.key)
     assert miss is not None

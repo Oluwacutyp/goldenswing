@@ -123,13 +123,16 @@ def test_structural_verdicts_from_the_situation_state():
                              best_r=0.9, tf_state=bos_with)
     assert v2["structure_break"] is False
     assert v2["preserve"] is True
-    # Validity: the trend/H1 window is 16 bars.
+    # Validity (owner 2026-12-12): the 16-bar horizon alone
+    # never expires a working position (best 0.9R) — it is
+    # re-judged.  Horizon + stall (best 0.1R) expires.
     v3 = structural_verdicts(p, direction=1, elapsed_mgmt_bars=16,
                              best_r=0.9)
-    assert v3["validity_expired"] is True
-    v4 = structural_verdicts(p, direction=1, elapsed_mgmt_bars=15,
-                             best_r=0.9)
-    assert v4["validity_expired"] is False
+    assert v3["validity_expired"] is False
+    v4 = structural_verdicts(p, direction=1, elapsed_mgmt_bars=16,
+                             best_r=0.1)
+    assert v4["stall"] is True
+    assert v4["validity_expired"] is True
 
 
 # ------------------------------------------------- STATE 6 extension
@@ -535,7 +538,7 @@ def test_verdicts_run_per_position_on_its_own_clock(tmp_path):
     # elapsed — deep inside its 16-bar window.
     scalp_pos = _open(runner, 21, playbook="hot_scalp",
                       targets=(2015.0,))
-    scalp_pos.best_r = 0.5
+    scalp_pos.best_r = 0.1  # stalled past its horizon
     swing_pos = _open(runner, 22, playbook="qm_d1",
                       targets=(2060.0,))
     swing_pos.best_r = 0.5
@@ -557,8 +560,9 @@ def test_verdicts_run_per_position_on_its_own_clock(tmp_path):
     verdicts = {r["ticket"]: r for r in _journal_records(runner)
                 if r.get("type") == "management_verdict"}
     assert set(verdicts) == {21, 22}
-    # Same pass, same frames: the scalp's validity expired on
-    # ITS clock; the swing rides on its own.
+    # Same pass, same frames: the scalp is past its horizon
+    # AND stalled on ITS clock — validity expired; the swing
+    # rides on its own.  Horizon alone would not expire it.
     assert verdicts[21]["validity_expired"] is True
     assert verdicts[21]["horizon"] == "scalp"
     assert verdicts[21]["management_tf"] == "M5"

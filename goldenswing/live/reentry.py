@@ -197,9 +197,13 @@ class ReentryBook:
 
     A slot is armed by a hunted stop-out, lives until the price
     comes back into the zone (arrival -> the idea re-arms through
-    the normal trigger machinery), dies on a close through the
-    zone's far edge, lapses after ``expiry_bars`` H1 bars, and
-    never exceeds its attempt cap.  The book itself never places
+    the normal trigger machinery) or dies on a close through the
+    zone's far edge.  It never lapses by bar count (owner
+    2026-12-12: a valid idea can wait days for price to return;
+    ``expiry_bars`` is kept as declared-horizon evidence only)
+    and never exceeds its attempt cap — the cap is a risk
+    control (repeated re-entry into a defended zone is chasing),
+    not a validity judgment.  The book itself never places
     an order: re-arming registers a normal armed setup, and the
     trigger + judgment seam decides the entry like any other.
     """
@@ -269,8 +273,8 @@ class ReentryBook:
                 dead = False
             if dead:
                 continue
-            if current_h1_bar - int(slot.bar0) > self.expiry_bars:
-                continue
+            # No bar-count lapse: age (current_h1_bar - bar0) is
+            # evidence on the slot, never a kill.
             survivors.append(slot)
         self.slots = survivors
         return arrived
