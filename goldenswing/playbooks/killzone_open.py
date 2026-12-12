@@ -78,6 +78,22 @@ p90 2, max 23; 99% of MFE reached by bar 12; 48-bar max hold KEPT
 (a shorter hold is a follow-up A/B, not this lane's change).
 Absorption on the window: 134 absorbed / 48 partial / 9 none
 (scored evidence only; calibration out of scope).
+FLOOR-AWARE SELECTION (2026-12-12, scripts/floor_repair_replay.py,
+real MT5 export 2025-12-01 -> 2026-12-11, $0.24 spread, halves):
+the retest rule caps the pullback extreme within 0.5 ATR of the
+edge, so the produced invalidation (median 0.19x ATR) almost
+never clears the geometry floor — 18/198 passed, and the
+floor-passing subset earned +0.331R (n=18, PF 1.67).  Repair at
+production: when the pullback invalidation is inside 0.50x ATR,
+select the nearest structural level behind the edge in
+[0.50, 1.50]x ATR (confirmed swing / pre-range midpoint /
+opposite edge; common.floor_aware_invalidation), stop beyond
+it, target 1.5R of the repaired risk; abstain when no level
+qualifies.  Repaired population: 189 produced, all floor-pass,
++0.395R PF 1.84 total +74.6R, halves +0.504/+0.291 — expectancy
+above the old floor-passing subset, no dilution.  Entry-at-close
+was measured and rejected (-0.124R).  The floor is untouched.
+
 Executes.
 """
 from __future__ import annotations
@@ -91,7 +107,9 @@ from ..live.shared_mechanisms import (
     R_FLOOR, LadderDeclaration, declare_ladder)
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .common import (MAX_HOLD_BARS, STOP_BUFFER_ATR, TARGET_R, confirmed_swings, simulate_exit)
+from .common import (FLOOR_MIN_INVALIDATION_ATR, MAX_HOLD_BARS,
+                     STOP_BUFFER_ATR, TARGET_R, confirmed_swings,
+                     floor_aware_invalidation, simulate_exit)
 from ..live.atr import FrameAtr
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -392,30 +410,54 @@ class _Engine:
                 and float(c[t]) >= br["edge"]:
             setup = self._setup(arm, a, t, o, h, l, c, v)
             self.armed = None
-            if collect:
+            if collect and setup is not None:
                 out.append(setup)
         elif d == -1 and float(h[t]) >= br["edge"] \
                 and float(h[t]) <= br["edge"] + tol \
                 and float(c[t]) <= br["edge"]:
             setup = self._setup(arm, a, t, o, h, l, c, v)
             self.armed = None
-            if collect:
+            if collect and setup is not None:
                 out.append(setup)
         return out
 
     @staticmethod
     def _setup(arm: dict, a: float, t: int, o, h, l, c,
-               v=None) -> dict:
+               v=None) -> dict | None:
         br = arm["breakout"]
         d = br["direction"]
-        if d == 1:
-            entry = br["edge"]
-            invalidation = arm["pullback"]
-            stop = invalidation - STOP_BUFFER_ATR * a
-        else:
-            entry = br["edge"]
-            invalidation = arm["pullback"]
-            stop = invalidation + STOP_BUFFER_ATR * a
+        entry = br["edge"]
+        invalidation_orig = arm["pullback"]
+        invalidation = invalidation_orig
+        # Floor-aware selection (2026-12-12, measured — see
+        # module docstring): the retest rule caps the pullback
+        # extreme within 0.5 ATR of the edge, so the produced
+        # invalidation almost never clears the geometry floor
+        # (18/198 passed).  When it does not, select the
+        # nearest structural level behind the edge that does
+        # (confirmed swing, pre-range midpoint, opposite edge);
+        # abstain when none qualifies.  The floor itself is
+        # untouched.
+        floor_repair = None
+        if (entry - invalidation) * d \
+                < FLOOR_MIN_INVALIDATION_ATR * a:
+            midpoint = (arm["pre_low"] + arm["pre_high"]) / 2.0
+            opposite = arm["pre_low"] if d == 1 else arm["pre_high"]
+            structural = floor_aware_invalidation(
+                h, l, entry, d, a, t,
+                extra_levels=(midpoint, opposite))
+            if structural is None:
+                return None
+            floor_repair = {
+                "invalidation_orig": float(invalidation_orig),
+                "invalidation_orig_atr": round(
+                    (entry - invalidation_orig) * d / a, 3),
+                "invalidation_structural": float(structural),
+                "invalidation_structural_atr": round(
+                    (entry - structural) * d / a, 3),
+                "source": "structural_level"}
+            invalidation = structural
+        stop = invalidation - d * STOP_BUFFER_ATR * a
         risk = (entry - stop) * d
         # Nina ladder, declared at the entry bar from swings
         # confirmed by then (first opposing pool/structure >= the
@@ -438,6 +480,7 @@ class _Engine:
             "breakout_idx": br["idx"], "retest_idx": t, "atr": a,
             "ladder": ladder.journal(),
             "absorption": absorption,
+            "floor_repair": floor_repair,
         }
 
     def to_dict(self) -> dict:
@@ -506,7 +549,10 @@ class KillzoneOpenPlaybook(Playbook):
     context_description = (
         "XAUUSD H1, London-open and NY-open (first overlap bar) sessions "
         "only. Entry at the broken pre-range edge; stop beyond the "
-        "pullback extreme +/- 0.25 ATR; target 1.5R (control arm) or "
+        "pullback extreme +/- 0.25 ATR, or beyond the nearest "
+        "structural level when the pullback sits inside the "
+        "geometry floor (floor-aware selection, 2026-12-12); "
+        "target 1.5R (control arm) or "
         "the Nina ladder TP1/TP2/open runner (ladder arm — see "
         "DEFAULT_EXIT_MODE); invalidation is a close through the "
         "pullback extreme; 48-bar max hold."

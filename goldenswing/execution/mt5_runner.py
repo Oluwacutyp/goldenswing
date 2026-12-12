@@ -3035,6 +3035,8 @@ class MT5Runner:
                         try:
                             if hasattr(pb, "set_h4_frame"):
                                 pb.set_h4_frame(frames.get("H4"))
+                            if hasattr(pb, "set_stack_frames"):
+                                pb.set_stack_frames(frames)
                             if hasattr(pb, "set_situation"):
                                 restore["situation"] = getattr(
                                     pb, "_situation", None)
@@ -20716,6 +20718,8 @@ class MT5Runner:
         # here — no H4-resample fallback anywhere on this path).
         if hasattr(pb, "set_h4_frame"):
             pb.set_h4_frame(self._stack.frames.get("H4"))
+        if hasattr(pb, "set_stack_frames"):
+            pb.set_stack_frames(self._stack.frames)
         # Positional, as before: playbook live_signal signatures name
         # the frame parameter differently (df / frame).
         if injected_sig is not None:
@@ -23424,17 +23428,51 @@ class MT5Runner:
                     'desk-evaluation failure note (journal write itself failed)', exc)
             return None
 
-    def _place_live_order(self, pb, sig, stats: dict,
-                          verdict: dict | None = None,
-                          entry_bar: int | None = None,
-                          is_layer: bool = False,
-                          layer_lots: float | None = None,
-                          funding_events: list | None = None,
-                          score=None, zone_d: dict | None = None,
-                          funding=None,
-                          signal_ctx: dict | None = None,
-                          intent: dict | None = None
-                          ) -> None:
+    def _place_live_order(self, pb, sig, stats: dict, **kwargs) -> None:
+        """Order placement + desk-active hygiene (funnel seam lane).
+
+        The desk records a PROPOSE in its active set at the shared
+        boundary; only a position close used to clear it, so a
+        proposal whose order then died downstream (r_floor,
+        duplicate working, friction, guards) stayed active and
+        absorbed/held later proposals at the same level (seam
+        replay 2026-10-05..09: 9 desk refusals, 4 of them a
+        playbook against its own stale entry).  When this call
+        placed no new position and no new pending, the proposal
+        never became a trade — release the desk's active entry.
+        A placed pending keeps the entry until fill-close or
+        cancel (_cancel_pending releases it)."""
+        _tickets_before = set(self.tick_manager.tickets())
+        _pending_before = set(self._pending_orders)
+        try:
+            return self._place_live_order_inner(
+                pb, sig, stats, **kwargs)
+        finally:
+            if getattr(sig, "desk_decision", None) == "PROPOSE" \
+                    and set(self.tick_manager.tickets()) \
+                    == _tickets_before \
+                    and set(self._pending_orders) \
+                    == _pending_before:
+                try:
+                    self._desk.close_active(pb.name)
+                except Exception as exc:  # noqa: BLE001
+                    self._swallow_note(
+                        'desk_active_release',
+                        'desk active release after downstream '
+                        'refusal (stale entry may absorb later '
+                        'proposals)', exc)
+
+    def _place_live_order_inner(self, pb, sig, stats: dict,
+                                verdict: dict | None = None,
+                                entry_bar: int | None = None,
+                                is_layer: bool = False,
+                                layer_lots: float | None = None,
+                                funding_events: list | None = None,
+                                score=None, zone_d: dict | None = None,
+                                funding=None,
+                                signal_ctx: dict | None = None,
+                                intent: dict | None = None
+                                ) -> None:
         """Setup-dependent order selection + placement.
 
         The order type is chosen by where price is vs the entry level
@@ -24828,6 +24866,27 @@ class MT5Runner:
             return False
         if res.ok:
             del self._pending_orders[ticket]
+            # Desk hygiene (funnel seam lane): the cancelled
+            # pending was the desk's active proposal for this
+            # playbook; release it unless the playbook still
+            # holds a position or another pending, so later
+            # proposals are not absorbed/held by a dead entry.
+            try:
+                _pb = str(getattr(state, "playbook", "") or "")
+                if _pb and not any(
+                        str(getattr(s, "playbook", "")) == _pb
+                        for s in self._pending_orders.values()) \
+                        and not any(
+                            self._playbook_from_alert_id(
+                                getattr(self.tick_manager.position(t),
+                                        "alert_id", "") or "") == _pb
+                            for t in self.tick_manager.tickets()):
+                    self._desk.close_active(_pb)
+            except Exception as exc:  # noqa: BLE001
+                self._swallow_note(
+                    'desk_active_release_cancel',
+                    'desk active release on pending cancel '
+                    '(stale entry may absorb later proposals)', exc)
             stats["pending_cancelled"] = stats.get(
                 "pending_cancelled", 0) + 1
             self.journal.log_note(
@@ -27884,6 +27943,15 @@ class MT5Runner:
             if hasattr(pb, "set_h4_frame"):
                 pb.set_h4_frame(
                     self._stack.frames.get("H4")
+                    if self._stack is not None else None)
+            # Funnel lane 2026-12-12: narrative reads the whole
+            # stack (HTF zone leg + M15 entry frame); without this
+            # threading every production evaluation hit its
+            # degraded single-frame refusal and the chain machine
+            # never ran live.
+            if hasattr(pb, "set_stack_frames"):
+                pb.set_stack_frames(
+                    self._stack.frames
                     if self._stack is not None else None)
             # Slice S6 (audit §5(c)): a playbook whose HTF
             # regime read sits above its formation clock (the

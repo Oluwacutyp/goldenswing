@@ -88,9 +88,15 @@ from goldenswing.playbooks.turtle_soup import (
 DATA = Path(__file__).resolve().parents[1] / "data" \
     / "OANDA_XAU_USD_H1_20241001_20261012.csv"
 
+# Floor-aware selection 2026-12-12 (scripts/floor_repair_replay.py):
+# inversion's invalidation is the gap width (median 0.33x ATR;
+# 199/624 passed the geometry floor on the MT5 export); the
+# producer now selects the nearest confirmed swing in
+# [0.50, 1.50]x ATR or abstains.  Re-measured on this OANDA
+# window: 1070 trades, +138.3R, PF 1.22, halves +36.4/+101.9.
 RECORDED = {
-    "inversion": {"trades": 1282, "total_r": 118.3, "pf": 1.14,
-                  "h1": 105.9, "h2": 12.4},
+    "inversion": {"trades": 1070, "total_r": 138.3, "pf": 1.22,
+                  "h1": 36.4, "h2": 101.9},
     "turtle_soup": {"trades": 78, "total_r": 2.1, "pf": 1.07,
                     "h1": -0.0, "h2": 2.1},
 }
@@ -193,19 +199,23 @@ def test_inversion_htf_gate_experiment():
         arms[mode] = _arm(kept, mid)
         _print_arm(f"inversion gate {mode}", arms[mode])
     # The gate must THIN the book: every gated arm fires strictly
-    # fewer trades than the 1282-trade control (thinning is the fix).
+    # fewer trades than the 1070-trade control (thinning is the fix).
     for mode, arm in arms.items():
-        assert arm["full"]["trades"] < 1282, mode
+        assert arm["full"]["trades"] < 1070, mode
         assert arm["full"]["trades"] >= 0
     # Pre-registered decision: only the primary arm (htf_fresh) can
     # restore the edge, and only if it clears the bar on both
-    # halves.  The experiment did NOT restore it (restored is
-    # False) — but the live flag no longer follows the experiment:
-    # no-shadow owner order 2026-12-10, the playbook is live
-    # while the HTF-gate fix work runs.
+    # halves.  On the unrepaired population it did NOT restore.
+    # Floor-aware selection (2026-12-12) changed the population:
+    # htf_fresh now reads 267 trades, +28.7R, PF 1.17, halves
+    # PF 1.23/1.12 — restored is True.  The gate itself is NOT
+    # wired here (its expectancy +0.11R does not beat the ungated
+    # repaired +0.13R on this window; wiring it is its own
+    # measured decision) — the live flag never followed the
+    # experiment either way (no-shadow owner order 2026-12-10).
     restored = _restored(arms["htf_fresh"])
     print(f"\ninversion primary arm htf_fresh restored={restored}")
-    assert restored is False
+    assert restored is True
     assert InversionPlaybook.live is True
 
 
@@ -258,7 +268,7 @@ def test_inversion_family_measurement():
     cands = InversionPlaybook().candidates(_ctx(df))
     m = family_measurement(df, cands)
     print(f"\ninversion family measurement: {m}")
-    assert m["trades"] == len(cands) == 1282
+    assert m["trades"] == len(cands) == 1070
     assert 0.0 <= m["target_reach_1r"] <= 1.0
     assert 0.0 <= m["target_reach_1_5r"] <= 1.0
     assert m["target_reach_1r"] >= m["target_reach_1_5r"]
@@ -288,7 +298,7 @@ def test_inversion_live_playbook_still_grades():
     # (no-shadow owner order 2026-12-10).
     df = _load_oanda()
     cands = InversionPlaybook().candidates(_ctx(df))
-    assert len(cands) == 1282
+    assert len(cands) == 1070
     assert InversionPlaybook.live is True
 
 

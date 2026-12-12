@@ -70,9 +70,19 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
 # Re-measured on this OANDA window: 391 trades, +249.5R, PF 2.53,
 # halves +133.2/+116.3 (asia 141, london 80, overlap 102, NY 68).
 #   judas_swing:    97 trades,  +48.2R, PF 2.01, halves +21.5/+26.7
+# Floor-aware selection 2026-12-12 (scripts/floor_repair_replay.py):
+# killzone's pullback invalidation sat inside the geometry floor
+# (18/198 passed on the MT5 export); the producer now selects the
+# nearest structural level in [0.50, 1.50]x ATR or abstains.
+# Re-measured on this OANDA window: 371 trades, +180.3R, PF 2.12,
+# halves +87.3/+93.1.  Total R is lower than the unrepaired
+# population because risk is wider — the unrepaired population
+# mostly never traded live (floor-refused), so the live-relevant
+# comparison is the MT5 floor-passing subset (+0.331R n=18) vs
+# repaired (+0.395R n=189).
 RECORDED = {
-    "killzone_open": {"trades": 391, "total_r": 249.5, "pf": 2.53,
-                      "h1": 133.2, "h2": 116.3},
+    "killzone_open": {"trades": 371, "total_r": 180.3, "pf": 2.12,
+                      "h1": 87.3, "h2": 93.1},
     "judas_swing": {"trades": 97, "total_r": 48.2, "pf": 2.01,
                     "h1": 21.5, "h2": 26.7},
 }
@@ -201,7 +211,9 @@ KZ_LADDER = (
         (102.5, 104.0, 102.0, 103.5),   # 16: runs, no leg hit yet
         (103.5, 105.0, 103.0, 104.5),   # 17: runs, no leg hit yet
         (104.5, 106.5, 104.0, 105.0),   # 18: TP1 (105.5) + TP2 hit
-        (105.0, 105.5, 101.0, 101.5),   # 19: close < invalidation
+        (105.0, 105.5, 99.0, 99.5),     # 19: close < invalidation
+        # (repaired structural invalidation is the pre-range low
+        # 100.0 — floor-aware selection 2026-12-12)
     ]
 )
 
@@ -242,22 +254,23 @@ JUDAS_LADDER = (
 
 # ======================================================= failing-first: ladder
 def test_killzone_ladder_tp1_is_first_opposing_pool():
-    """TP1 is the first opposing pool (confirmed swing high 105.5),
-    NOT the fixed 1.5R target — the old behaviour (target == 1.5R)
-    is wrong for this setup."""
+    """TP1 is declared from structure ahead.  Under floor-aware
+    selection (2026-12-12) the repaired risk is wider, so the
+    confirmed swing high 105.5 sits inside the 1.50R floor and
+    TP1 is the floor rung itself (105.82); the ladder still
+    banks TP1 and exits the runner on the invalidation close."""
     df = _df(KZ_LADDER)
     pb = KillzoneOpenPlaybook()
     cands = pb.candidates(_ctx(df), exit_mode="ladder")
     assert len(cands) == 1
     ctx = cands[0].context
     assert "ladder" in ctx, "ladder declaration missing from context"
-    assert ctx["ladder"]["tp1"] == pytest.approx(105.5)
+    assert ctx["ladder"]["tp1"] == pytest.approx(105.82, abs=0.01)
     assert ctx["ladder"]["legs"][0]["r_multiple"] >= R_FLOOR
-    # The fixed-1.5R control on the same frame banks 1.5R at bar 16;
-    # the ladder rides past it: TP1 hit at bar 18, runner exits on
-    # the invalidation close at bar 19.
+    # TP1 hit at bar 18, runner exits on the invalidation close
+    # at bar 19: banked 0.5 x 1.5R plus the runner's loss.
     assert cands[0].outcome.exit_reason == "invalidation"
-    assert cands[0].outcome.r_net > TARGET_R
+    assert cands[0].outcome.r_net == pytest.approx(0.26, abs=0.02)
 
 
 def test_killzone_control_still_fixed_1p5r():
@@ -270,7 +283,11 @@ def test_killzone_control_still_fixed_1p5r():
     assert cands[0].outcome.r_net == pytest.approx(TARGET_R)
     assert cands[0].outcome.exit_reason == "target"
     assert cands[0].context["entry"] == pytest.approx(102.0)
-    assert cands[0].context["invalidation"] == pytest.approx(101.8)
+    # Repaired structural invalidation (pre-range low);
+    # the pullback extreme 101.8 rides floor_repair.
+    assert cands[0].context["invalidation"] == pytest.approx(100.0)
+    assert cands[0].context["floor_repair"][
+        "invalidation_orig"] == pytest.approx(101.8)
 
 
 def test_judas_ladder_tp1_is_first_opposing_pool():
@@ -442,7 +459,7 @@ def test_killzone_entry_untouched_in_both_arms():
     for cand in (ctrl, lad):
         assert cand.signal_index == 15
         assert cand.context["entry"] == pytest.approx(102.0)
-        assert cand.context["invalidation"] == pytest.approx(101.8)
+        assert cand.context["invalidation"] == pytest.approx(100.0)
         assert cand.direction == 1
         assert cand.context["session"] == "london"
         assert cand.context["breakout_idx"] == 14

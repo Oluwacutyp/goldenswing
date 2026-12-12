@@ -505,16 +505,25 @@ def advance(state: NarrativeState, frames: dict,
     refresh with the full stack.  Pure: no I/O, no fabricated
     counts — every transition names its evidence.
     """
+    # The MAJOR zones are a pure function of the HTF slices in
+    # ``frames`` — identical on every transition iteration of this
+    # refresh.  Seed the store ONCE per advance, not once per
+    # transition (measured 2026-12-12, funnel lane: ~2.1s per
+    # _major_zones call on the export frames, up to 8 calls per
+    # advance — the batch chain scan could not finish a year).
+    zones = _major_zones(_frames_for(frames))
     for _ in range(8):
         before = state.state
-        state = _advance_once(state, frames, regime=regime)
+        state = _advance_once(state, frames, regime=regime,
+                              zones=zones)
         if state.state == before:
             break
     return state
 
 
 def _advance_once(state: NarrativeState, frames: dict,
-                  *, regime: str = "unknown") -> NarrativeState:
+                  *, regime: str = "unknown",
+                  zones: list | None = None) -> NarrativeState:
     frames = _frames_for(frames)
     if not frames:
         return state
@@ -525,7 +534,8 @@ def _advance_once(state: NarrativeState, frames: dict,
     atr = _htf_atr(frames, entry)
     if atr <= 0:
         return state
-    zones = _major_zones(frames)
+    if zones is None:
+        zones = _major_zones(frames)
     # Dynamic ATR Regime (live/atr_regime.py): all ATR-based
     # thresholds scale with CURRENT ATR.  HIGH/EXTREME raises
     # the displacement bar (1.75x), the volume bar (2.0x), and

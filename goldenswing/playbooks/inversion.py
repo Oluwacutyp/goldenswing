@@ -66,6 +66,20 @@ Per-family measurement on the control (family_measurement): mean
 MFE 1.80R, mean MAE 0.80R, target reach 66.3% at 1.0R / 55.4% at
 1.5R, median hold 1 bar.  The score was never calibrated OOS
 (SCORE_CALIBRATED = False).
+
+FLOOR-AWARE SELECTION (2026-12-12, scripts/floor_repair_replay.py,
+real MT5 export 2025-12-01 -> 2026-12-11, $0.24 spread, halves):
+the invalidation distance is the gap width (median 0.33x ATR),
+so most produced setups die at the geometry floor — 199/624
+passed, floor-passing subset +0.143R (n=199, PF 1.24).  Repair
+at production: when the gap is inside 0.50x ATR, select the
+nearest confirmed swing behind the entry in [0.50, 1.50]x ATR
+(common.floor_aware_invalidation), stop beyond it, target 1.5R
+of the repaired risk; abstain when no swing qualifies.
+Repaired population: 529 produced, all floor-pass, +0.177R
+PF 1.30 total +93.8R, halves +0.030/+0.304 — expectancy above
+the old floor-passing subset, no dilution.  Entry-at-close was
+measured and rejected (-0.078R).  The floor is untouched.
 """
 from __future__ import annotations
 
@@ -76,7 +90,9 @@ from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
 from ..v2_confluence.fvg import FVGTracker
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, simulate_exit)
+from .common import (FLOOR_MIN_INVALIDATION_ATR, STOP_BUFFER_ATR,
+                     TARGET_R, floor_aware_invalidation,
+                     simulate_exit)
 from ..live.atr import FrameAtr
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -154,28 +170,55 @@ class _Engine:
                     elif h[t] >= rec["bottom"]:
                         self.consumed.add(key)
                         if collect:
-                            out.append(self._setup(rec, a, t, -1))
+                            setup = self._setup(rec, a, t, -1, h, l)
+                            if setup is not None:
+                                out.append(setup)
                 else:
                     if c[t] < rec["bottom"]:
                         self.consumed.add(key)
                     elif l[t] <= rec["top"]:
                         self.consumed.add(key)
                         if collect:
-                            out.append(self._setup(rec, a, t, 1))
+                            setup = self._setup(rec, a, t, 1, h, l)
+                            if setup is not None:
+                                out.append(setup)
         return out
 
     @staticmethod
-    def _setup(rec: dict, a: float, t: int, direction: int) -> dict:
+    def _setup(rec: dict, a: float, t: int, direction: int,
+               h, l) -> dict | None:
         # Entry at the near edge (the side price retests from);
         # stop beyond the far edge; invalidation = reclaim close.
         if direction == -1:  # inverted bullish FVG -> short
             entry = rec["bottom"]
-            stop = rec["top"] + STOP_BUFFER_ATR * a
             invalidation = rec["top"]
         else:  # inverted bearish FVG -> long
             entry = rec["top"]
-            stop = rec["bottom"] - STOP_BUFFER_ATR * a
             invalidation = rec["bottom"]
+        # Floor-aware selection (2026-12-12, measured — see
+        # module docstring): the invalidation distance is the
+        # gap width, median 0.33x ATR, so most produced setups
+        # die at the geometry floor (199/624 passed).  When the
+        # gap is too thin, select the nearest confirmed swing
+        # behind the entry that clears the floor; abstain when
+        # none qualifies.  The floor itself is untouched.
+        floor_repair = None
+        if (entry - invalidation) * direction \
+                < FLOOR_MIN_INVALIDATION_ATR * a:
+            structural = floor_aware_invalidation(
+                h, l, entry, direction, a, t)
+            if structural is None:
+                return None
+            floor_repair = {
+                "invalidation_orig": float(invalidation),
+                "invalidation_orig_atr": round(
+                    (entry - invalidation) * direction / a, 3),
+                "invalidation_structural": float(structural),
+                "invalidation_structural_atr": round(
+                    (entry - structural) * direction / a, 3),
+                "source": "structural_level"}
+            invalidation = structural
+        stop = invalidation - direction * STOP_BUFFER_ATR * a
         risk = (entry - stop) * direction
         return {
             "direction": direction, "entry": float(entry),
@@ -185,6 +228,7 @@ class _Engine:
             "zone_formed_idx": rec["formed_idx"],
             "inversion_idx": rec["inversion_idx"],
             "retest_idx": t, "atr": a,
+            "floor_repair": floor_repair,
         }
 
     def to_dict(self) -> dict:

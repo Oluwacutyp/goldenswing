@@ -12,12 +12,22 @@ machine (``live/narrative.py``, advanced on every TF-close
 refresh with the FULL stack) is the same machine; this playbook
 is its trigger-path / backtest surface.
 
-``live_signal`` reads multi-TF frames from ``df.attrs["frames"]``
-when the runner attaches them.  A bare single frame — or any stack
-without an HTF leg (H4/D1/W1/MN1) — is DEGRADED and the playbook
-REFUSES to fire (roster §16c): a chain without its HTF leg is not
-the chain.  The old docstring's "can still arm on its swings"
-degradation is removed: it never fires, it is refused.
+``live_signal`` reads multi-TF frames threaded by the runner via
+:meth:`NarrativePlaybook.set_stack_frames` (the set_h4_frame idiom)
+or attached as ``df.attrs["frames"]`` (the intelligence slice
+shape).  A bare single frame — or any stack without an HTF leg
+(H4/D1/W1/MN1) — is DEGRADED and the playbook REFUSES to fire
+(roster §16c): a chain without its HTF leg is not the chain.  The
+old docstring's "can still arm on its swings" degradation is
+removed: it never fires, it is refused.
+
+THREADING FIX (funnel lane, 2026-12-12): until this fix NO runner
+path threaded frames into this playbook — the scheduled roster
+scan, the trigger path and warmup all handed it a bare H1 frame,
+so every production evaluation hit the degraded refusal and the
+chain machine never ran live at all (only the intelligence slice
+attached ``attrs["frames"]``).  The runner now threads the stack
+frames at all three seams, exactly like ``set_h4_frame``.
 
 ROSTER Wave-3 Group G verdict (audit §16, measured 2026-12-10):
 the chain was wired through its own STATE 5 ladder and run over
@@ -287,8 +297,11 @@ def _entry_frame(frames: dict):
     return None
 
 
-def _frames_from(df, states=None) -> dict:
+def _frames_from(df, states=None, threaded: dict | None = None) -> dict:
     frames: dict = {}
+    if threaded:
+        frames.update({k: v for k, v in threaded.items()
+                       if v is not None and len(v)})
     if df is not None:
         try:
             attached = dict(getattr(df, "attrs", {}) or {}).get(
@@ -379,6 +392,23 @@ class NarrativePlaybook(Playbook):
     session_scope = "any"
     hunting_ground = HuntingGround()
 
+    def __init__(self) -> None:
+        # Multi-TF stack threaded by the runner (set_stack_frames);
+        # None = nothing threaded, degraded refusal stands.
+        self._stack_frames: dict | None = None
+
+    def set_stack_frames(self, frames) -> None:
+        """Thread the runner's timeframe stack (the set_h4_frame
+        idiom).  Cheap (stores the dict reference); the chain
+        machine reads the frames it needs per evaluation.  Called
+        by the runner on every scan/trigger evaluation — the stack
+        frames grow as bars close, so the reference is re-threaded
+        rather than held stale."""
+        self._stack_frames = dict(frames) if frames else None
+
+    def _threaded(self) -> dict | None:
+        return self._stack_frames
+
     def _chain_state(self, frames: dict,
                      state: NarrativeState | None = None
                      ) -> NarrativeState:
@@ -401,7 +431,7 @@ class NarrativePlaybook(Playbook):
         candidate, which is why narrative had no validation
         numbers at all.)
         """
-        frames_full = _frames_from(df)
+        frames_full = _frames_from(df, threaded=self._threaded())
         h1 = frames_full.get("H1")
         if h1 is None or len(h1) == 0:
             return []
@@ -425,9 +455,9 @@ class NarrativePlaybook(Playbook):
     def live_signal(self, states: list, t: int, df=None) -> list:
         if df is None or len(df) == 0:
             return []
-        if _is_degraded(df):
+        frames = _frames_from(df, threaded=self._threaded())
+        if _is_degraded(frames=frames):
             return []
-        frames = _frames_from(df)
         state = self._chain_state(frames)
         if state.state != ENTRY:
             return []
@@ -460,7 +490,8 @@ class NarrativePlaybook(Playbook):
         df = ctx.df
         if df is None or len(df) < 40:
             return []
-        if _is_degraded(df):
+        if _is_degraded(frames=_frames_from(
+                df, threaded=self._threaded())):
             return []
         out: list[Candidate] = []
         for _, sig, state in self._scan_episodes(df):
@@ -494,9 +525,9 @@ class NarrativePlaybook(Playbook):
             if _is_degraded(frames=frames):
                 return None
         elif isinstance(bars, pd.DataFrame):
-            if _is_degraded(bars):
+            frames = _frames_from(bars, threaded=self._threaded())
+            if _is_degraded(frames=frames):
                 return None
-            frames = _frames_from(bars)
         else:
             return None
         state = self._chain_state(frames)

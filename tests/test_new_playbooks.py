@@ -270,7 +270,12 @@ def test_killzone_london_open_breakout_retest():
     sig = KillzoneOpenPlaybook().candidates(_ctx(df))[0].outcome.signal
     assert sig.direction == 1
     assert sig.entry_ref == pytest.approx(102.0)  # broken Asia high
-    assert sig.invalidation == pytest.approx(101.8)  # pullback extreme
+    # Floor-aware selection (2026-12-12): pullback extreme 101.8
+    # sits inside the geometry floor, so the invalidation is the
+    # nearest structural level (pre-range midpoint 101.0).
+    assert sig.invalidation == pytest.approx(101.0)
+    assert sig.live_context["floor_repair"][
+        "invalidation_orig"] == pytest.approx(101.8)
 
 
 def test_killzone_no_retest_within_window():
@@ -293,7 +298,9 @@ def test_killzone_wrong_session_rejected_by_gate():
     ctx = _ctx(_df(KZ_LONDON, start="2026-01-04 17:00"))
     sig = pb.candidates(ctx)[0].outcome.signal
     assert sig.live_context["session"] == "london"
-    tampered = dict(sig.live_context, session="asia")
+    # "off" is the gated session (asia/london/overlap/newyork all
+    # arm since the 2026-12-12 session extension).
+    tampered = dict(sig.live_context, session="off")
     ok, _reason = pb.check_live_signal(sig, ctx, tampered)
     assert ok is False
 

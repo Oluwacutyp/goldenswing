@@ -704,3 +704,41 @@ def test_desk_decision_carries_calibrated_conviction():
     assert decision.assessment.conviction is not None
     assert abs(decision.assessment.conviction - 56.78) < 0.1
     assert decision.assessment.conviction_evidence["n"] == 18
+
+
+# ------------------------------------------- stale active (funnel seam lane)
+
+def test_playbook_never_absorbed_by_its_own_stale_proposal():
+    """Seam replay 2026-10-05..09: owner_shape was absorbed by
+    owner_shape (x3) and sweep_reversal conflict-lost to itself —
+    a PROPOSE whose order then died downstream (r_floor / pending
+    cancel) stayed in _active forever, since only a position close
+    cleared it.  A playbook's newest proposal supersedes its own
+    stale active entry; it can never absorb/conflict itself."""
+    from goldenswing.execution.consolidated_desk import ConsolidatedDesk
+    desk = ConsolidatedDesk()
+    first = desk.evaluate(_proposal(playbook="owner_shape"))
+    assert first.decision == "PROPOSE"
+    # Same playbook, same level, now HIGH risk (the replay shape:
+    # MEDIUM stale beats HIGH fresh).
+    second = desk.evaluate(
+        _proposal(playbook="owner_shape", htf_agrees=False))
+    assert second.decision == "PROPOSE"
+    # Opposite direction from the same playbook also supersedes.
+    third = desk.evaluate(
+        _proposal(playbook="owner_shape", direction=-1,
+                  htf_agrees=False, entry=4200.0, stop=4205.0,
+                  tp1=4192.5, tp2=4190.0))
+    assert third.decision == "PROPOSE"
+
+
+def test_other_playbook_still_absorbed_by_active():
+    """Supersede is self-only: a different playbook at the same
+    level is still absorbed by the active better-risk proposal."""
+    from goldenswing.execution.consolidated_desk import ConsolidatedDesk
+    desk = ConsolidatedDesk()
+    assert desk.evaluate(
+        _proposal(playbook="owner_shape")).decision == "PROPOSE"
+    other = desk.evaluate(
+        _proposal(playbook="qm_m5", htf_agrees=False))
+    assert other.decision == "ABSORBED"

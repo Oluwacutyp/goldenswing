@@ -547,6 +547,16 @@ class ConsolidatedDesk:
             return decision
         # Conflict resolution against active proposals.
         for name, active in list(self._active.items()):
+            if name == proposal.playbook:
+                # A playbook never absorbs/conflicts ITSELF: its
+                # newest proposal supersedes its own active entry
+                # (seam replay 2026-10-05..09 — owner_shape
+                # absorbed by owner_shape x3, sweep_reversal
+                # conflict-lost to itself, because a PROPOSE whose
+                # order died downstream stayed active; only a
+                # position close cleared it).  The PROPOSE below
+                # overwrites _active[playbook] with this proposal.
+                continue
             if not self._overlaps(proposal, active):
                 continue
             active_risk = classify_trade_risk(active)

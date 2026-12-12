@@ -177,3 +177,55 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     if summary["pf"] < MIN_PF:
         return False, f"PF {summary['pf']:.2f} (bar >= {MIN_PF})"
     return True, "clears the historical bar"
+
+
+#: Geometry-floor legs (execution/geometry_floor.py — measured,
+#: fail-closed, NOT loosened by producer-side repair): a setup
+#: whose invalidation sits inside 0.50x ATR or whose first
+#: target sits inside 1.00x ATR never becomes a TAKE.
+FLOOR_MIN_INVALIDATION_ATR = 0.50
+FLOOR_MIN_TARGET_ATR = 1.00
+#: Farthest structural invalidation a floor repair may select,
+#: in ATR.  Measured 2026-12-12 (scripts/floor_repair_replay.py,
+#: real MT5 export, $0.24 spread, halves): cap 1.50 beats cap
+#: 2.00 on expectancy for both wired producers (killzone_open
+#: +0.395R n=189 vs +0.385R n=195; inversion +0.177R n=529 vs
+#: +0.172R n=579) at a small total-R cost — the nearer
+#: structural level is the thesis, the farther one is a
+#: different trade.
+STRUCTURAL_INVALIDATION_CAP_ATR = 1.50
+
+
+def floor_aware_invalidation(high, low, entry: float,
+                             direction: int, atr: float,
+                             entry_bar: int,
+                             extra_levels=()) -> float | None:
+    """Nearest structural level behind ``entry`` that clears
+    the geometry floor's invalidation leg.
+
+    The candidate pool is confirmed fractal swings on the
+    adverse side (confirmed by ``entry_bar`` — causal, no
+    repainting) plus any playbook-structural ``extra_levels``
+    (e.g. killzone's pre-range midpoint / opposite edge).
+    Returns the nearest level whose distance sits in
+    [0.50, 1.50]x ATR, or None when no structural level
+    qualifies — the producer then abstains instead of emitting
+    geometry the desk floor will refuse.  This selects among
+    real levels; it never invents a price at the floor.
+    """
+    if atr <= 0 or direction not in (1, -1):
+        return None
+    highs, lows = confirmed_swings(high, low, entry_bar - 3)
+    if direction > 0:
+        pool = [p for _i, p in lows if p < entry]
+    else:
+        pool = [p for _i, p in highs if p > entry]
+    pool += [float(p) for p in extra_levels
+             if p is not None and (entry - float(p)) * direction > 0]
+    for level in sorted(set(pool),
+                        key=lambda p: (entry - p) * direction):
+        dist_atr = (entry - level) * direction / atr
+        if FLOOR_MIN_INVALIDATION_ATR <= dist_atr \
+                <= STRUCTURAL_INVALIDATION_CAP_ATR:
+            return float(level)
+    return None
