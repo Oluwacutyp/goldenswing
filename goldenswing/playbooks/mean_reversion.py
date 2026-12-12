@@ -51,13 +51,36 @@ the family's arm stream carries a ``regime_refused``
 record with the gate's reason (Pass 9 grades what
 this family refused and why).
 
-Divergence (SPEC §6.4 names it an input) rides as
-RECORDED EVIDENCE from the situation's per-TF
-momentum block when a snapshot is threaded — never
-a detector gate: re-deriving the feature inside the
-detector would fork it, and the stall trio (value
-not following + momentum quality + no close
-progress) is the family's stated evidence.
+Divergence (SPEC §6.4 names it an input) rides as a WEIGHED
+VERDICT on the signal: the situation's per-TF momentum read
+when a snapshot is threaded, else the formation frame's own
+read at the decision bar via the situation's own
+``build_tf_state`` (the same function the situation engine
+runs — never a re-derivation inside the detector).  The
+verdict is for / against / none / absent against the fade
+direction, from the RSI family's own semantics (regular =
+reversal, hidden = continuation; the direction field is the
+read's implied direction).  Whether the verdict refuses a
+signal is decided by the family's measured hit-rate (the
+REVERSION lane record's pre-registered adoption rules), never
+by an invented threshold — until measured it is evidence on
+the signal, weighed only where the measurement supports it.
+
+Absorption is UNMEASURABLE on MT5 tick volume (audit gap 8
+root cause: it needs resting + traded volume at a level and
+tick volume has neither) and is labeled so on every signal —
+never faked.  The stall trio stays the entry evidence:
+exhaustion evidence, not absorption at a level.
+
+The management clock is PER INSTANCE (audit §4(e)): an M5
+instance is managed on its trigger clock (M5) — the scalp
+profile's numbers are trigger bars and the turn window's own
+scale is 24 M5 bars — while an M15 instance keeps the
+formation clock (H1), whose closes its thesis terms name.
+The declaration drives the resolved profile through
+``management_block_for`` (validity 24 M5 bars / stall 12 M5
+bars for the scalp instance), so it is a clock fix, not a
+rename.
 
 The measurement core is ``live/mean_reversion.py``
 over ``live/developing_value.py`` (the shared §6.3
@@ -88,19 +111,54 @@ order).
 """
 from __future__ import annotations
 
-from ..backtest.harness import simulate_signal_v2
+from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live import mean_reversion as _mr
 from ..live import multitf
+from ..live import situation as _situation
 from ..live import trend_momentum as _tm
 from ..live.regime import classify_regime
+from ..live.shared_mechanisms import (
+    assess_r_floor,
+    declare_ladder,
+)
 from .base import Candidate, EngineContext, Playbook
 
 FAMILY = "mean_reversion"
 
 FORMATION_TF = "H1"
 TRIGGER_TFS = ("M15", "M5")
+
+#: The failed continuation's HTF clock (audit §5(c)): one step
+#: above formation — the regime read that can refuse a break
+#: dying inside a larger clean trend.  D1 stays context-only
+#: (the §G precedent: D1 never vetoes).
+HTF_TF = "H4"
+
+#: Expected hold, in management-clock bars (the hold policy's
+#: expectation): one validity window of the instance's profile
+#: — trend 8 H1 bars -> 16 (M15 instance), scalp 12 trigger
+#: bars -> 24 (M5 instance).  Derived from the profile table
+#: (two progress windows), not invented.
+EXPECTED_HOLD_BARS: dict[str, int] = {"M15": 16, "M5": 24}
+
+#: Absorption, labeled unmeasurable on every signal (audit gap
+#: 8 root cause): absorption needs resting + traded volume at
+#: a level; MT5 tick volume has neither.  The stall trio is
+#: exhaustion evidence, not absorption at a level; real order
+#: flow lives on GC (COMEX/CME) and is paid data.
+ABSORPTION_READ: dict = {
+    "measured": False,
+    "basis": "tick_volume",
+    "reason": (
+        "absorption is unmeasurable on MT5 tick volume: it "
+        "needs resting + traded volume at a level and tick "
+        "volume has neither (audit gap 8 root cause) — the "
+        "stall trio is exhaustion evidence, not absorption "
+        "at a level; real order flow lives on GC (COMEX/CME) "
+        "and is paid data"),
+}
 
 #: Bedrock structure phases that count as trend-phased
 #: (live/relationships.py's TREND_PHASES — one
@@ -153,11 +211,14 @@ class _MeanReversionBase(Playbook):
         # Threaded by the runner per scan (see the module
         # docstring).  Defaults are the bare/research path:
         # formation H1, trigger M15 (the family's intraday
-        # home trigger), no formation frame, no snapshot.
+        # home trigger), no formation frame, no snapshot, no
+        # HTF frame.
         self._formation_tf = FORMATION_TF
         self._formation_frame = None
         self._trigger_tf = "M15"
         self._situation = None
+        self._htf_frame = None
+        self._htf_tf = HTF_TF
 
     # -- threading (the set_h4_frame idiom) -------------------
 
@@ -168,6 +229,17 @@ class _MeanReversionBase(Playbook):
         if tf:
             self._formation_tf = str(tf)
         self._formation_frame = frame
+
+    def set_htf_frame(self, frame, tf="H4") -> None:
+        """The HTF frame for the failed continuation's H4
+        regime read (audit §5(c)): the runner threads the
+        stack's H4 frame per scan, the research path threads
+        it directly.  The read prefers the situation
+        snapshot's H4 state when threaded; the frame is the
+        fallback that makes the read measurable without one."""
+        if tf:
+            self._htf_tf = str(tf)
+        self._htf_frame = frame
 
     def set_formation_tf(self, tf) -> None:
         """The scan's own clock.  For this family the
@@ -189,6 +261,39 @@ class _MeanReversionBase(Playbook):
         spec carries the intraday default)."""
         return "scalp" if self._trigger_tf == "M5" \
             else "intraday"
+
+    @property
+    def _management_tf(self) -> str:
+        """The instance's management clock (audit §4(e)):
+        the M5 instance is managed on its trigger clock
+        (M5) — the scalp profile's numbers are trigger
+        bars and the turn window's own scale is 24 M5 bars;
+        the M15 instance keeps the formation clock (H1) —
+        its thesis terms are H1 closes and the trend
+        profile's 8 H1 bars are its own scale.  The
+        declaration drives the resolved profile through
+        management_block_for, so this is a clock fix, not
+        a rename."""
+        return self._trigger_tf \
+            if self._trigger_tf == "M5" else self._formation_tf
+
+    # -- value anchor (S1 re-entry) ---------------------------
+
+    def _value_anchor(self, state: dict | None) -> dict | None:
+        """The family's re-entry anchor (S1 precedence 1):
+        the developing value area the fade rotates into
+        (VAH/VAL band on the formation clock) — the shared
+        structure a manipulation stop-out re-enters against.
+        None when the value state is unmeasurable (the
+        resolver then falls through to the signal's own
+        levels, never to an invented anchor)."""
+        value = _value_block(state)
+        if value is None:
+            return None
+        return {"top": float(value["vah"]),
+                "bottom": float(value["val"]),
+                "tf": self._formation_tf,
+                "kind": "value_area"}
 
     # -- situation reads ---------------------------------------
 
@@ -224,6 +329,132 @@ class _MeanReversionBase(Playbook):
             self._formation_tf) or {}
         div = (own.get("momentum") or {}).get("divergence")
         return dict(div) if isinstance(div, dict) else None
+
+    @staticmethod
+    def _classify_divergence(div: dict | None,
+                             fade_d: int) -> dict:
+        """The divergence verdict, pre-declared from the RSI
+        family's own semantics (``features/divergence.py``:
+        regular = reversal, hidden = continuation; the
+        direction field is the read's implied direction):
+        "for" iff active and pointing with the fade,
+        "against" iff active and pointing with the
+        extension, "none" iff measured and inactive,
+        "absent" iff unmeasured.  Pure — the weighing (what
+        the verdict refuses) is decided by the measured
+        adoption rules in the lane record, never here."""
+        if not isinstance(div, dict):
+            return {"verdict": "absent", "family": None,
+                    "direction": None}
+        if not div.get("active"):
+            return {"verdict": "none",
+                    "family": div.get("family"),
+                    "direction": div.get("direction", 0)}
+        try:
+            direction = int(div.get("direction"))
+        except (TypeError, ValueError):
+            return {"verdict": "absent",
+                    "family": div.get("family"),
+                    "direction": None}
+        if direction == int(fade_d):
+            verdict = "for"
+        elif direction == -int(fade_d):
+            verdict = "against"
+        else:
+            verdict = "none"
+        return {"verdict": verdict,
+                "family": div.get("family"),
+                "direction": direction}
+
+    def _divergence_verdict(self, fade_d: int, *,
+                            f_idx: int) -> dict:
+        """The divergence verdict at the decision formation
+        bar ``f_idx``: the situation's per-TF read when a
+        snapshot is threaded (the situation engine's own
+        read), else the formation frame's own read at
+        ``f_idx`` via the situation's own ``build_tf_state``
+        (the same function the situation engine runs —
+        never a re-derivation inside the detector).  The
+        source rides on the verdict, stated, never hidden."""
+        raw = self._divergence_evidence()
+        if raw is not None:
+            return {**self._classify_divergence(raw, fade_d),
+                    "source": "situation"}
+        frame = self._formation_frame
+        if frame is not None and 0 <= f_idx < len(frame):
+            # The frame was consulted: the source is "frame"
+            # even when the family's read is unmeasured on it
+            # (verdict "absent") — the source names where the
+            # read came from, the verdict whether it measured
+            # anything.
+            try:
+                state = _situation.build_tf_state(
+                    self._formation_tf, frame.iloc[:f_idx + 1])
+                raw = (state.get("momentum") or {}).get(
+                    "divergence")
+            except Exception:  # noqa: BLE001 — read degrades
+                raw = None  # to absent, never a raise
+            return {**self._classify_divergence(raw, fade_d),
+                    "source": "frame"}
+        return {"verdict": "absent", "family": None,
+                "direction": None, "source": "absent"}
+
+    def _htf_regime(self, d: int, *, m: int, df) -> dict:
+        """The H4 regime read for the failed continuation
+        (audit §5(c)): the snapshot's H4 state when
+        threaded (the situation engine's own read), else
+        the threaded H4 frame's own read at the last H4
+        bar closed by trigger bar ``m``, via the
+        situation's own ``build_tf_state``.  ``d`` is the
+        extension direction: ``agrees_with_extension`` is
+        True iff H4 reads a trend phase (clean_trend /
+        breakout) WITH bias in the extension direction —
+        the break dying a continuation inside a larger
+        clean trend pointing the same way.  Absent /
+        unmeasured reads never agree (recorded, never a
+        refusal on unmeasured evidence).  D1 is NOT read
+        here: it stays context-only (the §G precedent)."""
+        snap = self._situation
+        if isinstance(snap, dict):
+            h4 = (snap.get("per_tf") or {}).get(self._htf_tf) \
+                or {}
+            phase = h4.get("structure_phase")
+            bias = h4.get("bias")
+            if phase is not None or bias is not None:
+                return {
+                    "tf": self._htf_tf,
+                    "structure_phase": phase, "bias": bias,
+                    "source": "situation",
+                    "agrees_with_extension": bool(
+                        phase in TREND_PHASES
+                        and bias is not None
+                        and int(bias) == int(d))}
+        frame = self._htf_frame
+        if frame is not None and df is not None \
+                and 0 <= m < len(df):
+            h_idx = _mr.last_formation_bar(
+                df, m, frame, formation_tf=self._htf_tf,
+                trigger_tf=self._trigger_tf)
+            if h_idx >= 0:
+                try:
+                    state = _situation.build_tf_state(
+                        self._htf_tf, frame.iloc[:h_idx + 1])
+                except Exception:  # noqa: BLE001 — degrades
+                    state = None  # to absent, never a raise
+                if state is not None:
+                    phase = state.get("structure_phase")
+                    bias = state.get("bias")
+                    return {
+                        "tf": self._htf_tf,
+                        "structure_phase": phase, "bias": bias,
+                        "source": "frame",
+                        "agrees_with_extension": bool(
+                            phase in TREND_PHASES
+                            and bias is not None
+                            and int(bias) == int(d))}
+        return {"tf": self._htf_tf, "structure_phase": None,
+                "bias": None, "source": "absent",
+                "agrees_with_extension": None}
 
     # -- the regime gate (the family's honesty) ---------------
 
@@ -448,18 +679,57 @@ class _MeanReversionBase(Playbook):
         self._processed = t
         return out
 
-    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+    def candidates(self, ctx: EngineContext,
+                   exit_mode: str | None = None,
+                   cost: float | None = None) -> list[Candidate]:
         """The research path: ctx.df is the TRIGGER frame
         and the formation frame must be threaded via
         set_formation (the family is a two-clock detector;
-        unthreaded, it honestly produces nothing)."""
+        unthreaded, it honestly produces nothing).
+
+        ``exit_mode`` selects the exit arm (Slice S6,
+        audit §§4–5):
+
+        - "control" (default): ``simulate_signal_v2`` as
+          today — the partial+trail exit.
+        - "ladder": the S1 Nina ladder
+          (``simulate_signal_v2`` with
+          ``ExitConfig(nina_ladder=True)``) — the 1.50R
+          floor on the actual fill (refuse when no
+          structural target clears it) plus the named
+          structural ladder (TP1 = POC, TP2 = the next
+          level at least 1.0R beyond TP1 else an R rung,
+          the runner on v2's trail).
+
+        ``cost`` threads the measurement spread through to
+        the harness (the fresh export's $0.24/trade); None
+        keeps the harness default.  The default is
+        ``default_exit_mode``; the A/B in
+        ``prove/measure_reversion.py`` compares the arms on
+        the fresh export and the default follows its
+        pre-registered rule (lane record).  The entry set is
+        identical in both arms — only the exit differs (the
+        ladder may refuse sub-floor setups; it never invents
+        a trade)."""
         df = ctx.df
         if df is None or len(df) < 30 \
                 or self._formation_frame is None:
             return []
+        mode = exit_mode or self.default_exit_mode
+        if mode not in ("control", "ladder"):
+            raise ValueError(
+                f"unknown exit_mode {mode!r} (want 'control' "
+                "or 'ladder')")
+        if cost is None:
+            exits = (ExitConfig(nina_ladder=True)
+                     if mode == "ladder" else None)
+        else:
+            exits = ExitConfig(
+                nina_ladder=(mode == "ladder"),
+                cost=float(cost))
         out: list[Candidate] = []
         for m, sig in self._scan(df, 0, len(df) - 1):
-            oc = simulate_signal_v2(df, sig)
+            oc = simulate_signal_v2(df, sig, exits=exits)
             if oc is None:
                 continue
             side = "long" if sig.direction > 0 else "short"
@@ -468,7 +738,8 @@ class _MeanReversionBase(Playbook):
                 base_score=float(sig.score),
                 thesis=(f"{self.name} {side} @ "
                         f"{sig.entry_ref:.1f} (bar {m}): "
-                        f"{'; '.join(sig.factors)}"),
+                        f"{'; '.join(sig.factors)}; "
+                        f"exit arm: {mode}"),
                 context=dict(sig.live_context or {})))
         return out
 
@@ -479,6 +750,14 @@ class _MeanReversionBase(Playbook):
         self._processed = int((state or {}).get("processed", -1))
 
     # -- shared signal construction ---------------------------
+
+    # Slice S6: the default exit arm, decided by the A/B on
+    # the fresh export under the lane record's pre-registered
+    # rule (adopt the ladder iff H2 improves on both total R
+    # and PF and the full window does not regress on total R).
+    # Control until the measurement says otherwise — today's
+    # behaviour is the default until the ladder earns it.
+    default_exit_mode = "control"
 
     def _targets(self, ep: dict, entry: float):
         """The staged rotation targets (POC first, the
@@ -500,6 +779,7 @@ class _MeanReversionBase(Playbook):
                  terms, extra) -> dict:
         formation_tf = self._formation_tf
         trigger_tf = self._trigger_tf
+        management_tf = self._management_tf
         ctx = {
             "family": FAMILY,
             "hypothesis": hypothesis,
@@ -512,17 +792,26 @@ class _MeanReversionBase(Playbook):
             # per-scenario clocks + horizon).  The instance
             # declares its horizon because it VARIES with
             # the trigger clock (M15 intraday / M5 scalp,
-            # SPEC §6.4); the management clock is the
-            # formation clock — the fade thesis is managed
-            # against the value it extended from.
-            "management_context_timeframe": formation_tf,
+            # SPEC §6.4); the management clock is PER
+            # INSTANCE (audit §4(e)): M5 on its trigger
+            # clock, M15 on the formation clock.
+            "management_context_timeframe": management_tf,
             "management_horizon": self._horizon,
+            # Slice S6: the holding horizon is a property of
+            # the setup — intraday for M15, scalp for M5 —
+            # and the expected hold is one validity window
+            # in management bars (16 H1 / 24 M5), the
+            # progress expectation the S1 hold policy judges
+            # against.
+            "holding_horizon": self._horizon,
+            "expected_hold_bars": EXPECTED_HOLD_BARS.get(
+                trigger_tf, 16),
             "scenario_clocks": {
                 "formation_tf": formation_tf,
                 "refinement_tf": None,
                 "trigger_tf": trigger_tf,
                 "entry_tf": trigger_tf,
-                "management_tf": formation_tf},
+                "management_tf": management_tf},
             "situation_id": self._situation_id(),
             "volume_basis": (state or {}).get(
                 "volume_basis"),
@@ -538,6 +827,11 @@ class _MeanReversionBase(Playbook):
                 "defended_swing": ep["defended_swing"]},
             "regime_gate": gate,
             "divergence": self._divergence_evidence(),
+            # Absorption is unmeasurable on MT5 tick volume
+            # (audit gap 8 root cause) — labeled so on every
+            # signal, never faked.  The stall trio is
+            # exhaustion evidence, not absorption at a level.
+            "absorption": dict(ABSORPTION_READ),
             "invalidation_terms": list(terms),
         }
         ctx.update(extra)
@@ -670,10 +964,51 @@ class MeanReversionExtensionFadePlaybook(_MeanReversionBase):
             "— the thesis is done, not extended",
         ]
         state = prep_f.value_at(ep["stall_bar"])
+        # Slice S6: the divergence verdict at the decision
+        # bar, the proposal-time R floor (the ladder arm
+        # re-measures it on the actual fill), the declared
+        # ladder, the runner rule, the re-entry anchor and
+        # the setup expiry — all on the signal context.
+        # The verdict is evidence until the measurement
+        # adopts a refusal/score weighing for it (lane
+        # record's pre-registered rules); the r_floor here
+        # is the proposal-time check on the entry
+        # reference, spread 0.0 — the fill assessment lives
+        # in the ladder arm / order path.
         context = self._context(
             hypothesis="extension_fade", ep=ep, state=state,
             gate=gate, terms=terms,
             extra={
+                "divergence": self._divergence_verdict(
+                    fade_d, f_idx=f_idx),
+                "r_floor": assess_r_floor(
+                    entry_fill=entry, stop=stop, direction=fade_d,
+                    targets=targets, spread=0.0),
+                "ladder": declare_ladder(
+                    entry=entry, stop=stop, direction=fade_d,
+                    targets=targets).journal(),
+                "runner_rule": (
+                    "the runner rides while the fade thesis "
+                    "holds: the formation still has not closed "
+                    f"beyond the extension extreme {extreme:.2f} "
+                    "and has not closed back inside the "
+                    "reference value — a "
+                    f"{self._formation_tf} close beyond the "
+                    "extreme, or back inside value, ends it"),
+                "reentry_anchor": self._value_anchor(state),
+                "setup_expiry": {
+                    "condition": (
+                        "the turn must arrive within "
+                        f"{_mr.TURN_WINDOW_BARS[self._trigger_tf]} "
+                        f"{self._trigger_tf} bars of the stall "
+                        "(else the fade is stale); a "
+                        f"{self._formation_tf} close beyond the "
+                        f"extension extreme {extreme:.2f} voids "
+                        "it earlier"),
+                    "void_level": extreme,
+                    "void_side": "long" if d > 0 else "short",
+                    "max_trigger_bars":
+                        _mr.TURN_WINDOW_BARS[self._trigger_tf]},
                 "stall": {
                     "bar_ts": ep["stall_ts"],
                     "bars_since_extreme": int(
@@ -785,10 +1120,52 @@ class MeanReversionFailedContinuationPlaybook(
             "stands again",
         ]
         state = prep_f.value_at(break_bar)
+        # Slice S6: the break is no longer the whole
+        # evidence — momentum at the break (the trend
+        # family's own read), the divergence verdict and
+        # the H4 regime read ride the context, each with
+        # its source named.  All three are evidence until
+        # the measurement adopts them as gates (lane
+        # record's pre-registered rules).  The R floor,
+        # ladder, runner rule, re-entry anchor and setup
+        # expiry ride alongside, as on the fade.
+        mom_break = prep_f.f.momentum_at(break_bar, d) or {}
         context = self._context(
             hypothesis="failed_continuation", ep=ep,
             state=state, gate=gate, terms=terms,
             extra={
+                "divergence": self._divergence_verdict(
+                    fade_d, f_idx=f_idx),
+                "momentum_at_break": {
+                    **mom_break, "source": "formation_frame"},
+                "htf_regime": self._htf_regime(
+                    d, m=m, df=df),
+                "r_floor": assess_r_floor(
+                    entry_fill=entry, stop=stop, direction=fade_d,
+                    targets=targets, spread=0.0),
+                "ladder": declare_ladder(
+                    entry=entry, stop=stop, direction=fade_d,
+                    targets=targets).journal(),
+                "runner_rule": (
+                    "the runner rides while the "
+                    "failed-continuation thesis holds: no "
+                    f"{self._formation_tf} close beyond the "
+                    f"extension extreme {extreme:.2f} "
+                    "(re-acceptance) and no "
+                    f"{self._formation_tf} close back above "
+                    f"the defended swing {defended:.2f} (the "
+                    "break failed) — either ends it"),
+                "reentry_anchor": self._value_anchor(state),
+                "setup_expiry": {
+                    "condition": (
+                        "one-shot entry — the first trigger "
+                        "close after the break formation close "
+                        "only; a "
+                        f"{self._formation_tf} close beyond the "
+                        f"extension extreme {extreme:.2f} voids "
+                        "it"),
+                    "void_level": extreme,
+                    "void_side": "long" if d > 0 else "short"},
                 "break": {
                     "bar_ts": ep["break_ts"],
                     "defended_swing": defended},

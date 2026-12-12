@@ -25916,6 +25916,16 @@ class MT5Runner:
                 pb.set_h4_frame(
                     self._stack.frames.get("H4")
                     if self._stack is not None else None)
+            # Slice S6 (audit §5(c)): a playbook whose HTF
+            # regime read sits above its formation clock (the
+            # mean reversion family — the failed
+            # continuation's H4 read) gets the HTF frame +
+            # name.  The same hasattr idiom as set_h4_frame;
+            # no other family's playbook defines the setter.
+            if hasattr(pb, "set_htf_frame"):
+                pb.set_htf_frame(
+                    self._stack.frames.get("H4")
+                    if self._stack is not None else None, "H4")
             # Pass 7a threading (the set_h4_frame idiom,
             # additive): a playbook that reads the shared
             # market situation gets the current snapshot,

@@ -667,6 +667,12 @@ def test_management_block_intraday_standard_on_formation_clock():
 
 
 def test_management_block_scalp_for_m5_instance():
+    """Slice S6 (audit §4(e)): the M5 instance is managed on
+    its trigger clock (M5), not the formation clock — the
+    scalp profile's numbers are trigger bars and the turn
+    window's own scale is 24 M5 bars.  The declaration drives
+    the resolved profile: validity 24 M5 bars, stall 12 M5
+    bars, exit_clock M5."""
     h1 = _stall_h1()
     m5 = _m5_from_h1(h1, extra_bars=24)
     m5 = _set_tail(m5, 276, [2011.9, 2011.4, 2010.9, 2011.5,
@@ -679,7 +685,12 @@ def test_management_block_scalp_for_m5_instance():
                                  sig)
     assert block["management_horizon"] == "scalp"
     assert block["management_policy_id"] == "standard_scalp_v1"
-    assert block["management_context_timeframe"] == "H1"
+    assert block["management_context_timeframe"] == "M5"
+    assert block["management_plan"]["management_tf"] == "M5"
+    assert block["management_plan"]["profile"][
+        "validity_window_bars"] == 24
+    assert block["management_plan"]["profile"][
+        "exit_clock"] == "M5"
 
 
 def test_qm_m5_ladder_never_horizon_overridden():
