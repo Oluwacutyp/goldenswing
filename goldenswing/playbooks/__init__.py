@@ -17,10 +17,7 @@ from .fvg_edge_m15 import FVGEdgeM15Playbook
 from .fvg_limit import FVGLimitH4Playbook, FVGLimitPlaybook
 from .hierarchy import (CisdHaHierPlaybook, CloudHaHierPlaybook,
                         CloudHierM1Playbook, FibHierM1Playbook,
-                        InversionHierM1Playbook,
-                        MacdHierM1Playbook,
-                        OwnerShapeHaHierPlaybook,
-                        QmM5HierM1Playbook,
+                        InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, IfvgHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook,
                         SweepReversalHaHierPlaybook)
 from .fvg_midline import FVGMidlinePlaybook
 from .inversion import InversionPlaybook
@@ -118,7 +115,9 @@ __all__ = [
     "FVGLimitH4Playbook", "FVGLimitPlaybook",
     "MacdHierM1Playbook", "CisdHaHierPlaybook",
     "CloudHierM1Playbook", "CloudHaHierPlaybook",
-    "FibHierM1Playbook",
+    "FibHierM1Playbook", "SweepReversalHaHierPlaybook",
+    "IfvgHierM1Playbook", "RsiDivCounterM1Playbook",
+    "StochrsiHierM1Playbook",
     "TrendlineRetestPlaybook",
     "LevelsH4SupBuyPlaybook",
     "QMD1Playbook",

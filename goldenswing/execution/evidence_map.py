@@ -1016,10 +1016,39 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
     "fib_hier_m1": {
         "route": "fib_hier_m1_native",
         "detector": "Fib continuation 50-61.8% hold, D1+H4 "
-                    "EMA200 bias, M1 BOS trigger sequence",
+                    "EMA200 bias, M1 BOS trigger, 1.618 "
+                    "extension target",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (hierarchy lane). "
-                 "+0.099R PF 1.18 n=86 halves +0.126/+0.073.",
+        "notes": "Registered 2026-12-12 (hierarchy lane, 1.5R "
+                 "+0.099R n=86); target upgraded same day "
+                 "(deadcensus lane): ext1618 +0.280R PF 1.37 "
+                 "n=77 halves +0.226/+0.333 on same entries.",
+    },
+    "ifvg_hier_m1": {
+        "route": "ifvg_hier_m1_native",
+        "detector": "M15 inversion FVG, D1+H4 EMA200 bias, "
+                    "M1 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (deadcensus lane). "
+                 "+0.316R PF 1.66 n=55 halves +0.436/+0.200; "
+                 "raw iFVG worst SMC trigger solo.",
+    },
+    "rsi_div_counter_m1": {
+        "route": "rsi_div_counter_m1_native",
+        "detector": "M15 RSI divergence against D1+H4 EMA200 "
+                    "bias, M1 BOS trigger in trade direction",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (deadcensus lane). "
+                 "+0.250R PF 1.50 n=119 halves +0.245/+0.256; "
+                 "divergence never measured before.",
+    },
+    "stochrsi_hier_m1": {
+        "route": "stochrsi_hier_m1_native",
+        "detector": "M15 StochRSI 80/20 cross, D1+H4 EMA200 "
+                    "bias, M1 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (deadcensus lane). "
+                 "+0.291R PF 1.60 n=161 halves +0.188/+0.393.",
     },
     "sweep_reversal_ha_hier": {
         "route": "sweep_reversal_ha_hier_native",

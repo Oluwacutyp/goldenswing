@@ -62,9 +62,11 @@ OB_EARNERS = ("ob_midpoint_m15", "ob_midpoint_h1",
               # Hierarchy lane: HTF bias -> setup -> LTF trigger.
               "macd_hier_m1", "cisd_ha_hier", "cloud_hier_m1",
               "cloud_ha_hier", "fib_hier_m1",
-              # Hierarchy2 lane: +4 hierarchy earners.
+              # Hierarchy2 +4, deadcensus merge +3.
               "sweep_reversal_ha_hier", "inversion_hier_m1",
-              "qm_m5_hier_m1", "owner_shape_ha_hier")
+              "qm_m5_hier_m1", "owner_shape_ha_hier",
+              "ifvg_hier_m1", "rsi_div_counter_m1",
+              "stochrsi_hier_m1")
 CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
            BumpRunDnM5Playbook, TriangleBreakDnM5Playbook,
            DoubleTopM15Playbook, AbcdStrictM15Playbook,
@@ -81,7 +83,7 @@ CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
 
 
 def test_registry_57_earners_native_macd_absent():
-    assert len(PLAYBOOK_NAMES) == 74  # hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == 77  # hierarchy2 lane: +4 hierarchy earners
     for name in EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
@@ -197,7 +199,7 @@ def test_mtf_pattern_clocks_and_no_duplicates():
         assert spec is not None and spec.route == ROUTE_NATIVE
         assert spec.native_tf == tf, (name, spec.native_tf)
     # Same family, different clocks coexist; H1 shapes once each.
-    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 74  # hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 77  # hierarchy2 lane: +4 hierarchy earners
     for name in ("rectangle_dn_bias", "diamond_dn",
                  "abcd_loose_bias"):
         assert PLAYBOOK_NAMES.count(name) == 1

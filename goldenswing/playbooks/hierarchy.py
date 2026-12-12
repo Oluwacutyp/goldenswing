@@ -22,6 +22,28 @@ Heikin Ashi approaches included), five hierarchy shapes earned
   EMA bias, M1 BOS trigger: +0.099R PF 1.18 n=86
   halves +0.126/+0.073.
 
+- ``sweep_reversal_ha_hier``  gate-passing sweep_reversal
+  setups, H4 HA bias + M5 HA trigger: +0.116R PF 1.25 n=36
+  halves +0.065/+0.168 (deadcensus lane; solo -0.035R).
+- ``ifvg_hier_m1``  M15 inversion-FVG setups, EMA bias, M1 BOS
+  trigger: +0.316R PF 1.66 n=55 halves +0.436/+0.200
+  (deadcensus lane; raw iFVG was the worst SMC trigger solo).
+- ``rsi_div_counter_m1``  M15 RSI-divergence setups against
+  D1+H4 EMA200 bias (fade the HTF extension), M1 BOS trigger
+  in the trade direction: +0.250R PF 1.50 n=119 halves
+  +0.245/+0.256 (deadcensus lane; divergence was never
+  measured in any record before).
+- ``stochrsi_hier_m1``  M15 StochRSI 80/20 cross setups, EMA
+  bias, M1 BOS trigger: +0.291R PF 1.60 n=161 halves
+  +0.188/+0.393 (deadcensus lane).
+
+``fib_hier_m1`` target upgraded 2026-12-12 (deadcensus lane):
+the 1.618 extension of the impulse leg on the same hierarchy
+entries measured +0.280R PF 1.37 n=77 halves +0.226/+0.333 vs
+1.5R control +0.099R — extension targets were dead on solo
+entries, they earn on hierarchy entries.  Target at/behind
+entry skips the trade (measured funnel).
+
 Dead after hierarchy+HA measurement (named, not wired):
 reaction, wedge, retracement_trap, v_reversal, fvg_limit
 (non-H4), two_touch, ob_retest — no variant met the wire rule;
@@ -129,9 +151,133 @@ def fib_setups(m15: _F):
                 if (lo[k] <= lvl50 if d > 0 else h[k] >= lvl50):
                     out.append((m15.end[k], d,
                                 float(lvl618 - d * 0.1 * atr[k]),
-                                float(c[k])))
+                                float(c[k]),
+                                float(pa + 1.618 * (pb - pa))))
                     used.add((ib, d))
                     break
+    return out
+
+
+def ifvg_setups(m15: _F):
+    """M15 inversion FVG (deadcensus predeclared definition)."""
+    h, lo, c = m15.h, m15.lo, m15.c
+    out = []
+    for i in range(2, len(c)):
+        if h[i] < lo[i - 2]:
+            top, bot = lo[i - 2], h[i]
+            for k in range(i + 1, min(len(c), i + 49)):
+                if c[k] > top:
+                    out.append((m15.end[k], 1, float(bot),
+                                float(c[k])))
+                    break
+                if c[k] < bot:
+                    break
+        elif lo[i] > h[i - 2]:
+            top, bot = lo[i], h[i - 2]
+            for k in range(i + 1, min(len(c), i + 49)):
+                if c[k] < bot:
+                    out.append((m15.end[k], -1, float(top),
+                                float(c[k])))
+                    break
+                if c[k] > top:
+                    break
+    return out
+
+
+def _rsi14(c):
+    d = np.diff(c, prepend=c[0])
+    up = np.where(d > 0, d, 0.0)
+    dn = np.where(d < 0, -d, 0.0)
+    au = pd.Series(up).ewm(alpha=1 / 14, adjust=False).mean()
+    ad = pd.Series(dn).ewm(alpha=1 / 14, adjust=False).mean()
+    return (100 - 100 / (1 + au / ad.replace(0, np.nan))
+            ).to_numpy()
+
+
+def divergence_setups(m15: _F):
+    """M15 RSI divergence at fractal swings (deadcensus)."""
+    h, lo, c = m15.h, m15.lo, m15.c
+    r = _rsi14(c)
+    atr = atr_series(h, lo, c)
+    sw = swings(h, lo)
+    out = []
+    for a in range(len(sw)):
+        for b in range(a + 1, len(sw)):
+            (ia, pa, ka), (ib, pb, kb) = sw[a], sw[b]
+            if ib - ia > 60:
+                break
+            if ka != kb or ib - ia < 5 or ib + 2 >= len(c):
+                continue
+            k = ib + 2
+            if ka == 1 and pb > pa and r[ib] < r[ia]:
+                out.append((m15.end[k], -1,
+                            float(pb + 0.1 * atr[k]),
+                            float(c[k])))
+            elif ka == -1 and pb < pa and r[ib] > r[ia]:
+                out.append((m15.end[k], 1,
+                            float(pb - 0.1 * atr[k]),
+                            float(c[k])))
+    return out
+
+
+def stochrsi_setups(m15: _F):
+    """M15 StochRSI cross down 80 / up 20 (deadcensus)."""
+    h, lo, c = m15.h, m15.lo, m15.c
+    r = pd.Series(_rsi14(c))
+    mn = r.rolling(14).min()
+    mx = r.rolling(14).max()
+    stoch = (r - mn) / (mx - mn).replace(0, np.nan) * 100
+    k = stoch.rolling(3).mean().to_numpy()
+    atr = atr_series(h, lo, c)
+    out = []
+    for i in range(1, len(c)):
+        if np.isnan(k[i]) or np.isnan(k[i - 1]):
+            continue
+        if k[i - 1] >= 80 > k[i]:
+            out.append((m15.end[i], -1, float(c[i] + atr[i]),
+                        float(c[i])))
+        elif k[i - 1] <= 20 < k[i]:
+            out.append((m15.end[i], 1, float(c[i] - atr[i]),
+                        float(c[i])))
+    return out
+
+
+def sweep_reversal_setups(h1: _F):
+    """Gate-passing sweep_reversal candidates (deadcensus:
+    context, score, geometry floor, friction — hierarchy-lane
+    registry gate)."""
+    from ..execution.friction_gate import assess_entry_friction
+    from ..execution.geometry_floor import assess_geometry
+    from ..reader.reader import MarketReader
+    from .sweep_reversal import SweepReversalPlaybook
+    df = h1.df.set_index(pd.DatetimeIndex(h1.df["time"]))
+    pb = SweepReversalPlaybook()
+    ctx = EngineContext(df=df, states=MarketReader().read(df),
+                        years=1.0, instrument="XAUUSD")
+    out = []
+    for cand in pb.candidates(ctx):
+        sig = cand.outcome.signal
+        try:
+            ok, _ = pb.check_context(cand, ctx)
+        except Exception:  # noqa: BLE001
+            ok = False
+        entry = sig.entry_ref or (
+            sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
+        geo = assess_geometry(
+            entry=entry, invalidation=sig.invalidation,
+            targets=sig.targets, direction=sig.direction,
+            atr=sig.atr)
+        fric = assess_entry_friction(
+            entry=entry, stop=sig.broker_stop or sig.invalidation,
+            spread_price=0.24)
+        if ok and cand.base_score >= pb.live_threshold \
+                and not geo.refused \
+                and not getattr(fric, "refused", False):
+            i = cand.entry_index
+            out.append((h1.end[i], int(sig.direction),
+                        float(sig.broker_stop
+                              or sig.invalidation),
+                        float(h1.c[i])))
     return out
 
 
@@ -147,7 +293,7 @@ class _HierarchyBase(Playbook):
     base_cls = None
     base_tf = ""
     base_route = ""
-    bias_kind = "ema"       # ema | ha
+    bias_kind = "ema"       # ema | ha | ema_counter
     trigger_kind = "m1_bos"  # m1_bos | ha_m5
     _scan_tf: ClassVar[str] = "M5"
 
@@ -189,6 +335,12 @@ class _HierarchyBase(Playbook):
                     in ich.get("cloud_break_nobias", [])]
         if self.shape == "fib":
             return fib_setups(fr["M15"])
+        if self.shape == "ifvg":
+            return ifvg_setups(fr["M15"])
+        if self.shape == "divergence":
+            return divergence_setups(fr["M15"])
+        if self.shape == "stochrsi":
+            return stochrsi_setups(fr["M15"])
         if self.base_cls is not None:
             return self._registry_setups(fr)
         return []
@@ -260,10 +412,11 @@ class _HierarchyBase(Playbook):
             ha_o, _h, _l, ha_c = f.ha
             return (ha_c[i] - ha_o[i]) * d > 0 and \
                 (ha_c[i] - f.ema200[i]) * d > 0
+        want = -d if self.bias_kind == "ema_counter" else d
         for tf in ("D1", "H4"):
             f = fr[tf]
             i = f.closed_idx(t)
-            if i < 200 or (f.c[i] - f.ema200[i]) * d <= 0:
+            if i < 200 or (f.c[i] - f.ema200[i]) * want <= 0:
                 return False
         return True
 
@@ -274,7 +427,8 @@ class _HierarchyBase(Playbook):
         need = {"M5": m5df, "H1": self._fr.get("H1"),
                 "H4": self._fr.get("H4"), "D1": self._fr.get("D1"),
                 "M15": self._fr.get("M15"), "M1": self._fr.get("M1")}
-        if self.shape in ("cisd", "cloud", "fib") \
+        if self.shape in ("cisd", "cloud", "fib", "ifvg",
+                          "divergence", "stochrsi") \
                 and need["M15"] is None:
             return []
         if self.base_cls is not None and need.get(
@@ -346,7 +500,9 @@ class _HierarchyBase(Playbook):
         times = pd.DatetimeIndex(m5df["time"])
         out: list[Candidate] = []
         active_until = -1
-        for (t, d, stop, _price) in setups:
+        for setup in setups:
+            t, d, stop = setup[0], setup[1], setup[2]
+            setup_target = setup[4] if len(setup) > 4 else None
             if not self._bias_ok(fr, t, d):
                 continue
             got = trigger(t, d, stop)
@@ -358,7 +514,12 @@ class _HierarchyBase(Playbook):
             risk = (entry - stop) * d
             if risk <= 0 or self.spread / risk > 0.10:
                 continue
-            target = entry + d * self.target_r * risk
+            if setup_target is not None:
+                target = float(setup_target)
+                if (target - entry) * d <= 0:
+                    continue
+            else:
+                target = entry + d * self.target_r * risk
             trig = Trigger(self.shape, i, d, float(entry),
                            float(stop), float(target))
             sim = simulate(m5df, trig, spread=self.spread,
@@ -389,7 +550,8 @@ class _HierarchyBase(Playbook):
                     "render": (
                         f"{self.name} {'LONG' if d > 0 else 'SHORT'}"
                         f" @ {entry:.2f} stop {stop:.2f} target "
-                        f"{target:.2f} ({self.target_r:.1f}R) — "
+                        f"{target:.2f} "
+                        f"({(target - entry) * d / risk:.2f}R) — "
                         f"{self.measured}"),
                 },
             }
@@ -426,6 +588,10 @@ class _HierarchyBase(Playbook):
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
+        if self.shape == "fib":
+            if (target - entry) * d <= 0:
+                return False, "ext1618 target behind entry"
+            return True, ""
         if abs((target - entry) * d
                - self.target_r * risk) > 1e-6 * risk:
             return False, "target != 1.5R — the measured shape"
@@ -499,7 +665,8 @@ class FibHierM1Playbook(_HierarchyBase):
     shape = "fib"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.099R n=86 (hierarchy lane)"
+    measured = ("hierarchy ext1618 target +0.280R n=77 "
+                "(deadcensus lane; 1.5R was +0.099R)")
     description = ("Fib continuation (50-61.8% hold) inside "
                    "D1+H4 EMA200 bias with M1 BOS trigger")
     context_description = (
@@ -578,4 +745,43 @@ class OwnerShapeHaHierPlaybook(_HierarchyBase):
                    "bias with M5 Heikin Ashi trigger sequence")
     context_description = (
         "M5 clock. Without threaded M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class IfvgHierM1Playbook(_HierarchyBase):
+    name = "ifvg_hier_m1"
+    shape = "ifvg"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.316R n=55 (deadcensus lane)"
+    description = ("M15 inversion-FVG setups inside D1+H4 "
+                   "EMA200 bias with M1 BOS trigger sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class RsiDivCounterM1Playbook(_HierarchyBase):
+    name = "rsi_div_counter_m1"
+    shape = "divergence"
+    bias_kind = "ema_counter"
+    trigger_kind = "m1_bos"
+    measured = "counter-bias hierarchy +0.250R n=119 (deadcensus)"
+    description = ("M15 RSI divergence against D1+H4 EMA200 "
+                   "bias, M1 BOS trigger in trade direction")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class StochrsiHierM1Playbook(_HierarchyBase):
+    name = "stochrsi_hier_m1"
+    shape = "stochrsi"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.291R n=161 (deadcensus lane)"
+    description = ("M15 StochRSI 80/20 cross setups inside "
+                   "D1+H4 EMA200 bias with M1 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
         "produces nothing.")

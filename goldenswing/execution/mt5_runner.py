@@ -208,7 +208,7 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          DoubleTopPlaybook,
                          CisdHaHierPlaybook, CloudHaHierPlaybook,
                          CloudHierM1Playbook, FibHierM1Playbook,
-                         InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, SweepReversalHaHierPlaybook,
+                         InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, SweepReversalHaHierPlaybook, IfvgHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook,
                          FVGEdgeM15Playbook, FVGLimitH4Playbook,
                          FVGLimitPlaybook,
                          FVGMidlinePlaybook,
@@ -28836,7 +28836,9 @@ class MT5Runner:
         "inversion_hier_m1": (InversionHierM1Playbook, "M5"),
         "qm_m5_hier_m1": (QmM5HierM1Playbook, "M5"),
         "owner_shape_ha_hier": (OwnerShapeHaHierPlaybook, "M5"),
-    }
+        "ifvg_hier_m1": (IfvgHierM1Playbook, "M5"),
+        "rsi_div_counter_m1": (RsiDivCounterM1Playbook, "M5"),
+        "stochrsi_hier_m1": (StochrsiHierM1Playbook, "M5"),    }
 
     def _run_earner(self, name, stats: dict | None = None, *,
                     source: str = _lifecycle.SOURCE_LIVE_CLOSE
