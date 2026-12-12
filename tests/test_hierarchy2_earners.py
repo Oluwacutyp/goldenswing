@@ -17,7 +17,7 @@ CLASSES = (SweepReversalHaHierPlaybook, InversionHierM1Playbook,
 def test_registered():
     for name in NEW:
         assert name in PLAYBOOK_NAMES
-    assert len(PLAYBOOK_NAMES) == 87  # deadcensus merge +3, indicators +10 = 87
+    assert len(PLAYBOOK_NAMES) == 104  # deadcensus merge +3, indicators +10 = 87
 
 
 def test_earner_contract_set_frames():

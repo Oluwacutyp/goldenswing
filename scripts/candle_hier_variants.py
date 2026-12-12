@@ -1,0 +1,277 @@
+"""Candle/pattern hierarchy measurement (candle-hier lane).
+
+PREDECLARED before measuring (this docstring is the declaration;
+no variant added/removed after seeing numbers):
+
+Shapes:
+  Candles: 24 directional taxonomy patterns (engulfing x2,
+  tweezer x2, hammer, hanging_man, shooting_star,
+  inverted_hammer, pin x2, morning/evening star, harami x2,
+  marubozu x2, three soldiers/crows, piercing, dark cloud,
+  kicker x2) on M15 and H1, raw candles AND Heikin Ashi
+  candles (same taxonomy on HA OHLC).  Setup/stop definition =
+  playbooks.hierarchy.candle_setups (stop beyond 3-bar extreme
+  -/+ 0.1 ATR), imported unchanged.
+  Chart patterns: the 14 registered pattern playbooks
+  (double_top, rectangle_dn_bias, diamond_dn, abcd_loose_bias,
+  pennant_m5, triple_top_m5, bump_run_dn_m5/m15,
+  triangle_break_dn_m5/m15/h1, double_top_m15,
+  abcd_strict_m15, diamond_dn_m15, rectangle_dn_h4),
+  gate-passing candidates on native TF exactly as hierarchy2
+  (score, geometry floor, friction; H1-roster context).
+
+Variants (same for every shape, hierarchy_variants.py rules):
+  solo, bias_only, trig_only, hier (EMA bias + M5 BOS),
+  hier_pd, hier_ha_bias, hier_ha_trig, hier_ha_both,
+  hier_m1 (EMA bias + M1 BOS).
+Sequence: bias last closed HTF bar; trigger in 4h after setup
+close; opposite BOS first kills; close beyond stop kills;
+entry trigger close; stop = setup stop.  Exits unified M5:
+target 1.5R, stop-first, $0.24 spread as spread/risk,
+friction refusal spread/risk > 0.10, timeout 288 M5 bars.
+One trade at a time per shape+variant.  Halves by trade order.
+Wire rule: exp > 0 AND both halves > 0 AND n >= 30 AND
+exp >= solo exp (hierarchy must not hurt the shape it wraps).
+Only hier / hier_m1 / hier_ha_both / hier_ha_bias /
+hier_ha_trig are wireable shapes (live pipeline kinds);
+solo/bias_only/trig_only/hier_pd are controls.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+from hierarchy_variants import VARIANTS, Frame, simulate_m5, summ
+
+from goldenswing.execution.friction_gate import assess_entry_friction
+from goldenswing.execution.geometry_floor import assess_geometry
+from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
+from goldenswing.playbooks.base import EngineContext
+from goldenswing.playbooks.hierarchy import _F, candle_setups
+from goldenswing.playbooks.owner_method import bos_events
+from goldenswing.reader.reader import MarketReader
+
+SPREAD = 0.24
+PATTERNS = (
+    "bullish_engulfing", "bearish_engulfing", "tweezer_bottom",
+    "tweezer_top", "hammer", "hanging_man", "shooting_star",
+    "inverted_hammer", "pin_bar_bullish", "pin_bar_bearish",
+    "morning_star", "evening_star", "bullish_harami",
+    "bearish_harami", "marubozu_bullish", "marubozu_bearish",
+    "three_white_soldiers", "three_black_crows", "piercing_line",
+    "dark_cloud_cover", "bullish_kicker", "bearish_kicker",
+)
+CHART = (
+    "double_top", "rectangle_dn_bias", "diamond_dn",
+    "abcd_loose_bias", "pennant_m5", "triple_top_m5",
+    "bump_run_dn_m5", "triangle_break_dn_m5", "double_top_m15",
+    "abcd_strict_m15", "triangle_break_dn_m15", "bump_run_dn_m15",
+    "diamond_dn_m15", "triangle_break_dn_h1", "rectangle_dn_h4",
+)
+
+
+def collect(fr):
+    setups = {}
+    for tf in ("M15", "H1"):
+        f = _F(tf, fr[tf].df)
+        for pat in PATTERNS:
+            setups[f"candle_{tf.lower()}_{pat}"] = candle_setups(f, pat)
+            setups[f"candleha_{tf.lower()}_{pat}"] = candle_setups(
+                f, pat, ha_candles=True)
+    specs = {s.name: s for s in PLAYBOOK_REGISTRY}
+    for name in CHART:
+        spec = specs[name]
+        f = fr[spec.native_tf]
+        df = f.df.set_index(pd.DatetimeIndex(f.df["time"]))
+        states = MarketReader().read(df) \
+            if spec.native_tf in ("H1", "H4", "D1") else []
+        pb = spec.playbook_class()
+        if hasattr(pb, "set_frames"):
+            import inspect
+            kw = {tf.lower() + "_df": fr[tf].df for tf in fr}
+            params = inspect.signature(pb.set_frames).parameters
+            try:
+                pb.set_frames(**{k: v for k, v in kw.items()
+                                 if k in params})
+            except TypeError:
+                pb.set_frames(fr["M5"].df, fr["H1"].df, fr["H4"].df)
+        ctx = EngineContext(df=df, states=states, years=1.0,
+                            instrument="XAUUSD")
+        rows = []
+        for cand in pb.candidates(ctx):
+            sig = cand.outcome.signal
+            if cand.base_score < pb.live_threshold:
+                continue
+            if spec.native_tf == "H1":
+                try:
+                    ok, _ = pb.check_context(cand, ctx)
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if not ok:
+                    continue
+            entry = sig.entry_ref or (
+                sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
+            stop = float(sig.broker_stop or sig.invalidation)
+            geo = assess_geometry(
+                entry=entry, invalidation=sig.invalidation,
+                targets=sig.targets, direction=sig.direction,
+                atr=sig.atr)
+            fric = assess_entry_friction(
+                entry=entry, stop=stop, spread_price=SPREAD)
+            if geo.refused or getattr(fric, "refused", False):
+                continue
+            i = cand.entry_index
+            if 0 <= i < len(f.c):
+                rows.append((f.end[i], int(sig.direction), stop,
+                             float(f.c[i])))
+        setups[f"chart_{name}"] = rows
+    for rows in setups.values():
+        rows.sort(key=lambda r: r[0])
+    return setups
+
+
+def main():
+    fr = {tf: Frame(tf) for tf in
+          ("M1", "M5", "M15", "H1", "H4", "D1")}
+    setups = collect(fr)
+    bos5 = bos_events(fr["M5"].df)
+    bos1 = bos_events(fr["M1"].df)
+    bos5_t = np.array([fr["M5"].end[i] for i, _ in bos5])
+    bos1_t = np.array([fr["M1"].end[i] for i, _ in bos1])
+    ha5_o, ha5_h, ha5_l, ha5_c = fr["M5"].ha
+
+    def ema_bias(t, d):
+        for tf in ("D1", "H4"):
+            f = fr[tf]
+            i = f.closed_idx(t)
+            if i < 200 or (f.c[i] - f.ema200[i]) * d <= 0:
+                return False
+        return True
+
+    def ha_bias(t, d):
+        f = fr["H4"]
+        i = f.closed_idx(t)
+        if i < 200:
+            return False
+        ha_o, _h, _l, ha_c = f.ha
+        return (ha_c[i] - ha_o[i]) * d > 0 and \
+            (ha_c[i] - f.ema200[i]) * d > 0
+
+    def pd_ok(t, d, price):
+        f = fr["H4"]
+        i = f.closed_idx(t)
+        if i < 100:
+            return False
+        mid = (f.h[i - 99:i + 1].max()
+               + f.lo[i - 99:i + 1].min()) / 2
+        return (price - mid) * d < 0
+
+    def trigger_bos(t, d, stop, tf):
+        f = fr[tf]
+        events = bos5 if tf == "M5" else bos1
+        times = bos5_t if tf == "M5" else bos1_t
+        deadline = t + np.timedelta64(4, "h")
+        j = int(np.searchsorted(times, t, side="right"))
+        trig = None
+        while j < len(events) and times[j] <= deadline:
+            if events[j][1] != d:
+                return None
+            trig = events[j][0]
+            break
+        if trig is None:
+            return None
+        m5 = fr["M5"]
+        a = int(np.searchsorted(m5.end, t, side="right"))
+        b = int(np.searchsorted(m5.end, f.end[trig], side="right"))
+        seg = m5.c[a:b]
+        if len(seg) and ((seg - stop) * d <= 0).any():
+            return None
+        idx = m5.closed_idx(f.end[trig])
+        return idx, float(m5.c[idx])
+
+    def trigger_ha(t, d, stop):
+        m5 = fr["M5"]
+        deadline = t + np.timedelta64(4, "h")
+        a = int(np.searchsorted(m5.end, t, side="right"))
+        for k in range(a, len(m5.c)):
+            if m5.end[k] > deadline:
+                return None
+            if (m5.c[k] - stop) * d <= 0:
+                return None
+            rng = max(ha5_h[k] - ha5_l[k], 1e-12)
+            if (ha5_c[k] - ha5_o[k]) * d <= 0:
+                continue
+            opp = (ha5_h[k] - max(ha5_o[k], ha5_c[k])) if d > 0 \
+                else (min(ha5_o[k], ha5_c[k]) - ha5_l[k])
+            if opp <= 0.25 * rng:
+                return k, float(m5.c[k])
+        return None
+
+    out = {}
+    for shape, rows in setups.items():
+        res = {v: [] for v in VARIANTS}
+        busy = {v: None for v in VARIANTS}
+        for (t, d, stop, price) in rows:
+            m5 = fr["M5"]
+            s_idx = m5.closed_idx(t)
+            if s_idx < 0:
+                continue
+            plans = {"solo": (s_idx, price)}
+            tb = trigger_bos(t, d, stop, "M5")
+            if ema_bias(t, d):
+                plans["bias_only"] = (s_idx, price)
+                if tb:
+                    plans["hier"] = tb
+                    if pd_ok(t, d, price):
+                        plans["hier_pd"] = tb
+                th = trigger_ha(t, d, stop)
+                if th:
+                    plans["hier_ha_trig"] = th
+                t1 = trigger_bos(t, d, stop, "M1")
+                if t1:
+                    plans["hier_m1"] = t1
+            if tb:
+                plans["trig_only"] = tb
+                if ha_bias(t, d):
+                    plans["hier_ha_bias"] = tb
+            if ha_bias(t, d):
+                th = trigger_ha(t, d, stop)
+                if th:
+                    plans["hier_ha_both"] = th
+            for v, (idx, entry) in plans.items():
+                if busy[v] is not None and m5.end[idx] <= busy[v]:
+                    continue
+                r, exit_t = simulate_m5(fr, idx, d, entry, stop)
+                if r is None:
+                    continue
+                res[v].append(r)
+                busy[v] = exit_t
+        out[shape] = {v: summ(res[v]) for v in VARIANTS}
+        out[shape]["_setups"] = len(rows)
+    dest = Path("/home/hatch/workspace/gs-candle-hier-verify")
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "candle_hier.json").write_text(json.dumps(out, indent=2))
+    wireable = ("hier", "hier_m1", "hier_ha_both",
+                "hier_ha_bias", "hier_ha_trig")
+    for shape, r in sorted(out.items()):
+        solo = r["solo"].get("exp", -9)
+        for v in wireable:
+            s = r[v]
+            if s.get("n", 0) >= 30 and s.get("exp", -9) > 0 \
+                    and (s.get("h1") or -9) > 0 \
+                    and (s.get("h2") or -9) > 0 \
+                    and s["exp"] >= solo:
+                print("EARN", shape, v, s, "solo", r["solo"],
+                      flush=True)
+    print("shapes", len(out))
+
+
+if __name__ == "__main__":
+    main()

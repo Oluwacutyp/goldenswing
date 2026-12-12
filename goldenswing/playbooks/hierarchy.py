@@ -387,6 +387,35 @@ def indicator_setups(m15: _F, shape: str):
     return out
 
 
+def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
+    """Candlestick-pattern setups (candle-hier lane 2026-12-12,
+    predeclared in scripts/candle_hier_variants.py): taxonomy
+    pattern completing on the setup frame, direction from the
+    taxonomy (indecision names never produced), stop beyond the
+    3-bar pattern extreme -/+ 0.1 ATR.  ``ha_candles`` runs the
+    same taxonomy on Heikin Ashi OHLC of the setup frame; stop
+    still from real bars (the level that invalidates)."""
+    from ..live.candle_taxonomy import patterns_at
+    atr = atr_series(f.h, f.lo, f.c)
+    if ha_candles:
+        o, h, lo, c = f.ha
+    else:
+        o, h, lo, c = f.o, f.h, f.lo, f.c
+    out = []
+    for i in range(210, len(f.c)):
+        for name, d in patterns_at(o, h, lo, c, float(atr[i]), i):
+            if name != pattern or d == 0:
+                continue
+            if d > 0:
+                stop = float(f.lo[max(0, i - 2):i + 1].min()
+                             - 0.1 * atr[i])
+            else:
+                stop = float(f.h[max(0, i - 2):i + 1].max()
+                             + 0.1 * atr[i])
+            out.append((f.end[i], int(d), stop, float(f.c[i])))
+    return out
+
+
 class _HierarchyBase(Playbook):
     live = True
     live_threshold = 0.0
@@ -449,6 +478,10 @@ class _HierarchyBase(Playbook):
             return stochrsi_setups(fr["M15"])
         if self.shape.startswith("ind:"):
             return indicator_setups(fr["M15"], self.shape[4:])
+        if self.shape.startswith(("candle:", "candleha:")):
+            ha = self.shape.startswith("candleha:")
+            _k, tf, pattern = self.shape.split(":", 2)
+            return candle_setups(fr[tf], pattern, ha_candles=ha)
         if self.base_cls is not None:
             return self._registry_setups(fr)
         return []
@@ -543,6 +576,9 @@ class _HierarchyBase(Playbook):
         if self.base_cls is not None and need.get(
                 self.base_tf) is None:
             return []
+        if self.shape.startswith(("candle:", "candleha:")) \
+                and need.get(self.shape.split(":")[1]) is None:
+            return []
         if self.shape == "macd" and need["M1"] is None:
             return []
         if self.trigger_kind == "m1_bos" and need["M1"] is None:
@@ -562,6 +598,10 @@ class _HierarchyBase(Playbook):
         bos1 = bos_events(fr["M1"].df) if "M1" in fr else []
         bos1_t = np.array([fr["M1"].end[i] for i, _ in bos1]) \
             if bos1 else np.array([], dtype="datetime64[ns]")
+        bos5 = bos_events(m5.df) \
+            if self.trigger_kind == "m5_bos" else []
+        bos5_t = np.array([m5.end[i] for i, _ in bos5]) \
+            if bos5 else np.array([], dtype="datetime64[ns]")
         ha_o, ha_h, ha_l, ha_c = m5.ha
 
         def trigger(t, d, stop):
@@ -581,22 +621,26 @@ class _HierarchyBase(Playbook):
                     if opp <= 0.25 * rng:
                         return k, float(m5.c[k])
                 return None
-            j = int(np.searchsorted(bos1_t, t, side="right"))
+            if self.trigger_kind == "m5_bos":
+                events, times_ev, ev_fr = bos5, bos5_t, m5
+            else:
+                events, times_ev, ev_fr = bos1, bos1_t, fr["M1"]
+            j = int(np.searchsorted(times_ev, t, side="right"))
             trig = None
-            while j < len(bos1) and bos1_t[j] <= deadline:
-                if bos1[j][1] != d:
+            while j < len(events) and times_ev[j] <= deadline:
+                if events[j][1] != d:
                     return None
-                trig = bos1[j][0]
+                trig = events[j][0]
                 break
             if trig is None:
                 return None
             a = int(np.searchsorted(m5.end, t, side="right"))
-            b = int(np.searchsorted(m5.end, fr["M1"].end[trig],
+            b = int(np.searchsorted(m5.end, ev_fr.end[trig],
                                     side="right"))
             seg = m5.c[a:b]
             if len(seg) and ((seg - stop) * d <= 0).any():
                 return None
-            idx = m5.closed_idx(fr["M1"].end[trig])
+            idx = m5.closed_idx(ev_fr.end[trig])
             if idx < 0:
                 return None
             return idx, float(m5.c[idx])
@@ -1023,4 +1067,213 @@ class AdxHaHierPlaybook(_HierarchyBase):
                    "multi-timeframe hierarchy sequence")
     context_description = (
         "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+# Candle-hier lane 2026-12-12: candlestick setups in hierarchy
+# sequence (scripts/candle_hier_variants.py predeclared);
+# chart-pattern hierarchy earned nothing vs solo, named in
+# lane record.  One best wireable variant per earning shape.
+
+class BearishEngulfingH1HierM1Playbook(_HierarchyBase):
+    name = "bearish_engulfing_h1_hier_m1"
+    shape = "candle:H1:bearish_engulfing"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.382R PF 1.88 n=35 halves +0.240/+0.516; solo +0.020R (candle-hier lane)"
+    description = ("candle:H1:bearish_engulfing candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class TweezerTopH1HierPlaybook(_HierarchyBase):
+    name = "tweezer_top_h1_hier"
+    shape = "candle:H1:tweezer_top"
+    bias_kind = "ema"
+    trigger_kind = "m5_bos"
+    measured = "hierarchy +0.236R PF 1.47 n=32 halves +0.389/+0.082; solo +0.091R (candle-hier lane)"
+    description = ("candle:H1:tweezer_top candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class BearishEngulfingM15HierM1Playbook(_HierarchyBase):
+    name = "bearish_engulfing_m15_hier_m1"
+    shape = "candle:M15:bearish_engulfing"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.220R PF 1.43 n=148 halves +0.278/+0.161; solo +0.066R (candle-hier lane)"
+    description = ("candle:M15:bearish_engulfing candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class BearishHaramiM15HierM1Playbook(_HierarchyBase):
+    name = "bearish_harami_m15_hier_m1"
+    shape = "candle:M15:bearish_harami"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.274R PF 1.56 n=59 halves +0.246/+0.301; solo -0.107R (candle-hier lane)"
+    description = ("candle:M15:bearish_harami candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class BullishEngulfingM15HaHierPlaybook(_HierarchyBase):
+    name = "bullish_engulfing_m15_ha_hier"
+    shape = "candle:M15:bullish_engulfing"
+    bias_kind = "ha"
+    trigger_kind = "m5_bos"
+    measured = "hierarchy +0.068R PF 1.12 n=91 halves +0.045/+0.091; solo -0.058R (candle-hier lane)"
+    description = ("candle:M15:bullish_engulfing candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class DarkCloudM15HierM1Playbook(_HierarchyBase):
+    name = "dark_cloud_m15_hier_m1"
+    shape = "candle:M15:dark_cloud_cover"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.302R PF 1.63 n=45 halves +0.101/+0.495; solo -0.113R (candle-hier lane)"
+    description = ("candle:M15:dark_cloud_cover candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class HangingManM15HierM1Playbook(_HierarchyBase):
+    name = "hanging_man_m15_hier_m1"
+    shape = "candle:M15:hanging_man"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.455R PF 2.09 n=67 halves +0.396/+0.512; solo -0.069R (candle-hier lane)"
+    description = ("candle:M15:hanging_man candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class MarubozuBearishM15HierM1Playbook(_HierarchyBase):
+    name = "marubozu_bearish_m15_hier_m1"
+    shape = "candle:M15:marubozu_bearish"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.098R PF 1.18 n=32 halves +0.095/+0.101; solo -0.062R (candle-hier lane)"
+    description = ("candle:M15:marubozu_bearish candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class ShootingStarM15HierM1Playbook(_HierarchyBase):
+    name = "shooting_star_m15_hier_m1"
+    shape = "candle:M15:shooting_star"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.268R PF 1.55 n=125 halves +0.326/+0.211; solo -0.002R (candle-hier lane)"
+    description = ("candle:M15:shooting_star candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class TweezerTopM15HierM1Playbook(_HierarchyBase):
+    name = "tweezer_top_m15_hier_m1"
+    shape = "candle:M15:tweezer_top"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.371R PF 1.83 n=100 halves +0.460/+0.282; solo -0.018R (candle-hier lane)"
+    description = ("candle:M15:tweezer_top candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class HaThreeBlackCrowsH1HaHierPlaybook(_HierarchyBase):
+    name = "ha_three_black_crows_h1_ha_hier"
+    shape = "candleha:H1:three_black_crows"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = "hierarchy +0.325R PF 2.06 n=34 halves +0.388/+0.263; solo +0.240R (candle-hier lane)"
+    description = ("candleha:H1:three_black_crows candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class HaBearishHaramiM15HierM1Playbook(_HierarchyBase):
+    name = "ha_bearish_harami_m15_hier_m1"
+    shape = "candleha:M15:bearish_harami"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.299R PF 1.62 n=51 halves +0.071/+0.518; solo +0.031R (candle-hier lane)"
+    description = ("candleha:M15:bearish_harami candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class HaHangingManM15HierM1Playbook(_HierarchyBase):
+    name = "ha_hanging_man_m15_hier_m1"
+    shape = "candleha:M15:hanging_man"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.110R PF 1.20 n=79 halves +0.121/+0.099; solo +0.004R (candle-hier lane)"
+    description = ("candleha:M15:hanging_man candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class HaInvertedHammerM15HaHierPlaybook(_HierarchyBase):
+    name = "ha_inverted_hammer_m15_ha_hier"
+    shape = "candleha:M15:inverted_hammer"
+    bias_kind = "ha"
+    trigger_kind = "m5_bos"
+    measured = "hierarchy +0.121R PF 1.22 n=44 halves +0.123/+0.118; solo -0.110R (candle-hier lane)"
+    description = ("candleha:M15:inverted_hammer candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class HaThreeBlackCrowsM15HierM1Playbook(_HierarchyBase):
+    name = "ha_three_black_crows_m15_hier_m1"
+    shape = "candleha:M15:three_black_crows"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.364R PF 1.83 n=91 halves +0.486/+0.245; solo +0.039R (candle-hier lane)"
+    description = ("candleha:M15:three_black_crows candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class HaThreeWhiteSoldiersM15HaHierPlaybook(_HierarchyBase):
+    name = "ha_three_white_soldiers_m15_ha_hier"
+    shape = "candleha:M15:three_white_soldiers"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = "hierarchy +0.360R PF 1.93 n=39 halves +0.639/+0.096; solo +0.008R (candle-hier lane)"
+    description = ("candleha:M15:three_white_soldiers candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
+        "produces nothing.")
+
+class HaTweezerTopM15HierM1Playbook(_HierarchyBase):
+    name = "ha_tweezer_top_m15_hier_m1"
+    shape = "candleha:M15:tweezer_top"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.337R PF 1.74 n=48 halves +0.110/+0.563; solo +0.015R (candle-hier lane)"
+    description = ("candleha:M15:tweezer_top candlestick setup in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
         "produces nothing.")
