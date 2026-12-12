@@ -30,7 +30,6 @@ Contract:
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
@@ -38,7 +37,47 @@ import threading
 import time
 from contextlib import contextmanager
 
+try:
+    import fcntl
+except ImportError:  # Windows (the live MT5 box): msvcrt byte-range locks
+    fcntl = None
+    import msvcrt
+
 log = logging.getLogger(__name__)
+
+
+def _lock_exclusive(f, blocking: bool) -> bool:
+    """Take the exclusive lock on open file ``f``. False = contested
+    (non-blocking only); raises on a real locking failure."""
+    if fcntl is not None:
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        try:
+            fcntl.flock(f.fileno(), flags)
+        except BlockingIOError:
+            return False
+        return True
+    # msvcrt.locking locks a byte range from the current position and
+    # raises OSError when another process holds it. LK_LOCK retries
+    # for ~10s then raises; LK_NBLCK raises at once. The startup gate
+    # polls acquisition against its own deadline, so a bounded retry
+    # here only smooths brief contention.
+    f.seek(0)
+    mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+    try:
+        msvcrt.locking(f.fileno(), mode, 1)
+    except OSError:
+        if blocking:
+            raise
+        return False
+    return True
+
+
+def _unlock(f) -> None:
+    if fcntl is not None:
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        return
+    f.seek(0)
+    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 _state_lock = threading.Lock()
 # (lock_path, thread_ident) -> [fileobj, hold_count]
@@ -112,10 +151,7 @@ def journal_transaction(journal_path: str, blocking: bool = True):
 
     f = open(lock_path, "w")
     try:
-        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
-        try:
-            fcntl.flock(f.fileno(), flags)
-        except BlockingIOError:
+        if not _lock_exclusive(f, blocking):
             f.close()
             yield False
             return
@@ -132,7 +168,7 @@ def journal_transaction(journal_path: str, blocking: bool = True):
         with _state_lock:
             _holds.pop(key, None)
         try:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            _unlock(f)
         finally:
             f.close()
 

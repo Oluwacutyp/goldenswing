@@ -163,11 +163,25 @@ def initialize_engine(*, journal_path: str,
                       fetch_missing_bars,
                       last_observed_price_fn,
                       tier1_fn=None, tier2_fn=None,
-                      on_alert=None,
+                      on_alert=None, recover_fn=None, holding_fn=None,
                       now: datetime | None = None) -> InitReport:
     """Run the deterministic startup sequence. See module docstring.
 
     recovery: RecoveryController (owns startup_check and the monitor).
+
+    recover_fn: optional Phase-3 replacement for hosts that already own
+    a live reconciliation mechanism (the MT5 runner adopts broker
+    positions and reconciles every tick cycle — running
+    recover_if_needed's sequence beside it would be a duplicate
+    parallel system writing a second close accounting). When given,
+    it is called as recover_fn(fetch_broker_state=...,
+    fetch_missing_bars=..., last_observed_price_fn=...) with the same
+    budget-bounded fetchers and must return the same shape
+    recover_if_needed returns: [(gap_start, status|None, report)]
+    with report.trades_closed. It runs inside the init lock, must
+    write its own reconnection markers, and must raise on failure —
+    a raise aborts init fail-closed (ready=False), never a silent
+    pass. Divergence records it writes are still judged by Phase 4.
     """
     now = now or datetime.now(timezone.utc)
     monitor = recovery.monitor
@@ -296,7 +310,11 @@ def initialize_engine(*, journal_path: str,
                     # Boolean-proxy heat: at startup only presence/absence of
                     # open positions is knowable from the journal. The threshold
                     # only tests > 0, so this is honest for its purpose.
-                    holding = 1.0 if _open_trade_ids(journal_path) else 0.0
+                    if holding_fn is not None:
+                        holding = 1.0 if holding_fn() else 0.0
+                    else:
+                        holding = 1.0 if _open_trade_ids(
+                            journal_path) else 0.0
                     gap_tracker.update(health, now, holding,
                                        started_at=started_at)
                     log.info("startup: opened gap backdated to %s (reason=%s)",
@@ -308,14 +326,28 @@ def initialize_engine(*, journal_path: str,
             # Phase 3 — historical catch-up (idempotent; marker-guarded).
             # Any per-call timeout or budget exhaustion aborts init: pressing
             # on with half-observed broker state is worse than retrying.
-            recovered = recover_if_needed(
-                journal_path, tracker, monitor, gap_tracker.state_dir,
-                tracker_state_path,
-                _timed(fetch_broker_state, BROKER_TIMEOUT_S, "broker-state"),
-                _timed(fetch_missing_bars, BACKFILL_TIMEOUT_S, "backfill"),
-                _timed(last_observed_price_fn, PRICE_TIMEOUT_S, "last-price"),
-                tier1_fn=tier1_fn, tier2_fn=tier2_fn,
-                now=now)
+            if recover_fn is not None:
+                recovered = recover_fn(
+                    fetch_broker_state=_timed(
+                        fetch_broker_state, BROKER_TIMEOUT_S,
+                        "broker-state"),
+                    fetch_missing_bars=_timed(
+                        fetch_missing_bars, BACKFILL_TIMEOUT_S, "backfill"),
+                    last_observed_price_fn=_timed(
+                        last_observed_price_fn, PRICE_TIMEOUT_S,
+                        "last-price"))
+            else:
+                recovered = recover_if_needed(
+                    journal_path, tracker, monitor, gap_tracker.state_dir,
+                    tracker_state_path,
+                    _timed(fetch_broker_state, BROKER_TIMEOUT_S,
+                           "broker-state"),
+                    _timed(fetch_missing_bars, BACKFILL_TIMEOUT_S,
+                           "backfill"),
+                    _timed(last_observed_price_fn, PRICE_TIMEOUT_S,
+                           "last-price"),
+                    tier1_fn=tier1_fn, tier2_fn=tier2_fn,
+                    now=now)
             for gs, _status, rep in recovered:
                 report.gaps_recovered.append(
                     (gs, _status.name if _status is not None else None,

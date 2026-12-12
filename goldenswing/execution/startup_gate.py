@@ -1,0 +1,407 @@
+"""Startup gate wiring: goldenswing.live.startup in the real runner.
+
+The gate cluster (live/startup.py + monitor.py + reconcile.py +
+data_health.py) was test-only: nothing in the live path imported it,
+and its journal format (v2 trade/fill/reconciliation records) is not
+the runner's journal format (open/close/note by ticket). Pointing
+initialize_engine at mt5_journal.jsonl would read zero trades and
+pass forever — theatre, not a gate. This adapter makes every phase
+check real runner state instead:
+
+- Phase 0 (journal integrity, fail-closed): the runner journal tail
+  must be readable; a missing journal with gate history, or a lost
+  recovery state file beside a non-empty gate journal, HALTs. First
+  wiring on an existing journal adopts it explicitly (seeded state +
+  a recorded adoption event), never a surprise HALT and never a
+  silent pass. The RecoveryController's persisted status (a HALT
+  recorded in recovery.json) is honoured as designed.
+- Phase 1/2 (gap sidecars + fresh health): GapTracker state lives in
+  <journal_dir>/startup_gate/ and now persists across restarts —
+  blind windows are recorded, backdated from the feed's own
+  staleness, and closed when observed ended. Health is the real
+  check_data_health over the warm-start H4/D1 closes.
+- Phase 3 (recovery): delegated to the runner's own mechanism via
+  recover_fn — adoption (_adopt_existing) and the tick-loop
+  _reconcile already align broker and journal continuously, so the
+  gate does not run a second reconciliation writing a second close
+  accounting. What the gate adds here is the check adoption cannot
+  make: a ticket the journal recorded CLOSED that the broker still
+  shows open is a divergence (a close that never landed), recorded
+  as a needs_review reconciliation event in the gate journal. A
+  flagged ticket the broker no longer shows clears itself, recorded.
+  Broker state unknowable (positions fetch raises) aborts the gate
+  fail-closed instead of the old note-and-start.
+- Phase 4 (divergence gate): unresolved divergences block NEW
+  ENTRIES at the shared order boundary. Open positions stay managed
+  (broker stops + tick management) — the gate's own semantics are
+  entry-gate-only (monitor.risk_multiplier: HALT blocks entries, it
+  does not liquidate), and killing the engine would leave positions
+  unmanaged and commands dead, which protects nothing.
+
+Gate records live in <journal_dir>/startup_gate/gate_journal.jsonl
+(the gate cluster's own format, small, lock-protected); the runner
+journal is only read, never written, by the gate.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from ..live.data_health import GapTracker, check_data_health
+from ..live.journal_lock import append_journal_record
+from ..live.monitor import (
+    JOURNAL_RECORD_VERSION,
+    DivergenceMonitor,
+    RecoveryController,
+    Status,
+)
+from ..live.reconcile import (
+    DIVERGENCE,
+    DIVERGENCE_CLEARED,
+    ReconciliationReport,
+    _has_reconnection_marker,
+    _unresolved_divergences,
+    append_reconciliation_to_journal,
+    append_reconnection_complete,
+)
+from ..live.startup import InitReport, initialize_engine
+
+log = logging.getLogger(__name__)
+
+# Bounded tail scan of the runner journal: the live journal is ~2GB,
+# a full scan at startup is minutes. A divergence is a recent close
+# that never landed at the broker, so the tail window is where it
+# lives; the verdict names the window it actually checked.
+JOURNAL_TAIL_BYTES = 32 * 1024 * 1024
+_TF_MINUTES = {"H4": 240, "D1": 1440}
+
+
+@dataclass
+class GateVerdict:
+    ready: bool
+    headline: str                     # verdict-first, plain words
+    lines: list = field(default_factory=list)
+    block_reason: str | None = None   # set when entries are blocked
+    report: InitReport | None = None
+
+
+@dataclass
+class _JournalScan:
+    exists: bool = False
+    readable: bool = False
+    error: str = ""
+    window_mb: float = 0.0
+    truncated: bool = False           # journal bigger than the window
+    torn_tail: bool = False
+    bad_lines: int = 0
+    closes: int = 0
+    closed_tickets: set = field(default_factory=set)
+    open_tickets: set = field(default_factory=set)
+
+
+def _scan_journal_tail(path: Path,
+                       max_bytes: int = JOURNAL_TAIL_BYTES) -> _JournalScan:
+    scan = _JournalScan()
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        scan.error = str(exc)
+        return scan
+    scan.exists = True
+    start = max(0, size - max_bytes)
+    scan.truncated = start > 0
+    scan.window_mb = (size - start) / (1024 * 1024)
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            raw = fh.read()
+    except OSError as exc:
+        scan.error = str(exc)
+        return scan
+    scan.readable = True
+    if raw and not raw.endswith(b"\n"):
+        scan.torn_tail = True
+    lines = raw.split(b"\n")
+    if scan.truncated and lines:
+        lines = lines[1:]  # first line is a partial record
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        # Only open/close records carry ticket truth; parsing every
+        # situation/evaluation record in the window buys nothing.
+        if b'"close"' not in line and b'"open"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            scan.bad_lines += 1
+            continue
+        ticket = rec.get("ticket")
+        if rec.get("type") == "close":
+            scan.closes += 1
+            if ticket is not None:
+                scan.closed_tickets.add(int(ticket))
+        elif rec.get("type") == "open" and ticket is not None:
+            scan.open_tickets.add(int(ticket))
+    return scan
+
+
+class _RunnerRecovery:
+    """Phase-0 adapter: real runner-journal integrity + the real
+    RecoveryController state consistency, in that order."""
+
+    def __init__(self, gate_dir: Path, gate_journal: Path,
+                 scan: _JournalScan):
+        self.monitor = DivergenceMonitor(state_dir=str(gate_dir))
+        self.controller = RecoveryController(self.monitor)
+        self._gate_journal = gate_journal
+        self._scan = scan
+        self.adopted = False
+
+    def _gate_journal_records(self) -> int:
+        try:
+            with self._gate_journal.open() as fh:
+                return sum(1 for line in fh if line.strip())
+        except OSError:
+            return 0
+
+    def startup_check(self, journal_path: str) -> tuple[Status, str]:
+        scan = self._scan
+        gate_records = self._gate_journal_records()
+        state_exists = os.path.exists(self.controller.state_path)
+        if not scan.exists or not scan.readable:
+            if gate_records:
+                return Status.HALT, (
+                    "HALT: trade journal missing/unreadable "
+                    f"({scan.error or 'not found'}) but startup-gate "
+                    f"history exists ({gate_records} records) — "
+                    "manual review required")
+            # No journal and no gate history: a genuine first run.
+            return self.controller.startup_check(journal_path)
+        if not state_exists and gate_records:
+            return Status.HALT, (
+                "HALT: startup-gate state file lost beside a "
+                f"non-empty gate journal ({gate_records} records) — "
+                "manual review required")
+        if not state_exists and scan.closes:
+            # First wiring on a journal with history: adopt it as the
+            # baseline, recorded — the alternative (the cluster's
+            # lost-state HALT) would brick the first start after
+            # shipping for a state file that never existed.
+            self.controller._save()
+            append_journal_record(str(self._gate_journal), {
+                "v": JOURNAL_RECORD_VERSION,
+                "type": "review",
+                "event": "startup_gate_adopted",
+                "cleared_at": datetime.now(timezone.utc).isoformat(),
+                "cleared_by": "startup_gate",
+                "note": (f"gate wired onto existing journal: "
+                         f"{scan.closes} closed trades in the last "
+                         f"{scan.window_mb:.0f}MB adopted as baseline"),
+            })
+            self.adopted = True
+            return Status.NOMINAL, (
+                f"adopted existing journal ({scan.closes} closed "
+                "trades in scanned tail) as gate baseline")
+        return self.controller.startup_check(journal_path)
+
+
+def _latest_close(frames: dict, tf: str) -> datetime | None:
+    frame = (frames or {}).get(tf)
+    if frame is None or len(frame) == 0:
+        return None
+    last_open = frame.index[-1]
+    close = last_open + timedelta(minutes=_TF_MINUTES[tf])
+    ts = close.to_pydatetime() if hasattr(close, "to_pydatetime") else close
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts
+
+
+def run_startup_gate(*, journal_path, symbol: str, magic: int,
+                     executor, frames: dict, on_alert=None,
+                     now: datetime | None = None) -> GateVerdict:
+    """Run initialize_engine against runner reality. Never raises:
+    a gate that cannot run blocks entries with the reason named —
+    never silent, never a fake pass."""
+    now = now or datetime.now(timezone.utc)
+    journal_path = Path(journal_path)
+    gate_dir = journal_path.parent / "startup_gate"
+    gate_journal = gate_dir / "gate_journal.jsonl"
+    try:
+        gate_dir.mkdir(parents=True, exist_ok=True)
+        scan = _scan_journal_tail(journal_path)
+        recovery = _RunnerRecovery(gate_dir, gate_journal, scan)
+        gap_tracker = GapTracker(str(gate_dir))
+
+        def _health():
+            return check_data_health(
+                _latest_close(frames, "H4"),
+                _latest_close(frames, "D1"), now=now)
+
+        def _fetch_broker_state():
+            return list(executor.positions(symbol))
+
+        def _last_price():
+            frame = (frames or {}).get("H1")
+            if frame is not None and len(frame):
+                return float(frame["close"].iloc[-1])
+            return 0.0
+
+        def _recover(*, fetch_broker_state, fetch_missing_bars,
+                     last_observed_price_fn):
+            # Broker facts first: a fetch failure raises and the
+            # gate aborts fail-closed (entries blocked, reason
+            # named) instead of sizing against unknown heat.
+            positions = [p for p in fetch_broker_state()
+                         if getattr(p, "magic", None) == magic]
+            broker_tickets = {int(p.ticket) for p in positions}
+            unresolved = _unresolved_divergences(str(gate_journal))
+            divergent = []
+            for pos in positions:
+                ticket = int(pos.ticket)
+                if ticket in scan.closed_tickets \
+                        and str(ticket) not in unresolved:
+                    append_reconciliation_to_journal(
+                        str(gate_journal), str(ticket), DIVERGENCE,
+                        broker_ts=now.isoformat(),
+                        blind_window=(now.isoformat(), now.isoformat()),
+                        close_price=None,
+                        close_qty=float(getattr(pos, "volume", 0.0) or 0.0),
+                        needs_review=True,
+                        note=("journal recorded ticket closed but the "
+                              "broker still shows it open at startup; "
+                              "close never landed — human must close "
+                              "it in MT5 or clear the divergence"),
+                        now=now)
+                    divergent.append(str(ticket))
+            # Self-heal: a flagged ticket the broker no longer shows
+            # is resolved by reality; record the clearance honestly.
+            for tid in list(unresolved):
+                try:
+                    ticket = int(tid)
+                except ValueError:
+                    continue
+                if ticket not in broker_tickets:
+                    append_journal_record(str(gate_journal), {
+                        "v": JOURNAL_RECORD_VERSION,
+                        "type": "review",
+                        "event": DIVERGENCE_CLEARED,
+                        "trade_id": tid,
+                        "cleared_at": now.isoformat(),
+                        "cleared_by": "startup_gate_auto",
+                        "note": ("broker no longer shows the ticket "
+                                 "at startup; divergence resolved by "
+                                 "reality"),
+                    })
+            # Commit markers for ended gaps: recovery here means the
+            # divergence scan ran and adoption/reconcile (the
+            # runner's mechanism, immediately after the gate) owns
+            # aligning positions. Idempotent across crashes: the
+            # scan runs every startup regardless of markers.
+            recovered = []
+            gaps_path = gate_dir / "data_gaps.jsonl"
+            ended = []
+            if gaps_path.exists():
+                for line in gaps_path.read_text().splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("kind") == "ended" \
+                            and event.get("started_at"):
+                        ended.append(event)
+            for event in sorted(ended, key=lambda e: e["started_at"]):
+                gap_start = event["started_at"]
+                if _has_reconnection_marker(str(gate_journal),
+                                            gap_start):
+                    continue
+                report = ReconciliationReport(
+                    needs_review=divergent, backfill_complete=True)
+                append_reconnection_complete(
+                    str(gate_journal), gap_start,
+                    event.get("ended_at") or gap_start, report, now=now)
+                recovered.append((gap_start, None, report))
+            return recovered
+
+        report = initialize_engine(
+            journal_path=str(gate_journal),
+            recovery=recovery,
+            gap_tracker=gap_tracker,
+            tracker=None,
+            tracker_state_path=None,
+            check_data_health_fn=_health,
+            fetch_broker_state=_fetch_broker_state,
+            fetch_missing_bars=lambda start, end: ([], True),
+            last_observed_price_fn=_last_price,
+            on_alert=on_alert,
+            recover_fn=_recover,
+            holding_fn=lambda: bool(
+                scan.open_tickets - scan.closed_tickets),
+            now=now)
+    except Exception as exc:  # gate failure blocks, named
+        log.exception("startup gate failed to run")
+        reason = f"startup gate could not run: {exc}"
+        return GateVerdict(
+            ready=False,
+            headline=(f"Startup gate: BLOCKED — {reason}. "
+                      "New entries blocked; open positions still "
+                      "managed."),
+            lines=[reason], block_reason=reason)
+
+    lines = [(f"journal check: {report.startup_status} — "
+              f"{report.startup_reason}")]
+    if scan.exists:
+        lines.append(
+            f"journal tail scanned: last {scan.window_mb:.0f}MB"
+            + (" (journal is larger)" if scan.truncated else "")
+            + f", {scan.closes} closed trades, "
+            f"{len(scan.open_tickets)} open tickets"
+            + (f", {scan.bad_lines} unreadable open/close lines"
+               if scan.bad_lines else "")
+            + (", torn final line (crash mid-append)"
+               if scan.torn_tail else ""))
+    if recovery.adopted:
+        lines.append("first gate run on this journal: existing "
+                     "history adopted as baseline (recorded)")
+    for gap_start, _status, _closed in report.gaps_recovered:
+        lines.append(f"feed gap recovered: started {gap_start}")
+    for gap_start in report.gaps_open:
+        lines.append(f"feed gap OPEN since {gap_start} — recorded; "
+                     "stale-tick refusal still guards orders")
+    if report.needs_review:
+        lines.append(f"needs review: {report.needs_review}")
+
+    if report.ready:
+        if report.gaps_open:
+            headline = ("Startup gate: PASS WITH FEED GAP — journal "
+                        "sound, broker and journal agree, feed gap "
+                        f"open since {report.gaps_open[0]}. "
+                        "Entries open.")
+        else:
+            headline = ("Startup gate: PASS — journal sound, feed "
+                        "fresh, broker and journal agree. "
+                        "Entries open.")
+        return GateVerdict(ready=True, headline=headline, lines=lines,
+                           report=report)
+    if report.blocking_divergences:
+        tickets = ", ".join(report.blocking_divergences)
+        headline = (f"Startup gate: BLOCKED — ticket(s) {tickets}: "
+                    "journal says closed, broker still shows open. "
+                    "New entries blocked until the stray position "
+                    "is closed in MT5 (then restart); open positions "
+                    "still managed.")
+    else:
+        headline = (f"Startup gate: BLOCKED — {report.ready_reason}. "
+                    "New entries blocked; open positions still "
+                    "managed.")
+    return GateVerdict(ready=False, headline=headline, lines=lines,
+                       block_reason=report.ready_reason, report=report)

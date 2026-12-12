@@ -208,6 +208,7 @@ from .entry_gates import (
     DEFAULT_SESSION_MULTIPLIERS, EntryGate, EntryGateConfig,
     is_friday_close, session_multiplier, signal_fingerprint)
 from .executor import OrderRequest, OrderResult, PendingOrder
+from .startup_gate import run_startup_gate
 from ..engine.runtime import DeterministicRuntime
 from .learning import TradeJournal
 from .source_snapshot import (capture_source_snapshot,
@@ -778,6 +779,13 @@ class MT5RunnerConfig:
     # entry_gates.py).
     # Config-file / env only — deliberately NOT /set-editable.
     entry_gates_enabled: bool = True
+    # Startup gate (live/startup.py wired via execution/startup_gate.py):
+    # journal integrity + feed-gap record + journal/broker divergence
+    # check at every engine start. A blocked gate refuses NEW entries
+    # at the order boundary; management continues. Config-file / env
+    # only; turning it off is stated on the startup surface, never
+    # silent.
+    startup_gate_enabled: bool = True
     max_daily_trades: int = 0   # 0 = unlimited (owner's default)
     max_hourly_trades: int = 0  # 0 = unlimited (owner's default)
     loss_cooldown_sec: float = 300.0  # owner's 300s
@@ -920,6 +928,8 @@ class MT5RunnerConfig:
                 "GS_NEWS_PAUSE", "1") != "0",
             entry_gates_enabled=os.environ.get(
                 "GS_ENTRY_GATES", "1") != "0",
+            startup_gate_enabled=os.environ.get(
+                "GS_STARTUP_GATE", "1") != "0",
             max_daily_trades=int(os.environ.get(
                 "GS_MAX_DAILY_TRADES", "0")),
             max_hourly_trades=int(os.environ.get(
@@ -2599,6 +2609,16 @@ class MT5Runner:
         # Set only by _record_broker_refusal, read only when the
         # counter moved for the attempt being classified.
         self._last_broker_refusal: dict | None = None
+        # Startup gate verdict for this run (execution/startup_gate.py):
+        # _startup_gate_block is the named reason entries are refused
+        # at the order boundary, or None when the gate passed (or has
+        # not run yet — warmup candidates are execution-ineligible
+        # and the gate runs before the tick pump exists).
+        # _startup_gate_line is the verdict-first plain-words line
+        # for the startup surface and /status.
+        self._startup_gate_block: str | None = None
+        self._startup_gate_line: str = (
+            "startup gate: not run yet this start")
         self._signal_counts: dict[str, int] = {}
         self._manipulation_blocked: int = 0
         self._confirmation_blocked: int = 0
@@ -2966,6 +2986,8 @@ class MT5Runner:
             # Ruling-6 entry friction gate — its own leg, NOT the
             # hard-lines cost_gate leg (separate mechanisms).
             leg = "friction_gate"
+        elif reason.startswith("startup_gate:"):
+            leg = "startup_gate"
         elif reason.startswith("feed:"):
             # Audit P0: the degraded-feed refusal is its own leg —
             # a feed loss must be countable apart from every other
@@ -8221,6 +8243,41 @@ class MT5Runner:
             h1 = self._stack.frames.get("H1")
             if h1 is None or len(h1) == 0:
                 raise RuntimeError("MT5 runner: warm start returned no H1 bars")
+            # Startup gate (live/startup.py, wired): journal
+            # integrity, feed-gap record, journal/broker divergence
+            # — run on every start, verdict first in plain words on
+            # the startup surface. A blocked gate refuses NEW
+            # entries at the shared order boundary (management of
+            # open positions continues); it never kills the engine
+            # and never passes silently. Runs here because health
+            # needs the warm-start H4/D1 closes, and before zones /
+            # warmup / adoption so divergence is judged before
+            # adoption can mask it.
+            if self.cfg.startup_gate_enabled:
+                _verdict = run_startup_gate(
+                    journal_path=self.cfg.journal_path,
+                    symbol=self.cfg.symbol,
+                    magic=self.cfg.magic,
+                    executor=executor,
+                    frames=self._stack.frames,
+                    on_alert=lambda msg: self.journal.log_note(
+                        f"mt5 startup gate alert: {msg}"))
+                self._startup_gate_block = _verdict.block_reason
+                self._startup_gate_line = _verdict.headline
+                self._send_startup_progress(_verdict.headline)
+                for _line in _verdict.lines:
+                    print(f"MT5 startup: gate: {_line}", flush=True)
+                self.journal.log_note(
+                    f"mt5 startup gate: {_verdict.headline}")
+            else:
+                self._startup_gate_block = None
+                self._startup_gate_line = (
+                    "Startup gate: OFF by config (GS_STARTUP_GATE=0) "
+                    "— journal/divergence not checked this start. "
+                    "Entries open.")
+                self._send_startup_progress(self._startup_gate_line)
+                self.journal.log_note(
+                    f"mt5 startup gate: {self._startup_gate_line}")
             # Audit P4 — the derived owned frames: H2 from closed
             # H1, M3 from closed M1 (the slice's exact aggregation,
             # closed bars only, gaps never forward-filled).  They
@@ -12955,6 +13012,12 @@ class MT5Runner:
         log_feed_error(
             _log, symbol=self.cfg.symbol,
             reason=str(feed_status.get("reason") or "feed not ok"))
+
+    def startup_gate_line(self) -> str:
+        """Startup-gate verdict for /status (verdict-first, plain
+        words — the same line the startup surface sent)."""
+        return getattr(self, "_startup_gate_line",
+                       "startup gate: not run yet this start")
 
     def setup_line(self) -> str:
         """One-line live-setup state for /status (see mt5_commands).
@@ -22175,6 +22238,21 @@ class MT5Runner:
                 f"mt5: order refused {pb.name}: "
                 f"{_degraded_reason} (feed.stale) — no submission "
                 "while degraded")
+            return
+        # Startup gate block: the gate judged journal/broker state
+        # unsafe for sizing new entries (divergence, lost state,
+        # broker unknowable at start). Refuse at the same shared
+        # boundary, named; management of open positions is not an
+        # order attempt and continues untouched.
+        _gate_block = getattr(self, "_startup_gate_block", None)
+        if _gate_block:
+            self._record_blocked(
+                f"startup_gate: {_gate_block} — no new entries "
+                "until the startup gate passes",
+                pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: startup gate "
+                f"blocked — {_gate_block}")
             return
         # Consolidated desk (owner order 2026-12-11): every
         # order passes through the desk's evaluation at this

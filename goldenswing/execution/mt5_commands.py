@@ -627,6 +627,14 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
         # view, one tap on Engine shows it; the full per-command
         # table lives in `/status details`. Guarded — old runners
         # lack it.
+        # Startup-gate verdict: a blocked gate is the answer to
+        # "why no trades" before any playbook is reached — it rides
+        # the hub directly under the engine state. Guarded — old
+        # runners lack it.
+        if ctrl is not None:
+            gate_line = getattr(ctrl, "startup_gate_line", None)
+            if callable(gate_line):
+                lines.append(gate_line())
         if ctrl is not None:
             latency_line = getattr(
                 ctrl, "command_latency_oneliner", None)

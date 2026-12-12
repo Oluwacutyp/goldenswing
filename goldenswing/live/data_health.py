@@ -126,6 +126,12 @@ class GapTracker:
         self.gap_path = os.path.join(state_dir, "data_gaps.jsonl")
         self.state_path = os.path.join(state_dir, "gap_state.json")
         self._state = self._load()
+        if not os.path.exists(self.state_path):
+            # Persist the initial state: the sidecar's presence is
+            # the record that gap tracking is armed — a healthy
+            # first run must not leave "no file" ambiguous with
+            # "tracking never ran".
+            self._save()
 
     def _load(self) -> dict:
         if os.path.exists(self.state_path):
