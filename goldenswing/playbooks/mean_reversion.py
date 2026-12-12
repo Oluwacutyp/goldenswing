@@ -88,6 +88,22 @@ extension — value is a TICK-VOLUME profile, named on
 every record, never dressed as traded volume) and
 ``live/trend_momentum.py``'s momentum read.
 
+The reference is selectable exactly like the exit arm
+(round-5 fade prior-day VA lane): ``reference_mode=
+"developing_anchor"`` (the control — the anchored
+developing state) or ``"prior_day"`` (the prior trading
+day's completed value area, fixed all day, known at day
+start — round 4 measured the anchored reference's
+MIN_BARS delay as the family's big scarcity lever, and
+the round-5 A/B earned prior-day the default live read
+under the lane record's pre-registered rule).  Only the reference swaps;
+extension multiple, stall trio, defended swing, targets,
+stop and gate are unchanged.  ``candidates(...,
+reference_mode=...)`` selects the arm for measurement;
+live_signal / pending_state read
+``default_reference_mode``, which flips only under the
+lane record's pre-registered adoption rule.
+
 The runner threads three facts in per scan, in the
 ``set_h4_frame`` idiom:
 
@@ -585,7 +601,9 @@ class _MeanReversionBase(Playbook):
                 or len(df) < 2:
             return None
         m = len(df) - 1
-        prep = _mr.PreparedReversion(self._formation_frame)
+        prep = _mr.PreparedReversion(
+            self._formation_frame,
+            reference_mode=self.default_reference_mode)
         f_idx = _mr.last_formation_bar(
             df, m, self._formation_frame,
             formation_tf=self._formation_tf,
@@ -649,15 +667,22 @@ class _MeanReversionBase(Playbook):
                    f_idx: int) -> GoldenSignal | None:
         raise NotImplementedError
 
-    def _scan(self, df, start: int, end: int):
+    def _scan(self, df, start: int, end: int,
+              reference_mode: str | None = None):
         """Yield (m, signal) for trigger bars start..end.
         One causal code path for live_signal and
         candidates: each trigger bar's read sees
         formation bars closed by that trigger bar's
-        close, and trigger bars <= itself."""
+        close, and trigger bars <= itself.  The reference
+        arm defaults to ``default_reference_mode`` (the
+        live read); candidates() may select the measured
+        alternative."""
         if self._formation_frame is None:
             return
-        prep_f = _mr.PreparedReversion(self._formation_frame)
+        prep_f = _mr.PreparedReversion(
+            self._formation_frame,
+            reference_mode=reference_mode
+            or self.default_reference_mode)
         prep_t = _tm.PreparedFrame(
             df, swing_n=_tm.TRIGGER_SWING_N)
         for m in range(start, end + 1):
@@ -681,7 +706,9 @@ class _MeanReversionBase(Playbook):
 
     def candidates(self, ctx: EngineContext,
                    exit_mode: str | None = None,
-                   cost: float | None = None) -> list[Candidate]:
+                   cost: float | None = None,
+                   reference_mode: str | None = None,
+                   ) -> list[Candidate]:
         """The research path: ctx.df is the TRIGGER frame
         and the formation frame must be threaded via
         set_formation (the family is a two-clock detector;
@@ -700,6 +727,14 @@ class _MeanReversionBase(Playbook):
           structural ladder (TP1 = POC, TP2 = the next
           level at least 1.0R beyond TP1 else an R rung,
           the runner on v2's trail).
+
+        ``reference_mode`` selects the reference arm
+        (round-5 lane): "developing_anchor" (control) or
+        "prior_day" (the prior day's completed value area);
+        the default is ``default_reference_mode`` and the
+        A/B in the lane record decides any flip under its
+        pre-registered rule.  Only the reference differs
+        between arms.
 
         ``cost`` threads the measurement spread through to
         the harness (the fresh export's $0.24/trade); None
@@ -720,6 +755,12 @@ class _MeanReversionBase(Playbook):
             raise ValueError(
                 f"unknown exit_mode {mode!r} (want 'control' "
                 "or 'ladder')")
+        ref_mode = reference_mode \
+            or self.default_reference_mode
+        if ref_mode not in _mr.REFERENCE_MODES:
+            raise ValueError(
+                f"unknown reference_mode {ref_mode!r} "
+                f"(want one of {_mr.REFERENCE_MODES})")
         if cost is None:
             exits = (ExitConfig(nina_ladder=True)
                      if mode == "ladder" else None)
@@ -728,7 +769,9 @@ class _MeanReversionBase(Playbook):
                 nina_ladder=(mode == "ladder"),
                 cost=float(cost))
         out: list[Candidate] = []
-        for m, sig in self._scan(df, 0, len(df) - 1):
+        for m, sig in self._scan(
+                df, 0, len(df) - 1,
+                reference_mode=ref_mode):
             oc = simulate_signal_v2(df, sig, exits=exits)
             if oc is None:
                 continue
@@ -739,7 +782,8 @@ class _MeanReversionBase(Playbook):
                 thesis=(f"{self.name} {side} @ "
                         f"{sig.entry_ref:.1f} (bar {m}): "
                         f"{'; '.join(sig.factors)}; "
-                        f"exit arm: {mode}"),
+                        f"exit arm: {mode}; "
+                        f"reference arm: {ref_mode}"),
                 context=dict(sig.live_context or {})))
         return out
 
@@ -758,6 +802,21 @@ class _MeanReversionBase(Playbook):
     # Control until the measurement says otherwise — today's
     # behaviour is the default until the ladder earns it.
     default_exit_mode = "control"
+
+    # Round-5 fade prior-day VA lane: the default reference
+    # arm, decided by the A/B on the fresh export under the
+    # lane record's pre-registered adoption rule (M15
+    # control exits, fade+FC combined: H2 R and PF improve,
+    # full R does not regress, H2 R > 0).  The prior-day
+    # arm earned the flip on every clause (combined H2
+    # +5.73R PF 2.16 vs -0.94R PF 0.79; full +3.69R vs
+    # +2.17R; M5 combined +1.95R vs +0.30R the same way) —
+    # stated with its limits in the lane record: H1 is
+    # negative under prior-day on both triggers and the
+    # fade itself still does not earn (n=2, negative; the
+    # gate refuses 12 of 13 stalls).  The developing
+    # anchor remains the measured alternative arm.
+    default_reference_mode = "prior_day"
 
     def _targets(self, ep: dict, entry: float):
         """The staged rotation targets (POC first, the
@@ -815,6 +874,7 @@ class _MeanReversionBase(Playbook):
             "situation_id": self._situation_id(),
             "volume_basis": (state or {}).get(
                 "volume_basis"),
+            "reference_mode": ep["ref"].get("reference"),
             "value": _value_block(state),
             "extension": {
                 "first_ts": ep["first_ts"],
@@ -858,8 +918,10 @@ class MeanReversionExtensionFadePlaybook(_MeanReversionBase):
     name = "mean_reversion_extension_fade"
     description = (
         "Mean reversion extension fade: price extended "
-        ">= 2 formation ATRs beyond the anchored "
-        "developing value edge and the extension STALLED "
+        ">= 2 formation ATRs beyond the reference value "
+        "edge (default: the prior day's completed value "
+        "area; developing-anchor arm selectable) and the "
+        "extension STALLED "
         "— value stopped migrating after it, momentum at "
         "the extreme decaying or absorbed, closes no "
         "longer progressing beyond the extreme.  Entry "
@@ -874,8 +936,10 @@ class MeanReversionExtensionFadePlaybook(_MeanReversionBase):
         "Extension and stall from the shared layers "
         "(live/developing_value.py — tick-volume basis, "
         "named; live/trend_momentum.py's momentum read): "
-        "the reference value is the developing state at "
-        "the last inside close, fixed for the episode; "
+        "the reference value is the prior day's completed "
+        "value area by default (fixed all day; the "
+        "developing-anchor arm reads the developing state "
+        "at the last inside close, fixed for the episode); "
         "the stall needs >= 2 formation bars without "
         "close progress past the extreme, the trailing "
         "momentum read off 'sustained', and the current "
@@ -1058,7 +1122,7 @@ class MeanReversionFailedContinuationPlaybook(
         "(live/mean_reversion.py): the defended swing is "
         "the most recent confirmed counter-swing (n=3) "
         "known at the extreme bar sitting on the "
-        "extension side of the anchored value edge (the "
+        "extension side of the reference value edge (the "
         "last structure shelf outside value — an "
         "inside-value swing can never be broken while "
         "the episode lives, since a close through it "

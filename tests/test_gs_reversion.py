@@ -75,6 +75,22 @@ from goldenswing.playbooks.mean_reversion import (
     MeanReversionFailedContinuationPlaybook,
 )
 
+
+@pytest.fixture(autouse=True)
+def _pin_reference_control_arm(monkeypatch):
+    """These tests pin the family's construction mechanics
+    (gate, turn, context, runner wiring) on single-day
+    fixtures, which carry no prior day.  They run on the
+    developing-anchor CONTROL arm explicitly; the live
+    default (prior_day since the round-5 A/B) and the
+    prior-day arm's own firing are pinned in
+    test_gs_fade_prior_va.py."""
+    for cls in (MeanReversionExtensionFadePlaybook,
+                MeanReversionFailedContinuationPlaybook):
+        monkeypatch.setattr(
+            cls, "default_reference_mode",
+            "developing_anchor")
+
 # ------------------------------------------------------------ fixtures
 
 def _fade_run_m15(h1):

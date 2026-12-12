@@ -76,6 +76,41 @@ situation's structure phase.  ``trend_exhaustion_
 fade`` is NOT in the trend family (SPEC §6.1 names
 it here): exhaustion is this family's one subject.
 
+The reference is selectable (round-5 fade prior-day VA
+lane, wired exactly like the playbooks' exit arms):
+``developing_anchor`` (the control — the anchored
+developing state above) or ``prior_day`` (the default
+live read since the round-5 A/B earned it under the
+lane record's pre-registered rule) —
+the prior trading day's COMPLETED value area (the day
+object's own construction, ``live/volume_profile`` over
+the prior day's H1 bars), fixed for the whole day and
+known at day start.  Round 4 measured why: the anchored
+reference cannot exist before day bar 9 (MIN_BARS) and
+episodes were born median bar 16 of 23, while the
+prior-day edge is reachable from bar 0 (147 vs 71 days
+reach the extension multiple; first such bar median 9).
+Only the reference swaps: extension multiple, stall
+trio, defended-swing rule, targets (reference POC, then
+the opposite reference edge), stop and gate are
+unchanged.  The stall's migration leg stays the
+DEVELOPING value read (today's auction following price
+is acceptance under either reference) and confirms only
+when both developing states are measurable —
+unmeasurable migration is not "value did not migrate",
+so an episode whose extreme prints before developing
+value exists and never renews cannot stall-confirm (it
+can still break, close or expire; the lane record counts
+this).  No prior day / unmeasurable prior profile: no
+episodes that day, absent stays absent.  One episode
+per excursion, under either reference: after expiry or
+invalidation no new episode births until a close back
+inside value — price still extended beyond a fixed
+reference must not rebirth the episode its own thesis
+terms just killed (the anchored reference hid this by
+rarely expiring; a fixed prior-day reference would
+rebirth constantly).
+
 The REGIME GATE is the family's honesty, and it
 lives at the playbook layer (it reads the
 situation): this family does not fade a clean
@@ -95,9 +130,11 @@ from __future__ import annotations
 
 import pandas as pd
 
+from . import day_context as _dc
 from . import developing_value as _dv
 from . import trend_momentum as _tm
 from .trend_momentum import TF_DELTAS, first_bar_after, last_formation_bar
+from .volume_profile import volume_profile as _vp
 
 __all__ = [
     "EXTENSION_MAX_BARS",
@@ -111,6 +148,9 @@ __all__ = [
     "PHASE_INVALIDATED",
     "PHASE_STALLED",
     "POST_EXHAUSTION_MIN_BARS",
+    "REFERENCE_DEVELOPING",
+    "REFERENCE_MODES",
+    "REFERENCE_PRIOR_DAY",
     "STALL_MIN_BARS",
     "STOP_BUFFER_ATR",
     "TF_DELTAS",
@@ -186,6 +226,18 @@ STOP_BUFFER_ATR = 0.25
 #: the scalp thesis is stale).
 TURN_WINDOW_BARS: dict[str, int] = {"M15": 16, "M5": 24}
 
+#: Reference modes (the selectable reference, wired like
+#: the exit arms): the anchored developing state is the
+#: control; the prior day's completed value area earned
+#: the default live read in the round-5 A/B (module
+#: docstring).  The playbook layer's
+#: ``default_reference_mode`` decides what live reads;
+#: this module only carries the construction.
+REFERENCE_DEVELOPING = "developing_anchor"
+REFERENCE_PRIOR_DAY = "prior_day"
+REFERENCE_MODES: tuple[str, ...] = (
+    REFERENCE_DEVELOPING, REFERENCE_PRIOR_DAY)
+
 #: Episode phases (this module's vocabulary, carried
 #: on every signal / arm record the family produces).
 PHASE_EXTENDED = "extended"
@@ -207,17 +259,71 @@ class PreparedReversion:
     the trend family or the auction family on identical
     bars."""
 
-    def __init__(self, frame: pd.DataFrame):
+    def __init__(self, frame: pd.DataFrame,
+                 reference_mode: str = REFERENCE_DEVELOPING):
+        if reference_mode not in REFERENCE_MODES:
+            raise ValueError(
+                f"unknown reference_mode {reference_mode!r} "
+                f"(want one of {REFERENCE_MODES})")
         self.frame = frame
         self.n = len(frame)
+        self.reference_mode = reference_mode
         self.f = _tm.PreparedFrame(frame)
         self.values = _dv.DevelopingSeries(frame)
+        if frame is not None and isinstance(
+                frame.index, pd.DatetimeIndex):
+            self._day_keys = [
+                _dc.trading_day_key(ts).date().isoformat()
+                for ts in frame.index]
+        else:
+            self._day_keys = [None] * self.n
+        self._prior_cache: dict = {}
 
     def atr(self, j: int) -> float | None:
         return self.f.atr(j)
 
     def value_at(self, j: int) -> dict:
         return self.values.at(j)
+
+    def prior_value_at(self, j: int) -> dict | None:
+        """The prior trading day's completed value area
+        for bar ``j``'s day: ``volume_profile`` over the
+        prior day's H1 bars in this frame (24 bins / 70%,
+        tick volume named — the day object's construction,
+        ``day_context._day_levels`` / the session family's
+        ``prior_value``).  A function of the prior day's
+        bars only, so it is known at day start and fixed
+        all day; None when the frame carries no prior day
+        or its profile is unmeasurable (volume_profile's
+        own MIN_BARS gate) — absent stays absent."""
+        if j < 0 or j >= self.n:
+            return None
+        key = self._day_keys[j]
+        if key is None:
+            return None
+        if key in self._prior_cache:
+            return self._prior_cache[key]
+        out = None
+        prior_keys = [k for k in set(self._day_keys)
+                      if k is not None and k < key]
+        if prior_keys:
+            prior_key = max(prior_keys)
+            pos = [i for i, k in enumerate(self._day_keys)
+                   if k == prior_key and i < j]
+            if pos:
+                vp = _vp(self.frame.iloc[pos], bins=24)
+                if vp.get("poc") is not None \
+                        and vp.get("vah") is not None \
+                        and vp.get("val") is not None:
+                    out = {"poc": float(vp["poc"]),
+                           "vah": float(vp["vah"]),
+                           "val": float(vp["val"]),
+                           "day_key": prior_key,
+                           "bars": len(pos),
+                           "volume_basis": _dv.VOLUME_BASIS,
+                           "reference": REFERENCE_PRIOR_DAY}
+        self._prior_cache[key] = out
+        return out
 
 
 def _ts(frame, k):
@@ -231,7 +337,9 @@ def _ref_block(state: dict) -> dict:
     return {"poc": state["poc"], "vah": state["vah"],
             "val": state["val"],
             "day_key": state.get("day_key"),
-            "bars": state.get("bars")}
+            "bars": state.get("bars"),
+            "reference": state.get(
+                "reference", REFERENCE_DEVELOPING)}
 
 
 def _defended_swing(prep: PreparedReversion, j: int,
@@ -285,16 +393,32 @@ def reversion_episode_at(prep: PreparedReversion,
         return None
     frame = prep.frame
     pos = prep.values.day_positions(j)
+    prior_ref = None
+    if prep.reference_mode == REFERENCE_PRIOR_DAY:
+        # The prior day's completed value, fixed all day
+        # and known at day start.  Unmeasurable -> no
+        # episodes today, absent stays absent.
+        prior_ref = prep.prior_value_at(j)
+        if prior_ref is None:
+            return None
     anchor: dict | None = None   # value at last inside close
     ep: dict | None = None       # live episode
     done: dict | None = None     # latest terminal episode
+    # One episode per excursion: expiry / invalidation
+    # suppresses rebirth until a close back inside value.
+    suppressed = False
     for i in pos:
         st = prep.value_at(i)
-        if st.get("status") != "ok":
-            # Value unmeasurable at this bar: the chain
-            # of reads breaks honestly — a live episode's
-            # window keeps running on the clock (its bars
-            # still age it toward expiry below).
+        if st.get("status") != "ok" and prior_ref is None:
+            # Developing value unmeasurable at this bar
+            # (developing-anchor mode): the chain of reads
+            # breaks honestly — a live episode's window
+            # keeps running on the clock (its bars still
+            # age it toward expiry below).  In prior-day
+            # mode the reference needs no developing state,
+            # so the walk adjudicates from day bar 0; only
+            # the stall's migration leg waits for
+            # measurable developing states.
             if ep is not None \
                     and ep["phase"] == PHASE_EXTENDED \
                     and i - ep["first_bar"] \
@@ -303,6 +427,7 @@ def reversion_episode_at(prep: PreparedReversion,
                       "resolution_bar": i,
                       "resolution_ts": _ts(frame, i)}
                 done, ep = ep, None
+                suppressed = True
             continue
         c = float(prep.f.c[i])
         if ep is None:
@@ -310,7 +435,21 @@ def reversion_episode_at(prep: PreparedReversion,
             # value edge by the stated ATR multiple.
             atr = prep.atr(i)
             d = 0
-            if anchor is not None and atr and atr > 0:
+            if prior_ref is not None:
+                anchor = prior_ref
+            if suppressed:
+                # Re-arm only on a close back inside
+                # value (the excursion ended); the next
+                # extension is a new excursion.
+                inside = (
+                    prior_ref["val"] <= c <= prior_ref["vah"]
+                    if prior_ref is not None
+                    else st.get("status") == "ok"
+                    and st["val"] <= c <= st["vah"])
+                if inside:
+                    suppressed = False
+            if not suppressed and anchor is not None \
+                    and atr and atr > 0:
                 if (c - float(anchor["vah"])) / atr \
                         >= EXTENSION_MIN_ATR:
                     d = 1
@@ -352,7 +491,9 @@ def reversion_episode_at(prep: PreparedReversion,
                     "resolution_ts": None,
                     "identity": "|".join([
                         "H1", str(_ts(frame, i)),
-                        f"{d:+d}"]),
+                        f"{d:+d}"]) + (
+                        "|prior_day"
+                        if prior_ref is not None else ""),
                 }
                 done = None
         else:
@@ -385,6 +526,7 @@ def reversion_episode_at(prep: PreparedReversion,
                       "resolution_bar": i,
                       "resolution_ts": _ts(frame, i)}
                 done, ep = ep, None
+                suppressed = True
             else:
                 new_extreme = \
                     (c - ep["extreme_close"]) * d > 0
@@ -411,6 +553,7 @@ def reversion_episode_at(prep: PreparedReversion,
                           "death_ts": _ts(frame, i),
                           "death_kind": kind}
                     done, ep = ep, None
+                    suppressed = True
                 elif new_extreme:
                     # Still extending: the extreme (and
                     # its defended swing, and the stall's
@@ -447,6 +590,9 @@ def reversion_episode_at(prep: PreparedReversion,
                             >= STALL_MIN_BARS \
                             and mom["state"] \
                             != _tm.MOMENTUM_SUSTAINED \
+                            and st.get("status") == "ok" \
+                            and ep["extreme_state"].get(
+                                "status") == "ok" \
                             and not _dv.migrated_toward(
                                 st, ep["extreme_state"],
                                 d):
@@ -460,7 +606,8 @@ def reversion_episode_at(prep: PreparedReversion,
         # inside the CURRENT developing value — but only
         # while no episode is live (an episode's
         # reference is fixed for its life).
-        if ep is None and st["val"] <= c <= st["vah"]:
+        if ep is None and prior_ref is None \
+                and st["val"] <= c <= st["vah"]:
             anchor = st
     out = ep if ep is not None else done
     if out is None:
