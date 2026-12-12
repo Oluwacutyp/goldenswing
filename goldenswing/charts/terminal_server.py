@@ -30,10 +30,20 @@ Routes (GET only — read-only is enforced, not promised):
   ATR, range position from its own prior session range.
 - ``GET /api/status`` — server time, market-open per the engine
   calendar, and per-timeframe last-bar age + stale flags.
+- ``GET /api/divergences`` — active broker/journal divergences from
+  the real journal (only when the provider wires the hook; else
+  404). Empty list means none — the page shows no banner.
+- ``POST /api/divergences/resolve`` — clear one divergence with
+  provenance + idempotency (``live.divergence_api``), token-auth'd,
+  only when the provider wires the hook; else 405. This is the one
+  write the terminal allows: it appends a clearance record to the
+  journal. It cannot place, modify, or close an order.
 
 Anything else: POST/PUT/DELETE/PATCH answer 405, unknown paths 404,
-unknown timeframes 400. There is no order, command, or control
-endpoint anywhere in this module — a client cannot trade through it.
+unknown timeframes 400. There is no order or command endpoint
+anywhere in this module — a client cannot trade through it. A
+provider without the divergence hook keeps the terminal fully
+read-only, exactly as before.
 
 Provider protocol (duck-typed, implemented by the runner):
 
@@ -44,6 +54,10 @@ Provider protocol (duck-typed, implemented by the runner):
   signal has been charted yet.
 - ``status()`` -> dict (``server_time`` ISO, ``market_open`` bool,
   ``tfs`` mapping tf -> ``last_bar`` ISO or None).
+- Optional ``divergences()`` -> list of active-divergence rows and
+  ``divergence_resolve(headers, body)`` -> (http_status, dict):
+  the divergence dashboard hook (the runner wires both; absent =
+  read-only terminal, resolve answers 405).
 
 Freshness rule (mirrors /status semantics): a timeframe is stale
 iff the market is open AND its last closed bar is older than twice
@@ -324,12 +338,58 @@ def make_handler(provider, instrument: str):
                 payload["instrument"] = instrument
                 self._send_json(200, payload)
                 return
+            if path == "/api/divergences":
+                hook = getattr(provider, "divergences", None)
+                if not callable(hook):
+                    self._send_json(
+                        404, {"error": "divergences not wired"})
+                    return
+                try:
+                    rows = hook() or []
+                except Exception as exc:  # noqa: BLE001 — provider read
+                    self._send_json(500, {"error": f"provider: {exc}"})
+                    return
+                self._send_json(200, {"divergences": list(rows)})
+                return
             self._send_json(404, {"error": "unknown path"})
+
+        def do_POST(self):  # noqa: N802 - stdlib handler name
+            # The one write: divergence clearance, and only when the
+            # provider wired the hook. Everything else stays 405 —
+            # the read-only boundary is the default, not a promise.
+            path = urlparse(self.path).path
+            hook = getattr(provider, "divergence_resolve", None)
+            if path != "/api/divergences/resolve" \
+                    or not callable(hook):
+                self._method_not_allowed()
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 65536:
+                self._send_json(400, {"status": "error",
+                                      "error": "bad body length"})
+                return
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self._send_json(400, {"status": "error",
+                                      "error": "body must be JSON"})
+                return
+            headers = {k: v for k, v in self.headers.items()}
+            try:
+                code, payload = hook(headers, body)
+            except Exception:  # noqa: BLE001 — never leak internals
+                self._send_json(500, {"status": "error",
+                                      "error": "internal error"})
+                return
+            self._send_json(int(code), dict(payload))
 
         def _method_not_allowed(self) -> None:
             self._send_json(405, {"error": "terminal is read-only"})
 
-        do_POST = _method_not_allowed  # noqa: N802
         do_PUT = _method_not_allowed  # noqa: N802
         do_DELETE = _method_not_allowed  # noqa: N802
         do_PATCH = _method_not_allowed  # noqa: N802

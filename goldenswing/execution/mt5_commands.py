@@ -763,6 +763,22 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             lines.append(fmt_section("🏛️", "Structural Zones"))
             lines.append(zones_line())
             lines.append("")
+    # Narrative trade desk (live.status): regime/state machine,
+    # entry vs opposing zone, TP ladder, management next action —
+    # the actively managed trade as one desk. Only when a narrative
+    # trade is live; flat omits the section entirely. Guarded —
+    # old runners lack it.
+    if ctrl is not None:
+        trade_desk = getattr(ctrl, "trade_desk_line", None)
+        if callable(trade_desk):
+            try:
+                desk = trade_desk()
+            except Exception:  # noqa: BLE001 — guarded surface
+                desk = None
+            if desk:
+                lines.append(fmt_section("🖥️", "Trade Desk"))
+                lines.append(desk)
+                lines.append("")
     # P3 day line: the trading day as an object (day type, ADR
     # consumption, IB state, posture, session, NY checkpoint).
     # Guarded — old runners lack it.

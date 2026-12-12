@@ -1,9 +1,15 @@
 """Dashboard divergence-resolution endpoint (HTTP-free core + thin wrapper).
 
-The dashboard resolves a broker/journal divergence (POST
-/api/divergences/resolve) through this module. The CORE
-(:func:`resolve_divergence_provenance`) is HTTP-free so tests — and the
-CLI — can call it directly with identical semantics.
+The terminal dashboard resolves a broker/journal divergence through
+this module: ``GET /api/divergences`` lists the active ones
+(:func:`list_active_divergences`, read from the real journal) and
+``POST /api/divergences/resolve`` clears one
+(:func:`handle_resolve_request`). Both routes live in
+``charts.terminal_server`` behind the provider hook the runner wires
+(real journal path, executor positions as the broker recheck, the
+configured dashboard token — fail-closed when no token is set). The
+CORE (:func:`resolve_divergence_provenance`) is HTTP-free so tests —
+and the CLI — can call it directly with identical semantics.
 
 Ordering guarantees (this order is the whole point)
 ---------------------------------------------------
@@ -175,6 +181,38 @@ def _find_active_divergence_seq(journal_path: str, trade_id: str) -> int | None:
                 and rec.get("event") == DIVERGENCE_CLEARED):
             active = None
     return active
+
+
+def list_active_divergences(journal_path: str) -> list[dict]:
+    """Active (uncleared) divergences, oldest first, from the journal.
+
+    Same truth the resolver's CAS checks: a ``needs_review``
+    reconciliation opens a divergence for its trade, a later
+    ``divergence_cleared`` review closes it. Each row carries exactly
+    what the dashboard needs to render and resolve it —
+    ``trade_id``, ``divergence_seq`` (the CAS value), ``event``,
+    ``note``, ``detected_at``. No active divergence -> ``[]``; the
+    dashboard shows nothing rather than an empty-state banner.
+    """
+    active: dict[str, dict] = {}
+    for rec in _read_journal_records(journal_path):
+        trade_id = rec.get("trade_id")
+        if not isinstance(trade_id, str) or not trade_id:
+            continue
+        if rec.get("type") == "reconciliation" and rec.get("needs_review"):
+            seq = rec.get("seq")
+            if isinstance(seq, int):
+                active[trade_id] = {
+                    "trade_id": trade_id,
+                    "divergence_seq": seq,
+                    "event": rec.get("event"),
+                    "note": rec.get("note") or "",
+                    "detected_at": rec.get("detected_at"),
+                }
+        elif (rec.get("type") == "review"
+                and rec.get("event") == DIVERGENCE_CLEARED):
+            active.pop(trade_id, None)
+    return sorted(active.values(), key=lambda r: r["divergence_seq"])
 
 
 def _json_safe(value):

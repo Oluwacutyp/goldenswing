@@ -688,6 +688,11 @@ class MT5RunnerConfig:
     # be confused with terminal_path above, which is the MT5 exe.)
     terminal_host: str = "127.0.0.1"
     terminal_port: int = 8899
+    # Dashboard token for POST /api/divergences/resolve on the
+    # terminal (live.divergence_api). Empty = fail closed: the
+    # endpoint serves but every resolve is refused 401 until the
+    # owner sets GS_DASHBOARD_TOKEN. Never a default secret.
+    dashboard_token: str = ""
     # Owner rule: at most 3 open positions.  The LIVE cap is
     # RiskGuardsConfig.max_positions (goldenswing/execution/risk.py)
     # — this field is not read by the runner (kept at 3 so the two
@@ -920,6 +925,7 @@ class MT5RunnerConfig:
             poll_commands=os.environ.get("GS_MT5_POLL_COMMANDS", "1") != "0",
             terminal_host=os.environ.get("GS_TERMINAL_HOST", "127.0.0.1"),
             terminal_port=int(os.environ.get("GS_TERMINAL_PORT", "8899")),
+            dashboard_token=os.environ.get("GS_DASHBOARD_TOKEN", ""),
             poll_interval_seconds=float(
                 os.environ.get("GS_MT5_POLL_INTERVAL", "30.0")),
             pending_expiry_bars=int(
@@ -12943,6 +12949,78 @@ class MT5Runner:
                     f"nearest zone {nearest.level:.1f} "
                     f"(${abs(mid - nearest.level):.1f} away)")
         return "\n".join(lines)
+
+    def trade_desk_line(self) -> str | None:
+        """Narrative trade desk for /status details (live.status).
+
+        Built from the live objects only: the per-ticket
+        NarrativeState (regime, state machine, entry/opposing zones,
+        management plan, TP adjustment), the matching live broker
+        position (lots, entry, stop), the last tick, and account
+        vitals for equity. Flat (no narrative trade) returns None —
+        /status omits the section rather than printing an empty
+        desk. Feed/journal/zone-cache facts are not repeated here;
+        their own /status sections own them.
+        """
+        try:
+            states = getattr(self, "_narrative_states", None) or {}
+            if not states:
+                return None
+            from ..live.status import build_snapshot, format_trade_desk
+            ticket, state = next(iter(states.items()))
+            payload = {}
+            try:
+                payload = state.payload() or {}
+            except Exception:  # noqa: BLE001 — desk is best-effort
+                payload = {}
+            trade: dict = {}
+            position = None
+            executor = getattr(self, "executor", None)
+            if executor is not None:
+                try:
+                    for pos in executor.positions(self.cfg.symbol) \
+                            or []:
+                        if getattr(pos, "ticket", None) == ticket:
+                            position = pos
+                            break
+                except Exception:  # noqa: BLE001 — best-effort read
+                    position = None
+            if position is not None:
+                trade = {
+                    "direction": getattr(position, "direction", None),
+                    "lots": getattr(position, "volume", None),
+                    "entry_price": getattr(
+                        position, "entry_price", None),
+                    "stop": getattr(position, "sl", None),
+                }
+            current: dict = {}
+            price = (getattr(self, "_last_tick", None) or {}).get("mid")
+            if price is not None:
+                current["price"] = float(price)
+                entry = trade.get("entry_price")
+                stop = trade.get("stop")
+                direction = trade.get("direction")
+                if entry and stop and direction in (1, -1) \
+                        and abs(entry - stop) > 0:
+                    current["pnl_r"] = (
+                        direction * (float(price) - entry)
+                        / abs(entry - stop))
+            margin: dict = {}
+            try:
+                vitals = self.account_vitals()
+                if vitals.get("ok"):
+                    margin = {"equity": vitals.get("equity"),
+                              "margin_used": vitals.get("margin"),
+                              "free_margin": vitals.get("free_margin")}
+            except Exception:  # noqa: BLE001 — equity is display-only
+                margin = {}
+            snap = build_snapshot(
+                narrative=state,
+                tp_adjustment=payload.get("tp_adjustment") or {},
+                trade=trade, current=current, margin=margin)
+            return format_trade_desk(snap)
+        except Exception:  # noqa: BLE001 — status must not die
+            return None
 
     def market_read_line(self) -> str:
         """Standing market read for /status (see market_read).
@@ -28850,6 +28928,51 @@ class MT5Runner:
                     "server_time": datetime.now(timezone.utc).isoformat(),
                     "market_open": bool(xauusd_market_open()),
                     "tfs": tfs}
+
+            def divergences(self):
+                # Active broker/journal divergences from the real
+                # journal — the same records startup blocks on.
+                from ..live.divergence_api import list_active_divergences
+                return list_active_divergences(
+                    str(runner.cfg.journal_path))
+
+            def divergence_resolve(self, headers, body):
+                # The terminal's one write: a provenance clearance
+                # appended to the real journal. Broker recheck =
+                # live executor positions; no executor (or a failed
+                # read) is BrokerUnavailable, so the idempotency
+                # key stays retryable and nothing is cleared blind.
+                from ..live.divergence_api import (
+                    BrokerUnavailable,
+                    handle_resolve_request,
+                )
+
+                def _broker_state():
+                    executor = getattr(runner, "executor", None)
+                    if executor is None:
+                        raise BrokerUnavailable(
+                            "no executor attached for broker recheck")
+                    try:
+                        positions = executor.positions(
+                            runner.cfg.symbol)
+                    except Exception as exc:
+                        raise BrokerUnavailable(
+                            f"broker positions unreadable: {exc}"
+                        ) from exc
+                    return {"positions": [
+                        {"ticket": getattr(p, "ticket", None),
+                         "direction": getattr(p, "direction", None),
+                         "volume": getattr(p, "volume", None),
+                         "entry_price": getattr(
+                             p, "entry_price", None)}
+                        for p in positions or []]}
+
+                token = getattr(runner.cfg, "dashboard_token", "")
+                return handle_resolve_request(
+                    headers, body,
+                    journal_path=str(runner.cfg.journal_path),
+                    fetch_broker_state=_broker_state,
+                    actor_from_token=token or None)
 
         return _TerminalProvider()
 

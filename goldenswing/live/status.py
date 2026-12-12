@@ -20,9 +20,17 @@ Sections:
    management, pending orders)
 4. FEED + EXECUTION (feed, margin, journal)
 
-The runner wires this into the /status command by passing
-its live feed / margin / journal dicts; the snapshot
-builder covers everything the machine itself knows.
+Wiring (round 3): the runner's ``trade_desk_line()`` builds the
+snapshot from its live narrative state + live broker position +
+account vitals and renders it with :func:`format_trade_desk` —
+verdict-first, only rows with something to say, ``None`` when flat
+so /status details omits the section entirely. Feed / journal /
+zone-cache / pending-order rows are NOT repeated there: the /status
+hub and details already own those (Feed, Today, Structural Zones,
+Pending Orders) — one mechanism per fact, no parallel system.
+:func:`format_trade_status` remains the complete-spec renderer
+(every field, n/a fallbacks) for callers that want the full desk
+sheet; the live surface uses the compact desk.
 """
 
 from __future__ import annotations
@@ -319,4 +327,159 @@ def format_trade_status(snap: dict) -> str:
                  f"trades today {_v(jn.get('trades_today'), '{:.0f}')}, "
                  f"daily P&L {_money(jn.get('daily_pnl'))}, "
                  f"daily {_r(jn.get('daily_r'))}")
+    return "\n".join(lines)
+
+
+def _desk_zone_line(label: str, zone) -> str:
+    """Zone line with only the fields the zone actually carries —
+    the compact desk never pads with n/a (unlike _zone_line, which
+    serves the complete-spec renderer)."""
+    bits = []
+    if zone.get("tf"):
+        bits.append(str(zone["tf"]))
+    if zone.get("level") is not None:
+        bits.append(_v(zone.get("level")))
+    detail = []
+    if zone.get("score") is not None:
+        detail.append(f"score {_v(zone.get('score'), '{:.0f}')}")
+    if zone.get("tier"):
+        detail.append(f"tier {zone['tier']}")
+    if zone.get("touches") is not None:
+        detail.append(f"touches {_v(zone.get('touches'), '{:.0f}')}")
+    if zone.get("displacement_atr") is not None:
+        detail.append(
+            f"displacement {_v(zone.get('displacement_atr'))} ATR")
+    if zone.get("age_d1") is not None:
+        detail.append(f"age {_v(zone.get('age_d1'), '{:.1f}')}d")
+    if zone.get("mitigation_status"):
+        detail.append(str(zone["mitigation_status"]))
+    if zone.get("last_tested"):
+        detail.append(f"last tested {zone['last_tested']}")
+    if zone.get("last_pattern"):
+        detail.append(f"last pattern {zone['last_pattern']}")
+    line = f"{label}: " + " ".join(bits)
+    if detail:
+        line += " (" + ", ".join(detail) + ")"
+    return line
+
+
+def format_trade_desk(snap: dict) -> str | None:
+    """Compact live desk: verdict first, only rows with something
+    to say. ``None`` when there is no active narrative trade — the
+    caller omits the section instead of printing an empty desk.
+    No n/a padding: a field the live objects do not carry simply
+    does not appear."""
+    s = dict(snap or {})
+    tr = s.get("trade") or {}
+    direction = tr.get("direction")
+    if direction not in (1, -1) and not s.get("management"):
+        return None
+    cur = s.get("current") or {}
+    mgmt = s.get("management") or {}
+    st = s.get("state")
+    st_name = STATE_NAMES.get(st) if isinstance(st, int) else st
+    d_txt = "LONG" if direction == 1 else (
+        "SHORT" if direction == -1 else "trade")
+    verdict = f"Verdict: {d_txt}"
+    if tr.get("lots") is not None:
+        verdict += f" {_v(tr.get('lots'), '{:.2f}')}"
+    if tr.get("entry_price") is not None:
+        verdict += f" @ {_v(tr.get('entry_price'))}"
+    if cur.get("price") is not None:
+        verdict += f", now {_v(cur.get('price'))}"
+    if cur.get("pnl_r") is not None:
+        verdict += f" ({_r(cur.get('pnl_r'))}"
+        if cur.get("pnl_usd") is not None:
+            verdict += f", {_money(cur.get('pnl_usd'))}"
+        verdict += ")"
+    if st_name:
+        verdict += f" — state {st_name}"
+    if mgmt.get("next_action"):
+        verdict += f"; next: {mgmt['next_action']}"
+    lines = [verdict]
+    # Regime + state machine — only the facts the machine holds.
+    regime_bits = []
+    if s.get("regime") and s.get("regime") != "unknown":
+        regime_bits.append(f"regime {s['regime']}")
+    if s.get("regime_lock_remaining_h1") is not None:
+        regime_bits.append(
+            "lock "
+            f"{_v(s.get('regime_lock_remaining_h1'), '{:.0f}')} H1 bars")
+    if s.get("breakout_confirm_count") is not None:
+        regime_bits.append(
+            "breakout confirm "
+            f"{_v(s.get('breakout_confirm_count'), '{:.0f}')}/2")
+    if regime_bits:
+        lines.append("Regime: " + ", ".join(regime_bits))
+    narrative = s.get("state_narrative") or " ".join(
+        s.get("narrative_log") or [])
+    if narrative:
+        lines.append(f"Narrative: {narrative}")
+    if s.get("entry_zone"):
+        lines.append(_desk_zone_line("Entry zone", s["entry_zone"]))
+    opp = s.get("opposing") or {}
+    adj = s.get("tp_adjustment") or {}
+    if opp:
+        line = _desk_zone_line("Opposing zone", opp)
+        if adj.get("opposing_r") is not None:
+            line += f" — {_r(adj.get('opposing_r'))} away"
+        lines.append(line)
+        if adj.get("log"):
+            lines.append(f"Opposing TP adjustment: {adj['log']}")
+    sw = s.get("sandwich") or {}
+    if sw.get("present"):
+        lines.append(
+            f"Zone sandwich: demand {_v(sw.get('demand_level'))} vs "
+            f"supply {_v(sw.get('supply_level'))}, distance "
+            f"{_v(sw.get('distance_atr'))} ATR, style RANGE_SCALP")
+    # Trade geometry: SL + the TP ladder the plan actually carries.
+    if tr.get("stop") is not None:
+        sl = f"SL: {_v(tr.get('stop'))}"
+        if tr.get("sl_moved"):
+            sl += f" (moved: {tr['sl_moved']})"
+        if tr.get("trailing_level") is not None:
+            sl += f", trailing {_v(tr.get('trailing_level'))}"
+        lines.append(sl)
+    for i, key in enumerate(("tp1", "tp2", "tp3"), 1):
+        price = mgmt.get(key)
+        if price is None and tr.get("targets"):
+            targets = list(tr["targets"])
+            price = targets[i - 1] if i - 1 < len(targets) else None
+        if price is None:
+            continue
+        row = f"TP{i}: {_v(price)}"
+        if mgmt.get(f"tp{i}_r") is not None:
+            row += f" {_r(mgmt.get(f'tp{i}_r'))}"
+        pct = mgmt.get(f"tp{i}_pct")
+        if isinstance(pct, (int, float)):
+            row += f" {pct * 100:.0f}%"
+        if tr.get(f"tp{i}_status"):
+            row += f" {tr[f'tp{i}_status']}"
+        lines.append(row)
+    mgmt_bits = []
+    for label, key in (("breakeven", "breakeven"),
+                       ("trailing", "trailing"),
+                       ("runner", "runner"),
+                       ("style", "style")):
+        value = mgmt.get(key, tr.get(key))
+        if value:
+            mgmt_bits.append(f"{label} {value}")
+    if tr.get("invalidation") is not None:
+        mgmt_bits.append(f"invalidation {_v(tr.get('invalidation'))}")
+    if mgmt.get("next_action"):
+        mgmt_bits.append(f"next action: {mgmt['next_action']}")
+    if mgmt_bits:
+        lines.append("Management: " + ", ".join(mgmt_bits))
+    fp = s.get("footprint") or {}
+    if fp.get("score") is not None:
+        lines.append(
+            f"Footprint: score {_v(fp.get('score'), '{:.0f}')}"
+            + (f" ({fp['classification']})"
+               if fp.get("classification") else ""))
+    ml = s.get("min_lot") or {}
+    if ml:
+        from .min_lot import describe_min_lot
+        lines.append(describe_min_lot(
+            ml, equity=float(
+                (s.get("margin") or {}).get("equity") or 0.0)))
     return "\n".join(lines)

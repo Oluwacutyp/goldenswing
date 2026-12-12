@@ -41,8 +41,13 @@ structure measured on those bars only — what was knowable then.
 The multi-timeframe strip shows each TF's own measured state
 (trend from its own swings, regime from its own ATR).
 
-Read-only by construction: the page issues GETs only. There is no
-order, command, or control endpoint for it to call.
+Read-only except one banner: when the journal holds an active
+broker/journal divergence, a resolving-alert banner (shape after
+21st.dev's Resolving Alert Banner, @dhxwhy: the warning owns its
+own fix — action runs in place, busy state, success folds away,
+error stays with retry) offers the token-auth'd clearance through
+``POST /api/divergences/resolve``. No divergence, no banner. There
+is still no order or command endpoint for the page to call.
 """
 from __future__ import annotations
 
@@ -77,8 +82,18 @@ button.tf.on{background:var(--gold);color:#111;border-color:var(--gold)}
 canvas{display:block;width:100%;height:620px;touch-action:none}
 #readout{font-family:monospace;font-size:13px;color:var(--gold);min-height:18px;margin:6px 0}
 #foot{color:var(--muted);font-size:12px;margin-top:10px}
+#divergences{display:none;border:1px solid var(--stale);border-radius:8px;padding:10px 12px;margin-bottom:10px;background:var(--panel)}
+#divergences .dtitle{font-weight:700;color:var(--stale);margin-bottom:6px}
+#divergences .drow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+#divergences .dnote{flex:1 1 100%;font-size:13px}
+#divergences input{padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--txt);font-size:14px}
+#divergences button{background:var(--stale);color:#fff;border:0;border-radius:6px;padding:8px 14px;font-size:14px;cursor:pointer}
+#divergences button:disabled{opacity:.55;cursor:wait}
+#divergences .derr{color:var(--stale);font-size:13px}
+#divergences .dok{color:var(--live);font-size:13px}
 </style></head><body data-theme="light">
 <h1 id="title">GoldenSwing terminal · __INSTRUMENT__</h1>
+<div id="divergences" role="alert"></div>
 <div id="fresh">Connecting…</div>
 <div id="prov"></div>
 <div id="missing"></div>
@@ -91,7 +106,7 @@ canvas{display:block;width:100%;height:620px;touch-action:none}
 </details>
 <div id="wrap"><canvas id="cv" width="900" height="620"></canvas></div>
 <div id="readout">Hover a candle for its values. Scroll to zoom, drag to pan, double-click to reset.</div>
-<div id="foot">Read-only view — it never trades. Orders stay on the engine / Telegram path. Polls every 30s; a stale feed is labeled stale, never shown as live. The expected path joins measured swings to the named session target — an annotation, not a forecast.</div>
+<div id="foot">Read-only view — it never trades; the one write is a token-auth'd divergence clearance when the banner shows. Orders stay on the engine / Telegram path. Polls every 30s; a stale feed is labeled stale, never shown as live. The expected path joins measured swings to the named session target — an annotation, not a forecast.</div>
 <script>
 const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
 const PALETTES={dark:{UP:'#26a69a',DN:'#ef5350',GOLD:'#f7b924',TXT:'#e0e0e0',GRID:'#2a3242',PANEL:'#0b0e13'},
@@ -283,7 +298,56 @@ async function loadTF(t,keepWin){tf=t;
     const d=await r.json();bars=d.bars;sessions=d.sessions;studies=d.studies;structure=d.structure;
     if(!keepWin)resetWin();draw();showFresh();}
   catch(e){document.getElementById('fresh').textContent='Cannot reach the engine: '+e;}}
-async function poll(){try{const r=await fetch('/api/status');
+async function showDivergences(){
+  const box=document.getElementById('divergences');
+  let rows=[];
+  try{const r=await fetch('/api/divergences');
+    if(!r.ok){box.style.display='none';return;}
+    rows=(await r.json()).divergences||[];}
+  catch(e){box.style.display='none';return;}
+  if(!rows.length){box.style.display='none';box.innerHTML='';return;}
+  box.style.display='block';box.innerHTML='';
+  const title=document.createElement('div');title.className='dtitle';
+  title.textContent='⚠ '+rows.length+' divergence(s) need review — journal and broker disagree; entries stay blocked until cleared.';
+  box.appendChild(title);
+  rows.forEach(d=>{
+    const row=document.createElement('div');row.className='drow';
+    const note=document.createElement('div');note.className='dnote';
+    note.textContent=d.trade_id+' · '+(d.event||'divergence')+
+      (d.detected_at?' · detected '+d.detected_at:'')+
+      (d.note?' — '+d.note:'');
+    const reason=document.createElement('input');
+    reason.placeholder='What did you do? (reason)';reason.size=34;
+    const token=document.createElement('input');
+    token.type='password';token.placeholder='Dashboard token';token.size=16;
+    const btn=document.createElement('button');btn.textContent='Resolve';
+    const msg=document.createElement('span');
+    btn.addEventListener('click',async()=>{
+      if(!reason.value.trim()||!token.value.trim()){
+        msg.className='derr';msg.textContent='Reason and token are required.';return;}
+      btn.disabled=true;btn.textContent='Resolving…';msg.textContent='';
+      try{
+        const r=await fetch('/api/divergences/resolve',{method:'POST',
+          headers:{'Content-Type':'application/json',
+                   'Authorization':'Bearer '+token.value.trim()},
+          body:JSON.stringify({trade_id:d.trade_id,
+            divergence_seq:d.divergence_seq,
+            reason:reason.value.trim(),
+            idempotency_key:'terminal-'+d.trade_id+'-'+d.divergence_seq})});
+        const out=await r.json().catch(()=>({}));
+        if(r.ok&&(out.status==='resolved'||out.status==='duplicate')){
+          msg.className='dok';msg.textContent='Cleared ✓';
+          setTimeout(showDivergences,600);}
+        else{btn.disabled=false;btn.textContent='Retry resolve';
+          msg.className='derr';
+          msg.textContent='Not cleared ('+r.status+'): '+(out.error||out.status||'unknown');}}
+      catch(e){btn.disabled=false;btn.textContent='Retry resolve';
+        msg.className='derr';msg.textContent='Cannot reach the engine: '+e;}
+    });
+    row.append(note,reason,token,btn,msg);box.appendChild(row);});
+}
+async function poll(){showDivergences();
+  try{const r=await fetch('/api/status');
     if(r.ok){status=await r.json();showFresh();}}
   catch(e){}
   try{const r=await fetch('/api/mtf');
