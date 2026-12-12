@@ -81,6 +81,12 @@ class TradeJournal:
         #: set by every records()/records_with_health() call so
         #: surfaces can report damage instead of hiding it.
         self.last_read_bad_lines = 0
+        #: Append failures this process has seen, with the last
+        #: error named — a journal write failure is counted and
+        #: surface-readable, never silent (the write itself
+        #: still raises to its caller).
+        self.write_failures = 0
+        self.last_write_error: str | None = None
         # ------------------------------------------- incremental index
         # (command-latency lane): the journal is append-only, so
         # every reporting read re-parsing the WHOLE file per
@@ -135,8 +141,14 @@ class TradeJournal:
             # manifest) keeps its own values.
             for key in ("commit", "dirty_tree", "run_id"):
                 record.setdefault(key, self.provenance.get(key))
-        with self.path.open("a") as fh:
-            fh.write(json.dumps(record, default=str) + "\n")
+        try:
+            with self.path.open("a") as fh:
+                fh.write(json.dumps(record, default=str) + "\n")
+        except Exception as exc:
+            self.write_failures += 1
+            self.last_write_error = (
+                f"{type(exc).__name__}: {exc}")
+            raise
         return record
 
     def log_open(self, *, alert_id: str, instrument: str, mode: str,

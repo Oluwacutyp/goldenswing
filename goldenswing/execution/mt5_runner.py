@@ -238,6 +238,7 @@ from .friction_gate import (
 from .geometry_floor import (
     GEOMETRY_REASON_CODE as _GEOMETRY_CODE,
     assess_geometry as _assess_geometry)
+from .reader_record import reader_absent_block, reader_journal_block
 from .signal_log import log_signal
 from .command_latency import (ACK_AFTER_S, CommandLatency,
                              ack_text, record_latency,
@@ -4587,6 +4588,7 @@ class MT5Runner:
                    source: str | None = None,
                    assessment: dict | None = None,
                    precomputed_judgment: dict | None = None,
+                   reader_block: dict | None = None,
                    desk_cycle: bool = True,
                    judgment_route: str | None = None
                    ) -> dict | None:
@@ -4697,6 +4699,15 @@ class MT5Runner:
         _sit_id = self._current_situation_id()
         if _sit_id is not None:
             record["situation_id"] = _sit_id
+        # Reader completeness: the measurement this candidate was
+        # actually judged/gated on, structured — including the
+        # wait-for-confirmation refusal, where the reader's
+        # entry-source decision IS the outcome and no governing
+        # judgment exists to carry it.  Absent key = no reader
+        # measurement was handed to this record (pre-existing
+        # callers unchanged).
+        if reader_block is not None:
+            record["reader"] = reader_block
         # Phase 1, item 1: the record names what the situation
         # contributed to this evaluation — the per-TF states read
         # plus the direction alignment against this record's
@@ -4751,11 +4762,26 @@ class MT5Runner:
             record["assessment_text"] = None
         try:
             self.journal.append(record)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — named, counted
+            # Audit is best-effort (a journal failure must never
+            # break the signal path), but never SILENT: count it
+            # on the runner, surface it via _swallow_note (log +
+            # journal, first + every 100th), and try to name it
+            # in the journal itself (a transient failure leaves
+            # the note; a dead journal leaves the counter + the
+            # journal's own write_failures, both surface-readable).
+            self._journal_write_failures = getattr(
+                self, "_journal_write_failures", 0) + 1
             self._swallow_note(
                 'eval_journal_append',
                 'evaluation journal append (audit record lost)', exc)
-            # never break the signal path (log_signal's contract).
+            try:
+                self.journal.log_note(
+                    "mt5: evaluation record journal write failed "
+                    f"for {playbook} ({type(exc).__name__}: {exc}) "
+                    "— the record was NOT journaled")
+            except Exception:  # noqa: BLE001, S110 — counter stands
+                pass
         # In-memory counters for /status (restart resets them; the
         # journal is the durable record).
         if kind == "trigger_event":
@@ -4860,6 +4886,7 @@ class MT5Runner:
                         "forecast_evidence")
                     _judgment = precomputed_judgment.get(
                         "judgment")
+                    _reader_rec = precomputed_judgment.get("reader")
                 else:
                     _bundle = self._judgment_evaluate(
                         candidate=candidate, decision=decision,
@@ -4870,6 +4897,16 @@ class MT5Runner:
                         playbook=playbook)
                     _feed_block = _bundle["forecast_evidence"]
                     _judgment = _bundle["judgment"]
+                    _reader_rec = _bundle.get("reader")
+                if reader_block is not None and (
+                        _reader_rec is None
+                        or _reader_rec.get("status") != "measured"):
+                    # The caller handed this record the actual
+                    # measurement (wait path: no governing
+                    # judgment, tap computed without the reader)
+                    # — it outranks the tap bundle's named
+                    # absence.
+                    _reader_rec = reader_block
                 if _judgment is not None:
                     _judgment_record = {
                         "type": "judgment",
@@ -4896,6 +4933,36 @@ class MT5Runner:
                         # E3: what the forecast feed said at this
                         # evaluation, verbatim — weighed or not.
                         "forecast_evidence": _feed_block,
+                        # Reader completeness: validity +
+                        # entry-source + measurement inputs ride
+                        # beside the verdict (the structure
+                        # carries chart_reads/agreement/
+                        # confluence; this carries the rest), or
+                        # the named absence on routes that never
+                        # run the reader.
+                        "reader": _reader_rec,
+                        # Census honesty: the snapshot on the
+                        # evaluation record vs whether census
+                        # reads actually voted in THIS verdict.
+                        # A governing verdict is computed at the
+                        # seam before _emit_eval attaches the
+                        # snapshot, so its census block reads
+                        # absent even when a snapshot exists —
+                        # this field names that instead of
+                        # letting the record imply the census
+                        # was measured into the verdict.
+                        "census_record": {
+                            "snapshot_status": (
+                                (evidence or {}).get("census")
+                                or {}).get("status")
+                                if isinstance(
+                                    (evidence or {}).get("census"),
+                                    dict) else None,
+                            "in_verdict": (
+                                ((_judgment.get("structure")
+                                  or {}).get("census") or {})
+                                .get("status") == "recorded"),
+                        },
                         "judgment": _judgment}
                     # PASS 0 — the shadow verdict consumed the
                     # same situation as its evaluation record.
@@ -4963,9 +5030,14 @@ class MT5Runner:
                         _judgment, candidate, _eval_now,
                         playbook=playbook)
             except Exception as exc:
-                self.journal.log_note(
-                    f"mt5: judgment failed for "
-                    f"{playbook}: {type(exc).__name__}: {exc}")
+                self._journal_write_failures = getattr(
+                    self, "_journal_write_failures", 0) + 1
+                try:
+                    self.journal.log_note(
+                        f"mt5: judgment failed for "
+                        f"{playbook}: {type(exc).__name__}: {exc}")
+                except Exception:  # noqa: BLE001, S110 — counter stands
+                    pass
         # Judgment core S2 (owner spec 2026-11-02): the five-scenario
         # market read + the maintained thesis, fed by the same cycle
         # (decision context + the desk's rolling candidate flow).
@@ -5244,7 +5316,20 @@ class MT5Runner:
             judgment["authority_route"] = str(route)
             judgment["authority"] = "live"
         return {"judgment": judgment,
-                "forecast_evidence": feed_block}
+                "forecast_evidence": feed_block,
+                # Record completeness (additive): the full reader
+                # measurement beside the verdict, or its named
+                # absence — routes that never run the reader say
+                # so instead of leaving an empty chart_reads to
+                # be mistaken for a measurement.
+                "reader": (reader_journal_block(reader)
+                           if reader else reader_absent_block(
+                               getattr(self, "_last_reader_status",
+                                       None)
+                               or "reader not run on this route "
+                                  "(aggregates, when present, "
+                                  "come from the market-context "
+                                  "snapshot)"))}
 
     def _judgment_authority(self, *, candidate, decision,
                             evidence, intended_tf, eval_now,
@@ -5307,7 +5392,11 @@ class MT5Runner:
                 playbook=playbook, role_map=role_map,
                 frames_override=frames_override)
         except Exception as exc:  # noqa: BLE001 - fail closed
-            return {"judgment": None, "forecast_evidence": None}, (
+            return {"judgment": None, "forecast_evidence": None,
+                    "reader": (reader_journal_block(reader)
+                               if reader else
+                               reader_absent_block(
+                                   "reader not run on this route"))}, (
                 "judgment core evaluation failed at the order "
                 f"decision point ({type(exc).__name__}: {exc}) — "
                 "fail closed: no core record, no order")
@@ -5371,19 +5460,43 @@ class MT5Runner:
         """
         reader = self._ensure_reader()
         if reader is None:
+            # Named absence for the judgment record: off vs no
+            # stack vs import failure are different facts.
+            if not getattr(self.cfg, "reader_enabled", True):
+                self._last_reader_status = (
+                    "reader off (reader_enabled=False)")
+            elif self._stack is None:
+                self._last_reader_status = (
+                    "reader not run — no stack yet")
+            else:
+                self._last_reader_status = (
+                    "reader unavailable (import failed)")
             return None
+        self._last_reader_status = None
         try:
             reads = reader.read_all(direction=int(direction),
                                     level=float(entry),
                                     stop=float(stop))
         except Exception as exc:  # noqa: BLE001 — a failed read
             # degrades to no reader, and the failure is journaled
-            self.journal.log_note(
-                f"mt5 reader [{alert_id}]: read failed "
-                f"({type(exc).__name__}: {exc}) — proceeding "
-                "without the reader")
+            # structured (status + error fields), not prose only.
+            self._last_reader_status = (
+                f"reader read failed ({type(exc).__name__}: "
+                f"{exc}) — proceeded without the reader")
+            try:
+                self.journal.log_note(
+                    f"mt5 reader [{alert_id}]: read failed "
+                    f"({type(exc).__name__}: {exc}) — proceeding "
+                    "without the reader",
+                    reader_status="failed", alert_id=str(alert_id),
+                    playbook=str(playbook),
+                    error=f"{type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001 — status stands
+                self._journal_write_failures = getattr(
+                    self, "_journal_write_failures", 0) + 1
             return None
         zone = dict(zone_d) if zone_d else None
+        _zone_source = "structural" if zone is not None else "none"
         if zone is None:
             # No structural zone: the fib 0.5 flip zone on the
             # birth TF is the confluence zone when the flip is
@@ -5394,6 +5507,8 @@ class MT5Runner:
                           if self._stack is not None else None)
                 zone = fib_flip_zone_dict(
                     _frame, direction=int(direction), tf=birth_tf)
+                if zone is not None:
+                    _zone_source = "fib_flip"
             except Exception:  # noqa: BLE001 — no flip zone
                 # measured means no confluence zone, never an invented one
                 zone = None
@@ -5466,7 +5581,23 @@ class MT5Runner:
         return {"chart_reads": reads, "tf_agreement": agreement,
                 "confluence": confluence,
                 "validity": validity.to_dict(),
-                "entry_source": entry_source}
+                "entry_source": entry_source,
+                # The inputs the measurement + entry-source
+                # decision were made from — without these the
+                # journal cannot reconstruct WHY the gate waited
+                # or hunted (first-touch declaration/validation
+                # and the session/regime cell they were read in).
+                "inputs": {
+                    "alert_id": str(alert_id),
+                    "playbook": str(playbook),
+                    "direction": int(direction),
+                    "entry": float(entry), "stop": float(stop),
+                    "birth_tf": str(birth_tf),
+                    "zone": zone, "zone_source": _zone_source,
+                    "first_touch_declared": bool(_declared),
+                    "first_touch_validated": bool(_validated),
+                    "session": _session, "regime": _regime,
+                }}
 
     def _build_reader_chart_page(self, sig, verdict, *, alert_id,
                                  playbook, reader_data):
@@ -19793,7 +19924,8 @@ class MT5Runner:
                           order_result=None, selected_action=None,
                           rejected_alternatives=None,
                           reason_category=None,
-                          precomputed_judgment=None):
+                          precomputed_judgment=None,
+                          reader_data=None):
                 """FUNNEL §1.1: this signal's terminal decision
                 record (mirrors the log_signal beside it).
 
@@ -19917,7 +20049,9 @@ class MT5Runner:
                     # setup's chain by ID.)
                     evidence=_ev,
                     source="trigger_path",
-                    precomputed_judgment=precomputed_judgment)
+                    precomputed_judgment=precomputed_judgment,
+                    reader_block=(reader_journal_block(reader_data)
+                                  if reader_data else None))
 
             hier_rec = {
                 "bias_d1": (verdict or {}).get("bias_d1"),
@@ -20554,8 +20688,10 @@ class MT5Runner:
                         stop=float(sig.invalidation),
                         targets=_targets_as_prices(getattr(sig, "targets", None)),
                         factors=list(notes),
-                        context=self._decision_context())
+                        context=self._decision_context(),
+                        reader=reader_journal_block(reader_data))
                     _emit_sig(result="refused",
+                              reader_data=reader_data,
                               reason_code="path.wait_for_confirmation",
                               reason=_wait_why,
                               execution_eligible=True,
@@ -20637,9 +20773,12 @@ class MT5Runner:
                                  or []),
                     hierarchy=hier_rec,
                     score_breakdown=breakdown,
-                    context=self._decision_context())
+                    context=self._decision_context(),
+                    reader=(reader_journal_block(reader_data)
+                            if reader_data else None))
                 _emit_sig(
                     result="refused",
+                    reader_data=reader_data,
                     reason_code="judgment.abstain",
                     reason=_core_refusal,
                     reason_category=(
@@ -20791,6 +20930,7 @@ class MT5Runner:
             _terminal_record = _emit_sig(
                 result="accepted", execution_eligible=True,
                 order_result=_ores,
+                reader_data=reader_data,
                 precomputed_judgment=_core_bundle,
                 reason_code=(
                     _ocode

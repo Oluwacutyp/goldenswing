@@ -49,6 +49,12 @@ from __future__ import annotations
 DECISIONS = (
     "accepted", "shadow", "gated", "below_floor",
     "manipulation_blocked", "invalidated", "watch", "management",
+    # The trigger path's own refusals (reader wait, judgment
+    # abstain, confirmation gate): these were coerced to "gated"
+    # with the real reason overwritten by the coercion note —
+    # the record lost WHY.  Named decisions, reason verbatim.
+    "wait_for_confirmation", "judgment_refused",
+    "confirmation_blocked",
 )
 
 
@@ -67,7 +73,8 @@ def log_signal(journal, *, signal_id: str, playbook: str,
                score_breakdown: dict | None = None,
                trigger_source: str | None = None,
                pool: dict | None = None,
-               context: dict | None = None) -> dict:
+               context: dict | None = None,
+               reader: dict | None = None) -> dict:
     """Append one structured signal record.  Never raises: a logging
     failure must not break the signal path (the caller treats the
     record as best-effort audit, like the text notes)."""
@@ -104,6 +111,10 @@ def log_signal(journal, *, signal_id: str, playbook: str,
             # trigger clock — the scenario the decision was made
             # IN, on the record.  None on legacy-path records.
             "context": context,
+            # Paul-reader measurement block when the reader ran
+            # for this signal (execution/reader_record.py shape);
+            # None on records where it did not.
+            "reader": reader,
         }
         # The common evidence ledger is deliberately a shadow-only addition.
         # Existing playbook decisions and execution gates are unchanged until
