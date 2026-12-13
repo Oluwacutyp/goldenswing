@@ -76,6 +76,7 @@ gate-failed strategies.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 #: Minimum samples for a cell to stand on its own; below this the
@@ -141,6 +142,8 @@ def conviction_for(playbook: str, session: str,
     when the playbook has no measurement — the caller must render
     "unmeasured", never a placeholder score.
     """
+    if not isinstance(playbook, str):
+        return None
     entry = CALIBRATION.get(playbook)
     if entry is None:
         return None
@@ -396,15 +399,24 @@ class ConvictionResult:
     status: str
 
     def as_dict(self) -> dict:
-        return {
+        from ..finite import sanitize_finite
+        return sanitize_finite({
             "playbook": self.playbook,
-            "score": round(self.score, 3),
-            "conviction": round(self.conviction, 4),
-            "multiplier": round(self.multiplier, 4),
+            "score": round(self.score, 3)
+            if isinstance(self.score, (int, float))
+            and not isinstance(self.score, bool) else self.score,
+            "conviction": round(self.conviction, 4)
+            if isinstance(self.conviction, (int, float))
+            and not isinstance(self.conviction, bool)
+            else self.conviction,
+            "multiplier": round(self.multiplier, 4)
+            if isinstance(self.multiplier, (int, float))
+            and not isinstance(self.multiplier, bool)
+            else self.multiplier,
             "bin": self.bin_label,
             "n": self.n,
             "status": self.status,
-        }
+        })
 
 
 def _score_bin_label(score: float, edges: list[float]) -> str:
@@ -431,7 +443,19 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     """
     if score is None:
         return None
-    score = float(score)
+    # A corrupt score is no score: NaN binned Q1 with NaN (fixed)
+    # or measured (calibrated) conviction, inf binned Q4, and
+    # out-of-range scores broke the [0, 1] conviction contract
+    # (-20 -> -0.2, 150 -> 1.5).  Absent, like None — the caller
+    # attaches nothing.
+    if isinstance(score, (bool, str, bytes)):
+        return None
+    try:
+        score = float(score)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(score) or not 0.0 <= score <= 100.0:
+        return None
     table = MEASURED_TABLES.get(str(playbook))
     if table is None:
         return ConvictionResult(

@@ -82,7 +82,10 @@ STYLE_FLOORS: dict[str, dict] = {
 
 def floor_for(path: str) -> dict:
     """Floor row for a decision path (copy — callers may not
-    mutate the registry)."""
+    mutate the registry).  A non-string / unknown path reads as
+    the default ZONE_PATH row, never a crash."""
+    if not isinstance(path, str):
+        return dict(STYLE_FLOORS["ZONE_PATH"])
     return dict(STYLE_FLOORS.get(path, STYLE_FLOORS["ZONE_PATH"]))
 
 
@@ -135,34 +138,41 @@ class AsymmetryScore:
     flip_evidence: dict | None = None
 
     def component(self, name: str) -> float:
+        from ..finite import finite_or
         r = self.components.get(name)
-        return float(r.points) if r is not None else 0.0
+        return finite_or(r.points, 0.0) if r is not None else 0.0
 
     def breakdown(self) -> dict:
         """Journal/status shape (spec §6): every component's
         points, sub-scores and flags, plus the total."""
-        out = {"total": round(float(self.total), 2),
-               "direction": int(self.direction),
+        from ..finite import finite_or, sanitize_finite
+        out = {"total": round(finite_or(self.total, 0.0), 2),
+               "direction": _direction(self.direction),
                "flipped": bool(self.flipped)}
         for name, r in self.components.items():
             out[name] = {
-                "points": round(float(r.points), 2),
-                "max": float(r.max_points),
+                "points": round(finite_or(r.points, 0.0), 2),
+                "max": finite_or(r.max_points, 0.0),
                 "subs": {k: (round(float(v), 3)
-                             if isinstance(v, (int, float)) else v)
+                             if isinstance(v, (int, float))
+                             and not isinstance(v, bool)
+                             and math.isfinite(float(v)) else
+                             sanitize_finite(v))
                          for k, v in r.subs.items()},
                 "flags": list(r.flags),
             }
         if self.flip_evidence:
             fe = self.flip_evidence
             out["flip_evidence"] = {
-                "direction": int(fe.get("direction", self.direction)),
-                "pivot": round(float(fe.get("pivot", 0.0)), 3),
-                "breach_atr": round(float(fe.get("breach_atr", 0.0)),
-                                    3),
+                "direction": _direction(
+                    fe.get("direction", self.direction)),
+                "pivot": round(finite_or(fe.get("pivot"), 0.0), 3),
+                "breach_atr": round(
+                    finite_or(fe.get("breach_atr"), 0.0), 3),
                 "opposite_total": (
                     None if fe.get("opposite_total") is None
-                    else round(float(fe["opposite_total"]), 2))}
+                    else round(finite_or(fe["opposite_total"], 0.0),
+                               2))}
         return out
 
 
@@ -173,13 +183,170 @@ def _clamp01(x: float) -> float:
     return clamp_finite(x, 0.0, 1.0, 0.0)
 
 
+def _finite_pos(x) -> float | None:
+    """A finite, strictly positive, non-bool number, else None.
+    Prices, ATRs and levels are never bool/str/NaN/inf/<=0 — a
+    corrupt reading is ABSENT evidence, never a fabricated one."""
+    if isinstance(x, (bool, str, bytes)):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def _direction(x) -> int:
+    """Exactly +1 / -1 (integral floats allowed), else 0.  A
+    direction of 0/2/NaN/True/"1" is not a side — scoring it as
+    short (the old ``direction > 0`` else-branch) fabricated a
+    whole opposite-side read."""
+    if isinstance(x, (bool, str, bytes)):
+        return 0
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 0
+    return int(v) if v in (1.0, -1.0) else 0
+
+
+def _sound_frame(frame, *, ohlc: bool = True):
+    """The frame if every bar is geometrically possible, else
+    None.  One corrupt bar (NaN/inf/negative/inverted, missing or
+    non-numeric column) voids the read: components measured
+    through it fabricated points (inverted bars scored full
+    efficiency; an inf high scored full location curve)."""
+    if not isinstance(frame, pd.DataFrame):
+        return None
+    cols = ("open", "high", "low", "close") if ohlc \
+        else ("high", "low")
+    if not set(cols).issubset(frame.columns):
+        return None
+    if not len(frame):
+        return frame
+    try:
+        arr = {}
+        for c in cols:
+            if not pd.api.types.is_numeric_dtype(frame[c]) \
+                    or pd.api.types.is_bool_dtype(frame[c]):
+                return None
+            arr[c] = frame[c].to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001 — corrupt input is absent
+        return None
+    for c in cols:
+        if not np.all(np.isfinite(arr[c])) \
+                or not np.all(arr[c] > 0):
+            return None
+    if np.any(arr["high"] < arr["low"]):
+        return None
+    if ohlc and (np.any(arr["high"] < np.maximum(arr["open"],
+                                                 arr["close"]))
+                 or np.any(arr["low"] > np.minimum(arr["open"],
+                                                   arr["close"]))):
+        return None
+    return frame
+
+
+def _clean_zone(zone):
+    """Armed zone dict with a possible band, else an invalid
+    marker (present-but-corrupt is NOT absent: re-grading it as
+    a pullback / open road fabricated points)."""
+    if zone is None:
+        return None
+    if not isinstance(zone, dict):
+        return {"_invalid": True}
+    top = _finite_pos(zone.get("top"))
+    bottom = _finite_pos(zone.get("bottom"))
+    if top is None or bottom is None or top < bottom:
+        return {"_invalid": True}
+    out = dict(zone)
+    out["top"], out["bottom"] = top, bottom
+    if not out.get("lifecycle"):
+        t = out.get("touches", 0)
+        if isinstance(t, (bool, str, bytes)):
+            return {"_invalid": True}
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            return {"_invalid": True}
+        if not math.isfinite(t) or t < 0:
+            return {"_invalid": True}
+        out["touches"] = int(t)
+    return out
+
+
+def _clean_opposing(opp):
+    if opp is None:
+        return None
+    if not isinstance(opp, dict):
+        return {"_invalid": True}
+    level = _finite_pos(opp.get("level"))
+    if level is None:
+        return {"_invalid": True}
+    out = dict(opp)
+    out["level"] = level
+    return out
+
+
+def _normalized_ctx(ctx: ScoreContext) -> ScoreContext:
+    """Degenerate-input seam: every field the components read is
+    proven here once, so no component re-derives trust.  Clean
+    contexts pass through value-identical."""
+    dxy = ctx.dxy_corr
+    if isinstance(dxy, (bool, str, bytes)):
+        dxy = None
+    else:
+        try:
+            dxy = float(dxy) if dxy is not None else None
+        except (TypeError, ValueError):
+            dxy = None
+        if dxy is not None and not (math.isfinite(dxy)
+                                    and -1.0 <= dxy <= 1.0):
+            dxy = None
+    adr = ctx.adr_consumed_pct
+    if isinstance(adr, (bool, str, bytes)):
+        adr = None
+    else:
+        try:
+            adr = float(adr) if adr is not None else None
+        except (TypeError, ValueError):
+            adr = None
+        if adr is not None and not (math.isfinite(adr) and adr >= 0):
+            adr = None
+    levels = None
+    if isinstance(ctx.day_levels, (list, tuple)):
+        levels = [v for v in (_finite_pos(x)
+                              for x in ctx.day_levels)
+                  if v is not None] or None
+    return ScoreContext(
+        direction=_direction(ctx.direction),
+        frame=_sound_frame(ctx.frame),
+        atr=_finite_pos(ctx.atr) or 0.0,
+        price=_finite_pos(ctx.price) or 0.0,
+        style=ctx.style if isinstance(ctx.style, str) else "",
+        zone=_clean_zone(ctx.zone),
+        opposing_zone=_clean_opposing(ctx.opposing_zone),
+        range_frame=_sound_frame(ctx.range_frame, ohlc=False),
+        verdict=ctx.verdict if isinstance(ctx.verdict, dict)
+        else None,
+        dxy_corr=dxy,
+        session_info=ctx.session_info
+        if isinstance(ctx.session_info, dict) else None,
+        smt_direction=_direction(ctx.smt_direction),
+        smt_context=ctx.smt_context
+        if ctx.smt_context in ("reversal", "trend") else "",
+        adr_consumed_pct=adr,
+        adr_applies=ctx.adr_applies is True,
+        day_levels=levels)
+
+
 def _atr_prefix(frame: pd.DataFrame, upto: int, fallback: float) -> float:
     """Causal ATR at bar ``upto`` (what the engine saw then)."""
+    fb = _finite_pos(fallback) or 0.0
     try:
-        a = atr14(frame.iloc[:upto + 1])
-        return a if a > 0 else fallback
+        return _finite_pos(atr14(frame.iloc[:upto + 1])) or fb
     except Exception:
-        return fallback
+        return fb
 
 
 def _pivots(frame: pd.DataFrame, direction: int):
@@ -285,8 +452,13 @@ def _structure(ctx: ScoreContext, max_points: float) -> ComponentResult:
             if dists else 0.3
     else:
         spacing_form = 0.3
-    live_dist = abs(ctx.price - last_price) / ctx.atr
-    spacing = 0.5 * spacing_form + 0.5 * _spacing_map(live_dist)
+    # No real price: the live stop distance is unmeasured — the
+    # formation spacing stands alone, never a fabricated live
+    # distance off price 0/NaN (which read as a tight stop).
+    live_dist = abs(ctx.price - last_price) / ctx.atr \
+        if ctx.price > 0 else None
+    spacing = 0.5 * spacing_form + 0.5 * _spacing_map(live_dist) \
+        if live_dist is not None else spacing_form
     # --- frequency: recency-decayed confirmed-pivot count over
     # the trailing ~80 bars (half-life ~20 bars).
     n = len(frame)
@@ -364,7 +536,8 @@ def _structure(ctx: ScoreContext, max_points: float) -> ComponentResult:
     res.points = max_points * geo
     res.subs = {"spacing": round(spacing, 3),
                 "spacing_formation": round(spacing_form, 3),
-                "live_dist_atr": round(live_dist, 2),
+                **({"live_dist_atr": round(live_dist, 2)}
+                   if live_dist is not None else {}),
                 "frequency": round(frequency, 3),
                 "defense": round(defense, 3),
                 "pivots": float(len(pivots))}
@@ -439,6 +612,10 @@ def _pullback(ctx: ScoreContext, max_points: float) -> ComponentResult:
     high = frame["high"].to_numpy(dtype=float)
     low = frame["low"].to_numpy(dtype=float)
     zone = ctx.zone
+    if zone is not None and zone.get("_invalid"):
+        res.flags.append("pullback_zone_invalid")
+        res.subs = {"depth_frac": 0.0, "character": 0.0}
+        return res
     if zone is not None:
         # Approach leg: from the last bar price sat >= 0.5 ATR
         # outside the band (on the approach side) to now.
@@ -534,6 +711,13 @@ def _location(ctx: ScoreContext, max_points: float) -> ComponentResult:
     + draw to the next opposing magnet (30%)."""
     res = ComponentResult("location", 0.0, max_points)
     subs = {"curve": 0.0, "zone": 0.0, "draw": 0.0}
+    if ctx.price <= 0:
+        # Curve/zone/draw are all price-relative: no real price,
+        # no location points (NaN price read curve position as
+        # premium/discount full marks).
+        res.flags.append("location_no_price")
+        res.subs = subs
+        return res
     frame = ctx.range_frame if ctx.range_frame is not None \
         else ctx.frame
     # --- curve position within the dealing range
@@ -559,6 +743,10 @@ def _location(ctx: ScoreContext, max_points: float) -> ComponentResult:
     # lifecycle (A2).  A used-up zone contributes nothing and is
     # flagged — the decision flow abandons it before floors.
     zone = ctx.zone
+    if zone is not None and zone.get("_invalid"):
+        res.flags.append("zone_invalid")
+        zone = None
+        subs["zone_invalid"] = 1.0
     if zone is not None and ctx.atr > 0:
         top, bottom = float(zone["top"]), float(zone["bottom"])
         lifecycle = str(zone.get("lifecycle") or "")
@@ -579,7 +767,7 @@ def _location(ctx: ScoreContext, max_points: float) -> ComponentResult:
             # at-the-level share is credited in full — inventing a
             # MINOR/tested discount for it would grade a level the
             # system itself armed below a level it merely stored.
-            armed_band = bool(zone.get("armed_band"))
+            armed_band = zone.get("armed_band") is True
             base = 6.0 if tier == "MAJOR" or armed_band else 4.0
             if inside:
                 z = base
@@ -609,9 +797,11 @@ def _location(ctx: ScoreContext, max_points: float) -> ComponentResult:
     # nearest-magnet read for open-space decisions.
     opp = ctx.opposing_zone
     draw_level = None
-    if opp is not None:
-        draw_level = float(opp.get("level", ctx.price))
-    if draw_level is None and zone is None \
+    opp_invalid = bool(opp is not None and opp.get("_invalid"))
+    if opp is not None and not opp_invalid:
+        draw_level = float(opp["level"])
+    if draw_level is None and not opp_invalid and zone is None \
+            and not subs.get("zone_invalid") \
             and ctx.day_levels and ctx.atr > 0:
         ahead = [float(x) for x in ctx.day_levels
                  if (float(x) - ctx.price) * ctx.direction
@@ -624,6 +814,10 @@ def _location(ctx: ScoreContext, max_points: float) -> ComponentResult:
         d = abs(draw_level - ctx.price) / ctx.atr
         subs["draw"] = _clamp01((d - 0.5) / 1.5) * 0.30
         subs["draw_atr"] = round(d, 2)
+    elif opp_invalid or subs.get("zone_invalid"):
+        # A corrupt magnet/zone is not an open road.
+        subs["draw"] = 0.0
+        res.flags.append("draw_invalid")
     else:
         subs["draw"] = 0.8 * 0.30  # no known magnet: open road,
         # small uncertainty discount (input absent, not invented)
@@ -648,7 +842,7 @@ def _session(ctx: ScoreContext, max_points: float) -> ComponentResult:
             info = None
     sess_pts = 0.5  # neutral when unknown
     if info:
-        if info.get("in_killzone"):
+        if info.get("in_killzone") is True:
             sess_pts = 1.0
         elif str(info.get("session", "")) in ("london", "new_york",
                                               "london_ny_overlap"):
@@ -660,14 +854,21 @@ def _session(ctx: ScoreContext, max_points: float) -> ComponentResult:
     if frame is not None and "volume" in frame.columns \
             and len(frame) >= 21:
         try:
+            if not pd.api.types.is_numeric_dtype(frame["volume"]) \
+                    or pd.api.types.is_bool_dtype(frame["volume"]):
+                raise ValueError("volume dtype")
             v = frame["volume"].to_numpy(dtype=float)[-21:]
+            if not np.all(np.isfinite(v)) or np.any(v < 0):
+                raise ValueError("volume corrupt")
             mean = float(np.mean(v[:-1]))
             ratio = float(v[-1]) / mean if mean > 0 else 0.0
+            if not math.isfinite(ratio):
+                raise ValueError("volume ratio")
             vol_pts = 1.0 if ratio >= 1.0 else (
                 0.6 if ratio >= 0.7 else 0.3)
             res.subs["volume_ratio"] = round(ratio, 2)
         except Exception:
-            pass
+            res.flags.append("volume_unmeasured")
     else:
         res.flags.append("volume_unmeasured")
     res.points = max_points * (0.7 * sess_pts + 0.3 * vol_pts)
@@ -708,10 +909,11 @@ def _macro(ctx: ScoreContext, max_points: float) -> ComponentResult:
         b = verdict.get(key)
         if b is None:
             continue
-        try:
-            b = int(b)
-        except Exception:
+        if isinstance(b, bool):
             continue
+        b = _direction(b) if b != 0 else 0
+        if b == 0 and verdict.get(key) not in (0, 0.0):
+            continue  # corrupt leg: absent, not opposing
         legs += 1.0
         if b == ctx.direction:
             aligned += 1.0
@@ -765,9 +967,64 @@ COMPONENTS: dict[str, Callable] = {
 def register_component(name: str, evaluator: Callable,
                        weight: float) -> None:
     """Register (or replace) a score component + its weight.
-    P3's extension point."""
+    P3's extension point.  A corrupt registration (non-string
+    name, non-callable, NaN/inf/negative weight) is refused
+    loudly — it would poison every later score's total."""
+    if not isinstance(name, str) or not name \
+            or not callable(evaluator):
+        raise ValueError("invalid component registration")
+    w = _finite_pos(weight)
+    if isinstance(weight, bool) or (w is None and weight != 0):
+        raise ValueError("invalid component weight")
     COMPONENTS[name] = evaluator
-    DEFAULT_WEIGHTS[name] = float(weight)
+    DEFAULT_WEIGHTS[name] = w or 0.0
+
+
+def _clean_weights(weights) -> dict:
+    """Component weights actually used: a finite non-negative
+    override wins; a corrupt override (NaN/inf/negative/str)
+    falls back to the registered default — never a NaN total,
+    never negative points.  Unknown names are ignored."""
+    out = {}
+    for name in COMPONENTS:
+        default = _finite_pos(DEFAULT_WEIGHTS.get(name)) or 0.0
+        if isinstance(weights, dict) and name in weights:
+            v = weights[name]
+            if v == 0 and not isinstance(v, bool):
+                out[name] = 0.0
+            else:
+                out[name] = _finite_pos(v)
+                if out[name] is None:
+                    out[name] = default
+        else:
+            out[name] = default
+    return out
+
+
+def _run_component(name: str, fn: Callable, ctx: ScoreContext,
+                   max_points: float) -> ComponentResult:
+    """One component, contained: a raising evaluator or a
+    degenerate result (NaN/inf/negative/over-max points) reads
+    as zero points with a flag — the score stays a finite
+    0..sum(weights) measurement, never a crash or a poisoned
+    total journaled as fact."""
+    from ..finite import clamp_finite
+    try:
+        r = fn(ctx, max_points)
+    except Exception:  # noqa: BLE001 — corrupt input is absent
+        return ComponentResult(name, 0.0, max_points,
+                               flags=["component_error"])
+    if not isinstance(r, ComponentResult):
+        return ComponentResult(name, 0.0, max_points,
+                               flags=["component_error"])
+    r.name = name
+    r.max_points = max_points
+    r.points = clamp_finite(r.points, 0.0, max_points, 0.0)
+    if not isinstance(r.subs, dict):
+        r.subs = {}
+    if not isinstance(r.flags, list):
+        r.flags = [str(r.flags)]
+    return r
 
 
 def score_asymmetry(ctx: ScoreContext, *,
@@ -790,10 +1047,20 @@ def score_asymmetry(ctx: ScoreContext, *,
     the trade's OWN direction with the structure block zeroed
     against it (flag ``structure_flip_against``) — the flip
     evidence still costs the trade its entire structure share."""
-    w = dict(DEFAULT_WEIGHTS)
-    if weights:
-        w.update(weights)
-    struct = COMPONENTS["structure"](ctx, w.get("structure", 30.0))
+    ctx = _normalized_ctx(ctx)
+    w = _clean_weights(weights)
+    if ctx.direction == 0:
+        # No side, no score: direction 0/2/NaN used to score as
+        # a full short read.
+        components = {
+            name: ComponentResult(name, 0.0, w[name],
+                                  flags=["invalid_direction"])
+            for name in COMPONENTS}
+        return AsymmetryScore(total=0.0, direction=0,
+                              flipped=False, components=components,
+                              weights=w)
+    struct = _run_component("structure", COMPONENTS["structure"],
+                            ctx, w.get("structure", 30.0))
 
     def _flip_evidence(opposite_total: float | None) -> dict | None:
         # Step 16: the first-pass structure result carries the
@@ -802,12 +1069,14 @@ def score_asymmetry(ctx: ScoreContext, *,
         # on the flip branch, leaving consumers a bare verdict.
         if "structure_flip" not in struct.flags:
             return None
+        from ..finite import finite_or
         return {"direction": int(ctx.direction),
-                "pivot": float(struct.subs.get("pivot", 0.0)),
-                "breach_atr": float(struct.subs.get("breach_atr",
-                                                    0.0)),
-                "opposite_total": (None if opposite_total is None
-                                   else float(opposite_total))}
+                "pivot": finite_or(struct.subs.get("pivot"), 0.0),
+                "breach_atr": finite_or(
+                    struct.subs.get("breach_atr"), 0.0),
+                "opposite_total": (
+                    None if opposite_total is None
+                    else finite_or(opposite_total, 0.0))}
 
     if "structure_flip" in struct.flags and not allow_flip:
         struct.points = 0.0
@@ -817,7 +1086,7 @@ def score_asymmetry(ctx: ScoreContext, *,
         for name, fn in COMPONENTS.items():
             if name == "structure":
                 continue
-            r = fn(ctx, w.get(name, 0.0))
+            r = _run_component(name, fn, ctx, w.get(name, 0.0))
             components[name] = r
             total += r.points
         return AsymmetryScore(total=float(total),
@@ -848,7 +1117,7 @@ def score_asymmetry(ctx: ScoreContext, *,
     for name, fn in COMPONENTS.items():
         if name == "structure":
             continue
-        r = fn(ctx, w.get(name, 0.0))
+        r = _run_component(name, fn, ctx, w.get(name, 0.0))
         components[name] = r
         total += r.points
     return AsymmetryScore(total=float(total), direction=ctx.direction,

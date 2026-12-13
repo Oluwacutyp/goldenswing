@@ -553,6 +553,11 @@ def test_resting_limit_placed_for_fresh_major_zone(tmp_path):
         4119.2, 4125.2, 4129.2, 4133.2]
     h1.iloc[-4:, h1.columns.get_loc("low")] = [
         4116.8, 4122.8, 4126.8, 4130.8]
+    # Opens inside the patched ranges (the fixture previously
+    # left opens below the new lows — geometrically impossible
+    # bars the asymmetry seam now voids as corrupt).
+    h1.iloc[-4:, h1.columns.get_loc("open")] = [
+        4117.0, 4123.0, 4127.0, 4131.0]
     frames["H1"] = h1
     runner._stack = SimpleNamespace(frames=frames)
     zone = StructuralZone(

@@ -398,6 +398,10 @@ def _az_drive(tmp_path, *, structure="up", census_off=False):
             4119.2, 4125.2, 4129.2, 4133.2]
         h1.iloc[-4:, h1.columns.get_loc("low")] = [
             4116.8, 4122.8, 4126.8, 4130.8]
+        # Opens inside the patched ranges (previously below the
+        # new lows — impossible bars, now voided as corrupt).
+        h1.iloc[-4:, h1.columns.get_loc("open")] = [
+            4117.0, 4123.0, 4127.0, 4131.0]
         frames["H1"] = h1
     runner._stack = SimpleNamespace(frames=frames)
     if census_off:

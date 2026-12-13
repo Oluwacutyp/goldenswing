@@ -94,7 +94,13 @@ def dxy_correlation(gold_h1: pd.DataFrame | None,
 
 def dxy_bonus(corr: float | None) -> tuple[float, str]:
     """Ghost Sentinel bands as a bounded confluence nudge."""
-    if corr is None:
+    if corr is None or isinstance(corr, (bool, str, bytes)):
+        return 0.0, ""
+    try:
+        corr = float(corr)
+    except (TypeError, ValueError):
+        return 0.0, ""
+    if not np.isfinite(corr) or not -1.0 <= corr <= 1.0:
         return 0.0, ""
     if corr < SENTINEL_STRONG_INVERSE:
         return DXY_BONUS, (
