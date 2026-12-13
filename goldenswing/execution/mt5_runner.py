@@ -14594,15 +14594,19 @@ class MT5Runner:
                       current_score="absent", score_floor=0.0,
                       price_override=None):
         price = price_override
-        if price is None:
-            tick = getattr(self, "_last_tick", None) or {}
-            price = tick.get("mid")
         frames = self._validity_frames()
         if price is None:
+            # Close Rule (owner 2026-10-15): validity judges
+            # the entry clock's last CLOSE, never a tick wick
+            # through invalidation.  Tick price only when no
+            # closed bar exists to judge.
             frame = frames.get(entry_tf) or frames.get("H1") or {}
             closes = frame.get("close")
             if closes is not None and len(closes):
                 price = float(closes[-1])
+        if price is None:
+            tick = getattr(self, "_last_tick", None) or {}
+            price = tick.get("mid")
         hour = None
         try:
             hour = self._evaluation_now().hour
@@ -16265,6 +16269,7 @@ class MT5Runner:
             level = float(pend.get("entry")
                           or zone.get("level") or 0.0)
             inv = float(pend.get("invalidation")
+                        or pend.get("invalidation_level")
                         or (zone["bottom"]
                             if int(pend["direction"]) > 0
                             else zone["top"]))
@@ -31258,8 +31263,17 @@ class MT5Runner:
                                 "fib + trendlines + levels + volume "
                                 "+ RSI", mirror=True)
                 except TypeError:
-                    # Legacy sender without caption support.
-                    res = sender.send_document(reader_page)
+                    # Sender without mirror support: keep the
+                    # caption, drop only mirror.  Bare only
+                    # when caption itself is unsupported.
+                    try:
+                        res = sender.send_document(
+                            reader_page,
+                            caption="Reader chart — Paul-shaped: "
+                                    "bars + fib + trendlines + "
+                                    "levels + volume + RSI")
+                    except TypeError:
+                        res = sender.send_document(reader_page)
                 if not getattr(res, "delivered", False):
                     self._note_tg_failure(
                         f"reader chart send failed: {res.detail}")

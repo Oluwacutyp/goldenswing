@@ -663,14 +663,27 @@ def _quiet_bars(times):
                  last_close=1997.75)
 
 
+
+def _quiet_closes(runner, stats, start, n):
+    """n quiet M15 closes, one refresh per close (validity
+    judges once per entry bar)."""
+    for i in range(n):
+        t = pd.Timestamp(start, tz="UTC") + pd.Timedelta(
+            minutes=15 * i)
+        runner.feed = _flat_m15_feed(
+            _quiet_bars(pd.DatetimeIndex([t])))
+        runner._refresh_bars(
+            _tick(str(t + pd.Timedelta(minutes=15)), 2000.3),
+            stats)
+        if runner._pending is None:
+            break
+
+
 def test_runner_armed_setup_expires_after_ttl_without_confirmation(tmp_path):
-    # Armed TTL (owner rule, 2026-10-15, reworked 2026-11-27):
-    # THREE M15 closes without confirmation (armed_ttl_bars = 3 —
-    # the confirmation family can need a 3rd entry bar) disarm the
-    # touch as stale — price lingered in the zone without reacting
-    # (absorbed, edge decayed).  The quiet bars close without
-    # confirmation and without failing the setup (above
-    # invalidation, below the zone).
+    # Validity by conviction, never clock (owner 2026-12-12):
+    # quiet closes without confirmation do NOT disarm at any
+    # bar count; a close through invalidation collapses
+    # conviction and disarms as stale.
     runner = _runner(tmp_path, m15_n=20, shift_hours=-2)
     stats: dict = {"bars": 0}
     _eval(runner, _tick("2026-10-14 08:05", 2000.3), stats)
@@ -680,6 +693,10 @@ def test_runner_armed_setup_expires_after_ttl_without_confirmation(tmp_path):
                                      freq="15min", tz="UTC"))
     runner.feed = _flat_m15_feed(flat)
     runner._refresh_bars(_tick("2026-10-14 08:45", 2000.3), stats)
+    assert runner._pending is not None  # no TTL disarm
+    # Absorption evidence accumulates: ~11 quiet closes
+    # collapse conviction (measured), disarm as stale.
+    _quiet_closes(runner, stats, "2026-10-14 08:45", 12)
     assert runner._pending is None  # disarmed as stale
     assert stats["invalidated"] == 1
     journal = _journal_text(tmp_path)
@@ -691,7 +708,7 @@ def test_runner_armed_setup_expires_after_ttl_without_confirmation(tmp_path):
 
 
 def test_runner_confirm_after_ttl_expiry_does_not_fire(tmp_path):
-    # Arm, expire as stale, THEN the confirming (breaker) bars
+    # Arm, conviction-collapse as stale, THEN confirming bars
     # arrive on a tick outside the zone: no fire.  A confirmation
     # firing on a dead setup would trigger on stale context.
     # (The breaker bars are the same ones that confirm in
@@ -701,11 +718,8 @@ def test_runner_confirm_after_ttl_expiry_does_not_fire(tmp_path):
     stats: dict = {"bars": 0}
     _eval(runner, _tick("2026-10-14 08:05", 2000.3), stats)
     assert runner._pending is not None
-    flat = _quiet_bars(pd.date_range("2026-10-14 08:00", periods=3,
-                                     freq="15min", tz="UTC"))
-    runner.feed = _flat_m15_feed(flat)
-    runner._refresh_bars(_tick("2026-10-14 08:45", 2000.3), stats)
-    assert runner._pending is None  # stale (3 closes, no confirm)
+    _quiet_closes(runner, stats, "2026-10-14 08:00", 12)
+    assert runner._pending is None  # stale (absorption collapse)
     fired = []
     runner._run_live_signal = lambda pend, tick, st: fired.append(
         pend["trigger"])
@@ -733,11 +747,8 @@ def test_runner_rearm_only_after_exit_and_reentry(tmp_path):
     stats: dict = {"bars": 0}
     _eval(runner, _tick("2026-10-14 08:05", 2000.3), stats)
     assert runner._pending is not None
-    flat = _quiet_bars(pd.date_range("2026-10-14 08:00", periods=3,
-                                     freq="15min", tz="UTC"))
-    runner.feed = _flat_m15_feed(flat)
-    runner._refresh_bars(_tick("2026-10-14 08:45", 2000.3), stats)
-    assert runner._pending is None  # stale (3 closes, no confirm)
+    _quiet_closes(runner, stats, "2026-10-14 08:00", 12)
+    assert runner._pending is None  # stale (absorption collapse)
     assert runner._stale_zone is not None
     # Still inside the zone: no re-arm.
     _eval(runner, _tick("2026-10-14 08:35", 2000.5), stats)
@@ -759,9 +770,9 @@ def test_runner_rearm_only_after_exit_and_reentry(tmp_path):
 
 def test_runner_ttl_counts_one_bar_at_a_time(tmp_path):
     # One M15 close without confirmation: armed_bars = 1, still
-    # armed.  The TTL binds at the THIRD close, not the first or
-    # the second (rework 2026-11-27: the confirmation family can
-    # need a 3rd entry bar).
+    # armed.  No TTL binds at any bar count (validity by
+    # conviction, owner 2026-12-12) — quiet bars are weak
+    # absorption evidence, not an expiry.
     runner = _runner(tmp_path, m15_n=20, shift_hours=-2)
     stats: dict = {"bars": 0}
     _eval(runner, _tick("2026-10-14 08:05", 2000.3), stats)
@@ -781,14 +792,24 @@ def test_runner_ttl_counts_one_bar_at_a_time(tmp_path):
     assert runner._pending is not None  # still armed after 2 bars
     assert runner._pending["armed_bars"] == 2
     assert stats.get("invalidated", 0) == 0
-    # The third close without confirmation expires it.
+    # Validity by conviction, never clock (owner 2026-12-12):
+    # the third quiet close does NOT expire it — no TTL.
     flat3 = _quiet_bars(pd.date_range("2026-10-14 08:30", periods=1,
                                       freq="15min", tz="UTC"))
     runner.feed = _flat_m15_feed(flat3)
     runner._refresh_bars(_tick("2026-10-14 08:45", 2000.3), stats)
+    assert runner._pending is not None  # still armed after 3 bars
+    assert runner._pending["armed_bars"] == 3
+    assert stats.get("invalidated", 0) == 0
+    # It dies on evidence: a close through invalidation
+    # collapses conviction the same bar.
+    dead = _bars(pd.date_range("2026-10-14 08:45", periods=1,
+                               freq="15min", tz="UTC"),
+                 [1998.0], [1990.0], last_close=1991.0)
+    runner.feed = _flat_m15_feed(dead)
+    runner._refresh_bars(_tick("2026-10-14 09:00", 1991.0), stats)
     assert runner._pending is None
     assert stats["invalidated"] == 1
-    assert "trigger invalidated (stale)" in _journal_text(tmp_path)
 
 
 def test_runner_h1_close_does_not_expire_pending(tmp_path):

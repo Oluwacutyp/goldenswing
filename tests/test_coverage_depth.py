@@ -314,9 +314,11 @@ EXPORT = Path(os.environ.get(
                     reason="real export not on this box")
 def test_real_levels_route_session_coverage():
     """Real data: the levels route's own candidates on the
-    Dec-11 export, split by session.  Pins the measured shape:
-    present in four sessions, absent off-hours, expectancy
-    concentrated in Asia and ~zero in the overlap."""
+    Dec-11 export, split by session.  Pins the measured shape
+    after QM conviction validity (waits replace bar caps,
+    candidates 22 -> 55) and the geometry floor at
+    construction (risk >= 0.50xATR, 55 -> 40, expectancy
+    -0.41 -> +0.18): present in all five sessions."""
     from goldenswing.charts.signal_web import load_export_frames
     from goldenswing.playbooks.base import EngineContext
     from goldenswing.playbooks.levels_h4 import LevelsH4SupBuyPlaybook
@@ -331,10 +333,10 @@ def test_real_levels_route_session_coverage():
             for c in pb.candidates(ctx)]
     cov = candidate_sessions(rows)
     by = {s["session"]: s for s in cov["sessions"]}
-    assert cov["candidates"] == len(rows) == 22
-    assert cov["absent_sessions"] == ["off"]
+    assert cov["candidates"] == len(rows) == 40
+    assert cov["absent_sessions"] == []
     assert by["unknown"]["candidates"] == 0
-    assert by["asia"]["candidates"] == 7
-    assert by["asia"]["expectancy"] > 2.0
-    assert abs(by["overlap"]["expectancy"]) < 0.2
-    assert sum(s["candidates"] for s in cov["sessions"]) == 22
+    assert by["asia"]["candidates"] == 10
+    assert by["london"]["expectancy"] > 0.5
+    assert abs(by["overlap"]["expectancy"]) < 0.3
+    assert sum(s["candidates"] for s in cov["sessions"]) == 40

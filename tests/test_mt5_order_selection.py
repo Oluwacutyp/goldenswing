@@ -692,18 +692,32 @@ def test_remainder_fill_completes_position(tmp_path):
 
 
 def test_pending_cancelled_on_expiry(tmp_path):
+    # Validity by conviction, never clock (owner 2026-12-12):
+    # bar-count expiry is gone — a pending past its old expiry
+    # bar with intact evidence RESTS; it cancels when a close
+    # through invalidation collapses conviction.
     runner = _runner(tmp_path)
     stats: dict = {}
     _place(runner, _sig(), _verdict(), stats, price=2030.0)
     ticket = next(iter(runner._pending_orders))
-    # Fast-forward: the pending is past its expiry bar, then an H1
-    # close fires the expiry check.
     runner._pending_orders[ticket].expiry_bar = 29
     runner._on_h1_close(
         {"time": pd.Timestamp("2026-10-14 06:00", tz="UTC"),
          "mid": 2030.0, "spread": 30}, stats)
+    assert len(runner._pending_orders) == 1  # no clock expiry
+    # Close through invalidation (1990) on the entry clock:
+    # conviction collapses, pending cancels, journaled.
+    h1 = runner._stack.frames["H1"]
+    h1.iloc[-1, h1.columns.get_loc("close")] = 1980.0
+    runner._last_tick = {"mid": 1980.0, "spread": 30,
+                         "time": pd.Timestamp(
+                             "2026-10-14 07:00",
+                             tz="UTC").to_pydatetime()}
+    state = runner._pending_orders[ticket]
+    state._last_judged_key = None  # new H1 close, new judgment
+    runner._check_pending_score_decay(stats, clock="H1")
     assert runner._pending_orders == {}
-    assert "expired" in _journal(tmp_path)
+    assert "validity" in _journal(tmp_path)
 
 
 def test_pending_cancelled_on_bias_flip(tmp_path):

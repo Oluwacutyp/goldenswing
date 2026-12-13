@@ -568,12 +568,19 @@ def _invalidation_breach(ctx: dict):
             extreme = float(frame["high"][-1])
         if extreme is not None and \
                 (float(inv) - extreme) * d > 0:
+            # Close Rule (owner 2026-10-15): a wick through
+            # invalidation that closes back is a stop-hunt /
+            # sweep reclaim, NOT a breach — only a CLOSE
+            # beyond invalidates.  Graded mild evidence by
+            # depth, never a force kill.
+            depth = (float(inv) - extreme) * d / atr
             return Evidence(
-                "invalidation_breach", -0.85,
-                f"traded through invalidation {float(inv):.2f} "
+                "invalidation_breach",
+                -min(0.35, 0.1 + depth),
+                f"wick through invalidation {float(inv):.2f} "
                 f"(extreme {extreme:.2f}), closed back "
-                f"{float(price):.2f}",
-                force=-2.5)
+                f"{float(price):.2f} — sweep reclaim, "
+                "close rule holds")
         # Intact is neutral, not support: evidence is centered
         # so a quiet context holds conviction at the prior
         # instead of inflating it every bar.
@@ -604,12 +611,16 @@ def _level_integrity(ctx: dict):
     far = bottom if d > 0 else top
     through = (far - float(price)) * d
     if through > 0:
-        val = -min(1.0, 0.4 + through / atr)
+        # Graded by depth: a close a hair beyond the far
+        # edge is weak evidence, not a force kill — force
+        # scales with penetration in ATRs.
+        depth = through / atr
+        val = -min(1.0, 0.1 + depth)
         return Evidence(
             "level_integrity", val,
             f"close {float(price):.2f} through zone far edge "
-            f"{far:.2f} by {through / atr:.2f} ATR",
-            force=-2.0 * min(1.0, through / atr + 0.3))
+            f"{far:.2f} by {depth:.2f} ATR",
+            force=-2.0 * min(1.0, depth))
     inside = bottom <= float(price) <= top
     return Evidence(
         "level_integrity", 0.1 if inside else 0.0,

@@ -86,6 +86,20 @@ def _signal_drive(tmp_path, name):
         m15.iloc[pos, m15.columns.get_loc("low")] = close - 6.0
         m15.iloc[pos, m15.columns.get_loc("close")] = close
     frames["M15"] = m15
+    # Judgment minimum-evidence bar: a take needs >= 2 measured
+    # reads.  The point-3 H1 leg (closes ...4116/4120) reads
+    # displacement "none" under current ATR — one follow-through
+    # read only, abstain.  Strengthen the local H1 leg through
+    # the 4114 entry (closes 4118/4124/4130): displacement +
+    # acceptance + follow-through, a genuine take.
+    h1f = frames["H1"].copy()
+    for i, close in enumerate((4118.0, 4124.0, 4130.0)):
+        pos = len(h1f) - 3 + i
+        h1f.iloc[pos, h1f.columns.get_loc("open")] = close - 4.0
+        h1f.iloc[pos, h1f.columns.get_loc("high")] = close + 1.0
+        h1f.iloc[pos, h1f.columns.get_loc("low")] = close - 5.0
+        h1f.iloc[pos, h1f.columns.get_loc("close")] = close
+    frames["H1"] = h1f
     zone = StructuralZone(
         tf="H4", side="support", level=4110.0, top=4122.0,
         bottom=4098.0, score=85.0, tier="MAJOR", status="active",

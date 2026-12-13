@@ -429,6 +429,13 @@ class LevelsH4SupBuyPlaybook(Playbook):
         risk = trade_touch.risk
         if risk <= 0:
             return None
+        # Geometry floor (fail-closed): invalidation must sit
+        # >= 0.50xATR from entry.  A head a hair below the
+        # level gives risk ~0 and R explodes (-46R on the
+        # real export) — refuse at construction, live and
+        # research paths alike.
+        if touch.atr > 0 and risk < 0.50 * touch.atr:
+            return None
         target = trade_touch.neckline
         target_r = trade_touch.target_r
         if target_r < MIN_TARGET_R:

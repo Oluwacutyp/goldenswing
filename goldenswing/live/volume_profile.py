@@ -65,6 +65,13 @@ def volume_profile(frame: pd.DataFrame | None, *,
                                & (centers <= high[i]))[0]
             if len(touched):
                 bin_vol[touched] += volume[i] / len(touched)
+            else:
+                # Bar narrower than bin spacing (regime jump
+                # in window): volume belongs to nearest bin,
+                # never dropped to "no volume".
+                mid = (low[i] + high[i]) / 2.0
+                bin_vol[int(np.argmin(
+                    np.abs(centers - mid)))] += volume[i]
         total = float(bin_vol.sum())
         if total <= 0:
             return {**empty, "status": "no volume"}

@@ -195,13 +195,22 @@ def test_two_clock_families_thread_formation():
     states = _states(frames)
     for name in ("trend_impulse_pullback", "trend_momentum_acceleration",
                  "auction_value_acceptance", "auction_value_rejection",
-                 "auction_lvn_traversal", "session_asia_sweep"):
+                 "auction_lvn_traversal"):
         r = evaluate_playbook(name, frames, states, AS_OF)
         assert r.status == "evaluated", name
         assert r.setup is not None, name
         assert r.n_candidates >= 1, name
         # Formation is above trigger on the ladder (two clocks).
         assert r.setup.role_map.formation_tf != r.setup.role_map.trigger_tf, name
+    # session_asia_sweep: formation threaded (H1 -> M15 role
+    # map), but the second-close rejection rule + TP1 >= 1R
+    # gate honestly refuse every sweep in this frame
+    # (3 reach entry, all sub-1R to Asia mid) — no_signal,
+    # never blocked/error.  Probe-era 4 predated those gates.
+    r = evaluate_playbook("session_asia_sweep", frames, states, AS_OF)
+    assert r.status == "no_signal", r.status
+    assert r.n_candidates == 0
+    assert r.role_map.formation_tf != r.role_map.trigger_tf
 
 
 def test_qm_d1_evaluates_on_d1_frame():
