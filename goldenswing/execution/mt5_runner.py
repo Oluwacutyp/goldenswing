@@ -11870,12 +11870,33 @@ class MT5Runner:
             # not "roll over" the same day twice if senders
             # appear later.
             return
-        if prev is None or prev == day:
-            return  # first tick, or same day: no rollover
+        if prev == day:
+            return  # same day: no rollover
+        from datetime import timedelta as _td
+        if prev is None:
+            # Cold start (sunopen lane 2026-12-13): the recap
+            # clock is process memory, so a pull + restart
+            # before the Sunday open made the open tick the
+            # FIRST tick and Friday's daily + the week's
+            # weekly recap were silently never sent.  The
+            # previous trading day is owed exactly once: a
+            # persisted marker beside the journal dedupes
+            # restarts, and a first-ever run (no marker, no
+            # journal activity in the owed window) sends
+            # nothing and only establishes the baseline.
+            prev = day - _td(days={0: 3, 5: 1, 6: 2}.get(
+                day.weekday(), 1))
+            marker = self._read_recap_marker()
+            if marker is not None and \
+                    marker.get("last_daily", "") >= prev.isoformat():
+                return  # already sent by an earlier process
+            if marker is None and not self._recap_window_active(
+                    prev, day):
+                self._write_recap_marker(prev, day)
+                return
         try:
             from .reporting import (build_daily_recap,
                                     build_weekly_recap)
-            from datetime import timedelta as _td
             self._send_alert(
                 build_daily_recap(
                     self.journal, prev,
@@ -11889,9 +11910,66 @@ class MT5Runner:
                 # recap the week that just ended.
                 self._send_alert(build_weekly_recap(
                     self.journal, prev_monday))
+            self._write_recap_marker(prev, day)
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: rollover recap failed: {exc}")
+
+    def _recap_marker_path(self):
+        journal_path = getattr(self.journal, "path", None)
+        if journal_path is None:
+            return None
+        from pathlib import Path as _Path
+        return _Path(journal_path).parent / "recap_state.json"
+
+    def _read_recap_marker(self) -> dict | None:
+        path = self._recap_marker_path()
+        if path is None or not path.exists():
+            return None
+        try:
+            import json as _json
+            data = _json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception as exc:  # noqa: BLE001 — corrupt marker is absent,
+            # never a crash and never a guessed "already sent"
+            self._swallow_note(
+                'recap_marker', 'recap marker unreadable', exc)
+            return None
+
+    def _write_recap_marker(self, prev, day) -> None:
+        path = self._recap_marker_path()
+        if path is None:
+            return
+        from datetime import timedelta as _td
+        prev_monday = prev - _td(days=prev.weekday())
+        day_monday = day - _td(days=day.weekday())
+        marker = {"last_daily": prev.isoformat()}
+        if prev_monday < day_monday:
+            marker["last_weekly"] = prev_monday.isoformat()
+        try:
+            from ..state_io import atomic_write_json
+            atomic_write_json(path, marker)
+        except Exception as exc:  # noqa: BLE001 — marker is best-effort
+            self._swallow_note(
+                'recap_marker', 'recap marker write failed', exc)
+
+    def _recap_window_active(self, prev, day) -> bool:
+        """Any closed trade in the owed recap window (the
+        previous trading week when the roll crosses weeks,
+        else the previous trading day)."""
+        from datetime import timedelta as _td
+
+        from ..live.market_hours import trading_day_window, trading_week_window
+        from .reporting import recap_trades
+        prev_monday = prev - _td(days=prev.weekday())
+        day_monday = day - _td(days=day.weekday())
+        if prev_monday < day_monday:
+            start, _end = trading_week_window(prev_monday)
+            _s, end = trading_day_window(prev)
+        else:
+            start, end = trading_day_window(prev)
+        return bool(recap_trades(
+            self.journal, since=start, until=end))
 
     def _daily_recap_png(self, day) -> bytes | None:
         """The bento recap image for the day that just ended
