@@ -2808,6 +2808,11 @@ class MT5Runner:
             self.journal.log_note(
                 "validity: learned weights unreadable "
                 f"({_vw_exc}) — quarantined, research priors stand")
+        self._pending_validity_path = (
+            self.cfg.journal_path.parent
+            / "pending_validity.json")
+        self._pending_validity_saved: dict = {}
+        self._load_pending_validity()
         self._validity_watches: list = []
         # Validity snapshots of filled pendings, by position
         # ticket: the evidence/conviction that kept the setup
@@ -15721,6 +15726,105 @@ class MT5Runner:
             survivors.append(w)
         self._validity_watches = survivors
 
+    def _load_pending_validity(self) -> None:
+        """Persisted per-ticket conviction memory (validity3
+        lane): a restart adopted resting pendings with a fresh
+        0.6 prior, zero touches, no zone — a collapsing setup
+        resurrected believed.  Corrupt file = absent memory,
+        never a crash, never fabricated conviction."""
+        self._pending_validity_saved = {}
+        path = getattr(self, "_pending_validity_path", None)
+        if path is None:
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — absent memory stands
+            return
+        if isinstance(raw, dict):
+            self._pending_validity_saved = {
+                str(k): v for k, v in raw.items()
+                if isinstance(v, dict)}
+
+    def _save_pending_validity(self) -> None:
+        path = getattr(self, "_pending_validity_path", None)
+        if path is None:
+            return
+        try:
+            out = {}
+            for ticket, state in list(
+                    getattr(self, "_pending_orders", {})
+                    .items()):
+                v = getattr(state, "validity", None)
+                if v is None:
+                    continue
+                zone = state.zone if isinstance(
+                    state.zone, dict) else None
+                out[str(ticket)] = {
+                    "prior": v.prior,
+                    "log_odds": v.log_odds,
+                    "bars_judged": v.bars_judged,
+                    "touches": state.touches,
+                    "bars_in_zone": state.bars_in_zone,
+                    "was_in_zone": bool(getattr(
+                        state, "_was_in_zone", False)),
+                    "zone": zone,
+                    "placed_score": state.placed_score,
+                    "last_verdict": state.last_verdict}
+            self._pending_validity_saved = out
+            from ..state_io import atomic_write_json
+            atomic_write_json(path, out)
+        except Exception as exc:  # noqa: BLE001 — memory is best-effort
+            self._swallow_note(
+                'pending_validity_save',
+                'pending conviction memory persist '
+                '(in-memory state stands)', exc)
+
+    def _restore_pending_validity(self, state) -> None:
+        """Restore persisted conviction memory onto an adopted
+        pending.  Every field re-validated; junk = fresh prior."""
+        saved = getattr(
+            self, "_pending_validity_saved", {}).get(
+                str(getattr(state, "ticket", "")))
+        if not isinstance(saved, dict):
+            return
+
+        def _fin(v):
+            return (float(v) if isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v)) else None)
+
+        def _cnt(v):
+            return (v if isinstance(v, int)
+                    and not isinstance(v, bool) and v >= 0
+                    else None)
+
+        prior, lo = _fin(saved.get("prior")), _fin(
+            saved.get("log_odds"))
+        judged = _cnt(saved.get("bars_judged"))
+        if prior is not None and lo is not None \
+                and judged is not None:
+            state.validity = _validity.ValidityState(
+                prior=prior, log_odds=lo, bars_judged=judged)
+        touches, biz = _cnt(saved.get("touches")), _cnt(
+            saved.get("bars_in_zone"))
+        if touches is not None:
+            state.touches = touches
+        if biz is not None:
+            state.bars_in_zone = biz
+        if isinstance(saved.get("was_in_zone"), bool):
+            state._was_in_zone = saved["was_in_zone"]
+        zone = saved.get("zone")
+        if state.zone is None and isinstance(zone, dict):
+            zb, zt = _fin(zone.get("bottom")), _fin(
+                zone.get("top"))
+            if zb is not None and zt is not None and zb < zt:
+                state.zone = {"bottom": zb, "top": zt}
+        score = _fin(saved.get("placed_score"))
+        if score is not None and not state.placed_score:
+            state.placed_score = score
+        if isinstance(saved.get("last_verdict"), dict):
+            state.last_verdict = saved["last_verdict"]
+
     def _rejudge_pending(self, state, *, clock, stats,
                          playbooks=None, states=None,
                          frame=None) -> bool:
@@ -15750,22 +15854,35 @@ class MT5Runner:
         if getattr(state, "_last_judged_key", None) == judged_key \
                 and frame is not None:
             return False
-        state._last_judged_key = judged_key
-        # Zone consumption bookkeeping from the entry frame.
-        price = None
+        # Zone consumption bookkeeping, tentative until the
+        # judgment lands: a crash mid-judgment must neither
+        # stamp the bar judged nor count the touch (validity3
+        # lane — the retry read "already judged" and the bar's
+        # evidence never argued).  A corrupt tick abstains: NaN
+        # read as "left the zone" and fabricated a second
+        # touch on the next in-zone bar.
+        touches = state.touches
+        bars_in_zone = state.bars_in_zone
+        was_in_zone = getattr(state, "_was_in_zone", False)
         tick = getattr(self, "_last_tick", None) or {}
-        price = tick.get("mid")
-        if state.zone and price is not None:
+        price = tick.get("mid") if isinstance(tick, dict) else None
+        if isinstance(state.zone, dict) and isinstance(
+                price, (int, float)) and not isinstance(
+                price, bool) and math.isfinite(float(price)) \
+                and float(price) > 0:
             try:
-                in_zone = float(state.zone["bottom"]) \
-                    <= float(price) <= float(state.zone["top"])
-                if in_zone:
-                    state.bars_in_zone += 1
-                    if not getattr(state, "_was_in_zone", False):
-                        state.touches += 1
-                state._was_in_zone = in_zone
+                zb = float(state.zone["bottom"])
+                zt = float(state.zone["top"])
             except (KeyError, TypeError, ValueError):
-                pass
+                zb = zt = None
+            if zb is not None and math.isfinite(zb) \
+                    and math.isfinite(zt) and zb < zt:
+                in_zone = zb <= float(price) <= zt
+                if in_zone:
+                    bars_in_zone += 1
+                    if not was_in_zone:
+                        touches += 1
+                was_in_zone = in_zone
         # Playbook re-score as ONE evidence input (absorbs the
         # old score-decay counter).  Native routes whose
         # live_signal is touch-only abstain: absence of a
@@ -15803,13 +15920,19 @@ class MT5Runner:
             direction=state.direction, level=state.level,
             invalidation=state.invalidation, zone=state.zone,
             target=state.tp, atr=atr, entry_tf=clock,
-            age_bars=age, touches=state.touches,
-            bars_in_zone=state.bars_in_zone,
+            age_bars=age, touches=touches,
+            bars_in_zone=bars_in_zone,
             current_score=current_score, score_floor=floor,
             kind=state.kind)
         evidence = _validity.gather_evidence(ctx)
         verdict = _validity.rejudge(
             state.validity, evidence, self._weights())
+        # Judgment landed: commit bookkeeping + stamp, so a
+        # cancel-path crash cannot re-argue this bar either.
+        state.touches = touches
+        state.bars_in_zone = bars_in_zone
+        state._was_in_zone = was_in_zone
+        state._last_judged_key = judged_key
         state.last_verdict = {
             "conviction": round(verdict.conviction, 3),
             "alive": verdict.alive,
@@ -15817,6 +15940,7 @@ class MT5Runner:
             "weakest": verdict.weakest(),
             "movers": verdict.movers[:5],
             "age_bars": age}
+        self._save_pending_validity()
         if verdict.alive:
             self.journal.log_note(
                 f"mt5: pending ticket {state.ticket} "
@@ -25997,7 +26121,9 @@ class MT5Runner:
             ladder_lots=list(ladder_lots or []))
         state.validity = _validity.ValidityState.from_score(
             state.placed_score or None)
+        self._restore_pending_validity(state)
         self._pending_orders[state.ticket] = state
+        self._save_pending_validity()
         return state
 
     def _place_ladder_rung(self, state: PendingOrderState,
