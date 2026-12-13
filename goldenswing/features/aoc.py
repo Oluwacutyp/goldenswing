@@ -54,12 +54,12 @@ forward reference.  The truncation test proves it.
 from __future__ import annotations
 
 import math
-from operator import attrgetter
+from operator import attrgetter, itemgetter
 
 from .config import FeatureConfig
 
 _PRICE_OF = attrgetter("price")
-_SCORE_OF = attrgetter("score")
+_SCORE_OF = itemgetter(0)
 from .state import AOCMember, AOCState, AOCZone
 
 #: family -> base weight (see module docstring for the rationale)
@@ -85,6 +85,14 @@ _MAX_SPAN_ATR = 1.0
 _FAMILY_BIT = {name: 1 << i for i, name in enumerate(
     ("daily", "eq", "fib", "fvg", "ob", "pool",
      "sd_zone", "trendline"))}
+_BIT_POOL = _FAMILY_BIT["pool"]
+_BIT_SD = _FAMILY_BIT["sd_zone"]
+_BIT_OB = _FAMILY_BIT["ob"]
+_BIT_FVG = _FAMILY_BIT["fvg"]
+_BIT_TL = _FAMILY_BIT["trendline"]
+_BIT_FIB = _FAMILY_BIT["fib"]
+_BIT_DAILY = _FAMILY_BIT["daily"]
+_BIT_EQ = _FAMILY_BIT["eq"]
 _FAMILY_TUPLES = tuple(
     tuple(name for name, bit in _FAMILY_BIT.items()
           if mask & bit)
@@ -105,7 +113,8 @@ def _recency(age: int, half_life: float) -> float:
 
 
 def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
-                    rec_cache: dict, tpl_caches: dict | None):
+                    rec_cache: dict, tpl_caches: dict | None,
+                    rec_list: list | None = None):
     """Harvest as plain tuples ``(price, seq, weight, recency,
     family, bit)`` (perf5): the compute loop clusters/scores
     ~28 members per bar and only the clusters that pass
@@ -129,11 +138,12 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
     """
     out: list[tuple] = []
     append = out.append
+    seq = 0  # perf7: == len(out) at each append
     hl = cfg.aoc_recency_half_life
     hl_ok = math.isfinite(hl) and hl > 0
     isfinite = math.isfinite
     cache_get = rec_cache.get
-    family_bit = _FAMILY_BIT
+    rec_len = len(rec_list) if rec_list is not None else 0
 
     # Recency inlined at each site (perf5): _rec was 222k calls
     # on the M15 frame.  Identical arithmetic/guards: int
@@ -142,14 +152,16 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
     # age cache makes the pow run once per distinct age.
 
     # liquidity pools (the list holds only pools live at this bar)
-    bit = family_bit["pool"]
+    bit = _BIT_POOL
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
+    tpl_get = tpl.get if tpl is not None else None
     for pools in (s.pools_above, s.pools_below):
         for pool in pools:
             if tpl is not None:
-                tmpl = tpl.get(id(pool), False)
+                oid = id(pool)
+                tmpl = tpl_get(oid, False)
                 if tmpl is False:
                     strength = pool.strength
                     strength = strength if isfinite(strength) else 1
@@ -160,7 +172,7 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                             pool.created_at) if (
                         isfinite(price) and price > 0
                         and isfinite(weight) and weight >= 0) else None
-                    tpl[id(pool)] = tmpl
+                    tpl[oid] = tmpl
             else:
                 strength = pool.strength
                 strength = strength if isfinite(strength) else 1
@@ -173,7 +185,15 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                 continue
             price, weight, created_at = tmpl
             if type(created_at) is int:
-                if not hl_ok:
+                if rec_list is not None:
+                    age = t - created_at
+                    if age < 0:
+                        rec = rec_list[0]
+                    elif age < rec_len:
+                        rec = rec_list[age]
+                    else:
+                        rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                elif not hl_ok:
                     rec = 0.5
                 else:
                     age = max(t - created_at, 0)
@@ -195,16 +215,18 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                     if rec is None:
                         rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
                         rec_cache[age] = rec
-            append((price, len(out), weight, rec, "pool", bit))
+            append((price, seq, weight, rec, "pool", bit)); seq += 1
 
     # supply / demand zones (the full live list, not just the nearest)
-    bit = family_bit["sd_zone"]
+    bit = _BIT_SD
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
+    tpl_get = tpl.get if tpl is not None else None
     for z in fs.zones.active:
         if tpl is not None:
-            tmpl = tpl.get(id(z), False)
+            oid = id(z)
+            tmpl = tpl_get(oid, False)
             if tmpl is False:
                 price = 0.5 * (z.top + z.bottom)
                 tmpl = (float(price),
@@ -212,7 +234,7 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                         else _ZONE_TESTED_W,
                         z.created_at) if (
                     isfinite(price) and price > 0) else None
-                tpl[id(z)] = tmpl
+                tpl[oid] = tmpl
         else:
             price = 0.5 * (z.top + z.bottom)
             tmpl = (float(price),
@@ -224,7 +246,15 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             continue
         price, weight, created_at = tmpl
         if type(created_at) is int:
-            if not hl_ok:
+            if rec_list is not None:
+                age = t - created_at
+                if age < 0:
+                    rec = rec_list[0]
+                elif age < rec_len:
+                    rec = rec_list[age]
+                else:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+            elif not hl_ok:
                 rec = 0.5
             else:
                 age = max(t - created_at, 0)
@@ -246,22 +276,24 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                 if rec is None:
                     rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
                     rec_cache[age] = rec
-        append((price, len(out), weight, rec, "sd_zone", bit))
+        append((price, seq, weight, rec, "sd_zone", bit)); seq += 1
 
     # order blocks and fair value gaps (the lists hold only the
     # structures live at this bar — see the contract in harvest())
-    bit = family_bit["ob"]
+    bit = _BIT_OB
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
+    tpl_get = tpl.get if tpl is not None else None
     for ob in s.active_obs:
         if tpl is not None:
-            tmpl = tpl.get(id(ob), False)
+            oid = id(ob)
+            tmpl = tpl_get(oid, False)
             if tmpl is False:
                 price = 0.5 * (ob.top + ob.bottom)
                 tmpl = (float(price), _OB_W, ob.created_at) if (
                     isfinite(price) and price > 0) else None
-                tpl[id(ob)] = tmpl
+                tpl[oid] = tmpl
         else:
             price = 0.5 * (ob.top + ob.bottom)
             tmpl = (float(price), _OB_W, ob.created_at) if (
@@ -270,7 +302,15 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             continue
         price, weight, created_at = tmpl
         if type(created_at) is int:
-            if not hl_ok:
+            if rec_list is not None:
+                age = t - created_at
+                if age < 0:
+                    rec = rec_list[0]
+                elif age < rec_len:
+                    rec = rec_list[age]
+                else:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+            elif not hl_ok:
                 rec = 0.5
             else:
                 age = max(t - created_at, 0)
@@ -292,20 +332,22 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                 if rec is None:
                     rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
                     rec_cache[age] = rec
-        append((price, len(out), weight, rec, "ob", bit))
+        append((price, seq, weight, rec, "ob", bit)); seq += 1
 
-    bit = family_bit["fvg"]
+    bit = _BIT_FVG
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
+    tpl_get = tpl.get if tpl is not None else None
     for g in s.active_fvgs:
         if tpl is not None:
-            tmpl = tpl.get(id(g), False)
+            oid = id(g)
+            tmpl = tpl_get(oid, False)
             if tmpl is False:
                 price = g.midpoint
                 tmpl = (float(price), _FVG_W, g.created_at) if (
                     isfinite(price) and price > 0) else None
-                tpl[id(g)] = tmpl
+                tpl[oid] = tmpl
         else:
             price = g.midpoint
             tmpl = (float(price), _FVG_W, g.created_at) if (
@@ -314,7 +356,15 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             continue
         price, weight, created_at = tmpl
         if type(created_at) is int:
-            if not hl_ok:
+            if rec_list is not None:
+                age = t - created_at
+                if age < 0:
+                    rec = rec_list[0]
+                elif age < rec_len:
+                    rec = rec_list[age]
+                else:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+            elif not hl_ok:
                 rec = 0.5
             else:
                 age = max(t - created_at, 0)
@@ -336,23 +386,25 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                 if rec is None:
                     rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
                     rec_cache[age] = rec
-        append((price, len(out), weight, rec, "fvg", bit))
+        append((price, seq, weight, rec, "fvg", bit)); seq += 1
 
     # trendlines — the line's value AT this bar, live lines only
-    bit = family_bit["trendline"]
+    bit = _BIT_TL
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
+    tpl_get = tpl.get if tpl is not None else None
     for ln in fs.trendlines.active:
         if tpl is not None:
-            tmpl = tpl.get(id(ln), False)
+            oid = id(ln)
+            tmpl = tpl_get(oid, False)
             if tmpl is False:
                 tmpl = (ln.anchor1_price, ln.slope, ln.anchor1_index,
                         _TL_ACTIVE_W if ln.state == "ACTIVE"
                         else _TL_FORMING_W,
                         ln.created_at) if ln.state in (
                     "FORMING", "ACTIVE") else None
-                tpl[id(ln)] = tmpl
+                tpl[oid] = tmpl
         else:
             tmpl = (ln.anchor1_price, ln.slope, ln.anchor1_index,
                     _TL_ACTIVE_W if ln.state == "ACTIVE"
@@ -367,7 +419,15 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             continue
         price = float(price)
         if type(created_at) is int:
-            if not hl_ok:
+            if rec_list is not None:
+                age = t - created_at
+                if age < 0:
+                    rec = rec_list[0]
+                elif age < rec_len:
+                    rec = rec_list[age]
+                else:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+            elif not hl_ok:
                 rec = 0.5
             else:
                 age = max(t - created_at, 0)
@@ -389,25 +449,43 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                 if rec is None:
                     rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
                     rec_cache[age] = rec
-        append((price, len(out), weight, rec, "trendline", bit))
+        append((price, seq, weight, rec, "trendline", bit)); seq += 1
 
     # Fib levels of the current leg (timeless while the leg is current)
-    bit = family_bit["fib"]
-    for _frac, price in fs.fib.levels:
-        if isfinite(price) and price > 0:
-            append((float(price), len(out), _FIB_W, 1.0, "fib", bit))
+    bit = _BIT_FIB
+    levels = fs.fib.levels
+    fib_prices = None
+    if tpl_caches is not None and type(levels) is tuple:
+        # perf7: fib levels are an immutable tuple per leg;
+        # the filtered price list is identical every bar the
+        # same tuple lives.  Ref held so the id cannot recycle.
+        fib_cache = tpl_caches.get(bit)
+        if fib_cache is None:
+            fib_cache = tpl_caches[bit] = {}
+        hit = fib_cache.get(id(levels))
+        if hit is None:
+            fib_prices = [float(price) for _frac, price in levels
+                          if isfinite(price) and price > 0]
+            fib_cache[id(levels)] = (levels, fib_prices)
+        else:
+            fib_prices = hit[1]
+    if fib_prices is None:
+        fib_prices = [float(price) for _frac, price in levels
+                      if isfinite(price) and price > 0]
+    for price in fib_prices:
+        append((price, seq, _FIB_W, 1.0, "fib", bit)); seq += 1
 
     # daily swings (today's agreed pivots) and the dealing-range EQ
-    bit = family_bit["daily"]
+    bit = _BIT_DAILY
     for price in (s.daily_swing_high, s.daily_swing_low):
         if price is not None and isfinite(price) and price > 0:
-            append((float(price), len(out), _DAILY_W, 1.0,
-                    "daily", bit))
+            append((float(price), seq, _DAILY_W, 1.0,
+                    "daily", bit)); seq += 1
     if isfinite(s.range_high) and isfinite(s.range_low):
         price = 0.5 * (s.range_high + s.range_low)
         if isfinite(price) and price > 0:
-            append((float(price), len(out), _EQ_W, 1.0, "eq",
-                    family_bit["eq"]))
+            append((float(price), seq, _EQ_W, 1.0, "eq",
+                    _BIT_EQ)); seq += 1
 
     return out
 
@@ -528,6 +606,13 @@ def compute(df, states, cfg: FeatureConfig,
     tol_atr = cfg.aoc_tol_atr
     max_zones = cfg.aoc_max_zones
     isfinite = math.isfinite
+    hl = cfg.aoc_recency_half_life
+    # perf7: recency by age as a list (age = t - created_at,
+    # t < n; older-than-frame ages fall back to the formula
+    # in harvest).  Identical arithmetic per age.
+    rec_list = ([0.5 + 0.5 * (2.0 ** (-age / hl))
+                 for age in range(n + 1)]
+                if isfinite(hl) and hl > 0 else None)
     for t in range(n):
         s = states[t]
         atr_t = s.atr
@@ -536,29 +621,55 @@ def compute(df, states, cfg: FeatureConfig,
             continue
         tol = tol_atr * atr_t
         max_span = _MAX_SPAN_ATR * atr_t
-        zones: list[AOCZone] = []
-        for members in _cluster_tuples(
-                _harvest_tuples(s, feature_sets[t], cfg, t,
-                                rec_cache, tpl_caches),
-                tol, max_span):
+        # perf7: cluster-boundary sweep over the sorted
+        # harvest (identical greedy rule to _cluster_tuples)
+        # collecting (score, ...) candidates; AOCZone /
+        # AOCMember mint only for zones surviving the
+        # score sort + max_zones truncation (~27% of mints
+        # on M15 were truncated away).  Sort is stable, so
+        # candidate order == zone order on score ties.
+        cand: list[tuple] = []
+        if isfinite(tol) and tol >= 0 and isfinite(max_span) \
+                and max_span >= 0:
+            levels = sorted(_harvest_tuples(
+                s, feature_sets[t], cfg, t,
+                rec_cache, tpl_caches, rec_list))
+            start = 0
+            first = last = 0.0
             mask = 0
-            for m in members:
-                mask |= m[5]
-            if mask.bit_count() >= min_families:
-                # _zone_of inlined over tuples (perf5); sums
-                # stay sum() over list comps (Neumaier — see
-                # _zone_of), members mint only for kept zones.
-                sw = sum([m[2] * m[3] for m in members])
-                cw = sum([m[2] * m[3] * m[0] for m in members])
+            for i, m in enumerate(levels):
+                price = m[0]
+                if i > start and price - last <= tol \
+                        and price - first <= max_span:
+                    mask |= m[5]
+                    last = price
+                    continue
+                if i > start and mask.bit_count() >= min_families:
+                    members = levels[start:i]
+                    sw = sum([x[2] * x[3] for x in members])
+                    cw = sum([x[2] * x[3] * x[0]
+                              for x in members])
+                    bottom, top = members[0][0], members[-1][0]
+                    cand.append((sw, cw / sw if sw > 0 else bottom,
+                                 top, bottom, mask, members))
+                start = i
+                first = last = price
+                mask = m[5]
+            if levels and mask.bit_count() >= min_families:
+                members = levels[start:]
+                sw = sum([x[2] * x[3] for x in members])
+                cw = sum([x[2] * x[3] * x[0] for x in members])
                 bottom, top = members[0][0], members[-1][0]
-                zones.append(AOCZone(
-                    cw / sw if sw > 0 else bottom,
-                    top, bottom, top - bottom,
-                    family_tuples[mask], sw,
-                    tuple(AOCMember(m[4], m[0], m[2], m[3])
-                          for m in members)))
-        zones.sort(key=_SCORE_OF, reverse=True)
-        zones = zones[:max_zones] if max_zones > 0 else []
+                cand.append((sw, cw / sw if sw > 0 else bottom,
+                             top, bottom, mask, members))
+        cand.sort(key=_SCORE_OF, reverse=True)
+        cand = cand[:max_zones] if max_zones > 0 else []
+        zones = [AOCZone(center, top, bottom, top - bottom,
+                         family_tuples[mask], sw,
+                         tuple(AOCMember(m[4], m[0], m[2], m[3])
+                               for m in members))
+                 for sw, center, top, bottom, mask, members
+                 in cand]
         close = s.close if isfinite(s.close) else float("nan")
         # Nearest above/below in one pass (perf4): strict
         # comparisons keep the first zone on a center tie,
