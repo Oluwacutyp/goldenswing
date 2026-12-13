@@ -34,7 +34,9 @@ class DataHealth:
     d1_stale: bool = False
 
     def __bool__(self) -> bool:
-        return self.healthy
+        # Only a real True is healthy: "false"/1/junk shapes
+        # are truthy and would end a gap on fabricated health.
+        return self.healthy is True
 
 
 def _aware(dt: datetime) -> datetime:
@@ -70,6 +72,38 @@ def _close_or_none(value, now: datetime,
     return ts
 
 
+def _now_or_wall(value) -> datetime:
+    """A reading's ``now``: degenerate (garbage/NaT/numeric/
+    ancient) falls back to the wall clock, never crashes."""
+    if value is not None and not isinstance(value, bool):
+        try:
+            if isinstance(value, str):
+                value = datetime.fromisoformat(
+                    value.replace("Z", "+00:00"))
+            if value == value:  # noqa: PLR0124 — NaT self-inequality
+                ts = _aware(value)
+                if ts.year >= 2000:
+                    return ts
+        except Exception:  # noqa: BLE001,S110 — degenerate = wall
+            pass
+    return datetime.now(timezone.utc)
+
+
+def _stamp_or_none(value) -> datetime | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(
+                value.replace("Z", "+00:00"))
+        if value != value:  # noqa: PLR0124 — NaT self-inequality
+            return None
+        ts = _aware(value)
+    except Exception:  # noqa: BLE001 — degenerate = absent
+        return None
+    return ts if ts.year >= 2000 else None
+
+
 def _floor_4h(ts: datetime) -> datetime:
     epoch = int(ts.timestamp())
     floored = epoch - (epoch % H4_SECONDS)
@@ -84,7 +118,7 @@ def check_data_health(latest_h4_close: datetime | None,
     latest_h4_close: close time of the newest H4 bar we hold (None = none).
     latest_d1_close: close time of the newest D1 bar we hold (None = none).
     """
-    now = _aware(now or datetime.now(timezone.utc))
+    now = _now_or_wall(now)
     latest_h4_close = _close_or_none(
         latest_h4_close, now, timedelta(hours=4))
     latest_d1_close = _close_or_none(
@@ -179,6 +213,8 @@ def _heat_or_holding(value) -> float:
     """Heat at gap start.  Unknown/degenerate heat assumes
     HOLDING (1.0): NaN heat compared False against > 0 and
     silently stretched the escalation threshold 24h -> 48h."""
+    if isinstance(value, bool):
+        return 1.0
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -187,11 +223,14 @@ def _heat_or_holding(value) -> float:
 
 
 def _gap_bars(value) -> int:
+    if isinstance(value, bool):
+        return 0
     try:
-        v = int(value)
+        v = float(value)
     except (TypeError, ValueError):
         return 0
-    return max(0, v)
+    # int(inf) raises OverflowError; NaN/inf bars are absent.
+    return max(0, int(v)) if math.isfinite(v) else 0
 
 
 def _valid_gap_state(raw) -> dict | None:
@@ -215,7 +254,9 @@ def _valid_gap_state(raw) -> dict | None:
         "h4_gap_bars": _gap_bars(gap.get("h4_gap_bars")),
         "heat_at_start_pct": _heat_or_holding(
             gap.get("heat_at_start_pct")),
-        "alerted": bool(gap.get("alerted", False)),
+        # Only a real True already alerted: "false" is
+        # truthy and would silence the escalation forever.
+        "alerted": gap.get("alerted") is True,
     }}
 
 
@@ -283,17 +324,23 @@ class GapTracker:
         If the backdated start already exceeds the threshold, escalation
         fires on the first update, which is the correct fail-safe.
         """
-        now = _aware(now)
+        now = _now_or_wall(now)
         heat = _heat_or_holding(current_heat_pct)
         now_iso = now.isoformat()
         open_gap = self._state["open_gap"]
+        # Degenerate health (None/junk/"false") is unhealthy
+        # unknown, never a fabricated recovery.
+        healthy = getattr(health, "healthy", None) is True
+        reason = str(getattr(health, "reason", "") or
+                     "health unknown")
+        gap_bars = _gap_bars(getattr(health, "h4_gap_bars", 0))
 
-        if health.healthy:
+        if healthy:
             if open_gap is None:
                 return None
             # Gap ended: close it out.
-            started = _aware(datetime.fromisoformat(
-                open_gap["started_at"]))
+            started = min(_aware(datetime.fromisoformat(
+                open_gap["started_at"])), now)
             duration = max(timedelta(0), now - started)
             event = GapEvent(
                 kind="ended", started_at=open_gap["started_at"],
@@ -310,12 +357,12 @@ class GapTracker:
 
         # Unhealthy: open or extend the gap.
         if open_gap is None:
-            start = (_aware(started_at) if started_at else now)
+            start = _stamp_or_none(started_at) or now
             start = min(start, now)  # future start = corrupt
             start_iso = start.isoformat()
             open_gap = {
                 "started_at": start_iso,
-                "h4_gap_bars": _gap_bars(health.h4_gap_bars),
+                "h4_gap_bars": gap_bars,
                 "heat_at_start_pct": heat,
                 "alerted": False,
             }
@@ -324,8 +371,8 @@ class GapTracker:
             event = GapEvent(
                 kind="started", started_at=start_iso, ended_at=None,
                 duration=now - start,
-                h4_gap_bars=_gap_bars(health.h4_gap_bars),
-                heat_at_start_pct=heat, reason=health.reason,
+                h4_gap_bars=gap_bars,
+                heat_at_start_pct=heat, reason=reason,
             )
             self._log(event)
             return event
@@ -333,6 +380,12 @@ class GapTracker:
         # Gap ongoing: check escalation (once per gap).
         started = _aware(datetime.fromisoformat(
             open_gap["started_at"]))
+        if started > now:
+            # Persisted future start (corrupt sidecar/clock
+            # jump): clamp + persist, else duration reads 0
+            # and escalation never fires.
+            started = now
+            open_gap["started_at"] = now_iso
         duration = max(timedelta(0), now - started)
         holding = open_gap["heat_at_start_pct"] > 0
         threshold = MAX_STALE_WITH_POSITIONS if holding else MAX_STALE_FLAT
@@ -345,7 +398,7 @@ class GapTracker:
             event = GapEvent(
                 kind="escalated", started_at=open_gap["started_at"],
                 ended_at=None, duration=duration,
-                h4_gap_bars=health.h4_gap_bars,
+                h4_gap_bars=gap_bars,
                 heat_at_start_pct=open_gap["heat_at_start_pct"],
                 reason=f"OPERATOR ALERT — {why}; "
                        f"do not auto-flatten (no prices = no trading)",
@@ -355,8 +408,7 @@ class GapTracker:
 
         # Update the running gap bar count (informational).
         open_gap["h4_gap_bars"] = max(
-            _gap_bars(open_gap["h4_gap_bars"]),
-            _gap_bars(health.h4_gap_bars))
+            _gap_bars(open_gap["h4_gap_bars"]), gap_bars)
         self._save()
         return None
 

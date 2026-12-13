@@ -70,6 +70,8 @@ def _threshold(value, default: float) -> float:
     threshold compares False against every sample — the breach
     goes silent forever (fail-open); inf never breaches; a typo
     must not crash startup.  Degenerate -> the default."""
+    if isinstance(value, bool):
+        return float(default)
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -80,6 +82,29 @@ def _threshold(value, default: float) -> float:
 def _aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(
         tzinfo=timezone.utc)
+
+
+def _parse_stamp(value) -> datetime | None:
+    """datetime / Timestamp / ISO string -> aware UTC, else None.
+    Bool/numeric/garbage/NaT/ancient stamps are absent, never
+    epoch-guessed (numeric 0 parses as 1970 in pandas)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        ts = pd.Timestamp(value)
+        if pd.isna(ts):
+            return None
+        parsed = _aware(ts.to_pydatetime())
+    except Exception:  # noqa: BLE001 — degenerate stamp = absent
+        return None
+    return parsed if parsed.year >= 2000 else None
+
+
+def _now_or_wall(value) -> datetime:
+    """A reading's ``now``: degenerate (garbage/NaT/numeric)
+    falls back to the wall clock — health describe/state on
+    the /status path must never crash on a junk clock."""
+    return _parse_stamp(value) or datetime.now(timezone.utc)
 
 
 class HealthMonitor:
@@ -94,6 +119,11 @@ class HealthMonitor:
         self.slippage_warn_atr = _threshold(
             slippage_warn_atr, DEFAULT_SLIPPAGE_WARN_ATR)
         self._last_tick: datetime | None = None
+        # Latest future-stamped arrival (clock poison).  Kept
+        # apart from _last_tick so it can neither read live
+        # nor lock real ticks out via the regression guard;
+        # cleared by the next accepted sane tick.
+        self._future_tick: datetime | None = None
         # Broker market state as last reported by the runner:
         # True = open, False = KNOWN closed, None = unknown.
         self._market_open: bool | None = None
@@ -106,27 +136,27 @@ class HealthMonitor:
     def note_tick(self, tick_time) -> None:
         """Record a tick arrival.  Accepts datetime / Timestamp / ISO
         string (the pump's tick['time'] is a datetime)."""
-        try:
-            ts = pd.Timestamp(tick_time)
-            if pd.isna(ts):
-                return
-            parsed = _aware(ts.to_pydatetime())
-        except Exception:
+        parsed = _parse_stamp(tick_time)
+        if parsed is None:
             return
         # Degenerate stamps never overwrite a good tick:
-        # epoch/ancient (numeric 0 parses as 1970), far-future
-        # (clock poison — age would clamp live, then the
-        # regression guard below would lock real ticks out),
+        # far-future (clock poison — age would clamp live, then
+        # the regression guard below would lock real ticks out)
         # and out-of-order arrivals (freshness never regresses).
-        if parsed.year < 2000:
-            return
+        # A future arrival is still EVIDENCE: it is recorded as
+        # poison so the state reads stale, not no_ticks/live —
+        # silently dropping it hid the clock failure.
         if (parsed - datetime.now(timezone.utc)).total_seconds() \
                 > self.tick_stale_sec:
+            if self._future_tick is None \
+                    or parsed > self._future_tick:
+                self._future_tick = parsed
             return
         if self._last_tick is not None \
                 and parsed <= _aware(self._last_tick):
             return
         self._last_tick = parsed
+        self._future_tick = None
 
     def note_market_open(self, is_open) -> None:
         """Record the broker's market state (True = open, False =
@@ -159,6 +189,8 @@ class HealthMonitor:
         # A NaN/inf sample poisons mean/max forever and the
         # breach comparison reads False — silence, not health.
         # Negative latency is a clock artifact, not a sample.
+        if isinstance(latency_sec, bool):
+            return
         try:
             v = float(latency_sec)
         except (TypeError, ValueError):
@@ -169,6 +201,8 @@ class HealthMonitor:
     def note_fill(self, adverse_slip: float, atr: float) -> None:
         """Adverse slippage in price units + the ATR it is measured
         against.  ATR <= 0 -> the sample is dropped (no ratio)."""
+        if isinstance(adverse_slip, bool) or isinstance(atr, bool):
+            return
         try:
             slip, a = float(adverse_slip), float(atr)
         except (TypeError, ValueError):
@@ -186,7 +220,7 @@ class HealthMonitor:
     def tick_age_sec(self, now: datetime | None = None) -> float | None:
         if self._last_tick is None:
             return None
-        now = _aware(now or datetime.now(timezone.utc))
+        now = _now_or_wall(now)
         return max(0.0, (now - _aware(self._last_tick))
                    .total_seconds())
 
@@ -200,6 +234,7 @@ class HealthMonitor:
         know. Neither changes the state class — both are surfaced
         in :meth:`describe` so the difference is visible, not silent.
         """
+        now = _now_or_wall(now)
         if self._market_open is None:
             return None
         if self._market_open and not xauusd_market_open(now):
@@ -224,13 +259,14 @@ class HealthMonitor:
         - ``no_ticks``: nothing has ever arrived and the market
           is not known closed.
         """
+        now = _now_or_wall(now)
         age = self.tick_age_sec(now)
-        if self._last_tick is not None:
-            now_dt = _aware(now or datetime.now(timezone.utc))
-            last = _aware(self._last_tick)
-            if (last - now_dt).total_seconds() > self.tick_stale_sec:
-                # Future-stamped tick: age clamps to 0 and reads
-                # live forever.  Clock skew is a feed failure.
+        # Future-stamped tick (accepted within skew at arrival,
+        # or poison recorded apart): age clamps to 0 and would
+        # read live forever.  Clock skew is a feed failure.
+        for stamp in (self._last_tick, self._future_tick):
+            if stamp is not None and (_aware(stamp) - now) \
+                    .total_seconds() > self.tick_stale_sec:
                 return "stale"
         known_closed = (self._market_open is False
                         or not xauusd_market_open(now))
@@ -278,13 +314,22 @@ class HealthMonitor:
 
     def describe(self, now: datetime | None = None) -> str:
         """One line for /status."""
+        now = _now_or_wall(now)
         age = self.tick_age_sec(now)
         state = self.tick_state(now)
+        poisoned = self._future_tick is not None and (
+            self._future_tick - now).total_seconds() \
+            > self.tick_stale_sec
         if state == "closed_expected":
             tick = (f"tick {age:.0f}s ago — market closed, quote "
                     f"pause expected (not a feed failure)"
                     if age is not None else
                     "no ticks yet — market closed (expected)")
+        elif poisoned:
+            tick = ("future-stamped tick rejected (clock poison)"
+                    if age is None else
+                    f"tick {age:.0f}s ago, latest arrival "
+                    f"future-stamped (clock poison)")
         elif age is None:
             tick = "no ticks yet"
         else:
