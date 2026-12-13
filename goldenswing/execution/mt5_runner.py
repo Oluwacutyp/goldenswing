@@ -195,46 +195,21 @@ from ..live.regime import classify_regime
 from ..live.volume import volume_features
 from ..reader.session_timeframes import (
     compose as _compose_session, session_of)
-from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
-                         BumpRunDnM15Playbook, BumpRunDnM5Playbook,
-                         DiamondDnM15Playbook, DoubleTopM15Playbook,
-                         PennantM5Playbook, RectangleDnH4Playbook,
-                         TriangleBreakDnH1Playbook,
-                         TriangleBreakDnM15Playbook,
-                         TriangleBreakDnM5Playbook, TripleTopM5Playbook,
-                         BreakerMidpointH1Playbook,
-                         BreakerMidpointM15Playbook,
-                         BreakerSeqPlaybook, DiamondDnPlaybook,
-                         DoubleTopPlaybook,
-                         CisdHaHierPlaybook, CloudHaHierPlaybook,
-                         CloudHierM1Playbook, FibHierM1Playbook,
-                         InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, SweepReversalHaHierPlaybook, IfvgHierM1Playbook, BprHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook, RsiCrossHierM1Playbook, Rsi50HierM1Playbook, StochHierM1Playbook, CciHierM1Playbook, VwapHierM1Playbook, PocHierM1Playbook, KeltnerHierM1Playbook, BbSqueezeHierM1Playbook, DonchianHierM1Playbook, AdxHaHierPlaybook, BearishEngulfingH1HierM1Playbook, TweezerTopH1HierPlaybook, BearishEngulfingM15HierM1Playbook, BearishHaramiM15HierM1Playbook, BullishEngulfingM15HaHierPlaybook, DarkCloudM15HierM1Playbook, HangingManM15HierM1Playbook, MarubozuBearishM15HierM1Playbook, ShootingStarM15HierM1Playbook, TweezerTopM15HierM1Playbook, HaThreeBlackCrowsH1HaHierPlaybook, HaBearishHaramiM15HierM1Playbook, HaHangingManM15HierM1Playbook, HaInvertedHammerM15HaHierPlaybook, HaThreeBlackCrowsM15HierM1Playbook, HaThreeWhiteSoldiersM15HaHierPlaybook, HaTweezerTopM15HierM1Playbook,
-                         FVGEdgeM15Playbook, FVGLimitH4Playbook,
-                         FVGLimitPlaybook,
+from ..playbooks import (FVGEdgeM15Playbook, FVGLimitPlaybook,
                          FVGMidlinePlaybook,
                          InversionPlaybook, JudasSwingPlaybook,
-                         KillzoneOpenPlaybook, KijunBouncePlaybook,
-                         LevelsH4SupBuyPlaybook, LevelsQMPlaybook,
-                         MMDisplacementPlaybook, NarrativePlaybook,
-                         ObMidpointH1Playbook,
-                         ObMidpointM15Playbook,
-                         OrderBlockPlaybook, OwnerShapePlaybook,
-                         RectangleDnBiasPlaybook,
-                         QMD1Playbook,
+                         KillzoneOpenPlaybook, LevelsH4SupBuyPlaybook, LevelsQMPlaybook,
+                         NarrativePlaybook,
+                         OrderBlockPlaybook, QMD1Playbook,
                          QMM15DailyPlaybook, QMM15Playbook,
                          QMM5Playbook,
                          RangeCompressionBreakoutPlaybook,
                          RangeMeanReversionPlaybook, RangeQMPlaybook,
                          RangeSweepReclaimPlaybook,
                          RetracementTrapPlaybook,
-                         SweepReclaimAPlaybook,
                          SweepReversalPlaybook,
-                         TrendBreakoutHoldPlaybook,
-                         TrendCombinedChochPlaybook,
-                         TrendEmaBounceTrailPlaybook,
                          TrendlineRetestPlaybook,
-                         TurtleSoupPlaybook, TwoTouchSeqPlaybook,
-                         VReversalPlaybook)
+                         TurtleSoupPlaybook, VReversalPlaybook)
 from ..playbooks.base import EngineContext
 from .entry_gates import (
     DEFAULT_SESSION_MULTIPLIERS, EntryGate, EntryGateConfig,
@@ -289,6 +264,7 @@ from .playbook_registry import (FLOOR_AUTHORITY as _FLOOR_AUTHORITY,
                                 AUCTION_SPECS,
                                 CONNECTED_ORDER_ROUTES as
                                 _CONNECTED_ORDER_ROUTES,
+                                NATIVE_SPECS,
                                 PLAYBOOK_REGISTRY, RANGE_SPECS,
                                 REVERSION_SPECS,
                                 ROSTER_SPECS, ROSTER_SPECS_H1,
@@ -401,6 +377,45 @@ LIVE_ORDER_ROUTES: frozenset = frozenset(
     _order_route_for(spec.name) or spec.name
     for spec in PLAYBOOK_REGISTRY) | frozenset(
     _CONNECTED_ORDER_ROUTES.values())
+
+
+#: Native-route playbooks with bespoke runner wrappers (their own
+#: frame threading / bias reads) instead of the generic earner
+#: route.  This is the ONLY hand-maintained native list: every
+#: other native spec IS an earner, derived below — registering a
+#: native playbook wires it live by construction.  A hardcoded
+#: earner table left 56 of 69 earners dead live (2026-12-12
+#: battery: missing cursor attrs, journal note only).
+BESPOKE_NATIVE_NAMES: frozenset = frozenset({
+    "qm_m5", "qm_d1", "qm_m15", "qm_m15_daily",
+    "levels_h4_sup_buy", "fvg_edge_m15", "levels_qm"})
+
+#: Registered earners: name -> (class, clock), DERIVED from the
+#: registry's native specs minus the bespoke wrappers.  Class and
+#: clock come from the spec — never a second hand-copied table.
+EARNER_ROUTES: dict = {
+    spec.name: (spec.playbook_class, spec.native_tf)
+    for spec in NATIVE_SPECS
+    if spec.name not in BESPOKE_NATIVE_NAMES}
+
+#: Clocks the bar-close dispatch must fire earners on — derived,
+#: so an earner registered on a new clock is dispatched by
+#: construction (the dispatch checks membership, not a list).
+EARNER_CLOCKS: frozenset = frozenset(
+    clock for _cls, clock in EARNER_ROUTES.values())
+
+#: Desk-native bespoke wrappers and their state-attr stems
+#: (cursor ``_<stem>_last_logged`` + latch
+#: ``_<stem>_disabled_noted``).  levels_h4_sup_buy's stem predates
+#: its registry name; the rest match.  __init__ creates the attrs
+#: from this map — no hand-listed attr lines to forget.
+DESK_NATIVE_STEMS: dict = {
+    "qm_m15": "qm_m15",
+    "qm_m15_daily": "qm_m15_daily",
+    "levels_h4_sup_buy": "levels_h4",
+    "fvg_edge_m15": "fvg_edge_m15",
+    "levels_qm": "levels_qm",
+}
 
 
 #: The range playbooks whose scheduled scans journal
@@ -2427,16 +2442,13 @@ class MT5Runner:
         # Consolidated desk (owner order 2026-12-11): the
         # reference bot's M15 strategies — dedupe cursors +
         # kill-switch latches, same shape as qm_m5's.
-        self._qm_m15_last_logged: int = -1
-        self._qm_m15_daily_last_logged: int = -1
-        self._levels_h4_last_logged: int = -1
-        self._fvg_edge_m15_last_logged: int = -1
-        self._levels_qm_last_logged: int = -1
-        self._qm_m15_disabled_noted: bool = False
-        self._qm_m15_daily_disabled_noted: bool = False
-        self._levels_h4_disabled_noted: bool = False
-        self._fvg_edge_m15_disabled_noted: bool = False
-        self._levels_qm_disabled_noted: bool = False
+        # Desk-native bespoke wrappers: cursor + kill-switch latch
+        # per wrapper, created from DESK_NATIVE_STEMS — a wrapper
+        # added there gets its state by construction (hand-listed
+        # attr lines are how earners died live, 2026-12-12).
+        for _stem in DESK_NATIVE_STEMS.values():
+            setattr(self, f"_{_stem}_last_logged", -1)
+            setattr(self, f"_{_stem}_disabled_noted", False)
         # Registered earners (owner order 2026-12-12): measured
         # composition shapes live on desk-native routes.
         # Every registered earner, from the registry itself — a
@@ -11874,7 +11886,6 @@ class MT5Runner:
                 # scanner is gone.
                 self._run_qm_m5(self._stack.frames.get("M5"),
                                 stats)
-                self._run_earners("M5", stats)
             if tf == "D1":
                 self._run_qm_d1(
                     self._stack.frames.get("D1"), stats)
@@ -11895,12 +11906,14 @@ class MT5Runner:
                 self._run_levels_qm(
                     self._stack.frames.get("M15"),
                     self._stack.frames.get("H4"), stats)
-                self._run_earners("M15", stats)
             if tf == "H1":
                 h1_accepted += accepted
-                self._run_earners("H1", stats)
-            if tf == "H4":
-                self._run_earners("H4", stats)
+            if tf in EARNER_CLOCKS:
+                # Registered earners on this clock — membership in
+                # the derived clock set, never a hand-listed clock
+                # (an earner on an unlisted clock would be dead
+                # live with no error anywhere).
+                self._run_earners(tf, stats)
         # Phase 2b — the derived owned frames (audit P4): H2 from
         # the freshly closed H1 bars, M3 from the freshly closed
         # M1 bars.  Same refresh, same as_of: a lower close
@@ -28600,7 +28613,7 @@ class MT5Runner:
         """
         stats = stats if stats is not None else {}
         if name in (self.cfg.disabled_playbooks or ()):
-            if not getattr(self, disabled_attr):
+            if not getattr(self, disabled_attr, False):
                 setattr(self, disabled_attr, True)
                 self._emit_eval(
                     playbook=name,
@@ -28861,86 +28874,10 @@ class MT5Runner:
 
     #: Registered earners: name -> (class, clock).  Owner order
     #: 2026-12-12 — measured composition shapes, live desk-native.
-    _EARNERS: ClassVar[dict] = {
-        "owner_shape": (OwnerShapePlaybook, "M15"),
-        "breaker_seq": (BreakerSeqPlaybook, "M15"),
-        "two_touch_seq": (TwoTouchSeqPlaybook, "M15"),
-        "mm_displacement": (MMDisplacementPlaybook, "M15"),
-        "kijun_bounce": (KijunBouncePlaybook, "M15"),
-        "double_top": (DoubleTopPlaybook, "H1"),
-        "sweep_reclaim_a": (SweepReclaimAPlaybook, "M15"),
-        "rectangle_dn_bias": (RectangleDnBiasPlaybook, "H1"),
-        "diamond_dn": (DiamondDnPlaybook, "H1"),
-        "abcd_loose_bias": (AbcdLooseBiasPlaybook, "H1"),
-        # Multi-TF pattern earners (patterns-mtf lane): pattern
-        # x TF shapes on their own clocks, bias one TF up.
-        "pennant_m5": (PennantM5Playbook, "M5"),
-        "triple_top_m5": (TripleTopM5Playbook, "M5"),
-        "bump_run_dn_m5": (BumpRunDnM5Playbook, "M5"),
-        "triangle_break_dn_m5": (TriangleBreakDnM5Playbook, "M5"),
-        "double_top_m15": (DoubleTopM15Playbook, "M15"),
-        "abcd_strict_m15": (AbcdStrictM15Playbook, "M15"),
-        "triangle_break_dn_m15": (TriangleBreakDnM15Playbook,
-                                  "M15"),
-        "bump_run_dn_m15": (BumpRunDnM15Playbook, "M15"),
-        "diamond_dn_m15": (DiamondDnM15Playbook, "M15"),
-        "triangle_break_dn_h1": (TriangleBreakDnH1Playbook, "H1"),
-        "rectangle_dn_h4": (RectangleDnH4Playbook, "H4"),
-        "trend_breakout_hold": (TrendBreakoutHoldPlaybook, "H1"),
-        "trend_combined_choch": (TrendCombinedChochPlaybook,
-                                 "M15"),
-        "trend_ema_bounce_trail": (TrendEmaBounceTrailPlaybook,
-                                   "M5"),
-        "ob_midpoint_m15": (ObMidpointM15Playbook, "M15"),
-        "ob_midpoint_h1": (ObMidpointH1Playbook, "H1"),
-        "breaker_midpoint_m15": (BreakerMidpointM15Playbook,
-                                 "M15"),
-        "breaker_midpoint_h1": (BreakerMidpointH1Playbook, "H1"),
-        "fvg_limit_h4": (FVGLimitH4Playbook, "H4"),
-        # Hierarchy earners (hierarchy lane): HTF bias -> setup
-        # -> LTF trigger sequence, M5 clock.
-        "macd_hier_m1": (MacdHierM1Playbook, "M5"),
-        "cisd_ha_hier": (CisdHaHierPlaybook, "M5"),
-        "cloud_hier_m1": (CloudHierM1Playbook, "M5"),
-        "cloud_ha_hier": (CloudHaHierPlaybook, "M5"),
-        "fib_hier_m1": (FibHierM1Playbook, "M5"),
-        "sweep_reversal_ha_hier": (SweepReversalHaHierPlaybook,
-                                   "M5"),
-        "inversion_hier_m1": (InversionHierM1Playbook, "M5"),
-        "qm_m5_hier_m1": (QmM5HierM1Playbook, "M5"),
-        "owner_shape_ha_hier": (OwnerShapeHaHierPlaybook, "M5"),
-        "ifvg_hier_m1": (IfvgHierM1Playbook, "M5"),
-        "bpr_hier_m1": (BprHierM1Playbook, "M5"),
-        "rsi_div_counter_m1": (RsiDivCounterM1Playbook, "M5"),
-        "stochrsi_hier_m1": (StochrsiHierM1Playbook, "M5"),
-        "rsi_cross_hier_m1": (RsiCrossHierM1Playbook, "M5"),
-        "rsi_50_hier_m1": (Rsi50HierM1Playbook, "M5"),
-        "stoch_hier_m1": (StochHierM1Playbook, "M5"),
-        "cci_hier_m1": (CciHierM1Playbook, "M5"),
-        "vwap_hier_m1": (VwapHierM1Playbook, "M5"),
-        "poc_hier_m1": (PocHierM1Playbook, "M5"),
-        "keltner_hier_m1": (KeltnerHierM1Playbook, "M5"),
-        "bb_squeeze_hier_m1": (BbSqueezeHierM1Playbook, "M5"),
-        "donchian_hier_m1": (DonchianHierM1Playbook, "M5"),
-        "adx_ha_hier": (AdxHaHierPlaybook, "M5"),
-        "bearish_engulfing_h1_hier_m1": (BearishEngulfingH1HierM1Playbook, "M5"),
-        "tweezer_top_h1_hier": (TweezerTopH1HierPlaybook, "M5"),
-        "bearish_engulfing_m15_hier_m1": (BearishEngulfingM15HierM1Playbook, "M5"),
-        "bearish_harami_m15_hier_m1": (BearishHaramiM15HierM1Playbook, "M5"),
-        "bullish_engulfing_m15_ha_hier": (BullishEngulfingM15HaHierPlaybook, "M5"),
-        "dark_cloud_m15_hier_m1": (DarkCloudM15HierM1Playbook, "M5"),
-        "hanging_man_m15_hier_m1": (HangingManM15HierM1Playbook, "M5"),
-        "marubozu_bearish_m15_hier_m1": (MarubozuBearishM15HierM1Playbook, "M5"),
-        "shooting_star_m15_hier_m1": (ShootingStarM15HierM1Playbook, "M5"),
-        "tweezer_top_m15_hier_m1": (TweezerTopM15HierM1Playbook, "M5"),
-        "ha_three_black_crows_h1_ha_hier": (HaThreeBlackCrowsH1HaHierPlaybook, "M5"),
-        "ha_bearish_harami_m15_hier_m1": (HaBearishHaramiM15HierM1Playbook, "M5"),
-        "ha_hanging_man_m15_hier_m1": (HaHangingManM15HierM1Playbook, "M5"),
-        "ha_inverted_hammer_m15_ha_hier": (HaInvertedHammerM15HaHierPlaybook, "M5"),
-        "ha_three_black_crows_m15_hier_m1": (HaThreeBlackCrowsM15HierM1Playbook, "M5"),
-        "ha_three_white_soldiers_m15_ha_hier": (HaThreeWhiteSoldiersM15HaHierPlaybook, "M5"),
-        "ha_tweezer_top_m15_hier_m1": (HaTweezerTopM15HierM1Playbook, "M5"),
-    }
+    #: DERIVED from the registry (EARNER_ROUTES above): a native
+    #: spec that is not a bespoke wrapper is an earner by
+    #: construction — registration cannot leave it dead live.
+    _EARNERS: ClassVar[dict] = EARNER_ROUTES
 
     def _run_earner(self, name, stats: dict | None = None, *,
                     source: str = _lifecycle.SOURCE_LIVE_CLOSE
