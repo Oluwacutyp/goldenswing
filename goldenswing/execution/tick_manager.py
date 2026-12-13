@@ -50,6 +50,7 @@ Design (two-phase, execution-safe):
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -744,7 +745,26 @@ class TickManager:
         breakeven + trailing + stop — but NO partial (there is no
         target book to bank against).  Its live SL is taken as both
         invalidation and stop0 (buffer 0).
+
+        Degenerate broker rows never become tracked geometry
+        (resume lane): non-finite / non-positive volume or entry
+        raises ValueError for the caller to journal and skip; a
+        non-finite or zero SL is no stop at all (None), never a
+        risk denominator.  An SL beyond entry is a profit-locked
+        trailed stop — legitimate, kept.
         """
+        if direction not in (1, -1) \
+                or not math.isfinite(float(volume)) \
+                or float(volume) <= 0 \
+                or not math.isfinite(float(entry_price)) \
+                or float(entry_price) <= 0:
+            raise ValueError(
+                f"degenerate adopted position ticket {ticket}: "
+                f"direction={direction} volume={volume} "
+                f"entry={entry_price}")
+        if sl is not None and (not math.isfinite(float(sl))
+                               or float(sl) <= 0):
+            sl = None
         pos = TrackedPosition(
             ticket=ticket, symbol=symbol, direction=direction,
             volume=volume, orig_volume=volume, entry_price=entry_price,

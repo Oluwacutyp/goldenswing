@@ -433,16 +433,20 @@ class MT5Feed:
         df = self._to_utc_index(df)
         df = df[["open", "high", "low", "close", "volume",
                    "real_volume", "spread"]]
-        # Data-quality floor: duplicate opens keep the LAST print
-        # (terminal re-send), non-finite / inverted (high<low)
-        # bars never enter a frame — one NaN close poisons ATR,
-        # zones and every downstream read silently.
+        return self._clean_bars(df)
+
+    @staticmethod
+    def _clean_bars(df: pd.DataFrame) -> pd.DataFrame:
+        """Data-quality floor shared by live fetches AND the
+        warmup cache: duplicate opens keep the LAST print
+        (terminal re-send); finite, positive, geometrically
+        possible bars only — inf high / negative prices / close
+        outside [low, high] are corrupt prints, not bars (feed
+        lane 2026-12-12; resume lane: the cache path bypassed
+        this floor and served corrupt bars as warmup truth)."""
+        df = df.sort_index()
         df = df[~df.index.duplicated(keep="last")]
         ohlc = df[["open", "high", "low", "close"]]
-        # Finite, positive, and geometrically possible: inf high /
-        # negative prices / close outside [low, high] are corrupt
-        # prints, not bars (feed lane 2026-12-12 — notna alone let
-        # inf and negatives into ATR and zones).
         ok = ohlc.notna().all(axis=1) \
             & (ohlc.abs() != float("inf")).all(axis=1) \
             & (ohlc > 0).all(axis=1) \
@@ -619,8 +623,13 @@ class MT5Feed:
 
     def _load_warmup_cache(self, tf: str):
         """Cached warmup frame for ``tf``, or None when there is no
-        usable cache (missing, corrupt, or the config it was saved
-        under — symbol / warm_bars count — has changed)."""
+        usable cache.  Validity is proven, never assumed (resume
+        lane): config identity (symbol / tf / warm_bars / server),
+        the csv+sidecar pair describing the SAME frame (rows +
+        last_bar — a crash between the two replaces tears the
+        pair), required OHLC columns, the live-fetch bar floor,
+        and a last bar that is not in the future.  Anything else
+        is a full fetch."""
         import json
 
         csv_path, sidecar = self._warmup_cache_paths(tf)
@@ -633,12 +642,47 @@ class MT5Feed:
                     or meta.get("tf") != tf \
                     or meta.get("warm_bars") != self.cfg.warm_bars.get(tf, 2000):
                 return None
+            # Provenance: bars from another broker/server are a
+            # different price history under the same symbol name.
+            # A configured server with no recorded provenance is
+            # unknown provenance — refuse once, re-save proven.
+            if self.cfg.server and meta.get("server") != self.cfg.server:
+                return None
             df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
             if len(df) == 0:
                 return None
+            if not {"open", "high", "low", "close"} <= set(df.columns):
+                return None
+            for col in ("volume", "real_volume", "spread"):
+                if col not in df.columns:
+                    df[col] = 0
+            df = df[["open", "high", "low", "close", "volume",
+                     "real_volume", "spread"]]
+            for col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
             df.index = pd.DatetimeIndex(df.index, tz="UTC")
-            df = df.sort_index()
-            df = df[~df.index.duplicated(keep="last")]
+            if df.index.hasnans:
+                return None
+            # Torn pair: the sidecar must describe THIS csv
+            # (raw row count before cleaning shrinks it).
+            if meta.get("rows") is not None \
+                    and int(meta["rows"]) != len(df):
+                return None
+            df = self._clean_bars(df)
+            if len(df) == 0:
+                return None
+            last_meta = meta.get("last_bar")
+            if last_meta:
+                last_ts = pd.Timestamp(last_meta)
+                if last_ts.tzinfo is None:
+                    last_ts = last_ts.tz_localize("UTC")
+                if last_ts != df.index[-1]:
+                    return None
+            # A last bar from the future is another clock's frame
+            # (server-offset shift / wrong broker), never warmup.
+            tol = timedelta(minutes=float(TF_MINUTES.get(tf, 60.0)))
+            if df.index[-1] > datetime.now(timezone.utc) + tol:
+                return None
             return df
         except Exception:  # noqa: BLE001 - a bad cache is a full fetch
             return None
@@ -655,16 +699,26 @@ class MT5Feed:
             return
         try:
             os.makedirs(os.path.dirname(csv_path), exist_ok=True)
-            tmp_csv = csv_path + ".tmp"
+            # Unique tmp names: two writers (restart overlap) must
+            # never interleave into one tmp file; fsync before the
+            # replace so a crash cannot leave a torn csv under a
+            # fresh sidecar (the pair check then refuses it).
+            tmp_csv = f"{csv_path}.{os.getpid()}.tmp"
             frame.to_csv(tmp_csv)
+            with open(tmp_csv, "r+b") as f:
+                os.fsync(f.fileno())
             os.replace(tmp_csv, csv_path)
             meta = {"symbol": self.cfg.symbol, "tf": tf,
                     "warm_bars": self.cfg.warm_bars.get(tf, 2000),
+                    "server": self.cfg.server,
+                    "rows": len(frame),
                     "last_bar": str(frame.index[-1]),
                     "saved_at": datetime.now(timezone.utc).isoformat()}
-            tmp_json = sidecar + ".tmp"
+            tmp_json = f"{sidecar}.{os.getpid()}.tmp"
             with open(tmp_json, "w", encoding="utf-8") as f:
                 json.dump(meta, f)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_json, sidecar)
         except Exception:  # noqa: BLE001 - cache is best-effort
             _log.debug("warmup cache save failed for %s", tf,
@@ -692,6 +746,21 @@ class MT5Feed:
                     merged = merged.sort_index()
                     merged = merged[~merged.index.duplicated(keep="last")]
                 else:
+                    # Empty delta over a window that INCLUDES the
+                    # cached last bar: fresh cache = weekend/closed
+                    # market, serve it.  Stale cache = the broker
+                    # no longer has that history (other server /
+                    # retention) — serving it silently warms the
+                    # engine on a dead frame.  Full fetch instead.
+                    stale_after = max(
+                        timedelta(days=4),
+                        timedelta(minutes=3.0 * float(
+                            TF_MINUTES.get(tf, 60.0))))
+                    if now - cached.index[-1].to_pydatetime() \
+                            > stale_after:
+                        raise ValueError(
+                            f"warmup cache {tf} stale: last bar "
+                            f"{cached.index[-1]} and empty delta")
                     merged = cached
                 merged = merged.tail(want)
                 self._save_warmup_cache(tf, merged)

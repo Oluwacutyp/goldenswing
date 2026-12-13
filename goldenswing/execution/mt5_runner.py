@@ -10341,11 +10341,16 @@ class MT5Runner:
                     and pos.magic == self.cfg.magic \
                     and pos.alert_id not in pending_alerts \
                     and pos.alert_id not in held_alerts:
-                self.tick_manager.adopt(
-                    ticket=ticket, symbol=pos.symbol,
-                    direction=pos.direction, volume=pos.volume,
-                    entry_price=pos.entry_price, sl=pos.sl,
-                    alert_id=pos.alert_id)
+                try:
+                    self.tick_manager.adopt(
+                        ticket=ticket, symbol=pos.symbol,
+                        direction=pos.direction, volume=pos.volume,
+                        entry_price=pos.entry_price, sl=pos.sl,
+                        alert_id=pos.alert_id)
+                except ValueError as exc:
+                    self.journal.log_note(
+                        f"mt5 reconcile: adoption REFUSED: {exc}")
+                    continue
                 self.journal.log_note(
                     f"mt5 reconcile: adopted ticket {ticket} "
                     f"({'+' if pos.direction > 0 else '-'}1 "
@@ -10556,7 +10561,10 @@ class MT5Runner:
             if ticket not in self._pending_orders \
                     and order.magic == self.cfg.magic:
                 self._track_pending_order(
-                    order, playbook="", zone=None,
+                    order,
+                    playbook=self._registered_playbook_of(
+                        order.alert_id),
+                    zone=None,
                     invalidation=order.sl or order.price,
                     placed_bar=self._current_h1_bar(),
                     sig=None, verdict=None, track_request=None)
@@ -10565,10 +10573,29 @@ class MT5Runner:
                     f"ticket {ticket} @ {order.price:.2f}")
 
     @staticmethod
+    def _registered_playbook_of(alert_id: str) -> str:
+        """Registered playbook named by an alert_id, or "".
+
+        Longest registered-name prefix match: timestamp idents
+        (``MT5-<pb>-2026-12-12 10:00:00+00:00``) contain dashes,
+        so splitting on the last dash invents a playbook that
+        does not exist (resume lane)."""
+        if not alert_id or not alert_id.startswith("MT5-"):
+            return ""
+        from .playbook_registry import PLAYBOOK_NAMES
+        rest = alert_id[4:]
+        hits = [n for n in PLAYBOOK_NAMES
+                if rest == n or rest.startswith(n + "-")]
+        return max(hits, key=len) if hits else ""
+
+    @staticmethod
     def _playbook_from_alert_id(alert_id: str) -> str:
-        """Playbook out of ``MT5-<playbook>-<index>`` (``?`` when the
+        """Playbook out of ``MT5-<playbook>-<ident>`` (``?`` when the
         alert id does not follow the shape — follow-up text only,
         never a gate)."""
+        registered = MT5Runner._registered_playbook_of(alert_id)
+        if registered:
+            return registered
         if alert_id.startswith("MT5-") and "-" in alert_id[4:]:
             return alert_id[4:].rsplit("-", 1)[0] or "?"
         return "?"
@@ -25872,15 +25899,30 @@ class MT5Runner:
                 continue
             if order.ticket in self._pending_orders:
                 continue
+            if order.direction not in (1, -1) \
+                    or not (math.isfinite(float(order.price or 0)) and float(order.price or 0) > 0) \
+                    or not (math.isfinite(float(order.volume or 0)) and float(order.volume or 0) > 0):
+                self.journal.log_note(
+                    f"mt5: adopted pending REFUSED ticket "
+                    f"{order.ticket}: degenerate broker row "
+                    f"(direction={order.direction} "
+                    f"price={order.price} volume={order.volume})")
+                continue
+            # Recover the playbook from the alert_id (longest
+            # registered-name prefix — timestamp idents contain
+            # dashes, so rsplit parsing lies): validity must
+            # judge the adopted pending on the clock it fired
+            # on, not H1 by default (resume lane).
+            playbook = self._registered_playbook_of(order.alert_id)
             self._track_pending_order(
-                order, playbook="", zone=None,
+                order, playbook=playbook, zone=None,
                 invalidation=order.sl or order.price,
                 placed_bar=self._current_h1_bar(),
                 sig=None, verdict=None, track_request=None)
             self.journal.log_note(
                 f"mt5: adopted pending {order.kind} ticket "
                 f"{order.ticket} (@{order.price:.2f} "
-                f"SL {order.sl})")
+                f"SL {order.sl}) playbook={playbook or 'unknown'}")
 
     def _adopt_existing(self, executor: MT5Executor) -> None:
         """Adopt our-magic positions already open at startup."""
@@ -25892,11 +25934,22 @@ class MT5Runner:
         for pos in live:
             if pos.magic != self.cfg.magic:
                 continue
-            self.tick_manager.adopt(
-                ticket=pos.ticket, symbol=pos.symbol,
-                direction=pos.direction, volume=pos.volume,
-                entry_price=pos.entry_price, sl=pos.sl,
-                alert_id=pos.alert_id)
+            # In-process restart re-runs startup over positions
+            # already under management: adoption must never
+            # overwrite their state (partial book, layers,
+            # breakeven) with a bare re-adoption (resume lane).
+            if self.tick_manager.position(pos.ticket) is not None:
+                continue
+            try:
+                self.tick_manager.adopt(
+                    ticket=pos.ticket, symbol=pos.symbol,
+                    direction=pos.direction, volume=pos.volume,
+                    entry_price=pos.entry_price, sl=pos.sl,
+                    alert_id=pos.alert_id)
+            except ValueError as exc:
+                self.journal.log_note(
+                    f"mt5: adopted open REFUSED: {exc}")
+                continue
             self.journal.log_note(
                 f"mt5: adopted open ticket {pos.ticket} "
                 f"(@{pos.entry_price:.2f} SL {pos.sl})")
