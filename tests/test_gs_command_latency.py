@@ -448,11 +448,30 @@ def _synthetic_book_records():
     ]
 
 
+class _ScanOnlyJournal:
+    """Journal view with NO index: forces the reporting
+    full-scan path.  Without it the "baseline" is a lie —
+    reporting._use_index refreshes the index itself, so the
+    old pin compared the index against itself and never saw
+    the scan fold diverge (ghost close dropped, duplicate
+    open last-wins, no-id joins, unhashable-id crash)."""
+
+    def __init__(self, journal):
+        self._journal = journal
+        self.path = journal.path
+
+    def iter_records(self):
+        yield from self._journal.iter_records()
+
+    @property
+    def last_read_bad_lines(self):
+        return self._journal.last_read_bad_lines
+
+
 def test_trade_book_index_matches_full_scan(tmp_path):
     """Pin: the incremental trade book returns EXACTLY what the
     full-scan fold returns (opens, closed trades, today's
-    closes, bad-line count).  Passes on base by design — the
-    fold is already correct; the index must not change it."""
+    closes, bad-line count)."""
     from goldenswing.execution import reporting
     from goldenswing.execution.learning import TradeJournal
     path = tmp_path / "j.jsonl"
@@ -462,10 +481,11 @@ def test_trade_book_index_matches_full_scan(tmp_path):
             fh.write(json.dumps(r) + "\n")
         fh.write("{not json\n")
     journal = TradeJournal(path)
-    # Full-scan baseline (the old path, always available).
-    base_trades = reporting.iter_paper_trades(journal)
-    base_opens = reporting.open_positions(journal)
-    base_scan = reporting.trade_book_scan(journal, "2026-11-10")
+    # Genuine full-scan baseline (index unreachable).
+    scan_only = _ScanOnlyJournal(journal)
+    base_trades = reporting.iter_paper_trades(scan_only)
+    base_opens = reporting.open_positions(scan_only)
+    base_scan = reporting.trade_book_scan(scan_only, "2026-11-10")
     # Index path, when the journal offers it.
     refresh = getattr(journal, "refresh_index", None)
     if refresh is not None:
@@ -476,10 +496,16 @@ def test_trade_book_index_matches_full_scan(tmp_path):
     assert reporting.iter_paper_trades(journal) == base_trades
     assert reporting.open_positions(journal) == base_opens
     assert reporting.trade_book_scan(journal, "2026-11-10") == base_scan
-    # Memory bound (2026-12-12): a closed open is dropped in
-    # BOTH folds, so the duplicate second close for a1 joins
-    # nothing — first close wins, index and scan agree.
-    assert len(base_trades) == 1
+    # Accounting (tradebook lane): a1 grades once (duplicate
+    # second close suppressed — first close wins) and the
+    # ghost close-without-open grades too, playbook honestly
+    # "?" — its money/R are real, the same rule the index and
+    # PerformanceBook already folded.  The old pin of 1 was
+    # the scan fold dropping the ghost while the index graded
+    # it: /report answered two ways depending on the path.
+    assert len(base_trades) == 2
+    assert [t["alert_id"] for t in base_trades] == ["a1", "ghost"]
+    assert base_trades[1]["playbook"] == "?"
     assert {o["alert_id"] for o in base_opens} == {"a2"}
     assert base_scan[2] == 1  # one bad line
 
@@ -552,8 +578,11 @@ def test_trade_book_index_matches_full_scan_real_journal():
     if not path.exists():
         pytest.skip("real Nov 14 journal not present on this box")
     journal = TradeJournal(path)
-    base_trades = reporting.iter_paper_trades(journal)
-    base_opens = reporting.open_positions(journal)
+    # Genuine scan baseline — reporting would otherwise
+    # refresh and serve the index for the "baseline" too.
+    scan_only = _ScanOnlyJournal(journal)
+    base_trades = reporting.iter_paper_trades(scan_only)
+    base_opens = reporting.open_positions(scan_only)
     refresh = getattr(journal, "refresh_index", None)
     assert refresh is not None, "refresh_index not implemented yet"
     refresh()

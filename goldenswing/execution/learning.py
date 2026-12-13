@@ -65,6 +65,76 @@ def _identity_key(value) -> str | None:
     return str(value)
 
 
+class TradeBookFold:
+    """THE open/close identity fold — one seam for every trade
+    book: the journal index, :class:`PerformanceBook`, and the
+    reporting full scans all fold through here, so the same
+    journal can never answer two ways depending on which path
+    served the read (the reporting scans once dropped a
+    close-without-open the index and book graded, rewrote a
+    duplicate open last-wins, joined no-id records to each
+    other, split 123 from "123", and crashed on an unhashable
+    id).
+
+    Rules: identity is :func:`_identity_key` (None/empty is no
+    identity — a no-id open is never stored or joined, a no-id
+    close grades standalone); the FIRST open and FIRST close
+    for an id are the facts (duplicates counted, never
+    re-graded); a close with no open still grades — its
+    money/R are real, its playbook honestly unknown; a fresh
+    open after a close reuses the id as a new trade.
+    ``closed_cap`` bounds the duplicate-suppression window
+    (the index's memory bound); full-history scans leave it
+    unbounded and are exact.
+    """
+
+    def __init__(self, opens: dict | None = None,
+                 closed_ids: dict | None = None,
+                 closed_cap: int | None = None):
+        self.opens: dict = {} if opens is None else opens
+        # Ordered dict as an ordered set (eviction is FIFO).
+        self.closed_ids: dict = ({} if closed_ids is None
+                                 else closed_ids)
+        self.closed_cap = closed_cap
+        self.duplicate_opens = 0
+        self.duplicate_closes = 0
+
+    def add(self, rec: dict) -> dict | None:
+        """Fold one record.  Returns the open record a grading
+        close joined against (``{}`` when it had no open), or
+        None when nothing graded."""
+        rtype = rec.get("type")
+        if rtype == "open":
+            aid = _identity_key(rec.get("alert_id"))
+            if aid is None:
+                return None  # no identity: never joinable
+            if aid in self.opens:
+                self.duplicate_opens += 1
+                return None
+            self.opens[aid] = rec
+            # A fresh open after a close is a new trade
+            # reusing the id, not a duplicate outcome.
+            self.closed_ids.pop(aid, None)
+            return None
+        if rtype != "close":
+            return None
+        aid = _identity_key(rec.get("alert_id"))
+        if aid is not None and aid in self.closed_ids:
+            self.duplicate_closes += 1
+            return None
+        if aid is not None:
+            self.closed_ids[aid] = None
+            if self.closed_cap is not None:
+                while len(self.closed_ids) > self.closed_cap:
+                    self.closed_ids.pop(
+                        next(iter(self.closed_ids)))
+        return self.opens.pop(aid, {}) if aid else {}
+
+    def open_positions(self) -> list[dict]:
+        """Opens with no matching close, in open order."""
+        return list(self.opens.values())
+
+
 def pnl_or_none(value) -> float | None:
     """A journal pnl_money as money-or-unknown: None (or an
     unreadable value) stays None — unknown PnL is NEVER coerced
@@ -513,13 +583,18 @@ class TradeJournal:
         into["record_count"] += 1
         into["last_record"] = rec
         rtype = rec.get("type")
+        # The trade book folds through the ONE identity seam
+        # (bounded duplicate window = the index memory bound;
+        # joined closes capped to the recent window —
+        # full-history consumers stream the journal).
+        opened = into["fold"].add(rec)
+        if opened is not None:
+            into["closed"].append(_join_open_close(opened, rec))
+            into["closed_total"] = into.get("closed_total", 0) + 1
+            if len(into["closed"]) > INDEX_CLOSED_CAP:
+                del into["closed"][:len(into["closed"])
+                                    - INDEX_CLOSED_CAP]
         if rtype == "open":
-            aid = _identity_key(rec.get("alert_id"))
-            if aid is not None:
-                # First open wins (the PerformanceBook fold):
-                # a duplicate open never rewrites the trade.
-                into["opens"].setdefault(aid, rec)
-                into["closed_ids"].pop(aid, None)
             # The last open by timestamp (the paper /status
             # "last signal" is max-ts, not last-in-file — the
             # two agree on append-ordered journals, and max-ts
@@ -528,36 +603,6 @@ class TradeJournal:
             if cur is None or (rec.get("ts") or "") > (
                     cur.get("ts") or ""):
                 into["last_open"] = rec
-        elif rtype == "close":
-            aid = _identity_key(rec.get("alert_id"))
-            duplicate = aid is not None \
-                and aid in into["closed_ids"]
-            if aid is not None:
-                into["closed_ids"][aid] = None
-                # Bounded duplicate-suppression window, same
-                # cap as the retained closes: a duplicate
-                # older than the window is a full-history
-                # consumer's stream fold, not the index's.
-                while len(into["closed_ids"]) > INDEX_CLOSED_CAP:
-                    into["closed_ids"].pop(
-                        next(iter(into["closed_ids"])))
-            if duplicate:
-                pass  # graded once, in both folds; subscribers below
-            else:
-            # A close with no open still grades (money/R are
-            # real, playbook honestly "?") — the same fold
-            # PerformanceBook does, so index and book agree
-            # on every stream, not only well-formed ones.
-            # Memory bound (2026-12-12): a closed open is
-            # dropped, never retained for the process life;
-            # joined closes are capped to the recent window
-            # (full-history consumers stream the journal).
-                opened = into["opens"].pop(aid, {}) if aid else {}
-                into["closed"].append(_join_open_close(opened, rec))
-                into["closed_total"] = into.get("closed_total", 0) + 1
-                if len(into["closed"]) > INDEX_CLOSED_CAP:
-                    del into["closed"][:len(into["closed"])
-                                        - INDEX_CLOSED_CAP]
         elif rtype == "evaluation" and rec.get("kind") in (
                 None, "playbook_eval"):
             name = rec.get("playbook")
@@ -697,6 +742,10 @@ class TradeJournal:
             into["closed_total"] = self._index_closed_total
             into["last_open"] = self._index_last_open
             into["latest_eval"] = dict(self._index_latest_eval)
+        # The fold wraps the scratch dicts themselves, so the
+        # merge below adopts exactly what it folded.
+        into["fold"] = TradeBookFold(
+            into["opens"], into["closed_ids"], INDEX_CLOSED_CAP)
         end = self.path.stat().st_size
         consumed = self._index_parse_range(start, end, into)
         with self._index_lock:
@@ -802,48 +851,22 @@ class PerformanceBook:
     def __init__(self, records):
         # Single streaming pass: records may be a generator
         # (journal.iter_records) — never materialized whole.
-        # Integrity: the first open and the first close for an
-        # alert_id are the facts.  A duplicate open never
-        # rewrites the trade it duplicates and a duplicate
-        # close never grades the same outcome twice (the
-        # journal index folds the same way); both are counted
-        # beside the rows, never silently absorbed.  A close
-        # with no open still grades (its money/R are real,
-        # its playbook honestly "unknown") unless it repeats
-        # an already-closed alert_id.
-        opens: dict = {}
-        closed_ids: set = set()
+        # Identity/integrity is the ONE TradeBookFold seam
+        # (first open/close are the facts, duplicates counted
+        # beside the rows, a close with no open still grades
+        # with playbook honestly "unknown").
+        fold = TradeBookFold()
         self.rows: list[dict] = []
         self.skips: list[dict] = []
-        self.duplicate_opens = 0
-        self.duplicate_closes = 0
         for r in records:
             if not isinstance(r, dict):
-                continue
-            if r.get("type") == "open":
-                aid = _identity_key(r.get("alert_id"))
-                if aid is None:
-                    continue  # no identity: never joinable
-                if aid in opens:
-                    self.duplicate_opens += 1
-                    continue
-                opens[aid] = r
-                # A fresh open after a close is a new trade
-                # reusing the id, not a duplicate outcome.
-                closed_ids.discard(aid)
                 continue
             if r.get("type") == "skip":
                 self.skips.append(r)
                 continue
-            if r.get("type") != "close":
+            o = fold.add(r)
+            if o is None:
                 continue
-            aid = _identity_key(r.get("alert_id"))
-            if aid is not None and aid in closed_ids:
-                self.duplicate_closes += 1
-                continue
-            if aid is not None:
-                closed_ids.add(aid)
-            o = opens.pop(aid, {}) if aid else {}
             self.rows.append({
                 "alert_id": r.get("alert_id"),
                 "phase": o.get("phase", "unknown"),
@@ -857,6 +880,8 @@ class PerformanceBook:
                 "reason": r.get("reason", ""),
                 "hold_bars": r.get("hold_bars", 0),
             })
+        self.duplicate_opens = fold.duplicate_opens
+        self.duplicate_closes = fold.duplicate_closes
 
     def aggregate(self) -> dict:
         groups: dict[str, list[dict]] = {}

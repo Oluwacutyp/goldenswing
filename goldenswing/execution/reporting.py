@@ -14,7 +14,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .learning import TradeJournal, _join_open_close, known_pnl
+from .learning import TradeBookFold, TradeJournal, _join_open_close, known_pnl
 
 #: Where /report writes its document (overwritten each run).
 REPORTS_DIRNAME = "reports"
@@ -64,21 +64,22 @@ def iter_paper_trades(journal: TradeJournal) -> list[dict]:
     when it is ready (the fold is the same one below, run once
     per record ever); otherwise one streaming pass over the
     journal (``iter_records``): the joined list is the only
-    thing retained. The journal is append-only, so an open
-    always precedes its close; a close for an unknown alert is
-    dropped, as before.
+    thing retained. Both paths fold through
+    :class:`TradeBookFold` — a close with no open grades with
+    playbook "?" (its money/R are real), duplicates grade
+    once, first open wins — so index and scan agree on every
+    stream, not only well-formed ones.
     """
     if _use_index(journal) and not journal.index_closed_truncated():
         trades = journal.index_closed_trades()
         trades.sort(key=lambda t: t["closed_ts"] or "")
         return trades
-    opens: dict = {}
+    fold = TradeBookFold()
     trades: list[dict] = []
     for r in journal.iter_records():
-        if r.get("type") == "open":
-            opens[r["alert_id"]] = r
-        elif r.get("type") == "close" and r.get("alert_id") in opens:
-            trades.append(_join_open_close(opens.pop(r["alert_id"]), r))
+        opened = fold.add(r)
+        if opened is not None:
+            trades.append(_join_open_close(opened, r))
     trades.sort(key=lambda t: t["closed_ts"] or "")
     return trades
 
@@ -92,13 +93,10 @@ def open_positions(journal: TradeJournal) -> list[dict]:
     """
     if _use_index(journal):
         return journal.index_open_positions()
-    opens: dict = {}
+    fold = TradeBookFold()
     for r in journal.iter_records():
-        if r.get("type") == "open":
-            opens[r["alert_id"]] = r
-        elif r.get("type") == "close":
-            opens.pop(r.get("alert_id"), None)
-    return list(opens.values())
+        fold.add(r)
+    return fold.open_positions()
 
 
 def trade_book_scan(journal: TradeJournal, today: str
@@ -110,9 +108,9 @@ def trade_book_scan(journal: TradeJournal, today: str
     are the joined trade dicts (same shape as
     :func:`iter_paper_trades`) whose ``closed_ts`` falls on
     ``today`` (a UTC date string); ``opens`` are the open records
-    with no matching close. Memory is O(open trades + today's
-    closes), never O(journal): the scan keeps one record at a time
-    plus the opens it still needs to join. This is the helper
+    with no matching close. Memory is O(open trades + closed
+    ids + today's closes), never O(journal) records: the scan
+    keeps one record at a time plus the fold state. This is the helper
     ``_mt5_status`` uses so the old three-full-loads shape
     (positions, trades, opens) cannot recur.
 
@@ -125,19 +123,14 @@ def trade_book_scan(journal: TradeJournal, today: str
         todays.sort(key=lambda t: t["closed_ts"] or "")
         return (todays, journal.index_open_positions(),
                 journal.index_bad_lines())
-    opens: dict = {}
+    fold = TradeBookFold()
     todays: list[dict] = []
     for r in journal.iter_records():
-        if r.get("type") == "open":
-            opens[r["alert_id"]] = r
-        elif r.get("type") == "close":
-            aid = r.get("alert_id")
-            if aid in opens:
-                joined = _join_open_close(opens.pop(aid), r)
-                if (r.get("ts") or "")[:10] == today:
-                    todays.append(joined)
+        opened = fold.add(r)
+        if opened is not None and (r.get("ts") or "")[:10] == today:
+            todays.append(_join_open_close(opened, r))
     todays.sort(key=lambda t: t["closed_ts"] or "")
-    return todays, list(opens.values()), \
+    return todays, fold.open_positions(), \
         getattr(journal, "last_read_bad_lines", 0)
 
 
@@ -209,17 +202,18 @@ def _scan(journal, *, today: str | None = None,
           recent_n: int = 0) -> dict:
     """ONE streaming pass: per-playbook + book aggregates,
     today's closes, recent closes, open positions. Memory
-    O(opens + today + recent), never O(journal)."""
+    O(opens + closed ids + today + recent) — ids only, never
+    O(journal) records. Folds through TradeBookFold, the
+    same identity rules as the index and PerformanceBook."""
     from collections import deque
     per_pb: dict[str, _Agg] = {}
     book = _Agg(); todays: list[dict] = []
     recent: deque = deque(maxlen=recent_n or None)
-    opens: dict = {}
+    fold = TradeBookFold()
     for r in journal.iter_records():
-        if r.get("type") == "open":
-            opens[r["alert_id"]] = r
-        elif r.get("type") == "close" and r.get("alert_id") in opens:
-            t = _join_open_close(opens.pop(r["alert_id"]), r)
+        opened = fold.add(r)
+        if opened is not None:
+            t = _join_open_close(opened, r)
             per_pb.setdefault(t["playbook"], _Agg()).add(t)
             book.add(t)
             if today and (t.get("closed_ts") or "")[:10] == today:
@@ -230,8 +224,8 @@ def _scan(journal, *, today: str | None = None,
         "per_playbook": {pb: a.stats()
                          for pb, a in sorted(per_pb.items())},
         "book": book.stats(),
-        "open_count": len(opens),
-        "opens": list(opens.values()),
+        "open_count": len(fold.opens),
+        "opens": fold.open_positions(),
         "todays": todays,
         "recent": list(recent),
         "generated_utc": datetime.now(timezone.utc).isoformat(),
