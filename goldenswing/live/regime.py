@@ -313,6 +313,28 @@ def route_for_regime(direction: str, structure: str, volatility: str,
 # Main entry point.
 # ---------------------------------------------------------------------------
 
+def _bars_sound(bars) -> bool:
+    """Every bar bedrock reads must be finite, positive and
+    geometrically possible — corrupt bars measured a confident
+    label (NaN closes: range conf 0.65; negative/inverted:
+    compression 0.75).  Corrupt evidence is no evidence:
+    unclear, confidence 0."""
+    try:
+        o = bars["open"].to_numpy(dtype=float)
+        h = bars["high"].to_numpy(dtype=float)
+        l = bars["low"].to_numpy(dtype=float)
+        c = bars["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return bool(
+        np.all(np.isfinite(o)) and np.all(np.isfinite(h))
+        and np.all(np.isfinite(l)) and np.all(np.isfinite(c))
+        and np.all(o > 0) and np.all(h > 0)
+        and np.all(l > 0) and np.all(c > 0)
+        and np.all(h >= l) and np.all(h >= c)
+        and np.all(l <= c))
+
+
 def classify_regime(bars: pd.DataFrame) -> Regime:
     """Classify the regime of the last bars.  Pure, OHLC-only.
 
@@ -321,11 +343,12 @@ def classify_regime(bars: pd.DataFrame) -> Regime:
     whenever the evidence is mixed, short/long windows disagree, or
     there is not enough data.  Never forces a label.
     """
-    if bars is None or len(bars) < SHORT_WINDOW + 5:
+    if bars is None or len(bars) < SHORT_WINDOW + 5 \
+            or not _bars_sound(bars.iloc[-LONG_WINDOW:]):
         return Regime(
             direction="flat", structure="unclear", volatility="unclear",
             phase="unclear", session="unknown", confidence=0.0,
-            reason="not enough bars",
+            reason="not enough sound bars",
             route="SIT_OUT", tradeable=False,
         )
     short_bars = bars.iloc[-SHORT_WINDOW:]

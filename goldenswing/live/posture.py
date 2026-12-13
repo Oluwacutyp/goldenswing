@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
+from ..finite import finite_or
 from . import day_context as dc
 
 TF_LADDER = ["M1", "M5", "M15", "H1", "H4", "D1", "W1"]
@@ -44,10 +45,8 @@ def dir_int(d) -> int:
     "flat"; the desk's arithmetic speaks +1/-1/0.  Accepts both."""
     if isinstance(d, str):
         return {"up": 1, "down": -1}.get(d.strip().lower(), 0)
-    try:
-        return int(d)
-    except (TypeError, ValueError):
-        return 0
+    v = finite_or(d, 0.0)
+    return 1 if v > 0 else (-1 if v < 0 else 0)
 
 
 def family_of(playbook_name: str, regime_scope: str = "") -> str:
@@ -96,7 +95,11 @@ def session_posture(now, *, spread_ratio: float | None = None
         et = ny.hour + ny.minute / 60.0
     except Exception:
         et = -1.0
-    wide = spread_ratio is not None and spread_ratio >= 2.0
+    _sr = finite_or(spread_ratio, -1.0) \
+        if spread_ratio is not None else -1.0
+    if _sr < 0:
+        spread_ratio = None   # corrupt reading = unmeasured
+    wide = spread_ratio is not None and _sr >= 2.0
     if 17.0 <= et < 18.0:
         # Finding 4.1: the note must not claim a spread reading
         # that was never taken.  spread_ratio None means no
@@ -161,11 +164,12 @@ def loss_ladder(consecutive_losses: int, *,
                 style_counts: dict | None = None,
                 style_ceiling: int = 0) -> LadderState:
     blocked = frozenset()
-    if style_ceiling and style_counts:
+    ceiling = finite_or(style_ceiling, 0)
+    if ceiling > 0 and isinstance(style_counts, dict):
         blocked = frozenset(
             s for s, n in style_counts.items()
-            if n >= style_ceiling)
-    cl = int(consecutive_losses or 0)
+            if finite_or(n, 0) >= ceiling)
+    cl = max(0, int(finite_or(consecutive_losses, 0)))
     return LadderState(
         consecutive_losses=cl,
         layer_cap_delta=-1 if cl >= 2 else 0,
@@ -230,11 +234,15 @@ def ny_checkpoint(day: "dc.DayContext | None", *,
     """
     if day is None or not day.prior or not day.session_levels:
         return None
-    l_hi = day.session_levels.get("london_high")
-    l_lo = day.session_levels.get("london_low")
-    p_hi = float(day.prior.get("high", 0.0))
-    p_lo = float(day.prior.get("low", 0.0))
-    if l_hi is None or l_lo is None or p_hi <= p_lo:
+    l_hi = finite_or(day.session_levels.get("london_high"), 0.0)
+    l_lo = finite_or(day.session_levels.get("london_low"), 0.0)
+    p_hi = finite_or(day.prior.get("high", 0.0), 0.0)
+    p_lo = finite_or(day.prior.get("low", 0.0), 0.0)
+    ny_close = finite_or(ny_close, 0.0)
+    ny_low = finite_or(ny_low, 0.0)
+    ny_high = finite_or(ny_high, 0.0)
+    if min(l_hi, l_lo, p_hi, p_lo, ny_close, ny_low,
+           ny_high) <= 0 or p_hi <= p_lo:
         return None
     if l_hi > p_hi:      # London leg swept the prior high
         if ny_close < p_hi:
@@ -261,6 +269,10 @@ def compose_posture(*, bedrock, day: "dc.DayContext | None",
     branch names itself and its reason — the journal always
     carries both.
     """
+    if session is None:
+        session = SessionPosture("off", note="no session read")
+    if ladder is None:
+        ladder = LadderState()
     struct = str(getattr(bedrock, "structure", "") or "")
     volatility = str(getattr(bedrock, "volatility", "") or "")
     direction = dir_int(getattr(bedrock, "direction", 0))
@@ -308,7 +320,7 @@ def compose_posture(*, bedrock, day: "dc.DayContext | None",
     # above (news block, spike, loss cooldown, dead window) are
     # not bedrock reads and still apply.
     _conf = getattr(bedrock, "confidence", None)
-    if _conf is not None and float(_conf) <= 0.0:
+    if _conf is not None and finite_or(_conf, 0.0) <= 0.0:
         return Posture(
             "open",
             "bedrock has no classification (confidence 0.0 — "
@@ -385,6 +397,17 @@ def structure_clarity(frame) -> float:
         import numpy as np
         from .multitf import find_swings
         if frame is None or len(frame) < 24:
+            return 0.0
+        _o = frame["open"].to_numpy(dtype=float)
+        _h = frame["high"].to_numpy(dtype=float)
+        _l = frame["low"].to_numpy(dtype=float)
+        _c = frame["close"].to_numpy(dtype=float)
+        if not (np.all(np.isfinite(_o)) and np.all(np.isfinite(_h))
+                and np.all(np.isfinite(_l))
+                and np.all(np.isfinite(_c))
+                and np.all(_l > 0)
+                and np.all(_h >= _l) and np.all(_h >= _c)
+                and np.all(_l <= _c)):
             return 0.0
         highs, lows = find_swings(
             frame["high"].to_numpy(dtype=float),
@@ -476,6 +499,12 @@ def clock_for(style: str, *, vol_regime: str = "NORMAL",
         here = clarity.get(score_tf)
         up_tf = _step(score_tf, +1)
         up = clarity.get(up_tf)
+        here = finite_or(here, -1.0) if here is not None else None
+        up = finite_or(up, -1.0) if up is not None else None
+        if here is not None and here < 0:
+            here = None
+        if up is not None and up < 0:
+            up = None
         if here is not None and up is not None \
                 and here < 0.30 and up >= here + 0.15:
             reasons.append(

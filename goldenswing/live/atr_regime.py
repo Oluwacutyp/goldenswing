@@ -63,6 +63,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ..finite import finite_or
 from .atr import atr_series as _wilder_atr_series
 
 NORMAL_MAX = 1.25
@@ -89,7 +90,8 @@ def wilder_atr_series(frame) -> pd.Series:
     - 1`` are NaN (unmeasured), so consumers' ``.dropna()`` keeps
     working exactly as before.
     """
-    if frame is None or len(frame) < 2:
+    if frame is None or len(frame) < 2 or not all(
+            col in frame for col in ("high", "low", "close")):
         return pd.Series(dtype=float)
     h = frame["high"].to_numpy(dtype=float)
     l = frame["low"].to_numpy(dtype=float)
@@ -109,6 +111,8 @@ def baseline_atr(h4_frame) -> float:
 
 def atr_regime(current_atr: float, baseline: float) -> dict:
     """Volatility regime from current vs baseline ATR."""
+    current_atr = finite_or(current_atr, 0.0)
+    baseline = finite_or(baseline, 0.0)
     if baseline <= 0 or current_atr <= 0:
         return {"ratio": 0.0, "regime": "NORMAL",
                 "current": current_atr, "baseline": baseline,
@@ -145,8 +149,12 @@ def scaled_time_stop(baseline_h1: int, ratio: float) -> int:
     """Time-stop = baseline / ratio, clamped: never below 3
     H1, never above baseline.  8 / 1.67 -> 5, 12 / 1.67 ->
     7, 6 / 1.67 -> 4."""
-    if ratio <= 1.0 or baseline_h1 <= 0:
-        return int(baseline_h1)
+    baseline_h1 = int(finite_or(baseline_h1, 0))
+    ratio = finite_or(ratio, 1.0)
+    if baseline_h1 <= 0:
+        return 0
+    if ratio <= 1.0:
+        return baseline_h1
     scaled = int(round(baseline_h1 / ratio))
     return max(TIME_STOP_MIN_H1, min(int(baseline_h1), scaled))
 
@@ -155,6 +163,8 @@ def remaining_time_stop(elapsed_h1: int, new_total_h1: int) -> int:
     """Remaining time-stop after an in-trade ATR jump: max(1,
     new_total - elapsed).  0 means the stop already passed
     the new total -> exit at the next tick."""
+    elapsed_h1 = finite_or(elapsed_h1, float("inf"))
+    new_total_h1 = finite_or(new_total_h1, 0)
     if elapsed_h1 >= new_total_h1:
         return 0
     return max(1, int(new_total_h1 - elapsed_h1))
@@ -174,6 +184,9 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
     - Early breakeven: HIGH + >= +0.5R -> breakeven now.
     Returns the adjusted plan dict (never mutates input).
     """
+    ratio = finite_or(ratio, 1.0)
+    current_r = finite_or(current_r, 0.0)
+    elapsed_h1 = int(finite_or(elapsed_h1, 0))
     out = dict(plan)
     out["sl_locked"] = True
     out["sl"] = entry_sl
@@ -182,7 +195,7 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
     notes = []
     if ratio > 1.0:
         new_total = scaled_time_stop(
-            int(plan.get("time_stop_h1", 12)), ratio)
+            int(finite_or(plan.get("time_stop_h1", 12), 12)), ratio)
         out["time_stop_h1"] = new_total
         remaining = remaining_time_stop(elapsed_h1, new_total)
         out["time_stop_remaining_h1"] = remaining

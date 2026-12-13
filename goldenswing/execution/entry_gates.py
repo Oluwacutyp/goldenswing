@@ -227,7 +227,7 @@ def session_multiplier(
     """Size multiplier for the session ``now`` falls in (DST-aware
     session names from ``reader.session_timeframes``).  Unknown
     sessions and missing map entries default to 1.0 (no-op)."""
-    table = multipliers if multipliers is not None \
+    table = multipliers if isinstance(multipliers, dict) \
         else DEFAULT_SESSION_MULTIPLIERS
     try:
         session, _kz = session_of(now)
@@ -237,7 +237,7 @@ def session_multiplier(
         mult = float(table.get(session, 1.0))
     except (TypeError, ValueError):
         return 1.0
-    return mult if math.isfinite(mult) and mult >= 0 else 1.0
+    return min(mult, 2.0) if math.isfinite(mult) and mult >= 0 else 1.0
 
 
 def is_friday_close(now: datetime, close_hour: int = 20) -> bool:
