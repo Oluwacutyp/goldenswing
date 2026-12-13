@@ -198,7 +198,13 @@ def test_except_return_census():
     # Base 289dcba carried 158 (pin stale by one, census red on
     # pristine); adoption lane dedupes the two adopt handlers
     # into one seam: net -1, back to 157.
-    assert len(ending) == 157
+    # 160 on af94e72 (battery2, census red on pristine): lanes
+    # since adoption added two surfacing multi-statement
+    # handlers and one reasoned raise-ending propagation;
+    # single-statement (58) and bare-raise (7) unchanged, every
+    # single reasoned and every multi surfacing (asserted
+    # below).
+    assert len(ending) == 160
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -232,8 +238,10 @@ def test_except_return_census():
     # - 1 validity lane (expiry-loop handler removed).
     # 87 on d654427 (pin stale by two, census red on pristine);
     # config lane adds no multi handler.  86 after the adoption
-    # lane: two adopt handlers deduped into one seam.
-    assert len(multi) == 86
+    # lane: two adopt handlers deduped into one seam.  88 on
+    # af94e72 (battery2): two surfacing multi handlers added by
+    # lanes since adoption, both token-asserted below.
+    assert len(multi) == 88
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     tokens = ("log_note", "_log.", "_swallow_note", "append(",

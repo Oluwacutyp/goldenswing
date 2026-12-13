@@ -85,18 +85,24 @@ def _clean_text(text) -> str:
                              and not 0xD800 <= ord(ch) <= 0xDFFF))
 
 
-def _sane_limit(limit, default: int = MESSAGE_LIMIT) -> int:
+def _sane_limit(limit, default: int = MESSAGE_LIMIT,
+                floor: int = 128) -> int:
     """A usable message limit: degenerate limits (0/negative/NaN/
     junk) once hung the splitter forever; they read as the
-    default.  Tiny-but-positive limits are honoured down to a
-    floor that still leaves room for tags."""
+    default.  Tiny-but-positive limits are honoured down to
+    ``floor`` — the HTML renderer needs room for tags (128),
+    but the plain-text splitter carries no tags and honours any
+    positive limit exactly (battery2: flooring split_text at
+    128 silently returned 4096-char chunks for a 17/100 limit,
+    breaking its ``<= limit`` contract and the chunk_text
+    behavior-identical fold pin)."""
+    if isinstance(limit, bool):
+        return default
     try:
         value = int(limit)
     except (TypeError, ValueError, OverflowError):
         return default
-    if isinstance(limit, bool) or value < 128:
-        return default if value < 128 else value
-    return value
+    return value if value >= floor else default
 
 
 def escape_html(text: str) -> str:
@@ -353,7 +359,7 @@ def split_text(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     over-limit chunk.
     """
     text = _clean_text(text)
-    limit = _sane_limit(limit)
+    limit = _sane_limit(limit, floor=1)
     if len(text) <= limit:
         return [text]
     chunks: list[str] = []

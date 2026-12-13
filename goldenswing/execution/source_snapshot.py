@@ -71,6 +71,33 @@ def capture_source_snapshot(repo_root: str | Path | None = None,
     if dirty:
         raw = _git_out(["diff", "HEAD"], root, timeout)
         diff = raw or ""
+        # Untracked files make the tree dirty but never appear
+        # in ``git diff HEAD``: a tree dirty ONLY from untracked
+        # files (the live box always carries data/ artifacts)
+        # hashed the empty string and saved no diff at all —
+        # dirty_tree named, provenance unreconstructable
+        # (battery2).  Name every untracked path with size +
+        # sha256 in the saved diff so the snapshot is honest
+        # and the hash covers what actually differed.
+        untracked = _git_out(
+            ["ls-files", "--others", "--exclude-standard"],
+            root, timeout)
+        names = [n for n in (untracked or "").splitlines()
+                 if n.strip()]
+        if names:
+            lines = ["# untracked files (not in git diff HEAD):"]
+            for name in names:
+                path = root / name
+                try:
+                    data = path.read_bytes()
+                    digest = hashlib.sha256(data).hexdigest()
+                    lines.append(
+                        f"#   {name} size={len(data)} "
+                        f"sha256={digest}")
+                except OSError:
+                    lines.append(f"#   {name} (unreadable)")
+            section = "\n".join(lines) + "\n"
+            diff = (diff + "\n" + section) if diff else section
         diff_hash = hashlib.sha256(diff.encode("utf-8")).hexdigest()
     return {"commit": commit or "unknown", "dirty_tree": dirty,
             "diff": diff, "diff_hash": diff_hash}

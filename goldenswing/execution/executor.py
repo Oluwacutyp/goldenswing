@@ -134,6 +134,25 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
             False, message=f"symbol {request.symbol!r} is not a "
                            f"usable instrument name",
             reason_code="order.invalid_request")
+    # A pending order's price: 0/None is the documented
+    # "fall back to entry_ref" shape; a PRESENT but corrupt
+    # price (NaN/inf/negative/bool/junk) must refuse, never
+    # silently substitute entry_ref and rest at a level nobody
+    # chose (battery2: NaN/inf order_price placed at entry).
+    if getattr(request, "order_kind", "market") in ("limit", "stop"):
+        order_price = getattr(request, "order_price", 0.0)
+        is_fallback = order_price is None or (
+            not isinstance(order_price, bool)
+            and isinstance(order_price, (int, float))
+            and order_price == 0)
+        if not is_fallback and not (
+                isinstance(order_price, (int, float))
+                and _finite_positive(order_price)):
+            return OrderResult(
+                False, message=f"order_price {order_price!r} is "
+                               f"not a finite positive pending "
+                               f"price",
+                reason_code="order.invalid_price")
     magic = _integral(getattr(request, "magic", 0))
     if magic is None or magic < 0:
         return OrderResult(

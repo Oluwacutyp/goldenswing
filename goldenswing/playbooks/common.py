@@ -153,11 +153,15 @@ def simulate_exit(direction: int, entry: float, stop: float,
         # A corrupt bar in the walk voids the outcome: an inf
         # high mints a target fill, a NaN bar silently skips an
         # intrabar stop.  Unknown is dropped, never booked.
+        # Sound = finite positive + high >= low (the repo-wide
+        # seam): body-inside-range is NOT required — gap bars
+        # legitimately open outside the traded range on
+        # prev-close-stamped feeds, and requiring it silently
+        # dropped batch candidates live_signal had fired
+        # (battery2 turtle-soup parity break).
         if not all(np.isfinite(v) and v > 0
                    for v in (o[k], h[k], l[k], c[k])) \
-                or h[k] < l[k] \
-                or not l[k] <= o[k] <= h[k] \
-                or not l[k] <= c[k] <= h[k]:
+                or h[k] < l[k]:
             return None
         if direction == 1:
             if l[k] <= stop:
