@@ -42,7 +42,8 @@ TOUCH_TOL_ATR = 0.25     # H1 bar counts as a touch within this of edge
 MAX_OUTSIDE_CLOSES = 2   # H1 closes outside the band (last 60) before
 #                          the range is declared broken / expanding
 LOOKBACK_H1 = 120        # H1 bars scanned for touches (~5 days)
-COMPRESS_ATR_RATIO = 0.75  # recent ATR < this x longer ATR = compressed
+COMPRESS_ATR_RATIO = 0.75
+_INF = float("inf")  # recent ATR < this x longer ATR = compressed
 
 
 def _fin_pos(value) -> float | None:
@@ -309,6 +310,34 @@ def _ewm_atr(trs: list[float], period: int = 14) -> float:
     return float(ema)
 
 
+def _float_columns(frame, names):
+    """Float column views via one whole-frame matrix extraction.
+
+    ``frame[name].to_numpy(dtype=float)`` per column pays pandas
+    ``__getitem__`` + ``to_numpy`` machinery (~25us) per column;
+    the range path extracts 10 columns per bar (scan + H4 feed +
+    H1 feed).  ``frame.to_numpy(dtype=float)`` is a view of the
+    consolidated block when every column is float64, and the
+    per-column values are identical either way (same float
+    conversion, strided views).  Returns None when the matrix
+    route cannot prove identical values — missing/duplicate
+    column names, a non-float-convertible extra column, junk
+    shapes — and the caller falls back to its original path,
+    whose verdict (success or absent) is then preserved.
+    """
+    try:
+        positions = [frame.columns.get_loc(name) for name in names]
+        if any(isinstance(pos, bool) or not isinstance(pos, int)
+               for pos in positions):
+            return None
+        matrix = frame.to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001 — caller fallback decides
+        return None
+    if matrix.ndim != 2 or matrix.shape[0] != len(frame):
+        return None
+    return [matrix[:, pos] for pos in positions]
+
+
 class RangeDetector:
     """Incremental range detector — the O(n) replacement for
     calling :func:`detect_range` on a growing prefix per bar.
@@ -354,10 +383,12 @@ class RangeDetector:
         self._h4_high: list[float] = []
         self._h4_low: list[float] = []
         self._h4_last_ts = None
+        self._h4_last_ns: int | None = None
         self._swing_highs: list[tuple[int, float]] = []
         self._swing_lows: list[tuple[int, float]] = []
         self._h1: list[tuple[float, float, float]] = []  # (h, l, c)
         self._h1_last_ts = None
+        self._h1_last_ns: int | None = None
         self._atr = 0.0  # pandas-EWM value once count >= 14
         self._ema = 0.0  # EWM recursion seeded at the first TR
         self._atr_count = 0
@@ -367,25 +398,189 @@ class RangeDetector:
     # ------------------------------------------------------------ feed
     def update(self, h4, h1) -> None:
         """Append newly closed bars from full ``h4`` / ``h1`` frames."""
+        self.update_upto(h4, None, h1, None)
+
+    def update_upto(self, h4, h4_count, h1, h1_count) -> None:
+        """Append bars from frame PREFIXES ``h4[:h4_count]`` /
+        ``h1[:h1_count]`` (``None`` count = whole frame).
+
+        The range playbooks' causal cut used to materialise
+        ``h4.iloc[:pos]`` + ``df.iloc[:j+1]`` DataFrames on every
+        bar and this method then re-sliced them (``iloc[start:]``
+        + per-column ``__getitem__``): ~0.9ms of pandas machinery
+        per call with zero new bars, paid per bar per range
+        playbook (the scan recomputes whenever the cached range
+        is None, i.e. most bars).  The fast core below reads the
+        same values from column views + the index's int64-ns
+        array and appends exactly the bars the slice path would:
+        monotonic no-NaT DatetimeIndex, bars with ts <= last seen
+        skipped (first of a duplicate stamp wins), corrupt bar =
+        NaN placeholder, identical ATR recursion arithmetic.
+        Anything degenerate (junk/non-monotonic/NaT clock, mixed
+        naive/aware feeds, missing/duplicate/non-numeric columns)
+        falls back to the original slice path verbatim.
+        """
+        self._feed_h4(h4, h4_count)
+        self._feed_h1(h1, h1_count)
+
+    @staticmethod
+    def _prefix_count(frame, count) -> int | None:
+        """Validated prefix length, or None = use the slow path."""
         try:
-            h4_len = len(h4) if h4 is not None else 0
+            total = len(frame) if frame is not None else 0
         except Exception:  # noqa: BLE001
-            h4_len = 0
-        if h4_len:
+            return None
+        if count is None:
+            return total
+        if isinstance(count, bool) or not isinstance(count, int):
+            return None
+        return min(max(count, 0), total)
+
+    def _fast_index(self, frame, last_ts):
+        """int64-ns index array if the fast core may read ``frame``.
+
+        Requires a monotonic, NaT-free DatetimeIndex whose
+        naive/aware shape matches the last accepted stamp (a
+        mixed feed's comparisons raise in the slow path and every
+        bar is skipped there — that verdict is preserved by
+        falling back, never by comparing raw ns across shapes).
+        """
+        idx = getattr(frame, "index", None)
+        if not isinstance(idx, pd.DatetimeIndex) \
+                or idx.hasnans or not idx.is_monotonic_increasing:
+            return None
+        if last_ts is not None and (
+                not isinstance(last_ts, pd.Timestamp)
+                or (last_ts.tzinfo is None) != (idx.tz is None)):
+            return None
+        return idx.asi8
+
+    @staticmethod
+    def _columns(frame, names):
+        """Float column views, or None (slow path decides)."""
+        return _float_columns(frame, names)
+
+    def _feed_h4(self, h4, count) -> None:
+        n = self._prefix_count(h4, count)
+        if n is None:
+            self._feed_h4_slow(h4, count)
+            return
+        if not n:
+            return
+        ns = self._fast_index(h4, self._h4_last_ts)
+        cols = self._columns(h4, ("high", "low")) \
+            if ns is not None else None
+        if cols is None:
+            self._feed_h4_slow(h4, count)
+            return
+        highs, lows = cols
+        last_ns = self._h4_last_ns
+        start = int(ns.searchsorted(last_ns, side="right")) \
+            if last_ns is not None else 0
+        start = min(start, n)
+        h4_high = self._h4_high
+        h4_low = self._h4_low
+        nan = float("nan")
+        accepted = -1
+        for i in range(start, n):
+            t = int(ns[i])
+            if last_ns is not None and t <= last_ns:
+                continue
+            last_ns = t
+            accepted = i
+            hi = float(highs[i])
+            lo = float(lows[i])
+            # _sound_bar(hi, lo, hi), inlined (0 < x < inf is
+            # finite-and-positive; NaN fails both comparisons).
+            if 0 < hi < _INF and 0 < lo < _INF and hi >= lo:
+                h4_high.append(hi)
+                h4_low.append(lo)
+            else:
+                h4_high.append(nan)
+                h4_low.append(nan)
+        if accepted >= 0:
+            self._h4_last_ns = last_ns
+            self._h4_last_ts = h4.index[accepted]
+        self._confirm_new_swings()
+
+    def _feed_h1(self, h1, count) -> None:
+        n = self._prefix_count(h1, count)
+        if n is None:
+            self._feed_h1_slow(h1, count)
+            return
+        if not n:
+            return
+        ns = self._fast_index(h1, self._h1_last_ts)
+        cols = self._columns(h1, ("high", "low", "close")) \
+            if ns is not None else None
+        if cols is None:
+            self._feed_h1_slow(h1, count)
+            return
+        highs, lows, closes = cols
+        last_ns = self._h1_last_ns
+        start = int(ns.searchsorted(last_ns, side="right")) \
+            if last_ns is not None else 0
+        start = min(start, n)
+        bars = self._h1
+        trs = self._trs
+        prev_close = self._prev_close
+        ema = self._ema
+        atr_count = self._atr_count
+        nan = float("nan")
+        accepted = -1
+        for i in range(start, n):
+            t = int(ns[i])
+            if last_ns is not None and t <= last_ns:
+                continue
+            last_ns = t
+            accepted = i
+            high = float(highs[i])
+            low = float(lows[i])
+            close = float(closes[i])
+            # _sound_bar(high, low, close), inlined.
+            if not (0 < high < _INF and 0 < low < _INF
+                    and 0 < close < _INF and high >= low):
+                bars.append((nan, nan, nan))
+                continue
+            bars.append((high, low, close))
+            if prev_close is None:
+                tr = high - low
+            else:
+                tr = max(high - low,
+                         abs(high - prev_close),
+                         abs(low - prev_close))
+            prev_close = close
+            trs.append(tr)
+            if len(trs) > 40:
+                trs.pop(0)
+            atr_count += 1
+            if atr_count == 1:
+                ema = float(tr)
+            else:
+                ema = (tr / 14.0 + (13.0 / 14.0) * ema)
+        if accepted >= 0:
+            self._h1_last_ns = last_ns
+            self._h1_last_ts = h1.index[accepted]
+            self._prev_close = prev_close
+            self._ema = ema
+            self._atr = ema
+            self._atr_count = atr_count
+
+    def _feed_h4_slow(self, h4, count) -> None:
+        """Original slice path (degenerate shapes only)."""
+        try:
+            total = len(h4) if h4 is not None else 0
+        except Exception:  # noqa: BLE001
+            total = 0
+        if count is not None and isinstance(count, int) \
+                and not isinstance(count, bool):
+            total = min(max(count, 0), total)
+            try:
+                h4 = h4.iloc[:total]
+            except Exception:  # noqa: BLE001
+                return
+        if total:
             idx = h4.index
-            # INCREMENTAL JUMP (gs-clock pass): the old loop walked
-            # the WHOLE frame on every call to find the few new
-            # bars — O(n) per call with pandas scalar indexing, so
-            # a full-history fast-forward was O(n^2) and the
-            # runner warmup (2000 H1 bars x 4 range playbooks)
-            # stalled past 300s in this VM.  searchsorted finds
-            # the first bar newer than the last seen timestamp in
-            # O(log n); semantics are identical (bars with
-            # ts <= last_ts are skipped, in order).  Non-monotonic
-            # frames fall back to the full scan.  Values come from
-            # numpy slices, not per-bar iloc: a fresh full feed
-            # (the sweep-eval path re-feeds ~6000 bars per scan)
-            # paid ~80us per iloc in this VM.
             start = 0
             if self._h4_last_ts is not None:
                 try:
@@ -411,9 +606,8 @@ class RangeDetector:
                 except Exception:  # noqa: BLE001,S112 — bad clock absent
                     continue
                 self._h4_last_ts = ts
-                # Corrupt bar = absent (NaN placeholder
-                # keeps swing positions honest; it can
-                # neither confirm nor be confirmed).
+                self._h4_last_ns = ts.value \
+                    if isinstance(ts, pd.Timestamp) else None
                 if _sound_bar(hi, lo, hi):
                     self._h4_high.append(float(hi))
                     self._h4_low.append(float(lo))
@@ -421,11 +615,21 @@ class RangeDetector:
                     self._h4_high.append(float("nan"))
                     self._h4_low.append(float("nan"))
             self._confirm_new_swings()
+
+    def _feed_h1_slow(self, h1, count) -> None:
+        """Original slice path (degenerate shapes only)."""
         try:
-            h1_len = len(h1) if h1 is not None else 0
+            total = len(h1) if h1 is not None else 0
         except Exception:  # noqa: BLE001
-            h1_len = 0
-        if h1_len:
+            total = 0
+        if count is not None and isinstance(count, int) \
+                and not isinstance(count, bool):
+            total = min(max(count, 0), total)
+            try:
+                h1 = h1.iloc[:total]
+            except Exception:  # noqa: BLE001
+                return
+        if total:
             idx = h1.index
             start = 0
             if self._h1_last_ts is not None:
@@ -454,13 +658,12 @@ class RangeDetector:
                 except Exception:  # noqa: BLE001,S112 — bad clock absent
                     continue
                 self._h1_last_ts = ts
+                self._h1_last_ns = ts.value \
+                    if isinstance(ts, pd.Timestamp) else None
                 high = float(high)
                 low = float(low)
                 close = float(close)
                 if not _sound_bar(high, low, close):
-                    # Absent bar: placeholder only — no
-                    # touch, no outside close, no ATR
-                    # poison, prev_close stays honest.
                     nan = float("nan")
                     self._h1.append((nan, nan, nan))
                     continue
@@ -476,16 +679,13 @@ class RangeDetector:
                 if len(self._trs) > 40:
                     self._trs.pop(0)
                 self._atr_count += 1
-                # pandas EWM (adjust=False, alpha=1/14) seeded at
-                # the first TR — tracked from bar 1 so the value
-                # at bar 14+ matches atr14 exactly. Below 14 bars
-                # atr14 returns the mean instead (see detect()).
                 if self._atr_count == 1:
                     self._ema = float(tr)
                 else:
                     self._ema = (tr / 14.0
                                  + (13.0 / 14.0) * self._ema)
                 self._atr = self._ema
+
 
     def _confirm_new_swings(self) -> None:
         """Confirm swings that became confirmable with the new bars.
@@ -536,16 +736,26 @@ class RangeDetector:
         width = float(high - low)
         if width < self.min_width_atr * atr_h1:
             return None
+        # One pass over the touch tail; the outside-close window
+        # (last 60) is its suffix.  NaN placeholders compare
+        # False everywhere, exactly as the three generator sums
+        # this replaces counted them.
         tail = self._h1[-LOOKBACK_H1:]
         tol = TOUCH_TOL_ATR * atr_h1
-        touches_high = sum(1 for h, _l, _c in tail if h >= high - tol)
-        touches_low = sum(1 for _h, l, _c in tail if l <= low + tol)
+        high_band = high - tol
+        low_band = low + tol
+        outside_from = len(tail) - 60
+        touches_high = touches_low = outside = 0
+        for i, (h, l, c) in enumerate(tail):
+            if h >= high_band:
+                touches_high += 1
+            if l <= low_band:
+                touches_low += 1
+            if i >= outside_from and (c > high or c < low):
+                outside += 1
         if touches_high < self.min_touches \
                 or touches_low < self.min_touches:
             return None
-        recent = self._h1[-60:]
-        outside = sum(1 for _h, _l, c in recent
-                      if c > high or c < low)
         if outside > MAX_OUTSIDE_CLOSES:
             return None
         recent_atr = _ewm_atr(self._trs[-20:])

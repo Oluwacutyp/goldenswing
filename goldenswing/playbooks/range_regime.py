@@ -70,7 +70,8 @@ import pandas as pd
 from ..backtest.harness import COST_PER_OZ, HORIZON, Outcome, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
-from ..live.range import RangeDef, RangeDetector, detect_range
+from ..live.range import (RangeDef, RangeDetector,
+                          _float_columns, detect_range)
 from ..live.shared_mechanisms import R_FLOOR
 from .base import Candidate, EngineContext, Playbook
 
@@ -81,6 +82,7 @@ RANGE_RECOMPUTE_BARS = 24  # candidates(): range cache refresh cadence
 # trail shape (trigger 1.5R, distance 1.0R).
 RANGE_TRAIL_TRIGGER_R = 1.5
 RANGE_TRAIL_DIST_R = 1.0
+_INF = float("inf")
 
 
 def _fin_pos(value) -> float | None:
@@ -506,26 +508,22 @@ class _RangeBase(Playbook):
                 return None
         except Exception:  # noqa: BLE001 — degenerate absent
             return None
-        h1_close = df.index[j] + pd.Timedelta(minutes=60)
-        # CAUSAL SLICE (gs-clock pass): only H4 bars CLOSED by H1
-        # bar ``j`` (open-stamped: index + 240min <= H1 close)
-        # feed the detector — no lookahead.  The old boolean
-        # mask rebuilt a ~4200-row COPY on every recompute, so a
-        # full-history scan paid O(H4) per _range_upto call
-        # (24k calls / ~95M rows seen in the startup sweep path).
-        # searchsorted gives the identical cut as an O(1) slice
-        # view; non-monotonic frames fall back to the mask.
-        cutoff = h1_close - pd.Timedelta(minutes=240)
-        try:
-            if self._h4.index.is_monotonic_increasing:
-                pos = int(self._h4.index.searchsorted(cutoff,
-                                                      side="right"))
-                h4_closed = self._h4.iloc[:pos]
-            else:
-                h4_closed = self._h4[self._h4.index <= cutoff]
-        except Exception:
-            h4_closed = self._h4[self._h4.index <= cutoff]
-        self._detector.update(h4_closed, df.iloc[:j + 1])
+        # CAUSAL CUT (gs-clock pass): only H4 bars CLOSED by H1
+        # bar ``j`` (open-stamped: index + 240min <= H1 close =
+        # index[j] + 60min, i.e. index <= index[j] - 180min) feed
+        # the detector — no lookahead.  The cut is a prefix COUNT
+        # from an int64-ns searchsorted; no DataFrame slice is
+        # materialised (the iloc slices + the detector re-slicing
+        # them cost ~0.9ms per call in pandas machinery, paid per
+        # bar per range playbook whenever the cached range is
+        # None).  Validation above already proved both clocks
+        # monotonic and NaT-free, so the ns cut is the identical
+        # cut the Timestamp searchsorted gave.
+        cutoff_ns = int(df.index.asi8[j]) - 180 * 60 * 1_000_000_000
+        pos = int(self._h4.index.asi8.searchsorted(cutoff_ns,
+                                  side="right")) \
+            if cutoff_ns >= -9_223_372_036_854_775_808 else 0
+        self._detector.update_upto(self._h4, pos, df, j + 1)
         return self._detector.detect()
 
     def _scan(self, df, start: int, end: int):
@@ -541,14 +539,55 @@ class _RangeBase(Playbook):
                 or isinstance(end, bool) \
                 or not isinstance(end, int):
             return
+        start = max(0, start)
         try:
-            o, h, l, c = _arrays(df)
-            vols = df["volume"].to_numpy(dtype=float) \
-                if "volume" in df.columns else None
+            end = min(end, len(df) - 1)
         except Exception:  # noqa: BLE001 — degenerate absent
             return
-        start = max(0, start)
-        end = min(end, len(c) - 1)
+        if end < start:
+            return
+        # Window fast path: every detector reads at most the 20
+        # bars before ``j`` (QM head search / absorption volume),
+        # so on a short scan (the live per-bar call) the full
+        # frame's sound-mask in _arrays is O(frame) work for a
+        # <=21-bar read.  Column views + a soundness pre-check of
+        # exactly the window the detectors can touch give the
+        # identical arrays _arrays would (views when clean; a
+        # corrupt bar OUTSIDE the window is never read).  Any
+        # corrupt bar inside the window, or any extraction
+        # failure, falls back to the full _arrays path verbatim.
+        arrays = None
+        lo = max(0, start - 20)
+        if end - lo <= 256:
+            try:
+                names = ("open", "high", "low", "close", "volume") \
+                    if "volume" in df.columns else \
+                    ("open", "high", "low", "close")
+                cols = _float_columns(df, names)
+                if cols is not None:
+                    o, h, l, c = cols[:4]
+                    vols = cols[4] if len(cols) > 4 else None
+                    sound = True
+                    for i in range(lo, end + 1):
+                        oi, hi, li, ci = o[i], h[i], l[i], c[i]
+                        if not (0 < oi < _INF and 0 < hi < _INF
+                                and 0 < li < _INF and 0 < ci < _INF
+                                and hi >= li):
+                            sound = False
+                            break
+                    if sound:
+                        arrays = (o, h, l, c, vols)
+            except Exception:  # noqa: BLE001 — full path decides
+                arrays = None
+        if arrays is None:
+            try:
+                o, h, l, c = _arrays(df)
+                vols = df["volume"].to_numpy(dtype=float) \
+                    if "volume" in df.columns else None
+            except Exception:  # noqa: BLE001 — degenerate absent
+                return
+        else:
+            o, h, l, c, vols = arrays
         cached: RangeDef | None = None
         cached_at = -1
         for j in range(start, end + 1):

@@ -313,23 +313,29 @@ def test_range_h4_slice_is_causal_to_h1_close():
     pb.set_h4_frame(h4)
     captured = {}
 
-    def _capture(h4_closed, _h1_prefix):
-        captured["h4"] = h4_closed
+    def _capture(h4_frame, h4_count, _h1_frame, _h1_count):
+        captured["h4"] = h4_frame
+        captured["count"] = h4_count
 
-    pb._detector.update = _capture
+    # Rangeperf lane: _range_upto now passes a causal prefix
+    # COUNT (update_upto) instead of materialising the sliced
+    # frame; the causality property pinned is identical — the
+    # last fed H4 stamp is <= cutoff and the next is past it.
+    pb._detector.update_upto = _capture
     j = 20
     pb._range_upto(h1, j)
-    closed = captured["h4"]
-    assert len(closed) > 0
+    closed_count = captured["count"]
+    assert closed_count > 0
     # H1 bar j closes at index[j] + 60min; only H4 bars with
     # index + 240min <= that close feed the detector.
     cutoff = h1.index[j] + pd.Timedelta(minutes=60) \
         - pd.Timedelta(minutes=240)
-    assert closed.index.max() <= cutoff
+    assert h4.index[closed_count - 1] <= cutoff
     # Non-vacuous: the H4 frame extends past the cutoff, and
     # those later bars were excluded.
     assert h4.index.max() > cutoff
-    assert len(closed) < len(h4)
+    assert closed_count < len(h4)
+    assert h4.index[closed_count] > cutoff
 
 
 # ------------------------------------------------------------ evidence map
