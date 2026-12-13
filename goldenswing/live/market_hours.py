@@ -34,3 +34,19 @@ def xauusd_market_open(now: datetime | None = None) -> bool:
     if weekday == 4:  # Friday ET: closes 17:00, no reopen
         return t < _CLOSE
     return not (_CLOSE <= t < _OPEN)  # daily break
+
+
+def seconds_since_market_open(now: datetime | None = None) -> float | None:
+    """Seconds since the most recent open transition, or None when
+    the market is closed.  Sunday/daily open is 18:00 ET."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if not xauusd_market_open(now):
+        return None
+    ny = now.astimezone(_NY)
+    opened = ny.replace(hour=18, minute=0, second=0, microsecond=0)
+    if ny.time() < _OPEN:  # after midnight ET, opened yesterday 18:00
+        from datetime import timedelta
+        opened -= timedelta(days=1)
+    return (ny - opened).total_seconds()

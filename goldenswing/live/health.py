@@ -44,7 +44,14 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from .market_hours import xauusd_market_open
+from .market_hours import seconds_since_market_open, xauusd_market_open
+
+#: Grace after a calendar open (Sunday 18:00 ET / daily reopen):
+#: the last tick predates the weekend/daily pause, so it reads
+#: stale the instant the market opens, before the first new tick
+#: can arrive.  Inside the grace that is the expected pause, not
+#: a feed failure (Monday-open lane 2026-12-12).
+OPEN_GRACE_SEC = 180.0
 
 #: Ticks older than this are stale (market hours; the pump delivers
 #: continuously while the market is open).
@@ -154,10 +161,17 @@ class HealthMonitor:
         age = self.tick_age_sec(now)
         known_closed = (self._market_open is False
                         or not xauusd_market_open(now))
+        since_open = seconds_since_market_open(now)
+        opening = (since_open is not None
+                   and since_open <= OPEN_GRACE_SEC)
         if age is None:
-            return "closed_expected" if known_closed else "no_ticks"
+            return ("closed_expected" if known_closed or opening
+                    else "no_ticks")
         if age <= self.tick_stale_sec:
             return "live"
+        if opening and age > since_open:
+            # Last tick predates the open: expected pause.
+            return "closed_expected"
         return "closed_expected" if known_closed else "stale"
 
     def latency_stats(self) -> dict:
