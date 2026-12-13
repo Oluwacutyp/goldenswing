@@ -27,7 +27,9 @@ import numpy as np
 import pandas as pd
 
 from ..heikin_ashi import valid_ohlc
-from . import indicators, sessions
+from . import indicators
+from .session_timeframes import tag_sessions as _dst_tag_sessions
+from .session_timeframes import trading_day_keys as _trading_day_keys
 from .state import (
     FairValueGap,
     FlipLevel,
@@ -260,15 +262,25 @@ class MarketReader:
         ema50 = close_s.ewm(span=50, adjust=False).mean().to_numpy()
 
         index = index_utc
-        sess_names, sess_kz = sessions.tag_sessions(index_utc)
+        # DST-aware session/killzone (session_timeframes is the
+        # authority; the legacy fixed-UTC reader.sessions was an
+        # hour wrong all summer and is backtest-only).  State
+        # killzone stays a bool for its live consumers.
+        _sess_names, _sess_kz = _dst_tag_sessions(index_utc)
+        sess_names = _sess_names
+        sess_kz = [k is not None for k in _sess_kz]
 
         # ---- daily (higher-timeframe) context, completed days only -----
-        bar_day = index_utc.normalize()
+        # Trading day (18:00 ET reopen), not UTC calendar date:
+        # UTC grouping split every session into two fragment
+        # "days" (322 fragments vs 267 trading days on the export).
+        bar_day = _trading_day_keys(index_utc)
         snap_by_day = self._daily_snapshots(df, bar_day, cfg)
         # Perf3 locals: per-bar list reads instead of
         # DatetimeIndex/ndarray scalar construction.
         bar_days = list(bar_day)
-        bar_dates = [ts.date() for ts in index_utc]
+        bar_dates = [ts.date() if not pd.isna(ts) else None
+                     for ts in bar_day]
         index_list = list(index_utc)
         atr_list = atr_arr.tolist()
         atr_pct_list = atr_pct.tolist()
@@ -519,7 +531,7 @@ class MarketReader:
     # -- daily context -------------------------------------------------------
     def _daily_snapshots(self, df: pd.DataFrame, bar_day: pd.DatetimeIndex,
                          cfg: ReaderConfig) -> dict:
-        """Per-calendar-day (UTC) bias snapshots built from COMPLETED days.
+        """Per-trading-day bias snapshots built from COMPLETED days.
 
         Returns {day: (daily_bias, daily_trend, last_d1_swing_high,
         last_d1_swing_low)} where the entry for day ``j`` uses only days
@@ -528,9 +540,8 @@ class MarketReader:
         of confirmed swings, and a close-vs-EMA50 tilt while the daily
         structure is still "range".
 
-        Note: GC=F trades nearly 24h, so a "day" here is the UTC calendar
-        date of the hourly bars — an approximation of the futures daily
-        candle, documented as such.
+        ``bar_day`` is the NY trading-day key (18:00 ET reopen)
+        per bar — the real session candle, not a UTC fragment.
         """
         if len(df) == 0:
             return {}

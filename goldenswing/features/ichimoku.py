@@ -17,6 +17,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ..reader.session_timeframes import trading_day_close_ns, trading_day_keys
 from .common import bar_duration, cleaned_frame, ohlcv_arrays, rolling_max, rolling_min
 from .config import FeatureConfig
 from .state import IchimokuState
@@ -44,7 +45,9 @@ def _d1_cloud_loop(df: pd.DataFrame, cfg: FeatureConfig,
     d = _cleaned_fn().copy(deep=False) \
         if _cleaned_fn is not None else cleaned_frame(df)
     d.index = idx
-    sub = d.resample("1D", origin="start_day").agg(
+    # Trading-day bars (18:00 ET reopen), not UTC calendar days:
+    # UTC resample split every session into two fragment candles.
+    sub = d.groupby(trading_day_keys(idx)).agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}
     ).dropna(subset=["open", "high", "low", "close"])
     n = len(df)
@@ -68,7 +71,7 @@ def _d1_cloud_loop(df: pd.DataFrame, cfg: FeatureConfig,
             tops.append(float("nan"))
             bots.append(float("nan"))
             bulls.append(False)
-    known_at = (sub.index + pd.Timedelta(days=1)).to_numpy()
+    known_at = trading_day_close_ns(sub.index)
     keys = (idx + bar_duration(idx)).to_numpy()
     pos_idx = np.searchsorted(known_at, keys, side="right") - 1
     close = ohlcv_arrays(df)["close"]
@@ -191,13 +194,16 @@ def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig,
     d = _cleaned_fn().copy(deep=False) \
         if _cleaned_fn is not None else cleaned_frame(df)
     d.index = idx
-    sub = d.resample("1D", origin="start_day").agg(
+    # Trading-day bars (18:00 ET reopen), not UTC calendar days:
+    # UTC resample split every session into two fragment candles.
+    sub = d.groupby(trading_day_keys(idx)).agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}
     ).dropna(subset=["open", "high", "low", "close"])
     n = len(df)
     if len(sub) == 0:
         return ["unknown"] * n, [False] * n
-    if int(sub.index.asi8.max()) > _I64_MAX - _DAY_NS:
+    if len(sub) and int(trading_day_close_ns(sub.index).max()) \
+            > _I64_MAX - _DAY_NS:
         return _d1_cloud_loop(df, cfg, _cleaned_fn)
     hi = sub["high"].to_numpy(dtype=float)
     lo = sub["low"].to_numpy(dtype=float)
@@ -214,7 +220,7 @@ def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig,
     tops = np.where(sb > sa, sb, sa)
     bots = np.where(sb < sa, sb, sa)
     bulls = sa > sb
-    known_at = sub.index.asi8 + _DAY_NS
+    known_at = trading_day_close_ns(sub.index)
     keys = idx.asi8 + bar_duration(idx).value
     pos_idx = np.searchsorted(known_at, keys, side="right") - 1
     close = ohlcv_arrays(df)["close"]

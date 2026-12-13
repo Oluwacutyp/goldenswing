@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from ..reader.reader import MarketReader
+from ..reader.session_timeframes import trading_day_close_ns, trading_day_keys
 from .common import bar_duration, cleaned_frame, finite_positive
 from .state import MTFState
 
@@ -32,14 +33,27 @@ def _htf_states(df: pd.DataFrame, rule: str, _cleaned_fn=None):
     swing-low list) for one resampled timeframe."""
     cleaned = _cleaned_fn() if _cleaned_fn is not None \
         else cleaned_frame(df)
-    resampled = cleaned.resample(rule, origin="start_day")
-    sub = resampled.agg(_AGG)
-    sub.loc[resampled["volume"].count() == 0, "volume"] = float("nan")
-    sub = sub.dropna(subset=["open", "high", "low", "close"])
-    if len(sub) == 0:
-        return None
-    states = MarketReader().read(sub)
-    known_at = (sub.index + _SPANS[rule]).asi8
+    if rule == "1D":
+        # Trading-day bars (18:00 ET reopen), known at the
+        # 17:00 ET close — UTC resample split every session
+        # into two fragment candles (322 vs 267 on the export).
+        grouped = cleaned.groupby(trading_day_keys(cleaned.index))
+        sub = grouped.agg(_AGG)
+        sub.loc[grouped["volume"].count() == 0, "volume"] = float("nan")
+        sub = sub.dropna(subset=["open", "high", "low", "close"])
+        if len(sub) == 0:
+            return None
+        states = MarketReader().read(sub)
+        known_at = trading_day_close_ns(sub.index)
+    else:
+        resampled = cleaned.resample(rule, origin="start_day")
+        sub = resampled.agg(_AGG)
+        sub.loc[resampled["volume"].count() == 0, "volume"] = float("nan")
+        sub = sub.dropna(subset=["open", "high", "low", "close"])
+        if len(sub) == 0:
+            return None
+        states = MarketReader().read(sub)
+        known_at = (sub.index + _SPANS[rule]).asi8
     trends = [s.trend for s in states]
     biases = [s.bias if s.bias in (1, -1) else 0 for s in states]
     def _swing_price(swings):

@@ -100,6 +100,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 TOKYO = ZoneInfo("Asia/Tokyo")
@@ -213,11 +214,68 @@ def session_of(ts) -> tuple[str, str | None]:
 
 
 def tag_sessions(index) -> tuple[list[str], list[str | None]]:
-    """Vectorised (session, killzone) labelling for a DatetimeIndex."""
+    """Vectorised (session, killzone) labelling for a DatetimeIndex.
+
+    Identical verdicts to the session_of loop (parity-pinned in
+    tests incl. both DST transitions): the five boundaries occur
+    in fixed order every day, so "latest boundary wins" is the
+    wall-clock window partition below, each window read on its
+    own zone's clock.  Non-DatetimeIndex input keeps the scalar
+    path.  NaT bars are ("off", None) — absent, never guessed."""
     names: list[str] = []
     kzs: list[str | None] = []
     if index is None or isinstance(index, (str, bytes)):
         return names, kzs
+    if isinstance(index, pd.DatetimeIndex):
+        idx = index
+        if idx.tz is None:
+            idx = idx.tz_localize(UTC)
+        if len(idx) == 0:
+            return names, kzs
+
+        # Latest-boundary instants by offset arithmetic: local
+        # midnight (naive ns) + wall - zone offset.  The offset
+        # read at the bar equals the offset at its boundary
+        # candidate except within a day of a DST transition;
+        # those bars (offset differs from a neighbour's) are
+        # recomputed on the exact scalar path below.
+        day_ns = 86_400_000_000_000
+        asi8 = idx.asi8
+        bounds = []
+        suspect = np.zeros(len(idx), dtype=bool)
+        for zone, wall in ((TOKYO, ASIA_OPEN), (LONDON, LONDON_OPEN),
+                           (NEW_YORK, NY_OPEN), (LONDON, LONDON_CLOSE),
+                           (NEW_YORK, NY_CLOSE)):
+            offset = idx.tz_convert(zone).tz_localize(None).asi8 - asi8
+            if len(idx) > 1 and idx.is_monotonic_increasing:
+                # Bars within 36h of a transition instant take
+                # the exact scalar path (offset-at-bar may differ
+                # from offset-at-candidate there).
+                for c in np.flatnonzero(offset[1:] != offset[:-1]):
+                    lo = np.searchsorted(
+                        asi8, asi8[c] - 36 * 3_600_000_000_000)
+                    hi = np.searchsorted(
+                        asi8, asi8[c + 1] + 36 * 3_600_000_000_000)
+                    suspect[lo:hi] = True
+            midnight = (asi8 + offset) // day_ns * day_ns
+            cand = midnight + (wall.hour * 60 + wall.minute) \
+                * 60_000_000_000 - offset
+            bounds.append(np.where(cand > asi8, cand - day_ns, cand))
+        pick = np.argmax(np.column_stack(bounds), axis=1)
+        names_arr = np.array([SESSIONS[i] for i in pick], dtype=object)
+        ny_wall = idx.tz_convert(NEW_YORK)
+        ny = np.asarray(ny_wall.hour) * 60 + np.asarray(ny_wall.minute)
+        kz_arr = np.full(len(idx), None, dtype=object)
+        kz_arr[(ny >= 120) & (ny < 300)] = "london_kz"
+        kz_arr[(ny >= 420) & (ny < 600)] = "ny_kz"
+        if not idx.is_monotonic_increasing:
+            suspect[:] = True
+        for i in np.flatnonzero(suspect & ~np.asarray(idx.isna())):
+            names_arr[i], kz_arr[i] = session_of(idx[i])
+        nat = np.asarray(idx.isna())
+        names_arr[nat] = "off"
+        kz_arr[nat] = None
+        return names_arr.tolist(), kz_arr.tolist()
     try:
         iterator = iter(index)
     except TypeError:
@@ -227,6 +285,44 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         names.append(n)
         kzs.append(k)
     return names, kzs
+
+
+def trading_day_keys(index) -> pd.DatetimeIndex:
+    """NY trading-day date per bar (tz-naive normalized).
+
+    The trading day opens at the 18:00 ET reopen: bars at/after
+    18:00 ET belong to the NEXT calendar date's trading day
+    (Sunday 18:00 ET opens Monday).  Same convention as
+    live/day_context.trading_day_key — (NY wall + 6h) normalized —
+    kept here so the reader/features layer needs no live import.
+    NaT stays NaT."""
+    idx = index
+    if not isinstance(idx, pd.DatetimeIndex):
+        idx = pd.to_datetime(idx, utc=True)
+    if idx.tz is None:
+        idx = idx.tz_localize(UTC)
+    return (idx.tz_convert(NEW_YORK) + pd.Timedelta(hours=6)) \
+        .normalize().tz_localize(None)
+
+
+def trading_day_ids(index) -> np.ndarray:
+    """Integer trading-day id per bar; NaT bars get unique
+    negative ids so each resets its own session instead of
+    grouping into a phantom day."""
+    keys = trading_day_keys(index)
+    days = np.asarray(keys.view("int64")) // 86_400_000_000_000
+    nat = np.asarray(keys.isna())
+    if nat.any():
+        days = days.copy()
+        days[nat] = -1 - np.arange(len(days))[nat]
+    return days
+
+
+def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
+    """Instant (int64 ns UTC) a trading day completes: 17:00 ET
+    on its key date (the daily close; reopen is 18:00)."""
+    close_wall = keys + pd.Timedelta(hours=17)
+    return close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8
 
 
 @dataclass(frozen=True)

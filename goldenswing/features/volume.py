@@ -10,8 +10,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .common import ohlcv_arrays, rolling_max, rolling_mean, rolling_min, \
-    utc_day_starts
+from ..reader.session_timeframes import trading_day_ids
+from .common import ohlcv_arrays, rolling_max, rolling_min
 from .config import FeatureConfig
 from .state import VolumeState
 
@@ -35,11 +35,14 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
     with np.errstate(invalid="ignore", divide="ignore"):
         rvol = np.where(finite_pos & (mean_vol > 0), vol / mean_vol, np.nan)
 
-    # session (UTC day) VWAP on typical price, zero-volume bars carried
-    # at the running VWAP (or the close before any volume prints).
+    # Session VWAP on typical price, resetting at the 18:00 ET
+    # trading-day reopen (UTC-midnight reset split the session
+    # and flipped the VWAP side on 337/6,123 export bars);
+    # zero-volume bars carried at the running VWAP (or the close
+    # before any volume prints).
     tp = (a["high"] + a["low"] + a["close"]) / 3.0
-    days = utc_day_starts(df.index if isinstance(df.index, pd.DatetimeIndex)
-                          else pd.to_datetime(df.index, utc=True))
+    days = trading_day_ids(df.index if isinstance(df.index, pd.DatetimeIndex)
+                           else pd.to_datetime(df.index, utc=True))
     vwap = np.full(n, np.nan)
     cum_pv = cum_v = 0.0
     cur_day = None
