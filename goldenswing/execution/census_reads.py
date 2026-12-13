@@ -127,7 +127,10 @@ def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
     if census.get("status") != "recorded":
         return [], {
             "status": "not_recorded",
-            "reason": str(census.get("reason") or "census unavailable"),
+            "reason": (census.get("reason")
+                       if isinstance(census.get("reason"), str)
+                       and census.get("reason")
+                       else "census unavailable"),
             "voted": [],
             "recorded_only": dict(RECORDED_ONLY_REASONS),
         }

@@ -65,7 +65,10 @@ _EVIDENCE_WINDOW = 600
 
 
 def _num(v):
-    """JSON-safe float or None (NaN/inf collapse to None)."""
+    """JSON-safe float or None.  Bool/string are corrupt, never
+    coerced into a recorded number; NaN/inf collapse to None."""
+    if isinstance(v, (bool, str, bytes)):
+        return None
     try:
         f = float(v)
     except (TypeError, ValueError):
@@ -73,26 +76,107 @@ def _num(v):
     return f if np.isfinite(f) else None
 
 
+def _exact_int(v, allowed=None):
+    """Exact integer or None: bool/float-fraction/string junk is
+    absent, never truncated into a direction or bar index."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, np.integer)) or (
+            isinstance(v, float) and np.isfinite(v)
+            and float(v).is_integer()):
+        out = int(v)
+    else:
+        return None
+    if allowed is not None and out not in allowed:
+        return None
+    return out
+
+
+def _str_or_none(v):
+    return v if isinstance(v, str) and v else None
+
+
+def _sound_frame(frame):
+    """The frame as census evidence may read it, or None.
+
+    A census read is stamped with its last bar: the index must
+    be a real, monotonic clock (an unsorted frame's last row is
+    an old bar; a RangeIndex stamp is fabricated), OHLC must be
+    present once, and corrupt bars (non-numeric / non-finite /
+    non-positive / high<low) are absent — dropped, never read
+    as evidence.  Clean frames pass through unchanged."""
+    if not isinstance(frame, pd.DataFrame) or len(frame) < 2:
+        return None
+    if not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.hasnans \
+            or not frame.index.is_monotonic_increasing:
+        return None
+    cols = list(frame.columns)
+    if any(cols.count(c) != 1
+           for c in ("open", "high", "low", "close")):
+        return None
+    out = frame[~frame.index.duplicated(keep="last")].copy()
+    for c in ("open", "high", "low", "close"):
+        if out[c].dtype == bool:
+            return None
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+    o, h, l, c = (out[k].to_numpy(dtype=float)
+                  for k in ("open", "high", "low", "close"))
+    sound = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
+             & np.isfinite(c) & (o > 0) & (h > 0) & (l > 0)
+             & (c > 0) & (h >= l))
+    if sound.sum() < 2:
+        return None
+    if not sound.all():
+        out = out[sound]
+    return out
+
+
+def _unavailable(reason):
+    return {"status": "unavailable", "reason": reason}
+
+
+def _section(fn, *args):
+    """Sections fail independently and say so (module contract):
+    one detector's crash is its own unavailable, never the
+    whole snapshot silently swallowed by the runner."""
+    try:
+        out = fn(*args)
+    except Exception as exc:  # noqa: BLE001 — benign: recorded evidence only
+        return _unavailable(
+            f"detector failed ({type(exc).__name__})")
+    if not isinstance(out, dict) \
+            or out.get("status") not in ("recorded",
+                                         "unavailable"):
+        return _unavailable("detector produced no usable read")
+    return out
+
+
 def _pattern_dict(inst, frame: pd.DataFrame) -> dict:
-    formed = int(inst.formed_at)
+    formed = _exact_int(getattr(inst, "formed_at", None))
     return {
-        "kind": inst.kind, "direction": int(inst.direction),
-        "status": inst.status,
+        "kind": _str_or_none(getattr(inst, "kind", None)),
+        "direction": _exact_int(
+            getattr(inst, "direction", None), allowed=(-1, 1)),
+        "status": _str_or_none(getattr(inst, "status", None)),
         "formed_bar_ts": (str(frame.index[formed])
-                          if 0 <= formed < len(frame) else None),
-        "neckline": _num(inst.neckline),
-        "extreme": _num(inst.extreme),
-        "target": _num(inst.target)}
+                          if formed is not None
+                          and 0 <= formed < len(frame) else None),
+        "neckline": _num(getattr(inst, "neckline", None)),
+        "extreme": _num(getattr(inst, "extreme", None)),
+        "target": _num(getattr(inst, "target", None))}
 
 
 def _block_dict(b: dict, frame: pd.DataFrame) -> dict:
-    idx = b.get("bar_index")
+    idx = _exact_int(b.get("bar_index"))
     return {
-        "kind": b.get("kind"), "direction": b.get("direction"),
+        "kind": _str_or_none(b.get("kind")),
+        "direction": _exact_int(b.get("direction"),
+                                allowed=(-1, 0, 1)),
         "top": _num(b.get("top")), "bottom": _num(b.get("bottom")),
         "level": _num(b.get("level")),
-        "bar_ts": (str(frame.index[int(idx)])
-                   if idx is not None and 0 <= int(idx) < len(frame)
+        "bar_ts": (str(frame.index[idx])
+                   if idx is not None and 0 <= idx < len(frame)
                    else None)}
 
 
@@ -100,37 +184,57 @@ def chart_patterns_snapshot(frame: pd.DataFrame,
                             cfg: FeatureConfig) -> dict:
     """features/patterns.py at the frame's last bar: the active
     classical patterns + the pattern event (if any) on that bar."""
+    frame = _sound_frame(frame)
+    if frame is None:
+        return _unavailable("no sound bars to evaluate")
+    if not isinstance(cfg, FeatureConfig):
+        cfg = FeatureConfig()
     states = MarketReader().read(frame)
     series = _feat_patterns.compute(frame, states, cfg)
     last = series[-1] if series else None
     if last is None:
-        return {"status": "unavailable",
-                "reason": "no bars to evaluate"}
+        return _unavailable("no bars to evaluate")
+    active = getattr(last, "active", None)
+    event = getattr(last, "event", None)
     return {
         "status": "recorded",
-        "active": [_pattern_dict(p, frame) for p in last.active],
-        "event": (_pattern_dict(last.event, frame)
-                  if last.event is not None else None)}
+        "active": [_pattern_dict(p, frame)
+                   for p in active] if isinstance(
+                       active, (list, tuple)) else [],
+        "event": (_pattern_dict(event, frame)
+                  if event is not None else None)}
 
 
 def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
+    frame = _sound_frame(frame)
+    if frame is None:
+        return _unavailable("no sound bars to evaluate")
     pd_read = _live_patterns.premium_discount(frame)
-    if pd_read.get("eq") is None:
-        return {"status": "unavailable",
-                "reason": pd_read.get("detail")
-                or "premium_discount produced no read"}
-    ote = pd_read.get("ote") or {}
+    if not isinstance(pd_read, dict):
+        return _unavailable("premium_discount produced no read")
+    eq = _num(pd_read.get("eq"))
+    if eq is None or eq <= 0:
+        # An inf/NaN EQ is no read — recording it fabricated a
+        # zone + allowed_direction off a corrupt range.
+        return _unavailable(
+            _str_or_none(pd_read.get("detail"))
+            or "premium_discount produced no read")
+    ote = pd_read.get("ote")
+    if not isinstance(ote, dict):
+        ote = {}
+    zone = pd_read.get("zone")
     return {
         "status": "recorded",
-        "zone": pd_read.get("zone"),
-        "eq": _num(pd_read.get("eq")),
+        "zone": zone if zone in ("premium", "discount") else None,
+        "eq": eq,
         "range_high": _num(pd_read.get("range_high")),
         "range_low": _num(pd_read.get("range_low")),
         "ote_low": _num(ote.get("low")),
         "ote_high": _num(ote.get("high")),
         "ote_50": _num(pd_read.get("ote_50")),
-        "allowed_direction": pd_read.get("allowed_direction"),
-        "detail": pd_read.get("detail")}
+        "allowed_direction": _exact_int(
+            pd_read.get("allowed_direction"), allowed=(-1, 1)),
+        "detail": _str_or_none(pd_read.get("detail"))}
 
 
 def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
@@ -144,14 +248,23 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
     a positional view of the same bars and maps bar_index back
     to the live frame's timestamps: the detectors run exactly
     as written, on exactly the live bars."""
+    frame = _sound_frame(frame)
+    if frame is None:
+        un = _unavailable("no sound bars to evaluate")
+        return dict(un), dict(un)
     positional = frame.reset_index(drop=True)
 
-    def _snap(blocks: list[dict]) -> dict:
-        return {"status": "recorded", "count": len(blocks),
+    def _snap(blocks) -> dict:
+        if not isinstance(blocks, (list, tuple)):
+            return _unavailable("block detector produced no read")
+        valid = [b for b in blocks if isinstance(b, dict)]
+        return {"status": "recorded", "count": len(valid),
                 "freshest": [_block_dict(b, frame)
-                             for b in blocks[:_MAX_BLOCKS]]}
-    return (_snap(_live_patterns.breaker_blocks(positional)),
-            _snap(_live_patterns.mitigation_blocks(positional)))
+                             for b in valid[:_MAX_BLOCKS]]}
+    return (_section(lambda: _snap(
+                _live_patterns.breaker_blocks(positional))),
+            _section(lambda: _snap(
+                _live_patterns.mitigation_blocks(positional))))
 
 
 def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
@@ -159,30 +272,40 @@ def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
                                cfg: FeatureConfig) -> dict:
     """features/relstrength.py at the last H1 bar, gold vs the
     DXY tracker's frame (the engine's one live peer)."""
-    if gold_h1 is None or len(gold_h1) < 2:
-        return {"status": "unavailable",
-                "reason": "no H1 frame in scope for the RS read"}
+    gold_h1 = _sound_frame(gold_h1)
+    if gold_h1 is None:
+        return _unavailable(
+            "no sound H1 frame in scope for the RS read")
+    if not isinstance(cfg, FeatureConfig):
+        cfg = FeatureConfig()
     states = MarketReader().read(gold_h1)
+    dxy_frame = _sound_frame(dxy_frame)
     peers = {"dollar": dxy_frame} if dxy_frame is not None \
         else None
     series = _relstrength.compute(gold_h1, states, cfg, peers)
     last = series[-1] if series else None
     if last is None:
-        return {"status": "unavailable",
-                "reason": "relative strength produced no state"}
+        return _unavailable(
+            "relative strength produced no state")
 
     def _peer(p) -> dict:
-        return {"available": bool(p.available),
-                "trend": int(p.trend) if p.available else None,
-                "percentile": _num(p.percentile)
-                if p.available else None,
-                "ratio": _num(p.ratio) if p.available else None}
+        # Exactly True is available; "false"/1 is corrupt, never
+        # a fabricated peer read.
+        available = getattr(p, "available", None) is True
+        return {"available": available,
+                "trend": _exact_int(getattr(p, "trend", None),
+                                    allowed=(-1, 0, 1))
+                if available else None,
+                "percentile": _num(getattr(p, "percentile", None))
+                if available else None,
+                "ratio": _num(getattr(p, "ratio", None))
+                if available else None}
 
     out = {"frame": "H1",
-           "dollar": _peer(last.dollar),
-           "silver": _peer(last.silver),
-           "score": _num(last.score)}
-    if last.available:
+           "dollar": _peer(getattr(last, "dollar", None)),
+           "silver": _peer(getattr(last, "silver", None)),
+           "score": _num(getattr(last, "score", None))}
+    if getattr(last, "available", None) is True:
         out["status"] = "recorded"
     else:
         out["status"] = "unavailable"
@@ -197,6 +320,9 @@ def candles_snapshot(frame: pd.DataFrame) -> dict:
     """Engulfing (revival/experiments definition, last two
     closed bars) + the named-pattern taxonomy (last
     ``_TAXONOMY_WINDOW`` bars) on the record frame."""
+    frame = _sound_frame(frame)
+    if frame is None:
+        return _unavailable("no sound bars to evaluate")
     o = frame["open"].to_numpy(dtype=float)
     h = frame["high"].to_numpy(dtype=float)
     l = frame["low"].to_numpy(dtype=float)
@@ -214,8 +340,24 @@ def candles_snapshot(frame: pd.DataFrame) -> dict:
             "checked": "last two bars (t, t-1)",
             "detector": "live/revival.has_engulfing "
                         "(experiments/candles.engulfing)"},
-        "taxonomy": detect_named_patterns(
-            frame, window=_TAXONOMY_WINDOW)}
+        "taxonomy": _taxonomy(frame)}
+
+
+def _taxonomy(frame) -> list:
+    hits = detect_named_patterns(frame, window=_TAXONOMY_WINDOW)
+    if not isinstance(hits, (list, tuple)):
+        return []
+    out = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        name = _str_or_none(hit.get("name"))
+        direction = _exact_int(hit.get("direction"),
+                               allowed=(-1, 0, 1))
+        if name is None or direction is None:
+            continue
+        out.append({**hit, "name": name, "direction": direction})
+    return out
 
 
 def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
@@ -226,31 +368,35 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
     record.  Frame-derived sections read the record's own
     frame; relative strength reads the H1/DXY pair the engine
     tracks.  Sections fail independently and say so."""
-    cfg = cfg or FeatureConfig()
-    if frame is None or len(frame) < 2:
-        return {"status": "unavailable",
-                "reason": "no evaluation frame in scope at "
-                          "emit time"}
+    if not isinstance(cfg, FeatureConfig):
+        cfg = FeatureConfig()
+    frame = _sound_frame(frame)
+    if frame is None:
+        return _unavailable(
+            "no sound evaluation frame in scope at emit time")
     if len(frame) > _EVIDENCE_WINDOW:
         frame = frame.iloc[-_EVIDENCE_WINDOW:]
-    if h1_frame is not None and len(h1_frame) > _EVIDENCE_WINDOW:
+    if isinstance(h1_frame, pd.DataFrame) \
+            and len(h1_frame) > _EVIDENCE_WINDOW:
         h1_frame = h1_frame.iloc[-_EVIDENCE_WINDOW:]
     breakers, mitigation = blocks_snapshot(frame)
     return {
         "status": "recorded",
-        "frame": tf,
+        "frame": _str_or_none(tf) or "unknown",
         "bar_ts": str(frame.index[-1]),
         "basis": "detector reads on the frame as held at emit "
                  "time; recorded evidence only — no census "
                  "family carries decision weight "
                  "(execution/census_reads.py, measured)",
-        "chart_patterns": chart_patterns_snapshot(frame, cfg),
-        "premium_discount": premium_discount_snapshot(frame),
+        "chart_patterns": _section(
+            chart_patterns_snapshot, frame, cfg),
+        "premium_discount": _section(
+            premium_discount_snapshot, frame),
         "breaker_blocks": breakers,
         "mitigation_blocks": mitigation,
-        "relative_strength": relative_strength_snapshot(
-            h1_frame, dxy_frame, cfg),
-        "candles": candles_snapshot(frame)}
+        "relative_strength": _section(
+            relative_strength_snapshot, h1_frame, dxy_frame, cfg),
+        "candles": _section(candles_snapshot, frame)}
 
 
 def census_unavailable(reason: str) -> dict:
@@ -258,4 +404,6 @@ def census_unavailable(reason: str) -> dict:
     evaluations, or no live frame in scope): the consumer is
     wired, this record carries no snapshot — a marked absence,
     never a fabricated read."""
-    return {"status": "not_recorded", "reason": reason}
+    return {"status": "not_recorded",
+            "reason": _str_or_none(reason)
+            or "census evidence not recorded"}

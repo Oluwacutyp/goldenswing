@@ -7978,15 +7978,19 @@ class MT5Runner:
             cache = getattr(self, "_census_cache", None)
             if cache is None:
                 cache = self._census_cache = {}
+            # The cached snapshot is shared by ~20 records of
+            # one bar; hand out copies so one record's mutation
+            # can never poison the cache or its siblings.
+            import copy as _copy
             if key is not None and key in cache:
-                return cache[key]
+                return _copy.deepcopy(cache[key])
             snap = census_snapshot(
                 frame=frame, tf=tf, h1_frame=h1_frame,
                 dxy_frame=dxy_frame)
             if key is not None:
                 if len(cache) > 64:
                     cache.clear()
-                cache[key] = snap
+                cache[key] = _copy.deepcopy(snap)
             return snap
         except Exception:
             # benign: census is observation-only; absent snapshot, no decision input
