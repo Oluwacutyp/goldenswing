@@ -164,7 +164,13 @@ class FakeMT5:
         tf = self._TF_BY_CONST.get(int(timeframe), "H1")
         tf_sec = _TF_SECONDS[tf]
         total = int(count) + int(start_pos)
-        end = int(time.time()) + self.server_offset_seconds
+        # Real MT5 bars sit on the TF grid: the newest bar is the
+        # current period's open, not "now". Anchoring to raw now made
+        # every elapsed second a new bar, so a warmup-cache delta
+        # merge grew the frame by one row whenever the second call
+        # crossed a second boundary (battery5 red).
+        now_srv = int(time.time()) + self.server_offset_seconds
+        end = now_srv - (now_srv % tf_sec)
         rows = []
         for i in range(total):
             # Ascending: oldest first, newest last (position 0).
