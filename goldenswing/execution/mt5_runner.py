@@ -27243,8 +27243,10 @@ class MT5Runner:
             # frame is pinned in test_sunday_lane_audit.  Instance
             # keys are timestamps, so the durable seen set still
             # dedups across restarts.
+            _qm_offset = 0
             if len(m5_df) > _QM_WARMUP_BARS:
                 _n_full = len(m5_df)
+                _qm_offset = _n_full - _QM_WARMUP_BARS
                 m5_df = m5_df.iloc[-_QM_WARMUP_BARS:]
                 if source == "warmup_scan":
                     print(f"MT5 startup: warmup qm_m5 scanning last "
@@ -27285,7 +27287,8 @@ class MT5Runner:
                 latest = {"direction": int(cand.direction),
                           "touch_ts":
                               m5_df.index[cand.signal_index],
-                          "touch_index": int(cand.signal_index),
+                          "touch_index": int(cand.signal_index)
+                          + _qm_offset,
                           "qm_level": lc0.get("qm_level"),
                           "head": lc0.get("head"),
                           "neckline": lc0.get("neckline"),
@@ -27343,7 +27346,8 @@ class MT5Runner:
                     continue
                 touch = {"direction": int(cand.direction),
                          "touch_ts": m5_df.index[cand.signal_index],
-                         "touch_index": int(cand.signal_index),
+                         "touch_index": int(cand.signal_index)
+                         + _qm_offset,
                          "qm_level": lc.get("qm_level"),
                          "head": lc.get("head"),
                          "neckline": lc.get("neckline"),
@@ -29794,10 +29798,12 @@ class MT5Runner:
             # lookbacks are not proven bounded.  Instance keys
             # are timestamps, so the durable seen set still
             # dedups across restarts.
+            _qm_offset = 0
             if len(frame) > _QM_WARMUP_BARS and (
                     source == "warmup_scan"
                     or isinstance(pb, QMPlaybookBase)):
                 _n_full = len(frame)
+                _qm_offset = _n_full - _QM_WARMUP_BARS
                 frame = frame.iloc[-_QM_WARMUP_BARS:]
                 if source == "warmup_scan":
                     print(f"MT5 startup: warmup {name} scanning last "
@@ -29881,7 +29887,9 @@ class MT5Runner:
                     out.append({"direction": int(cand.direction),
                                 "touch_ts":
                                     frame.index[cand.signal_index],
-                                "touch_index": int(cand.signal_index),
+                                "touch_index":
+                                    int(cand.signal_index)
+                                    + _qm_offset,
                                 "r_net": float(cand.outcome.r_net),
                                 "exit_reason":
                                     cand.outcome.exit_reason})
