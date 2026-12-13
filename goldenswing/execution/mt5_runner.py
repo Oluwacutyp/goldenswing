@@ -288,7 +288,7 @@ from ..playbooks.qm_m15_daily import d1_bias_from_frame
 from .risk import RiskConfig, RiskGuards
 from .tick_manager import (DEFAULT_TIME_EXIT_BARS, TickAction, TickConfig,
                           TickManager, sl_level_valid)
-from ..feed.mt5 import TRADE_MODE_REAL, MT5Feed, TickPump
+from ..feed.mt5 import TRADE_MODE_DEMO, MT5Feed, TickPump
 
 DATA_DIR = REPO_ROOT / "data"
 
@@ -435,20 +435,117 @@ def _runner_lock(runner, attr: str) -> threading.RLock:
     return lock
 
 
+#: Config lane (2026-12-12): every env/.env value is operator
+#: input, and bad operator input must fail CLOSED — never crash
+#: startup (a restart loop on a typo), never widen risk or
+#: authority (GS_RISK_PCT=5 is 500%, GS_LADDER_ENABLED=false
+#: used to turn the ladder ON).  Invalid values fall back to
+#: the field default and are named in the log.
+_ENV_TRUE = ("1", "true", "yes", "on")
+_ENV_FALSE = ("0", "false", "no", "off")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    low = raw.strip().lower()
+    if low in _ENV_TRUE:
+        return True
+    if low in _ENV_FALSE:
+        return False
+    _log.warning("%s=%r is not a boolean — default %s stands",
+                 name, raw, default)
+    return default
+
+
+def _env_float(name: str, default: float, lo: float, hi: float,
+               *, lo_exclusive: bool = False) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw)
+    except ValueError:  # unparseable: NaN fails the range check below
+        val = float("nan")
+    ok = math.isfinite(val) and val <= hi and (
+        val > lo if lo_exclusive else val >= lo)
+    if not ok:
+        _log.warning("%s=%r outside [%s, %s] — default %s stands",
+                     name, raw, lo, hi, default)
+        return default
+    return val
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip(), 10)
+    except ValueError:  # unparseable: None fails the range check below
+        val = None
+    if val is None or not lo <= val <= hi:
+        _log.warning("%s=%r outside [%s, %s] — default %s stands",
+                     name, raw, lo, hi, default)
+        return default
+    return val
+
+
+def _env_str(name: str, default: str) -> str:
+    raw = (os.environ.get(name) or "").strip()
+    return raw or default
+
+
+def _valid_ladder_split(split) -> bool:
+    """Ladder rungs are fractions of one order: every rung a
+    finite positive fraction, the whole never more than the
+    order itself (sum > 1 would oversize)."""
+    try:
+        vals = [float(x) for x in split]
+    except (TypeError, ValueError):  # non-numeric rung: invalid split
+        return False
+    return (bool(vals)
+            and all(math.isfinite(v) and v > 0 for v in vals)
+            and sum(vals) <= 1.0 + 1e-9)
+
+
+def _ladder_split_from_env() -> tuple:
+    raw = os.environ.get("GS_LADDER_SPLIT", "")
+    if not raw.strip():
+        return (0.5, 0.3, 0.2)
+    try:
+        split = tuple(float(x) for x in raw.split(",") if x.strip())
+    except ValueError:  # unparseable: empty split fails validation below
+        split = ()
+    if not _valid_ladder_split(split):
+        _log.warning("GS_LADDER_SPLIT=%r invalid — default "
+                     "(0.5, 0.3, 0.2) stands", raw)
+        return (0.5, 0.3, 0.2)
+    return split
+
+
 def _session_multipliers_from_env() -> dict:
     """GS_SESSION_MULTIPLIERS is a JSON object {session: mult}; bad
-    JSON or a non-object fails closed to the defaults (never a
-    half-applied map)."""
+    JSON, a non-object, or ANY degenerate value (NaN/inf/negative/
+    huge/bool — json.loads accepts bare NaN/Infinity) fails
+    closed to the defaults (never a half-applied map)."""
     raw = os.environ.get("GS_SESSION_MULTIPLIERS", "")
     if not raw:
         return dict(DEFAULT_SESSION_MULTIPLIERS)
     try:
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
-            return dict(DEFAULT_SESSION_MULTIPLIERS)
+            raise TypeError("not a JSON object")
         out = dict(DEFAULT_SESSION_MULTIPLIERS)
         for key, value in parsed.items():
-            out[str(key)] = float(value)
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                raise TypeError(f"{key}={value!r} not a number")
+            val = float(value)
+            if not math.isfinite(val) or not 0.0 <= val <= 3.0:
+                raise ValueError(f"{key}={value!r} outside [0, 3]")
+            out[str(key)] = val
         return out
     except (ValueError, TypeError) as exc:
         # Operator-set config silently ignored is a swallow: the
@@ -468,9 +565,17 @@ def _time_exit_bars_from_env() -> dict | None:
         return dict(DEFAULT_TIME_EXIT_BARS)
     try:
         parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            return dict(DEFAULT_TIME_EXIT_BARS)
-        return {str(key): int(value) for key, value in parsed.items()}
+        if not isinstance(parsed, dict) or not parsed:
+            raise TypeError("not a non-empty JSON object")
+        out = {}
+        for key, value in parsed.items():
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or not 1 <= value <= 10000:
+                raise ValueError(
+                    f"{key}={value!r} not a whole bar count in "
+                    "[1, 10000]")
+            out[str(key)] = value
+        return out
     except (ValueError, TypeError) as exc:
         _log.warning("GS_TIME_EXIT_BARS unparseable (%s) "
                      "— time-exit defaults stand", exc)
@@ -1142,94 +1247,164 @@ class MT5RunnerConfig:
         default_factory=lambda: dict(DEFAULT_TIME_EXIT_BARS))
 
     @classmethod
+    @classmethod
     def from_env(cls, **overrides) -> "MT5RunnerConfig":
+        # Config lane: every value goes through the fail-closed
+        # env parsers above — a typo falls back to the default
+        # with a log line, never a startup crash, never a wider
+        # risk/authority than the default.
         cfg = cls(
-            symbol=os.environ.get("GS_SYMBOL", "XAUUSD"),
-            risk_pct=float(os.environ.get("GS_RISK_PCT", "0.02")),
-            allow_live=os.environ.get("GS_MT5_ALLOW_LIVE", "0") == "1",
-            poll_commands=os.environ.get("GS_MT5_POLL_COMMANDS", "1") != "0",
-            terminal_host=os.environ.get("GS_TERMINAL_HOST", "127.0.0.1"),
-            terminal_port=int(os.environ.get("GS_TERMINAL_PORT", "8899")),
-            dashboard_token=os.environ.get("GS_DASHBOARD_TOKEN", ""),
-            poll_interval_seconds=float(
-                os.environ.get("GS_MT5_POLL_INTERVAL", "30.0")),
-            pending_expiry_bars=int(
-                os.environ.get("GS_MT5_PENDING_EXPIRY_BARS", "4")),
-            news_pause_enabled=os.environ.get(
-                "GS_NEWS_PAUSE", "1") != "0",
-            entry_gates_enabled=os.environ.get(
-                "GS_ENTRY_GATES", "1") != "0",
-            startup_gate_enabled=os.environ.get(
-                "GS_STARTUP_GATE", "1") != "0",
-            max_daily_trades=int(os.environ.get(
-                "GS_MAX_DAILY_TRADES", "0")),
-            max_hourly_trades=int(os.environ.get(
-                "GS_MAX_HOURLY_TRADES", "0")),
-            loss_cooldown_sec=float(os.environ.get(
-                "GS_LOSS_COOLDOWN_SEC", "300")),
-            win_cooldown_sec=float(os.environ.get(
-                "GS_WIN_COOLDOWN_SEC", "0")),
-            fingerprint_ttl_sec=float(os.environ.get(
-                "GS_FINGERPRINT_TTL_SEC", "3600")),
+            symbol=_env_str("GS_SYMBOL", "XAUUSD"),
+            # Kelly CAP: (0.10 = 10% is already far past the
+            # quarter-Kelly top; GS_RISK_PCT=2 meaning "2%" would
+            # be 200% risk — rejected to the default, loudly.)
+            risk_pct=_env_float("GS_RISK_PCT", 0.02, 0.0, 0.10),
+            # Real-money authority: ONLY the exact value "1".
+            allow_live=(os.environ.get("GS_MT5_ALLOW_LIVE", "")
+                        .strip() == "1"),
+            poll_commands=_env_bool("GS_MT5_POLL_COMMANDS", True),
+            terminal_host=_env_str("GS_TERMINAL_HOST", "127.0.0.1"),
+            terminal_port=_env_int("GS_TERMINAL_PORT", 8899, 1, 65535),
+            dashboard_token=os.environ.get(
+                "GS_DASHBOARD_TOKEN", "").strip(),
+            poll_interval_seconds=_env_float(
+                "GS_MT5_POLL_INTERVAL", 30.0, 0.0, 3600.0,
+                lo_exclusive=True),
+            pending_expiry_bars=_env_int(
+                "GS_MT5_PENDING_EXPIRY_BARS", 4, 1, 24),
+            news_pause_enabled=_env_bool("GS_NEWS_PAUSE", True),
+            entry_gates_enabled=_env_bool("GS_ENTRY_GATES", True),
+            startup_gate_enabled=_env_bool("GS_STARTUP_GATE", True),
+            max_daily_trades=_env_int("GS_MAX_DAILY_TRADES", 0,
+                                      0, 100000),
+            max_hourly_trades=_env_int("GS_MAX_HOURLY_TRADES", 0,
+                                       0, 100000),
+            loss_cooldown_sec=_env_float(
+                "GS_LOSS_COOLDOWN_SEC", 300.0, 0.0, 86400.0),
+            win_cooldown_sec=_env_float(
+                "GS_WIN_COOLDOWN_SEC", 0.0, 0.0, 86400.0),
+            fingerprint_ttl_sec=_env_float(
+                "GS_FINGERPRINT_TTL_SEC", 3600.0, 0.0, 604800.0),
             session_multipliers=_session_multipliers_from_env(),
-            friday_close_hour=int(os.environ.get(
-                "GS_FRIDAY_CLOSE_HOUR", "20")),
-            friday_close_action=os.environ.get(
-                "GS_FRIDAY_CLOSE_ACTION", "hold"),
+            friday_close_hour=_env_int("GS_FRIDAY_CLOSE_HOUR", 20,
+                                       0, 23),
+            friday_close_action=_env_str(
+                "GS_FRIDAY_CLOSE_ACTION", "hold").lower(),
             scalp_playbooks=tuple(
                 p.strip() for p in os.environ.get(
                     "GS_SCALP_PLAYBOOKS", "").split(",") if p.strip()),
-            scalp_cap_minutes=float(os.environ.get(
-                "GS_SCALP_CAP_MINUTES", "15")),
+            scalp_cap_minutes=_env_float(
+                "GS_SCALP_CAP_MINUTES", 15.0, 0.0, 1440.0,
+                lo_exclusive=True),
             time_exit_bars=_time_exit_bars_from_env(),
-            margin_buffer_pct=float(os.environ.get(
-                "GS_MT5_MARGIN_BUFFER_PCT", "5.0")),
-            margin_shield_pct=float(os.environ.get(
-                "GS_MT5_MARGIN_SHIELD_PCT", "40.0")),
-            dxy_enabled=os.environ.get("GS_DXY_ENABLED", "1") != "0",
-            dxy_symbol=os.environ.get("GS_DXY_SYMBOL", "DXYm"),
-            score_decay_enabled=os.environ.get(
-                "GS_SCORE_DECAY_ENABLED", "1") != "0",
+            margin_buffer_pct=_env_float(
+                "GS_MT5_MARGIN_BUFFER_PCT", 5.0, 0.0, 100.0),
+            margin_shield_pct=_env_float(
+                "GS_MT5_MARGIN_SHIELD_PCT", 40.0, 0.0, 100.0),
+            dxy_enabled=_env_bool("GS_DXY_ENABLED", True),
+            dxy_symbol=_env_str("GS_DXY_SYMBOL", "DXYm"),
+            score_decay_enabled=_env_bool(
+                "GS_SCORE_DECAY_ENABLED", True),
             score_decay_floor=(
-                float(os.environ["GS_SCORE_DECAY_FLOOR"])
-                if os.environ.get("GS_SCORE_DECAY_FLOOR") else None),
-            score_decay_bars=int(os.environ.get(
-                "GS_SCORE_DECAY_BARS", "2")),
-            armed_ttl_bars=int(os.environ.get(
-                "GS_ARMED_TTL_BARS", "2")),
-            ladder_enabled=os.environ.get(
-                "GS_LADDER_ENABLED", "0") != "0",
-            ladder_rungs=int(os.environ.get("GS_LADDER_RUNGS", "3")),
-            ladder_split=tuple(
-                float(x) for x in os.environ.get(
-                    "GS_LADDER_SPLIT", "0.5,0.3,0.2").split(",")
-                if x.strip()),
+                _env_float("GS_SCORE_DECAY_FLOOR", 60.0, 0.0, 1000.0)
+                if os.environ.get("GS_SCORE_DECAY_FLOOR", "").strip()
+                else None),
+            score_decay_bars=_env_int("GS_SCORE_DECAY_BARS", 2,
+                                      0, 10000),
+            armed_ttl_bars=_env_int("GS_ARMED_TTL_BARS", 3, 0, 10000),
+            ladder_enabled=_env_bool("GS_LADDER_ENABLED", False),
+            ladder_rungs=_env_int("GS_LADDER_RUNGS", 3, 1, 10),
+            ladder_split=_ladder_split_from_env(),
         )
         for key, value in overrides.items():
             setattr(cfg, key, value)
+        cfg.validate()
         return cfg
 
-    def __post_init__(self) -> None:
-        # A bad Friday-close action (hand-edited config) must not
-        # silently change order behavior: coerce to "hold".
+    def validate(self) -> None:
+        """Fail-closed field validation (config lane): direct
+        construction and post-construction assignment (CLI
+        --risk-pct, overrides) get the same floors as env.
+        Degenerate values fall back to the field default with a
+        log line; allow_live is literal-True only."""
+        def _num(attr, default, lo, hi, *, lo_exclusive=False):
+            val = getattr(self, attr)
+            ok = (isinstance(val, (int, float))
+                  and not isinstance(val, bool)
+                  and math.isfinite(float(val))
+                  and float(val) <= hi
+                  and (float(val) > lo if lo_exclusive
+                       else float(val) >= lo))
+            if not ok:
+                _log.warning("config %s=%r invalid — default %s "
+                             "stands", attr, val, default)
+                setattr(self, attr, default)
+            else:
+                setattr(self, attr, float(val))
+
+        def _int(attr, default, lo, hi):
+            val = getattr(self, attr)
+            ok = (isinstance(val, int)
+                  and not isinstance(val, bool)
+                  and lo <= val <= hi)
+            if not ok:
+                _log.warning("config %s=%r invalid — default %s "
+                             "stands", attr, val, default)
+                setattr(self, attr, default)
+
+        self.allow_live = self.allow_live is True
+        if not str(self.symbol or "").strip():
+            self.symbol = "XAUUSD"
+        else:
+            self.symbol = str(self.symbol).strip()
+        _num("risk_pct", 0.02, 0.0, 0.10)
+        _num("min_score", 60.0, 0.0, 1000.0)
+        _num("tick_interval", 0.25, 0.0, 60.0, lo_exclusive=True)
+        _num("poll_interval_seconds", 30.0, 0.0, 3600.0,
+             lo_exclusive=True)
+        _num("margin_buffer_pct", 5.0, 0.0, 100.0)
+        _num("margin_shield_pct", 40.0, 0.0, 100.0)
+        _num("loss_cooldown_sec", 300.0, 0.0, 86400.0)
+        _num("win_cooldown_sec", 0.0, 0.0, 86400.0)
+        _num("fingerprint_ttl_sec", 3600.0, 0.0, 604800.0)
+        _num("scalp_cap_minutes", 15.0, 0.0, 1440.0,
+             lo_exclusive=True)
+        _num("layer_max_total_risk_mult", 2.0, 0.0, 10.0,
+             lo_exclusive=True)
+        _int("terminal_port", 8899, 1, 65535)
+        _int("friday_close_hour", 20, 0, 23)
+        _int("max_daily_trades", 0, 0, 100000)
+        _int("max_hourly_trades", 0, 0, 100000)
+        _int("ladder_rungs", 3, 1, 10)
+        _int("layer_max_layers", 3, 0, 3)
         if self.friday_close_action not in ("hold", "close"):
             self.friday_close_action = "hold"
-        env_hs = os.environ.get("GS_HOT_SCALP_ENABLED")
-        if env_hs is not None:
-            self.hot_scalp_enabled = env_hs.strip().lower() in (
-                "1", "true", "yes", "on")
-        env_live = os.environ.get("GS_HOT_SCALP_LIVE")
-        if env_live is not None:
-            self.hot_scalp_live_enabled = env_live.strip().lower() in (
-                "1", "true", "yes", "on")
-        env_mt = os.environ.get("GS_HOT_SCALP_MULTI_TARGET")
-        if env_mt is not None:
-            self.hot_scalp_multi_target_enabled = \
-                env_mt.strip().lower() in ("1", "true", "yes", "on")
-        env_hh = os.environ.get("GS_H1_TRIGGER_HANDOFF")
-        if env_hh is not None:
-            self.h1_trigger_handoff_enabled = \
-                env_hh.strip().lower() in ("1", "true", "yes", "on")
+        split = self.ladder_split
+        if not _valid_ladder_split(split):
+            _log.warning("config ladder_split=%r invalid — "
+                         "default (0.5, 0.3, 0.2) stands", split)
+            self.ladder_split = (0.5, 0.3, 0.2)
+        else:
+            self.ladder_split = tuple(float(x) for x in split)
+        if self.score_decay_floor is not None:
+            _num("score_decay_floor", 60.0, 0.0, 1000.0)
+
+    def __post_init__(self) -> None:
+        self.validate()
+        # Env switches for the sleeves: only an explicit true
+        # word enables; anything else (incl. typos) disables —
+        # fail closed for live authority.
+        for env_name, attr in (
+                ("GS_HOT_SCALP_ENABLED", "hot_scalp_enabled"),
+                ("GS_HOT_SCALP_LIVE", "hot_scalp_live_enabled"),
+                ("GS_HOT_SCALP_MULTI_TARGET",
+                 "hot_scalp_multi_target_enabled"),
+                ("GS_H1_TRIGGER_HANDOFF",
+                 "h1_trigger_handoff_enabled")):
+            raw = os.environ.get(env_name)
+            if raw is not None:
+                setattr(self, attr,
+                        raw.strip().lower() in _ENV_TRUE)
         if self.hot_scalp_db_path is None:
             self.hot_scalp_db_path = self.journal_path.parent / "hot_scalp_setups.db"
 
@@ -3065,6 +3240,14 @@ class MT5Runner:
             self.cfg.journal_path.parent / "mt5_config.json")
         if self._config_store.path.exists():
             self._config_store.apply_to(self.cfg)
+            # Config lane: corrupt/unhonourable persisted config
+            # is journaled loud (it starts PAUSED, fail closed).
+            if self._config_store.load_error:
+                self.journal.log_note(
+                    f"mt5: {self._config_store.load_error}")
+            for _problem in self._config_store.problems:
+                self.journal.log_note(
+                    f"mt5: persisted config problem: {_problem}")
             # FUNNEL §3: a persisted kill-switch entry naming no
             # real playbook is dropped by _clean — correctly, but
             # NEVER silently (a dropped entry once hid four
@@ -9075,11 +9258,16 @@ class MT5Runner:
                     and feed.cfg.symbol != self.cfg.symbol:
                 self.cfg.symbol = feed.cfg.symbol
             acct = feed.account_state()
-            if acct.get("trade_mode") == TRADE_MODE_REAL \
+            # Demo gate fails CLOSED (config lane): only a proven
+            # demo account (trade_mode=0) trades without explicit
+            # allow_live — real (2), contest (1) and unknown /
+            # unreadable (-1, missing) all refuse.
+            if acct.get("trade_mode") != TRADE_MODE_DEMO \
                     and not self.cfg.allow_live:
                 raise RuntimeError(
-                    "MT5 runner: refusing to trade a REAL MT5 account "
-                    "(trade_mode=2) without allow_live=True — demo only.")
+                    "MT5 runner: refusing to trade a non-demo MT5 "
+                    f"account (trade_mode={acct.get('trade_mode')!r}) "
+                    "without allow_live=True — demo only.")
             if Path(self.cfg.kill_switch_path).exists():
                 raise RuntimeError(
                     f"MT5 runner: kill switch present at "

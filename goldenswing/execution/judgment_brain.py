@@ -95,6 +95,12 @@ class BrainJudgmentProvider:
             timeout_s = float(timeout) if timeout else DEFAULT_TIMEOUT_S
         except ValueError:
             timeout_s = DEFAULT_TIMEOUT_S
+        # NaN/inf/negative timeout = a hung or instant-fail
+        # drafting call; the default stands.
+        import math as _math
+        if not _math.isfinite(timeout_s) \
+                or not 0 < timeout_s <= 600:
+            timeout_s = DEFAULT_TIMEOUT_S
         return cls(url=url, api_key=api_key, model=model,
                    timeout_s=timeout_s)
 

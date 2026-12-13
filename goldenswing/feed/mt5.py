@@ -50,6 +50,17 @@ from ..live.hierarchy import STACK_TFS, TF_MINUTES
 TRADE_MODE_DEMO = 0
 TRADE_MODE_CONTEST = 1
 TRADE_MODE_REAL = 2
+#: Account trade mode could not be read — NOT demo, ever.
+TRADE_MODE_UNKNOWN = -1
+
+
+def _trade_mode_of(info) -> int:
+    try:
+        mode = int(info.trade_mode)
+    except (TypeError, ValueError, AttributeError):
+        return TRADE_MODE_UNKNOWN
+    return mode if mode in (TRADE_MODE_DEMO, TRADE_MODE_CONTEST,
+                            TRADE_MODE_REAL) else TRADE_MODE_UNKNOWN
 
 #: MT5 symbol trade mode (SYMBOL_TRADE_MODE_*): FULL (4) is the only
 #: mode in which the broker accepts NEW orders.  DISABLED (0) is the
@@ -1035,7 +1046,10 @@ class MT5Feed:
             "currency": str(getattr(info, "currency", "")),
             "login": int(getattr(info, "login", 0) or 0),
             "leverage": int(getattr(info, "leverage", 0) or 0),
-            "trade_mode": int(getattr(info, "trade_mode", TRADE_MODE_DEMO)),
+            # Config lane: a missing/unparseable trade_mode is
+            # UNKNOWN (-1), never assumed demo — the demo gate
+            # must fail closed on an account it cannot classify.
+            "trade_mode": _trade_mode_of(info),
         }
 
     def open_positions(self, symbol: str | None = None) -> list[dict]:

@@ -2462,7 +2462,19 @@ def _run_engine(argv: list[str]) -> int:
     dotenv_path = _dotenv_path()
     dotenv_existed = dotenv_path.is_file()
     dotenv_loaded = _load_dotenv()
-    login = os.environ.get("GS_MT5_LOGIN")
+    # Config lane: a non-numeric GS_MT5_LOGIN must not crash the
+    # engine child into a restart loop — attach to the logged-in
+    # terminal (login=None) and say so.
+    _login_raw = (os.environ.get("GS_MT5_LOGIN") or "").strip()
+    try:
+        login = int(_login_raw) if _login_raw else None
+        if login is not None and login <= 0:
+            raise ValueError("login must be positive")
+    except ValueError:
+        print(f"MT5 startup: GS_MT5_LOGIN={_login_raw!r} is not a "
+              "valid account login — attaching to the terminal's "
+              "logged-in account instead", flush=True)
+        login = None
     # Explicit symbol = passed on the command line OR set via GS_SYMBOL.
     # Only a non-explicit (default) symbol gets auto-detect fallback.
     symbol, symbol_explicit = _resolve_symbol(args.symbol, os.environ)
@@ -2471,7 +2483,7 @@ def _run_engine(argv: list[str]) -> int:
     feed_cfg = MT5FeedConfig(
         symbol=symbol,
         symbol_explicit=symbol_explicit,
-        login=int(login) if login else None,
+        login=login,
         password=os.environ.get("GS_MT5_PASSWORD"),
         server=os.environ.get("GS_MT5_SERVER"),
         terminal_path=terminal_path,
@@ -2487,6 +2499,10 @@ def _run_engine(argv: list[str]) -> int:
         cfg.journal_path = Path(args.journal)
     cfg.poll_commands = args.poll_commands
     cfg.tick_log = args.tick_log
+    # CLI assignments get the same fail-closed validation as env
+    # (--risk-pct nan/5, --tick-interval 0 fall back, loudly).
+    cfg.validate()
+    feed_cfg.tick_interval = cfg.tick_interval
 
     senders = []
     if os.environ.get("GS_TELEGRAM_CHAT_ID"):

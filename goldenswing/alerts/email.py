@@ -29,7 +29,14 @@ class EmailSender:
                  outbox_dir: str | Path | None = None,
                  timeout: float = 30.0):
         self.host = host or os.environ.get("GS_SMTP_HOST") or None
-        self.port = port or int(os.environ.get("GS_SMTP_PORT", "587"))
+        # Config lane: a bad GS_SMTP_PORT falls back to 587,
+        # never crashes sender construction.
+        try:
+            _port = int(port) if port else int(
+                os.environ.get("GS_SMTP_PORT", "587"))
+        except (TypeError, ValueError):
+            _port = 587
+        self.port = _port if 1 <= _port <= 65535 else 587
         self.user = user or os.environ.get("GS_SMTP_USER") or None
         self.password = password or os.environ.get(
             "GS_SMTP_PASSWORD") or None

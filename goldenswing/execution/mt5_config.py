@@ -29,8 +29,10 @@ the ruling is dropped by the cleaner like any other unknown key.
 
 The runner loads this file at startup (when it exists) and
 ``/set`` applies + persists in-process — the file is the durable
-record, the runner's config is the live one.  A corrupt file falls
-back to defaults rather than refusing to start.
+record, the runner's config is the live one.  A corrupt file
+starts the engine PAUSED on defaults (fail closed, journaled)
+rather than silently unpausing and re-enabling every kill
+switch; management continues, new signals wait for Resume.
 """
 from __future__ import annotations
 
@@ -96,30 +98,75 @@ def _clean_monthly_target(value) -> float | None:
     return val
 
 
+def _clean_bool(raw, default: bool) -> bool:
+    """Persisted bool: real bools and hand-edited true/false
+    words count; anything else is the caller's fail-closed
+    default (paused -> True, filter -> True)."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("on", "true", "1", "yes"):
+            return True
+        if low in ("off", "false", "0", "no"):
+            return False
+    return default
+
+
+def config_problems(values) -> list[str]:
+    """Persisted-config shapes _clean cannot honour — each one
+    journaled at startup, never silent (config lane): a broken
+    kill-switch shape or an unparseable pause must not read as
+    'all enabled, unpaused'."""
+    if not isinstance(values, dict):
+        return ["persisted config is not a JSON object"]
+    problems = []
+    if "paused" in values and not isinstance(values["paused"], bool) \
+            and _clean_bool(values["paused"], None) is None:
+        problems.append(
+            f"paused={values['paused']!r} unparseable — engine "
+            "starts PAUSED (fail closed)")
+    if "disabled_playbooks" in values and not isinstance(
+            values["disabled_playbooks"], list):
+        problems.append(
+            "disabled_playbooks is not a list — kill-switch "
+            "entries could not be read")
+    return problems
+
+
 def _clean(values: dict) -> dict:
     """Merge stored values over defaults, dropping unknown keys."""
     out = defaults()
     if not isinstance(values, dict):
+        # A non-object config cannot prove the engine was not
+        # paused/killed — fail closed.
+        out["paused"] = True
         return out
     for key in ("max_layers", "pending_expiry_bars"):
         raw = values.get(key)
         if isinstance(raw, bool):
             continue
+        if isinstance(raw, float) and not raw.is_integer():
+            continue  # 2.9 layers is a corrupt value, not 2
         try:
             val = int(raw)
         except (TypeError, ValueError, OverflowError):
+            continue
+        if isinstance(raw, str) and raw.strip() not in (
+                str(val), f"+{val}"):
             continue
         lo, hi = ((MAX_LAYERS_MIN, MAX_LAYERS_MAX)
                   if key == "max_layers"
                   else (PENDING_EXPIRY_MIN, PENDING_EXPIRY_MAX))
         if lo <= val <= hi:
             out[key] = val
-    if isinstance(values.get("manipulation_filter"), bool):
-        out["manipulation_filter"] = values["manipulation_filter"]
+    out["manipulation_filter"] = _clean_bool(
+        values.get("manipulation_filter"), True)
     out["monthly_target"] = _clean_monthly_target(
         values.get("monthly_target"))
-    if isinstance(values.get("paused"), bool):
-        out["paused"] = values["paused"]
+    # Unparseable paused fails CLOSED (paused); absent = default.
+    out["paused"] = (_clean_bool(values["paused"], True)
+                     if "paused" in values else False)
     disabled = values.get("disabled_playbooks")
     if isinstance(disabled, list):
         out["disabled_playbooks"] = sorted(
@@ -252,12 +299,28 @@ class LiveConfigStore:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        #: Why the last load could not honour the file (None =
+        #: clean or absent).  The runner journals it — a corrupt
+        #: config must never silently unpause / re-enable.
+        self.load_error: str | None = None
+        self.problems: list[str] = []
 
     def load(self) -> dict:
-        try:
-            return _clean(json.loads(self.path.read_text()))
-        except (OSError, json.JSONDecodeError):
+        self.load_error = None
+        self.problems = []
+        if not self.path.exists():
             return defaults()
+        try:
+            values = json.loads(self.path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            self.load_error = (
+                f"persisted config unreadable ({exc}) — engine "
+                "starts PAUSED with defaults (fail closed)")
+            out = defaults()
+            out["paused"] = True
+            return out
+        self.problems = config_problems(values)
+        return _clean(values)
 
     def save(self, values: dict) -> None:
         clean = _clean(values)

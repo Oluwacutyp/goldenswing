@@ -188,7 +188,11 @@ def test_except_return_census():
     # new validity handlers surface via _swallow_note).
     # 152 on merged main 2026-12-12: registration/wiring/FX
     # ships added one net ending handler after the lane base.
-    assert len(ending) == 152
+    # 156 after the config lane: base already carried 155
+    # (pin stale by three on d654427, census red on pristine)
+    # plus _valid_ladder_split's reasoned return-False; the
+    # other config parsers surface via _log, not except-return.
+    assert len(ending) == 156
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -202,7 +206,10 @@ def test_except_return_census():
     # fixed swallows all gained a surfacing statement.  Every
     # benign site carries its named reason.
     # 54 on merged main 2026-12-12 (registration/wiring/FX ships).
-    assert len(single) == 54
+    # 56 after the config lane: base already carried 55 (pin
+    # stale by one on d654427, census red on pristine) plus
+    # _valid_ladder_split's reasoned return-False.
+    assert len(single) == 56
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -213,7 +220,9 @@ def test_except_return_census():
         n.body[-1], (ast.Return, ast.Continue))]
     # 85 at census/main + heal_pool's surfacing continue
     # - 1 validity lane (expiry-loop handler removed).
-    assert len(multi) == 85
+    # 87 on d654427 (pin stale by two, census red on pristine);
+    # config lane adds no multi handler.
+    assert len(multi) == 87
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     tokens = ("log_note", "_log.", "_swallow_note", "append(",
