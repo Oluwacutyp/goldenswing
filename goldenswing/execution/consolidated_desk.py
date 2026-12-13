@@ -186,10 +186,39 @@ class DeskProposal:
         return abs(self.entry - self.stop)
 
     def tp1_r(self) -> float:
-        """TP1 expressed in R (0.0 when the stop is degenerate)."""
-        if self.risk_distance <= 0:
+        """TP1 expressed in R (0.0 when degenerate: non-finite
+        geometry, direction not +/-1, stop/TP1 on the wrong side
+        — a corrupt read must never price as a clean trade)."""
+        if self.direction not in (1, -1) or not all(
+                math.isfinite(v)
+                for v in (self.entry, self.stop, self.tp1)):
+            return 0.0
+        if (self.entry - self.stop) * self.direction <= 0:
+            return 0.0
+        if (self.tp1 - self.entry) * self.direction <= 0:
             return 0.0
         return (self.tp1 - self.entry) * self.direction / self.risk_distance
+
+    def degenerate_reason(self) -> str:
+        """Why this proposal cannot be traded at all ('' = sound).
+        Non-finite geometry compared False against every floor, so
+        a NaN proposal classified LOW and proposed (desk lane
+        2026-12-12) — degeneracy is a HARD rejection, recorded."""
+        if self.direction not in (1, -1):
+            return f"direction {self.direction!r} is not +/-1"
+        for name in ("entry", "stop", "tp1", "tp2", "tp3"):
+            v = getattr(self, name)
+            if v is not None and not math.isfinite(v):
+                return f"{name} is not finite"
+        if (self.entry - self.stop) * self.direction <= 0:
+            return "stop is not on the loss side of entry"
+        if (self.tp1 - self.entry) * self.direction <= 0:
+            return "tp1 is not ahead of entry"
+        for name in ("open_positions", "consecutive_losses"):
+            v = getattr(self, name)
+            if not math.isfinite(v) or v < 0:
+                return f"{name} is not a finite count"
+        return ""
 
 
 @dataclass
@@ -218,8 +247,12 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
         high.append("retest")
     if str(proposal.opposing_zone).upper() == "RED":
         high.append("opposing_red")
-    if proposal.attainable_r is not None and proposal.attainable_r < R_FLOOR:
+    if proposal.attainable_r is not None and (
+            not math.isfinite(proposal.attainable_r)
+            or proposal.attainable_r < R_FLOOR):
         high.append("fill_below_floor")
+    if proposal.degenerate_reason():
+        high.append("degenerate_geometry")
     if proposal.tp1_r() < R_FLOOR:
         high.append("tp1_below_floor")
     # MEDIUM factors (each grounded — see module docstring).
@@ -352,6 +385,9 @@ class OpportunityLedger:
         self._closed = 0
         self._sum_r = 0.0
         self._wins = 0
+        self._unknown_outcomes = 0
+        self._dropped_unreviewed = 0
+        self._seen_outcome_ids: set[str] = set()
         #: Append-only desk journal (JSONL beside the trade journal).
         #: Every entry/outcome/verdict is appended as it happens and
         #: folded back on construction — coverage survives restart
@@ -395,6 +431,9 @@ class OpportunityLedger:
                     continue
                 kind = rec.get("type")
                 if kind == "desk_ledger_entry":
+                    eid = str(rec.get("entry_id", ""))
+                    if eid and eid in by_id:
+                        continue  # replayed append, already folded
                     entry = self._fold_entry(rec)
                     if entry is not None:
                         by_id[entry.entry_id] = entry
@@ -434,11 +473,22 @@ class OpportunityLedger:
 
     def _fold_outcome(self, rec: dict) -> None:
         try:
+            oid = str(rec.get("outcome_id", ""))
+            if oid and oid in self._seen_outcome_ids:
+                return  # replayed append, already folded
+            if oid:
+                self._seen_outcome_ids.add(oid)
             r = float(rec["r"])
-            outcome = TradeOutcome(
-                str(rec["playbook"]), str(rec["risk_class"]), r,
-                "win" if r > 0 else ("loss" if r < 0 else "breakeven"),
-                str(rec.get("session", "unknown")))
+            if not math.isfinite(r) or rec.get("result") == "unknown":
+                outcome = TradeOutcome(
+                    str(rec["playbook"]), str(rec["risk_class"]), 0.0,
+                    "unknown", str(rec.get("session", "unknown")))
+            else:
+                outcome = TradeOutcome(
+                    str(rec["playbook"]), str(rec["risk_class"]), r,
+                    "win" if r > 0 else (
+                        "loss" if r < 0 else "breakeven"),
+                    str(rec.get("session", "unknown")))
         except (KeyError, TypeError, ValueError):
             self.restore_bad_lines += 1
             return
@@ -446,6 +496,12 @@ class OpportunityLedger:
 
     def _apply_outcome(self, outcome: TradeOutcome) -> None:
         self._outcomes.append(outcome)
+        if outcome.result == "unknown":
+            # A non-finite R is booked UNKNOWN, never averaged:
+            # NaN poisoned expectancy forever, inf read as a win
+            # (desk lane 2026-12-12).
+            self._unknown_outcomes += 1
+            return
         self._closed += 1
         self._sum_r += outcome.r
         if outcome.result == "win":
@@ -467,6 +523,16 @@ class OpportunityLedger:
             drop = {id(e) for e in reviewed[:-self.RETAIN_CAP]}
             self._entries = [e for e in self._entries
                              if id(e) not in drop]
+        unreviewed = [e for e in self._entries if not e.reviewed]
+        if len(unreviewed) > self.RETAIN_CAP:
+            # A flood backlog beyond the cap is already unjudgeable
+            # in useful time; bound memory, count the drop, keep
+            # evaluated totals in the counters (desk lane).
+            excess = unreviewed[:-self.RETAIN_CAP]
+            self._dropped_unreviewed += len(excess)
+            drop = {id(e) for e in excess}
+            self._entries = [e for e in self._entries
+                             if id(e) not in drop]
         if len(self._outcomes) > self.RETAIN_CAP:
             self._outcomes = self._outcomes[-self.RETAIN_CAP:]
 
@@ -485,19 +551,31 @@ class OpportunityLedger:
             "stop": proposal.stop, "tp1": proposal.tp1,
             "session": proposal.session, "decision": decision,
             "reason": reason, "risk_class": risk_class})
+        if len(self._entries) > 2 * self.RETAIN_CAP:
+            self._trim()
         return entry
 
     def record_outcome(self, playbook: str, risk_class: str,
                        r: float,
                        session: str = "unknown") -> TradeOutcome:
-        result = "win" if r > 0 else ("loss" if r < 0 else "breakeven")
+        if not math.isfinite(r):
+            result, r = "unknown", 0.0
+        else:
+            result = ("win" if r > 0
+                      else ("loss" if r < 0 else "breakeven"))
         outcome = TradeOutcome(playbook, risk_class, r, result,
                                session or "unknown")
         self._apply_outcome(outcome)
         self._trim()
+        oid = uuid.uuid4().hex
+        if len(self._seen_outcome_ids) > 20000:
+            self._seen_outcome_ids.clear()
+        self._seen_outcome_ids.add(oid)
         self._append({
-            "type": "desk_ledger_outcome", "playbook": playbook,
+            "type": "desk_ledger_outcome", "outcome_id": oid,
+            "playbook": playbook,
             "risk_class": risk_class, "r": r,
+            "result": result,
             "session": outcome.session})
         return outcome
 
@@ -541,6 +619,8 @@ class OpportunityLedger:
                 self._outcome_agg["risk_class"]),
             "by_playbook": _agg_split(
                 self._outcome_agg["playbook"]),
+            "unknown_outcomes": self._unknown_outcomes,
+            "dropped_unreviewed": self._dropped_unreviewed,
             "missed": self._verdict_counts["MISSED"],
             "justified": self._verdict_counts["JUSTIFIED"],
         }
@@ -565,9 +645,15 @@ class OpportunityLedger:
                     "REJECT", "ABSORBED", "HOLD", "CONFLICT_LOST"):
                 continue
             p = entry.proposal
+            if p.degenerate_reason():
+                continue
+            finite = [(hi, lo) for hi, lo in zip(highs, lows)
+                      if math.isfinite(hi) and math.isfinite(lo)]
+            if not finite:
+                continue  # corrupt bars earn no verdict
             verdict = "JUSTIFIED"
             reason = "price never reached TP1"
-            for hi, lo in zip(highs, lows):
+            for hi, lo in finite:
                 if p.direction > 0:
                     if lo <= p.stop:
                         verdict = "JUSTIFIED"
@@ -615,7 +701,12 @@ class OpportunityLedger:
                     "REJECT", "ABSORBED", "HOLD", "CONFLICT_LOST"):
                 continue
             p = entry.proposal
+            if p.degenerate_reason():
+                continue
             for ts, hi, lo in bars:
+                if not (math.isfinite(ts) and math.isfinite(hi)
+                        and math.isfinite(lo)):
+                    continue
                 if ts <= entry.ts:
                     continue
                 if p.direction > 0:
@@ -745,6 +836,15 @@ class ConsolidatedDesk:
             assessment = None
         # HARD rejections only (never the risk class — a HIGH-risk
         # trade is proposed, never deleted).
+        _degenerate = proposal.degenerate_reason()
+        if _degenerate:
+            decision = DeskDecision(
+                "REJECT", f"degenerate proposal: {_degenerate}",
+                risk, proposal, ledger=self.ledger,
+                conviction=conviction)
+            self.ledger.record(proposal, "REJECT", decision.reason,
+                               risk.risk_class)
+            return decision
         if not (proposal.invalidation or "").strip():
             decision = DeskDecision(
                 "REJECT",
@@ -926,6 +1026,7 @@ class TradeLifecycle:
         self._ledger = ledger if ledger is not None else decision.ledger
         self.state = "START"
         self.notifications: list[LifecycleNotification] = []
+        self._outcome_recorded = False
 
     def advance(self, event: str,
                 r: float | None = None) -> LifecycleNotification:
@@ -936,6 +1037,16 @@ class TradeLifecycle:
         if nxt == self.state:
             # Idempotent: a repeated event (double tick action)
             # returns the existing notification, never raises.
+            # A CLOSED repeat carrying the R the first close lacked
+            # still records the outcome, exactly once (desk lane:
+            # close-then-late-r lost the outcome entirely).
+            if nxt == "CLOSED" and r is not None \
+                    and not self._outcome_recorded \
+                    and self._ledger is not None:
+                self._outcome_recorded = True
+                self._ledger.record_outcome(
+                    self.proposal.playbook, self.risk_class, r,
+                    session=self.proposal.session)
             for note in reversed(self.notifications):
                 if note.state == nxt:
                     return note
@@ -953,7 +1064,8 @@ class TradeLifecycle:
             nxt, text, self.proposal.playbook, self.risk_class)
         self.notifications.append(note)
         if nxt == "CLOSED" and self._ledger is not None \
-                and r is not None:
+                and r is not None and not self._outcome_recorded:
+            self._outcome_recorded = True
             self._ledger.record_outcome(
                 self.proposal.playbook, self.risk_class, r,
                 session=self.proposal.session)
@@ -1074,6 +1186,13 @@ class SetupLifecycle:
         collapses below the floor — never because bars passed
         (owner 2026-12-12).  Age is counted as evidence only.
         """
+        if self.state == "EXPIRED":
+            return "EXPIRED"  # terminal, like INVALIDATED
+        if not all(math.isfinite(float(bar[k]))
+                   for k in ("low", "high", "close")):
+            return self.state  # corrupt bar is no evidence
+        if conviction is not None and not math.isfinite(conviction):
+            conviction = None
         if self.state == "INVALIDATED":
             # Terminal — never resurrected.  But keep tracking the
             # sweep extreme: the reclaim candidate's stop sits below
