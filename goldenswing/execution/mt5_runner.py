@@ -9540,6 +9540,17 @@ class MT5Runner:
                 raise RuntimeError(
                     f"MT5 runner: kill switch present at "
                     f"{self.cfg.kill_switch_path} — refusing to start.")
+            _journal_path = Path(self.cfg.journal_path)
+            if _journal_path.exists() and not _journal_path.is_file():
+                # A directory (or device/fifo) squatting on the
+                # journal path: refuse named NOW, not raw
+                # IsADirectoryError at the first log_note after
+                # history fetch (startup-sim2 2026-12-13).  The
+                # journal is the trade record — running without
+                # one is never the fallback.
+                raise RuntimeError(
+                    f"MT5 runner: journal path {_journal_path} "
+                    "exists and is not a file — refusing to start.")
             # Executor connect, loud like the feed connect above
             # (2026-12-10 warmup fix): same silence hole, same fix.
             self._tg_warmup_step = "connecting executor"

@@ -324,6 +324,31 @@ class MT5Feed:
         #: first fresh tick confirms or overrides it (DST).
         self._offset_source: str | None = None
         self.connected = False
+        #: Tick-warning throttle: cause -> (last warned
+        #: monotonic, suppressed count).  A zero/inverted
+        #: quote warned on EVERY pump spin — 658 lines in
+        #: ~160s in the startup sim, ~4/s forever at
+        #: production cadence (startup-sim2 2026-12-13).
+        self._tick_warn_state: dict[str, tuple[float, int]] = {}
+
+    def _tick_warn(self, cause: str, msg: str, *args) -> None:
+        """Warn at most once a minute per cause, naming how
+        many repeats were suppressed.  The tick stays absent
+        either way; only the log line throttles."""
+        now = time.monotonic()
+        state = getattr(self, "_tick_warn_state", None)
+        if state is None:  # unpickled / __new__ instances
+            state = self._tick_warn_state = {}
+        last, suppressed = state.get(cause, (None, 0))
+        if last is not None and now - last < 60.0:
+            state[cause] = (last, suppressed + 1)
+            return
+        state[cause] = (now, 0)
+        if suppressed:
+            _log.warning(msg + " (+%d suppressed in the last "
+                         "minute)", *args, suppressed)
+        else:
+            _log.warning(msg, *args)
 
     # ------------------------------------------------------------- library
     def _lib(self):
@@ -1375,7 +1400,8 @@ class MT5Feed:
         try:
             t = mt5.symbol_info_tick(self.cfg.symbol)
         except Exception as exc:  # noqa: BLE001 - no tick, named
-            _log.warning("MT5 tick read raised: %s", exc)
+            self._tick_warn("read_raised",
+                            "MT5 tick read raised: %s", exc)
             return None
         if t is None:
             return None
@@ -1384,9 +1410,10 @@ class MT5Feed:
         bid = _fin(getattr(t, "bid", None))
         ask = _fin(getattr(t, "ask", None))
         if bid is None or ask is None:
-            _log.warning("MT5 invalid tick ignored: bid=%r ask=%r",
-                         getattr(t, "bid", None),
-                         getattr(t, "ask", None))
+            self._tick_warn(
+                "invalid",
+                "MT5 invalid tick ignored: bid=%r ask=%r",
+                getattr(t, "bid", None), getattr(t, "ask", None))
             return None
         # Invalid quote (zero / inverted / non-finite): not a tick.
         # Management on a negative spread or zero mid is trading
@@ -1395,15 +1422,18 @@ class MT5Feed:
         # 2026-12-12) — finiteness is the real gate.
         if not (math.isfinite(bid) and math.isfinite(ask)
                 and bid > 0 and ask >= bid):
-            _log.warning("MT5 invalid tick ignored: bid=%s ask=%s",
-                         bid, ask)
+            self._tick_warn(
+                "invalid",
+                "MT5 invalid tick ignored: bid=%s ask=%s",
+                bid, ask)
             return None
         raw_time = _fin(getattr(t, "time", None))
         # Sane epoch band: 1e308 raised OverflowError in
         # fromtimestamp; bool True stamped 1970.
         if raw_time is None or not 0 < raw_time < 4102444800:
-            _log.warning("MT5 tick with no time ignored: %r",
-                         getattr(t, "time", None))
+            self._tick_warn(
+                "no_time", "MT5 tick with no time ignored: %r",
+                getattr(t, "time", None))
             return None
         if self._offset_source not in ("config", "tick") \
                 and self.cfg.utc_offset_hours is None:
@@ -1433,7 +1463,8 @@ class MT5Feed:
         # bar-close clock.  Old ticks still return — the weekend
         # pause is real and health classes it closed_expected.
         if ts.timestamp() > time.time() + 300.0:
-            _log.warning("MT5 future tick ignored: %s", ts)
+            self._tick_warn("future",
+                            "MT5 future tick ignored: %s", ts)
             return None
         def _vol(name):
             v = _fin(getattr(t, name, 0))

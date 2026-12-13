@@ -207,7 +207,17 @@ class _RunnerRecovery:
         scan = self._scan
         gate_records = self._gate_journal_records()
         state_exists = os.path.exists(self.controller.state_path)
-        if not scan.exists or not scan.readable:
+        if scan.exists and not scan.readable:
+            # Exists but unreadable (a directory squatting on
+            # the journal path, permissions): never a first
+            # run.  Reading it as one PASSed the gate
+            # ("journal sound") and the runner then died raw
+            # at its first log_note (startup-sim2 2026-12-13).
+            return Status.HALT, (
+                "HALT: trade journal exists but is unreadable "
+                f"({scan.error or 'unreadable'}) — manual "
+                "review required")
+        if not scan.exists:
             if gate_records:
                 return Status.HALT, (
                     "HALT: trade journal missing/unreadable "
