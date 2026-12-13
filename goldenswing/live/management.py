@@ -55,6 +55,7 @@ else stay conservative.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 UPGRADE_MIN_R = 1.0
@@ -109,8 +110,13 @@ def plan_management(*, direction: int, entry_price: float,
     exit-all condition on a late confirm.
     """
     plan = ManagementPlan()
+    try:
+        entry_price = float(entry_price)
+        stop = float(stop)
+    except (TypeError, ValueError):
+        entry_price = stop = float("nan")
     r = abs(entry_price - stop)
-    if r <= 0 or direction not in (1, -1):
+    if not math.isfinite(r) or r <= 0 or direction not in (1, -1):
         plan.log = "management plan invalid: bad entry/stop"
         return plan
     if late_confirm:

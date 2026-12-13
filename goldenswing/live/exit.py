@@ -29,6 +29,10 @@ exit R is measured against that locked SL, never a moved one.
 
 from __future__ import annotations
 
+import math
+
+from ..finite import sanitize_finite
+
 EXIT_REASONS = (
     "tp1", "tp2", "tp3", "sl", "sl_breakeven", "invalidation",
     "time_stop", "manual", "panic", "scalp_cap",
@@ -52,6 +56,8 @@ def normalize_exit_reason(reason: str) -> str:
     """Canonical exit reason.  Unknown reasons pass through
     lower-cased (never silently re-labelled as something else)."""
     r = str(reason or "").strip().lower().replace(" ", "_")
+    if not r:
+        return "unknown"
     if r in EXIT_REASONS:
         return r
     return _ALIASES.get(r, r)
@@ -60,6 +66,15 @@ def normalize_exit_reason(reason: str) -> str:
 def partial_r(*, entry_price: float, stop: float, direction: int,
               exit_price: float) -> float:
     """R of one exit price against the locked entry/stop."""
+    try:
+        entry_price = float(entry_price)
+        stop = float(stop)
+        exit_price = float(exit_price)
+    except (TypeError, ValueError):
+        return 0.0
+    if not all(math.isfinite(v)
+               for v in (entry_price, stop, exit_price)):
+        return 0.0
     risk = abs(entry_price - stop)
     if risk <= 0 or direction not in (1, -1):
         return 0.0
@@ -77,8 +92,15 @@ def realized_r(partials, final_r: float) -> float:
     total_frac = 0.0
     total = 0.0
     for p in partials or []:
-        frac = float(p.get("fraction", 0.0))
-        r = float(p.get("r", 0.0))
+        if not isinstance(p, dict):
+            raise TypeError(f"partial is not a dict: {p!r}")
+        try:
+            frac = float(p.get("fraction", 0.0))
+            r = float(p.get("r", 0.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"partial not numeric: {p!r}") from exc
+        if not (math.isfinite(frac) and math.isfinite(r)):
+            raise ValueError(f"partial not finite: {p!r}")
         if frac < 0.0 or frac > 1.0:
             raise ValueError(f"partial fraction out of range: {frac}")
         total_frac += frac
@@ -86,7 +108,13 @@ def realized_r(partials, final_r: float) -> float:
     if total_frac > 1.0 + 1e-9:
         raise ValueError(
             f"partial fractions sum to {total_frac:.3f} > 1.0")
-    return total + max(0.0, 1.0 - total_frac) * float(final_r)
+    try:
+        final_r = float(final_r)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"final_r not numeric: {final_r!r}") from exc
+    if not math.isfinite(final_r):
+        raise ValueError(f"final_r not finite: {final_r!r}")
+    return total + max(0.0, 1.0 - total_frac) * final_r
 
 
 def build_journal_entry(state_payload: dict, *, reason: str,
@@ -109,15 +137,23 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         payload = state_payload.payload()
     else:
         payload = dict(state_payload or {})
-    entry = dict(payload.get("entry") or {})
-    return {
+    entry = dict(payload.get("entry") or {}) \
+        if isinstance(payload.get("entry"), dict) else {}
+    try:
+        realized_v = float(realized)
+        if not math.isfinite(realized_v):
+            realized_v = None
+    except (TypeError, ValueError):
+        realized_v = None
+    return sanitize_finite({
         "kind": "narrative_exit",
         "exit_reason": normalize_exit_reason(reason),
-        "realized_r": float(realized),
+        "realized_r": realized_v,
         "pnl_dollars": pnl_dollars,
         "exit_price": exit_price,
         "partials": list(partials or []),
-        "direction": int(payload.get("direction", 0)),
+        "direction": payload.get("direction")
+        if payload.get("direction") in (1, -1) else 0,
         "regime": payload.get("regime", "unknown"),
         "entry": entry,
         "zone": payload.get("zone") or {},
@@ -134,5 +170,6 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         "high_vol": bool(payload.get("high_vol", False)),
         "complex_pullback": bool(
             payload.get("complex_pullback", False)),
-        "narrative": list(payload.get("narrative") or []),
-    }
+        "narrative": list(payload.get("narrative") or [])
+        if isinstance(payload.get("narrative"), list) else [],
+    })

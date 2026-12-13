@@ -83,6 +83,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -90,6 +91,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..finite import finite_or, sanitize_finite
 from .atr_regime import (atr_regime, baseline_atr,
                           scaled_thresholds, scaled_time_stop)
 from .confirmation import evaluate_confirmation
@@ -244,59 +246,108 @@ class NarrativeState:
 
     @classmethod
     def from_payload(cls, d: dict) -> "NarrativeState":
+        """Total reconstruction: a checksummed-but-type-poisoned
+        payload (hand-edited, older writer, torn merge) yields a
+        sane state, never a crash and never nonsense armed —
+        unknown state is IDLE, unknown direction is none,
+        non-finite numbers are absent/default."""
+        if not isinstance(d, dict):
+            d = {}
+
+        def _int(key, default=0):
+            try:
+                v = int(d.get(key, default))
+            except (TypeError, ValueError):
+                return default
+            return v
+
+        def _dict(key):
+            v = d.get(key)
+            return sanitize_finite(v) if isinstance(v, dict) else {}
+
+        def _opt_float(key):
+            v = d.get(key)
+            if v is None:
+                return None
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return None
+            return v if math.isfinite(v) else None
+
+        def _str(key, default=""):
+            v = d.get(key, default)
+            return v if isinstance(v, str) else default
+
+        def _opt_str(key):
+            v = d.get(key)
+            return v if isinstance(v, str) else None
+
+        state_v = _int("state", IDLE)
+        if state_v not in STATE_NAMES:
+            state_v = IDLE
+        direction_v = _int("direction", 0)
+        if direction_v not in (1, -1):
+            direction_v = 0
+        narrative_v = d.get("narrative")
         st = cls(
-            state=int(d.get("state", IDLE)),
-            direction=int(d.get("direction", 0)),
-            regime=str(d.get("regime", "unknown")),
+            state=state_v,
+            direction=direction_v,
+            regime=_str("regime", "unknown"),
             regime_breakout=bool(d.get("regime_breakout", False)),
-            zone=dict(d.get("zone") or {}),
-            sweep=dict(d.get("sweep") or {}),
-            displacement=dict(d.get("displacement") or {}),
-            confirm=dict(d.get("confirm") or {}),
-            entry=dict(d.get("entry") or {}),
-            bars_in_state=int(d.get("bars_in_state", 0)),
-            invalidation=d.get("invalidation"),
-            exit_reason=str(d.get("exit_reason", "")),
-            exit_r=d.get("exit_r"),
-            narrative=list(d.get("narrative") or []),
-            last_bar_ts=d.get("last_bar_ts"),
-            version=int(d.get("version", STATE_VERSION)))
-        st.band_entry_ts = d.get("band_entry_ts")
+            zone=_dict("zone"), sweep=_dict("sweep"),
+            displacement=_dict("displacement"),
+            confirm=_dict("confirm"), entry=_dict("entry"),
+            bars_in_state=max(0, _int("bars_in_state", 0)),
+            invalidation=_opt_float("invalidation"),
+            exit_reason=_str("exit_reason"),
+            exit_r=_opt_float("exit_r"),
+            narrative=[str(x) for x in narrative_v][-50:]
+            if isinstance(narrative_v, list) else [],
+            last_bar_ts=_opt_str("last_bar_ts"),
+            version=_int("version", STATE_VERSION))
+        st.band_entry_ts = _opt_str("band_entry_ts")
         st.sweep_confirmed = bool(d.get("sweep_confirmed", False))
         st.stronger_confirm = bool(d.get("stronger_confirm", False))
         st.complex_pullback = bool(d.get("complex_pullback", False))
-        st.freshness = dict(d.get("freshness") or {})
-        st.pending_ambiguous = dict(d.get("pending_ambiguous") or {})
+        st.freshness = _dict("freshness")
+        st.pending_ambiguous = _dict("pending_ambiguous")
         st.late_confirm = bool(d.get("late_confirm", False))
         st.high_vol = bool(d.get("high_vol", False))
-        st.management = dict(d.get("management") or {})
-        st.opposing = dict(d.get("opposing") or {})
-        st.entry_tier = str(d.get("entry_tier", ""))
-        st.opposing_atr = float(d.get("opposing_atr", 0.0) or 0.0)
-        st.tp_adjustment = dict(d.get("tp_adjustment") or {})
-        st.atr_ratio = float(d.get("atr_ratio", 0.0) or 0.0)
-        st.atr_regime = str(d.get("atr_regime", "NORMAL"))
-        st.atr_value = float(d.get("atr_value", 0.0) or 0.0)
-        st.regime_since = d.get("regime_since")
-        st.regime_lock_remaining_h1 = int(
-            d.get("regime_lock_remaining_h1", 0) or 0)
-        st.breakout_confirm_count = int(
-            d.get("breakout_confirm_count", 0) or 0)
-        st.regime_state_file = d.get("regime_state_file")
-        st.regime_state_last_saved = d.get("regime_state_last_saved")
-        st.regime_state_version = int(
-            d.get("regime_state_version", 0) or 0)
-        st.state_since = d.get("state_since")
-        st.state_narrative = str(d.get("state_narrative", ""))
-        st.last_exit_journal = dict(d.get("last_exit_journal") or {})
+        st.management = _dict("management")
+        st.opposing = _dict("opposing")
+        st.entry_tier = _str("entry_tier")
+        st.opposing_atr = finite_or(d.get("opposing_atr"), 0.0)
+        st.tp_adjustment = _dict("tp_adjustment")
+        st.atr_ratio = finite_or(d.get("atr_ratio"), 0.0)
+        st.atr_regime = _str("atr_regime", "NORMAL")
+        st.atr_value = finite_or(d.get("atr_value"), 0.0)
+        st.regime_since = _opt_str("regime_since")
+        st.regime_lock_remaining_h1 = max(
+            0, _int("regime_lock_remaining_h1", 0))
+        st.breakout_confirm_count = max(
+            0, _int("breakout_confirm_count", 0))
+        st.regime_state_file = _opt_str("regime_state_file")
+        st.regime_state_last_saved = _opt_str(
+            "regime_state_last_saved")
+        st.regime_state_version = _int("regime_state_version", 0)
+        st.state_since = _opt_str("state_since")
+        st.state_narrative = _str("state_narrative")
+        st.last_exit_journal = _dict("last_exit_journal")
         return st
 
     def describe(self) -> str:
         name = STATE_NAMES.get(self.state, "?")
         if self.state == IDLE:
             return f"narrative: IDLE — {self.exit_reason or 'scanning'}"
-        zone = self.zone.get("level")
-        z = f" zone {zone:.1f}" if zone else ""
+        zone = self.zone.get("level") \
+            if isinstance(self.zone, dict) else None
+        try:
+            zone_v = float(zone)
+            z = f" zone {zone_v:.1f}" \
+                if math.isfinite(zone_v) and zone_v else ""
+        except (TypeError, ValueError):
+            z = ""
         d = "LONG" if self.direction > 0 else (
             "SHORT" if self.direction < 0 else "")
         extra = ""
@@ -318,11 +369,11 @@ def save_narrative_state(path: str | Path,
     """Atomic persist: tmp + fsync + os.replace + dir fsync."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    payload = state.payload()
+    payload = sanitize_finite(state.payload())
     payload["checksum"] = _checksum(payload)
     tmp = p.with_suffix(".json.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, default=str)
+        json.dump(payload, fh, default=str, allow_nan=False)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, p)
@@ -350,6 +401,8 @@ def load_narrative_state(path: str | Path
     try:
         with open(p, encoding="utf-8") as fh:
             payload = json.load(fh)
+        if not isinstance(payload, dict):
+            return None, "corrupt", "payload is not an object"
         want = payload.pop("checksum", "")
         if payload.get("version") != STATE_VERSION:
             return None, "corrupt", "version mismatch"
@@ -528,11 +581,15 @@ def _advance_once(state: NarrativeState, frames: dict,
     if not frames:
         return state
     entry_tf, entry = _entry_frame(frames)
-    if entry is None:
+    if entry is None or "close" not in entry.columns:
         return state
-    price = float(entry["close"].iloc[-1])
+    try:
+        price = float(entry["close"].iloc[-1])
+    except (TypeError, ValueError):
+        return state
     atr = _htf_atr(frames, entry)
-    if atr <= 0:
+    if not math.isfinite(price) or not math.isfinite(atr) \
+            or atr <= 0:
         return state
     if zones is None:
         zones = _major_zones(frames)
@@ -1167,9 +1224,29 @@ def mark_entered(state: NarrativeState, *, entry_price: float,
     manages from one plan, not ad-hoc rules.
     """
     if state.state == ENTRY:
+        try:
+            entry_price = float(entry_price)
+            stop = float(stop)
+        except (TypeError, ValueError):
+            entry_price = stop = float("nan")
+        clean_targets = []
+        for t in targets or []:
+            try:
+                t = float(t)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(t):
+                clean_targets.append(t)
+        if state.direction not in (1, -1) \
+                or not math.isfinite(entry_price) \
+                or not math.isfinite(stop) \
+                or entry_price == stop:
+            state.log("fill refused: degenerate entry/stop/"
+                      "direction — holding ENTRY")
+            return state
         state.state = MANAGEMENT
-        state.entry = {**state.entry, "price": float(entry_price),
-                       "stop": float(stop), "targets": list(targets)}
+        state.entry = {**state.entry, "price": entry_price,
+                       "stop": stop, "targets": clean_targets}
         # Management ladder: clean 1.0x TP 1R/2R/3R vs late
         # 0.5x TP 0.75R/1.5R/2R, then the entry-zone tier
         # (most conservative ladder wins), then the opposing
@@ -1233,6 +1310,12 @@ def mark_exited(state: NarrativeState, *, reason: str,
     """Runner calls this on TP / SL / time stop: -> EXIT."""
     state.state = EXIT
     state.exit_reason = reason
+    try:
+        r = float(r) if r is not None else None
+        if r is not None and not math.isfinite(r):
+            r = None
+    except (TypeError, ValueError):
+        r = None
     state.exit_r = r
     state.log(f"exit: {reason} R={r}")
     return state
@@ -1291,10 +1374,17 @@ def narrative_invalidation(state: NarrativeState,
         (state.direction < 0 and price > inv)
     if not through:
         return False, ""
-    fvg = state.confirm.get("fvg") or {}
+    fvg = state.confirm.get("fvg") or {} \
+        if isinstance(state.confirm, dict) else {}
     mitigated = False
-    if fvg:
-        top, bottom = float(fvg["top"]), float(fvg["bottom"])
+    if isinstance(fvg, dict) and fvg:
+        try:
+            top = float(fvg["top"])
+            bottom = float(fvg["bottom"])
+        except (KeyError, TypeError, ValueError):
+            return False, ""
+        if not (math.isfinite(top) and math.isfinite(bottom)):
+            return False, ""
         c = entry["close"].to_numpy(dtype=float)
         mitigated = bool(np.any((c >= bottom) & (c <= top)))
     else:
@@ -1320,11 +1410,22 @@ def chain_check(state: NarrativeState | dict,
     direction.  Everything earlier is 'chain incomplete' — the
     pattern fired alone, which never trades.
     """
-    st = state.state if isinstance(state, NarrativeState) \
-        else int((state or {}).get("state", IDLE))
-    d = state.direction if isinstance(state, NarrativeState) \
-        else int((state or {}).get("direction", 0))
-    if st in (ENTRY, MANAGEMENT) and d == int(direction):
+    def _safe_int(v, default):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return default
+
+    if isinstance(state, NarrativeState):
+        st, d = state.state, state.direction
+    elif isinstance(state, dict):
+        st = _safe_int(state.get("state", IDLE), IDLE)
+        d = _safe_int(state.get("direction", 0), 0)
+    else:
+        st, d = IDLE, 0
+    direction = _safe_int(direction, 0)
+    if direction in (1, -1) and st in (ENTRY, MANAGEMENT) \
+            and d == direction:
         return True, "narrative chain complete"
     return False, (f"narrative chain incomplete: "
                    f"{STATE_NAMES.get(st, '?')} "

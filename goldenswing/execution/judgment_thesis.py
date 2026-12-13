@@ -1206,6 +1206,14 @@ class ThesisKeeper:
         store is attached — created, weakened, invalidated and
         maintained are all state changes, and a restart must
         find the latest of them, not the last graceful exit."""
+        if not isinstance(assessment, dict):
+            return []
+        try:
+            ts = float(ts)
+        except (TypeError, ValueError):
+            return []
+        if not math.isfinite(ts):
+            return []
         events = self._update_cycle(
             assessment, ts=ts, candidate=candidate,
             playbook=playbook, price=price)
