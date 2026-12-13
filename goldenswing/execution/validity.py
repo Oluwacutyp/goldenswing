@@ -126,9 +126,16 @@ class Evidence:
     force: float = 0.0
 
     def __post_init__(self) -> None:
+        # A non-finite reading is no reading: neutral, never
+        # support (max/min with NaN silently yielded +1.0 —
+        # full support from a corrupt read) and never a kill.
+        v = float(self.value)
         object.__setattr__(
             self, "value",
-            max(-1.0, min(1.0, float(self.value))))
+            max(-1.0, min(1.0, v)) if math.isfinite(v) else 0.0)
+        f = float(self.force)
+        object.__setattr__(
+            self, "force", f if math.isfinite(f) else 0.0)
 
 
 #: Starting weights: research priors, replaced by learned
@@ -164,7 +171,13 @@ class EvidenceWeights:
     def weight(self, name: str) -> float:
         if name == "age":
             return 0.0  # time never argues, whatever persisted
-        return float(self.weights.get(name, 1.0))
+        try:
+            w = float(self.weights.get(name, 1.0))
+        except (TypeError, ValueError):
+            return 1.0
+        if not math.isfinite(w):
+            return 1.0  # corrupt weight = plain voice, not max
+        return max(WEIGHT_MIN, min(WEIGHT_MAX, w))
 
     def learn(self, evidence: list, *, conviction: float,
               outcome_valid: bool,
@@ -200,6 +213,8 @@ class EvidenceWeights:
                 continue
             by_name.setdefault(ev.name, []).append(
                 max(-1.0, min(1.0, value)))
+        if not by_name:
+            return {}  # nothing learnable: no outcome counted
         deltas: dict[str, float] = {}
         for name, values in by_name.items():
             w = self.weight(name)
@@ -222,11 +237,13 @@ class EvidenceWeights:
         w = dict(DEFAULT_WEIGHTS)
         for k, v in (d.get("weights") or {}).items():
             try:
-                w[str(k)] = (0.0 if str(k) == "age" else
-                             max(WEIGHT_MIN,
-                                 min(WEIGHT_MAX, float(v))))
+                fv = float(v)
             except (TypeError, ValueError):
                 continue
+            if not math.isfinite(fv):
+                continue  # keep the default; NaN is not dominance
+            w[str(k)] = (0.0 if str(k) == "age" else
+                         max(WEIGHT_MIN, min(WEIGHT_MAX, fv)))
         return cls(weights=w,
                    outcomes=int(d.get("outcomes") or 0))
 
@@ -249,8 +266,11 @@ class ValidityState:
     history: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        self.prior = min(0.95, max(0.05, float(self.prior)))
-        if self.log_odds is None:
+        prior = float(self.prior)
+        self.prior = (min(0.95, max(0.05, prior))
+                      if math.isfinite(prior) else 0.6)
+        if self.log_odds is None or not math.isfinite(
+                float(self.log_odds)):
             self.log_odds = _logit(self.prior)
 
     @property
@@ -272,7 +292,7 @@ class ValidityState:
             s = float(score)
         except (TypeError, ValueError):
             return cls()
-        if s <= 0:
+        if not math.isfinite(s) or s <= 0:
             return cls()
         return cls(prior=min(0.9, max(0.4, s / 100.0)))
 
@@ -333,6 +353,18 @@ def rejudge(state: ValidityState, evidence: list,
             weights: EvidenceWeights) -> Verdict:
     """One bar's re-judgment.  Pure arithmetic, no branches on
     condition names: every reading argues through its weight."""
+    # One producer, one voice: duplicate readings of the same
+    # name (producer + caller extra, double gather) average
+    # into a single reading instead of amplifying.
+    by_name: dict[str, list] = {}
+    for ev in evidence:
+        by_name.setdefault(ev.name, []).append(ev)
+    evidence = [
+        Evidence(name,
+                 sum(float(e.value) for e in evs) / len(evs),
+                 evs[0].detail,
+                 sum(float(e.force) for e in evs) / len(evs))
+        for name, evs in by_name.items()]
     total_w = 0.0
     weighted = 0.0
     force = 0.0
@@ -714,9 +746,11 @@ def _volatility(ctx: dict):
     other side's.  Caller supplies atr_ratio (current ATR vs
     its own recent mean) and recent signed move."""
     ratio = ctx.get("atr_ratio")
-    if ratio is None:
+    if ratio is None or not math.isfinite(float(ratio)):
         return None
     move = float(ctx.get("recent_move_atr") or 0.0)
+    if not math.isfinite(move):
+        return None
     d = int(ctx["direction"])
     expansion = max(-1.0, min(1.0, float(ratio) - 1.0))
     val = expansion * max(-1.0, min(1.0, d * move))
@@ -742,6 +776,8 @@ def _rescore(ctx: dict):
             "rescore", -0.7,
             "playbook no longer emits this setup at this level")
     cur = float(cur)
+    if not math.isfinite(cur) or not math.isfinite(floor):
+        return None
     if floor > 0:
         val = max(-1.0, min(1.0, (cur - floor) / max(floor, 1.0)
                             * 2.0 + 0.3))
