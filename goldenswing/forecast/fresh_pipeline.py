@@ -145,7 +145,84 @@ def due_blocks(state: dict | None, n_blocks: int) -> bool:
     if done is None:
         done = _count(state.get("blocks_evaluated")) or 0
     nb = _count(n_blocks)
-    return nb is not None and nb > done
+    if nb is None:
+        return False
+    # done > nb: history shrank (stack reset / shorter H1) or
+    # the persisted trigger is forged huge. Either way the
+    # recorded verdict no longer describes the data on hand —
+    # re-evaluate once (the new payload records the current
+    # trigger, so this cannot loop), never stall forever
+    # behind a count the frames cannot reach.
+    return nb != done
+
+
+def fresh_gate_live(state) -> bool:
+    """Deep consistency check for a persisted fresh-gate
+    payload before the evidence vote trusts it. A shallow
+    {"live_allowed": true, "status": "live", "live_variant":
+    ...} forgery passed the old check; a real PASS payload
+    carries the full evaluate_fresh shape — every predeclared
+    variant, the live variant's four gates all PASS with
+    measured values inside their ranges, and block/row counts
+    an honest evaluation could have produced. Anything less
+    is corrupt or forged: blocked, fail-closed."""
+    if not isinstance(state, dict) \
+            or state.get("live_allowed") is not True \
+            or state.get("status") != "live":
+        return False
+    variant = state.get("live_variant")
+    names = [spec["name"] for spec in VARIANTS]
+    if variant not in names:
+        return False
+    blocks = _count(state.get("blocks_evaluated"))
+    graded = _count(state.get("fresh_rows_graded"))
+    if not blocks or graded != blocks * BLOCK_BARS:
+        return False
+    variants = state.get("variants")
+    if not isinstance(variants, dict) \
+            or set(variants) != set(names):
+        return False
+    # First-in-order rule: no earlier variant may also pass —
+    # select_live would have picked it, so a payload claiming
+    # a later variant while an earlier passes is not ours.
+    for name in names:
+        entry = variants.get(name)
+        if not isinstance(entry, dict):
+            return False
+        verdict = entry.get("verdict")
+        if not isinstance(verdict, dict):
+            return False
+        passed = verdict.get("live_allowed") is True \
+            and verdict.get("status") == "live" \
+            and verdict.get("blockers") == []
+        if name == variant:
+            if not passed:
+                return False
+            gates = verdict.get("gates")
+            if not isinstance(gates, dict) or set(gates) != {
+                    "out_of_sample", "calibration", "friction",
+                    "stability"}:
+                return False
+            if any(not isinstance(g, dict)
+                   or g.get("verdict") != "PASS"
+                   for g in gates.values()):
+                return False
+            n_scored = _count(entry.get("n_scored"))
+            # Gate minima: calibration n>=60, stability 3x20.
+            if n_scored is None or n_scored < 60 \
+                    or n_scored > graded:
+                return False
+            for key in ("auc_up", "auc_dn", "ece_up",
+                        "hit_rate"):
+                v = entry.get(key)
+                if isinstance(v, bool) \
+                        or not isinstance(v, (int, float)) \
+                        or not 0.0 <= float(v) <= 1.0:
+                    return False
+            return True
+        if passed:
+            return False
+    return False
 
 
 def select_live(variants: dict) -> str | None:
@@ -216,11 +293,22 @@ def _default_fit_predict(X, y_up, y_dn):
                               train_mask, cols)
 
         def raw(dname):
-            return np.mean(
-                [np.asarray(m.predict_proba(Xv[rows]),
-                            dtype=float)[:, 1]
-                 for m in fitted["models"][dname].values()],
-                axis=0)
+            # Class-safe like calibrated_probs: a member whose
+            # classes_ lacks 1 states nothing (NaN), never a
+            # [:, 1] IndexError that kills the evaluation.
+            parts = []
+            for m in fitted["models"][dname].values():
+                proba = np.asarray(m.predict_proba(Xv[rows]),
+                                   dtype=float)
+                classes = list(getattr(m, "classes_", [0, 1]))
+                if proba.ndim == 2 and 1 in classes \
+                        and len(proba) == len(rows):
+                    parts.append(prob_array(
+                        proba[:, classes.index(1)]))
+                else:
+                    parts.append(np.full(len(rows), np.nan))
+            return np.nanmean(parts, axis=0) if parts \
+                else np.full(len(rows), np.nan)
         return (raw("up"), raw("dn"),
                 calibrated_probs(fitted, "up", Xv[rows]))
 
@@ -256,6 +344,7 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         p_dn = np.full(len(X), np.nan)
         p_cal = np.full(len(X), np.nan)
         abstained = 0
+        fit_failures = 0
         for block in blocks:
             base = known & (pos + HORIZON < block.min())
             groups = [block]
@@ -275,8 +364,20 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                 if train.sum() < MIN_TRAIN_ROWS:
                     abstained += len(rows)
                     continue
-                up, dn, cal = fit_predict(
-                    Xv, y_up, y_dn, train, rows)
+                try:
+                    up, dn, cal = fit_predict(
+                        Xv, y_up, y_dn, train, rows)
+                except Exception:  # noqa: BLE001
+                    # A fit that cannot train (e.g. single-class
+                    # labels in a regime-matched subset — sklearn
+                    # refuses) abstains on this group, recorded.
+                    # It must not kill the whole evaluation: the
+                    # old shape raised out of evaluate_fresh, no
+                    # verdict was journaled, and the runner
+                    # retried the same doomed fit every H1 bar.
+                    abstained += len(rows)
+                    fit_failures += 1
+                    continue
                 # A scorer emitting inf / >1 / wrong-length
                 # probs states nothing on those rows.
                 up, dn, cal = (prob_array(up), prob_array(dn),
@@ -298,7 +399,8 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         variants[spec["name"]] = _verdict(
             spec["name"], scored, yu, yd, p_up, p_dn, p_cal,
             np.asarray(atr_row, dtype=float),
-            np.asarray(spread_row, dtype=float), abstained)
+            np.asarray(spread_row, dtype=float), abstained,
+            fit_failures)
     live_variant = select_live(variants)
     return {
         "fresh_start": str(fresh_start),
@@ -313,10 +415,12 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
 
 
 def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
-             atr_row, spread_row, abstained) -> dict:
+             atr_row, spread_row, abstained,
+             fit_failures=0) -> dict:
     if not len(scored):
         verdict = evaluate_gates(system=f"forecast-fresh-{name}")
         return {"n_scored": 0, "abstained": abstained,
+                "fit_failures": fit_failures,
                 "auc_up": None, "auc_dn": None, "ece_up": None,
                 "fired": 0, "hit_rate": None, "verdict": verdict}
     up, dn, cal = p_up[scored], p_dn[scored], p_cal[scored]
@@ -360,6 +464,7 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
     return {
         "n_scored": len(scored),
         "abstained": abstained,
+        "fit_failures": fit_failures,
         "auc_up": auc_up, "auc_dn": auc_dn,
         "ece_up": _ece(cal, y_u),
         "fired": int(fired.sum()),
@@ -372,13 +477,41 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
 
 # ------------------------------------------------------------ frames
 
-def evaluate_frames(frames: dict) -> dict:
+def evaluate_frames(frames: dict, now=None) -> dict:
     """Live adapter: stack frames -> MTF frame + labels +
     regimes -> cumulative fresh verdict. Same frame/label
-    convention as scripts/forecast_fresh_gate.py."""
+    convention as scripts/forecast_fresh_gate.py.
+
+    ``now`` caps the data at bars CLOSED by then: a frame
+    carrying future-dated bars (broker server-time skew, a
+    misconverted stamp) would otherwise mint labels from
+    outcomes that have not happened and grade the fresh
+    window on the future. The runner always passes it."""
     from . import mtf as mtf_mod
     from .labels import build_labels_for_horizon
-    from .mtf import build_mtf_frame
+    from .mtf import TF_MINUTES, build_mtf_frame
+    if now is not None:
+        cap = pd.Timestamp(now)
+        if pd.isna(cap):
+            raise ValueError(
+                "evaluate_frames: now is not a timestamp")
+        if cap.tzinfo is None:
+            cap = cap.tz_localize("UTC")
+        capped = {}
+        for tf, frame in frames.items():
+            minutes = TF_MINUTES.get(tf)
+            if frame is None or len(frame) == 0 \
+                    or minutes is None \
+                    or not isinstance(frame.index,
+                                      pd.DatetimeIndex):
+                capped[tf] = frame
+                continue
+            idx = frame.index
+            if idx.tz is None:
+                idx = idx.tz_localize("UTC")
+            keep = idx + pd.Timedelta(minutes=minutes) <= cap
+            capped[tf] = frame[np.asarray(keep)]
+        frames = capped
     X = build_mtf_frame(frames)
     h1_close = mtf_mod.close_stamped_frames(frames)["H1"]
     atr = mtf_mod._atr(h1_close)

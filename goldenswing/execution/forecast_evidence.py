@@ -42,6 +42,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from ..forecast.fresh_pipeline import fresh_gate_live as _fresh_gate_live
+
 GROUP = "forecast_ensemble"
 
 STANCE_MIN_RANK = 65.0
@@ -216,17 +218,13 @@ def forecast_block(*, ranks: Any, direction: int,
         # the vote is live only on an honest cumulative PASS.
         # No verdict yet = blocked, fail-closed — the Oct-Dec
         # window failed and cannot be re-graded into a pass.
-        # Consistent verdict only: a persisted state carrying
-        # live_allowed without status/variant is corrupt or
-        # forged, never a PASS (forecast lane 2026-12-12).
-        "fresh_gate": ("live" if (
-            isinstance(fresh_gate, dict)
-            and fresh_gate.get("live_allowed") is True
-            and fresh_gate.get("status") == "live"
-            and (fresh_gate or {}).get("live_variant") in (
-                "expanding_all", "trend_matched",
-                "vol_matched", "trend_vol_matched"))
-            else "blocked"),
+        # Deep-consistent verdict only: fresh_gate_live
+        # requires the full evaluate_fresh payload shape
+        # (all variants, four PASS gates, honest counts) —
+        # a shallow forged {"live_allowed": true, ...}
+        # state is corrupt or forged, never a PASS.
+        "fresh_gate": ("live" if _fresh_gate_live(fresh_gate)
+                       else "blocked"),
         "fresh_gate_variant": fresh_gate.get("live_variant")
         if isinstance(fresh_gate, dict) else None,
     }

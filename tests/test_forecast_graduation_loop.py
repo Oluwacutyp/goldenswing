@@ -629,6 +629,36 @@ class _Ranks:
         return 90.0 if word == "up" else 10.0
 
 
+def _honest_gate():
+    """Full evaluate_fresh PASS payload shape — the only
+    shape fresh_gate_live trusts (deep validation)."""
+    gates = {name: {"verdict": "PASS", "detail": "ok",
+                    "measured": {}}
+             for name in ("out_of_sample", "calibration",
+                          "friction", "stability")}
+    live_entry = {
+        "n_scored": 168, "abstained": 0, "fit_failures": 0,
+        "auc_up": 0.70, "auc_dn": 0.68, "ece_up": 0.03,
+        "fired": 40, "hit_rate": 0.65,
+        "verdict": {"live_allowed": True, "status": "live",
+                    "blockers": [], "gates": gates}}
+    blocked_entry = {
+        "n_scored": 168, "abstained": 0, "fit_failures": 0,
+        "auc_up": 0.50, "auc_dn": 0.50, "ece_up": 0.20,
+        "fired": 0, "hit_rate": None,
+        "verdict": {"live_allowed": False,
+                    "status": "blocked",
+                    "blockers": ["out_of_sample"],
+                    "gates": {}}}
+    return {"live_allowed": True, "status": "live",
+            "live_variant": "expanding_all",
+            "blocks_evaluated": 1, "fresh_rows_graded": 168,
+            "variants": {
+                "expanding_all": live_entry,
+                "trend_matched": blocked_entry,
+                "vol_matched": blocked_entry,
+                "trend_vol_matched": blocked_entry}}
+
 def test_subthreshold_feed_still_weighs_nothing():
     thin = _book_view([("80-90", 2, 0.9)], base=0.4)
     block = fe.forecast_block(ranks=_Ranks(), direction=1,
@@ -646,8 +676,7 @@ def test_subthreshold_feed_still_weighs_nothing():
     block = fe.forecast_block(
         ranks=_Ranks(), direction=1, horizon=H, fresh=True,
         book_view=earned,
-        fresh_gate={"live_allowed": True, "status": "live",
-                    "live_variant": "expanding_all"})
+        fresh_gate=_honest_gate())
     assert block["trust"] == "trusted" and block["weighed"] is True
 
 

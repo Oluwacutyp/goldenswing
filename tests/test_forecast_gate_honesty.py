@@ -87,9 +87,39 @@ def test_forged_fresh_gate_never_weighs():
         assert block["fresh_gate"] == "blocked"
 
 
+
+def _honest_gate():
+    """Full evaluate_fresh PASS payload shape — the only
+    shape fresh_gate_live trusts (deep validation)."""
+    gates = {name: {"verdict": "PASS", "detail": "ok",
+                    "measured": {}}
+             for name in ("out_of_sample", "calibration",
+                          "friction", "stability")}
+    live_entry = {
+        "n_scored": 168, "abstained": 0, "fit_failures": 0,
+        "auc_up": 0.70, "auc_dn": 0.68, "ece_up": 0.03,
+        "fired": 40, "hit_rate": 0.65,
+        "verdict": {"live_allowed": True, "status": "live",
+                    "blockers": [], "gates": gates}}
+    blocked_entry = {
+        "n_scored": 168, "abstained": 0, "fit_failures": 0,
+        "auc_up": 0.50, "auc_dn": 0.50, "ece_up": 0.20,
+        "fired": 0, "hit_rate": None,
+        "verdict": {"live_allowed": False,
+                    "status": "blocked",
+                    "blockers": ["out_of_sample"],
+                    "gates": {}}}
+    return {"live_allowed": True, "status": "live",
+            "live_variant": "expanding_all",
+            "blocks_evaluated": 1, "fresh_rows_graded": 168,
+            "variants": {
+                "expanding_all": live_entry,
+                "trend_matched": blocked_entry,
+                "vol_matched": blocked_entry,
+                "trend_vol_matched": blocked_entry}}
+
 def test_honest_fresh_gate_weighs():
-    block = _block({"live_allowed": True, "status": "live",
-                    "live_variant": "expanding_all"})
+    block = _block(_honest_gate())
     assert block["weighed"] is True
     assert block["fresh_gate"] == "live"
 

@@ -7879,28 +7879,42 @@ class MT5Runner:
                 ok, payload = result
                 if ok:
                     st["fresh_gate"] = payload
+                    st.pop("fresh_gate_failed_trigger", None)
                     self.journal.append({
                         "type": "forecast_fresh_gate", **payload})
                     self._forecast_cal_save()
                 else:
+                    # Remember which trigger failed: retrying
+                    # the same doomed evaluation every H1 bar
+                    # burns a full multi-variant refit hourly.
+                    # A new complete block re-arms it.
+                    failed_trigger, message = payload
+                    st["fresh_gate_failed_trigger"] = \
+                        failed_trigger
                     self.journal.log_note(
                         f"mt5: forecast fresh gate failed: "
-                        f"{payload}")
+                        f"{message}")
+                    self._forecast_cal_save()
             if getattr(self, "_fresh_gate_running", False):
                 return
-            trigger = fresh_block_count(h1.index)
+            now = datetime.now(timezone.utc)
+            trigger = fresh_block_count(h1.index, now=now)
             if not due_blocks(st.get("fresh_gate"), trigger):
+                return
+            if st.get("fresh_gate_failed_trigger") == trigger:
                 return
             self._fresh_gate_running = True
             frames_copy = dict(frames)
 
             def _run() -> None:
                 try:
-                    payload = evaluate_frames(frames_copy)
+                    payload = evaluate_frames(
+                        frames_copy, now=now)
                     payload["trigger_blocks"] = trigger
                     self._fresh_gate_result = (True, payload)
                 except Exception as exc:  # noqa: BLE001
-                    self._fresh_gate_result = (False, str(exc))
+                    self._fresh_gate_result = (
+                        False, (trigger, str(exc)))
                 finally:
                     self._fresh_gate_running = False
 

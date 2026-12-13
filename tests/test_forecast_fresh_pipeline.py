@@ -130,10 +130,21 @@ def test_vote_blocked_until_fresh_gate_passes():
                            fresh_gate=gate)
         assert b["weighed"] is False
         assert b["fresh_gate"] == "blocked"
+    # A shallow forged payload is not a PASS: the vote reads
+    # only a deep-consistent evaluate_fresh payload.
     b = forecast_block(ranks=hot, direction=1, horizon=24,
                        fresh=True, book_view=_trusted_book(),
                        fresh_gate={"live_allowed": True,
                                    "status": "live",
                                    "live_variant": "expanding_all"})
+    assert b["weighed"] is False
+    assert b["fresh_gate"] == "blocked"
+    X, y_up, y_dn, atr, spread = _frame()
+    honest = evaluate_fresh(X, y_up, y_dn, atr, spread,
+                            fit_predict=_perfect_fit)
+    assert honest["live_allowed"] is True
+    b = forecast_block(ranks=hot, direction=1, horizon=24,
+                       fresh=True, book_view=_trusted_book(),
+                       fresh_gate=honest)
     assert b["weighed"] is True
     assert b["fresh_gate"] == "live"
