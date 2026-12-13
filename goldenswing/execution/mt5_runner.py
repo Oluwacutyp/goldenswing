@@ -16357,7 +16357,11 @@ class MT5Runner:
         if not self.cfg.news_pause_enabled:
             return False
         try:
-            nxt = self.news.next_event(self._tick_datetime())
+            # Extreme titles only: a minor event whose window
+            # opens first must not mask the print behind it.
+            _next = getattr(self.news, "next_extreme_event", None) \
+                or self.news.next_event
+            nxt = _next(self._tick_datetime())
         except Exception as exc:  # noqa: BLE001 — False here
             # means NO pre-print protection into an extreme
             # title; a dead news calendar must not read as

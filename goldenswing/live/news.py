@@ -9,9 +9,12 @@ entries).  This module is the engine's single news source:
   (high-impact events only), caches it for 24h, and falls back to a
   synthetic NFP schedule (first Friday of the month, 13:30 UTC) when
   the fetch fails.  Only successful FETCHES are cached — a fallback
-  result is recomputed fresh each call, so an hour of network
-  trouble never poisons the cache for a day (the owner's bot cached
-  the fallback, which hides real events).
+  result is never cached for a day (the owner's bot cached the
+  fallback, which hides real events); retries are bounded to one
+  attempt per NEWS_RETRY_SEC so a network outage cannot turn every
+  tick/order-path read into a 10s blocking fetch.  A calendar whose
+  every event is fully past is last week's calendar — stale, never
+  served as current.
 - :meth:`NewsCalendar.execution_state` is what the order path uses:
   inside a high-impact window ``[event-15m, event+45m]`` new entries
   are PAUSED (the owner's window); in the 90 minutes after a window
@@ -34,12 +37,17 @@ Deliberate non-applications (structural, not oversight):
 from __future__ import annotations
 
 import json
+import math
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from ..finite import finite_or
+from ..state_io import atomic_write_json
 
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
@@ -48,6 +56,9 @@ NEWS_BEFORE_MIN = 15
 NEWS_AFTER_MIN = 45
 #: Cache TTL for a successful calendar fetch.
 NEWS_CACHE_TTL_SEC = 86400
+#: Minimum seconds between fetch attempts after a failed / empty /
+#: stale fetch (bounded retry — never per-tick, never a day).
+NEWS_RETRY_SEC = 900.0
 #: Titles that make an event EXTREME (owner's extreme_news_titles).
 EXTREME_TITLES = ("NFP", "CPI", "FOMC", "Rate Decision", "Core CPI")
 
@@ -66,8 +77,8 @@ class NewsExecution:
     event_title: str | None = None
 
 
-def _is_extreme(title: str) -> bool:
-    upper = (title or "").upper()
+def _is_extreme(title) -> bool:
+    upper = title.upper() if isinstance(title, str) else ""
     return any(key.upper() in upper for key in EXTREME_TITLES)
 
 
@@ -81,20 +92,85 @@ def preprint_action(*, style_family: str, stop_distance: float,
     its stop's noise budget — securing it would be theatre).
     Every outcome is journaled by the runner, exempt included.
     """
-    if style_family == "swing" and event_range > 0 \
-            and stop_distance >= 2.0 * event_range:
+    # Degenerate geometry secures: inf stop vs inf range compared
+    # exempt on base, and a corrupt read must never waive the rule.
+    stop = finite_or(stop_distance, -1.0)
+    rng = finite_or(event_range, -1.0)
+    if style_family == "swing" and rng > 0 and stop >= 2.0 * rng:
         return "exempt"
     return "secure"
 
 
-def _parse_time(raw: str) -> datetime | None:
+def _parse_time(raw) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
     try:
-        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except (ValueError, TypeError):
+        dt = dt.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
         return None
+    # A calendar event outside a sane year band is corrupt data;
+    # year-9999 arithmetic raised OverflowError in the window math.
+    if not 2000 <= dt.year <= 2100:
+        return None
+    return dt
+
+
+def _coerce_now(raw) -> datetime:
+    """Any clock reading -> aware UTC datetime, never raises.
+    Naive reads as UTC (the tick-clock convention); garbage reads
+    as the wall clock (news is a real-time gate)."""
+    if isinstance(raw, datetime) and 2000 <= raw.year <= 2100:
+        try:
+            if raw.tzinfo is None:
+                return raw.replace(tzinfo=timezone.utc)
+            return raw.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    return datetime.now(timezone.utc)
+
+
+def _clean_events(rows, now: datetime) -> list[NewsEvent]:
+    """Validate raw calendar rows (fetch or disk cache) into
+    high-impact events.  One bad row never poisons the rest
+    (base: a single non-dict row discarded the whole fetch);
+    low-impact rows never pause; duplicates collapse; events
+    outside a sane horizon around ``now`` are corrupt/stale."""
+    events: list[NewsEvent] = []
+    seen: set = set()
+    if not isinstance(rows, (list, tuple)):
+        return events
+    lo = now - timedelta(days=14)
+    hi = now + timedelta(days=21)
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("impact", "")).strip().lower() != "high":
+            continue
+        when = _parse_time(item.get("date", item.get("time", "")))
+        if when is None or not lo <= when <= hi:
+            continue
+        title = item.get("title", "")
+        title = title.strip() if isinstance(title, str) else ""
+        key = (title.lower(), when)
+        if key in seen:
+            continue
+        seen.add(key)
+        events.append(NewsEvent(title=title, time=when,
+                                impact="high"))
+    return sorted(events, key=lambda e: e.time)
+
+
+def _is_stale(events: list[NewsEvent], now: datetime) -> bool:
+    """Every event fully past (pause window + reaction over):
+    last week's calendar, however fresh its cache timestamp."""
+    if not events:
+        return True
+    last_end = max(e.time for e in events) + timedelta(
+        minutes=NEWS_AFTER_MIN + NewsCalendar.REACTION_MIN)
+    return last_end < now
 
 
 class NewsCalendar:
@@ -109,33 +185,65 @@ class NewsCalendar:
 
     def __init__(self, cache_path: str | Path | None = None, *,
                  cache_ttl_sec: float = NEWS_CACHE_TTL_SEC,
+                 retry_sec: float = NEWS_RETRY_SEC,
                  fetcher=None, clock=None):
         self.cache_path = Path(cache_path) if cache_path else None
-        self.cache_ttl_sec = float(cache_ttl_sec)
+        # Degenerate TTL (nan/inf/negative/garbage) reads as the
+        # default: nan made every age comparison False, so a stale
+        # disk cache was served forever.
+        ttl = finite_or(cache_ttl_sec, -1.0)
+        self.cache_ttl_sec = ttl if ttl > 0 else NEWS_CACHE_TTL_SEC
+        retry = finite_or(retry_sec, -1.0)
+        self.retry_sec = retry if retry >= 0 else NEWS_RETRY_SEC
         self._fetcher = fetcher or self._default_fetch
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._cached: list[NewsEvent] | None = None
-        self._cached_at: float = 0.0
+        self._cached_mono: float = 0.0
+        self._last_attempt_mono: float = -math.inf
+        self._lock = threading.RLock()
+
+    def _now(self, now=None) -> datetime:
+        if now is not None:
+            return _coerce_now(now)
+        try:
+            return _coerce_now(self._clock())
+        except Exception:  # noqa: BLE001 — a broken clock must
+            # never raise into the order path; wall clock stands
+            return datetime.now(timezone.utc)
 
     # ------------------------------------------------------------ events
     def events(self, now: datetime | None = None) -> list[NewsEvent]:
         """High-impact events (cached 24h; NFP fallback on failure)."""
-        now = now or self._clock()
-        if self._cached is not None and \
-                time.time() - self._cached_at < self.cache_ttl_sec:
-            return list(self._cached)
-        events = self._load_cache()
-        if events is None:
-            events = self._fetch()
-            if events:
-                self._save_cache(events)
-        if events:
-            # Only real calendar data is cached in memory — a
-            # fallback result is recomputed fresh each call.
-            self._cached = list(events)
-            self._cached_at = time.time()
-            return list(events)
-        return self._fallback_events(now)
+        now = self._now(now)
+        with self._lock:
+            mono = time.monotonic()
+            if self._cached is not None \
+                    and mono - self._cached_mono < self.cache_ttl_sec \
+                    and not _is_stale(self._cached, now):
+                return list(self._cached)
+            if mono - self._last_attempt_mono < self.retry_sec:
+                # Bounded retry: serve what we have (possibly the
+                # fallback) instead of hammering the network from
+                # the tick/order path during an outage.
+                if self._cached is not None \
+                        and not _is_stale(self._cached, now):
+                    return list(self._cached)
+                return self._fallback_events(now)
+            self._last_attempt_mono = mono
+            events = self._load_cache(now)
+            if events is None:
+                events = self._fetch(now)
+                if events and not _is_stale(events, now):
+                    self._save_cache(events)
+            if events and not _is_stale(events, now):
+                # Only real, current calendar data is cached — a
+                # fallback / stale result is recomputed after the
+                # bounded retry, never cached for a day.
+                self._cached = list(events)
+                self._cached_mono = mono
+                return list(events)
+            self._cached = None
+            return self._fallback_events(now)
 
     def execution_state(
             self, now: datetime | None = None) -> NewsExecution:
@@ -146,14 +254,17 @@ class NewsCalendar:
         finding 1.7).  Inside a high-impact window the answer is
         paused; outside it, open.
         """
-        now = now or self._clock()
+        now = self._now(now)
         in_window: NewsEvent | None = None
         for ev in self.events(now):
             start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
             end = ev.time + timedelta(minutes=NEWS_AFTER_MIN)
-            if start <= now <= end:
+            # An extreme print inside the window outranks a minor
+            # event whose window opened first.
+            if start <= now <= end and (in_window is None or (
+                    _is_extreme(ev.title)
+                    and not _is_extreme(in_window.title))):
                 in_window = ev
-                break
         if in_window is not None:
             regime = ("EXTREME_NEWS" if _is_extreme(in_window.title)
                       else "HIGH_VOL_NEWS")
@@ -177,7 +288,7 @@ class NewsCalendar:
         """The next event whose PAUSE WINDOW has not yet opened,
         with minutes until that window opens (negative once it
         has).  None when the calendar holds nothing ahead."""
-        now = now or self._clock()
+        now = self._now(now)
         best: tuple[NewsEvent, float] | None = None
         for ev in self.events(now):
             start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
@@ -188,13 +299,31 @@ class NewsCalendar:
                 best = (ev, mins)
         return best
 
+    def next_extreme_event(self, now: datetime | None = None
+                           ) -> tuple[NewsEvent, float] | None:
+        """Like next_event, extreme titles only — a minor event
+        whose window opens first must not mask the CPI/FOMC print
+        behind it from the pre-print rule."""
+        now = self._now(now)
+        best: tuple[NewsEvent, float] | None = None
+        for ev in self.events(now):
+            if not _is_extreme(ev.title):
+                continue
+            start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
+            mins = (start - now).total_seconds() / 60.0
+            if ev.time + timedelta(minutes=NEWS_AFTER_MIN) < now:
+                continue
+            if best is None or mins < best[1]:
+                best = (ev, mins)
+        return best
+
     def reaction_state(self, now: datetime | None = None
                        ) -> NewsEvent | None:
         """The event whose post-print REACTION window contains
         ``now`` (window closed within the last REACTION_MIN
         minutes), else None.  Only EXTREME titles open a reaction
         state — a minor print's aftermath is ordinary tape."""
-        now = now or self._clock()
+        now = self._now(now)
         found: NewsEvent | None = None
         found_end: datetime | None = None
         for ev in self.events(now):
@@ -202,9 +331,9 @@ class NewsCalendar:
                 continue
             end = ev.time + timedelta(minutes=NEWS_AFTER_MIN)
             if end <= now <= end + timedelta(
-                    minutes=self.REACTION_MIN):
-                if found_end is None or end > found_end:
-                    found, found_end = ev, end
+                    minutes=self.REACTION_MIN) and (
+                    found_end is None or end > found_end):
+                found, found_end = ev, end
         return found
 
     # ------------------------------------------------------------- fetch
@@ -215,25 +344,12 @@ class NewsCalendar:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def _fetch(self) -> list[NewsEvent]:
+    def _fetch(self, now: datetime) -> list[NewsEvent]:
         try:
             data = self._fetcher(FF_CALENDAR_URL, 10)
         except Exception:
             return []
-        events: list[NewsEvent] = []
-        try:
-            for item in data or []:
-                if str(item.get("impact", "")).lower() != "high":
-                    continue
-                when = _parse_time(item.get("date", ""))
-                if when is None:
-                    continue
-                events.append(NewsEvent(
-                    title=str(item.get("title", "")), time=when,
-                    impact="high"))
-        except Exception:
-            return []
-        return sorted(events, key=lambda e: e.time)
+        return _clean_events(data, now)
 
     def _fallback_events(self, now: datetime) -> list[NewsEvent]:
         """Synthetic NFP: first Friday, 08:30 ET (13:30 UTC winter,
@@ -241,7 +357,7 @@ class NewsCalendar:
         7 days (the owner's _generate_major fallback — CPI dates are
         not computable, so only NFP is synthesized)."""
         events: list[NewsEvent] = []
-        for i in range(7):
+        for i in range(8):
             day = now + timedelta(days=i)
             if day.weekday() == 4 and day.day <= 7:
                 from zoneinfo import ZoneInfo
@@ -255,23 +371,25 @@ class NewsCalendar:
         return events
 
     # ------------------------------------------------------------- cache
-    def _load_cache(self) -> list[NewsEvent] | None:
+    def _load_cache(self, now: datetime) -> list[NewsEvent] | None:
         if self.cache_path is None or not self.cache_path.exists():
             return None
         try:
             data = json.loads(self.cache_path.read_text())
-            if time.time() - float(data["ts"]) >= self.cache_ttl_sec:
+            if not isinstance(data, dict):
                 return None
-            events: list[NewsEvent] = []
-            for row in data.get("events", []):
-                when = _parse_time(row.get("time", ""))
-                if when is None:
-                    continue
-                events.append(NewsEvent(title=str(row.get("title", "")),
-                                        time=when,
-                                        impact=str(row.get(
-                                            "impact", "high"))))
-            return sorted(events, key=lambda e: e.time) or None
+            ts = data.get("ts")
+            # bool is an int subclass; nan/inf/future timestamps
+            # made the age comparison False forever on base, so a
+            # poisoned cache was served as eternally fresh.
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) \
+                    or not math.isfinite(ts):
+                return None
+            age = time.time() - float(ts)
+            if age < -300.0 or age >= self.cache_ttl_sec:
+                return None
+            events = _clean_events(data.get("events"), now)
+            return events or None
         except Exception:
             return None
 
@@ -279,12 +397,11 @@ class NewsCalendar:
         if self.cache_path is None:
             return
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(json.dumps({
+            atomic_write_json(self.cache_path, {
                 "ts": time.time(),
                 "events": [{"title": e.title,
                             "time": e.time.isoformat(),
                             "impact": e.impact} for e in events],
-            }))
+            })
         except Exception:
             pass

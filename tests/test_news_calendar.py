@@ -56,8 +56,12 @@ def test_fallback_never_cached_and_fetch_never_raises():
         raise ConnectionError("down")
     cal = NewsCalendar(fetcher=boom, clock=lambda: now)
     cal.events()
-    cal.events()  # fallback recomputed, not cached
-    assert len(calls) == 2
+    cal.events()
+    # Accounting (news lane): fallback is still never cached for
+    # a day, but retries are bounded (NEWS_RETRY_SEC) — base
+    # re-fetched on EVERY call, so an outage turned each tick /
+    # order-path read into a blocking network fetch.
+    assert len(calls) == 1
 
 
 def test_cache_round_trip_and_ttl(tmp_path):
