@@ -814,6 +814,18 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "Registered 2026-12-12 (owner order). Measured "
                  "+0.091R PF 1.16 n=134 non-overlap.",
     },
+    "owner_ema_dir": {
+        "route": "owner_ema_dir_native",
+        "detector": "EMA200 H1+M15 agree (owner gold direction) "
+                    "+ break-retest/breaker trigger + M15 "
+                    "confirmation + M5 structure shift; 1.5R, "
+                    "one active",
+        "authority": "desk-native M15 route; geometry floor + "
+                     "judgment + desk govern takes",
+        "notes": "Registered 2026-12-12 owner-method lane, "
+                 "predeclared variants. Measured +0.049R "
+                 "PF 1.085 n=392, halves +0.052/+0.046.",
+    },
     "breaker_seq": {
         "route": "breaker_seq_native",
         "detector": "breaker trigger sequenced with conviction "

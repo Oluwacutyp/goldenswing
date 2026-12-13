@@ -54,7 +54,7 @@ def test_every_playbook_has_a_role_map():
 
     from goldenswing.execution.playbook_registry import PLAYBOOK_NAMES
     from goldenswing.intelligence.playbooks import role_map_for
-    assert len(PLAYBOOK_NAMES) == 105  # deadcensus merge +3, indicators +10 = 87
+    assert len(PLAYBOOK_NAMES) == 106  # deadcensus merge +3, indicators +10 = 87
     for name in PLAYBOOK_NAMES:
         rm = role_map_for(name)
         assert rm.context_tf and rm.formation_tf

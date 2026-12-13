@@ -51,7 +51,8 @@ never conflated.
 Geometry floor: candidates carry the floor legs (invalidation
 and target distance in ATR units) computed at production; the
 desk's geometry floor (``execution/geometry_floor.py``: inv
->= 0.50x ATR, target >= 1.00x ATR) remains the refusing
+>= 0.30x ATR admission, target >= 1.00x ATR; producer legs
+stay at the stricter 0.50x selection) remains the refusing
 authority at decision time, as for ``fvg_edge_m15`` /
 ``macd_momentum``.  The constants below mirror that module and
 are pinned equal to it by test, so the legs a candidate carries
@@ -67,6 +68,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
+from .macd_momentum import _ema
 from .owner_method import (
     Trigger,
     direction_series,
@@ -87,6 +89,7 @@ FLOOR_MIN_INVALIDATION_ATR = 0.50
 FLOOR_MIN_TARGET_ATR = 1.00
 
 TRIGGER_KINDS = ("break_retest", "breaker")
+DIRECTION_MODES = ("sma_all_align", "ema200_h1_m15")
 CONFIRMATION_MODES = ("M15", "M5_or_M15")
 _DUR_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240}
 _TIMEOUT_BARS = 96
@@ -113,6 +116,28 @@ def _asof_direction(htf: pd.DataFrame, tf: str,
     out = np.zeros(len(m15_times), dtype=int)
     ok = idx >= 0
     out[ok] = dirs[idx[ok]]
+    return out
+
+
+def _ema200_side_asof(df: pd.DataFrame, tf: str,
+                      m15_times: pd.DatetimeIndex) -> np.ndarray:
+    """Side of EMA200 (+1/-1/0) of the last bar of ``df`` CLOSED
+    by each M15 bar end — the owner's gold direction read
+    (H1+M15 above EMA200), confirmed-close only.  EMA is the
+    Pine-seeded ruler from macd_momentum, the measured pipeline
+    of scripts/owner_method_variants.py."""
+    close = df["close"].to_numpy(float)
+    ema = _ema(close, 200)
+    side = np.where(np.isfinite(ema) & (close > ema), 1,
+                    np.where(np.isfinite(ema) & (close < ema),
+                             -1, 0))
+    end = (_times(df)
+           + pd.Timedelta(minutes=_DUR_MIN[tf])).to_numpy()
+    q = (m15_times + pd.Timedelta(minutes=15)).to_numpy()
+    idx = np.searchsorted(end, q, side="right") - 1
+    out = np.zeros(len(m15_times), dtype=int)
+    ok = idx >= 0
+    out[ok] = side[idx[ok]]
     return out
 
 
@@ -422,11 +447,16 @@ def render_assessment(context: dict) -> str:
     if align:
         bits = []
         for tf in ("H4", "H1", "M15"):
+            if tf not in align:
+                continue
             f = align.get(tf) or {}
             word = {1: "up", -1: "down", 0: "flat"}.get(
                 int(f.get("direction", 0)), "flat")
             bits.append(f"{tf} {word}")
-        lines.append("Direction (SMA200+50 all-align): "
+        mode = ev.get("direction_mode", "sma_all_align")
+        label = ("EMA200 H1+M15" if mode == "ema200_h1_m15"
+                 else "SMA200+50 all-align")
+        lines.append(f"Direction ({label}): "
                      + ", ".join(bits))
     conf = ev.get("confirmation") or {}
     if conf:
@@ -481,9 +511,18 @@ class OwnerShapePlaybook(Playbook):
     hunting_ground = HuntingGround()
     regime_scope = "both"  # its own SMA alignment is the regime gate
 
+    direction_mode = "sma_all_align"
+
     def __init__(self, *, spread: float = 0.24,
                  confirmation_tf: str = "M15",
-                 one_active: bool = True) -> None:
+                 one_active: bool = True,
+                 direction_mode: str | None = None) -> None:
+        if direction_mode is not None:
+            if direction_mode not in DIRECTION_MODES:
+                raise ValueError(
+                    f"direction_mode must be one of "
+                    f"{DIRECTION_MODES}, got {direction_mode!r}")
+            self.direction_mode = direction_mode
         if confirmation_tf not in CONFIRMATION_MODES:
             raise ValueError(
                 f"confirmation_tf must be one of "
@@ -527,9 +566,14 @@ class OwnerShapePlaybook(Playbook):
         atr = atr_series(m15["high"].to_numpy(float),
                          m15["low"].to_numpy(float),
                          m15["close"].to_numpy(float))
-        d_h4 = _asof_direction(self._h4_df, "H4", m15_times)
-        d_h1 = _asof_direction(self._h1_df, "H1", m15_times)
-        d_m15 = direction_series(m15)
+        if self.direction_mode == "ema200_h1_m15":
+            d_h4 = None
+            d_h1 = _ema200_side_asof(self._h1_df, "H1", m15_times)
+            d_m15 = _ema200_side_asof(m15, "M15", m15_times)
+        else:
+            d_h4 = _asof_direction(self._h4_df, "H4", m15_times)
+            d_h1 = _asof_direction(self._h1_df, "H1", m15_times)
+            d_m15 = direction_series(m15)
         bos_by_m15 = _bos_by_m15(self._m5_df, m15_times)
         m15_arrays = tuple(m15[k].to_numpy(float) for k in
                            ("open", "high", "low", "close"))
@@ -548,8 +592,11 @@ class OwnerShapePlaybook(Playbook):
         active_until = -1
         for t in gen_shape_triggers(m15):
             i, d = t.index, t.direction
-            if not (d_h4[i] == d and d_h1[i] == d
-                    and d_m15[i] == d):
+            if d_h4 is None:
+                if not (d_h1[i] == d and d_m15[i] == d):
+                    continue
+            elif not (d_h4[i] == d and d_h1[i] == d
+                      and d_m15[i] == d):
                 continue
             conf_pat = _confirmation(*m15_arrays, i, d)
             m5_conf = _m5_confirmation(m5_arrays, m5_bucket, i, d)
@@ -594,10 +641,17 @@ class OwnerShapePlaybook(Playbook):
                 active_until = exit_idx
             atr_i = float(atr[i])
             legs = floor_legs(t.entry, t.stop, t.target, d, atr_i)
-            alignment = {
-                tf: _direction_facts(prep[tf], tf, m15_times, i)
-                for tf in ("H4", "H1", "M15")
-            }
+            if self.direction_mode == "ema200_h1_m15":
+                alignment = {
+                    "H1": {"tf": "H1", "direction": int(d_h1[i])},
+                    "M15": {"tf": "M15",
+                            "direction": int(d_m15[i])},
+                }
+            else:
+                alignment = {
+                    tf: _direction_facts(prep[tf], tf, m15_times, i)
+                    for tf in ("H4", "H1", "M15")
+                }
             evidence = {
                 "trigger": t.kind,
                 "zone": [float(t.zone[0]), float(t.zone[1])],
@@ -606,6 +660,7 @@ class OwnerShapePlaybook(Playbook):
                 "m5_confirmation": m5_conf,
                 "structure_shift": shift,
                 "confirmation_mode": self.confirmation_tf,
+                "direction_mode": self.direction_mode,
                 "atr": round(atr_i, 6),
                 "risk": round(abs(t.entry - t.stop), 6),
                 "target_r": 1.5,
@@ -632,7 +687,7 @@ class OwnerShapePlaybook(Playbook):
                 score=SLEEVE_BASE_SCORE, kind=self.name,
                 factors=[f"owner_{t.kind}",
                          f"confirm_{confirmation['pattern']}",
-                         "sma_all_align", "m5_bos"],
+                         self.direction_mode, "m5_bos"],
                 entry_zone=(t.entry, t.entry),
                 entry_ref=t.entry, invalidation=t.stop,
                 targets=[t.target], atr=atr_i)
@@ -684,13 +739,18 @@ class OwnerShapePlaybook(Playbook):
                 f"trigger {ev.get('trigger')!r} not in "
                 f"{TRIGGER_KINDS} — rejected kinds never produce")
         align = ev.get("direction_alignment") or {}
-        for tf in ("H4", "H1", "M15"):
+        clocks = (("H1", "M15")
+                  if ev.get("direction_mode") == "ema200_h1_m15"
+                  else ("H4", "H1", "M15"))
+        for tf in clocks:
+            if tf not in align:
+                continue
             got = (align.get(tf) or {}).get("direction")
             if got != d:
                 return False, (
                     f"{tf} direction {got} != trade direction "
-                    f"{d} — all-align is the gate, scanner "
-                    f"regression")
+                    f"{d} — direction alignment is the gate, "
+                    f"scanner regression")
         conf = ev.get("confirmation") or {}
         if not conf.get("pattern"):
             return False, "no confirmation candle on the candidate"
@@ -720,3 +780,21 @@ class OwnerShapePlaybook(Playbook):
         return [cand.outcome.signal
                 for cand in self.candidates(ctx)
                 if cand.signal_index == t]
+
+
+class OwnerEmaDirPlaybook(OwnerShapePlaybook):
+    """Owner's gold direction on the owner-shape triggers
+    (measured 2026-12-12, scripts/owner_method_variants.py,
+    predeclared): EMA200 H1+M15 agree replaces SMA all-align;
+    break-retest/breaker + M15 confirmation + M5 BOS unchanged.
+    +0.049R PF 1.085 n=392, halves +0.052/+0.046 — total R and
+    half stability beat owner_shape (+0.091R n=134, h1 ~0)."""
+
+    name = "owner_ema_dir"
+    direction_mode = "ema200_h1_m15"
+    description = (
+        "Owner gold direction (EMA200 H1+M15 agree) on "
+        "break-and-retest / breaker-block M15 triggers, M15 "
+        "confirmation candle, entry only after M5 market-"
+        "structure shift, 1.5R target, one active trade"
+    )

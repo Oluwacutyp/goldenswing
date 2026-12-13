@@ -55,7 +55,8 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          KijunBouncePlaybook, LevelsQMPlaybook,
                          MMDisplacementPlaybook,
                          ObMidpointH1Playbook,
-                         ObMidpointM15Playbook, OwnerShapePlaybook,
+                         ObMidpointM15Playbook, OwnerEmaDirPlaybook,
+                         OwnerShapePlaybook,
                          MeanReversionExtensionFadePlaybook,
                          MeanReversionFailedContinuationPlaybook,
                          NarrativePlaybook,
@@ -521,6 +522,12 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # (playbooks/registered_earners.py, owner_shape.py).
     # MACD momentum stays unregistered: measured -0.046R.
     PlaybookSpec("owner_shape", OwnerShapePlaybook, "M15",
+                 ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market"),
+    # Owner-method lane 2026-12-12: his gold direction
+    # (EMA200 H1+M15) on owner-shape triggers, predeclared
+    # variants; +0.049R n=392 halves +/+. Registry 105 -> 106.
+    PlaybookSpec("owner_ema_dir", OwnerEmaDirPlaybook, "M15",
                  ROUTE_NATIVE, management_horizon="intraday",
                  entry_thesis="market"),
     PlaybookSpec("breaker_seq", BreakerSeqPlaybook, "M15",

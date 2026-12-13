@@ -66,7 +66,7 @@ Live-path notes (honest divergences):
     fvg_edge_m15.  The candidate's targets carry the full ladder
     so shared management banks from the signal's own levels.
   - Geometry floor: the fixed $10 stop / $5 TP1 passes the floor
-    (inv >= 0.50x ATR, tgt >= 1.00x ATR) only when ATR <= $5 at
+    (inv >= 0.30x ATR admission, tgt >= 1.00x ATR) only when ATR <= $5 at
     placement.  On M1 that is nearly always; on M15 (ATR ~8-12)
     TP1 is ~0.42-0.6x ATR and the floor refuses — measured per
     timeframe in the lane record.  The playbook does NOT bypass

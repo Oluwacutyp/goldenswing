@@ -12280,9 +12280,9 @@ class MT5Runner:
         """Standing MACD-engine dashboard for /status (owner-shared
         2026-12-12): momentum / regime / H1+M15 EMA200 bias /
         trade state from the REAL M1 frame, honest when frames
-        are missing — never invented.  Surface only: the playbook
-        is measured (lane record gs-macd-engine-verify) and its
-        live registration is the owner's call on those numbers."""
+        are missing — never invented.  Surface only: measured
+        negative composed (-0.049R bias+retest, owner-method
+        lane 2026-12-12); macd_hier_m1 is the registered form."""
         try:
             frames = self._stack.frames if self._stack else {}
             m1 = frames.get("M1")

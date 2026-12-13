@@ -42,7 +42,7 @@ from goldenswing.playbooks import (
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.killzone_open import OPEN_SESSIONS
 
-EARNERS = ("owner_shape", "breaker_seq", "two_touch_seq",
+EARNERS = ("owner_shape", "owner_ema_dir", "breaker_seq", "two_touch_seq",
            "mm_displacement", "kijun_bounce", "double_top",
            "sweep_reclaim_a", "rectangle_dn_bias", "diamond_dn",
            "abcd_loose_bias",
@@ -91,7 +91,7 @@ CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
 
 
 def test_registry_57_earners_native_macd_absent():
-    assert len(PLAYBOOK_NAMES) == 105  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == 106  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
     for name in EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
@@ -207,7 +207,7 @@ def test_mtf_pattern_clocks_and_no_duplicates():
         assert spec is not None and spec.route == ROUTE_NATIVE
         assert spec.native_tf == tf, (name, spec.native_tf)
     # Same family, different clocks coexist; H1 shapes once each.
-    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 105  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 106  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
     for name in ("rectangle_dn_bias", "diamond_dn",
                  "abcd_loose_bias"):
         assert PLAYBOOK_NAMES.count(name) == 1

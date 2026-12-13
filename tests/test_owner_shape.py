@@ -120,7 +120,7 @@ def test_floor_constants_mirror_geometry_floor():
 def test_registered_registry_43():
     # Registered 2026-12-12 on the owner order (nothing for
     # decorations): owner_shape + six composition earners.
-    assert len(PLAYBOOK_NAMES) == 105  # deadcensus merge +3, indicators +10 = 87
+    assert len(PLAYBOOK_NAMES) == 106  # deadcensus merge +3, indicators +10 = 87
     assert "owner_shape" in PLAYBOOK_NAMES
 
 
@@ -211,7 +211,7 @@ def test_check_live_signal_catches_regressions(cands, producer,
     bad["owner_shape"]["direction_alignment"]["H4"]["direction"] \
         = -bad["direction"]
     ok, why = producer.check_live_signal(sig, ctx, bad)
-    assert not ok and "all-align" in why
+    assert not ok and "direction alignment" in why  # wording: direction modes
 
     bad = copy.deepcopy(cand.context)
     bad["target"] = bad["entry"]  # not 1.5R

@@ -2,7 +2,7 @@
 
 One consolidated trading desk for XAUUSD. **MT5 is the source of
 truth** — prices, bars, ticks, volumes, account, and positions all
-come from the MT5 terminal. The registered playbooks (105,
+come from the MT5 terminal. The registered playbooks (106,
 below) keep their own identities and methodologies; one desk
 evaluates every opportunity,
 one judgment (fixed code — no LLM in the live decision path) decides,
@@ -27,40 +27,41 @@ it runs there.
   stops are trade-existence facts only (location, friction,
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
-- **Registry: 105 playbooks, all live on demo, no shadow tier.**
+- **Registry: 106 playbooks, all live on demo, no shadow tier.**
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
-  killzone_open, judas_swing, turtle_soup, v_reversal, retracement_trap,
-  order_block, range_sweep_reclaim, range_qm, range_mean_reversion,
-  range_compression_breakout, narrative, vol_expansion_escape,
-  vol_failed_expansion, trend_impulse_pullback,
+  killzone_open, judas_swing, turtle_soup, v_reversal,
+  retracement_trap, order_block, range_sweep_reclaim, range_qm,
+  range_mean_reversion, range_compression_breakout, narrative,
+  vol_expansion_escape, vol_failed_expansion, trend_impulse_pullback,
   trend_momentum_acceleration, auction_value_acceptance,
   auction_value_rejection, auction_lvn_traversal,
   mean_reversion_extension_fade, mean_reversion_failed_continuation,
   session_opening_breakout, session_opening_failure,
-  session_drive_reversal, session_asia_sweep, qm_m5, qm_m15, qm_m15_daily,
-  levels_h4_sup_buy, qm_d1, levels_qm, fvg_edge_m15, owner_shape,
-  breaker_seq, two_touch_seq, mm_displacement, kijun_bounce, double_top,
-  sweep_reclaim_a, rectangle_dn_bias, diamond_dn, abcd_loose_bias,
-  pennant_m5, triple_top_m5, bump_run_dn_m5, triangle_break_dn_m5,
-  double_top_m15, abcd_strict_m15, triangle_break_dn_m15, bump_run_dn_m15,
+  session_drive_reversal, session_asia_sweep, qm_m5, qm_m15,
+  qm_m15_daily, levels_h4_sup_buy, qm_d1, levels_qm, fvg_edge_m15,
+  owner_shape, owner_ema_dir, breaker_seq, two_touch_seq,
+  mm_displacement, kijun_bounce, double_top, sweep_reclaim_a,
+  rectangle_dn_bias, diamond_dn, abcd_loose_bias, pennant_m5,
+  triple_top_m5, bump_run_dn_m5, triangle_break_dn_m5, double_top_m15,
+  abcd_strict_m15, triangle_break_dn_m15, bump_run_dn_m15,
   diamond_dn_m15, triangle_break_dn_h1, rectangle_dn_h4,
   trend_breakout_hold, trend_combined_choch, trend_ema_bounce_trail,
   ob_midpoint_m15, ob_midpoint_h1, breaker_midpoint_m15,
   breaker_midpoint_h1, fvg_limit_h4, macd_hier_m1, cisd_ha_hier,
   cloud_hier_m1, cloud_ha_hier, fib_hier_m1, sweep_reversal_ha_hier,
-  inversion_hier_m1, qm_m5_hier_m1, owner_shape_ha_hier, ifvg_hier_m1, bpr_hier_m1,
-  rsi_div_counter_m1, stochrsi_hier_m1, rsi_cross_hier_m1, rsi_50_hier_m1,
-  stoch_hier_m1, cci_hier_m1, vwap_hier_m1, poc_hier_m1, keltner_hier_m1,
-  bb_squeeze_hier_m1, donchian_hier_m1, adx_ha_hier,
-  bearish_engulfing_h1_hier_m1, tweezer_top_h1_hier,
+  inversion_hier_m1, qm_m5_hier_m1, owner_shape_ha_hier, ifvg_hier_m1,
+  bpr_hier_m1, rsi_div_counter_m1, stochrsi_hier_m1, rsi_cross_hier_m1,
+  rsi_50_hier_m1, stoch_hier_m1, cci_hier_m1, vwap_hier_m1,
+  poc_hier_m1, keltner_hier_m1, bb_squeeze_hier_m1, donchian_hier_m1,
+  adx_ha_hier, bearish_engulfing_h1_hier_m1, tweezer_top_h1_hier,
   bearish_engulfing_m15_hier_m1, bearish_harami_m15_hier_m1,
   bullish_engulfing_m15_ha_hier, dark_cloud_m15_hier_m1,
   hanging_man_m15_hier_m1, marubozu_bearish_m15_hier_m1,
   shooting_star_m15_hier_m1, tweezer_top_m15_hier_m1,
   ha_three_black_crows_h1_ha_hier, ha_bearish_harami_m15_hier_m1,
   ha_hanging_man_m15_hier_m1, ha_inverted_hammer_m15_ha_hier,
-  ha_three_black_crows_m15_hier_m1, ha_three_white_soldiers_m15_ha_hier,
-  ha_tweezer_top_m15_hier_m1.
+  ha_three_black_crows_m15_hier_m1,
+  ha_three_white_soldiers_m15_ha_hier, ha_tweezer_top_m15_hier_m1.
   The per-playbook kill switch (`/set playbook.<name> off`) is the
   opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
 - **Consolidated desk** (`execution/consolidated_desk.py`): one
@@ -198,7 +199,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 
 - `scripts/run_mt5.py` — supervisor + engine entry.
 - `goldenswing/execution/mt5_runner.py` — the engine loop.
-- `goldenswing/execution/playbook_registry.py` — the 105.
+- `goldenswing/execution/playbook_registry.py` — the 106.
 - `goldenswing/execution/consolidated_desk.py` — the desk.
 - `goldenswing/execution/judgment.py` — fixed-code judgment.
 - `goldenswing/execution/census_reads.py`, `conviction.py`,
@@ -214,6 +215,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (5,329 test
-functions in 472 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (5,333 test
+functions in 473 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

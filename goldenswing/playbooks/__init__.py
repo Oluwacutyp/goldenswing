@@ -27,7 +27,7 @@ from .levels_qm import LevelsQMPlaybook
 from .macd_momentum import MacdMomentumPlaybook
 from .narrative import NarrativePlaybook
 from .order_block import OrderBlockPlaybook
-from .owner_shape import OwnerShapePlaybook
+from .owner_shape import OwnerEmaDirPlaybook, OwnerShapePlaybook
 from .registered_earners import (AbcdLooseBiasPlaybook,
                                  AbcdStrictM15Playbook,
                                  BreakerMidpointH1Playbook,
@@ -155,6 +155,7 @@ __all__ = [
     "KillzoneOpenPlaybook",
     "LevelsQMPlaybook",
     "MacdMomentumPlaybook",
+    "OwnerEmaDirPlaybook",
     "OwnerShapePlaybook",
     "BreakerSeqPlaybook",
     "TwoTouchSeqPlaybook",
