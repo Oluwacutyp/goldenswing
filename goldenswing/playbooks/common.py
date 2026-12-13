@@ -54,14 +54,36 @@ def atr(high, low, close, i: int, n: int = ATR_N) -> float:
 
 
 def avg_body(close, open_, i: int, n: int = 20) -> float:
-    """Mean absolute body over the n bars ending at i (exclusive of i)."""
-    if i < 1:
-        return 0.0
-    c = np.asarray(close, dtype=float)
-    o = np.asarray(open_, dtype=float)
-    lo = max(0, i - n)
-    return float(np.abs(c[lo:i] - o[lo:i]).mean()) if i > lo else 0.0
+    """Mean absolute body over the n bars ending at i (exclusive of i).
 
+    Degenerate input reads 0.0 (no measurable body), never NaN:
+    a NaN body average poisons every displacement comparison
+    downstream.  Corrupt bars (non-finite / non-positive prices)
+    are absent from the mean, not averaged in.
+    """
+    if isinstance(i, bool) or isinstance(n, bool) \
+            or not isinstance(i, (int, float)) \
+            or not isinstance(n, (int, float)) \
+            or not np.isfinite(i) or not np.isfinite(n) \
+            or int(i) != i or int(n) != n or i < 1 or n < 1:
+        return 0.0
+    try:
+        c = np.asarray(close, dtype=float)
+        o = np.asarray(open_, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if c.ndim != 1 or o.ndim != 1:
+        return 0.0
+    m = min(len(c), len(o), int(i))
+    lo = max(0, m - int(n))
+    if m <= lo:
+        return 0.0
+    bodies = np.abs(c[lo:m] - o[lo:m])
+    sound = np.isfinite(c[lo:m]) & np.isfinite(o[lo:m]) \
+        & (c[lo:m] > 0) & (o[lo:m] > 0)
+    if not sound.any():
+        return 0.0
+    return float(bodies[sound].mean())
 
 #: Median live spread, XAUUSDm (measured; scripts' SPREAD).
 #: Bars are bid: entry pays ask, exit receives bid, so every
@@ -86,12 +108,41 @@ def simulate_exit(direction: int, entry: float, stop: float,
     trade is unresolved after ``max_hold`` bars (dropped,
     never booked).
     """
-    if direction not in (1, -1):
+    if isinstance(direction, bool) or direction not in (1, -1):
         return None
-    if not all(np.isfinite(v) for v in
-               (entry, stop, invalidation, target, spread)):
+    def _num(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        out = float(v)
+        return out if np.isfinite(out) else None
+    entry, stop, invalidation, target, spread = (
+        _num(entry), _num(stop), _num(invalidation),
+        _num(target), _num(spread))
+    if None in (entry, stop, invalidation, target, spread):
         return None
-    if spread < 0 or (target - entry) * direction <= 0:
+    if min(entry, stop, invalidation, target) <= 0 \
+            or spread < 0 or (target - entry) * direction <= 0 \
+            or (entry - invalidation) * direction <= 0:
+        return None
+    if isinstance(start_idx, bool) or isinstance(max_hold, bool) \
+            or not isinstance(start_idx, (int, float)) \
+            or not isinstance(max_hold, (int, float)) \
+            or not np.isfinite(start_idx) \
+            or not np.isfinite(max_hold) \
+            or int(start_idx) != start_idx \
+            or int(max_hold) != max_hold \
+            or start_idx < 0 or max_hold <= 0:
+        return None
+    start_idx, max_hold = int(start_idx), int(max_hold)
+    try:
+        o = np.asarray(o, dtype=float)
+        h = np.asarray(h, dtype=float)
+        l = np.asarray(l, dtype=float)
+        c = np.asarray(c, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if any(a.ndim != 1 for a in (o, h, l, c)) \
+            or not (len(o) == len(h) == len(l) == len(c)):
         return None
     risk = (entry - stop) * direction
     if not np.isfinite(risk) or risk <= 0:
@@ -99,6 +150,15 @@ def simulate_exit(direction: int, entry: float, stop: float,
     cost_r = spread / risk
     n = len(c)
     for k in range(start_idx + 1, min(start_idx + max_hold + 1, n)):
+        # A corrupt bar in the walk voids the outcome: an inf
+        # high mints a target fill, a NaN bar silently skips an
+        # intrabar stop.  Unknown is dropped, never booked.
+        if not all(np.isfinite(v) and v > 0
+                   for v in (o[k], h[k], l[k], c[k])) \
+                or h[k] < l[k] \
+                or not l[k] <= o[k] <= h[k] \
+                or not l[k] <= c[k] <= h[k]:
+            return None
         if direction == 1:
             if l[k] <= stop:
                 fill = min(float(o[k]), stop)
@@ -123,14 +183,36 @@ def simulate_exit(direction: int, entry: float, stop: float,
 
 
 def summarize(r_multiples: list[float]) -> dict:
-    """Backtest summary over a list of per-trade R multiples."""
-    rs = [float(r) for r in r_multiples]
+    """Backtest summary over a list of per-trade R multiples.
+
+    Corrupt R (NaN/inf/bool/text) is absent, never a trade: a
+    NaN total with an infinite PF is a fabricated reading.
+    PF is infinite only for a wins-only book; an empty or
+    all-breakeven book reads PF 0.0 (no gross win measured).
+    """
+    if r_multiples is None or isinstance(
+            r_multiples, (str, bytes, dict)):
+        rs: list[float] = []
+    else:
+        try:
+            items = list(r_multiples)
+        except TypeError:
+            items = []
+        rs = [float(r) for r in items
+              if not isinstance(r, bool)
+              and isinstance(r, (int, float))
+              and np.isfinite(r)]
     n = len(rs)
     wins = [r for r in rs if r > 0]
-    losses = [r for r in rs if r <= 0]
+    losses = [r for r in rs if r < 0]
     gross_win = sum(wins)
     gross_loss = abs(sum(losses))
-    pf = gross_win / gross_loss if gross_loss > 0 else float("inf")
+    if gross_loss > 0:
+        pf = gross_win / gross_loss
+    elif gross_win > 0:
+        pf = float("inf")
+    else:
+        pf = 0.0
     # Max drawdown in R (running-peak-to-trough on the equity curve).
     peak = 0.0
     dd = 0.0
@@ -150,7 +232,6 @@ def summarize(r_multiples: list[float]) -> dict:
         "best_r": max(rs) if rs else 0.0,
         "worst_r": min(rs) if rs else 0.0,
     }
-
 
 def confirmed_swings(high, low, up_to: int, n: int = 3,
                      lookback: int = 200
@@ -224,16 +305,35 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     under the owner directive of 2026-10-22 the verdict on a
     playbook is its forward live-demo performance, decided by the
     owner; this function only reports where the historical
-    measurement sits against the bar."""
-    if summary["trades"] < MIN_TRADES:
-        return False, (f"only {summary['trades']} trades "
-                       f"(historical bar >= {MIN_TRADES})")
-    if summary["total_r"] <= 0:
-        return False, f"total R {summary['total_r']:+.1f} (bar > 0)"
-    if summary["pf"] < MIN_PF:
-        return False, f"PF {summary['pf']:.2f} (bar >= {MIN_PF})"
-    return True, "clears the historical bar"
+    measurement sits against the bar.
 
+    A corrupt summary never clears: NaN comparisons are False
+    both ways, so a NaN PF/total/trades read as "clears the
+    historical bar" before this guard.
+    """
+    if not isinstance(summary, dict):
+        return False, "no readable summary"
+    trades = summary.get("trades")
+    total_r = summary.get("total_r")
+    pf = summary.get("pf")
+    def _num(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return float(v)
+    trades_f, total_f, pf_f = _num(trades), _num(total_r), _num(pf)
+    if trades_f is None or not np.isfinite(trades_f) \
+            or int(trades_f) != trades_f or trades_f < 0 \
+            or total_f is None or not np.isfinite(total_f) \
+            or pf_f is None or np.isnan(pf_f) or pf_f < 0:
+        return False, "corrupt summary (unreadable trades/total R/PF)"
+    if trades_f < MIN_TRADES:
+        return False, (f"only {int(trades_f)} trades "
+                       f"(historical bar >= {MIN_TRADES})")
+    if total_f <= 0:
+        return False, f"total R {total_f:+.1f} (bar > 0)"
+    if pf_f < MIN_PF:
+        return False, f"PF {pf_f:.2f} (bar >= {MIN_PF})"
+    return True, "clears the historical bar"
 
 #: Geometry-floor legs (execution/geometry_floor.py — measured,
 #: fail-closed, NOT loosened by producer-side repair): a setup

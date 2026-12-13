@@ -28,64 +28,137 @@ Invariant (CI-pinned in tests/test_funnel_m5.py): roster routes
 """
 from __future__ import annotations
 
+import copy
+import re
 from dataclasses import dataclass
 
-from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
-                         BumpRunDnM15Playbook, BumpRunDnM5Playbook,
-                         DiamondDnM15Playbook, DoubleTopM15Playbook,
-                         PennantM5Playbook, RectangleDnH4Playbook,
-                         TriangleBreakDnH1Playbook,
-                         TriangleBreakDnM15Playbook,
-                         TriangleBreakDnM5Playbook, TripleTopM5Playbook,
-                         AuctionLVNTraversalPlaybook,
-                         BreakerMidpointH1Playbook, FvgMidlineHierPlaybook,
-                         KillzoneHierPlaybook,
-                         AuctionRejectionHierPlaybook, QmM5HierPlaybook,
-                         QmM15HierPlaybook, QmM15DailyHierPlaybook,
-                         BreakerMidpointM15Playbook,
-                         BreakerSeqPlaybook, DiamondDnPlaybook,
-                         DoubleTopPlaybook,
-                         AuctionValueAcceptancePlaybook,
-                         AuctionValueRejectionPlaybook,
-                         CisdHaHierPlaybook, CloudHaHierPlaybook,
-                         CloudHierM1Playbook, FibHierM1Playbook,
-                         InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, SweepReversalHaHierPlaybook, IfvgHierM1Playbook, BprHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook, RsiCrossHierM1Playbook, Rsi50HierM1Playbook, StochHierM1Playbook, CciHierM1Playbook, VwapHierM1Playbook, PocHierM1Playbook, KeltnerHierM1Playbook, BbSqueezeHierM1Playbook, DonchianHierM1Playbook, AdxHaHierPlaybook, SupertrendHierM1Playbook, EmaCrossHierM1Playbook, WilliamsHierM1Playbook, AroonHierM1Playbook, SarHierM1Playbook, HullHaHierPlaybook, RocHierM1Playbook, TsiHierM1Playbook, AoHierM1Playbook, MacdHistHierM1Playbook, BbReversionCounterM1Playbook, PivotHierM1Playbook, ObvHaHierPlaybook, BearishEngulfingH1HierM1Playbook, TweezerTopH1HierPlaybook, BearishEngulfingM15HierM1Playbook, BearishHaramiM15HierM1Playbook, BullishEngulfingM15HaHierPlaybook, DarkCloudM15HierM1Playbook, HangingManM15HierM1Playbook, MarubozuBearishM15HierM1Playbook, ShootingStarM15HierM1Playbook, TweezerTopM15HierM1Playbook, HaThreeBlackCrowsH1HaHierPlaybook, HaBearishHaramiM15HierM1Playbook, HaHangingManM15HierM1Playbook, HaInvertedHammerM15HaHierPlaybook, HaThreeBlackCrowsM15HierM1Playbook, HaThreeWhiteSoldiersM15HaHierPlaybook, HaTweezerTopM15HierM1Playbook,
-                         FVGEdgeM15Playbook, FVGLimitH4Playbook,
-                         FVGLimitPlaybook,
-                         FVGMidlinePlaybook,
-                         InversionPlaybook, JudasSwingPlaybook,
-                         KillzoneOpenPlaybook,
-                         KijunBouncePlaybook, LevelsQMPlaybook,
-                         MMDisplacementPlaybook,
-                         ObMidpointH1Playbook,
-                         ObMidpointM15Playbook, OwnerEmaDirPlaybook,
-                         OwnerShapePlaybook,
-                         MeanReversionExtensionFadePlaybook,
-                         MeanReversionFailedContinuationPlaybook,
-                         NarrativePlaybook,
-                         LevelsH4SupBuyPlaybook, OrderBlockPlaybook,
-                         RectangleDnBiasPlaybook,
-                         QMD1Playbook, QMM15DailyPlaybook,
-                         QMM15Playbook, QMM5Playbook,
-                         RangeCompressionBreakoutPlaybook,
-                         RangeMeanReversionPlaybook, RangeQMPlaybook,
-                         RangeSweepReclaimPlaybook,
-                         RetracementTrapPlaybook,
-                         SessionAsiaSweepPlaybook,
-                         SessionDriveReversalPlaybook,
-                         SessionOpeningBreakoutPlaybook,
-                         SessionOpeningFailurePlaybook,
-                         SweepReclaimAPlaybook,
-                         TrendBreakoutHoldPlaybook,
-                         TrendCombinedChochPlaybook,
-                         TrendEmaBounceTrailPlaybook,
-                         SweepReversalPlaybook, TwoTouchSeqPlaybook,
-                         TrendImpulsePullbackPlaybook,
-                         TrendMomentumAccelerationPlaybook,
-                         TrendlineRetestPlaybook,
-                         TurtleSoupPlaybook, VReversalPlaybook,
-                         VolExpansionEscapePlaybook,
-                         VolFailedExpansionPlaybook)
+from ..playbooks import (
+    AbcdLooseBiasPlaybook,
+    AbcdStrictM15Playbook,
+    AdxHaHierPlaybook,
+    AoHierM1Playbook,
+    AroonHierM1Playbook,
+    AuctionLVNTraversalPlaybook,
+    AuctionRejectionHierPlaybook,
+    AuctionValueAcceptancePlaybook,
+    AuctionValueRejectionPlaybook,
+    BbReversionCounterM1Playbook,
+    BbSqueezeHierM1Playbook,
+    BearishEngulfingH1HierM1Playbook,
+    BearishEngulfingM15HierM1Playbook,
+    BearishHaramiM15HierM1Playbook,
+    BprHierM1Playbook,
+    BreakerMidpointH1Playbook,
+    BreakerMidpointM15Playbook,
+    BreakerSeqPlaybook,
+    BullishEngulfingM15HaHierPlaybook,
+    BumpRunDnM5Playbook,
+    BumpRunDnM15Playbook,
+    CciHierM1Playbook,
+    CisdHaHierPlaybook,
+    CloudHaHierPlaybook,
+    CloudHierM1Playbook,
+    DarkCloudM15HierM1Playbook,
+    DiamondDnM15Playbook,
+    DiamondDnPlaybook,
+    DonchianHierM1Playbook,
+    DoubleTopM15Playbook,
+    DoubleTopPlaybook,
+    EmaCrossHierM1Playbook,
+    FibHierM1Playbook,
+    FVGEdgeM15Playbook,
+    FVGLimitH4Playbook,
+    FVGLimitPlaybook,
+    FvgMidlineHierPlaybook,
+    FVGMidlinePlaybook,
+    HaBearishHaramiM15HierM1Playbook,
+    HaHangingManM15HierM1Playbook,
+    HaInvertedHammerM15HaHierPlaybook,
+    HangingManM15HierM1Playbook,
+    HaThreeBlackCrowsH1HaHierPlaybook,
+    HaThreeBlackCrowsM15HierM1Playbook,
+    HaThreeWhiteSoldiersM15HaHierPlaybook,
+    HaTweezerTopM15HierM1Playbook,
+    HullHaHierPlaybook,
+    IfvgHierM1Playbook,
+    InversionHierM1Playbook,
+    InversionPlaybook,
+    JudasSwingPlaybook,
+    KeltnerHierM1Playbook,
+    KijunBouncePlaybook,
+    KillzoneHierPlaybook,
+    KillzoneOpenPlaybook,
+    LevelsH4SupBuyPlaybook,
+    LevelsQMPlaybook,
+    MacdHierM1Playbook,
+    MacdHistHierM1Playbook,
+    MarubozuBearishM15HierM1Playbook,
+    MeanReversionExtensionFadePlaybook,
+    MeanReversionFailedContinuationPlaybook,
+    MMDisplacementPlaybook,
+    NarrativePlaybook,
+    ObMidpointH1Playbook,
+    ObMidpointM15Playbook,
+    ObvHaHierPlaybook,
+    OrderBlockPlaybook,
+    OwnerEmaDirPlaybook,
+    OwnerShapeHaHierPlaybook,
+    OwnerShapePlaybook,
+    PennantM5Playbook,
+    PivotHierM1Playbook,
+    PocHierM1Playbook,
+    QMD1Playbook,
+    QmM5HierM1Playbook,
+    QmM5HierPlaybook,
+    QMM5Playbook,
+    QmM15DailyHierPlaybook,
+    QMM15DailyPlaybook,
+    QmM15HierPlaybook,
+    QMM15Playbook,
+    RangeCompressionBreakoutPlaybook,
+    RangeMeanReversionPlaybook,
+    RangeQMPlaybook,
+    RangeSweepReclaimPlaybook,
+    RectangleDnBiasPlaybook,
+    RectangleDnH4Playbook,
+    RetracementTrapPlaybook,
+    RocHierM1Playbook,
+    Rsi50HierM1Playbook,
+    RsiCrossHierM1Playbook,
+    RsiDivCounterM1Playbook,
+    SarHierM1Playbook,
+    SessionAsiaSweepPlaybook,
+    SessionDriveReversalPlaybook,
+    SessionOpeningBreakoutPlaybook,
+    SessionOpeningFailurePlaybook,
+    ShootingStarM15HierM1Playbook,
+    StochHierM1Playbook,
+    StochrsiHierM1Playbook,
+    SupertrendHierM1Playbook,
+    SweepReclaimAPlaybook,
+    SweepReversalHaHierPlaybook,
+    SweepReversalPlaybook,
+    TrendBreakoutHoldPlaybook,
+    TrendCombinedChochPlaybook,
+    TrendEmaBounceTrailPlaybook,
+    TrendImpulsePullbackPlaybook,
+    TrendlineRetestPlaybook,
+    TrendMomentumAccelerationPlaybook,
+    TriangleBreakDnH1Playbook,
+    TriangleBreakDnM5Playbook,
+    TriangleBreakDnM15Playbook,
+    TripleTopM5Playbook,
+    TsiHierM1Playbook,
+    TurtleSoupPlaybook,
+    TweezerTopH1HierPlaybook,
+    TweezerTopM15HierM1Playbook,
+    TwoTouchSeqPlaybook,
+    VolExpansionEscapePlaybook,
+    VolFailedExpansionPlaybook,
+    VReversalPlaybook,
+    VwapHierM1Playbook,
+    WilliamsHierM1Playbook,
+)
 
 #: Route: evaluated inside the H1-clocked signal path (the roster).
 ROUTE_H1_ROSTER = "h1_roster"
@@ -167,6 +240,38 @@ ROUTE_MEAN_REVERSION = "mean_reversion"
 #: own trigger clock (M15).  These playbooks are members of
 #: the trigger path on their own route.
 ROUTE_SESSION_RANGE = "session_range"
+
+#: Every route a spec may declare.  A spec on an undeclared route
+#: falls out of every partition below — registered, manageable,
+#: and never evaluated (dead-live by typo).  PlaybookSpec refuses
+#: it at construction instead.
+ROUTES: tuple[str, ...] = (
+    ROUTE_H1_ROSTER, ROUTE_NATIVE, ROUTE_RANGE_H4_H1,
+    ROUTE_VOLATILITY_EXPANSION, ROUTE_TREND_MOMENTUM,
+    ROUTE_AUCTION_VALUE, ROUTE_MEAN_REVERSION,
+    ROUTE_SESSION_RANGE)
+
+#: Clocks a spec may declare (the nine-ladder plus W1/MN1).
+KNOWN_TFS: tuple[str, ...] = (
+    "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4", "D1",
+    "W1", "MN1")
+
+#: Clock roles a spec's ``clocks`` overrides may name.
+CLOCK_ROLES: tuple[str, ...] = (
+    "context_tf", "formation_tf", "refinement_tf", "trigger_tf",
+    "entry_tf", "management_tf", "invalidation_tf")
+
+_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def _exact_name(name) -> str | None:
+    """A playbook/policy name is an exact string or it is absent.
+
+    Never ``str(name)``: an object whose ``__str__`` returns a
+    registered name is not that playbook, and one whose
+    ``__str__`` raises must not crash a lookup in the order path.
+    """
+    return name if isinstance(name, str) else None
 
 
 @dataclass(frozen=True)
@@ -299,6 +404,78 @@ class PlaybookSpec:
     #: (native / refinement / trigger / trigger / management
     #: context) applies.  Metadata only: no detector reads this.
     clocks: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        """Refuse a degenerate spec loudly at construction.
+
+        The registry is hand-edited per earner; every field here
+        routes live evaluation, so a typo must fail at import,
+        never as a silently dead / misrouted / unkillable
+        playbook: an undeclared route falls out of every
+        partition, a junk clock is never dispatched, a string
+        ``"false"`` flag reads truthy, and a NaN validity window
+        never expires.
+        """
+        if not isinstance(self.name, str) \
+                or not _NAME_RE.fullmatch(self.name):
+            raise ValueError(
+                f"playbook name must be snake_case text: {self.name!r}")
+        if not isinstance(self.playbook_class, type):
+            raise ValueError(  # noqa: TRY004 - declaration refusal
+                f"{self.name}: playbook_class must be a class")
+        if self.route not in ROUTES:
+            raise ValueError(
+                f"{self.name}: undeclared route {self.route!r}")
+        for field_name in ("native_tf", "refinement_tf",
+                           "trigger_tf"):
+            value = getattr(self, field_name)
+            if value is None and field_name != "native_tf":
+                continue
+            if value not in KNOWN_TFS:
+                raise ValueError(
+                    f"{self.name}: {field_name} {value!r} is not "
+                    f"a known clock")
+        for field_name in ("manageable", "anchor_independent",
+                           "reversal"):
+            if not isinstance(getattr(self, field_name), bool):
+                raise ValueError(  # noqa: TRY004 - declaration refusal
+                    f"{self.name}: {field_name} must be a bool")
+        if isinstance(self.validity_bars, bool) \
+                or not isinstance(self.validity_bars, int) \
+                or self.validity_bars <= 0:
+            raise ValueError(
+                f"{self.name}: validity_bars must be a positive int")
+        if self.entry_thesis not in ("limit", "market"):
+            raise ValueError(
+                f"{self.name}: entry_thesis {self.entry_thesis!r}")
+        if self.management_horizon not in (
+                "scalp", "intraday", "swing"):
+            raise ValueError(
+                f"{self.name}: management_horizon "
+                f"{self.management_horizon!r}")
+        if not isinstance(self.flip_premise, str):
+            raise ValueError(f"{self.name}: flip_premise must be text")  # noqa: TRY004 - declaration refusal
+        studies = self.chart_studies
+        if isinstance(studies, list):
+            studies = tuple(studies)
+            object.__setattr__(self, "chart_studies", studies)
+        if not isinstance(studies, tuple) or any(
+                not isinstance(x, str) or not x for x in studies):
+            raise ValueError(
+                f"{self.name}: chart_studies must be a tuple of "
+                f"study names")
+        clocks = self.clocks
+        if isinstance(clocks, list):
+            clocks = tuple(tuple(pair) if isinstance(
+                pair, (list, tuple)) else pair for pair in clocks)
+            object.__setattr__(self, "clocks", clocks)
+        if not isinstance(clocks, tuple) or any(
+                not isinstance(pair, tuple) or len(pair) != 2
+                or pair[0] not in CLOCK_ROLES
+                or pair[1] not in KNOWN_TFS for pair in clocks):
+            raise ValueError(
+                f"{self.name}: clocks must be (role, timeframe) "
+                f"pairs over the declared roles/clocks")
 
 
 #: The registry, in canonical display order: the H1-clocked roster
@@ -838,6 +1015,16 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
 _BY_NAME: dict[str, PlaybookSpec] = {s.name: s
                                     for s in PLAYBOOK_REGISTRY}
 
+# Registry integrity, checked at import: a duplicate name would
+# silently shadow the earlier spec in _BY_NAME (one of the two
+# never routes, both look registered), and a class registered
+# twice would double-fire under two names.
+if len(_BY_NAME) != len(PLAYBOOK_REGISTRY):
+    raise ValueError("duplicate playbook name in PLAYBOOK_REGISTRY")
+if len({s.playbook_class for s in PLAYBOOK_REGISTRY}) \
+        != len(PLAYBOOK_REGISTRY):
+    raise ValueError("playbook class registered more than once")
+
 #: Every registered playbook name, registry order.
 PLAYBOOK_NAMES: tuple[str, ...] = tuple(
     s.name for s in PLAYBOOK_REGISTRY)
@@ -1012,7 +1199,10 @@ def decay_exempt(playbook_name: str) -> bool:
     native-frame decay; expiry, bias-flip and invalidation still
     guard the pending.  Roster and range routes keep their floors.
     """
-    text = FLOOR_AUTHORITY.get("native:" + playbook_name, "")
+    name = _exact_name(playbook_name)
+    if name is None:
+        return False
+    text = FLOOR_AUTHORITY.get("native:" + name, "")
     return text.startswith("NO score floor")
 
 #: Names the Telegram control surface may manage (kill switch,
@@ -1022,8 +1212,10 @@ MANAGEABLE_NAMES: tuple[str, ...] = tuple(
 
 
 def spec_for(name: str) -> PlaybookSpec | None:
-    """The registry entry for ``name`` (None when unregistered)."""
-    return _BY_NAME.get(str(name))
+    """The registry entry for ``name`` (None when unregistered
+    or not an exact name string)."""
+    exact = _exact_name(name)
+    return _BY_NAME.get(exact) if exact is not None else None
 
 
 #: Order routes for the two connected paths outside the registry:
@@ -1052,7 +1244,9 @@ def order_route_for(playbook: str) -> str | None:
         if spec.route == ROUTE_NATIVE:
             return f"{spec.name}_native"
         return spec.route
-    return CONNECTED_ORDER_ROUTES.get(str(playbook))
+    exact = _exact_name(playbook)
+    return (CONNECTED_ORDER_ROUTES.get(exact)
+            if exact is not None else None)
 
 
 #: Step 18: the management horizons a setup may declare.
@@ -1167,8 +1361,10 @@ POLICY_PARAMS: dict[str, dict] = {
 def policy_params_for(policy_id: str) -> dict:
     """The Pass 6 parameter bundle for a resolved policy id
     (a copy; {} for an unknown id)."""
-    params = POLICY_PARAMS.get(str(policy_id))
-    return dict(params) if params is not None else {}
+    exact = _exact_name(policy_id)
+    params = (POLICY_PARAMS.get(exact)
+              if exact is not None else None)
+    return copy.deepcopy(params) if params is not None else {}
 
 
 def management_policy_for_horizon(horizon: str) -> tuple[str, int]:
@@ -1204,7 +1400,7 @@ def management_policy_for(name: str) -> tuple[str, int]:
     standard_swing_v1, and intraday keeps standard_v1 with
     byte-identical parameters (the flip renames nothing about
     how an intraday position is managed)."""
-    if str(name) == "qm_m5":
+    if _exact_name(name) == "qm_m5":
         return "ladder_v1", MANAGEMENT_POLICIES["ladder_v1"]
     return management_policy_for_horizon(
         management_horizon_for(name))
@@ -1215,15 +1411,16 @@ def management_horizon_for(name: str) -> str:
     Unregistered names (hot_scalp) declare through their route:
     hot scalp is a scalp system by construction; anything else
     unregistered falls back to the registry default."""
-    spec = _BY_NAME.get(str(name))
+    exact = _exact_name(name)
+    spec = _BY_NAME.get(exact) if exact is not None else None
     if spec is not None:
         return spec.management_horizon
-    return "scalp" if str(name) == "hot_scalp" else "intraday"
+    return "scalp" if exact == "hot_scalp" else "intraday"
 
 
 def native_tf_of(name: str) -> str | None:
     """A playbook's native clock (None when unregistered)."""
-    spec = _BY_NAME.get(str(name))
+    spec = spec_for(name)
     return spec.native_tf if spec is not None else None
 
 
@@ -1232,7 +1429,7 @@ def trigger_tf_of(name: str) -> str | None:
     else its native clock (None when unregistered — the
     caller falls back to the fire's entry clock, never to
     H1 by default)."""
-    spec = _BY_NAME.get(str(name))
+    spec = spec_for(name)
     if spec is None:
         return None
     return spec.trigger_tf or spec.native_tf

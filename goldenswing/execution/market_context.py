@@ -226,6 +226,9 @@ def role_map_for_playbook(name: str) -> dict:
     expected_horizon).  Derived from the registry spec exactly
     as the slice's ``role_map_for`` derives it; raises
     ValueError when unregistered."""
+    if not isinstance(name, str):
+        raise ValueError(  # noqa: TRY004 - unregistered contract
+            f"unregistered playbook {name!r}")
     if name in _QM_ROLE_MAPS:
         return dict(_QM_ROLE_MAPS[name])
     spec = spec_for(name)

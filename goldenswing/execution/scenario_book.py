@@ -59,6 +59,7 @@ from .judgment_thesis import (
     DEFAULT_RECOVER_BAND,
     DEFAULT_WEAKEN_DROP,
 )
+from .playbook_registry import KNOWN_TFS as _KNOWN_CLOCKS
 from .playbook_registry import MANAGEMENT_HORIZONS, spec_for
 from .setup_lifecycle import (
     STAGE_ARMED,
@@ -601,8 +602,12 @@ class ScenarioBook:
 
     def _clocks_for_setup(self, setup: TrackedSetup) -> dict:
         spec = spec_for(setup.playbook)
-        mgmt_tf = (setup.management or {}).get(
+        management = setup.management \
+            if isinstance(setup.management, dict) else {}
+        mgmt_tf = management.get(
             "management_context_timeframe") or None
+        if mgmt_tf not in _KNOWN_CLOCKS:
+            mgmt_tf = None
         clocks = {
             "formation_tf": (spec.native_tf if spec is not None
                              else mgmt_tf or setup.trigger_tf),
@@ -621,11 +626,18 @@ class ScenarioBook:
         # context) — the instance's declaration wins over
         # the route defaults.  No other family's signals
         # carry the key; their clocks are untouched.
-        declared = (setup.live_context or {}).get(
-            "scenario_clocks")
+        live_context = setup.live_context \
+            if isinstance(setup.live_context, dict) else {}
+        declared = live_context.get("scenario_clocks")
         if isinstance(declared, dict):
+            # A declared clock is a known timeframe or it does
+            # not override: junk would route the scenario onto
+            # a clock nothing dispatches on.
             clocks.update({k: v for k, v in declared.items()
-                           if k in clocks})
+                           if k in clocks
+                           and (v in _KNOWN_CLOCKS
+                                or (k == "refinement_tf"
+                                    and v is None))})
         return clocks
 
     def propose_from_setup(self, setup: TrackedSetup, *, ts,
@@ -657,8 +669,9 @@ class ScenarioBook:
         # scenario_clocks read below applies.  No other
         # family's setups carry the key; their horizons are
         # untouched.
-        _declared_horizon = (setup.live_context or {}).get(
-            "management_horizon")
+        _declared_horizon = (
+            setup.live_context.get("management_horizon")
+            if isinstance(setup.live_context, dict) else None)
         scenario = {
             "scenario_id": setup.setup_id,
             "family": setup.playbook,

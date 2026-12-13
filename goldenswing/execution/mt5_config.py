@@ -167,11 +167,26 @@ def _clean(values: dict) -> dict:
     # Unparseable paused fails CLOSED (paused); absent = default.
     out["paused"] = (_clean_bool(values["paused"], True)
                      if "paused" in values else False)
-    disabled = values.get("disabled_playbooks")
-    if isinstance(disabled, list):
-        out["disabled_playbooks"] = sorted(
-            {str(n) for n in disabled if str(n) in ALL_PLAYBOOK_NAMES})
+    out["disabled_playbooks"] = sorted(
+        {n for n in _disabled_entries(values)
+         if n in ALL_PLAYBOOK_NAMES})
     return out
+
+
+def _disabled_entries(values) -> list:
+    """Persisted ``disabled_playbooks`` as a list of exact name
+    strings.  A bare string is ONE name (never iterated into
+    characters, never silently dropped — it is a kill switch);
+    non-string entries are not names and never match, and an
+    entry whose ``__str__`` raises cannot crash startup."""
+    if not isinstance(values, dict):
+        return []
+    disabled = values.get("disabled_playbooks")
+    if isinstance(disabled, str):
+        return [disabled]
+    if isinstance(disabled, (list, tuple)):
+        return [n for n in disabled if isinstance(n, str)]
+    return []
 
 
 def unknown_disabled_names(values) -> list[str]:
@@ -183,10 +198,21 @@ def unknown_disabled_names(values) -> list[str]:
     if not isinstance(values, dict):
         return []
     disabled = values.get("disabled_playbooks")
-    if not isinstance(disabled, list):
+    if isinstance(disabled, str):
+        entries = [disabled]
+    elif isinstance(disabled, (list, tuple)):
+        entries = list(disabled)
+    else:
         return []
-    return sorted({str(n) for n in disabled
-                   if str(n) not in ALL_PLAYBOOK_NAMES})
+    unknown = []
+    for n in entries:
+        if isinstance(n, str) and n in ALL_PLAYBOOK_NAMES:
+            continue
+        try:
+            unknown.append(str(n))
+        except Exception:  # noqa: BLE001 - unreadable entry
+            unknown.append(f"<{type(n).__name__}>")
+    return sorted(set(unknown))
 
 
 def dropped_monthly_target(values) -> bool:

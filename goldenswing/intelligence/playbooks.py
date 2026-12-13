@@ -105,13 +105,52 @@ _QM_ROLE_MAPS: dict[str, TimeframeRoleMap] = {
 PLAYBOOK_VERSION = "slice a535b517"
 
 
+def _exact_name(name) -> str | None:
+    """A playbook name is an exact string or absent — never
+    ``str(name)`` (an object spelling a registered name is not
+    that playbook) and never an unhashable lookup crash."""
+    return name if isinstance(name, str) else None
+
+
+def _as_of_ts(as_of) -> pd.Timestamp | None:
+    """The decision instant as an aware UTC Timestamp, or None
+    when unreadable.  A naive stamp is read as UTC (the repo
+    convention); NaT/text/junk is absent, never guessed."""
+    try:
+        ts = pd.Timestamp(as_of)
+    except Exception:  # noqa: BLE001 - unreadable instant
+        return None
+    if ts is None or pd.isna(ts):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts.tz_convert("UTC")
+
+
+def _aware(ts) -> pd.Timestamp | None:
+    """A candidate timestamp normalised for comparison with
+    ``_as_of_ts`` (naive = UTC), or None when unreadable."""
+    return _as_of_ts(ts)
+
+
+def _candidate_list(cands) -> list | None:
+    """A playbook's candidates as a list, or None when the
+    playbook broke its contract (a string would iterate its
+    characters as candidates and read as honest no-signal)."""
+    if isinstance(cands, (list, tuple)):
+        return list(cands)
+    return None
+
+
 def market_states_for(tf: str, frame: pd.DataFrame) -> list:
     """Featurized MarketStates for one formation frame — the runner's
     ``_scan_states`` shape: ``read_and_featurize`` on the frame,
     cached per (clock, content hash) so the three gated
     playbooks share one featurization.  Raises on featurization
     failure; the caller records that as BLOCKED with the reason."""
-    if frame is None or not len(frame):
+    if tf not in NINE_TFS:
+        raise ValueError(f"unknown timeframe {tf!r}")
+    if not isinstance(frame, pd.DataFrame) or not len(frame):
         raise ValueError(f"no {tf} frame to featurize")
     from ..frame_identity import frame_content_key
     content = frame_content_key(frame)
@@ -161,14 +200,16 @@ def _vol_clock_role_map(clock: str) -> TimeframeRoleMap:
 
 
 def role_map_for(name: str) -> TimeframeRoleMap:
-    """The blueprint §6 role map for ``name`` (immutable)."""
-    if name in _QM_ROLE_MAPS:
-        return _QM_ROLE_MAPS[name]
-    spec = spec_for(name)
+    """The blueprint §6 role map for ``name`` (immutable).
+    Raises ValueError for anything unregistered, junk included."""
+    exact = _exact_name(name)
+    if exact is not None and exact in _QM_ROLE_MAPS:
+        return _QM_ROLE_MAPS[exact]
+    spec = spec_for(exact) if exact is not None else None
     if spec is None:
         raise ValueError(f"unregistered playbook {name!r}")
     formation = spec.native_tf
-    trigger = trigger_tf_of(name) or formation
+    trigger = trigger_tf_of(exact) or formation
     horizon = spec.management_horizon
     return TimeframeRoleMap(
         context_tf=ABOVE_TF.get(formation, formation),
@@ -186,7 +227,7 @@ class PlaybookResult:
     """One playbook's evaluation through the intelligence interfaces."""
     name: str
     status: str            # evaluated | no_signal | blocked | error
-    role_map: TimeframeRoleMap
+    role_map: TimeframeRoleMap | None
     setup: Setup | None = None
     n_candidates: int = 0
     reason: str = ""
@@ -195,24 +236,29 @@ class PlaybookResult:
     # records {role_map, status, n_candidates, setup, phases, reason}
 
     def as_dict(self) -> dict:
+        clocks = self.clocks if isinstance(self.clocks, dict) else {}
         return {
             "playbook": self.name,
             "status": self.status,
-            "role_map": self.role_map.as_dict(),
+            "role_map": (self.role_map.as_dict()
+                         if self.role_map is not None else None),
             "setup": self.setup.as_dict() if self.setup else None,
             "n_candidates": self.n_candidates,
             "reason": self.reason,
             "thesis": self.thesis,
             "clocks": {
                 clock: {
-                    "role_map": rec["role_map"].as_dict(),
-                    "status": rec["status"],
-                    "n_candidates": rec["n_candidates"],
+                    "role_map": (rec["role_map"].as_dict()
+                                 if rec.get("role_map") is not None
+                                 else None),
+                    "status": rec.get("status", "error"),
+                    "n_candidates": rec.get("n_candidates", 0),
                     "setup": (rec["setup"].as_dict()
                               if rec.get("setup") else None),
-                    "phases": dict(rec.get("phases", {})),
-                    "reason": rec["reason"],
-                } for clock, rec in self.clocks.items()},
+                    "phases": dict(rec.get("phases") or {}),
+                    "reason": rec.get("reason", ""),
+                } for clock, rec in clocks.items()
+                if isinstance(rec, dict)},
         }
 
 
@@ -254,6 +300,17 @@ def _candidate_to_setup(name: str, cand, trig_frame: pd.DataFrame,
     if sig.direction not in (1, -1) or isinstance(sig.direction, bool):
         raise ValueError(f"candidate direction {sig.direction!r}")
     direction = int(sig.direction)
+    def _price(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(  # noqa: TRY004 - geometry refusal
+                f"candidate price {v!r} is not a number")
+        return float(v)
+    raw_targets = sig.targets or []
+    if not isinstance(raw_targets, (list, tuple)):
+        # A string target list would iterate its characters
+        # into fabricated prices ("123" -> 1, 2, 3).
+        raise ValueError(  # noqa: TRY004 - geometry refusal
+            f"candidate targets {raw_targets!r}")
     role_map = role_map or role_map_for(name)
     setup = Setup(
         setup_id=(f"{name}-{formed_ts.strftime('%Y%m%d-%H%M')}-"
@@ -261,9 +318,9 @@ def _candidate_to_setup(name: str, cand, trig_frame: pd.DataFrame,
         playbook=name,
         playbook_version=f"{name} v1 ({PLAYBOOK_VERSION})",
         direction=direction,
-        entry=float(sig.entry_ref),
-        stop=float(sig.invalidation),
-        targets=[float(t) for t in (sig.targets or [])],
+        entry=_price(sig.entry_ref),
+        stop=_price(sig.invalidation),
+        targets=[_price(t) for t in raw_targets],
         role_map=role_map, formed_ts=formed_ts)
     setup.transition("formed", f"{name} pattern formed", formed_ts)
     setup.transition("refined", "structural context checked", formed_ts)
@@ -287,20 +344,30 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
     The top-level setup is the latest candidate across clocks."""
     role_map = role_map_for(name)
     spec = spec_for(name)
-    sit = situation_from_slice(states, frames, as_of)
+    try:
+        sit = situation_from_slice(states, frames, as_of)
+    except Exception as e:  # noqa: BLE001 - reported, never swallowed
+        return PlaybookResult(
+            name=name, status="error", role_map=role_map,
+            reason=f"situation read failed: {type(e).__name__}: {e}")
+    if not isinstance(sit, dict):
+        sit = {}
     clocks: dict[str, dict] = {}
     latest: tuple | None = None  # (ts, cand, clock)
     total_cands = 0
     for clock in VOL_CLOCKS:
         clock_rm = _vol_clock_role_map(clock)
         frame = frames.get(clock)
-        if frame is None:
+        if not isinstance(frame, pd.DataFrame):
             clocks[clock] = {
                 "role_map": clock_rm, "status": "error",
                 "n_candidates": 0, "setup": None, "phases": {},
                 "reason": f"missing frame: {clock} not in the slice frames"}
             continue
-        phases = _vol_sequence_phases(frame)
+        try:
+            phases = _vol_sequence_phases(frame)
+        except Exception:  # noqa: BLE001 - phases unreadable
+            phases = {}
         try:
             pb = spec.playbook_class()
             pb.set_formation_tf(clock)
@@ -315,10 +382,19 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
                 "n_candidates": 0, "setup": None, "phases": phases,
                 "reason": f"{type(e).__name__}: {e}"}
             continue
+        cand_list = _candidate_list(cands)
+        if cand_list is None:
+            clocks[clock] = {
+                "role_map": clock_rm, "status": "error",
+                "n_candidates": 0, "setup": None, "phases": phases,
+                "reason": f"{clock}: candidates() returned "
+                          f"{type(cands).__name__}, not a list"}
+            continue
+        cands = cand_list
         total_cands += len(cands)
         at_or_before = []
         for cand in cands:
-            ts = _candidate_ts(cand, frame)
+            ts = _aware(_candidate_ts(cand, frame))
             if ts is not None and ts <= as_of:
                 at_or_before.append((ts, cand))
         at_or_before.sort(key=lambda pair: pair[0])
@@ -332,10 +408,15 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
         if not at_or_before:
             resolved = phases.get("accepted", 0) + phases.get("rejected", 0)
             if resolved:
+                per_tf = sit.get("per_tf")
                 ratios = sorted(
                     (rec["volatility"].get("atr_ratio"), tf)
-                    for tf, rec in sit["per_tf"].items()
-                    if rec["volatility"].get("atr_ratio") is not None)
+                    for tf, rec in (per_tf.items()
+                                    if isinstance(per_tf, dict)
+                                    else [])
+                    if isinstance(rec, dict)
+                    and isinstance(rec.get("volatility"), dict)
+                    and rec["volatility"].get("atr_ratio") is not None)
                 nearest = ", ".join(
                     f"{tf} {ratio:.2f}" for ratio, tf in ratios[:2])
                 reason += (f"; {resolved} resolved escape(s) found but "
@@ -391,7 +472,9 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
             reason=(f"latest candidate formed {latest_ts} on "
                     f"{latest_clock} ({total_cands} across "
                     f"H4/H1/M15)"),
-            thesis=getattr(latest_cand, "thesis", ""),
+            thesis=(latest_cand.thesis
+                    if isinstance(getattr(latest_cand, "thesis", ""),
+                                  str) else ""),
             clocks=clocks)
     return PlaybookResult(
         name=name, status="no_signal", role_map=role_map,
@@ -415,19 +498,33 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
     vol family is evaluated across its full H4/H1/M15 contract
     (see ``_evaluate_vol``); the states-gated playbooks scan on
     real featurized MarketStates for their formation frame."""
-    role_map = role_map_for(name)
-    if name in VOL_PLAYBOOKS:
-        return _evaluate_vol(name, frames, states, as_of)
-    spec = spec_for(name)
+    exact = _exact_name(name)
+    spec = spec_for(exact) if exact is not None else None
     if spec is None:
+        # Honest error, no fabricated role map: an unregistered
+        # playbook has no declared clocks to report.
+        return PlaybookResult(
+            name=exact if exact is not None else repr(name),
+            status="error", role_map=None,
+            reason=f"unregistered playbook {name!r}")
+    name = exact
+    role_map = role_map_for(name)
+    frames = frames if isinstance(frames, dict) else {}
+    states = states if isinstance(states, dict) else {}
+    as_of_ts = _as_of_ts(as_of)
+    if as_of_ts is None:
         return PlaybookResult(
             name=name, status="error", role_map=role_map,
-            reason=f"unregistered playbook {name!r}")
+            reason=f"unreadable as_of {as_of!r}")
+    as_of = as_of_ts
+    if name in VOL_PLAYBOOKS:
+        return _evaluate_vol(name, frames, states, as_of)
     formation_tf = spec.native_tf
     trigger_tf = trigger_tf_of(name) or formation_tf
     form_frame = frames.get(formation_tf)
     trig_frame = frames.get(trigger_tf)
-    if form_frame is None or trig_frame is None:
+    if not isinstance(form_frame, pd.DataFrame) \
+            or not isinstance(trig_frame, pd.DataFrame):
         return PlaybookResult(
             name=name, status="error", role_map=role_map,
             reason=(f"missing frame: formation {formation_tf} or "
@@ -454,7 +551,9 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
         if hasattr(pb, "set_formation"):
             pb.set_formation(form_frame, formation_tf)
         if hasattr(pb, "set_h4_frame"):
-            pb.set_h4_frame(frames["H4"])
+            pb.set_h4_frame(frames.get("H4")
+                            if isinstance(frames.get("H4"),
+                                          pd.DataFrame) else None)
         if hasattr(pb, "set_formation_tf"):
             pb.set_formation_tf(formation_tf)
         if hasattr(pb, "set_frames"):
@@ -483,9 +582,16 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
     # Latest candidate at or before as_of (by the signal's own
     # timestamp — the frame-independent fact).  A candidate with no
     # usable time is skipped, not placed.
+    cand_list = _candidate_list(cands)
+    if cand_list is None:
+        return PlaybookResult(
+            name=name, status="error", role_map=role_map,
+            reason=(f"candidates() returned "
+                    f"{type(cands).__name__}, not a list"))
+    cands = cand_list
     at_or_before = []
     for cand in cands:
-        ts = _candidate_ts(cand, trig_frame)
+        ts = _aware(_candidate_ts(cand, trig_frame))
         if ts is None:
             continue
         if ts <= as_of:
@@ -521,7 +627,9 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
         n_candidates=len(cands),
         reason=(f"latest candidate formed {latest_ts} "
                 f"({len(cands)} in the frame)"),
-        thesis=getattr(latest, "thesis", ""))
+        thesis=(latest.thesis
+                if isinstance(getattr(latest, "thesis", ""), str)
+                else ""))
 
 
 def evaluate_all(frames: dict[str, pd.DataFrame], states: dict,
@@ -529,26 +637,47 @@ def evaluate_all(frames: dict[str, pd.DataFrame], states: dict,
     """Evaluate every registered playbook (PLAYBOOK_NAMES).
     A playbook that errors is reported as an error result, never an exception
     escaping the evaluation."""
-    return {name: evaluate_playbook(name, frames, states, as_of)
-            for name in PLAYBOOK_NAMES}
+    results: dict[str, PlaybookResult] = {}
+    for name in PLAYBOOK_NAMES:
+        try:
+            results[name] = evaluate_playbook(
+                name, frames, states, as_of)
+        except Exception as e:  # noqa: BLE001 - reported per playbook
+            results[name] = PlaybookResult(
+                name=name, status="error", role_map=None,
+                reason=f"evaluation failed: {type(e).__name__}: {e}")
+    return results
 
 
 def migration_status(results: dict[str, PlaybookResult]) -> dict:
     """The migration record: which playbooks are migrated (evaluated
     or honest no-signal through the intelligence interfaces) and
-    which remain (blocked / error, with reasons)."""
-    migrated = sorted(n for n, r in results.items()
-                      if r.status in ("evaluated", "no_signal"))
-    remaining = {n: r.reason for n, r in sorted(results.items())
-                 if r.status in ("blocked", "error")}
+    which remain (blocked / error, with reasons).  Junk entries
+    remain, named — never a crash, never counted migrated."""
+    if not isinstance(results, dict):
+        results = {}
+    migrated: list[str] = []
+    remaining: dict[str, str] = {}
+    evaluated: list[str] = []
+    no_signal: list[str] = []
+    for name, result in results.items():
+        key = name if isinstance(name, str) else repr(name)
+        status = getattr(result, "status", None)
+        if status in ("evaluated", "no_signal"):
+            migrated.append(key)
+            (evaluated if status == "evaluated"
+             else no_signal).append(key)
+        else:
+            reason = getattr(result, "reason", "")
+            remaining[key] = (reason if isinstance(reason, str)
+                              and reason else
+                              f"invalid result (status {status!r})")
     return {
         "total": len(results),
-        "migrated": migrated,
+        "migrated": sorted(migrated),
         "n_migrated": len(migrated),
-        "remaining": remaining,
+        "remaining": dict(sorted(remaining.items())),
         "n_remaining": len(remaining),
-        "evaluated": sorted(n for n, r in results.items()
-                            if r.status == "evaluated"),
-        "no_signal": sorted(n for n, r in results.items()
-                            if r.status == "no_signal"),
+        "evaluated": sorted(evaluated),
+        "no_signal": sorted(no_signal),
     }

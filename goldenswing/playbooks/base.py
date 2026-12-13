@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import abc
 import copy
+import math
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -31,10 +32,38 @@ def canonical_instrument(symbol: str) -> str:
     else passes through unchanged, so a genuinely wrong instrument
     (e.g. EURUSD) still trips the tripwire exactly as before.
     """
-    s = str(symbol or "")
+    if not isinstance(symbol, str):
+        return ""
+    s = symbol.strip().upper()
     if s.startswith("XAUUSD"):
         return "XAUUSD"
     return s
+
+
+def _exact_direction(value) -> int:
+    """Exactly +1/-1, else 0.  ``int(1.9)`` truncating to a long,
+    ``True`` as a long and ``"1"`` as a long all fabricate a side
+    the trigger never declared; NaN/inf/text must not raise."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    return int(value) if value in (1, -1) else 0
+
+
+def _finite_number(value) -> float | None:
+    """An exact finite number (never bool/text), else None."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _positive_price(value) -> float | None:
+    out = _finite_number(value)
+    return out if out is not None and out > 0 else None
 
 
 @dataclass
@@ -55,6 +84,24 @@ class EngineContext:
         # once here so EVERY construction path (live signal path,
         # QM scans, batch/backtest) is immune.
         self.instrument = canonical_instrument(self.instrument)
+        # Degenerate context fields are absent, never fabricated
+        # and never a crash in a playbook scan: a non-frame df
+        # reads as no bars, junk states as no states, and
+        # years/balance fall back to their neutral defaults
+        # (book_metrics / sizing read them directly).
+        if not isinstance(self.df, pd.DataFrame):
+            self.df = pd.DataFrame()
+        if isinstance(self.states, tuple):
+            self.states = list(self.states)
+        elif not isinstance(self.states, list):
+            self.states = []
+        years = _finite_number(self.years)
+        self.years = years if years is not None and years >= 0 else 0.0
+        balance = _positive_price(self.start_balance)
+        self.start_balance = balance if balance is not None else 10_000.0
+        if self.trap_features is not None and not isinstance(
+                self.trap_features, pd.DataFrame):
+            self.trap_features = None
     start_balance: float = 10_000.0
     forecast_table: object = None  # ForecastTable | None — the quality
     # dial: horizon agreement earns a confluence bonus / sizing input,
@@ -82,6 +129,16 @@ class Candidate:
     base_score: float
     thesis: str
     context: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # A NaN/inf base_score poisons every ranking comparison
+        # downstream (NaN sorts nowhere); corrupt reads as 0.
+        score = _finite_number(self.base_score)
+        self.base_score = score if score is not None else 0.0
+        if not isinstance(self.thesis, str):
+            self.thesis = ""
+        if not isinstance(self.context, dict):
+            self.context = {}
 
     @property
     def signal_index(self) -> int:
@@ -277,57 +334,106 @@ class Playbook(abc.ABC):
         ``invalidation``, ``ttl`` / ``ttl_bars``, ``zone_exit``).
         The trigger context is deep-copied per playbook, so one
         playbook can never mutate another's snapshot.
+
+        Total on degenerate input: a junk trigger direction is
+        no direction (``pattern_absent`` — never truncated into
+        a side, never a raise), and a tactical result that is
+        not a dict, or carries a corrupt score / invalidation /
+        costs / geometry, is ``invalid`` — never a fabricated
+        ``valid`` verdict downstream sizing could trade on.
         """
+        name = self.name if isinstance(self.name, str) and self.name \
+            else type(self).__name__
         trigger_ctx = snapshot_trigger_context(ctx)
-        direction = int(trigger_ctx.get("direction", 0) or 0)
-        if direction not in (1, -1):
+        direction = _exact_direction(trigger_ctx.get("direction"))
+        if direction == 0:
             return PlaybookVerdict(
-                playbook=self.name, status="pattern_absent",
-                direction=direction, score=0.0,
+                playbook=name, status="pattern_absent",
+                direction=0, score=0.0,
                 reason="pattern_absent: no trigger direction",
                 trigger_context=trigger_ctx)
         try:
             found = self._tactical_pattern(bars, direction, trigger_ctx)
-        except Exception as exc:  # a playbook never breaks the trigger
+        except Exception as exc:  # noqa: BLE001 - never breaks trigger
             return PlaybookVerdict(
-                playbook=self.name, status="invalid",
+                playbook=name, status="invalid",
                 direction=direction, score=0.0,
                 reason=f"invalid: tactical pattern error: {exc}",
                 trigger_context=trigger_ctx)
         if not found:
             return PlaybookVerdict(
-                playbook=self.name, status="pattern_absent",
+                playbook=name, status="pattern_absent",
                 direction=direction, score=0.0,
                 reason="pattern_absent",
                 trigger_context=trigger_ctx)
-        # A tactical result pointing the other way is absent for
-        # this trigger, never a direction_mismatch rejection.
-        if int(found.get("direction", direction) or direction) != direction:
+        if not isinstance(found, dict):
             return PlaybookVerdict(
-                playbook=self.name, status="pattern_absent",
+                playbook=name, status="invalid",
+                direction=direction, score=0.0,
+                reason="invalid: tactical pattern is not a dict",
+                trigger_context=trigger_ctx)
+        # A tactical result pointing the other way (or nowhere
+        # readable) is absent for this trigger, never a
+        # direction_mismatch rejection.
+        if "direction" in found and _exact_direction(
+                found.get("direction")) != direction:
+            return PlaybookVerdict(
+                playbook=name, status="pattern_absent",
                 direction=direction, score=0.0,
                 reason="pattern_absent: tactical pattern not at trigger direction",
                 trigger_context=trigger_ctx)
-        score = float(found.get("score", 0.0) or 0.0)
-        invalidation = found.get("invalidation")
+        score = _finite_number(found.get("score", 0.0))
+        invalidation = _positive_price(found.get("invalidation"))
         costs = found.get("costs")
-        if invalidation is None or costs is None:
+        if isinstance(costs, dict):
+            costs_ok = all(
+                isinstance(k, str)
+                and (_finite_number(v) is not None
+                     and _finite_number(v) >= 0)
+                for k, v in costs.items())
+        else:
+            cost_value = _finite_number(costs)
+            costs_ok = cost_value is not None and cost_value >= 0
+        entry = found.get("entry")
+        stop = found.get("stop")
+        target = found.get("target")
+        geometry_ok = True
+        for value in (entry, stop, target):
+            if value is not None and _positive_price(value) is None:
+                geometry_ok = False
+        if geometry_ok and entry is not None:
+            entry_f = float(entry)
+            # Invalidation/stop sit on the loss side, target ahead:
+            # a wrong-side level is corrupt geometry, not a trade.
+            if (entry_f - invalidation) * direction < 0 \
+                    if invalidation is not None else False:
+                geometry_ok = False
+            if stop is not None \
+                    and (entry_f - float(stop)) * direction <= 0:
+                geometry_ok = False
+            if target is not None \
+                    and (float(target) - entry_f) * direction <= 0:
+                geometry_ok = False
+        if score is None or score < 0 or invalidation is None \
+                or not costs_ok or not geometry_ok:
             return PlaybookVerdict(
-                playbook=self.name, status="invalid",
-                direction=direction, score=score,
-                reason="invalid: missing invalidation or costs",
+                playbook=name, status="invalid",
+                direction=direction,
+                score=score if score is not None and score >= 0 else 0.0,
+                reason="invalid: corrupt score, invalidation, "
+                       "costs or geometry",
                 trigger_context=trigger_ctx)
+        pattern = found.get("pattern", name)
+        reason = found.get("reason", "valid")
         return PlaybookVerdict(
-            playbook=self.name, status="valid",
+            playbook=name, status="valid",
             direction=direction, score=score,
             invalidation=invalidation, costs=costs,
-            entry=found.get("entry"), stop=found.get("stop"),
-            target=found.get("target"),
-            pattern=found.get("pattern", self.name),
+            entry=entry, stop=stop, target=target,
+            pattern=pattern if isinstance(pattern, str) else name,
             location=found.get("location"),
-            reason=found.get("reason", "valid"),
+            reason=reason if isinstance(reason, str) else "valid",
             trigger_context=trigger_ctx)
-
 
 @dataclass(frozen=True)
 class PlaybookVerdict:
@@ -354,31 +460,50 @@ class PlaybookVerdict:
     trigger_context: dict = field(default_factory=dict)
 
 
+def _safe_deepcopy(value):
+    """Deep-copy, falling back per-value: an uncopyable field
+    (a lock, a live handle) rides by reference instead of
+    killing the trigger evaluation for every playbook."""
+    try:
+        return copy.deepcopy(value)
+    except Exception:  # noqa: BLE001 - uncopyable, keep reference
+        if isinstance(value, dict):
+            return {k: _safe_deepcopy(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            copied = [_safe_deepcopy(v) for v in value]
+            return copied if isinstance(value, list) else tuple(copied)
+        return value
+
+
 def snapshot_trigger_context(ctx) -> dict:
     """Deep-copy a trigger context so one playbook cannot mutate
     another's snapshot.  Accepts a dict or an object with attributes.
     Normalised keys: ``direction``, ``zone``, ``invalidation``,
     ``ttl_bars``, ``zone_exit``, plus any other trigger fields,
-    preserved verbatim.
+    preserved verbatim.  The direction is normalised to exactly
+    +1/-1, else 0 (no direction) — never truncated into a side.
     """
     if ctx is None:
         return {"direction": 0}
     if isinstance(ctx, dict):
-        raw = copy.deepcopy(ctx)
+        raw = _safe_deepcopy(ctx)
     else:
         raw = {}
         for key in ("direction", "trigger_direction", "zone",
                     "invalidation", "ttl", "ttl_bars", "zone_exit",
                     "timestamp", "bar_index", "session", "killzone",
                     "amd_phase", "trigger_tf", "zone_tf", "bias_tf"):
-            if hasattr(ctx, key):
-                raw[key] = copy.deepcopy(getattr(ctx, key))
+            try:
+                if hasattr(ctx, key):
+                    raw[key] = _safe_deepcopy(getattr(ctx, key))
+            except Exception:  # noqa: BLE001,S112 - unreadable attr
+                continue
         # EngineContext-style objects carry no trigger fields; the
         # caller passes the trigger dict separately in that case.
-    out = copy.deepcopy(raw)
+    out = raw if isinstance(raw, dict) else {}
     if "direction" not in out and "trigger_direction" in out:
         out["direction"] = out.pop("trigger_direction")
-    out["direction"] = int(out.get("direction", 0) or 0)
+    out["direction"] = _exact_direction(out.get("direction"))
     if "ttl_bars" not in out and "ttl" in out:
         out["ttl_bars"] = out["ttl"]
     return out
@@ -389,7 +514,31 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
 
     Each playbook gets its own deep-copied trigger snapshot, so
     evaluation order cannot leak state between playbooks.  A
-    playbook that raises is reported ``invalid`` by ``evaluate``,
-    never allowed to abort the remaining playbooks.
+    playbook that raises — or is not a playbook at all — is
+    reported ``invalid``, never allowed to abort the remaining
+    playbooks.  A junk roster (None / text / a dict) evaluates
+    nobody rather than iterating its characters/keys as
+    playbooks.
     """
-    return [pb.evaluate(bars, ctx) for pb in playbooks]
+    if playbooks is None or isinstance(
+            playbooks, (str, bytes, dict)):
+        return []
+    try:
+        roster = list(playbooks)
+    except TypeError:
+        return []
+    verdicts: list[PlaybookVerdict] = []
+    for pb in roster:
+        try:
+            verdicts.append(pb.evaluate(bars, ctx))
+        except Exception as exc:  # noqa: BLE001 - one bad playbook
+            name = getattr(pb, "name", None)
+            verdicts.append(PlaybookVerdict(
+                playbook=name if isinstance(name, str) and name
+                else type(pb).__name__,
+                status="invalid", direction=_exact_direction(
+                    snapshot_trigger_context(ctx).get("direction")),
+                score=0.0,
+                reason=f"invalid: evaluate error: {exc}",
+                trigger_context=snapshot_trigger_context(ctx)))
+    return verdicts
