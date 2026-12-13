@@ -296,33 +296,49 @@ class DeterministicJournal:
                 self.authority.validate(
                     item["epoch"], item["term"], item["leader_id"],
                     item["token_version"], item["token"])
-            # 2. Validate idempotency for every item before durability.
-            # Same key + same payload replays the committed frame
-            # without allocating a new seq (no duplicate).  Same key +
-            # different payload raises 409 via check_idempotency.
-            for item in items:
+            # 2. Validate idempotency for every item before
+            # durability.  Same key + same payload replays the
+            # committed frame without allocating a new seq (no
+            # duplicate) — per item: a replayed item never drops
+            # the rest of the batch.  Same key + different
+            # payload raises 409.  Keys repeated INSIDE the
+            # batch obey the same rule against the batch's own
+            # first occurrence.
+            plan: list[dict | None] = [None] * len(items)
+            batch_keys: dict[str, tuple[str, int]] = {}
+            for idx, item in enumerate(items):
                 key = item.get("idempotency_key")
-                if key:
-                    ph = payload_hash(item["data"])
-                    action, rec = self.check_idempotency(str(key), ph)
-                    if action == "replay":
-                        return [{"seq": rec["seq"],
+                if not key:
+                    continue
+                key = str(key)
+                ph = payload_hash(item["data"])
+                if key in batch_keys:
+                    first_hash, first_idx = batch_keys[key]
+                    if first_hash != ph:
+                        raise IdempotencyConflict(
+                            key, self.head + first_idx + 1)
+                    plan[idx] = {"replay_of": first_idx}
+                    continue
+                action, rec = self.check_idempotency(key, ph)
+                if action == "replay":
+                    plan[idx] = {"seq": rec["seq"],
                                  "epoch": item["epoch"],
                                  "term": item["term"],
-                                 "token_version": item["token_version"],
-                                 "payload": rec["payload"].get("payload", b"")
-                                 if isinstance(rec.get("payload"), dict)
-                                 else b"",
+                                 "token_version":
+                                     item["token_version"],
+                                 "payload": b"",
                                  "chain": self._head_chain,
                                  "data": item["data"],
-                                 "idempotency_key": str(key),
-                                 "replayed": True}]
+                                 "idempotency_key": key,
+                                 "replayed": True}
+                batch_keys[key] = (ph, idx)
             # 3. Encode + write + single fsync.
-            out: list[dict] = []
             blobs: list[bytes] = []
             prev_chain = self._head_chain
             seq = self.head
-            for item in items:
+            for idx, item in enumerate(items):
+                if plan[idx] is not None:
+                    continue
                 seq += 1
                 payload_obj = {
                     "data": item["data"],
@@ -350,13 +366,17 @@ class DeterministicJournal:
                         "data": item["data"]}
                 if item.get("idempotency_key"):
                     meta["idempotency_key"] = str(item["idempotency_key"])
-                out.append(meta)
-            with open(self.path, "ab") as fh:
-                for blob in blobs:
-                    fh.write(blob)
-                fh.flush()
-                os.fsync(fh.fileno())
-            for meta in out:
+                plan[idx] = meta
+            if blobs:
+                with open(self.path, "ab") as fh:
+                    for blob in blobs:
+                        fh.write(blob)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            for meta in plan:
+                if meta is None or meta.get("replayed") \
+                        or "replay_of" in meta:
+                    continue
                 frame = {"seq": meta["seq"], "epoch": meta["epoch"],
                          "term": meta["term"],
                          "token_version": meta["token_version"],
@@ -372,7 +392,13 @@ class DeterministicJournal:
                         "payload": {"data": meta["data"]},
                     }
             self._head_chain = prev_chain
-            return out
+            # Resolve intra-batch replays to the frame their
+            # first occurrence committed (same seq, replayed).
+            for idx, meta in enumerate(plan):
+                if meta is not None and "replay_of" in meta:
+                    first = plan[meta["replay_of"]]
+                    plan[idx] = {**first, "replayed": True}
+            return plan
 
     # ---------------------------------------------------------- verify / replay
     def verify(self) -> bool:

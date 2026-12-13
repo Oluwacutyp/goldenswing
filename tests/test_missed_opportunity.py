@@ -141,11 +141,13 @@ def test_counterfactual_short_direction():
     cf = evaluate_counterfactual(
         direction=-1, entry=100.0, stop=106.0, targets=[91.0, 88.0],
         bars=bars, missed_at=NOW)
-    assert cf.outcome == CF_TP1_HIT
-    # Halves: TP1 banks 0.5*1.5; the TP1 bar's high touched
-    # the entry, so the remainder closed at breakeven (the
-    # stop moved to the entry after TP1): 0.5*1.5 + 0 = 0.75.
-    assert cf.realized_r_gross == pytest.approx(0.75)
+    # The TP1 bar's high also touched the entry: that touch
+    # may precede TP1 (stop not yet at breakeven, remainder
+    # lives) or follow it (remainder closes at BE) — intra-bar
+    # order unknown, so ambiguous, never guessed as BE.
+    assert cf.outcome == CF_AMBIGUOUS
+    assert cf.tp1_hit is True
+    assert cf.realized_r_gross is None
 
 
 def test_counterfactual_no_stop_level_records_touches_not_r():

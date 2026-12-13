@@ -599,6 +599,21 @@ def evaluate_counterfactual(*, direction: int, entry: float,
                         entry_bar_ts=entry_ts,
                         exit_bar_ts=bar2["ts"].isoformat(),
                         remainder_outcome="TP2 hit")
+                if hit_be and k == j:
+                    # TP1 and breakeven in the SAME bar: the
+                    # dip may precede TP1 (stop not yet moved,
+                    # trade lives) or follow it (remainder
+                    # closes at BE) — intra-bar order unknown,
+                    # never guessed as a breakeven close.
+                    return Counterfactual(
+                        outcome=CF_AMBIGUOUS, tp1_hit=True,
+                        entry_filled=True, mae_r=mae, mfe_r=mfe,
+                        bars_to_outcome=k - filled_idx,
+                        entry_bar_ts=entry_ts,
+                        exit_bar_ts=bar2["ts"].isoformat(),
+                        note=("TP1 bar also covered the "
+                              "breakeven level — intra-bar "
+                              "order unknown"))
                 if hit_be:
                     gross = half_banked
                     return Counterfactual(

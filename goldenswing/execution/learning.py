@@ -711,28 +711,54 @@ class PerformanceBook:
     def __init__(self, records):
         # Single streaming pass: records may be a generator
         # (journal.iter_records) — never materialized whole.
+        # Integrity: the first open and the first close for an
+        # alert_id are the facts.  A duplicate open never
+        # rewrites the trade it duplicates and a duplicate
+        # close never grades the same outcome twice (the
+        # journal index folds the same way); both are counted
+        # beside the rows, never silently absorbed.  A close
+        # with no open still grades (its money/R are real,
+        # its playbook honestly "unknown") unless it repeats
+        # an already-closed alert_id.
         opens: dict = {}
+        closed_ids: set = set()
         self.rows: list[dict] = []
         self.skips: list[dict] = []
+        self.duplicate_opens = 0
+        self.duplicate_closes = 0
         for r in records:
+            if not isinstance(r, dict):
+                continue
             if r.get("type") == "open":
-                opens[r["alert_id"]] = r
+                aid = r.get("alert_id")
+                if aid in opens:
+                    self.duplicate_opens += 1
+                    continue
+                opens[aid] = r
+                # A fresh open after a close is a new trade
+                # reusing the id, not a duplicate outcome.
+                closed_ids.discard(aid)
                 continue
             if r.get("type") == "skip":
                 self.skips.append(r)
                 continue
             if r.get("type") != "close":
                 continue
-            o = opens.pop(r["alert_id"], {})
+            aid = r.get("alert_id")
+            if aid in closed_ids:
+                self.duplicate_closes += 1
+                continue
+            closed_ids.add(aid)
+            o = opens.pop(aid, {})
             self.rows.append({
-                "alert_id": r["alert_id"],
+                "alert_id": aid,
                 "phase": o.get("phase", "unknown"),
                 "playbook": o.get("playbook", "unknown"),
                 "mode": o.get("mode", "unknown"),
                 "source": o.get("source", "unknown"),
                 "direction": o.get("direction", 0),
                 "score": o.get("score", 0.0),
-                "r_net": r["r_net"],
+                "r_net": _to_float(r.get("r_net")),
                 "pnl_money": pnl_or_none(r.get("pnl_money")),
                 "reason": r.get("reason", ""),
                 "hold_bars": r.get("hold_bars", 0),
@@ -748,6 +774,8 @@ class PerformanceBook:
             "by_phase_playbook_mode": {k: _stats(v)
                                        for k, v in sorted(groups.items())},
             "skips": len(self.skips),
+            "duplicate_opens": self.duplicate_opens,
+            "duplicate_closes": self.duplicate_closes,
         }
 
 
@@ -758,7 +786,10 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     with the realised R kept alongside — ranking and sizing models
     want the R, classifiers want the label.  Returns rows written."""
     book = PerformanceBook(records)
-    opens = {r["alert_id"]: r for r in records if r.get("type") == "open"}
+    opens: dict = {}
+    for r in records:
+        if r.get("type") == "open":
+            opens.setdefault(r.get("alert_id"), r)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     n = 0

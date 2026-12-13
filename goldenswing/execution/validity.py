@@ -178,17 +178,36 @@ class EvidenceWeights:
         evidence that argued wrong loses it.  Returns the
         per-name deltas actually applied (journaled).
         """
-        err = (1.0 if outcome_valid else 0.0) - float(conviction)
-        deltas: dict[str, float] = {}
+        try:
+            conv = float(conviction)
+        except (TypeError, ValueError):
+            conv = float("nan")
+        if not math.isfinite(conv):
+            # A non-finite conviction is no measurement: the
+            # outcome teaches nothing and poisons nothing.
+            return {}
+        conv = max(0.0, min(1.0, conv))
+        err = (1.0 if outcome_valid else 0.0) - conv
+        # One producer, one voice per outcome: duplicate
+        # readings of the same name average into a single
+        # step, so the journaled delta is the delta applied.
+        by_name: dict[str, list[float]] = {}
         for ev in evidence:
             if ev.name == "age":
                 continue  # time never learns a voice
-            w = self.weight(ev.name)
-            step = lr * err * float(ev.value)
+            value = float(ev.value)
+            if not math.isfinite(value):
+                continue
+            by_name.setdefault(ev.name, []).append(
+                max(-1.0, min(1.0, value)))
+        deltas: dict[str, float] = {}
+        for name, values in by_name.items():
+            w = self.weight(name)
+            step = lr * err * (sum(values) / len(values))
             new = max(WEIGHT_MIN, min(WEIGHT_MAX, w + step))
             if new != w:
-                self.weights[ev.name] = new
-                deltas[ev.name] = round(new - w, 4)
+                self.weights[name] = new
+                deltas[name] = round(new - w, 4)
         self.outcomes += 1
         return deltas
 
