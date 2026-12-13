@@ -220,6 +220,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (6,135 test
-functions in 545 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (6,157 test
+functions in 546 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

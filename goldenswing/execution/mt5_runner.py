@@ -32034,8 +32034,13 @@ class MT5Runner:
             gstate = self.guards.state
             recipients: list[str] = []
             for s in self.senders:
-                recipients.extend(
-                    getattr(s, "extra_chat_ids", []) or [])
+                extra = getattr(s, "extra_chat_ids", []) or []
+                # A bare string is ONE chat id, never its chars.
+                if isinstance(extra, str):
+                    recipients.append(extra)
+                elif isinstance(extra, (list, tuple)):
+                    recipients.extend(
+                        str(v) for v in extra if v is not None)
             if not recipients:
                 from ..alerts.commands import _alert_recipient_ids
                 recipients = sorted(_alert_recipient_ids())
@@ -32043,8 +32048,13 @@ class MT5Runner:
             auto_log = journal_dir / "autostart.log"
             last_line = ""
             if auto_log.exists():
-                lines = auto_log.read_text(
-                    errors="ignore", encoding="utf-8").strip().splitlines()
+                try:
+                    lines = auto_log.read_text(
+                        errors="ignore",
+                        encoding="utf-8").strip().splitlines()
+                except OSError:
+                    lines = []  # unreadable journal: FAIL empty,
+                    # never a preflight that broke before checking
                 last_line = lines[-1][:120] if lines else ""
             fx: dict = {"registered": False}
             try:
@@ -32062,8 +32072,12 @@ class MT5Runner:
                               for spec in PLAYBOOK_REGISTRY]
             snap = {
                 "now_iso": datetime.now(timezone.utc).isoformat(),
-                "expected_tfs": list(
-                    getattr(self, "_expected_tfs", ()) or ()),
+                "expected_tfs": (
+                    [self._expected_tfs]
+                    if isinstance(getattr(self, "_expected_tfs", None),
+                                  str)
+                    else list(getattr(self, "_expected_tfs", ())
+                              or ())),
                 "frame_bars": {tf: len(df)
                                for tf, df in frames.items()},
                 "warm_report": warm_report,
@@ -32094,7 +32108,10 @@ class MT5Runner:
                         n for n in registry_names
                         if self._executes(n)
                         and n not in self.cfg.disabled_playbooks]),
-                    "disabled": list(self.cfg.disabled_playbooks),
+                    "disabled": (
+                        [self.cfg.disabled_playbooks]
+                        if isinstance(self.cfg.disabled_playbooks, str)
+                        else list(self.cfg.disabled_playbooks)),
                 },
                 "account": acct,
             }

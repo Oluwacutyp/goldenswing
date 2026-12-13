@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -103,8 +104,26 @@ class _JournalScan:
     open_tickets: set = field(default_factory=set)
 
 
+def _exact_ticket(value) -> int | None:
+    """A journal ticket as written: positive int (never bool,
+    never a truncated float/string).  Anything else is a
+    corrupt record — counted bad, never matched against a
+    broker ticket it does not name."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float) and value.is_integer() \
+            and 0 < value < 2 ** 63:
+        return int(value)
+    return None
+
+
 def _scan_journal_tail(path: Path,
                        max_bytes: int = JOURNAL_TAIL_BYTES) -> _JournalScan:
+    if isinstance(max_bytes, bool) \
+            or not isinstance(max_bytes, int) or max_bytes <= 0:
+        max_bytes = JOURNAL_TAIL_BYTES
     scan = _JournalScan()
     try:
         size = path.stat().st_size
@@ -141,13 +160,26 @@ def _scan_journal_tail(path: Path,
         except ValueError:
             scan.bad_lines += 1
             continue
-        ticket = rec.get("ticket")
+        if not isinstance(rec, dict) \
+                or rec.get("type") not in ("open", "close"):
+            # A line carrying the substring but no open/close
+            # record shape (note text, torn JSON array): not
+            # ticket truth, and not silently counted either.
+            if isinstance(rec, dict):
+                continue
+            scan.bad_lines += 1
+            continue
+        ticket = _exact_ticket(rec.get("ticket"))
+        if rec.get("ticket") is not None and ticket is None:
+            scan.bad_lines += 1
         if rec.get("type") == "close":
+            # A ticketless close (paper) is still close history;
+            # only its ticket truth is absent.
             scan.closes += 1
             if ticket is not None:
-                scan.closed_tickets.add(int(ticket))
-        elif rec.get("type") == "open" and ticket is not None:
-            scan.open_tickets.add(int(ticket))
+                scan.closed_tickets.add(ticket)
+        elif ticket is not None:
+            scan.open_tickets.add(ticket)
     return scan
 
 
@@ -165,7 +197,8 @@ class _RunnerRecovery:
 
     def _gate_journal_records(self) -> int:
         try:
-            with self._gate_journal.open() as fh:
+            with self._gate_journal.open(
+                    encoding="utf-8", errors="ignore") as fh:
                 return sum(1 for line in fh if line.strip())
         except OSError:
             return 0
@@ -212,12 +245,31 @@ class _RunnerRecovery:
 
 
 def _latest_close(frames: dict, tf: str) -> datetime | None:
-    frame = (frames or {}).get(tf)
-    if frame is None or len(frame) == 0:
+    """Last closed-bar instant for a TF, or None when the frame
+    clock is absent/unreadable (RangeIndex, string stamps, NaT
+    — none of those is a bar time, and guessing one fabricates
+    feed freshness)."""
+    if not isinstance(frames, dict) or tf not in _TF_MINUTES:
         return None
-    last_open = frame.index[-1]
-    close = last_open + timedelta(minutes=_TF_MINUTES[tf])
-    ts = close.to_pydatetime() if hasattr(close, "to_pydatetime") else close
+    frame = frames.get(tf)
+    try:
+        if frame is None or len(frame) == 0:
+            return None
+        last_open = frame.index[-1]
+    except (TypeError, AttributeError, IndexError, KeyError):
+        return None
+    if hasattr(last_open, "to_pydatetime"):
+        try:
+            last_open = last_open.to_pydatetime()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not isinstance(last_open, datetime) \
+            or last_open != last_open:  # noqa: PLR0124 - NaT self-unequal
+        return None
+    try:
+        ts = last_open + timedelta(minutes=_TF_MINUTES[tf])
+    except OverflowError:
+        return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
     return ts
@@ -229,11 +281,24 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
     """Run initialize_engine against runner reality. Never raises:
     a gate that cannot run blocks entries with the reason named —
     never silent, never a fake pass."""
-    now = now or datetime.now(timezone.utc)
-    journal_path = Path(journal_path)
-    gate_dir = journal_path.parent / "startup_gate"
-    gate_journal = gate_dir / "gate_journal.jsonl"
+    if not isinstance(now, datetime):
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     try:
+        journal_path = Path(journal_path)
+        # Caller-shape validation: a junk magic filters every
+        # broker position out of the divergence scan (PASS with
+        # the stray position unseen), junk frames read as a
+        # feed gap with entries open.  Both block, named.
+        if isinstance(magic, bool) or not isinstance(magic, int):
+            raise TypeError(f"magic unreadable: {magic!r}")
+        if not isinstance(symbol, str) or not symbol:
+            raise ValueError(f"symbol unreadable: {symbol!r}")
+        if not isinstance(frames, dict):
+            raise TypeError("frames unreadable: not a TF mapping")
+        gate_dir = journal_path.parent / "startup_gate"
+        gate_journal = gate_dir / "gate_journal.jsonl"
         gate_dir.mkdir(parents=True, exist_ok=True)
         scan = _scan_journal_tail(journal_path)
         recovery = _RunnerRecovery(gate_dir, gate_journal, scan)
@@ -248,9 +313,14 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             return list(executor.positions(symbol))
 
         def _last_price():
-            frame = (frames or {}).get("H1")
-            if frame is not None and len(frame):
-                return float(frame["close"].iloc[-1])
+            try:
+                frame = frames.get("H1")
+                if frame is not None and len(frame):
+                    value = float(frame["close"].iloc[-1])
+                    return value if math.isfinite(value) else 0.0
+            except (TypeError, ValueError, KeyError, IndexError,
+                    AttributeError):
+                pass  # absent price, honestly 0.0
             return 0.0
 
         def _recover(*, fetch_broker_state, fetch_missing_bars,
@@ -316,7 +386,9 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         event = json.loads(line)
                     except ValueError:
                         continue
-                    if event.get("kind") == "ended" \
+                    if isinstance(event, dict) \
+                            and event.get("kind") == "ended" \
+                            and isinstance(event.get("started_at"), str) \
                             and event.get("started_at"):
                         ended.append(event)
             for event in sorted(ended, key=lambda e: e["started_at"]):

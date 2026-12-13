@@ -117,8 +117,13 @@ def align_gap_sidecars(gap_tracker: GapTracker) -> dict | None:
     missing the final event of a gap, which is why recovery decisions also
     consult the journal marker (see initialize_engine).
     """
-    open_gap = gap_tracker._state.get("open_gap")
-    if not isinstance(open_gap, dict) or not open_gap.get("started_at"):
+    state = getattr(gap_tracker, "_state", None)
+    if not isinstance(state, dict):
+        return None
+    open_gap = state.get("open_gap")
+    if not isinstance(open_gap, dict) \
+            or not isinstance(open_gap.get("started_at"), str) \
+            or not open_gap.get("started_at"):
         return None
     return open_gap
 
@@ -130,7 +135,14 @@ def _backdated_gap_start(health, now: datetime) -> datetime:
     staleness. Conservative (may overstate by part of a bar), which is the
     safe direction for the 24h/48h escalation thresholds.
     """
-    bars = max(1, int(getattr(health, "h4_gap_bars", 0) or 0))
+    raw = getattr(health, "h4_gap_bars", 0)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        bars = 1
+    else:
+        # Clamp to a year of H4 bars: a corrupt count must not
+        # overflow the date arithmetic or backdate the gap
+        # into a previous era.
+        bars = max(1, min(raw, 366 * 6))
     return now - timedelta(seconds=H4_SECONDS * bars)
 
 
@@ -183,7 +195,10 @@ def initialize_engine(*, journal_path: str,
     a raise aborts init fail-closed (ready=False), never a silent
     pass. Divergence records it writes are still judged by Phase 4.
     """
-    now = now or datetime.now(timezone.utc)
+    if not isinstance(now, datetime):
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     monitor = recovery.monitor
     report = InitReport()
     # The whole sequence runs inside one journal_transaction: init is a
@@ -286,7 +301,8 @@ def initialize_engine(*, journal_path: str,
             else:
                 health_error = None
 
-            if health is not None and health.healthy:
+            if health is not None \
+                    and getattr(health, "healthy", None) is True:
                 if open_gap is not None:
                     # The gap ended — possibly during downtime, unobserved.
                     # Close it officially, then let Phase 3 recover it.
@@ -318,7 +334,8 @@ def initialize_engine(*, journal_path: str,
                     gap_tracker.update(health, now, holding,
                                        started_at=started_at)
                     log.info("startup: opened gap backdated to %s (reason=%s)",
-                             started_at.isoformat(), health.reason)
+                             started_at.isoformat(),
+                             getattr(health, "reason", "unreadable"))
                     open_gap = align_gap_sidecars(gap_tracker)
                 # else: gap continues; the tick loop will health-skip.
             _check_deadline("phase-2")
