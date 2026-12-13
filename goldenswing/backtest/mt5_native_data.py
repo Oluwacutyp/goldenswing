@@ -42,6 +42,7 @@ way — the provenance never hides which TFs were tick-built.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -121,6 +122,8 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
         return ticks_df
     df = ticks_df
     if "time" in df.columns:
+        df = df[pd.to_datetime(df["time"], utc=True,
+                               errors="coerce").notna()]
         df = df.sort_values("time")
     return df.drop_duplicates().reset_index(drop=True)
 
@@ -156,9 +159,17 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     if ticks_df is None or len(ticks_df) == 0:
         return pd.DataFrame(columns=["open", "high", "low", "close",
                                      "volume", "real_volume", "spread"])
+    if isinstance(server_utc_offset_hours, bool) \
+            or not isinstance(server_utc_offset_hours, (int, float)) \
+            or not math.isfinite(server_utc_offset_hours) \
+            or abs(server_utc_offset_hours) > 24:
+        raise ValueError("server_utc_offset_hours must be finite, "
+                         "within a day")
     df = ticks_df.copy()
-    df["time"] = pd.to_datetime(df["time"], utc=True)
-    df = df.sort_values("time")
+    if "time" not in df.columns:
+        raise ValueError("build_bars_from_ticks needs a time column")
+    df["time"] = pd.to_datetime(df["time"], utc=True, errors="coerce")
+    df = df[df["time"].notna()].sort_values("time")
     if "bid" not in df.columns:
         if "mid" not in df.columns:
             raise ValueError(
@@ -168,7 +179,21 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         df["ask"] = df["bid"]
     if "volume" not in df.columns:
         df["volume"] = 1.0
-    df["spread_tick"] = df["ask"].astype(float) - df["bid"].astype(float)
+    for c in ("bid", "ask", "volume"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    # Corrupt tick = absent; a sound bid with a corrupt/crossed ask
+    # still builds its bar, its spread term is simply unmeasured.
+    df = df[df["bid"].map(lambda v: pd.notna(v) and math.isfinite(v)
+                          and v > 0)]
+    if not len(df):
+        return pd.DataFrame(columns=["open", "high", "low", "close",
+                                     "volume", "real_volume", "spread"])
+    df["volume"] = df["volume"].where(
+        df["volume"].map(lambda v: pd.notna(v) and math.isfinite(v)
+                         and v >= 0), 0.0)
+    df["spread_tick"] = (df["ask"] - df["bid"]).where(
+        df["ask"].map(lambda v: pd.notna(v) and math.isfinite(v)
+                      and v > 0) & (df["ask"] >= df["bid"]))
     df["bucket"] = _bucket_times(df["time"], tf,
                                  server_utc_offset_hours)
     grouped = df.groupby("bucket")
@@ -181,7 +206,11 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         "spread": grouped["spread_tick"].mean(),
     })
     if "real_volume" in df.columns:
-        bars["real_volume"] = grouped["real_volume"].sum()
+        rv = pd.to_numeric(df["real_volume"], errors="coerce")
+        df["real_volume"] = rv.where(
+            rv.map(lambda v: pd.notna(v) and math.isfinite(v)
+                   and v >= 0), 0.0)
+        bars["real_volume"] = df.groupby("bucket")["real_volume"].sum()
     else:
         bars["real_volume"] = 0.0
     bars.index.name = "timestamp"
@@ -282,18 +311,32 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     out = df.rename(columns={ts_col: "timestamp"}).copy()
     out["timestamp"] = pd.to_datetime(out["timestamp"], utc=True,
                                       format="mixed")
+    out = out[out["timestamp"].notna()]
     out = out.set_index("timestamp").sort_index()
     out = out[~out.index.duplicated(keep="first")]
     for col in ("open", "high", "low", "close"):
-        out[col] = out[col].astype(float)
+        if col not in out.columns:
+            raise ValueError(f"{source}: missing {col} column")
+        out[col] = pd.to_numeric(out[col], errors="coerce")
     if "volume" not in out.columns:
         out["volume"] = 0.0
-    bad = (out["high"] < out[["open", "close"]].max(axis=1) - 1e-9) | (
-        out["low"] > out[["open", "close"]].min(axis=1) + 1e-9)
+    # NaN comparisons are False: finiteness/positivity explicit, or
+    # NaN/inf/negative bars sail through the geometry check.
+    bad = (~out[["open", "high", "low", "close"]].map(
+        lambda v: pd.notna(v) and math.isfinite(v) and v > 0)
+        .all(axis=1)
+        | (out["high"] < out[["open", "close"]].max(axis=1) - 1e-9)
+        | (out["low"] > out[["open", "close"]].min(axis=1) + 1e-9))
     if bool(bad.any()):
         raise ValueError(f"{source}: {int(bad.sum())} OHLC-violating rows")
-    out["real_volume"] = out.get("real_volume", 0.0)
-    out["spread"] = out.get("spread", 0.20)
+    for col, default in (("volume", 0.0), ("real_volume", 0.0),
+                         ("spread", 0.20)):
+        vals = pd.to_numeric(out.get(col, default), errors="coerce") \
+            if col in out.columns else pd.Series(
+                default, index=out.index, dtype=float)
+        out[col] = vals.where(
+            vals.map(lambda v: pd.notna(v) and math.isfinite(v)
+                     and v >= 0), default)
     return out[["open", "high", "low", "close", "volume",
                 "real_volume", "spread"]]
 
@@ -683,16 +726,28 @@ def load_native_ticks(data_dir: Path | None = None,
             continue
         df = pd.concat([pd.read_csv(p) for p in matches],
                        ignore_index=True)
-        df["time"] = pd.to_datetime(df["time"], utc=True)
+        df["time"] = pd.to_datetime(df["time"], utc=True,
+                                    errors="coerce")
         df = dedupe_ticks(df)
         ticks = []
         for row in df.itertuples(index=False):
             d = row._asdict()
-            bid, ask = float(d["bid"]), float(d["ask"])
+            try:
+                bid, ask = float(d["bid"]), float(d["ask"])
+                vol = float(d["volume"]) if "volume" in d else 1.0
+                real_vol = float(d["volume"]) if "volume" in d else 0.0
+            except (KeyError, TypeError, ValueError):
+                continue
+            if pd.isna(d["time"]) or not (
+                    math.isfinite(bid) and math.isfinite(ask)
+                    and 0 < bid <= ask):
+                continue  # corrupt tick = absent
+            if not math.isfinite(vol) or vol < 0:
+                vol = real_vol = 0.0
             ticks.append({"bid": bid, "ask": ask, "mid": (bid + ask) / 2,
                           "spread": ask - bid, "time": d["time"],
-                          "tick_volume": float(d.get("volume", 1.0)),
-                          "real_volume": float(d.get("volume", 0.0))})
+                          "tick_volume": vol,
+                          "real_volume": real_vol})
         return ticks
     raise MissingNativeData([f"ticks (MT5_{symbol}_ticks_*.csv)"])
 
@@ -705,7 +760,21 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
     these MUST carry ``ticks: m1_proxy`` — never "MT5 ticks".
     """
     ticks: list[dict] = []
+    if not isinstance(m1, pd.DataFrame) \
+            or not isinstance(m1.index, pd.DatetimeIndex):
+        return ticks
     for ts, row in m1.iterrows():
+        if pd.isna(ts):
+            continue
+        try:
+            prices = [float(row[c])
+                      for c in ("open", "high", "low", "close")]
+        except (KeyError, TypeError, ValueError):
+            continue
+        o, h, lo, cl = prices
+        if not all(math.isfinite(v) and v > 0 for v in prices) \
+                or h < lo or not lo <= o <= h or not lo <= cl <= h:
+            continue  # corrupt bar mints no proxy ticks
         for off_s, price in ((0, row["open"]), (15, row["high"]),
                              (30, row["low"]), (45, row["close"])):
             t = ts + pd.Timedelta(seconds=int(off_s))

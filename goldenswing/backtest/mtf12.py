@@ -55,6 +55,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ..intelligence.data import sound_bars
 from ..live.multitf import (PAPER_START_BALANCE_12, PRESETS,
                             TimeframeConfig, evaluate, get_preset)
 
@@ -110,6 +111,25 @@ def oanda_1unit_feasible(stop_distance: float, risk_money: float) -> bool:
     return stop_distance <= risk_money
 
 
+def _clean_resample_source(df: pd.DataFrame) -> pd.DataFrame:
+    """Sorted, deduplicated, sound bars only (volume invalid -> 0)."""
+    if not isinstance(df, pd.DataFrame) or not len(df) \
+            or not isinstance(df.index, pd.DatetimeIndex):
+        return pd.DataFrame(
+            columns=["open", "high", "low", "close", "volume"])
+    out = df.copy()
+    if out.index.tz is None:
+        out.index = out.index.tz_localize("UTC")
+    out = out[out.index.notna()].sort_index()
+    out = out[~out.index.duplicated(keep="last")]
+    if "volume" in out.columns:
+        vol = pd.to_numeric(out["volume"], errors="coerce")
+        out["volume"] = vol.where(
+            vol.map(lambda v: pd.notna(v) and math.isfinite(v)
+                    and v >= 0), 0.0)
+    return sound_bars(out)
+
+
 def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     """Aggregate a finer frame into coarser ``tf`` bars.
 
@@ -121,10 +141,18 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     """
     if tf not in _RESAMPLE_RULE:
         raise ValueError(f"cannot resample to unknown TF {tf!r}")
+    # Corrupt bar = absent; unsorted/duplicate clock is sorted and
+    # deduplicated first — a negative median step would shift bars
+    # BACKWARD in time (lookahead by construction).
+    df = _clean_resample_source(df)
     if len(df) < 2:
         return df.iloc[0:0].copy()
     diffs = df.index.to_series().diff().dropna()
     step = diffs.median()
+    if step.total_seconds() / 60.0 > TF_MINUTES[tf]:
+        raise ValueError(
+            f"cannot resample {step} bars down to {tf}: finer bars "
+            f"cannot be reconstructed from coarser ones")
     shifted = df.copy()
     shifted.index = df.index + step
     agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
@@ -456,18 +484,25 @@ def format_report(result: dict) -> str:
 def load_ohlc_csv(path: str | Path) -> pd.DataFrame:
     """Load an OANDA-style CSV (``ts,open,high,low,close,volume``) with
     a UTC DatetimeIndex."""
-    df = pd.read_csv(path, parse_dates=["ts"])
+    df = pd.read_csv(path)
+    if "ts" not in df.columns:
+        raise ValueError(f"{path}: no ts column")
     df = df.rename(columns={"ts": "timestamp"})
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-    df = df.set_index("timestamp").sort_index()
-    for col in ("open", "high", "low", "close"):
-        df[col] = df[col].astype(float)
-    return df
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True,
+                                     errors="coerce")
+    df = df[df["timestamp"].notna()].set_index("timestamp")
+    return _clean_resample_source(df)
 
 
 def infer_tf(df: pd.DataFrame) -> str:
     """TF name from the median bar interval."""
-    diffs = df.index.to_series().diff().dropna()
+    if not isinstance(df, pd.DataFrame) or len(df) < 2 \
+            or not isinstance(df.index, pd.DatetimeIndex):
+        raise ValueError("cannot infer TF: no bar clock")
+    diffs = df.sort_index().index.to_series().diff().dropna()
+    diffs = diffs[diffs > pd.Timedelta(0)]
+    if not len(diffs):
+        raise ValueError("cannot infer TF: no positive bar interval")
     minutes = diffs.median().total_seconds() / 60.0
     best = min(TF_MINUTES, key=lambda t: abs(TF_MINUTES[t] - minutes))
     if abs(TF_MINUTES[best] - minutes) > 1.0:

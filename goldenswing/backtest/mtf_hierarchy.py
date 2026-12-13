@@ -52,7 +52,7 @@ from ..entry.validator import confirm_at_poi
 from ..live.hierarchy import (STACK_TFS, TF_MINUTES, TimeframeStack,
                               evaluate_hierarchy)
 from ..live.volume import volume_features
-from .mtf12 import _summarize, load_ohlc_csv
+from .mtf12 import _clean_resample_source, _summarize, load_ohlc_csv
 
 #: Resample rules incl. M30 (``mtf12.resample_bars`` has no M30 rule —
 #: this module needs it for the session entry clock, so the rule lives
@@ -70,10 +70,17 @@ def _resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     selects exactly the closed bars)."""
     if tf not in _RESAMPLE_RULE:
         raise ValueError(f"cannot resample to unknown TF {tf!r}")
+    df = _clean_resample_source(df)
     if len(df) < 2:
         return df.iloc[0:0].copy()
     diffs = df.index.to_series().diff().dropna()
     step = diffs.median()
+    _tf_min = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60,
+               "H4": 240, "D1": 1440, "W1": 10080}[tf]
+    if step.total_seconds() / 60.0 > _tf_min:
+        raise ValueError(
+            f"cannot resample {step} bars down to {tf}: finer bars "
+            f"cannot be reconstructed from coarser ones")
     shifted = df.copy()
     shifted.index = df.index + step
     agg = {"open": "first", "high": "max", "low": "min", "close": "last"}

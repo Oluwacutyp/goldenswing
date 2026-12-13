@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..backtest.data import PEER_SYMBOLS, REPO_ROOT
+from ..backtest.data import PEER_SYMBOLS, REPO_ROOT, clean_bars
 
 GOLD_SYMBOL = "GC=F"
 
@@ -35,10 +35,7 @@ def fetch_intraday(symbol: str, interval: str, period: str,
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
-        df = raw.rename(columns=str.lower)[
-            ["open", "high", "low", "close", "volume"]]
-        df = df.dropna(subset=["open", "high", "low", "close"]).sort_index()
-        df.index = pd.to_datetime(df.index, utc=True)
+        df = clean_bars(raw.rename(columns=str.lower))
         if len(df) == 0:
             return None
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,8 +49,7 @@ def _load_cached(cache_path: Path) -> pd.DataFrame | None:
     if not cache_path.exists():
         return None
     try:
-        df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
-        df.index = pd.to_datetime(df.index, utc=True)
+        df = clean_bars(pd.read_csv(cache_path, index_col=0))
         if len(df) > 100:
             return df
     except Exception:

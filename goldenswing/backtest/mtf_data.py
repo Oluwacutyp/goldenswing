@@ -15,12 +15,13 @@ Auth reuses the feed module's token file (``.oanda_token``).
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import math
 from pathlib import Path
 
 import pandas as pd
 
 from ..feed.oanda import _get, normalize_oanda_candles, to_oanda_granularity
+from .data import clean_bars
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
@@ -40,7 +41,18 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
     """
     frames: list[pd.DataFrame] = []
     cursor = start
-    end_ts = pd.Timestamp(end, tz="UTC") if end else None
+    try:
+        start_ts = pd.Timestamp(start, tz="UTC") if start else None
+        end_ts = pd.Timestamp(end, tz="UTC") if end else None
+    except Exception as e:
+        raise ValueError(f"unusable range {start!r}..{end!r}") from e
+    if (start_ts is not None and pd.isna(start_ts)) or \
+            (end_ts is not None and pd.isna(end_ts)):
+        raise ValueError(f"unusable range {start!r}..{end!r}")
+    if start_ts is not None and end_ts is not None and end_ts <= start_ts:
+        return pd.DataFrame(
+            columns=["open", "high", "low", "close", "volume"])
+    last_seen = None
     while True:
         # OANDA pagination: from + count (max 5000). `to` cannot
         # combine with `count`, and a bare from/to range errors when
@@ -62,15 +74,19 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
             break
         if end_ts is not None and df.index[-1] >= end_ts:
             break
+        if last_seen is not None and df.index[-1] <= last_seen:
+            break  # page did not advance: never paginate forever
+        last_seen = df.index[-1]
         # advance past the last candle (OANDA `from` is inclusive)
         cursor = (df.index[-1] + pd.Timedelta(seconds=1)).isoformat()
     if not frames:
         return pd.DataFrame(
             columns=["open", "high", "low", "close", "volume"])
-    out = pd.concat(frames)
-    out = out[~out.index.duplicated(keep="last")].sort_index()
-    if end:
-        out = out[out.index < pd.Timestamp(end, tz="UTC")]
+    out = clean_bars(pd.concat(frames))
+    if end_ts is not None:
+        out = out[out.index < end_ts]
+    if start_ts is not None:
+        out = out[out.index >= start_ts]
     return out
 
 
@@ -85,8 +101,11 @@ def load_oanda(granularity: str, start: str, end: str,
     """Cached HTF history for a backtest window."""
     cp = _cache_path(granularity, start, end)
     if cp.exists() and not refresh:
-        df = pd.read_csv(cp, index_col=0, parse_dates=True)
-        df.index = pd.to_datetime(df.index, utc=True)
+        try:
+            df = clean_bars(pd.read_csv(cp, index_col=0))
+        except (OSError, ValueError, KeyError, TypeError):
+            df = pd.DataFrame(
+                columns=["open", "high", "low", "close", "volume"])
         if len(df) > 100:
             return df
     df = fetch_oanda_range(INSTRUMENT, granularity, start, end)
@@ -107,11 +126,20 @@ def fetch_ltf_window(center: pd.Timestamp, granularity: str = "M5",
     for the LTF trigger logic (return to zone + displacement/MSS)
     without pulling years of M5 history. Single request.
     """
-    # generous time bounds; OANDA returns what exists
-    start = (center - pd.Timedelta(minutes=5 * bars_before * 2)).isoformat()
-    end = (center + pd.Timedelta(minutes=5 * bars_after * 2)).isoformat()
-    # granularity-aware bounds
-    mult = {"M1": 1, "M5": 5, "M15": 15, "M30": 30}.get(granularity, 5)
+    mult = {"M1": 1, "M5": 5, "M15": 15, "M30": 30}.get(granularity)
+    if mult is None:
+        raise ValueError(f"no LTF window for granularity {granularity!r}")
+    for n in (bars_before, bars_after):
+        if isinstance(n, bool) or not isinstance(n, (int, float)) \
+                or not math.isfinite(n) or n < 0:
+            raise ValueError("bars_before/bars_after must be finite, >= 0")
+    center = pd.Timestamp(center)
+    if pd.isna(center):
+        raise ValueError("unusable center timestamp")
+    if center.tzinfo is None:
+        center = center.tz_localize("UTC")
+    else:
+        center = center.tz_convert("UTC")
     start = (center - pd.Timedelta(minutes=mult * bars_before * 2)
              ).isoformat()
     end = (center + pd.Timedelta(minutes=mult * bars_after * 2)

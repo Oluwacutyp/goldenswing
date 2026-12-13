@@ -29,6 +29,7 @@ once and caches it; ``OANDA_TOKEN_FILE`` env overrides the path.
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.request
 import urllib.error
@@ -150,21 +151,30 @@ def normalize_oanda_candles(payload: dict,
     DatetimeIndex, sorted, deduplicated.
     """
     rows = []
-    for c in payload.get("candles", []):
-        if complete_only and not c.get("complete"):
+    candles = payload.get("candles") if isinstance(payload, dict) else None
+    for c in candles if isinstance(candles, list) else []:
+        if not isinstance(c, dict):
+            continue
+        # Exactly True: a truthy "false" string must never admit
+        # the forming bar (lookahead).
+        if complete_only and c.get("complete") is not True:
             continue
         m = c.get("mid") or {}
         try:
-            rows.append({
-                "ts": pd.Timestamp(c["time"], tz="UTC"),
-                "open": float(m["o"]),
-                "high": float(m["h"]),
-                "low": float(m["l"]),
-                "close": float(m["c"]),
-                "volume": int(c.get("volume", 0)),
-            })
+            ts = pd.Timestamp(c["time"], tz="UTC")
+            o, h, lo, cl = (float(m[k]) for k in ("o", "h", "l", "c"))
+            vol = float(c.get("volume", 0))
         except (KeyError, TypeError, ValueError):
             continue
+        # Corrupt candle = absent: finite positive geometry,
+        # finite non-negative volume, real stamp.
+        if pd.isna(ts) or not all(
+                math.isfinite(v) and v > 0 for v in (o, h, lo, cl)) \
+                or h < lo or not lo <= o <= h or not lo <= cl <= h \
+                or not math.isfinite(vol) or vol < 0:
+            continue
+        rows.append({"ts": ts, "open": o, "high": h, "low": lo,
+                     "close": cl, "volume": int(vol)})
     if not rows:
         return pd.DataFrame(
             columns=["open", "high", "low", "close", "volume"])
@@ -229,17 +239,24 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     run). Structural impossibilities always reject; statistical
     outliers reject only when we have context.
     """
-    if len(df) == 0:
+    if not isinstance(df, pd.DataFrame) or len(df) == 0:
         return df, 0, []
+    if any(c not in df.columns
+           for c in ("open", "high", "low", "close")):
+        return df.iloc[0:0].copy(), len(df), ["missing OHLC columns"]
     reasons: list[str] = []
     keep = pd.Series(True, index=df.index)
-
-    # structural: high>=low>=0, high>=open/close, low<=open/close
+    ohlc = df[["open", "high", "low", "close"]].apply(
+        pd.to_numeric, errors="coerce")
+    # structural: finite positive, high>=low, body inside range.
+    # NaN comparisons are False, so finiteness is explicit — a
+    # NaN/inf bar is structurally impossible, never kept.
     bad_struct = (
-        (df["high"] < df["low"])
-        | (df["low"] <= 0)
-        | (df["high"] < df[["open", "close"]].max(axis=1))
-        | (df["low"] > df[["open", "close"]].min(axis=1))
+        ~ohlc.map(lambda v: pd.notna(v) and math.isfinite(v)
+                  and v > 0).all(axis=1)
+        | (ohlc["high"] < ohlc["low"])
+        | (ohlc["high"] < ohlc[["open", "close"]].max(axis=1))
+        | (ohlc["low"] > ohlc[["open", "close"]].min(axis=1))
     )
     if bad_struct.any():
         reasons.append(
@@ -249,32 +266,43 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     # statistical: range and close gap vs recent ATR (expressed in ATR
     # multiples so the gate adapts to volatility; only true garbage
     # trips it — real news spikes stay under 8x ATR on H1)
-    if ref is not None and len(ref) >= 15:
+    def _mult(v, default=8.0):
+        return v if isinstance(v, (int, float)) \
+            and not isinstance(v, bool) and math.isfinite(v) \
+            and v > 0 else default
+    range_mult = _mult(cfg.max_range_atr_mult)
+    gap_mult = _mult(cfg.max_gap_atr_mult)
+    if ref is not None and isinstance(ref, pd.DataFrame) \
+            and len(ref) >= 15 \
+            and all(c in ref.columns for c in ("high", "low", "close")):
+        ref = ref.apply(pd.to_numeric, errors="coerce")
+        ref = ref[ref[["high", "low", "close"]].map(
+            lambda v: pd.notna(v) and math.isfinite(v) and v > 0)
+            .all(axis=1)]
         tr = pd.concat([
             ref["high"] - ref["low"],
             (ref["high"] - ref["close"].shift(1)).abs(),
             (ref["low"] - ref["close"].shift(1)).abs(),
         ], axis=1).max(axis=1)
-        atr = tr.rolling(14).mean().iloc[-1]
-        if pd.notna(atr) and atr > 0:
-            work = df[keep]
+        atr = tr.rolling(14).mean().iloc[-1] if len(tr) >= 14 else None
+        if atr is not None and pd.notna(atr) \
+                and math.isfinite(atr) and atr > 0:
+            work = ohlc[keep]
             bad_range = (work["high"] - work["low"]) \
-                > cfg.max_range_atr_mult * atr
+                > range_mult * atr
             # sequential close gaps: each bar judged against its own
             # predecessor, not against a single distant reference
             bad_gap = pd.Series(False, index=work.index)
+            pc = ref["close"].iloc[-1]
             for ts in work.index:
-                i = df.index.get_loc(ts)
-                pc = df["close"].iloc[i - 1] if i > 0 \
-                    else ref["close"].iloc[-1]
-                if abs(df.at[ts, "close"] - pc) \
-                        > cfg.max_gap_atr_mult * atr:
+                if abs(work.at[ts, "close"] - pc) > gap_mult * atr:
                     bad_gap.at[ts] = True
+                pc = work.at[ts, "close"]
             bad = bad_range | bad_gap
             if bad.any():
                 reasons.append(
                     f"{int(bad.sum())} implausible bar(s) "
-                    f"(range or gap >{cfg.max_range_atr_mult}xATR)")
+                    f"(range or gap >{range_mult}xATR)")
                 keep &= ~bad.reindex(df.index, fill_value=False)
 
     n_rejected = int((~keep).sum())

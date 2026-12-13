@@ -25,6 +25,7 @@ Each loader states its conversion; nothing guesses.
 """
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 
@@ -52,6 +53,8 @@ def normalize_symbol(raw: str) -> tuple[str, str]:
     an Exness-style suffix (EURUSDm) is kept as the broker name and
     stripped for the canonical pair.  Only a single trailing letter
     after a known 6-letter pair is treated as a suffix."""
+    if not isinstance(raw, str):
+        raise TypeError(f"not an FX pair symbol: {raw!r}")
     broker = raw.strip()
     s = re.sub(r"[^A-Za-z]", "", broker).upper()
     if len(s) == 7 and s[:6] in MAJORS + CROSSES:
@@ -62,12 +65,45 @@ def normalize_symbol(raw: str) -> tuple[str, str]:
 
 
 def _canonical(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.sort_index()
+    """The canonical gate: corrupt bar = absent.
+
+    Non-datetime/NaT stamps dropped, sorted, deduplicated (keep
+    last); OHLC numeric, finite, positive, geometrically possible;
+    volume invalid -> 0.0; spread_price finite positive or NaN
+    (unknown — never 0, negative or inf, which would fake or
+    explode trade cost); spread_points finite non-negative or NaN.
+    Extra columns (source_bars) ride along."""
+    if not isinstance(df, pd.DataFrame) or not len(df):
+        out = pd.DataFrame(columns=CANONICAL_COLUMNS)
+        out.index = pd.DatetimeIndex([], tz="UTC")
+        return out
+    df = df.copy()
+    df.index = pd.to_datetime(df.index, utc=True, errors="coerce")
+    df = df[df.index.notna()].sort_index()
     df = df[~df.index.duplicated(keep="last")]
     for col in CANONICAL_COLUMNS:
         if col not in df.columns:
             df[col] = np.nan
-    df["volume"] = df["volume"].fillna(0.0)
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    ok = df[["open", "high", "low", "close"]].notna().all(axis=1)
+    for c in ("open", "high", "low", "close"):
+        ok &= df[c].map(math.isfinite) & (df[c] > 0)
+    ok &= df["high"] >= df["low"]
+    ok &= df["open"].between(df["low"], df["high"])
+    ok &= df["close"].between(df["low"], df["high"])
+    df = df[ok]
+    vol = df["volume"]
+    df["volume"] = vol.where(
+        vol.map(lambda v: pd.notna(v) and math.isfinite(v) and v >= 0),
+        0.0)
+    sp = df["spread_price"]
+    df["spread_price"] = sp.where(
+        sp.map(lambda v: pd.notna(v) and math.isfinite(v) and v > 0))
+    if "spread_points" in df.columns:
+        pts = pd.to_numeric(df["spread_points"], errors="coerce")
+        df["spread_points"] = pts.where(
+            pts.map(lambda v: pd.notna(v) and math.isfinite(v)
+                    and v >= 0))
     return df
 
 
@@ -81,21 +117,23 @@ def load_mt5_export_csv(path, *,
     broker's symbol_info on the box).  With it, spread_price =
     spread_points * point; without it, spread_price is NaN and
     spread_points is preserved — conversion is never assumed."""
-    raw = pd.read_csv(path, parse_dates=["time"])
-    df = raw.set_index(pd.to_datetime(raw["time"], utc=True))
+    if point is not None and (isinstance(point, bool)
+                               or not isinstance(point, (int, float))
+                               or not math.isfinite(point) or point <= 0):
+        raise ValueError(f"point must be finite and positive: {point!r}")
+    raw = pd.read_csv(path)
+    df = raw.set_index(pd.to_datetime(raw["time"], utc=True,
+                                      errors="coerce"))
     out = pd.DataFrame({
-        "open": df["open"].astype(float),
-        "high": df["high"].astype(float),
-        "low": df["low"].astype(float),
-        "close": df["close"].astype(float),
-        "volume": df["volume"].astype(float),
+        c: pd.to_numeric(df[c], errors="coerce")
+        for c in ("open", "high", "low", "close", "volume")
     }, index=df.index)
     if "spread" in df.columns:
-        pts = df["spread"].astype(float)
+        pts = pd.to_numeric(df["spread"], errors="coerce")
         out["spread_points"] = pts
         # 0 points is the feed's "not reported" convention.
         out["spread_price"] = (pts.where(pts > 0) * point
-                               if point else np.nan)
+                               if point is not None else np.nan)
     return _canonical(out)
 
 
@@ -108,12 +146,13 @@ def load_histdata_m1(path: str | Path) -> pd.DataFrame:
         path, sep=";", header=None,
         names=["ts", "open", "high", "low", "close", "volume"],
         dtype={"ts": str})
-    ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S")
+    ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S",
+                        errors="coerce")
     idx = (ts + pd.Timedelta(hours=5)).dt.tz_localize("UTC")
     out = raw[["open", "high", "low", "close", "volume"]].copy()
     out.index = pd.DatetimeIndex(idx)
     out["spread_price"] = np.nan
-    return _canonical(out.astype(float))
+    return _canonical(out)
 
 
 def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
@@ -123,8 +162,23 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
     if tf not in _RESAMPLE_RULE and tf != "M1":
         raise ValueError(f"cannot build {tf} bars from ticks here")
     rule = _RESAMPLE_RULE.get(tf, "1min")
-    t = ticks.sort_index()
-    spread = (t["ask"] - t["bid"]).where(t["ask"] >= t["bid"])
+    if not isinstance(ticks, pd.DataFrame) \
+            or not isinstance(ticks.index, pd.DatetimeIndex) \
+            or "bid" not in ticks.columns or "ask" not in ticks.columns:
+        raise ValueError("ticks need a DatetimeIndex and bid/ask columns")
+    t = ticks.copy()
+    if t.index.tz is None:
+        t.index = t.index.tz_localize("UTC")
+    t = t[t.index.notna()].sort_index()
+    for c in ("bid", "ask"):
+        t[c] = pd.to_numeric(t[c], errors="coerce")
+    # Corrupt tick = absent: a sound bid builds the bar; the spread
+    # term additionally needs a sound ask at/above the bid.
+    t = t[t["bid"].map(lambda v: pd.notna(v) and math.isfinite(v)
+                       and v > 0)]
+    spread = (t["ask"] - t["bid"]).where(
+        t["ask"].map(lambda v: pd.notna(v) and math.isfinite(v)
+                     and v > 0) & (t["ask"] >= t["bid"]))
     grouped = t["bid"].resample(rule, origin="start_day")
     out = pd.DataFrame({
         "open": grouped.first(), "high": grouped.max(),
@@ -142,9 +196,10 @@ def load_histdata_ticks(path: str | Path, tf: str = "M5") -> pd.DataFrame:
     raw = pd.read_csv(path, header=None,
                       names=["ts", "bid", "ask", "volume"],
                       dtype={"ts": str})
-    ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S%f")
+    ts = pd.to_datetime(raw["ts"], format="%Y%m%d %H%M%S%f",
+                        errors="coerce")
     idx = (ts + pd.Timedelta(hours=5)).dt.tz_localize("UTC")
-    ticks = raw[["bid", "ask"]].astype(float)
+    ticks = raw[["bid", "ask"]].apply(pd.to_numeric, errors="coerce")
     ticks.index = pd.DatetimeIndex(idx)
     return bars_from_ticks(ticks, tf)
 
@@ -155,13 +210,14 @@ def merge_bid_ask_bars(bid: pd.DataFrame,
     UTC) -> canonical bid bars; spread_price is the per-bar
     ask-close minus bid-close (the honest bar-level estimate the
     two-sided archive supports)."""
-    joined = bid.join(ask[["close"]].rename(
+    bid_c = _canonical(bid)
+    ask_c = _canonical(ask)
+    joined = bid_c.join(ask_c[["close"]].rename(
         columns={"close": "ask_close"}), how="inner")
-    out = joined[["open", "high", "low", "close"]].copy()
-    out["volume"] = joined.get("volume", 0.0)
+    out = joined[["open", "high", "low", "close", "volume"]].copy()
     spread = joined["ask_close"] - joined["close"]
-    out["spread_price"] = spread.where(spread >= 0)
-    return _canonical(out.astype(float))
+    out["spread_price"] = spread.where(spread > 0)
+    return _canonical(out)
 
 
 # ------------------------------------------------------------ compose
@@ -173,6 +229,15 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     if tf not in _RESAMPLE_RULE:
         raise ValueError(f"no resample rule for {tf!r}")
     rule = _RESAMPLE_RULE[tf]
+    df = _canonical(df)
+    if len(df) >= 2:
+        step_min = df.index.to_series().diff().median() \
+            .total_seconds() / 60.0
+        if step_min > TF_MINUTES[tf]:
+            raise ValueError(
+                f"cannot resample {step_min:.0f}min bars down to "
+                f"{tf}: finer bars cannot be reconstructed from "
+                f"coarser ones")
     g = df.resample(rule, origin="start_day")
     out = pd.DataFrame({
         "open": g["open"].first(), "high": g["high"].max(),
@@ -207,20 +272,36 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
     invariant breaks, intra-week gaps, bars per trading day, and
     spread coverage.  A frame that fails invariants is named, not
     silently repaired."""
+    if tf not in TF_MINUTES:
+        raise ValueError(f"unknown tf {tf!r}")
     minutes = TF_MINUTES[tf]
     idx = df.index
     report: dict = {"tf": tf, "bars": len(df)}
-    if len(df) == 0:
+    if not isinstance(df, pd.DataFrame) or len(df) == 0:
         report["ok"] = False
         report["why"] = "empty frame"
+        return report
+    if not isinstance(idx, pd.DatetimeIndex) or idx.isna().any() \
+            or any(c not in df.columns
+                   for c in ("open", "high", "low", "close")):
+        report["ok"] = False
+        report["why"] = "no sound clock / OHLC columns"
+        report["ohlc_violations"] = len(df)
         return report
     report["first"] = str(idx.min())
     report["last"] = str(idx.max())
     report["span_days"] = round(
         (idx.max() - idx.min()).total_seconds() / 86400.0, 1)
-    bad = int(((df["high"] < df[["open", "close"]].max(axis=1)) |
-               (df["low"] > df[["open", "close"]].min(axis=1)) |
-               (df["high"] < df["low"])).sum())
+    ohlc = df[["open", "high", "low", "close"]].apply(
+        pd.to_numeric, errors="coerce")
+    finite_pos = ohlc.map(
+        lambda v: pd.notna(v) and math.isfinite(v) and v > 0).all(axis=1)
+    bad = int((~finite_pos |
+               (ohlc["high"] < ohlc[["open", "close"]].max(axis=1)) |
+               (ohlc["low"] > ohlc[["open", "close"]].min(axis=1)) |
+               (ohlc["high"] < ohlc["low"])).sum())
+    report["duplicate_timestamps"] = int(idx.duplicated().sum())
+    report["unsorted"] = bool(not idx.is_monotonic_increasing)
     report["ohlc_violations"] = bad
     diffs = idx.to_series().diff().dt.total_seconds() / 60.0
     # Gaps inside the trading week (weekend gaps are the calendar,
@@ -243,13 +324,20 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
     report["median_bars_per_trading_day"] = (
         float(trading.median()) if len(trading) else 0.0)
     report["expected_bars_per_day"] = 1440 // minutes
-    known = df["spread_price"].notna() & (df["spread_price"] > 0)
+    spread = pd.to_numeric(df.get("spread_price", np.nan),
+                             errors="coerce") \
+        if "spread_price" in df.columns else pd.Series(
+            np.nan, index=df.index, dtype=float)
+    known = spread.map(
+        lambda v: pd.notna(v) and math.isfinite(v) and v > 0)
     report["spread_coverage_pct"] = round(
         100.0 * float(known.mean()), 1)
     report["median_spread_price"] = (
-        float(df.loc[known, "spread_price"].median())
+        float(spread[known].median())
         if known.any() else None)
-    report["ok"] = bad == 0 and len(df) > 0
+    report["ok"] = (bad == 0 and len(df) > 0
+                    and not report["duplicate_timestamps"]
+                    and not report["unsorted"])
     return report
 
 
@@ -259,11 +347,12 @@ def digits_from_price_strings(prices: list[str]) -> int:
     gold '3721.496' -> 3).  Point = 10^-digits.  Measured from the
     artifact, never assumed from the pair name."""
     digits = []
-    for p in prices:
+    for p in prices or []:
+        if not isinstance(p, str):
+            continue
         s = p.strip()
-        if "." in s:
-            digits.append(len(s.split(".")[1].rstrip("0")) or 0)
-            digits[-1] = len(s.split(".")[1])
+        if "." in s and s.replace(".", "", 1).lstrip("-").isdigit():
+            digits.append(len(s.split(".")[1]))
     if not digits:
         raise ValueError("no decimal price strings to measure")
     return max(digits)

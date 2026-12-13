@@ -112,8 +112,11 @@ def _closed(frame: pd.DataFrame, as_of: pd.Timestamp, tf: str) -> pd.DataFrame:
 
 
 def _load_oanda(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path, parse_dates=["ts"])
-    df["ts"] = pd.to_datetime(df["ts"], utc=True)
+    df = pd.read_csv(path)
+    if "ts" not in df.columns:
+        raise ValueError(f"{path}: no ts column")
+    df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
+    df = df[df["ts"].notna()]
     df = df.set_index("ts").sort_index()
     df = df[~df.index.duplicated(keep="last")]
     return sound_bars(df[["open", "high", "low", "close", "volume"]])
@@ -130,7 +133,11 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
         path = m1_dir / f"xauusd_bid_m1_{month.year}_{month.month:02d}.csv"
         if path.exists():
             d = pd.read_csv(path)
-            d["ts"] = pd.to_datetime(d["timestamp"], unit="ms", utc=True)
+            if "timestamp" not in d.columns:
+                continue
+            d["ts"] = pd.to_datetime(d["timestamp"], unit="ms",
+                                     utc=True, errors="coerce")
+            d = d[d["ts"].notna()]
             d = d.set_index("ts").sort_index()
             frames.append(d[["open", "high", "low", "close"]])
         month += pd.DateOffset(months=1)
@@ -164,9 +171,19 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     When ``as_of`` is None (forward replay), bars are returned by
     their open time with no closed filter — the replay reads them
     as completed bars, like the native forward frames."""
+    if isinstance(minutes, bool) \
+            or not isinstance(minutes, (int, float)) \
+            or not math.isfinite(minutes) or minutes <= 0 \
+            or not isinstance(rule, str) or not rule:
+        raise ValueError(f"unusable aggregate rule/minutes: "
+                         f"{rule!r}/{minutes!r}")
+    if as_of is not None:
+        as_of = to_utc(as_of)
     lower = sound_bars(lower)
     if not len(lower):
         return lower
+    if "volume" not in lower.columns:
+        lower = lower.assign(volume=0.0)
     agg = lower.resample(rule, origin="start_day").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last",
          "volume": "sum"})

@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from ..intelligence.data import sound_bars
+
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +30,36 @@ DEFAULT_CACHE = REPO_ROOT / "data" / "GCF_H1_2y.csv"
 #: artifact that never ships, so a fresh checkout has no cache.
 VENDORED_OANDA_H1 = REPO_ROOT / "data" / "OANDA_XAU_USD_H1_20241001_20261012.csv"
 
+OHLCV = ["open", "high", "low", "close", "volume"]
+
+
+def clean_bars(df) -> pd.DataFrame:
+    """One loader gate for every bar source in this module family.
+
+    Corrupt bar = absent: non-datetime/NaT stamps dropped, sorted,
+    deduplicated (keep last), OHLC numeric and geometrically
+    possible (``sound_bars``), volume invalid -> 0.0 (unmeasured,
+    never a reason to lose a sound price bar, never inf/negative).
+    Missing OHLC columns or a non-frame read is an absent frame,
+    never a wrong-shaped frame handed downstream."""
+    empty = pd.DataFrame(columns=OHLCV)
+    if not isinstance(df, pd.DataFrame) or not len(df):
+        return empty
+    cols = {str(c).lower(): c for c in df.columns}
+    if any(c not in cols for c in OHLCV[:4]):
+        return empty
+    out = pd.DataFrame({c: df[cols[c]] for c in OHLCV[:4]})
+    out["volume"] = df[cols["volume"]] if "volume" in cols else 0.0
+    out.index = pd.to_datetime(df.index, utc=True, errors="coerce")
+    out = out[out.index.notna()].sort_index()
+    out = out[~out.index.duplicated(keep="last")]
+    for c in OHLCV:
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+    vol = out["volume"]
+    out["volume"] = vol.where(vol.map(
+        lambda v: pd.notna(v) and abs(v) != float("inf") and v >= 0), 0.0)
+    return sound_bars(out)[OHLCV] if len(out) else empty
+
 
 def _load_oanda_h1() -> pd.DataFrame:
     """The vendored OANDA spot H1 feed, in the loader's shape:
@@ -36,8 +68,7 @@ def _load_oanda_h1() -> pd.DataFrame:
     df.index = pd.to_datetime(df["ts"], utc=True)
     df = df.drop(columns=["ts"])
     df.columns = [str(c).lower() for c in df.columns]
-    df = df[["open", "high", "low", "close", "volume"]]
-    df = df.dropna(subset=["open", "high", "low", "close"]).sort_index()
+    df = clean_bars(df)
     df.attrs["feed"] = "oanda_vendored"
     return df
 
@@ -53,9 +84,9 @@ def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
         raise RuntimeError("yfinance returned no GC=F data")
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = raw.columns.get_level_values(0)
-    df = raw.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]]
-    df = df.dropna(subset=["open", "high", "low", "close"]).sort_index()
-    df.index = pd.to_datetime(df.index, utc=True)
+    df = clean_bars(raw.rename(columns=str.lower))
+    if not len(df):
+        raise RuntimeError("yfinance returned no sound GC=F bars")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(cache_path)
     return df
@@ -76,10 +107,13 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
     futures bars.  The OANDA data is never written into the GCF
     cache path."""
     if cache_path.exists() and not refresh:
-        df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
-        # CSV round-trip can yield an object index of mixed-offset aware
-        # datetimes (DST transitions); normalise to a UTC DatetimeIndex.
-        df.index = pd.to_datetime(df.index, utc=True)
+        # A corrupt/wrong-shaped cache is not data: clean_bars
+        # drops corrupt bars and an absent-shaped cache falls
+        # through to fetch/fallback instead of being served.
+        try:
+            df = clean_bars(pd.read_csv(cache_path, index_col=0))
+        except (OSError, ValueError, KeyError, TypeError):
+            df = pd.DataFrame(columns=OHLCV)
         if len(df) > 1000:
             df.attrs["feed"] = "gcf_cache"
             return df
@@ -116,10 +150,7 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
-        df = raw.rename(columns=str.lower)[
-            ["open", "high", "low", "close", "volume"]]
-        df = df.dropna(subset=["open", "high", "low", "close"]).sort_index()
-        df.index = pd.to_datetime(df.index, utc=True)
+        df = clean_bars(raw.rename(columns=str.lower))
         if len(df) == 0:
             return None
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,8 +169,7 @@ def load_peer_h1(name: str, refresh: bool = False) -> pd.DataFrame | None:
     cache_path = REPO_ROOT / "data" / f"{name.upper()}_H1_2y.csv"
     if cache_path.exists() and not refresh:
         try:
-            df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
-            df.index = pd.to_datetime(df.index, utc=True)
+            df = clean_bars(pd.read_csv(cache_path, index_col=0))
             if len(df) > 100:
                 return df
         except Exception:

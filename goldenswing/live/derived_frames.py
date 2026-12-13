@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from ..intelligence.data import _aggregate
+from ..intelligence.data import _aggregate, to_utc
 
 #: The only derivations that exist: derived TF -> (source TF,
 #: resample rule, minutes).  Downward only — a higher timeframe
@@ -41,7 +41,7 @@ def derive_frame(tf: str, lower_frame: pd.DataFrame,
     with no downward derivation — there is no upward derivation,
     ever.
     """
-    if tf not in DERIVATIONS:
+    if not isinstance(tf, str) or tf not in DERIVATIONS:
         raise ValueError(
             f"no upward derivation: {tf!r} has no lower-frame "
             f"source (derivations are H2<-H1, M3<-M1 only)")
@@ -78,6 +78,9 @@ def derive_owned_new(frames: dict[str, pd.DataFrame],
     ``TimeframeStack.append`` — the forward-only cursor is what
     makes a re-derivation return nothing new.
     """
+    if not isinstance(frames, dict):
+        return {}
+    cursors = cursors if isinstance(cursors, dict) else {}
     out: dict[str, pd.DataFrame] = {}
     for tf, (source, _rule, _minutes) in DERIVATIONS.items():
         lower = frames.get(source)
@@ -88,7 +91,14 @@ def derive_owned_new(frames: dict[str, pd.DataFrame],
             continue
         cursor = cursors.get(tf)
         if cursor is not None:
-            derived = derived[derived.index > cursor]
+            try:
+                cursor = to_utc(cursor)
+            except ValueError:
+                cursor = None  # unusable cursor: warm start, loud
+                # in the sense the whole frame re-derives and the
+                # stack's forward-only append dedupes it
+            if cursor is not None:
+                derived = derived[derived.index > cursor]
         if len(derived):
             out[tf] = derived
     return out
