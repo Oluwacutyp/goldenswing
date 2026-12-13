@@ -45,6 +45,7 @@ for _stream in (_sys.stdout, _sys.stderr):
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import signal
@@ -511,14 +512,34 @@ def _memory_line_supervisor(tag: str = "") -> str:
         return ""
 
 
+def _journal_value_from_argv(argv) -> str | None:
+    """The --journal value, or None.  Junk argv items, an empty
+    value, or a following flag are absent — Path("") resolved
+    to the cwd's parent and the supervisor journaled/pid-filed
+    into a directory nobody watches."""
+    if not isinstance(argv, (list, tuple)):
+        return None
+    for i, arg in enumerate(argv):
+        if not isinstance(arg, str):
+            continue
+        if arg == "--journal" and i + 1 < len(argv):
+            value = argv[i + 1]
+            if isinstance(value, str) and value.strip() \
+                    and not value.startswith("--"):
+                return value
+        if arg.startswith("--journal="):
+            value = arg.split("=", 1)[1]
+            if value.strip():
+                return value
+    return None
+
+
 def _journal_dir_from_argv(argv) -> Path:
     """Journal dir from the engine argv (--journal), else the
     repo-root data/ dir."""
-    for i, arg in enumerate(argv):
-        if arg == "--journal" and i + 1 < len(argv):
-            return Path(argv[i + 1]).expanduser().resolve().parent
-        if arg.startswith("--journal="):
-            return Path(arg.split("=", 1)[1]).expanduser().resolve().parent
+    value = _journal_value_from_argv(argv)
+    if value is not None:
+        return Path(value).expanduser().resolve().parent
     return Path(__file__).resolve().parent.parent / "data"
 
 
@@ -532,7 +553,11 @@ def _write_supervisor_pid_file(pid_file: Path, run_id: str,
         pid_file.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps({"pid": os.getpid(), "run_id": run_id,
                               "started_at": started_iso})
-        tmp = pid_file.with_suffix(".tmp")
+        # Unique tmp: two supervisors racing a start shared one
+        # tmp name and could replace each other's half-written
+        # payload into place.
+        tmp = pid_file.with_name(
+            f"{pid_file.name}.{os.getpid()}.{run_id}.tmp")
         tmp.write_text(payload, encoding="utf-8")
         for attempt in range(12):
             try:
@@ -567,11 +592,12 @@ def _remove_supervisor_pid_file(pid_file: Path,
 def _append_supervisor_log(journal_dir: Path, text: str) -> None:
     """One line in mt5_SUPERVISOR.log (the restart history).
     Best-effort, never raises."""
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, TypeError, ValueError):
         stamp = datetime.now(timezone.utc).isoformat()
-        with open(journal_dir / "mt5_SUPERVISOR.log", "a",
+        line = " ".join(str(text).splitlines())[:2000]
+        with open(Path(journal_dir) / "mt5_SUPERVISOR.log", "a",
                   encoding="utf-8") as fh:
-            fh.write(f"{stamp} {text}\n")
+            fh.write(f"{stamp} {line}\n")
 
 
 def _describe_returncode(rc) -> str:
@@ -579,12 +605,16 @@ def _describe_returncode(rc) -> str:
     NTSTATUS — never a bare number."""
     if rc is None:
         return "still running (no exit code)"
+    if isinstance(rc, bool) or not isinstance(rc, int):
+        # A junk code from a broken proc handle must name the
+        # death, never crash the supervisor loop after it.
+        return f"exit unknown (unreadable code {rc!r:.60})"
     if rc == 0:
         return "exit 0 (clean — but no deliberate-stop marker)"
     # Windows Popen reports NTSTATUS exit codes UNSIGNED
     # (0xC0000005 = 3221225477); the signed spellings never
     # arrive from a real child on the box, so normalize first.
-    unsigned = rc & 0xFFFFFFFF if isinstance(rc, int) else rc
+    unsigned = rc & 0xFFFFFFFF
     ntstatus = {0xC0000005: "segfault (STATUS_ACCESS_VIOLATION)",
                 0xC0000409: "stack buffer overrun "
                             "(STATUS_STACK_BUFFER_OVERRUN)",
@@ -627,12 +657,20 @@ def _read_fresh_marker(journal_dir: Path, name: str,
     this child's lifetime (mtime >= child start, STRICT — a
     stale marker is NEVER honored: the R3 supervisor read
     mt5_DEATH / mt5_STOPPED with no lifetime check)."""
-    path = journal_dir / name
+    if isinstance(since_wall_ts, bool) \
+            or not isinstance(since_wall_ts, (int, float)) \
+            or not math.isfinite(since_wall_ts):
+        # mtime < NaN is False: a NaN child-start honored EVERY
+        # stale marker as this child's deliberate stop and the
+        # engine never restarted.
+        return None
     try:
+        path = Path(journal_dir) / Path(str(name)).name
         if path.stat().st_mtime < since_wall_ts:
             return None
-        return path.read_text(encoding="utf-8")
-    except OSError:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read(65536)
+    except (OSError, TypeError, ValueError):
         return None
 
 
@@ -647,9 +685,17 @@ def _deliberate_stop_reason(journal_dir: Path,
         return f"clean stop (mt5_STOPPED): {stopped.strip()}"
     death = _read_fresh_marker(journal_dir, "mt5_DEATH", child_start)
     if death is not None:
-        lowered = death.lower()
-        if "kill switch" in lowered or "keyboardinterrupt" in lowered:
-            return f"deliberate stop (mt5_DEATH): {death.strip()}"
+        # Anchored to the marker's own shape
+        # ("<stamp> <ExcType>: <message>"): a bare substring
+        # match read any death whose message merely MENTIONED
+        # the kill switch as deliberate and never restarted.
+        first = death.strip().splitlines()[0] if death.strip() else ""
+        parts = first.split(" ", 2)
+        exc_type = parts[1].rstrip(":") if len(parts) > 1 else ""
+        message = parts[2] if len(parts) > 2 else ""
+        if exc_type == "KeyboardInterrupt" \
+                or "kill switch present" in message.lower():
+            return f"deliberate stop (mt5_DEATH): {first}"
     return None
 
 
@@ -667,7 +713,8 @@ def _send_supervisor_alert(text: str) -> None:
         import urllib.request
 
         data = urllib.parse.urlencode(
-            {"chat_id": chat_id, "text": text}).encode()
+            {"chat_id": chat_id,
+             "text": str(text)[:4000]}).encode()
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{token}/sendMessage",
             data=data)
@@ -1515,11 +1562,9 @@ def _journal_file_from_argv(argv, journal_dir: Path) -> Path:
     """The journal FILE: the --journal argv value when present,
     else <journal_dir>/mt5_journal.jsonl (MT5RunnerConfig default).
     Mirrors _journal_dir_from_argv."""
-    for i, arg in enumerate(argv):
-        if arg == "--journal" and i + 1 < len(argv):
-            return Path(argv[i + 1]).expanduser().resolve()
-        if arg.startswith("--journal="):
-            return Path(arg.split("=", 1)[1]).expanduser().resolve()
+    value = _journal_value_from_argv(argv)
+    if value is not None:
+        return Path(value).expanduser().resolve()
     return Path(journal_dir) / "mt5_journal.jsonl"
 
 
@@ -1528,7 +1573,9 @@ def _append_journal_record(journal_file: Path, record: dict) -> None:
     raises). Consumers filter by record type, so the supervisor's
     types are ignored by existing readers; a torn line reads as
     missing, never as a crash."""
-    with contextlib.suppress(OSError):
+    if not isinstance(record, dict):
+        return
+    with contextlib.suppress(OSError, TypeError, ValueError):
         stamp = datetime.now(timezone.utc).isoformat()
         payload = {"ts": stamp, **record}
         with open(journal_file, "a", encoding="utf-8") as fh:
@@ -2254,6 +2301,21 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
     return False
 
 
+def _sleep_backoff(sleep_fn, seconds: float) -> bool:
+    """Backoff sleep: False when the owner Ctrl+C'd during it
+    (a deliberate stop, return 130 — not a traceback out of the
+    supervisor).  Other sleep failures never kill the loop."""
+    try:
+        sleep_fn(seconds)
+    except KeyboardInterrupt:
+        print("MT5 supervisor: owner stopped (Ctrl+C) during "
+              "restart backoff — not restarting", flush=True)
+        return False
+    except Exception:  # noqa: BLE001, S110 - best-effort
+        pass
+    return True
+
+
 def _supervise(argv, *, spawn=None, sleep_fn=None,
                journal_dir=None, now_fn=None, alert_fn=None,
                max_attempts=None, proc_run=None,
@@ -2295,6 +2357,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
         spawn = _default_spawn
     if sleep_fn is None:
         sleep_fn = time.sleep
+    # Lived-time is monotonic in production: a wall-clock step
+    # (NTP, manual change) made a long-lived child read rapid
+    # (give-up after healthy runs) or a rapid death read
+    # long-lived (crash loop never gives up).  An injected
+    # now_fn is the test seam for both clocks.
+    _now_injected = now_fn is not None
     if now_fn is None:
         now_fn = time.time
     if alert_fn is None:
@@ -2315,9 +2383,25 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
         # No stand-down remains (2026-12-08 pid 1372): the clear
         # never exits this start. It clears the others and returns
         # False; this start always proceeds to spawn.
-        _startup_clear(
-            journal_dir, journal_file, proc_run, alert_fn,
-            sleep_fn=sleep_fn, privileged_kill=privileged_kill)
+        try:
+            _startup_clear(
+                journal_dir, journal_file, proc_run, alert_fn,
+                sleep_fn=sleep_fn,
+                privileged_kill=privileged_kill)
+        except KeyboardInterrupt:
+            print("MT5 supervisor: owner stopped (Ctrl+C) "
+                  "during startup clear — not starting",
+                  flush=True)
+            return 130
+        except Exception as exc:  # noqa: BLE001 - clear failure
+            # must never kill the start it was clearing for.
+            print(f"MT5 supervisor: startup clear FAILED "
+                  f"({type(exc).__name__}: {exc}) — starting "
+                  f"anyway", flush=True)
+            _append_supervisor_log(
+                journal_dir,
+                f"startup clear failed: {type(exc).__name__}: "
+                f"{exc}")
         while True:
             attempt += 1
             if max_attempts is not None and attempt > max_attempts:
@@ -2325,6 +2409,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                       "stopping", flush=True)
                 return 1
             child_start = now_fn()
+            if isinstance(child_start, bool) or not isinstance(
+                    child_start, (int, float)) or not math.isfinite(
+                    child_start):
+                child_start = time.time()
+            child_mono = (child_start if _now_injected
+                          else time.monotonic())
             child_argv = [sys.executable,
                           str(Path(__file__).resolve()),
                           ENGINE_CHILD_FLAG, *argv]
@@ -2386,7 +2476,24 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 if rapid >= _SUPERVISOR_GIVE_UP_RAPID:
                     return _supervisor_give_up(
                         journal_dir, "spawn failed", alert_fn)
-                sleep_fn(backoff)
+                if not _sleep_backoff(sleep_fn, backoff):
+                    return 130
+                backoff = min(backoff * 2, 60.0)
+                continue
+            if proc is None or not callable(
+                    getattr(proc, "poll", None)):
+                # A spawn that returned no process handle is a
+                # spawn failure, not a supervisor crash on
+                # proc.poll() with the engine never started.
+                rapid += 1
+                print(f"MT5 supervisor: FAILED to spawn engine: "
+                      f"spawn returned {proc!r:.80} "
+                      f"(rapid {rapid})", flush=True)
+                if rapid >= _SUPERVISOR_GIVE_UP_RAPID:
+                    return _supervisor_give_up(
+                        journal_dir, "spawn failed", alert_fn)
+                if not _sleep_backoff(sleep_fn, backoff):
+                    return 130
                 backoff = min(backoff * 2, 60.0)
                 continue
             try:
@@ -2397,7 +2504,23 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                       "engine terminated, not restarting",
                       flush=True)
                 return 130
-            lived = now_fn() - child_start
+            except Exception as exc:  # noqa: BLE001 - a broken
+                # proc handle is a death, never a supervisor
+                # crash that leaves the engine unsupervised.
+                print(f"MT5 supervisor: wait FAILED "
+                      f"({type(exc).__name__}: {exc}) — "
+                      f"treating as engine death", flush=True)
+                _terminate_proc(proc)
+                rc = "wait-failed"
+            lived = ((now_fn() - child_mono) if _now_injected
+                     else (time.monotonic() - child_mono))
+            if isinstance(lived, bool) or not isinstance(
+                    lived, (int, float)) \
+                    or not math.isfinite(lived) or lived < 0:
+                # Unreadable/backwards lived-time counts RAPID:
+                # fail toward give-up, never an infinite
+                # crash loop at minimum backoff.
+                lived = 0.0
             phase = _read_heartbeat_phase(journal_dir)
             named = _describe_returncode(rc)
             if phase:
@@ -2417,10 +2540,11 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             # this table, never by guessing). The snapshot also
             # names the child's last heartbeat state, so an exit 1
             # with no traceback names its killer.
-            _snapshot_process_table(
-                journal_dir, journal_file, run=proc_run,
-                attempt=attempt, death=named,
-                child_pid=getattr(proc, "pid", None))
+            with contextlib.suppress(Exception):
+                _snapshot_process_table(
+                    journal_dir, journal_file, run=proc_run,
+                    attempt=attempt, death=named,
+                    child_pid=getattr(proc, "pid", None))
             stop_reason = _deliberate_stop_reason(journal_dir,
                                                   child_start)
             if stop_reason is not None:
@@ -2443,7 +2567,8 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 journal_dir,
                 f"attempt {attempt} died: {named}; "
                 f"lived {lived:.1f}s")
-            sleep_fn(backoff)
+            if not _sleep_backoff(sleep_fn, backoff):
+                return 130
             if lived < _SUPERVISOR_RAPID_SECONDS:
                 backoff = min(backoff * 2, 60.0)
     finally:

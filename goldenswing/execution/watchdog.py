@@ -21,10 +21,47 @@ failure of the primary sender still leaves the outbox file.
 """
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+import math
+import os
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+
+def _positive_finite(value, default):
+    """A config number that must be real: bool/string/NaN/inf/
+    non-positive degenerate values fall back to the calibrated
+    default.  A NaN staleness limit compared False against every
+    age — the halt silently never fired (fail-open); a zero or
+    negative limit halted entries forever on a healthy feed."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
+def _path_or_none(value):
+    if value is None:
+        return None
+    if isinstance(value, (str, os.PathLike)):
+        text = str(value).strip()
+        return Path(text) if text else None
+    return None
+
+
+def _coerce_dt(value):
+    """A real datetime in UTC, or None.  Naive reads as UTC
+    (bar stamps are UTC in this system); junk is absent, never
+    a TypeError into the live loop."""
+    if not isinstance(value, datetime):
+        return None
+    try:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 @dataclass
@@ -40,47 +77,108 @@ class WatchdogConfig:
     # dead-man's: alert text sent on unclean death (via outbox)
     deadman_outbox: Path | None = None
 
+    def __post_init__(self):
+        self.staleness_bars = _positive_finite(self.staleness_bars, 3)
+        self.timeframe_seconds = _positive_finite(
+            self.timeframe_seconds, 3600)
+        self.heartbeat_stale_s = _positive_finite(
+            self.heartbeat_stale_s, 300)
+        self.heartbeat_path = _path_or_none(self.heartbeat_path)
+        self.deadman_outbox = _path_or_none(self.deadman_outbox)
+
+    @property
+    def staleness_limit_s(self) -> float:
+        # Re-validated at use: a mutated config must not re-arm
+        # the NaN-limit fail-open after construction.
+        return (_positive_finite(self.staleness_bars, 3)
+                * _positive_finite(self.timeframe_seconds, 3600))
+
 
 class FeedWatchdog:
     """Tracks feed health across loop iterations."""
 
     def __init__(self, cfg: WatchdogConfig | None = None,
                  on_alert=None) -> None:
-        self.cfg = cfg or WatchdogConfig()
+        self.cfg = (cfg if isinstance(cfg, WatchdogConfig)
+                    else WatchdogConfig())
         self.on_alert = on_alert  # callable(str) -> None
         self.last_bar_time: datetime | None = None
+        self._future_poison_at: datetime | None = None
         self.stale_halted = False
         self.checks = 0
         self.stale_trips = 0
 
     # ------------------------------------------------------------ bars
     def note_bar(self, bar_time: datetime) -> None:
-        """Record a fresh bar.  Returns to healthy if we were halted."""
-        if self.last_bar_time is not None and bar_time <= self.last_bar_time:
+        """Record a fresh bar.  Returns to healthy if we were halted.
+
+        Junk stamps are absent.  A bar stamped implausibly far in
+        the future (clock poison / unconverted server time) is
+        refused: accepted, it would push the staleness horizon
+        out by the same offset and the halt could not fire while
+        the feed was dead.  One timeframe of skew is tolerated.
+        Recovery clears the halt only when the arriving bar is
+        itself inside the staleness limit — a lagging feed
+        resuming with old bars must not re-enable entries."""
+        bar = _coerce_dt(bar_time)
+        if bar is None:
+            return
+        now = datetime.now(timezone.utc)
+        skew = timedelta(seconds=_positive_finite(
+            self.cfg.timeframe_seconds, 3600))
+        if bar > now + skew:
+            # Refused as a baseline, but remembered: a feed
+            # sending ONLY future bars has no baseline and
+            # would otherwise read healthy forever.
+            self._future_poison_at = now
+            return
+        self._future_poison_at = None
+        if self.last_bar_time is not None and bar <= self.last_bar_time:
             return  # not a new bar
-        self.last_bar_time = bar_time
-        if self.stale_halted:
+        self.last_bar_time = bar
+        if self.stale_halted and (
+                (now - bar).total_seconds()
+                <= self.cfg.staleness_limit_s):
             self.stale_halted = False
-            self._alert(f"FEED RECOVERED: new bar {bar_time.isoformat()} — "
+            self._alert(f"FEED RECOVERED: new bar {bar.isoformat()} — "
                         f"entries re-enabled")
 
     def check_staleness(self, now: datetime | None = None) -> bool:
         """True if entries are allowed.  Halts + alerts on staleness."""
-        now = now or datetime.now(timezone.utc)
+        now = _coerce_dt(now) or datetime.now(timezone.utc)
         self.checks += 1
+        if self._future_poison_at is not None and (
+                now - self._future_poison_at).total_seconds() \
+                <= self.cfg.staleness_limit_s:
+            if not self.stale_halted:
+                self.stale_halted = True
+                self.stale_trips += 1
+                self._alert(
+                    "FEED STALE: bars stamped implausibly in "
+                    "the future (clock poison) — new entries "
+                    "HALTED")
+            return False
         if self.last_bar_time is None:
             return True  # no baseline yet
-        # normalize to UTC for comparison
-        last = self.last_bar_time
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
+        last = _coerce_dt(self.last_bar_time)
+        if last is None:
+            return not self.stale_halted
         age_s = (now - last).total_seconds()
-        limit_s = self.cfg.staleness_bars * self.cfg.timeframe_seconds
-        if age_s > limit_s and not self.stale_halted:
+        limit_s = self.cfg.staleness_limit_s
+        # A last bar far in the future is clock poison, not
+        # freshness: negative age beyond one timeframe halts too.
+        future_poison = age_s < -_positive_finite(
+            self.cfg.timeframe_seconds, 3600)
+        if (age_s > limit_s or future_poison) \
+                and not self.stale_halted:
             self.stale_halted = True
             self.stale_trips += 1
+            detail = (f"last bar stamped {-age_s/3600:.1f}h in "
+                      f"the future (clock poison)"
+                      if future_poison else
+                      f"no new bar for {age_s/3600:.1f}h")
             self._alert(
-                f"FEED STALE: no new bar for {age_s/3600:.1f}h "
+                f"FEED STALE: {detail} "
                 f"(limit {self.cfg.staleness_bars}x timeframe) — "
                 f"new entries HALTED")
             return False
@@ -92,44 +190,70 @@ class FeedWatchdog:
 
     # ------------------------------------------------------------ heartbeat
     def beat(self) -> None:
-        """Touch the heartbeat file (call every loop)."""
-        if self.cfg.heartbeat_path is None:
+        """Touch the heartbeat file (call every loop).  Never
+        raises: a heartbeat path that is a directory or sits
+        under a file must not kill the loop it watches.  Atomic
+        tmp+replace so the external watcher never reads a torn
+        stamp and reads the loop as unknown."""
+        p = _path_or_none(self.cfg.heartbeat_path)
+        if p is None:
             return
-        p = Path(self.cfg.heartbeat_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+            tmp.write_text(datetime.now(timezone.utc).isoformat(),
+                           encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError:
+            pass
 
     @staticmethod
     def heartbeat_age_s(path: Path) -> float | None:
         """How stale the heartbeat is (for the external watcher)."""
-        p = Path(path)
-        if not p.exists():
+        p = _path_or_none(path)
+        if p is None:
             return None
         try:
-            ts = datetime.fromisoformat(p.read_text(encoding="utf-8").strip())
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            return (datetime.now(timezone.utc) - ts).total_seconds()
+            ts = _coerce_dt(datetime.fromisoformat(
+                p.read_text(encoding="utf-8").strip()))
         except Exception:
             return None
+        if ts is None:
+            return None
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+        # A heartbeat stamped far in the future would read
+        # fresh for that whole offset even if the loop is dead:
+        # clock poison is unknown, never fresh.  Small skew
+        # clamps to zero.
+        if age < -60:
+            return None
+        return max(age, 0.0)
 
     # ------------------------------------------------------------ dead-man
     def arm_deadman(self) -> None:
         """Write the armed marker.  On clean shutdown call
         :meth:`disarm_deadman`; if the marker is still armed on the
         next start, the previous loop died uncleanly."""
-        if self.cfg.deadman_outbox is None:
+        outbox = _path_or_none(self.cfg.deadman_outbox)
+        if outbox is None:
             return
-        marker = Path(str(self.cfg.deadman_outbox) + ".armed")
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+        marker = Path(str(outbox) + ".armed")
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(datetime.now(timezone.utc).isoformat(),
+                              encoding="utf-8")
+        except OSError:
+            pass  # arming must never kill the loop it watches
 
     def disarm_deadman(self, reason: str = "clean shutdown") -> None:
-        if self.cfg.deadman_outbox is None:
+        outbox = _path_or_none(self.cfg.deadman_outbox)
+        if outbox is None:
             return
-        marker = Path(str(self.cfg.deadman_outbox) + ".armed")
-        if marker.exists():
-            marker.unlink()
+        marker = Path(str(outbox) + ".armed")
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass  # a stuck marker reads as unclean death, loud
         # the "dying" alert: silence must always mean something
         self._alert(f"RUNNER STOPPED ({reason}) — this is the clean-"
                     f"shutdown notice.  If you didn't stop it, investigate.")
@@ -137,12 +261,14 @@ class FeedWatchdog:
     def check_previous_death(self) -> bool:
         """True if the previous loop died without disarming.  Call on
         startup; alerts if so."""
-        if self.cfg.deadman_outbox is None:
+        outbox = _path_or_none(self.cfg.deadman_outbox)
+        if outbox is None:
             return False
-        marker = Path(str(self.cfg.deadman_outbox) + ".armed")
+        marker = Path(str(outbox) + ".armed")
         if marker.exists():
             try:
-                ts = marker.read_text(encoding="utf-8").strip()
+                ts = marker.read_text(
+                    encoding="utf-8").strip()[:120] or "unknown"
             except Exception:
                 ts = "unknown"
             self._alert(f"DEAD-MAN: previous loop died uncleanly "
@@ -152,15 +278,17 @@ class FeedWatchdog:
 
     # ------------------------------------------------------------ internals
     def _alert(self, text: str) -> None:
+        text = " ".join(str(text).splitlines())[:1000]
         if self.on_alert is not None:
             try:
                 self.on_alert(text)
             except Exception:
                 pass
         # outbox fallback: the alert must survive sender failure
-        if self.cfg.deadman_outbox is not None:
+        outbox = _path_or_none(self.cfg.deadman_outbox)
+        if outbox is not None:
             try:
-                p = Path(self.cfg.deadman_outbox)
+                p = outbox
                 p.parent.mkdir(parents=True, exist_ok=True)
                 with p.open("a", encoding="utf-8", errors="replace") as f:
                     f.write(f"{datetime.now(timezone.utc).isoformat()} "

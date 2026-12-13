@@ -67,17 +67,23 @@ def install() -> int:
 
 
 def uninstall() -> int:
+    failed = False
     for spec in _specs():
-        script = (f"Unregister-ScheduledTask -TaskName "
-                  f"'{spec.name}' -Confirm:$false")
+        script = ("Unregister-ScheduledTask -TaskName "
+                  f"{lib._ps_quote(spec.name)} -Confirm:$false")
         if sys.platform != "win32":
             print(f"Not Windows — would run: {script}")
             continue
         res = lib.run_ps(script)
         print(f"{spec.name}: exit {res.returncode}")
+        if res.returncode != 0:
+            failed = True
         if res.stderr:
             print(res.stderr, end="", file=sys.stderr)
-    return 0
+    # A failed unregister is a failed uninstall: exit 0 there
+    # told the owner the tasks were gone while the watchdog
+    # kept resurrecting the engine.
+    return 1 if failed else 0
 
 
 def status() -> int:
@@ -87,6 +93,11 @@ def status() -> int:
                   f"Get-ScheduledTask -TaskName '{spec.name}'")
             continue
         res = lib.run_ps(lib.query_ps(spec))
+        if res.returncode != 0:
+            print(f"{spec.name}: query FAILED "
+                  f"(exit {res.returncode}): "
+                  f"{(res.stderr or '').strip()[:200]}")
+            continue
         current = (res.stdout or "").strip()
         state = ("present, conforming"
                  if current == lib.expected_action_line(spec)

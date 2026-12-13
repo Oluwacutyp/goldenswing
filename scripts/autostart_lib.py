@@ -73,11 +73,27 @@ def repo_root() -> Path:
 
 
 def venv_python(repo: Path) -> Path:
+    # is_file, not exists: a directory named python.exe (torn
+    # venv, placeholder) registered as the task action would
+    # never run and never repair.
+    try:
+        repo = Path(repo)
+    except TypeError:
+        return Path(sys.executable)
     for cand in (repo / ".venv" / "Scripts" / "python.exe",
                  repo / ".venv" / "bin" / "python"):
-        if cand.exists():
+        if cand.is_file():
             return cand
     return Path(sys.executable)
+
+
+def _task_user(user: str | None) -> str:
+    if isinstance(user, str) and user.strip():
+        return user.strip()
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001 - no USERNAME/LOGNAME set
+        return os.environ.get("USERNAME") or "SYSTEM"
 
 
 def gs_spec(user: str | None = None,
@@ -89,15 +105,20 @@ def gs_spec(user: str | None = None,
         arguments=(f'"{repo / "scripts" / "autostart_watchdog.py"}"'
                    f' --gs'),
         working_dir=repo,
-        user=user or getpass.getuser(),
+        user=_task_user(user),
         description=("GoldenSwing engine supervisor watchdog: "
                      "starts the engine at boot/logon and after "
                      "any death; survives RDP disconnect."))
 
 
 def devon_dir() -> Path:
-    return Path(os.environ.get("GS_DEVON_DIR",
-                               r"C:\devon\nomorals-2.0"))
+    # An empty/blank override is absent, not "." — Path("")
+    # exists (the cwd), so self_install would register a Devon
+    # task whose working directory is wherever the supervisor
+    # happened to start.
+    override = os.environ.get("GS_DEVON_DIR", "").strip()
+    return Path(override) if override else Path(
+        r"C:\devon\nomorals-2.0")
 
 
 def devon_spec(user: str | None = None) -> TaskSpec:
@@ -108,7 +129,7 @@ def devon_spec(user: str | None = None) -> TaskSpec:
         arguments=(f'"{repo_root() / "scripts" / "autostart_watchdog.py"}"'
                    f' --devon'),
         working_dir=d,
-        user=user or getpass.getuser(),
+        user=_task_user(user),
         description=("Devon watchdog: starts Devon at "
                      "boot/logon and after any death; survives "
                      "RDP disconnect."))
@@ -218,17 +239,35 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(
             ["powershell"], 124, stdout="",
             stderr=f"powershell timed out after {PS_TIMEOUT_S}s")
+    except OSError as exc:
+        # powershell missing from PATH / not executable: a
+        # failed call (rc 127), never a traceback out of the
+        # supervisor start or the install/status surface.
+        return subprocess.CompletedProcess(
+            ["powershell"], 127, stdout="",
+            stderr=f"powershell unavailable: {exc}")
 
 
 def journal(journal_dir: Path, text: str) -> None:
     try:
+        journal_dir = Path(journal_dir)
         journal_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).isoformat()
+        # One decision, one line: embedded newlines in evidence
+        # (cmdlines, stderr) must not forge journal entries.
+        line = " ".join(str(text).splitlines())[:2000]
         with open(journal_dir / "autostart.log", "a",
                   encoding="utf-8") as fh:
-            fh.write(f"{stamp} {text}\n")
-    except OSError:
+            fh.write(f"{stamp} {line}\n")
+    except (OSError, TypeError, ValueError):
         pass  # journaling never blocks a start
+
+
+def _result_text(res, attr: str) -> str:
+    value = getattr(res, attr, "")
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else ""
 
 
 def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
@@ -243,17 +282,20 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         return "skipped-nonwindows"
     try:
         res = runner(query_ps(spec))
-        current = (res.stdout or "").strip()
+        current = _result_text(res, "stdout").strip()
         if current == expected_action_line(spec):
             return "present"
         res = runner(register_ps(spec))
-        if res.returncode != 0:
+        if getattr(res, "returncode", 1) != 0:
             journal(journal_dir,
-                    (f"{spec.name}: register FAILED " f"(exit {res.returncode}): " f"{(res.stderr or '').strip()[:300]}")),
+                    f"{spec.name}: register FAILED "
+                    f"(exit {getattr(res, 'returncode', '?')}): "
+                    f"{_result_text(res, 'stderr').strip()[:300]}")
             return "failed"
         state = "installed" if current == "MISSING" else "repaired"
         journal(journal_dir,
-                (f"{spec.name}: task {state} " f"(was: {current[:160] or 'unreadable'})")),
+                f"{spec.name}: task {state} "
+                f"(was: {current[:160] or 'unreadable'})")
         return state
     except Exception as exc:  # noqa: BLE001 - never block start
         journal(journal_dir,
@@ -270,7 +312,9 @@ def self_install(journal_dir: Path, *, runner=run_ps,
     (journaled) when its directory does not exist on this box.
     """
     env = os.environ if env is None else env
-    if env.get("GS_AUTOSTART_SELF_INSTALL") == "0":
+    opt_out = str(env.get("GS_AUTOSTART_SELF_INSTALL", "")
+                  ).strip().lower()
+    if opt_out in ("0", "false", "no", "off"):
         return {"GoldenSwing": "opted-out", "Devon": "opted-out"}
     results = {"GoldenSwing": ensure_installed(
         gs_spec(), journal_dir, runner=runner, platform=platform)}

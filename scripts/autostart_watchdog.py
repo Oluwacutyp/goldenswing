@@ -105,7 +105,7 @@ def pid_alive(pid: int, *, killer=None) -> bool:
         return False
     except PermissionError:
         return True  # exists, owned by someone else
-    except OSError:
+    except (OSError, OverflowError, ValueError, TypeError):
         return False
     return True
 
@@ -117,11 +117,16 @@ def gs_supervisor_pid(journal_dir: Path) -> int | None:
 
 def gs_pid_record(journal_dir: Path) -> dict | None:
     try:
-        text = (journal_dir / "mt5_SUPERVISOR").read_text(
+        text = (Path(journal_dir) / "mt5_SUPERVISOR").read_text(
             encoding="utf-8")
         rec = json.loads(text)
-        pid = int(rec.get("pid"))
+        pid = rec.get("pid") if isinstance(rec, dict) else None
     except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    # Exact positive int only: int(True)=1, int(1.9)=1 and a
+    # negative pid are torn/forged records, not identity
+    # evidence the verdict may cross-check against.
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     return {"pid": pid,
             "started_at": rec.get("started_at"),
@@ -142,22 +147,43 @@ def _norm(cmdline: str) -> str:
     return (cmdline or "").replace("\\", "/").lower()
 
 
+_PYTHON_TOKEN = re.compile(
+    r"(?:^|[/\s\"'])(?:pythonw?|py)(?:\d+(?:\.\d+)?)?"
+    r"(?:\.exe)?(?:\s|$|[\"'])")
+
+
+def _has_python_token(c: str) -> bool:
+    return bool(_PYTHON_TOKEN.search(c))
+
+
 def is_gs_cmdline(cmdline: str) -> bool:
-    c = _norm(cmdline)
-    return ("run_mt5.py" in c
-            and "autostart_watchdog" not in c)
+    """The GS entrypoint actually running: a python interpreter
+    token AND run_mt5.py as a script token.  A bare substring
+    match read an editor with run_mt5.py open, a pytest run of
+    test_run_mt5.py, or run_mt5.py.bak as a live engine — the
+    watchdog then never started the dead one."""
+    c = _norm(cmdline if isinstance(cmdline, str) else "")
+    if "autostart_watchdog" in c:
+        return False
+    return bool(
+        _has_python_token(c)
+        and re.search(r"(?:^|[/\s\"'])run_mt5\.py"
+                      r"(?:\s|$|[\"'])", c))
 
 
 def is_devon_cmdline(cmdline: str) -> bool:
-    c = _norm(cmdline)
+    c = _norm(cmdline if isinstance(cmdline, str) else "")
     if "autostart_watchdog" in c:
+        return False
+    if re.search(r"(?:^|[/\s\"'])nomorals\.exe(?:\s|$)", c):
+        return True
+    if not _has_python_token(c):
         return False
     if re.search(r"(?:^|\s)-m\s+nomorals(?:\s|$|[\"'])", c):
         return True
-    if re.search(r"nomorals/__main__\.py(?:\s|$|[\"'])", c):
-        return True
     return bool(re.search(
-        r"(?:^|[/\s\"'])nomorals\.exe(?:\s|$)", c))
+        r"(?:^|[/\s\"'])nomorals/__main__\.py"
+        r"(?:\s|$|[\"'])", c))
 
 
 def scan_processes(runner=lib.run_ps,
@@ -186,10 +212,29 @@ def scan_processes(runner=lib.run_ps,
             return None
         if isinstance(rows, dict):
             rows = [rows]
-        return [{"pid": int(r["ProcessId"]),
-                 "cmdline": r.get("CommandLine") or "",
-                 "created": r.get("CreationDate")}
-                for r in rows if r.get("ProcessId")]
+        if not isinstance(rows, list):
+            return None
+        procs = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            pid = r.get("ProcessId")
+            if isinstance(pid, bool) or not isinstance(pid, int) \
+                    or pid <= 0:
+                continue
+            cmdline = r.get("CommandLine")
+            created = r.get("CreationDate")
+            procs.append({
+                "pid": pid,
+                "cmdline": cmdline if isinstance(cmdline, str)
+                           else "",
+                "created": created if isinstance(created, str)
+                           else None})
+        # An empty/unreadable table is a failed scan, never
+        # proof everything is dead: on a real box the process
+        # table is never empty, and a partial CIM answer that
+        # lost every row must not start a duplicate.
+        return procs or None
     # POSIX: /proc cmdlines (dev/test boxes; same matchers).
     procs = []
     try:
@@ -212,13 +257,19 @@ def scan_processes(runner=lib.run_ps,
 
 
 def _parse_time(text) -> float | None:
-    if not text:
+    if not isinstance(text, str) or not text.strip():
         return None
     try:
-        from datetime import datetime
-        return datetime.fromisoformat(
-            str(text).replace("Z", "+00:00")).timestamp()
-    except (ValueError, OverflowError):
+        from datetime import datetime, timezone
+        parsed = datetime.fromisoformat(
+            text.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            # Both sources (pid file, CIM CreationDate) are UTC;
+            # a naive stamp read as local time skewed the
+            # incarnation cross-check by the box's UTC offset.
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -237,12 +288,45 @@ def _gs_foreign_copy(cmdline: str, repo: Path) -> bool:
     return script != own
 
 
+def _clean_procs(procs) -> list[dict] | None:
+    """Sanitized process rows, or None when the scan shape is
+    unreadable (unknown — never dead).  Junk rows are dropped,
+    never a KeyError out of the watchdog tick."""
+    if not isinstance(procs, list):
+        return None
+    clean = []
+    for row in procs:
+        if not isinstance(row, dict):
+            continue
+        pid = row.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) \
+                or pid <= 0:
+            continue
+        cmdline = row.get("cmdline")
+        clean.append({
+            "pid": pid,
+            "cmdline": cmdline if isinstance(cmdline, str) else "",
+            "created": row.get("created")})
+    return clean
+
+
+def _clean_pid_file(pid_file) -> dict | None:
+    if not isinstance(pid_file, dict):
+        return None
+    pid = pid_file.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    return pid_file
+
+
 def gs_verdict(procs: list[dict] | None,
                pid_file: dict | None,
                repo: Path | None = None) -> Verdict:
+    procs = _clean_procs(procs)
     if procs is None:
         return Verdict(False, "scan FAILED — liveness unknown, "
                               "refusing to start on no evidence")
+    pid_file = _clean_pid_file(pid_file)
     repo = repo or lib.repo_root()
     me = os.getpid()
     foreign = [p for p in procs
@@ -290,6 +374,7 @@ def gs_verdict(procs: list[dict] | None,
 
 
 def devon_verdict(procs: list[dict] | None) -> Verdict:
+    procs = _clean_procs(procs)
     if procs is None:
         return Verdict(False, "scan FAILED — liveness unknown, "
                               "refusing to start on no evidence")
@@ -322,9 +407,21 @@ LOCK_STALE_S = 120.0
 def tick_lock(journal_dir: Path, name: str):
     """Single-instance lock per system.  Yields True when held
     by us, False when another tick holds it (fresh).  A lock
-    older than LOCK_STALE_S is broken (crashed tick)."""
-    journal_dir.mkdir(parents=True, exist_ok=True)
-    lock = journal_dir / f"autostart_{name.lower()}.lock"
+    older than LOCK_STALE_S is broken (crashed tick) — and so
+    is a lock stamped in the future: clock poison there read
+    as fresh for the whole offset and the watchdog never
+    started anything again.  Release deletes only OUR lock
+    (token-checked): a lock broken as stale and recreated by
+    another tick must survive our exit."""
+    safe = re.sub(r"[^a-z0-9_-]+", "_", str(name).lower()) or "tick"
+    try:
+        journal_dir = Path(journal_dir)
+        journal_dir.mkdir(parents=True, exist_ok=True)
+    except (OSError, TypeError, ValueError):
+        yield False
+        return
+    lock = journal_dir / f"autostart_{safe}.lock"
+    token = f"{os.getpid()} {time.time():.0f} {id(object()):x}"
     fd = None
     for _ in range(2):
         try:
@@ -336,21 +433,25 @@ def tick_lock(journal_dir: Path, name: str):
                 age = time.time() - lock.stat().st_mtime
             except OSError:
                 age = LOCK_STALE_S + 1
-            if age <= LOCK_STALE_S:
+            if 0 <= age <= LOCK_STALE_S:
                 yield False
                 return
             with contextlib.suppress(OSError):
                 lock.unlink()
+        except OSError:
+            yield False
+            return
     if fd is None:
         yield False
         return
     try:
-        os.write(fd, f"{os.getpid()} {time.time():.0f}".encode())
+        os.write(fd, token.encode())
         yield True
     finally:
         os.close(fd)
         with contextlib.suppress(OSError):
-            lock.unlink()
+            if lock.read_text(encoding="utf-8") == token:
+                lock.unlink()
 
 
 def backoff_wait_s(starts: list[float], now: float) -> float:
@@ -361,6 +462,11 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
     # clock-poisoned state file) must never block a restart
     # forever: inf made the wait inf, a far-future start made it
     # decades.  Only finite starts not ahead of now count.
+    if isinstance(now, bool) or not isinstance(now, (int, float)) \
+            or not math.isfinite(now):
+        return 0.0
+    if not isinstance(starts, (list, tuple)):
+        starts = []
     recent = [t for t in starts
               if isinstance(t, (int, float))
               and not isinstance(t, bool)
@@ -387,16 +493,35 @@ def _load_starts(state: Path) -> list[float]:
 
 
 def _save_starts(state: Path, starts: list[float]) -> None:
+    # Atomic: a torn write read back as [] and reset the
+    # crash-loop backoff exactly while the loop was crashing.
     try:
+        clean = [float(t) for t in starts
+                 if isinstance(t, (int, float))
+                 and not isinstance(t, bool)
+                 and math.isfinite(t)][-20:]
         state.parent.mkdir(parents=True, exist_ok=True)
-        state.write_text(json.dumps(starts[-20:]),
-                         encoding="utf-8")
-    except OSError:
+        tmp = state.with_name(
+            f"{state.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(clean), encoding="utf-8")
+        for attempt in range(12):
+            try:
+                os.replace(tmp, state)
+                break
+            except PermissionError:
+                if attempt == 11:
+                    raise
+                time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
+    except (OSError, TypeError, ValueError):
         pass
 
 
 def spawn_detached(argv: list[str], cwd: Path,
                    log_path: Path) -> int:
+    if not isinstance(argv, (list, tuple)) or not argv \
+            or not all(isinstance(a, str) and a for a in argv):
+        raise ValueError(f"unreadable argv: {argv!r:.120}")
+    argv = list(argv)
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:replace"
@@ -425,6 +550,9 @@ def check_and_start(name: str, alive, argv: list[str],
     on a stale dead verdict after another tick started the
     system.  Returns 'alive', 'started', 'backoff', 'locked',
     or 'unknown'.  Every verdict journaled with evidence."""
+    name = str(name) if isinstance(name, str) and name.strip() \
+        else "System"
+    evidence = " ".join(str(evidence).splitlines())
     with tick_lock(journal_dir, name) as held:
         if not held:
             lib.journal(journal_dir,
@@ -432,18 +560,45 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"watchdog run — not starting")
             return "locked"
         if callable(alive):
-            verdict = alive()
-            alive, evidence = verdict.alive, verdict.evidence
+            try:
+                verdict = alive()
+            except Exception as exc:  # noqa: BLE001 - unknown
+                lib.journal(journal_dir,
+                            f"{name}: liveness check raised "
+                            f"{type(exc).__name__}: {exc} — "
+                            f"refusing to start on no evidence")
+                return "unknown"
+            if not isinstance(getattr(verdict, "alive", None), bool):
+                lib.journal(journal_dir,
+                            f"{name}: liveness verdict unreadable "
+                            f"({verdict!r:.120}) — refusing to "
+                            f"start on no evidence")
+                return "unknown"
+            alive = verdict.alive
+            evidence = " ".join(
+                str(getattr(verdict, "evidence", "")
+                    ).splitlines()) or evidence
             if evidence.startswith("scan FAILED"):
                 lib.journal(journal_dir,
                             f"{name}: {evidence}")
                 return "unknown"
+        if not isinstance(alive, bool):
+            # "false"/1/None are not a liveness verdict.
+            lib.journal(journal_dir,
+                        f"{name}: liveness value unreadable "
+                        f"({alive!r:.80}) — refusing to start "
+                        f"on no evidence")
+            return "unknown"
         if alive:
             lib.journal(journal_dir,
                         f"{name}: alive — {evidence or 'liveness confirmed'}")
             return "alive"
-        now = time.time() if now is None else now
-        state = journal_dir / f"autostart_{name.lower()}_starts.json"
+        if isinstance(now, bool) \
+                or not isinstance(now, (int, float)) \
+                or not math.isfinite(now) or now <= 0:
+            now = time.time()
+        safe = re.sub(r"[^a-z0-9_-]+", "_", name.lower()) or "tick"
+        state = journal_dir / f"autostart_{safe}_starts.json"
         starts = _load_starts(state)
         wait = backoff_wait_s(starts, now)
         if wait > 0:
@@ -453,8 +608,17 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"{len(starts)} recent starts) — not "
                         f"starting this tick")
             return "backoff"
+        if not isinstance(argv, (list, tuple)) or not argv \
+                or not all(isinstance(a, str) and a for a in argv):
+            starts.append(now)
+            _save_starts(state, starts)
+            lib.journal(journal_dir,
+                        f"{name}: spawn FAILED (unreadable "
+                        f"argv {argv!r:.120}) "
+                        f"[evidence: {evidence}]")
+            return "spawn-failed"
         try:
-            pid = spawner(argv, cwd,
+            pid = spawner(list(argv), cwd,
                           journal_dir / "autostart_spawn.log")
         except Exception as exc:  # noqa: BLE001 - journal, back off
             # Missing cwd/python must not crash every tick
@@ -494,9 +658,18 @@ def main(argv: list[str] | None = None) -> int:
             repo, journal_dir)
     else:
         d = lib.devon_dir()
-        cmd = os.environ.get("GS_DEVON_START_CMD")
-        start = (cmd.split() if cmd else
-                 [str(lib.venv_python(d)), "-m", "nomorals"])
+        cmd = os.environ.get("GS_DEVON_START_CMD", "").strip()
+        start = []
+        if cmd:
+            import shlex
+            try:
+                start = shlex.split(cmd, posix=os.name != "nt")
+            except ValueError:
+                start = []
+            if os.name == "nt":
+                start = [a.strip('"') for a in start if a.strip('"')]
+        if not start:
+            start = [str(lib.venv_python(d)), "-m", "nomorals"]
         result = check_and_start(
             "Devon",
             lambda: devon_verdict(scan_processes()),
