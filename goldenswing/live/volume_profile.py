@@ -78,13 +78,11 @@ def profile_histogram(frame, *, bins: int = PROFILE_BINS):
         return None, "corrupt bars"
     if high.ndim != 1 or low.ndim != 1 or volume.ndim != 1:
         return None, "corrupt bars"
-    if not (np.isfinite(high).all()
-            and np.isfinite(low).all()
-            and np.isfinite(volume).all()):
+    finite_prices = bool(np.isfinite(high).all()
+                         and np.isfinite(low).all())
+    if not (finite_prices and np.isfinite(volume).all()):
         return None, "non-finite prices" \
-            if not (np.isfinite(high).all()
-                    and np.isfinite(low).all()) \
-            else "corrupt volume"
+            if not finite_prices else "corrupt volume"
     if (volume < 0).any():
         return None, "corrupt volume"
     if (low <= 0).any() or (high < low).any():
@@ -96,15 +94,31 @@ def profile_histogram(frame, *, bins: int = PROFILE_BINS):
     edges = np.linspace(lo, hi, bins + 1)
     centers = (edges[:-1] + edges[1:]) / 2
     bin_vol = np.zeros(bins)
+    # Touched bins are a contiguous run of the sorted
+    # centers: searchsorted bounds instead of a np.where
+    # scan per bar.  Additions stay in bar order, so each
+    # bin accumulates the identical sequence of values.
+    first = np.searchsorted(centers, low, side="left")
+    last = np.searchsorted(centers, high, side="right") - 1
     for i in range(len(frame)):
-        touched = np.where((centers >= low[i])
-                           & (centers <= high[i]))[0]
-        if len(touched):
-            bin_vol[touched] += volume[i] / len(touched)
+        a, b = int(first[i]), int(last[i])
+        if a <= b:
+            bin_vol[a:b + 1] += volume[i] / (b - a + 1)
         else:
             mid = (low[i] + high[i]) / 2.0
-            bin_vol[int(np.argmin(
-                np.abs(centers - mid)))] += volume[i]
+            # Nearest center, ties to the lower index —
+            # argmin's exact choice, from the two
+            # candidates around the insertion point.
+            k = int(np.searchsorted(centers, mid,
+                                    side="left"))
+            if k <= 0:
+                idx = 0
+            elif k >= bins:
+                idx = bins - 1
+            else:
+                idx = k - 1 if abs(centers[k - 1] - mid) \
+                    <= abs(centers[k] - mid) else k
+            bin_vol[idx] += volume[i]
     total = float(bin_vol.sum())
     if not math.isfinite(total) or total <= 0 \
             or not np.isfinite(bin_vol).all():

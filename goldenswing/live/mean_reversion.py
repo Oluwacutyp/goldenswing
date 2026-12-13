@@ -128,6 +128,8 @@ time, never hindsight.
 """
 from __future__ import annotations
 
+import bisect
+
 import pandas as pd
 
 from . import day_context as _dc
@@ -277,12 +279,27 @@ class PreparedReversion:
         self.f = _tm.PreparedFrame(frame)
         self.values = _dv.DevelopingSeries(frame)
         if frame is not None and isinstance(
+                frame.index, pd.DatetimeIndex) \
+                and not frame.index.hasnans:
+            self._day_keys = [
+                k.date().isoformat()
+                for k in _dc.trading_day_keys(frame.index)]
+        elif frame is not None and isinstance(
                 frame.index, pd.DatetimeIndex):
+            # NaT index: the scalar path (its exact
+            # behaviour on a NaT bar is unchanged).
             self._day_keys = [
                 _dc.trading_day_key(ts).date().isoformat()
                 for ts in frame.index]
         else:
             self._day_keys = [None] * self.n
+        # Prior-day positions precomputed (prior_value_at
+        # rescanned every key per distinct day).
+        self._day_pos: dict = {}
+        for i, k in enumerate(self._day_keys):
+            if k is not None:
+                self._day_pos.setdefault(k, []).append(i)
+        self._sorted_day_keys = sorted(self._day_pos)
         self._prior_cache: dict = {}
 
     def atr(self, j: int) -> float | None:
@@ -312,12 +329,11 @@ class PreparedReversion:
         if key in self._prior_cache:
             return self._prior_cache[key]
         out = None
-        prior_keys = [k for k in set(self._day_keys)
-                      if k is not None and k < key]
-        if prior_keys:
-            prior_key = max(prior_keys)
-            pos = [i for i, k in enumerate(self._day_keys)
-                   if k == prior_key and i < j]
+        cut = bisect.bisect_left(self._sorted_day_keys, key)
+        if cut > 0:
+            prior_key = self._sorted_day_keys[cut - 1]
+            pos = [i for i in self._day_pos[prior_key]
+                   if i < j]
             if pos:
                 vp = _vp(self.frame.iloc[pos], bins=24)
                 if vp.get("poc") is not None \
@@ -377,14 +393,32 @@ def _defended_swing(prep: PreparedReversion, j: int,
     if direction not in (1, -1):
         return None, None
     known = prep.f.swings_known(j, highs=direction < 0)
+    if prep.f._swing_pos[direction < 0] is None:
+        # Unsorted swing source: the original full scan.
+        best = None
+        for pos, price in known:
+            if (extreme_close - price) * direction <= 0:
+                continue
+            if (price - ref_edge) * direction <= 0:
+                continue
+            if best is None or pos > best[0]:
+                best = (pos, price)
+        if best is None:
+            return None, None
+        return float(best[1]), int(best[0])
+    # The defended swing is the LATEST qualifying one:
+    # walk newest-first and stop at the first qualifier
+    # (the full scan chose the max position; duplicate
+    # positions keep the earliest qualifier, as before).
     best = None
-    for pos, price in known:
+    for pos, price in reversed(known):
+        if best is not None and pos < best[0]:
+            break
         if (extreme_close - price) * direction <= 0:
             continue
         if (price - ref_edge) * direction <= 0:
             continue
-        if best is None or pos > best[0]:
-            best = (pos, price)
+        best = (pos, price)
     if best is None:
         return None, None
     return float(best[1]), int(best[0])

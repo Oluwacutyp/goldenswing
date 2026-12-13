@@ -241,8 +241,7 @@ class PreparedSession:
         self.l = self.f.l
         self.c = self.f.c
         if self.clock_ok:
-            self._keys = [_dc.trading_day_key(ts)
-                          for ts in frame.index]
+            self._keys = _dc.trading_day_keys(frame.index)
             self._key_strs = [str(k.date()) for k in self._keys]
             self._sessions = [session_of(ts)[0]
                               for ts in frame.index]

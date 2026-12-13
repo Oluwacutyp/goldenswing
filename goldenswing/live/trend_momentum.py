@@ -61,6 +61,7 @@ observable at the time, never hindsight.
 """
 from __future__ import annotations
 
+import bisect
 import math
 
 import numpy as np
@@ -250,42 +251,72 @@ class PreparedFrame:
             highs, lows = [], []  # degrades to absent swings
         self.swing_highs: list[tuple[int, float]] = list(highs)
         self.swing_lows: list[tuple[int, float]] = list(lows)
+        # Swing positions for bisect reads (swings_known was
+        # a full-list filter per call); None when a source
+        # is not position-sorted — the filter stays truth.
+        self._swing_pos: dict[bool, list[int] | None] = {}
+        for is_high, src in ((True, self.swing_highs),
+                             (False, self.swing_lows)):
+            pos = [p for p, _v in src]
+            self._swing_pos[is_high] = pos \
+                if pos == sorted(pos) else None
+        # Body-domination precomputed per direction with
+        # the identical elementwise arithmetic body_dominated
+        # used per call (121k calls in one M15 scan).
+        # Corrupt bars are all-NaN, so every comparison is
+        # False exactly as the per-call finite check read.
+        if self.n:
+            body = self.c - self.o
+            wick = (self.h - np.maximum(self.o, self.c)) \
+                + (np.minimum(self.o, self.c) - self.l)
+            thresh = DISP_BODY_WICK_MIN * np.maximum(wick, 0.0)
+            finite = np.isfinite(self.c)
+            self._body_dom = {
+                1: finite & (body > 0) & (body >= thresh),
+                -1: finite & (body < 0) & (-body >= thresh),
+            }
+        else:
+            self._body_dom = {1: np.zeros(0, dtype=bool),
+                              -1: np.zeros(0, dtype=bool)}
         self._vel_cache: dict[tuple[int, int], float | None] = {}
         self._vpct_cache: dict[tuple[int, int], float | None] = {}
 
     # -- per-bar reads --------------------------------------
 
     def atr(self, j: int) -> float | None:
-        value = self._atr[j] if 0 <= j < self.n else np.nan
-        return float(value) if np.isfinite(value) else None
+        if not 0 <= j < self.n:
+            return None
+        value = float(self._atr[j])
+        return value if math.isfinite(value) else None
 
     def body_dominated(self, j: int, direction: int) -> bool:
         """The displacement doctrine's candle read
         (DISP_BODY_WICK_MIN): the bar's body in
         ``direction`` is at least 1.5x its total wick."""
+        if type(j) is int and type(direction) is int \
+                and direction in (1, -1):
+            return bool(self._body_dom[direction][j]) \
+                if 0 <= j < self.n else False
         if direction not in (1, -1) \
                 or isinstance(direction, bool) \
                 or isinstance(j, bool) \
                 or not isinstance(j, (int, np.integer)) \
                 or not 0 <= j < self.n:
             return False
-        o, h, l, c = self.o[j], self.h[j], self.l[j], self.c[j]
-        # Corrupt bars are all-NaN (sanitize seam): one check.
-        if not math.isfinite(c):
-            return False
-        body = (c - o) * direction
-        if body <= 0:
-            return False
-        wick = (h - max(o, c)) + (min(o, c) - l)
-        return body >= DISP_BODY_WICK_MIN * max(wick, 0.0)
+        return bool(self._body_dom[direction][j])
 
     def swings_known(self, j: int, *, highs: bool
                      ) -> list[tuple[int, float]]:
         """Confirmed swings READABLE at bar ``j``: swing
         position + swing_n <= j (the confirmation rule)."""
         src = self.swing_highs if highs else self.swing_lows
-        return [(p, v) for p, v in src
-                if p + self.swing_n <= j]
+        pos = self._swing_pos[bool(highs)]
+        if pos is None:
+            return [(p, v) for p, v in src
+                    if p + self.swing_n <= j]
+        # Sorted positions: readable swings are a prefix.
+        cut = bisect.bisect_right(pos, j - self.swing_n)
+        return src[:cut]
 
     def velocity(self, j: int, direction: int) -> float | None:
         """ATR-normalised close velocity in ``direction``
@@ -426,6 +457,50 @@ def _clock_ok(index) -> bool:
     return ok
 
 
+_INDEX_NS: dict = {}
+
+
+def _index_ns(index):
+    """The index as int64 ns (UTC for tz-aware), memoised
+    per index object — cross-clock visibility is an
+    integer searchsorted, not a Timestamp construction
+    plus a pandas search per bar.  None when the index
+    is not a usable clock."""
+    key = id(index)
+    hit = _INDEX_NS.get(key)
+    if hit is not None and hit[0] is index:
+        return hit[1]
+    ns = None
+    if _clock_ok(index):
+        try:
+            ns = index.asi8
+        except Exception:  # noqa: BLE001 — not a clock
+            ns = None
+    if len(_INDEX_NS) > 64:
+        _INDEX_NS.clear()
+    _INDEX_NS[key] = (index, ns)
+    return ns
+
+
+def _visible_ns(frame, idx):
+    """(ns array, tz-aware?) for a usable frame/index, or
+    None — _visible_index's exact gate, integer form."""
+    try:
+        if frame is None or len(frame) == 0:
+            return None
+        if isinstance(idx, bool) \
+                or not isinstance(idx, (int, np.integer)) \
+                or not 0 <= idx < len(frame):
+            return None
+        index = frame.index
+        ns = _index_ns(index)
+        if ns is None:
+            return None
+        return ns, index.tz is not None
+    except Exception:  # noqa: BLE001 — degenerate = absent
+        return None
+
+
 def _visible_index(frame, idx):
     """A usable bar index + a monotonic, NaT-free DatetimeIndex,
     or None.  An unsorted/NaT clock makes searchsorted a
@@ -458,6 +533,16 @@ def last_visible_bar(f_frame: pd.DataFrame, f_idx: int,
     if formation_tf not in TF_DELTAS \
             or trigger_tf not in TF_DELTAS:
         return -1
+    fast_f = _visible_ns(f_frame, f_idx)
+    fast_t = _visible_ns(t_frame, 0)
+    if fast_f is not None and fast_t is not None \
+            and fast_f[1] == fast_t[1]:
+        bound = int(fast_f[0][f_idx]) \
+            + TF_DELTAS[formation_tf].value \
+            - TF_DELTAS[trigger_tf].value
+        if abs(bound) < 2 ** 62:
+            return int(np.searchsorted(
+                fast_t[0], bound, side="right")) - 1
     if _visible_index(f_frame, f_idx) is None \
             or _visible_index(t_frame, 0) is None:
         return -1
@@ -467,10 +552,14 @@ def last_visible_bar(f_frame: pd.DataFrame, f_idx: int,
             or not isinstance(t_index, pd.DatetimeIndex):
         return len(t_frame) - 1
     f_end = f_idx_ts + TF_DELTAS[formation_tf]
-    t_delta = TF_DELTAS[trigger_tf]
-    ends = t_index + t_delta
-    pos = int(ends.searchsorted(f_end, side="right")) - 1
-    return pos
+    # ends <= f_end  <=>  t_index <= f_end - t_delta:
+    # search the index itself instead of building a
+    # shifted copy of it on every call (O(n) per bar).
+    try:
+        bound = f_end - TF_DELTAS[trigger_tf]
+    except Exception:  # noqa: BLE001 — bound underflow
+        return -1
+    return int(t_index.searchsorted(bound, side="right")) - 1
 
 
 def last_formation_bar(t_frame: pd.DataFrame, m: int,
@@ -487,6 +576,16 @@ def last_formation_bar(t_frame: pd.DataFrame, m: int,
     if formation_tf not in TF_DELTAS \
             or trigger_tf not in TF_DELTAS:
         return -1
+    fast_t = _visible_ns(t_frame, m)
+    fast_f = _visible_ns(f_frame, 0)
+    if fast_t is not None and fast_f is not None \
+            and fast_t[1] == fast_f[1]:
+        bound = int(fast_t[0][m]) \
+            + TF_DELTAS[trigger_tf].value \
+            - TF_DELTAS[formation_tf].value
+        if abs(bound) < 2 ** 62:
+            return int(np.searchsorted(
+                fast_f[0], bound, side="right")) - 1
     if _visible_index(t_frame, m) is None \
             or _visible_index(f_frame, 0) is None:
         return -1
@@ -496,8 +595,15 @@ def last_formation_bar(t_frame: pd.DataFrame, m: int,
             or not isinstance(f_index, pd.DatetimeIndex):
         return len(f_frame) - 1
     t_end = t_ts + TF_DELTAS[trigger_tf]
-    ends = f_index + TF_DELTAS[formation_tf]
-    return int(ends.searchsorted(t_end, side="right")) - 1
+    # ends <= t_end  <=>  f_index <= t_end - formation
+    # delta: search the index itself instead of building
+    # a shifted copy of it on every call (O(n) per bar —
+    # 8000 M15 bars x the H1 index in one warmup scan).
+    try:
+        bound = t_end - TF_DELTAS[formation_tf]
+    except Exception:  # noqa: BLE001 — bound underflow
+        return -1
+    return int(f_index.searchsorted(bound, side="right")) - 1
 
 
 def first_bar_after(f_frame: pd.DataFrame, f_idx: int,
@@ -511,6 +617,15 @@ def first_bar_after(f_frame: pd.DataFrame, f_idx: int,
     if formation_tf not in TF_DELTAS \
             or trigger_tf not in TF_DELTAS:
         return len(t_frame) if t_frame is not None else 0
+    fast_f = _visible_ns(f_frame, f_idx)
+    fast_t = _visible_ns(t_frame, 0)
+    if fast_f is not None and fast_t is not None \
+            and fast_f[1] == fast_t[1]:
+        bound = int(fast_f[0][f_idx]) \
+            + TF_DELTAS[formation_tf].value
+        if abs(bound) < 2 ** 62:
+            return int(np.searchsorted(
+                fast_t[0], bound, side="left"))
     if _visible_index(f_frame, f_idx) is None \
             or _visible_index(t_frame, 0) is None:
         return len(t_frame) if t_frame is not None else 0

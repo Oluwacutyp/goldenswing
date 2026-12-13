@@ -293,14 +293,35 @@ class DevelopingSeries:
                 frame.index, pd.DatetimeIndex):
             # NaT bars belong to no trading day: key None,
             # never a crash and never grouped with a day.
-            self._keys = [
-                None if pd.isna(ts)
-                else day_context.trading_day_key(ts)
-                for ts in frame.index]
+            # Vectorised trading_day_key (same NY +6h
+            # normalize, applied to the whole index at
+            # once); the scalar loop is the fallback for
+            # any index shape the vector path refuses.
+            try:
+                self._keys = day_context.trading_day_keys(
+                    frame.index)
+            except Exception:  # noqa: BLE001 — scalar truth
+                self._keys = [
+                    None if pd.isna(ts)
+                    else day_context.trading_day_key(ts)
+                    for ts in frame.index]
         else:
             # A non-datetime frame is one undated day —
             # the read still works, the day_key says so.
             self._keys = [None] * self.n
+        # Day membership precomputed once: day_positions
+        # was an O(j) scan per read — O(n^2) over a scan
+        # (the M15 families' top cost).  Positions per key
+        # in frame order + each bar's rank within its day;
+        # a read is a slice of the day's own positions.
+        self._day_pos: dict = {}
+        self._day_rank = [0] * self.n
+        for i, key in enumerate(self._keys):
+            if key is None:
+                continue
+            bucket = self._day_pos.setdefault(key, [])
+            self._day_rank[i] = len(bucket)
+            bucket.append(i)
         self._cache: dict[int, dict] = {}
 
     def day_positions(self, j: int) -> list[int]:
@@ -313,7 +334,7 @@ class DevelopingSeries:
         if key is None:
             # Undated frame = one day; a NaT bar = no day.
             return list(range(j + 1)) if self._undated else []
-        return [i for i in range(j + 1) if self._keys[i] == key]
+        return self._day_pos[key][:self._day_rank[j] + 1]
 
     def at(self, j: int) -> dict:
         """The developing value state as of bar ``j``."""
@@ -348,7 +369,12 @@ class DevelopingSeries:
         if frame is None or j < 0 or j >= self.n:
             return {**base, "status": "no frame"}
         pos = self.day_positions(j)
-        day = frame.iloc[pos]
+        # A contiguous day slice is the same rows in the
+        # same order without the fancy-index copy.
+        day = frame.iloc[pos[0]:j + 1] \
+            if pos and pos[-1] == j \
+            and pos[-1] - pos[0] == len(pos) - 1 \
+            else frame.iloc[pos]
         base["bars"] = len(day)
         if len(day) < MIN_BARS:
             return {**base, "status": "insufficient bars"}

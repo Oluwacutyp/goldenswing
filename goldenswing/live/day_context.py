@@ -82,6 +82,19 @@ def trading_day_key(ts) -> "pd.Timestamp":
     return (ny + pd.Timedelta(hours=6)).normalize()
 
 
+def trading_day_keys(index) -> list:
+    """``trading_day_key`` for a whole DatetimeIndex at
+    once (the identical NY +6h normalize, vectorised —
+    the scalar loop cost ~0.1ms/bar on every scan
+    preparation).  NaT bars key None: no trading day."""
+    idx = index
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    keys = (idx.tz_convert(NY_TZ)
+            + pd.Timedelta(hours=6)).normalize()
+    return [None if pd.isna(k) else k for k in keys]
+
+
 def _clock_ok(frame) -> bool:
     idx = getattr(frame, "index", None)
     return isinstance(idx, pd.DatetimeIndex) and not idx.hasnans \
@@ -110,11 +123,18 @@ def group_days(h1: pd.DataFrame) -> dict:
     h1 = _sound(h1)
     if h1 is None or not len(h1):
         return {}
-    keys = [trading_day_key(ts) for ts in h1.index]
-    out: dict = {}
-    for key, (_, row) in zip(keys, h1.iterrows()):
-        out.setdefault(key, []).append(row)
-    return {k: pd.DataFrame(rows) for k, rows in out.items()}
+    # Vectorised trading_day_keys + positional grouping:
+    # iterrows rebuilt every row as a Series and every
+    # day as a fresh DataFrame on each refresh.  Same
+    # keys, same rows in the same order per day.
+    try:
+        keys = trading_day_keys(h1.index)
+    except Exception:  # noqa: BLE001 — scalar truth
+        keys = [trading_day_key(ts) for ts in h1.index]
+    positions: dict = {}
+    for i, key in enumerate(keys):
+        positions.setdefault(key, []).append(i)
+    return {k: h1.iloc[pos] for k, pos in positions.items()}
 
 
 def _day_levels(day: pd.DataFrame) -> dict:
