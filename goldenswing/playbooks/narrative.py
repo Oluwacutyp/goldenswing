@@ -165,13 +165,14 @@ def chain_score(state: NarrativeState) -> float:
         links += 1
     fresh = float((state.freshness or {}).get("effective_score", 0.0)
                   or 0.0)
-    fresh = max(0.0, min(100.0, fresh))
+    from ..finite import clamp_finite, finite_or
+    fresh = clamp_finite(fresh, 0.0, 100.0, 0.0)
     move = float((state.displacement or {}).get("move_atr", 0.0)
                  or 0.0)
-    move = max(0.0, move)
+    move = max(0.0, finite_or(move, 0.0))
     score = (10.0 * links + 20.0 * (fresh / 100.0)
              + 20.0 * min(move / 3.0, 1.0))
-    return float(min(100.0, max(0.0, score)))
+    return clamp_finite(score, 0.0, 100.0, 0.0)
 
 
 def _simulate_state5_ladder(df, sig: GoldenSignal,

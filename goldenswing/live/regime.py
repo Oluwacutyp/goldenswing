@@ -429,7 +429,8 @@ def classify_regime(bars: pd.DataFrame) -> Regime:
         conf += 0.05
     if phase == "transition":
         conf -= 0.1
-    conf = float(max(0.0, min(1.0, conf)))
+    from ..finite import clamp_finite
+    conf = clamp_finite(conf, 0.0, 1.0, 0.0)
 
     # Low confidence -> Unclear, even if a label was computed.  This is
     # the "permission to say I don't know" rule.

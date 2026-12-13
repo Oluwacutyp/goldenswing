@@ -89,8 +89,10 @@ SCORE_MAX = 95.0
 
 
 def _score(expectancy: float) -> float:
-    return max(SCORE_MIN, min(
-        SCORE_MAX, 50.0 + SCORE_PER_R * float(expectancy)))
+    from ..finite import clamp_finite, finite_or
+    return clamp_finite(
+        50.0 + SCORE_PER_R * finite_or(expectancy, 0.0),
+        SCORE_MIN, SCORE_MAX, 50.0)
 
 
 #: Measured order_block cells.  Each entry: (n, win_rate, expectancy).

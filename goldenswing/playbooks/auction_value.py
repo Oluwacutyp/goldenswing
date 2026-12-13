@@ -1014,7 +1014,8 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
                     else (lvn["high"] - entry) / span)
         else:
             frac = 0.0
-        frac = min(max(float(frac), 0.0), 1.0)
+        from ..finite import clamp_finite
+        frac = clamp_finite(frac, 0.0, 1.0, 0.0)
         context = self._context(
             hypothesis="lvn_traversal",
             seq={"probe_ts": _ts(df, m), "extreme_price":

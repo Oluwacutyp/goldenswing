@@ -111,6 +111,7 @@ def urgency_score(price: float, *, session: str | None,
                 urgency += 20.0
             elif dist < 1.0:
                 urgency += 10.0
-        return max(0.0, min(100.0, urgency))
+        from ..finite import clamp_finite
+        return clamp_finite(urgency, 0.0, 100.0, BASE)
     except Exception:
         return BASE

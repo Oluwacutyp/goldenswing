@@ -12875,7 +12875,9 @@ class MT5Runner:
             if spread is not None and atr1 > 0:
                 ratio = spread / atr1
                 stance = "supports" if ratio <= 0.20 else "contradicts"
-                strength = min(1.0, max(0.0, 1.0 - ratio / 0.20))
+                from ..finite import clamp_finite
+                strength = clamp_finite(1.0 - ratio / 0.20,
+                                        0.0, 1.0, 0.0)
                 _item(f"spread:{now.floor('min')}", "live spread relative to M1 ATR",
                       "tick.bid/ask + live M1 ATR", now, "tick/M1", "execution_cost",
                       f"spread-window:{now.floor('min')}", stance, strength,

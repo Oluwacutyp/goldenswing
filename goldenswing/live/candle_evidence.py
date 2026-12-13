@@ -106,7 +106,8 @@ def candle_value(tf: str, patterns, direction: int):
             parts.append(f"{name} {w:+.2f}")
     if not parts:
         return 0.0, ""
-    return max(-1.0, min(1.0, total)), ", ".join(parts)
+    from ..finite import clamp_finite
+    return clamp_finite(total, -1.0, 1.0, 0.0), ", ".join(parts)
 
 
 def qm_candle_evidence(patterns, direction: int) -> dict:

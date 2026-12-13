@@ -93,6 +93,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..finite import clamp_finite
+
 SCENARIOS = ("bullish", "bearish", "range", "reversal",
              "continuation")
 DIRECTIONAL = ("bullish", "bearish", "reversal", "continuation")
@@ -1016,7 +1018,7 @@ class ThesisKeeper:
         evidence = [
             Evidence(
                 "scenario_probability",
-                max(-1.0, min(1.0, (p_now - prior_p) * 4.0)),
+                clamp_finite((p_now - prior_p) * 4.0, -1.0, 1.0, 0.0),
                 f"{scenario} p={p_now:.3f} vs prior "
                 f"{prior_p:.2f}"),
             Evidence(

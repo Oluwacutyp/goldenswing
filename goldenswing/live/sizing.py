@@ -294,7 +294,8 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     else:
         b = (sum(wins) / len(wins)) / (sum(losses) / len(losses))
         full = p - q / b
-    fraction = float(min(max(kelly_mult * full, floor), cap)) \
+    from ..finite import clamp_finite
+    fraction = clamp_finite(kelly_mult * full, floor, cap, floor) \
         if full is not None else float(floor)
     return {"fraction": fraction, "n": n, "win_rate": p, "payoff": b,
             "full_kelly": full, "source": "journal",

@@ -319,7 +319,8 @@ def _validity():
 
 
 def _clamp(x: float) -> float:
-    return max(-1.0, min(1.0, float(x)))
+    from ..finite import clamp_finite
+    return clamp_finite(x, -1.0, 1.0, 0.0)
 
 
 def _rejudge_setup(holder, prior: float, evidence: list,

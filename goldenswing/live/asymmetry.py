@@ -169,7 +169,8 @@ class AsymmetryScore:
 # ------------------------------------------------------------- helpers
 
 def _clamp01(x: float) -> float:
-    return max(0.0, min(1.0, float(x)))
+    from ..finite import clamp_finite
+    return clamp_finite(x, 0.0, 1.0, 0.0)
 
 
 def _atr_prefix(frame: pd.DataFrame, upto: int, fallback: float) -> float:
@@ -735,13 +736,15 @@ def _macro(ctx: ScoreContext, max_points: float) -> ComponentResult:
             res.flags.append("smt_replaces_nudge")
         else:
             smt_pts = 0.75 if aligned_smt else 0.0
-        res.points = max(0.0, min(
-            max_points, max_points * base01 + bonus + smt_pts))
+        from ..finite import clamp_finite
+        res.points = clamp_finite(
+            max_points * base01 + bonus + smt_pts, 0.0, max_points, 0.0)
         res.subs["smt_pts"] = smt_pts
         res.subs["smt_direction"] = int(ctx.smt_direction)
         return res
     pts = max_points * base01 + bonus
-    res.points = max(0.0, min(max_points, pts))
+    from ..finite import clamp_finite
+    res.points = clamp_finite(pts, 0.0, max_points, 0.0)
     return res
 
 

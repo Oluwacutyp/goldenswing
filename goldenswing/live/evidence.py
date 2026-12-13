@@ -159,13 +159,16 @@ def score_evidence(items: Iterable[EvidenceItem],
     for item, pts in picked:
         raw_by_cat[item.category] = raw_by_cat.get(item.category, 0.0) + pts
         selected.append({**item.to_dict(), "points_before_category_cap": round(pts, 3)})
-    category_points = {cat: max(-weights[cat], min(weights[cat], val))
-                       for cat, val in raw_by_cat.items()}
+    from ..finite import clamp_finite, finite_or
+    category_points = {
+        cat: clamp_finite(val, -abs(finite_or(weights[cat], 0.0)),
+                          abs(finite_or(weights[cat], 0.0)), 0.0)
+        for cat, val in raw_by_cat.items()}
     support = sum(max(0.0, val) for val in category_points.values())
     contradiction = sum(max(0.0, -val) for val in category_points.values())
     net = sum(category_points.values())
     # Fixed total budget makes absent evidence neutral rather than inflating
     # the score through a smaller denominator.
-    score = max(0.0, min(100.0, 50.0 + net / 2.0))
+    score = clamp_finite(50.0 + net / 2.0, 0.0, 100.0, 50.0)
     return EvidenceScore(score, support, contradiction, net,
                          category_points, selected, neutral, duplicates)

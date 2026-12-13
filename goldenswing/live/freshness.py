@@ -419,7 +419,8 @@ def evaluate_zone_freshness(zone, frame, atr: float, *, m15=None,
         adj += FALSE_BREAK_ADJ
     if fresh:
         flags.append("fresh")
-    eff = max(0.0, min(100.0, base + adj))
+    from ..finite import clamp_finite
+    eff = clamp_finite(base + adj, 0.0, 100.0, 0.0)
     tier = "MAJOR" if eff >= 60.0 else (
         "MINOR" if eff >= 40.0 else "noise")
     if tier == "MINOR":

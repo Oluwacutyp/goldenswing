@@ -41,6 +41,7 @@ import uuid
 
 import pandas as pd
 
+from ..finite import clamp_finite
 from .evidence import (BASE_CATEGORY_WEIGHTS, EvidenceItem, score_evidence)
 from .multitf import SCALP, atr14, find_swings
 from .patterns import (detect_sweep, liquidity_pools, premium_discount,
@@ -1688,7 +1689,7 @@ class HotScalpResearchEngine:
             source="HotScalpResearchEngine.on_tick", observed_at=now.isoformat(),
             timeframe="tick/M1", category="reaction",
             correlation_group=f"live-reaction:{setup['setup_id']}",
-            stance="supports", strength=max(0.0, min(1.0, reaction_strength)),
+            stance="supports", strength=clamp_finite(reaction_strength, 0.0, 1.0, 0.0),
             detail="intrabar rejection/reclaim; no completed-bar wait"))
         spread_ratio = spread / atr_m1 if atr_m1 > 0 else 1.0
         evidence.append(EvidenceItem(
@@ -1697,6 +1698,8 @@ class HotScalpResearchEngine:
             observed_at=now.isoformat(), timeframe="tick/M1",
             category="execution_cost", correlation_group=f"spread:{now.floor('min')}",
             stance="supports" if spread_ratio <= self.cfg.max_spread_atr_m1 else "contradicts",
-            strength=max(0.0, min(1.0, 1.0 - spread_ratio / self.cfg.max_spread_atr_m1)),
+            strength=clamp_finite(
+                1.0 - spread_ratio / self.cfg.max_spread_atr_m1,
+                0.0, 1.0, 0.0),
             detail=f"spread/ATR={spread_ratio:.3f}"))
         return evidence

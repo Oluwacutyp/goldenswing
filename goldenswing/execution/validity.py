@@ -99,6 +99,8 @@ LEARN_LR = 0.03
 
 
 def _sigmoid(x: float) -> float:
+    from ..finite import finite_or
+    x = finite_or(x, 0.0)
     if x >= 0:
         return 1.0 / (1.0 + math.exp(-x))
     e = math.exp(x)
@@ -106,7 +108,8 @@ def _sigmoid(x: float) -> float:
 
 
 def _logit(p: float) -> float:
-    p = min(0.95, max(0.05, float(p)))
+    from ..finite import clamp_finite
+    p = clamp_finite(p, 0.05, 0.95, 0.5)
     return math.log(p / (1.0 - p))
 
 

@@ -408,7 +408,9 @@ def structure_clarity(frame) -> float:
         strong = float((body / rng).tail(20).mean())
         if strong != strong:  # NaN
             strong = 0.4
-        return max(0.0, min(1.0, 0.6 * coherence + 0.4 * strong))
+        from ..finite import clamp_finite
+        return clamp_finite(0.6 * coherence + 0.4 * strong,
+                            0.0, 1.0, 0.0)
     except Exception:
         return 0.0
 

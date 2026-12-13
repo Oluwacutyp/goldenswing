@@ -529,7 +529,8 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
             recency = 0.0
         else:
             recency = -10.0
-    score = max(0.0, min(100.0, provisional + recency))
+    from ..finite import clamp_finite
+    score = clamp_finite(provisional + recency, 0.0, 100.0, 0.0)
     tier = "MAJOR" if score >= MAJOR_MIN else (
         "MINOR" if score >= MINOR_MIN else "noise")
     # Stash the confluence / pool / round flags on the zone for
