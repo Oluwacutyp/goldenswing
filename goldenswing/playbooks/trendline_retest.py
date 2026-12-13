@@ -47,6 +47,8 @@ shared read (``trendline_verdict``) reproduces the private builder's
 """
 from __future__ import annotations
 
+import math
+
 from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..experiments.trendline_claims import (
@@ -106,7 +108,8 @@ def soft_regime_gate(state) -> tuple[bool, str]:
     regime field that separates the soft first half from the strong
     second half on the recorded window.
     """
-    if getattr(state, "daily_bias", 0) == 0:
+    bias = getattr(state, "daily_bias", 0)
+    if isinstance(bias, bool) or bias not in (1, -1):
         return True, (
             f"soft regime ({SOFT_H1_PROFILE}) — no daily trend "
             f"behind the retest")
@@ -137,17 +140,49 @@ def trendline_verdict(df, states, cfg: FeatureConfig | None = None,
     """
     cfg = cfg or FeatureConfig()
     det = det or _default_gates()
+    try:
+        n = len(df)
+        states = list(states) if states is not None else []
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return {"asof": -1, "active_lines": [],
+                "nearest_line": None, "retest_signals": [],
+                "n_signals": 0, "n_lines": 0,
+                "source": "shadow"}
+    if len(states) < n:
+        # States must cover the frame; a short state list is an
+        # absent read, never an IndexError in the verdict.
+        return {"asof": n - 1, "active_lines": [],
+                "nearest_line": None, "retest_signals": [],
+                "n_signals": 0, "n_lines": 0,
+                "source": "shadow"}
     line_states = build_lines(df, states, cfg, "shadow")
     signals = scan_retests(df, states, line_states, det)
-    asof = len(df) - 1
-    atr = states[asof].atr if asof >= 0 else None
-    close = states[asof].close if asof >= 0 else None
+    asof = n - 1
+    atr = getattr(states[asof], "atr", None) if asof >= 0 else None
+    close = getattr(states[asof], "close", None) \
+        if asof >= 0 else None
+    if not (isinstance(atr, (int, float))
+            and math.isfinite(float(atr)) and float(atr) > 0):
+        atr = None
+    if not (isinstance(close, (int, float))
+            and math.isfinite(float(close))
+            and float(close) > 0):
+        close = None
     lines = []
     for tl in (line_states[asof].active if asof >= 0 else ()):
-        price_at = tl.anchor1_price + tl.slope * (asof - tl.anchor1_index)
+        try:
+            price_at = float(tl.anchor1_price + tl.slope
+                             * (asof - tl.anchor1_index))
+        except Exception:  # noqa: BLE001, S112 — degenerate input is absent, never a crash
+            continue
+        if not math.isfinite(price_at) or price_at <= 0 \
+                or isinstance(tl.direction, bool) or tl.direction not in (1, -1):
+            continue
         dist_atr = None
-        if atr and atr > 0 and close is not None:
+        if atr and close is not None:
             dist_atr = (close - price_at) / atr
+            if not math.isfinite(dist_atr):
+                dist_atr = None
         lines.append({
             "direction": tl.direction, "slope": tl.slope,
             "anchor1_index": tl.anchor1_index,
@@ -262,14 +297,20 @@ class TrendlineRetestPlaybook(Playbook):
                 "break_bar": t, "traded": False, "away": 0,
                 "armed": False,
             })
-        if atr is None or atr <= 0:
+        if not (isinstance(atr, (int, float))
+                and math.isfinite(float(atr))
+                and float(atr) > 0):
             return out
+        atr = float(atr)
         tol = TL_TOL_ATR * atr
         for b in self._pending:
             if b["traded"]:
                 continue
             lp = b["a1p"] + b["slope"] * (t - b["a1i"])
             d = b["d_trade"]
+            if isinstance(d, bool) or d not in (1, -1) or not math.isfinite(lp) \
+                    or lp <= 0:
+                continue
             if d == -1:  # broken support -> resistance; short the retest
                 near = self._builder.high[t] >= lp - tol
                 away = self._builder.high[t] < lp - tol
@@ -308,7 +349,13 @@ class TrendlineRetestPlaybook(Playbook):
         discarded — the loop only trades the latest close); the parity
         test drives every bar and reproduces the batch signals.
         """
-        if df is None or t < 0 or t >= len(states):
+        try:
+            if df is None or states is None \
+                    or isinstance(t, bool) \
+                    or not isinstance(t, int) or t < 0 \
+                    or t >= len(states):
+                return []
+        except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
             return []
         self._sync_builder(df)
         if t >= self._built_bars:
@@ -330,8 +377,41 @@ class TrendlineRetestPlaybook(Playbook):
         # The line builder itself is rebuilt by replaying history (the
         # paper loop fast-forwards on start); only the pending-break
         # machine is restored here.
-        self._processed = int(state.get("processed", -1))
-        self._pending = [dict(b) for b in state.get("pending", [])]
+        if not isinstance(state, dict):
+            state = {}
+        try:
+            processed = int(state.get("processed", -1))
+        except (TypeError, ValueError, OverflowError):
+            processed = -1
+        self._processed = max(processed, -1)
+        pending = state.get("pending", [])
+        clean = []
+        if isinstance(pending, (list, tuple)):
+            for b in pending:
+                if not isinstance(b, dict):
+                    continue
+                try:
+                    slope = float(b["slope"])
+                    a1p = float(b["a1p"])
+                    a1i = int(b["a1i"])
+                    break_bar = int(b["break_bar"])
+                except Exception:  # noqa: BLE001, S112 — degenerate input is absent, never a crash
+                    continue
+                if b.get("d_trade") not in (1, -1) \
+                        or not math.isfinite(slope) \
+                        or not math.isfinite(a1p) or a1p <= 0 \
+                        or a1i < 0 or break_bar < 0:
+                    continue
+                clean.append({
+                    "slope": slope, "a1i": a1i, "a1p": a1p,
+                    "d_trade": b["d_trade"],
+                    "break_bar": break_bar,
+                    "traded": bool(b.get("traded", False)),
+                    "away": max(0, int(b.get("away", 0)))
+                    if isinstance(b.get("away", 0), int)
+                    else 0,
+                    "armed": bool(b.get("armed", False))})
+        self._pending = clean
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         # The shared verdict read (HL trendline as a first-class
@@ -343,6 +423,10 @@ class TrendlineRetestPlaybook(Playbook):
         for sig in verdict["retest_signals"]:
             # Soft-regime gate (conservative fallback): a retest with
             # no daily trend behind it does not trade.
+            if isinstance(sig.index, bool) \
+                    or not isinstance(sig.index, int) \
+                    or not 0 <= sig.index < len(ctx.states):
+                continue
             blocked, _why = soft_regime_gate(ctx.states[sig.index])
             if blocked:
                 continue
@@ -375,19 +459,27 @@ class TrendlineRetestPlaybook(Playbook):
         if ctx.instrument not in VALIDATED_INSTRUMENTS:
             return False, (
                 f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        t = signal.index
-        if t >= len(ctx.states):
+        t = getattr(signal, "index", None)
+        if isinstance(t, bool) or not isinstance(t, int) \
+                or t < 0 or t >= len(ctx.states):
             return False, "signal bar beyond available chart state"
+        if isinstance(signal.direction, bool) or signal.direction not in (1, -1):
+            return False, "signal direction degenerate"
         s = ctx.states[t]
-        if s.daily_bias != 0 and signal.direction == -s.daily_bias:
+        bias = getattr(s, "daily_bias", 0)
+        if bias in (1, -1) and signal.direction == -bias:
             return False, (
-                f"against completed daily bias ({s.daily_bias:+d}) — the "
+                f"against completed daily bias ({bias:+d}) — the "
                 f"hard veto was bypassed")
         blocked, why = soft_regime_gate(s)
         if blocked:
             return False, f"soft regime gate: {why}"
         atr = signal.atr
-        if atr and atr > 0:
+        if not (isinstance(atr, (int, float))
+                and math.isfinite(float(atr))
+                and float(atr) > 0):
+            return False, "signal ATR unmeasured"
+        if True:
             stop_atr = abs(signal.entry_ref - signal.invalidation) / atr
             if not (MIN_STOP_ATR <= stop_atr <= MAX_STOP_ATR):
                 return False, (

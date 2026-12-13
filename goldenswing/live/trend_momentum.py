@@ -61,6 +61,8 @@ observable at the time, never hindsight.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -184,12 +186,45 @@ class PreparedFrame:
     def __init__(self, frame: pd.DataFrame, *,
                  swing_n: int = SWING_N):
         self.frame = frame
-        self.n = len(frame)
-        self.swing_n = int(swing_n)
-        self.o = frame["open"].to_numpy(dtype=float)
-        self.h = frame["high"].to_numpy(dtype=float)
-        self.l = frame["low"].to_numpy(dtype=float)
-        self.c = frame["close"].to_numpy(dtype=float)
+        try:
+            self.swing_n = int(swing_n) \
+                if not isinstance(swing_n, bool) else SWING_N
+        except (TypeError, ValueError, OverflowError):
+            self.swing_n = SWING_N
+        if self.swing_n < 1:
+            self.swing_n = SWING_N
+        try:
+            cols = [frame[k].to_numpy(dtype=float)
+                    for k in ("open", "high", "low", "close")]
+            if len({len(a) for a in cols}) != 1:
+                raise ValueError("ragged frame")
+            self.o, self.h, self.l, self.c = \
+                [a.astype(float, copy=True) for a in cols]
+            self.n = len(self.c)
+        except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+            # Missing/string/ragged columns: an absent frame,
+            # never a crash in the scan.
+            self.o = self.h = self.l = self.c = np.zeros(0)
+            self.n = 0
+        if self.n:
+            # A corrupt bar (non-finite, non-positive, inverted,
+            # body outside its range) is absent — all-NaN — so it
+            # can neither fabricate momentum nor poison ATR /
+            # velocity for every later bar.  Clean frames are
+            # byte-identical.
+            sound = (np.isfinite(self.o) & np.isfinite(self.h)
+                     & np.isfinite(self.l) & np.isfinite(self.c)
+                     & (self.o > 0) & (self.h > 0)
+                     & (self.l > 0) & (self.c > 0)
+                     & (self.h >= self.l))
+            for arr in (self.o, self.h, self.l, self.c):
+                arr[~sound] = np.nan
+        self._finite_c = np.concatenate(
+            [[0], np.cumsum(np.isfinite(self.c))])
+        self._finite_h = np.concatenate(
+            [[0], np.cumsum(np.isfinite(self.h))])
+        self._finite_l = np.concatenate(
+            [[0], np.cumsum(np.isfinite(self.l))])
         prev_c = np.concatenate(([self.c[0]], self.c[:-1])) \
             if self.n else np.zeros(0)
         tr = np.maximum(
@@ -203,12 +238,14 @@ class PreparedFrame:
             else np.zeros(0)
         for j in range(min(13, self.n)):
             if not np.isfinite(wilder[j]):
-                wilder[j] = float(np.mean(tr[:j + 1])) \
-                    if j >= 0 else np.nan
+                finite = tr[:j + 1][np.isfinite(tr[:j + 1])]
+                wilder[j] = float(np.mean(finite)) \
+                    if len(finite) else np.nan
         self._atr = wilder
         try:
             highs, lows = multitf.find_swings(
-                frame["high"], frame["low"], self.swing_n)
+                pd.Series(self.h), pd.Series(self.l),
+                self.swing_n)
         except Exception:  # noqa: BLE001 — malformed frame
             highs, lows = [], []  # degrades to absent swings
         self.swing_highs: list[tuple[int, float]] = list(highs)
@@ -226,7 +263,16 @@ class PreparedFrame:
         """The displacement doctrine's candle read
         (DISP_BODY_WICK_MIN): the bar's body in
         ``direction`` is at least 1.5x its total wick."""
+        if direction not in (1, -1) \
+                or isinstance(direction, bool) \
+                or isinstance(j, bool) \
+                or not isinstance(j, (int, np.integer)) \
+                or not 0 <= j < self.n:
+            return False
         o, h, l, c = self.o[j], self.h[j], self.l[j], self.c[j]
+        # Corrupt bars are all-NaN (sanitize seam): one check.
+        if not math.isfinite(c):
+            return False
         body = (c - o) * direction
         if body <= 0:
             return False
@@ -245,15 +291,23 @@ class PreparedFrame:
         """ATR-normalised close velocity in ``direction``
         over VELOCITY_BARS ending at ``j`` (signed: positive
         = progressing with the direction)."""
+        if isinstance(direction, bool) or direction not in (1, -1) or isinstance(j, bool) \
+                or not isinstance(j, (int, np.integer)):
+            return None
         key = (j, direction)
         if key in self._vel_cache:
             return self._vel_cache[key]
         value: float | None = None
         atr = self.atr(j)
-        if atr and atr > 0 and j - VELOCITY_BARS >= 0:
+        if atr and atr > 0 and 0 <= j - VELOCITY_BARS \
+                and j < self.n \
+                and np.isfinite(self.c[j]) \
+                and np.isfinite(self.c[j - VELOCITY_BARS]):
             value = float(
                 (self.c[j] - self.c[j - VELOCITY_BARS])
                 * direction / (VELOCITY_BARS * atr))
+            if not np.isfinite(value):
+                value = None
         self._vel_cache[key] = value  # type: ignore[assignment]
         return value
 
@@ -265,6 +319,10 @@ class PreparedFrame:
         rolling_percentile formula, as the vol core's
         bandwidth percentile.  None below the sample floor:
         an unmeasured percentile is absent, never guessed."""
+        if isinstance(direction, bool) or direction not in (1, -1) or isinstance(j, bool) \
+                or not isinstance(j, (int, np.integer)) \
+                or not 0 <= j < self.n:
+            return None
         key = (j, direction)
         if key in self._vpct_cache:
             return self._vpct_cache[key]
@@ -303,13 +361,20 @@ class PreparedFrame:
           fading between the two — evidence, weighed by the
           hypotheses, never a silent middle.
         """
-        w = min(MOMENTUM_WINDOW, j)
-        atr = self.atr(j)
         out = {"state": MOMENTUM_DECAYING, "net_atr": None,
                "efficiency": None, "velocity": None,
                "disp_for": 0, "disp_against": 0,
-               "window": int(w)}
-        if atr is None or atr <= 0 or w < 2:
+               "window": 0}
+        if isinstance(direction, bool) or direction not in (1, -1) or isinstance(j, bool) \
+                or not isinstance(j, (int, np.integer)) \
+                or not 0 <= j < self.n:
+            return out
+        w = min(MOMENTUM_WINDOW, j)
+        atr = self.atr(j)
+        out["window"] = int(w)
+        if atr is None or atr <= 0 or w < 2 \
+                or self._finite_c[j + 1] - self._finite_c[j - w] \
+                != w + 1:
             return out
         net = float((self.c[j] - self.c[j - w]) * direction
                     / atr)
@@ -337,6 +402,45 @@ class PreparedFrame:
 # cross-clock visibility
 # ------------------------------------------------------------------
 
+
+_CLOCK_OK: dict = {}
+
+
+def _clock_ok(index) -> bool:
+    """Monotonic + NaT-free, memoised per index object: the
+    scan asks per bar, and an O(n) check per bar is O(n^2)
+    on a real window.  Index objects are immutable."""
+    key = id(index)
+    hit = _CLOCK_OK.get(key)
+    if hit is not None and hit[0] is index:
+        return hit[1]
+    ok = not (isinstance(index, pd.DatetimeIndex) and (
+        index.hasnans or not index.is_monotonic_increasing))
+    if len(_CLOCK_OK) > 64:
+        _CLOCK_OK.clear()
+    _CLOCK_OK[key] = (index, ok)
+    return ok
+
+
+def _visible_index(frame, idx):
+    """A usable bar index + a monotonic, NaT-free DatetimeIndex,
+    or None.  An unsorted/NaT clock makes searchsorted a
+    lookahead machine — absent, never guessed."""
+    try:
+        if frame is None or len(frame) == 0:
+            return None
+        if isinstance(idx, bool) \
+                or not isinstance(idx, (int, np.integer)) \
+                or not 0 <= idx < len(frame):
+            return None
+        index = frame.index
+        if not _clock_ok(index):
+            return None
+        return index
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return None
+
+
 def last_visible_bar(f_frame: pd.DataFrame, f_idx: int,
                      t_frame: pd.DataFrame, *,
                      formation_tf: str,
@@ -347,7 +451,11 @@ def last_visible_bar(f_frame: pd.DataFrame, f_idx: int,
     research frame without a clock) fall back to the
     trigger frame's last bar — the caller's fixtures carry
     real clocks wherever causality is being pinned."""
-    if t_frame is None or len(t_frame) == 0:
+    if formation_tf not in TF_DELTAS \
+            or trigger_tf not in TF_DELTAS:
+        return -1
+    if _visible_index(f_frame, f_idx) is None \
+            or _visible_index(t_frame, 0) is None:
         return -1
     f_idx_ts = f_frame.index[f_idx]
     t_index = t_frame.index
@@ -372,7 +480,11 @@ def last_formation_bar(t_frame: pd.DataFrame, m: int,
     closed when the trigger bar closed).  -1 when no
     formation bar has closed yet.  Same non-datetime
     fallback as last_visible_bar."""
-    if f_frame is None or len(f_frame) == 0:
+    if formation_tf not in TF_DELTAS \
+            or trigger_tf not in TF_DELTAS:
+        return -1
+    if _visible_index(t_frame, m) is None \
+            or _visible_index(f_frame, 0) is None:
         return -1
     t_ts = t_frame.index[m]
     f_index = f_frame.index
@@ -392,8 +504,12 @@ def first_bar_after(f_frame: pd.DataFrame, f_idx: int,
     formation bar ``f_idx``'s close — the pullback window's
     first trigger bar (the extreme bar itself is formation
     ground; the turn hunt starts when it has closed)."""
-    if t_frame is None or len(t_frame) == 0:
-        return 0
+    if formation_tf not in TF_DELTAS \
+            or trigger_tf not in TF_DELTAS:
+        return len(t_frame) if t_frame is not None else 0
+    if _visible_index(f_frame, f_idx) is None \
+            or _visible_index(t_frame, 0) is None:
+        return len(t_frame) if t_frame is not None else 0
     f_idx_ts = f_frame.index[f_idx]
     t_index = t_frame.index
     if not isinstance(f_idx_ts, pd.Timestamp) \
@@ -448,8 +564,16 @@ def _latest_impulse(prep: PreparedFrame, j: int) -> dict | None:
             o_pos, o_price = origins[-1]
             # The extreme of the leg through j.
             seg = prep.h[b:j + 1] if d > 0 else prep.l[b:j + 1]
-            e = b + int(np.argmax(seg)) if d > 0 \
-                else b + int(np.argmin(seg))
+            fin = prep._finite_h if d > 0 else prep._finite_l
+            n_fin = fin[j + 1] - fin[b]
+            if n_fin == 0:
+                continue
+            if n_fin == len(seg):
+                e = b + int(np.argmax(seg)) if d > 0 \
+                    else b + int(np.argmin(seg))
+            else:
+                e = b + int(np.nanargmax(seg)) if d > 0 \
+                    else b + int(np.nanargmin(seg))
             extreme = float(prep.h[e]) if d > 0 \
                 else float(prep.l[e])
             if (extreme - o_price) * d <= 0:
@@ -463,8 +587,15 @@ def _latest_impulse(prep: PreparedFrame, j: int) -> dict | None:
             # counter bar.  Geometry keeps the price
             # extreme; the momentum bar rides alongside.
             cseg = prep.c[b:j + 1]
-            e_c = b + int(np.argmax(cseg)) if d > 0 \
-                else b + int(np.argmin(cseg))
+            n_fin_c = prep._finite_c[j + 1] - prep._finite_c[b]
+            if n_fin_c == 0:
+                continue
+            if n_fin_c == len(cseg):
+                e_c = b + int(np.argmax(cseg)) if d > 0 \
+                    else b + int(np.argmin(cseg))
+            else:
+                e_c = b + int(np.nanargmax(cseg)) if d > 0 \
+                    else b + int(np.nanargmin(cseg))
             mom = prep.momentum_at(e_c, d)
             if mom["state"] != MOMENTUM_SUSTAINED:
                 continue
@@ -503,6 +634,8 @@ def _counter_sustained(prep: PreparedFrame, imp: dict,
     atr = prep.atr(j)
     if atr is None or atr <= 0:
         return False
+    if prep._finite_c[j + 1] - prep._finite_c[e] != j - e + 1:
+        return False
     drop = float((prep.c[e] - prep.c[j]) * d) / atr
     path = float(np.sum(np.abs(np.diff(prep.c[e:j + 1])))) / atr
     if path <= 0:
@@ -539,8 +672,10 @@ def _trigger_turn(prep_f: PreparedFrame, prep_t: PreparedFrame,
         else prep_t.h[start:m + 1]
     if len(window) == 0:
         return None
-    x = start + (int(np.argmin(window)) if d > 0
-                 else int(np.argmax(window)))
+    if not np.any(np.isfinite(window)):
+        return None
+    x = start + (int(np.nanargmin(window)) if d > 0
+                 else int(np.nanargmax(window)))
     # Confirmed minor swings in the trend's direction
     # formed at or after the pullback extreme bar.
     src = prep_t.swing_highs if d > 0 else prep_t.swing_lows
@@ -590,7 +725,8 @@ def sequence_at(prep_f: PreparedFrame, prep_t: PreparedFrame,
     counter-sustained flag) and, when triggered, the turn.
     The most recent impulse owns the read.
     """
-    if j < 1 or j >= prep_f.n:
+    if isinstance(j, bool) or not isinstance(j, (int, np.integer)) \
+            or j < 1 or j >= prep_f.n:
         return None
     imp = _latest_impulse(prep_f, j)
     if imp is None:
@@ -605,15 +741,21 @@ def sequence_at(prep_f: PreparedFrame, prep_t: PreparedFrame,
     # Pullback geometry through j (extremes for depth,
     # closes for the structural death test).
     if d > 0:
-        p_idx = e + int(np.argmin(prep_f.l[e + 1:j + 1])) + 1 \
+        p_idx = e + int(np.nanargmin(
+            prep_f.l[e + 1:j + 1])) + 1 \
             if j > e else e
         p_price = float(prep_f.l[p_idx])
     else:
-        p_idx = e + int(np.argmax(prep_f.h[e + 1:j + 1])) + 1 \
+        p_idx = e + int(np.nanargmax(
+            prep_f.h[e + 1:j + 1])) + 1 \
             if j > e else e
         p_price = float(prep_f.h[p_idx])
+    if not np.isfinite(p_price):
+        return out
     depth = float((imp["extreme_price"] - p_price) * d
                   / imp["leg"]) if imp["leg"] > 0 else 0.0
+    if not np.isfinite(depth):
+        return out
     out["pullback"] = {
         "extreme_bar": int(p_idx), "extreme_price": p_price,
         "depth_frac": depth,
@@ -664,21 +806,37 @@ def pullback_geometry(prep_f: PreparedFrame, seq: dict,
     extreme first (the retest the continuation must win),
     then the leg's measured projection from the extreme —
     each kept only when actually ahead of the entry."""
-    imp = seq["impulse"]
-    d = imp["direction"]
-    atr = prep_f.atr(at_bar) or prep_f.atr(prep_f.n - 1) or 0.0
-    entry = float(turn["close"])
-    defended = float(seq["pullback"]["extreme_price"])
-    raw = [float(imp["extreme_price"]),
-           float(imp["extreme_price"] + d * imp["leg"])]
-    targets = [t for t in raw if (t - entry) * d > 0]
+    try:
+        imp = seq["impulse"]
+        d = imp["direction"]
+        entry = float(turn["close"])
+        defended = float(seq["pullback"]["extreme_price"])
+        extreme = float(imp["extreme_price"])
+        leg = float(imp["leg"])
+        origin = float(imp["origin_price"])
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return {"entry": 0.0, "stop": 0.0, "targets": [],
+                "atr": 0.0, "defended_swing": 0.0,
+                "origin_price": 0.0}
+    if isinstance(d, bool) or d not in (1, -1) or not all(
+            np.isfinite(v) and v > 0
+            for v in (entry, defended, extreme, leg, origin)):
+        return {"entry": 0.0, "stop": 0.0, "targets": [],
+                "atr": 0.0, "defended_swing": 0.0,
+                "origin_price": 0.0}
+    # ATR at the read bar only — the old last-bar fallback read
+    # a FUTURE bar's ATR when at_bar was unmeasurable.
+    atr = prep_f.atr(at_bar) or 0.0
+    raw = [extreme, float(extreme + d * leg)]
+    targets = [t for t in raw
+               if np.isfinite(t) and t > 0 and (t - entry) * d > 0]
     return {
         "entry": entry,
         "stop": float(defended - d * STOP_BUFFER_ATR * atr),
         "targets": targets,
         "atr": float(atr),
         "defended_swing": defended,
-        "origin_price": float(imp["origin_price"]),
+        "origin_price": origin,
     }
 
 
@@ -692,7 +850,9 @@ def acceleration_at(prep_f: PreparedFrame, j: int) -> dict | None:
     Direction comes from the fresh break itself.  None
     when any leg is unmeasured or unmet (the situation's
     participation gate is the playbook layer's)."""
-    if j < 2 or j >= prep_f.n:
+    if isinstance(j, bool) or not isinstance(j, (int, np.integer)) \
+            or j < 2 or j >= prep_f.n \
+            or not np.isfinite(prep_f.c[j]):
         return None
     for d in (1, -1):
         mom = prep_f.momentum_at(j, d)

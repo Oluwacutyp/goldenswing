@@ -59,6 +59,10 @@ def true_range(high, low, close) -> np.ndarray:
     h = np.asarray(high, dtype=float)
     l = np.asarray(low, dtype=float)
     c = np.asarray(close, dtype=float)
+    n = min(len(h), len(l), len(c))
+    if n == 0:
+        return np.zeros(0)
+    h, l, c = h[:n], l[:n], c[:n]
     prev = np.empty_like(c)
     prev[0] = c[0]
     prev[1:] = c[:-1]
@@ -75,7 +79,8 @@ def _wilder_from_tr(tr: np.ndarray, n: int = ATR_N) -> np.ndarray:
     the first EWM value, so the recursion is exactly Wilder's.
     """
     out = np.zeros(len(tr), dtype=float)
-    if len(tr) < n:
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n < 1 or len(tr) < n:
         return out
     seed = float(tr[:n].mean())
     s = pd.Series(np.concatenate([[seed], tr[n:]]))
@@ -118,7 +123,8 @@ def mean_true_range_series(high, low, close, n: int = ATR_N) -> np.ndarray:
     """
     tr = true_range(high, low, close)
     out = np.zeros(len(tr), dtype=float)
-    if len(tr) < n:
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n < 1 or len(tr) < n:
         return out
     out[n - 1:] = pd.Series(tr).rolling(n).mean().to_numpy(dtype=float)[n - 1:]
     return out

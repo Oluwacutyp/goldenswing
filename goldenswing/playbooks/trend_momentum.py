@@ -93,7 +93,7 @@ _ACCEL_PAIRS = frozenset({"aligned"})
 def _ts(frame, k):
     try:
         return str(frame.index[k])
-    except Exception:
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
         return None
 
 
@@ -162,12 +162,16 @@ class _TrendMomentumBase(Playbook):
 
     def _pair_kinds(self, snap: dict) -> dict:
         kinds: dict = {}
-        for rel in snap.get("relationships") or []:
+        rels = snap.get("relationships") or []
+        if not isinstance(rels, (list, tuple)):
+            rels = []
+        rels = [r for r in rels if isinstance(r, dict)]
+        for rel in rels:
             if rel.get("source") == "engine":
                 kinds[(rel.get("htf"), rel.get("ltf"))] = \
                     rel.get("kind")
         if not kinds:
-            for rel in snap.get("relationships") or []:
+            for rel in rels:
                 kinds.setdefault(
                     (rel.get("htf"), rel.get("ltf")),
                     rel.get("kind"))
@@ -187,8 +191,14 @@ class _TrendMomentumBase(Playbook):
         snap = self._situation
         if isinstance(snap, dict):
             per_tf = snap.get("per_tf") or {}
+            if not isinstance(per_tf, dict):
+                return None
             own = per_tf.get(formation_tf) or {}
-            if own.get("bias") != d:
+            if not isinstance(own, dict):
+                return None
+            if own.get("bias") is not d \
+                    and own.get("bias") != d or \
+                    isinstance(own.get("bias"), bool):
                 return None
             if own.get("structure_phase") not in TREND_PHASES:
                 return None
@@ -216,7 +226,7 @@ class _TrendMomentumBase(Playbook):
         try:
             bias = int(multitf.evaluate_bias(sliced))
             regime = classify_regime(sliced)
-        except Exception:
+        except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
             return None
         if bias != d or regime is None \
                 or regime.structure not in TREND_PHASES:
@@ -234,8 +244,11 @@ class _TrendMomentumBase(Playbook):
         (impulse / pullback / invalidated) with its
         geometry and the trend-state read attached.  None
         when no sequence is live.  Pure."""
-        if df is None or self._formation_frame is None \
-                or len(df) < 2:
+        try:
+            if df is None or self._formation_frame is None \
+                    or len(df) < 2:
+                return None
+        except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
             return None
         m = len(df) - 1
         prep_f = _tm.PreparedFrame(self._formation_frame)
@@ -315,7 +328,9 @@ class _TrendMomentumBase(Playbook):
                 yield m, sig
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, int) or t < 0 \
+                or t >= len(df):
             return []
         out = [sig for _m, sig in
                self._scan(df, self._processed + 1, t)]
@@ -349,9 +364,12 @@ class _TrendMomentumBase(Playbook):
         the exit differs (the ladder may refuse sub-floor
         setups and drop unresolved ones; it never invents
         a trade)."""
-        df = ctx.df
-        if df is None or len(df) < 30 \
-                or self._formation_frame is None:
+        df = getattr(ctx, "df", None)
+        try:
+            if df is None or len(df) < 30 \
+                    or self._formation_frame is None:
+                return []
+        except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
             return []
         mode = exit_mode or self.default_exit_mode
         if mode not in ("control", "ladder"):
@@ -380,7 +398,12 @@ class _TrendMomentumBase(Playbook):
         return {"processed": self._processed}
 
     def import_state(self, state: dict) -> None:
-        self._processed = int((state or {}).get("processed", -1))
+        try:
+            value = int(state.get("processed", -1)) \
+                if isinstance(state, dict) else -1
+        except (TypeError, ValueError, OverflowError):
+            value = -1
+        self._processed = max(value, -1)
 
     # -- shared signal construction ---------------------------
 

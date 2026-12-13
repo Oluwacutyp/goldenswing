@@ -26,6 +26,7 @@ the owner's formula). Fewer than 200 bars -> NEUTRAL (0): a
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import pandas as pd
@@ -81,12 +82,27 @@ def ema_bias(frame: pd.DataFrame | None, period: int = EMA_PERIOD) -> int:
     """EMA bias of one frame: +1 close above EMA, -1 below, 0 flat /
     missing / too short.  Uses the frame's last CLOSED bar only —
     callers pass closed bars (the feed's ``_closed_only`` contract)."""
-    if frame is None or len(frame) < period:
+    if isinstance(period, bool) or not isinstance(period, int) \
+            or period < 1 or frame is None:
         return 0
     try:
-        ema = frame["close"].ewm(span=period, adjust=False).mean().iloc[-1]
-        last = float(frame["close"].iloc[-1])
-    except (KeyError, IndexError, TypeError, ValueError):
+        closes = [float(v) for v in frame["close"]]
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return 0
+    # A corrupt bar is absent, never a poison pill: one NaN/inf/
+    # non-positive close must not kill (or fabricate) the bias for
+    # every later bar.  The last bar itself must be sound — a
+    # corrupt last close is an absent read, not a direction.
+    if not closes or not math.isfinite(closes[-1]) \
+            or closes[-1] <= 0:
+        return 0
+    valid = [v for v in closes if math.isfinite(v) and v > 0]
+    if len(valid) < period:
+        return 0
+    ema = pd.Series(valid).ewm(
+        span=period, adjust=False).mean().iloc[-1]
+    last = closes[-1]
+    if not math.isfinite(float(ema)):
         return 0
     if last > ema:
         return 1
@@ -99,11 +115,12 @@ def structure_bias(frame: pd.DataFrame | None) -> int:
     """Swing-structure bias of one frame via the existing
     ``evaluate_bias`` (last two confirmed swings).  Missing / short
     frame -> 0."""
-    if frame is None or len(frame) == 0:
-        return 0
     try:
-        return int(evaluate_bias(frame))
-    except Exception:
+        if frame is None or len(frame) == 0:
+            return 0
+        bias = int(evaluate_bias(frame))
+        return bias if bias in (1, 0, -1) else 0
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
         return 0
 
 
@@ -114,7 +131,8 @@ def compute_macrotrend(frames: dict | None) -> MacroTrendResult:
     (the owner's definition — structure does NOT change the flag,
     it is reported separately in ``structure_confirms``).
     """
-    frames = frames or {}
+    if not isinstance(frames, dict):
+        frames = {}
     d1 = ema_bias(frames.get("D1"))
     w1 = ema_bias(frames.get("W1"))
     mn1 = ema_bias(frames.get("MN1"))

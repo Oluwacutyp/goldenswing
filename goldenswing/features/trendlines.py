@@ -97,7 +97,12 @@ class _Builder:
             except (TypeError, ValueError, OverflowError):
                 continue
             key = (sp.kind, idx_i)
-            if key not in self.seen and conf_i <= s.index:
+            # Anchor must exist by now: a future anchor with a
+            # past confirmation stamp is lookahead, absent.
+            if idx_i < 0 or conf_i < idx_i:
+                continue
+            if key not in self.seen and conf_i <= s.index \
+                    and idx_i <= s.index:
                 self.seen.add(key)
                 entry = (sp.kind, float(sp.price), idx_i, conf_i)
                 self.stream.append(entry)
@@ -185,14 +190,21 @@ class _Builder:
             return
         same.sort(key=lambda ln: (ln.touches, ln.created_at),
                   reverse=True)
-        keep = set(id(ln) for ln in same[:self.cfg.tl_max_lines])
+        cap = self.cfg.tl_max_lines
+        if isinstance(cap, bool) or not isinstance(cap, int) \
+                or cap < 0:
+            cap = 0
+        keep = set(id(ln) for ln in same[:cap])
         self.lines = [ln for ln in self.lines
                       if ln.direction != d or id(ln) in keep]
 
     # ---------------------------------------------------------- lifecycle
     def update(self, t: int, s) -> TrendlinesState:
-        atr_ok = finite_positive(s.atr)
-        atr = s.atr if atr_ok else float("nan")
+        if isinstance(t, bool) or not isinstance(t, int) \
+                or not 0 <= t < len(self.close):
+            return TrendlinesState(active=(), events=())
+        atr_ok = finite_positive(getattr(s, "atr", None))
+        atr = float(s.atr) if atr_ok else float("nan")
         if atr_ok:
             for swing in self._ingest(s):
                 self._try_create(t, swing, atr)

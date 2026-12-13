@@ -180,6 +180,108 @@ class MacdParams:
     norm_atr_length: int = 14
     min_abs_strength: float = 1.0
 
+    def __post_init__(self):
+        """Degenerate params fall back to the source defaults —
+        a negative length must never become a lookahead slice,
+        a NaN target never a free gate, the string "false"
+        never an enabled trigger.  Valid params are untouched."""
+        d = _PARAM_DEFAULTS
+        def _int(name, lo=1):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) \
+                    or v < lo:
+                object.__setattr__(self, name, d[name])
+        def _float(name, lo=None):
+            v = getattr(self, name)
+            if isinstance(v, bool) \
+                    or not isinstance(v, (int, float)) \
+                    or not math.isfinite(float(v)) \
+                    or (lo is not None and float(v) < lo):
+                object.__setattr__(self, name, d[name])
+            else:
+                object.__setattr__(self, name, float(v))
+        def _bool(name):
+            v = getattr(self, name)
+            if isinstance(v, bool):
+                return
+            if isinstance(v, str) and v.strip().lower() in (
+                    "true", "1", "yes", "on"):
+                object.__setattr__(self, name, True)
+            elif isinstance(v, str) and v.strip().lower() in (
+                    "false", "0", "no", "off", ""):
+                object.__setattr__(self, name, False)
+            elif v in (0, 1):
+                object.__setattr__(self, name, bool(v))
+            else:
+                object.__setattr__(self, name, d[name])
+        def _choice(name, allowed):
+            if getattr(self, name) not in allowed:
+                object.__setattr__(self, name, d[name])
+        for name in ("fast_length", "slow_length",
+                     "signal_length", "confirmation_window",
+                     "quality_lookback", "trend_length",
+                     "trend_slope_lookback", "htf_minutes",
+                     "adx_di_length", "adx_smoothing",
+                     "efficiency_length", "regime_fast_length",
+                     "regime_slow_length", "volatility_lookback",
+                     "min_persistence_bars",
+                     "persistence_score_target",
+                     "trade_atr_length", "norm_atr_length",
+                     "fixed_stop_pips"):
+            _int(name)
+        _int("cooldown_bars", lo=0)
+        for name in ("hist_strength_target",
+                     "hist_expansion_target",
+                     "macd_slope_target", "accel_target",
+                     "adx_target", "efficiency_target",
+                     "separation_target_atr",
+                     "volatility_target", "min_body_ratio",
+                     "min_close_location", "min_separation_mult",
+                     "body_score_target", "close_score_target",
+                     "separation_score_target",
+                     "price_impulse_target_atr", "stop_atr_mult",
+                     "xau_pip_size", "min_abs_strength"):
+            _float(name, lo=0.0)
+        _float("trend_buffer_atr", lo=0.0)
+        for name in ("require_trend_slope", "enable_reversal",
+                     "enable_continuation",
+                     "enable_zero_reclaim", "enable_expansion",
+                     "require_separation", "require_persistence",
+                     "use_abs_strength"):
+            _bool(name)
+        _choice("macd_ma", ("EMA", "SMA", "RMA", "WMA"))
+        _choice("signal_ma", ("EMA", "SMA", "RMA", "WMA"))
+        _choice("signal_mode",
+                ("Early Trigger", "Momentum Confirmed"))
+        _choice("quality_mode", tuple(_MODE_MIN))
+        _choice("qualification_mode", tuple(_MODE_MIN))
+        _choice("anti_chop_mode", tuple(_REGIME_MIN))
+        _choice("trend_mode", ("Off", "Chart EMA",
+                               "Higher Timeframe EMA",
+                               "Combined EMA"))
+        _choice("candle_mode", ("Directional", "Strong Close"))
+        _choice("risk_model", ("XAUUSD Fixed Pips", "ATR Based"))
+        _choice("same_bar_priority",
+                ("Stop First", "Targets First"))
+        _choice("zero_line_filter", ("Trend Direction", "Off"))
+        for name in ("atr_tp_r", "fixed_tp_pips"):
+            v = getattr(self, name)
+            ok = isinstance(v, (tuple, list)) and len(v) == 3 \
+                and all(not isinstance(x, bool)
+                        and isinstance(x, (int, float))
+                        and math.isfinite(float(x))
+                        and float(x) > 0 for x in v)
+            if not ok:
+                object.__setattr__(self, name, d[name])
+            else:
+                object.__setattr__(
+                    self, name, tuple(float(x) for x in v)
+                    if name == "atr_tp_r" else tuple(v))
+
+
+_PARAM_DEFAULTS = {
+    f.name: f.default
+    for f in MacdParams.__dataclass_fields__.values()}
 
 DEFAULT_PARAMS = MacdParams()
 
@@ -188,8 +290,24 @@ DEFAULT_PARAMS = MacdParams()
 # Pine-faithful moving averages: SMA-seeded, NaN before the seed bar.
 # ----------------------------------------------------------------------
 
+
+def _shift1(x: np.ndarray, fill: float = np.nan,
+            k: int = 1) -> np.ndarray:
+    """k-bar shift; short input stays its own length (never a
+    longer fake series)."""
+    x = np.asarray(x, dtype=float)
+    if len(x) == 0 or k < 1:
+        return x.copy()
+    if len(x) <= k:
+        return np.full(len(x), fill)
+    return np.concatenate([np.full(k, fill), x[:-k]])
+
 def _sma(x: np.ndarray, n: int) -> np.ndarray:
+    x = np.asarray(x, dtype=float)
     out = np.full(len(x), np.nan)
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n < 1:
+        return out
     if len(x) >= n:
         cs = np.concatenate([[0.0], np.nancumsum(x)])
         out[n - 1:] = (cs[n:] - cs[:-n]) / n
@@ -200,10 +318,16 @@ def _seeded_ewm(x: np.ndarray, n: int, alpha: float) -> np.ndarray:
     """Pine ta.ema/ta.rma shape: first value = SMA of first n at
     bar n-1, then out = alpha*x + (1-alpha)*out_prev.  NaN before
     the seed; a NaN input after seeding propagates (Pine na)."""
+    x = np.asarray(x, dtype=float)
     out = np.full(len(x), np.nan)
-    if len(x) < n:
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n < 1 or len(x) < n \
+            or not np.isfinite(alpha) or not 0 < alpha <= 1:
         return out
-    seed = float(np.mean(x[:n]))
+    seed_vals = x[:n][np.isfinite(x[:n])]
+    if len(seed_vals) < n:
+        return out
+    seed = float(np.mean(seed_vals))
     if not math.isfinite(seed):
         return out
     s = pd.Series(np.concatenate([[seed], x[n:]]))
@@ -220,7 +344,11 @@ def _rma(x: np.ndarray, n: int) -> np.ndarray:
 
 
 def _wma(x: np.ndarray, n: int) -> np.ndarray:
+    x = np.asarray(x, dtype=float)
     out = np.full(len(x), np.nan)
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n < 1:
+        return out
     if len(x) >= n:
         w = np.arange(1, n + 1, dtype=float)
         out[n - 1:] = np.convolve(x, w[::-1], mode="valid") / w.sum()
@@ -241,7 +369,16 @@ def _adx(h: np.ndarray, l: np.ndarray, c: np.ndarray,
          di_len: int, smoothing: int) -> np.ndarray:
     """Pine ta.dmi(di_len, smoothing) ADX component: Wilder-
     smoothed +DM/-DM/TR (RMA), DI+/DI-, DX, ADX = RMA(DX)."""
-    n = len(c)
+    h = np.asarray(h, dtype=float)
+    l = np.asarray(l, dtype=float)
+    c = np.asarray(c, dtype=float)
+    n = min(len(h), len(l), len(c))
+    if isinstance(di_len, bool) or isinstance(smoothing, bool) \
+            or not isinstance(di_len, (int, np.integer)) \
+            or not isinstance(smoothing, (int, np.integer)) \
+            or di_len < 1 or smoothing < 1 or n == 0:
+        return np.full(len(c), np.nan)
+    h, l, c = h[:n], l[:n], c[:n]
     up = np.zeros(n)
     dn = np.zeros(n)
     up[1:] = h[1:] - h[:-1]
@@ -278,19 +415,33 @@ def _clamp01(v: np.ndarray) -> np.ndarray:
 def _component(value: np.ndarray, baseline: np.ndarray,
                target_mult: float, points: float) -> np.ndarray:
     """f_componentScore: clamp(value/(baseline*target)) * points."""
-    safe_base = np.maximum(np.nan_to_num(baseline, nan=0.0), 1e-7)
-    return _clamp01(np.nan_to_num(value, nan=0.0)
-                    / (safe_base * max(target_mult, 0.01))) * points
+    if not np.isfinite(target_mult) or not np.isfinite(points):
+        return np.zeros(np.shape(value))
+    safe_base = np.maximum(
+        np.nan_to_num(baseline, nan=0.0, posinf=0.0, neginf=0.0),
+        1e-7)
+    return _clamp01(
+        np.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
+        / (safe_base * max(target_mult, 0.01))) * points
 
 
 def _target_score(value: np.ndarray, target: float,
                   points: float) -> np.ndarray:
     """f_targetScore: clamp(max(value,0)/target) * points."""
-    return _clamp01(np.maximum(np.nan_to_num(value, nan=0.0), 0.0)
-                    / max(target, 1e-7)) * points
+    if not np.isfinite(target) or not np.isfinite(points):
+        return np.zeros(np.shape(value))
+    return _clamp01(np.maximum(
+        np.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+        / max(target, 1e-7)) * points
 
 
 def grade_of(score: float) -> str:
+    try:
+        score = float(score)
+    except (TypeError, ValueError):
+        return "C"
+    if not math.isfinite(score):
+        return "C"
     if score >= 85.0:
         return "A+"
     if score >= 70.0:
@@ -301,6 +452,12 @@ def grade_of(score: float) -> str:
 
 
 def regime_state_of(score: float) -> str:
+    try:
+        score = float(score)
+    except (TypeError, ValueError):
+        return "CHOP"
+    if not math.isfinite(score):
+        return "CHOP"
     if score >= 65.0:
         return "TRENDING"
     if score >= 50.0:
@@ -315,7 +472,19 @@ def regime_state_of(score: float) -> str:
 def compute_indicators(o: np.ndarray, h: np.ndarray, l: np.ndarray,
                        c: np.ndarray, p: MacdParams,
                        times_s: np.ndarray | None = None) -> dict:
-    n = len(c)
+    o, h, l, c = [np.asarray(a, dtype=float).copy()
+                  for a in (o, h, l, c)]
+    n = min(len(o), len(h), len(l), len(c))
+    o, h, l, c = o[:n], h[:n], l[:n], c[:n]
+    if n:
+        # Corrupt bar = absent (all-NaN): it fabricates no
+        # candle/impulse score and poisons no recursion.
+        sound = (np.isfinite(o) & np.isfinite(h)
+                 & np.isfinite(l) & np.isfinite(c)
+                 & (o > 0) & (h > 0) & (l > 0) & (c > 0)
+                 & (h >= l))
+        for arr in (o, h, l, c):
+            arr[~sound] = np.nan
     fast = _ma(c, p.fast_length, p.macd_ma)
     slow = _ma(c, p.slow_length, p.macd_ma)
     macd = fast - slow
@@ -336,11 +505,11 @@ def compute_indicators(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     # Momentum measurements + EMA50 baselines.
     hist_abs = np.abs(np.nan_to_num(hist, nan=0.0))
     hist_exp = np.abs(np.nan_to_num(
-        hist - np.concatenate([[np.nan], hist[:-1]]), nan=0.0))
+        hist - _shift1(hist, np.nan), nan=0.0))
     slope = np.nan_to_num(
-        macd - np.concatenate([[np.nan], macd[:-1]]), nan=0.0)
+        macd - _shift1(macd, np.nan), nan=0.0)
     accel = np.nan_to_num(
-        slope - np.concatenate([[0.0], slope[:-1]]), nan=0.0)
+        slope - _shift1(slope, 0.0), nan=0.0)
     base_hist = _ema(hist_abs, p.quality_lookback)
     base_exp = _ema(hist_exp, p.quality_lookback)
     base_slope = _ema(np.abs(slope), p.quality_lookback)
@@ -394,7 +563,7 @@ def compute_indicators(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     # Anti-chop regime.
     adx = _adx(h, l, c, p.adx_di_length, p.adx_smoothing)
     dc = np.abs(np.nan_to_num(
-        c - np.concatenate([[np.nan], c[:-1]]), nan=0.0))
+        c - _shift1(c, np.nan), nan=0.0))
     avg_move = _sma(dc, p.efficiency_length)
     direct = np.abs(c - np.concatenate(
         [np.full(p.efficiency_length, np.nan),
@@ -451,7 +620,7 @@ def compute_indicators(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     bull_persist = persistence(bull_aligned)
     bear_persist = persistence(bear_aligned)
 
-    prev_c = np.concatenate([[np.nan], c[:-1]])
+    prev_c = _shift1(c, np.nan)
     bull_impulse = np.maximum(
         np.nan_to_num(c - prev_c, nan=0.0), 0.0) / safe_atr
     bear_impulse = np.maximum(
@@ -491,25 +660,25 @@ def compute_indicators(o: np.ndarray, h: np.ndarray, l: np.ndarray,
 
     # Triggers (confirmed close; every bar here is a closed bar).
     def cross_up(a: np.ndarray, b) -> np.ndarray:
-        prev_a = np.concatenate([[np.nan], a[:-1]])
+        prev_a = _shift1(a, np.nan)
         if np.isscalar(b):
             return (prev_a <= b) & (a > b)
-        prev_b = np.concatenate([[np.nan], b[:-1]])
+        prev_b = _shift1(b, np.nan)
         return (prev_a <= prev_b) & (a > b)
 
     def cross_dn(a: np.ndarray, b) -> np.ndarray:
-        prev_a = np.concatenate([[np.nan], a[:-1]])
+        prev_a = _shift1(a, np.nan)
         if np.isscalar(b):
             return (prev_a >= b) & (a < b)
-        prev_b = np.concatenate([[np.nan], b[:-1]])
+        prev_b = _shift1(b, np.nan)
         return (prev_a >= prev_b) & (a < b)
 
     bull_cross = cross_up(macd, signal)
     bear_cross = cross_dn(macd, signal)
     bull_zero = cross_up(macd, 0.0)
     bear_zero = cross_dn(macd, 0.0)
-    hist_prev = np.concatenate([[np.nan], hist[:-1]])
-    hist_prev2 = np.concatenate([[np.nan, np.nan], hist[:-2]])
+    hist_prev = _shift1(hist, np.nan)
+    hist_prev2 = _shift1(hist, np.nan, 2)
     bull_exp_turn = (hist > 0) & (hist > hist_prev) \
         & (hist_prev <= hist_prev2)
     bear_exp_turn = (hist < 0) & (hist < hist_prev) \
@@ -567,7 +736,9 @@ def compute_indicators(o: np.ndarray, h: np.ndarray, l: np.ndarray,
 def _distances(p: MacdParams, atr_at_signal: float) -> tuple:
     """(stop_dist, [tp1, tp2, tp3] dists) for the risk model."""
     if p.risk_model == "ATR Based":
-        stop = max(atr_at_signal * p.stop_atr_mult, 1e-9)
+        atr_v = float(atr_at_signal) \
+            if np.isfinite(atr_at_signal) else 0.0
+        stop = max(atr_v * p.stop_atr_mult, 1e-9)
         tps = [stop * r for r in p.atr_tp_r]
     else:
         stop = p.fixed_stop_pips * p.xau_pip_size
@@ -595,7 +766,37 @@ def run_machine(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     Returns trades (closed), the still-open trade if any, every
     fired signal, and the end-of-frame dashboard state.
     """
-    n = len(c)
+    o, h, l, c = [np.asarray(a, dtype=float).copy()
+                  for a in (o, h, l, c)]
+    n = min(len(o), len(h), len(l), len(c))
+    o, h, l, c = o[:n], h[:n], l[:n], c[:n]
+    if n:
+        sound = (np.isfinite(o) & np.isfinite(h)
+                 & np.isfinite(l) & np.isfinite(c)
+                 & (o > 0) & (h > 0) & (l > 0) & (c > 0)
+                 & (h >= l))
+        for arr in (o, h, l, c):
+            arr[~sound] = np.nan
+    def _gate_array(arr, kind):
+        if arr is None:
+            return None
+        try:
+            a = np.asarray(arr, dtype=float)
+        except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+            return np.zeros(n, dtype=int if kind == "bias"
+                            else bool)
+        out = np.zeros(n, dtype=int if kind == "bias" else bool)
+        m = min(n, len(a))
+        if kind == "bias":
+            vals = a[:m]
+            out[:m] = np.where(vals == 1, 1,
+                                np.where(vals == -1, -1, 0))
+        else:
+            out[:m] = np.isfinite(a[:m]) & (a[:m] != 0)
+        return out
+    bias = _gate_array(bias, "bias")
+    retest_long = _gate_array(retest_long, "bool")
+    retest_short = _gate_array(retest_short, "bool")
     ind = ind if ind is not None else compute_indicators(o, h, l, c, p)
     macd, hist = ind["macd"], ind["hist"]
     atr = ind["atr"]
@@ -833,6 +1034,19 @@ def run_machine(o: np.ndarray, h: np.ndarray, l: np.ndarray,
             break
 
     # Dashboard end state (the Pine mini dashboard rows).
+    if n == 0:
+        return {"trades": trades, "open_trade": None,
+                "signals": signals, "stats": stats,
+                "dashboard": {
+                    "momentum": "NEUTRAL", "trend": "OFF",
+                    "regime": "OFF", "regime_score": 0.0,
+                    "trade": "WAITING", "last": last_result,
+                    "protection": (
+                        "XAUUSD VERIFIED"
+                        if p.risk_model == "XAUUSD Fixed Pips"
+                        else "ATR MODE"),
+                    "bias": 0},
+                "indicators": ind}
     t = n - 1
     if ind["bull_aligned"][t] and ind["bull_expand"][t]:
         momentum = "STRONG LONG"
@@ -870,15 +1084,26 @@ def run_machine(o: np.ndarray, h: np.ndarray, l: np.ndarray,
 
 def dashboard_line(dashboard: dict) -> str:
     """One plain-words line for the status hub."""
+    if not isinstance(dashboard, dict):
+        dashboard = {}
+    bias = dashboard.get("bias", 0)
     bias_word = {1: "long (H1+M15 above EMA200)",
                  -1: "short (H1+M15 below EMA200)",
-                 0: "no direction (H1/M15 disagree)"}[
-                     dashboard.get("bias", 0)]
-    return (f"MACD engine: momentum {dashboard['momentum']}, "
-            f"regime {dashboard['regime']} "
-            f"({dashboard['regime_score']:.0f}), "
-            f"bias {bias_word}, trade {dashboard['trade']}, "
-            f"last {dashboard['last']}")
+                 0: "no direction (H1/M15 disagree)"}.get(
+                     bias if bias in (1, -1, 0) else 0)
+    try:
+        score = float(dashboard.get("regime_score", 0))
+    except (TypeError, ValueError):
+        score = 0.0
+    if not math.isfinite(score):
+        score = 0.0
+    return (f"MACD engine: momentum "
+            f"{dashboard.get('momentum', 'NEUTRAL')}, "
+            f"regime {dashboard.get('regime', 'OFF')} "
+            f"({score:.0f}), "
+            f"bias {bias_word}, "
+            f"trade {dashboard.get('trade', 'WAITING')}, "
+            f"last {dashboard.get('last', 'NONE')}")
 
 
 # ----------------------------------------------------------------------
@@ -893,15 +1118,39 @@ def _ema200_side(df: pd.DataFrame, period_minutes: int,
     ``df`` versus its EMA200.  A higher-timeframe bar counts only
     once it has closed (open + period <= entry bar close) — the
     confirmed-values rule, no lookahead."""
-    close = df["close"].to_numpy(dtype=float)
+    out_len = len(entry_close_times)
+    if isinstance(period_minutes, bool) \
+            or not isinstance(period_minutes, (int, float)) \
+            or not math.isfinite(float(period_minutes)) \
+            or period_minutes <= 0:
+        return np.zeros(out_len, dtype=int)
+    try:
+        close = df["close"].to_numpy(dtype=float).copy()
+        index = df.index
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return np.zeros(out_len, dtype=int)
+    close[~(np.isfinite(close) & (close > 0))] = np.nan
     ema = _ema(close, 200)
     side = np.where(np.isfinite(ema) & (close > ema), 1,
                     np.where(np.isfinite(ema) & (close < ema), -1, 0))
-    completion = df.index + pd.Timedelta(minutes=period_minutes)
-    pos = completion.searchsorted(entry_close_times, side="right") - 1
-    out = np.zeros(len(entry_close_times), dtype=int)
-    valid = pos >= 0
-    out[valid] = side[pos[valid]]
+    try:
+        completion = index + pd.Timedelta(
+            minutes=float(period_minutes))
+        comp_ns = pd.DatetimeIndex(completion).asi8
+        q_ns = pd.DatetimeIndex(entry_close_times).asi8
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return np.zeros(out_len, dtype=int)
+    nat = np.iinfo(np.int64).min
+    keep = comp_ns != nat
+    if not keep.any():
+        return np.zeros(out_len, dtype=int)
+    order = np.argsort(comp_ns[keep], kind="stable")
+    comp_sorted = comp_ns[keep][order]
+    side_sorted = side[keep][order]
+    pos = np.searchsorted(comp_sorted, q_ns, side="right") - 1
+    out = np.zeros(out_len, dtype=int)
+    valid = (pos >= 0) & (q_ns != nat)
+    out[valid] = side_sorted[pos[valid]]
     return out
 
 
@@ -910,8 +1159,13 @@ def bias_series(entry_df: pd.DataFrame, h1_df: pd.DataFrame,
                 entry_minutes: int = 1) -> np.ndarray:
     """+1 when H1 AND M15 last completed candles are both above
     their EMA200, -1 when both below, else 0 (no direction)."""
+    if isinstance(entry_minutes, bool) \
+            or not isinstance(entry_minutes, (int, float)) \
+            or not math.isfinite(float(entry_minutes)) \
+            or entry_minutes <= 0:
+        return np.zeros(len(entry_df), dtype=int)
     entry_close = entry_df.index + pd.Timedelta(
-        minutes=entry_minutes)
+        minutes=float(entry_minutes))
     h1_side = _ema200_side(h1_df, 60, entry_close)
     m15_side = _ema200_side(m15_df, 15, entry_close)
     return np.where((h1_side == 1) & (m15_side == 1), 1,
@@ -932,10 +1186,27 @@ def retest_series(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     tolerance_atr * ATR) and bar t closes back above EMA200 —
     the pullback touched the line and held.  Short mirror.
     Returns (retest_long, retest_short) bool arrays."""
+    c = np.asarray(c, dtype=float).copy()
+    h = np.asarray(h, dtype=float)
+    l = np.asarray(l, dtype=float)
+    atr = np.asarray(atr, dtype=float)
+    n = min(len(c), len(h), len(l), len(atr))
+    c, h, l, atr = c[:n], h[:n], l[:n], atr[:n]
+    if isinstance(window, bool) \
+            or not isinstance(window, (int, np.integer)) \
+            or window < 1 \
+            or not np.isfinite(tolerance_atr) \
+            or tolerance_atr < 0:
+        return (np.zeros(n, dtype=bool),
+                np.zeros(n, dtype=bool))
+    c[~(np.isfinite(c) & (c > 0))] = np.nan
     ema = _ema(c, 200)
-    tol = tolerance_atr * np.maximum(atr, 0.0)
-    touched_long = np.isfinite(ema) & (l <= ema + tol)
-    touched_short = np.isfinite(ema) & (h >= ema - tol)
+    tol = tolerance_atr * np.where(
+        np.isfinite(atr) & (atr > 0), atr, np.nan)
+    touched_long = np.isfinite(ema) & np.isfinite(tol) \
+        & np.isfinite(l) & (l > 0) & (l <= ema + tol)
+    touched_short = np.isfinite(ema) & np.isfinite(tol) \
+        & np.isfinite(h) & (h > 0) & (h >= ema - tol)
 
     def recent(touched: np.ndarray) -> np.ndarray:
         # Any touch in bars [t-window, t-1].
@@ -954,10 +1225,14 @@ def retest_series(o: np.ndarray, h: np.ndarray, l: np.ndarray,
 
 
 def _arrays(df: pd.DataFrame):
-    return (df["open"].to_numpy(dtype=float),
-            df["high"].to_numpy(dtype=float),
-            df["low"].to_numpy(dtype=float),
-            df["close"].to_numpy(dtype=float))
+    try:
+        return (df["open"].to_numpy(dtype=float),
+                df["high"].to_numpy(dtype=float),
+                df["low"].to_numpy(dtype=float),
+                df["close"].to_numpy(dtype=float))
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        empty = np.zeros(0)
+        return empty, empty, empty, empty
 
 
 class MacdMomentumPlaybook(Playbook):
@@ -1139,9 +1414,20 @@ class MacdMomentumPlaybook(Playbook):
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        d = int(c["direction"])
-        entry, stop = float(c["entry"]), float(c["stop"])
-        targets = [float(x) for x in c["targets"]]
+        if isinstance(c["direction"], bool):
+            return False, "setup facts degenerate"
+        try:
+            d = int(c["direction"])
+            entry, stop = float(c["entry"]), float(c["stop"])
+            targets = [float(x) for x in c["targets"]]
+            score = float(c["score"])
+        except (TypeError, ValueError, OverflowError):
+            return False, "setup facts unmeasured"
+        if d not in (1, -1) or not all(
+                math.isfinite(v) and v > 0
+                for v in [entry, stop, *targets]) \
+                or not math.isfinite(score):
+            return False, "setup facts degenerate"
         if len(targets) != 3:
             return False, f"ladder must carry 3 targets, got {targets}"
         risk = (entry - stop) * d
@@ -1161,7 +1447,11 @@ class MacdMomentumPlaybook(Playbook):
                     return False, (
                         f"TP{k + 1} distance {got:.2f} != "
                         f"${want:.2f} (fixed ladder)")
-        if c.get("bias_gated") and int(c.get("bias", 0)) != d:
+        try:
+            bias_v = int(c.get("bias", 0))
+        except (TypeError, ValueError, OverflowError):
+            bias_v = 0
+        if c.get("bias_gated") and bias_v != d:
             return False, (
                 "bias gate on but signal direction disagrees with "
                 "the H1+M15 EMA200 direction — scanner regression")

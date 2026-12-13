@@ -44,6 +44,8 @@ split by entry-bar index midpoint.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -64,14 +66,27 @@ METHODS = ("pullback_zone", "breakout_hold", "ema_bounce", "combined")
 
 
 def ema(x: np.ndarray, n: int) -> np.ndarray:
+    """EMA over sound values only: a corrupt (non-finite) input
+    is absent — it neither seeds nor poisons the recursion for
+    every later bar.  Clean input is byte-identical."""
+    x = np.asarray(x, dtype=float)
     out = np.full(len(x), np.nan)
-    if len(x) < n:
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n < 1:
         return out
     k = 2.0 / (n + 1)
-    v = float(np.mean(x[:n]))
-    out[n - 1] = v
-    for i in range(n, len(x)):
-        v = x[i] * k + v * (1 - k)
+    seed: list[float] = []
+    v = None
+    for i in range(len(x)):
+        if not np.isfinite(x[i]):
+            continue
+        if v is None:
+            seed.append(float(x[i]))
+            if len(seed) < n:
+                continue
+            v = float(np.mean(seed))
+        else:
+            v = x[i] * k + v * (1 - k)
         out[i] = v
     return out
 
@@ -79,8 +94,15 @@ def ema(x: np.ndarray, n: int) -> np.ndarray:
 def _struct_series(df: pd.DataFrame) -> np.ndarray:
     """Structure direction in [-1,1] per bar from confirmed swings:
     HH+HL -> +1, LH+LL -> -1, mixed -> +-0.5, unknown -> 0."""
-    h = df["high"].to_numpy(float)
-    lo = df["low"].to_numpy(float)
+    try:
+        h = df["high"].to_numpy(float).copy()
+        lo = df["low"].to_numpy(float).copy()
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return np.zeros(0)
+    bad = ~(np.isfinite(h) & np.isfinite(lo) & (h > 0)
+            & (lo > 0) & (h >= lo))
+    h[bad] = np.nan
+    lo[bad] = np.nan
     out = np.zeros(len(df))
     highs: list[float] = []
     lows: list[float] = []
@@ -100,13 +122,17 @@ def _struct_series(df: pd.DataFrame) -> np.ndarray:
 
 
 def _ema_dir(df: pd.DataFrame) -> np.ndarray:
-    c = df["close"].to_numpy(float)
+    try:
+        c = df["close"].to_numpy(float).copy()
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return np.zeros(0)
+    c[~(np.isfinite(c) & (c > 0))] = np.nan
     e50, e200 = ema(c, 50), ema(c, 200)
     out = np.zeros(len(df))
     ok = np.isfinite(e200)
     out[ok & (c > e200) & (e50 > e200)] = 1
     out[ok & (c < e200) & (e50 < e200)] = -1
-    mixed = ok & (out == 0)
+    mixed = ok & (out == 0) & np.isfinite(c)
     out[mixed] = np.sign(c[mixed] - e200[mixed]) * 0.5
     return out
 
@@ -114,14 +140,38 @@ def _ema_dir(df: pd.DataFrame) -> np.ndarray:
 def _asof(htf: pd.DataFrame, values: np.ndarray, tf: str,
           entry: pd.DataFrame, entry_tf: str) -> np.ndarray:
     """HTF value from last bar closed by entry-bar close."""
-    end = (pd.to_datetime(htf["time"], utc=True)
-           + pd.Timedelta(minutes=DUR[tf])).to_numpy()
-    q = (pd.to_datetime(entry["time"], utc=True)
-         + pd.Timedelta(minutes=DUR[entry_tf])).to_numpy()
-    idx = np.searchsorted(end, q, side="right") - 1
-    out = np.zeros(len(entry))
-    ok = idx >= 0
-    out[ok] = values[idx[ok]]
+    try:
+        out = np.zeros(len(entry))
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return np.zeros(0)
+    if tf not in DUR or entry_tf not in DUR:
+        return out
+    try:
+        values = np.asarray(values, dtype=float)
+        end = (pd.to_datetime(htf["time"], utc=True)
+               + pd.Timedelta(minutes=DUR[tf])).to_numpy()
+        q = (pd.to_datetime(entry["time"], utc=True)
+             + pd.Timedelta(minutes=DUR[entry_tf])).to_numpy()
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return out
+    if len(end) != len(values) or len(end) == 0:
+        return out
+    # Sort by completion: searchsorted on an unsorted HTF clock
+    # reads bars that had not closed yet (lookahead).  NaT
+    # completions/queries are absent, never matched.
+    end_ns = pd.DatetimeIndex(end).asi8
+    q_ns = pd.DatetimeIndex(q).asi8
+    nat = np.iinfo(np.int64).min
+    keep = end_ns != nat
+    if not keep.any():
+        return out
+    order = np.argsort(end_ns[keep], kind="stable")
+    end_sorted = end_ns[keep][order]
+    vals_sorted = values[keep][order]
+    idx = np.searchsorted(end_sorted, q_ns, side="right") - 1
+    ok = (idx >= 0) & (q_ns != nat)
+    out[ok] = vals_sorted[idx[ok]]
+    out[~np.isfinite(out)] = 0.0
     return out
 
 
@@ -130,12 +180,29 @@ class TrendContext:
 
     def __init__(self, frames: dict, entry_tf: str):
         self.tf = entry_tf
-        self.df = frames[entry_tf]
+        if not isinstance(frames, dict):
+            frames = {}
+        self.df = frames.get(entry_tf)
         df = self.df
-        self.h = df["high"].to_numpy(float)
-        self.lo = df["low"].to_numpy(float)
-        self.c = df["close"].to_numpy(float)
-        self.o = df["open"].to_numpy(float)
+        try:
+            cols = [df[k].to_numpy(float).copy()
+                    for k in ("high", "low", "close", "open")]
+            if len({len(a) for a in cols}) != 1:
+                raise ValueError("ragged frame")
+            self.h, self.lo, self.c, self.o = cols
+        except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+            self.h = self.lo = self.c = self.o = np.zeros(0)
+            self.df = pd.DataFrame(
+                {"open": [], "high": [], "low": [], "close": []})
+            df = self.df
+        if len(self.c):
+            sound = (np.isfinite(self.o) & np.isfinite(self.h)
+                     & np.isfinite(self.lo) & np.isfinite(self.c)
+                     & (self.o > 0) & (self.h > 0)
+                     & (self.lo > 0) & (self.c > 0)
+                     & (self.h >= self.lo))
+            for arr in (self.o, self.h, self.lo, self.c):
+                arr[~sound] = np.nan
         self.atr = atr_series(self.h, self.lo, self.c)
         self.ema20 = ema(self.c, 20)
         self.ema50 = ema(self.c, 50)
@@ -168,7 +235,14 @@ class TrendContext:
             self.last_lo[i] = lo_
 
     def gate_dir(self, i: int, gate: str) -> int:
+        if isinstance(i, bool) \
+                or not isinstance(i, (int, np.integer)) \
+                or not 0 <= i < len(self.score) \
+                or gate not in GATES:
+            return 0
         s = self.score[i]
+        if not np.isfinite(s):
+            return 0
         d = 1 if s > 0 else -1 if s < 0 else 0
         if gate == "primary":
             return d if abs(s) >= 2.5 else 0
@@ -185,7 +259,7 @@ class TrendContext:
                 return d
             e = self.c[i] - self.ema50[i]
             return 1 if e > 0 else -1 if e < 0 else 0
-        raise ValueError(gate)
+        return 0
 
 
 def _risk_ok(ctx: TrendContext, i: int, entry: float,
@@ -206,7 +280,9 @@ def gen_entries(ctx: TrendContext, gate: str = "primary") -> dict:
         if i - last_gen.get((method, d), -99) < 8:
             return
         entry = float(ctx.c[i])
-        if (entry - stop) * d <= 0 or not _risk_ok(ctx, i, entry, stop):
+        if not (np.isfinite(entry) and np.isfinite(stop)) \
+                or (entry - stop) * d <= 0 \
+                or not _risk_ok(ctx, i, entry, stop):
             return
         risk = abs(entry - stop)
         out[method].append(Trigger(
@@ -250,15 +326,17 @@ def gen_entries(ctx: TrendContext, gate: str = "primary") -> dict:
         # pullback geometry shared by (1) and (3)
         win = slice(i - 11, i + 1)
         if d > 0:
-            extreme = ctx.h[max(0, i - 23):i - 3].max() \
-                if i >= 24 else ctx.h[:i].max()
-            pull = ctx.lo[win].min()
+            extreme = np.nanmax(ctx.h[max(0, i - 23):i - 3]) \
+                if i >= 24 else np.nanmax(ctx.h[:i])
+            pull = np.nanmin(ctx.lo[win])
             depth = extreme - pull
         else:
-            extreme = ctx.lo[max(0, i - 23):i - 3].min() \
-                if i >= 24 else ctx.lo[:i].min()
-            pull = ctx.h[win].max()
+            extreme = np.nanmin(ctx.lo[max(0, i - 23):i - 3]) \
+                if i >= 24 else np.nanmin(ctx.lo[:i])
+            pull = np.nanmax(ctx.h[win])
             depth = pull - extreme
+        if not np.isfinite(depth) or not np.isfinite(ctx.c[i]):
+            continue
         conf = confirmation_candle(df, i, d) is not None
         # (1) pullback into value zone + confirmation
         if depth >= 0.75 * a and conf:
@@ -283,17 +361,17 @@ def gen_entries(ctx: TrendContext, gate: str = "primary") -> dict:
                     continue
                 touch_win = slice(i - 2, i + 1)
                 if d > 0:
-                    touched = ctx.lo[touch_win].min() <= e + 0.10 * a
+                    touched = np.nanmin(ctx.lo[touch_win]) <= e + 0.10 * a
                     rejected = ctx.c[i] > e and (
                         conf or (min(ctx.o[i], ctx.c[i]) - ctx.lo[i])
                         >= 0.5 * abs(ctx.c[i] - ctx.o[i]))
-                    stop = ctx.lo[i - 5:i + 1].min() - 0.10 * a
+                    stop = np.nanmin(ctx.lo[i - 5:i + 1]) - 0.10 * a
                 else:
-                    touched = ctx.h[touch_win].max() >= e - 0.10 * a
+                    touched = np.nanmax(ctx.h[touch_win]) >= e - 0.10 * a
                     rejected = ctx.c[i] < e and (
                         conf or (ctx.h[i] - max(ctx.o[i], ctx.c[i]))
                         >= 0.5 * abs(ctx.c[i] - ctx.o[i]))
-                    stop = ctx.h[i - 5:i + 1].max() + 0.10 * a
+                    stop = np.nanmax(ctx.h[i - 5:i + 1]) + 0.10 * a
                 if touched and rejected:
                     add("ema_bounce", i, d, stop)
                     break
@@ -312,12 +390,26 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
                   spread: float = SPREAD) -> dict | None:
     """One trade under one exit mode. Stop-first; MFE/give-back kept."""
     n = len(ctx.df)
-    i, d = t.index, t.direction
-    risk = abs(t.entry - t.stop)
+    try:
+        i, d = t.index, t.direction
+        entry, stop0 = float(t.entry), float(t.stop)
+        spread = float(spread)
+    except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
+        return None
+    if mode not in EXIT_MODES or isinstance(d, bool) or d not in (1, -1) \
+            or isinstance(i, bool) \
+            or not isinstance(i, (int, np.integer)) \
+            or not 0 <= i < n \
+            or not all(math.isfinite(v) and v > 0
+                       for v in (entry, stop0)) \
+            or not math.isfinite(spread) or spread < 0 \
+            or (entry - stop0) * d <= 0:
+        return None
+    risk = abs(entry - stop0)
     if risk <= 0 or i + 1 >= n:
         return None
     cost = spread / risk
-    horizon = HORIZON[ctx.tf]
+    horizon = HORIZON.get(ctx.tf, 240)
     end = min(n, i + 1 + horizon)
     fixed_r = {"fixed15": 1.5, "fixed2": 2.0, "fixed3": 3.0,
                "fixed2_choch": 2.0}.get(mode)
@@ -325,6 +417,9 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
     stop = t.stop
     mfe = 0.0
     for j in range(i + 1, end):
+        if not np.all(np.isfinite(
+                [ctx.o[j], ctx.h[j], ctx.lo[j], ctx.c[j]])):
+            continue  # corrupt bar: absent, no fill fabricated
         # favourable excursion available before this bar's stop test
         # is counted only if the stop survives the bar (stop-first).
         fav = (ctx.h[j] - t.entry) / risk if d > 0 \
@@ -347,10 +442,12 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
                     "hold": j - i}
         if mode in ("trail", "trail_choch"):
             swing = ctx.last_lo[j] if d > 0 else ctx.last_hi[j]
-            if np.isfinite(swing):
+            if np.isfinite(swing) and np.isfinite(ctx.atr[j]):
                 cand = swing - 0.10 * ctx.atr[j] if d > 0 \
                     else swing + 0.10 * ctx.atr[j]
-                stop = max(stop, cand) if d > 0 else min(stop, cand)
+                if np.isfinite(cand) and cand > 0:
+                    stop = max(stop, cand) if d > 0 \
+                        else min(stop, cand)
         if mode in ("choch", "trail_choch", "fixed2_choch") \
                 and j > i + 2:
             swing = ctx.last_lo[j] if d > 0 else ctx.last_hi[j]
@@ -361,6 +458,10 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
                         "mfe": float(mfe),
                         "giveback": float(mfe - r), "hold": j - i}
     j = end - 1
+    while j > i and not np.isfinite(ctx.c[j]):
+        j -= 1
+    if not np.isfinite(ctx.c[j]):
+        return None
     r = (ctx.c[j] - t.entry) * d / risk - cost
     return {"r": float(r), "exit": j, "why": "horizon",
             "mfe": float(mfe), "giveback": float(mfe - r),
@@ -375,7 +476,8 @@ def run_variant(ctx: TrendContext, triggers: list, mode: str) -> dict:
         if t.index <= busy:
             continue
         r = simulate_exit(ctx, t, mode)
-        if r is None:
+        if r is None or not np.isfinite(r["r"]) \
+                or not np.isfinite(r["mfe"]):
             continue
         r["index"] = t.index
         r["dir"] = t.direction
@@ -510,7 +612,13 @@ class _TrendEarnerBase(_EarnerBase):
         return out
 
     def _check_evidence(self, ev, d):
-        if abs(float(ev.get("trend_score", 0))) < 2.5:
+        if not isinstance(ev, dict):
+            return False, "trend evidence absent"
+        try:
+            score = float(ev.get("trend_score", 0))
+        except (TypeError, ValueError):
+            return False, "trend conviction unmeasured"
+        if not math.isfinite(score) or abs(score) < 2.5:
             return False, "trend conviction below measured gate 2.5"
         if ev.get("exit_mode") != self.exit_mode:
             return False, (
