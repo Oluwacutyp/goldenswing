@@ -77,41 +77,73 @@ class _Builder:
         self.cfg = cfg
         a = ohlcv_arrays(df)
         self.high, self.low, self.close = a["high"], a["low"], a["close"]
+        self._point_arrays()
         self.stream: list[tuple] = []        # (kind, price, index, conf)
+        # Perf6: per-kind streams (append order preserved) so
+        # _try_create scans only its own kind, backwards.
+        self._stream_by_kind: dict[str, list[tuple]] = {
+            "high": [], "low": []}
         self.seen: set[tuple] = set()
+        # Perf6: per-kind seen-index sets (the tuple set stays
+        # authoritative for subclasses; rebuilt if it drifts).
+        self._seen_by_kind: dict[str, set] = {"high": set(), "low": set()}
         self.lines: list[_Line] = []
+
+    def _point_arrays(self) -> None:
+        # Perf6 derived views of the OHLC arrays: python-float
+        # lists for the small-span loop, a finite mask, and a
+        # shared index arange for the vectorised span.  Identical
+        # values/arithmetic everywhere they are read.
+        self._high_l = self.high.tolist()
+        self._low_l = self.low.tolist()
+        self._close_l = self.close.tolist()
+        self._finite = np.isfinite(self.high) \
+            & np.isfinite(self.low) & np.isfinite(self.close)
+        self._idx = np.arange(len(self.close))
 
     # ------------------------------------------------------------- ingest
     def _ingest(self, s) -> list[tuple]:
         """Newly confirmed swings at state ``s`` (returned so the
         builder can try to anchor lines on them)."""
         new = []
-        for sp in (*s.recent_swing_highs, *s.recent_swing_lows):
-            # Seen-first fast path (perf3): a known anchor is
-            # never re-added whatever its other fields read —
-            # the full validation below reaches the same skip.
-            if sp.kind in ("high", "low") \
-                    and type(sp.index) is int \
-                    and (sp.kind, sp.index) in self.seen:
-                continue
-            if sp.kind not in ("high", "low") \
-                    or not finite_positive(sp.price):
-                continue
-            try:
-                idx_i, conf_i = int(sp.index), int(sp.confirmed_at)
-            except (TypeError, ValueError, OverflowError):
-                continue
-            key = (sp.kind, idx_i)
-            # Anchor must exist by now: a future anchor with a
-            # past confirmation stamp is lookahead, absent.
-            if idx_i < 0 or conf_i < idx_i:
-                continue
-            if key not in self.seen and conf_i <= s.index \
-                    and idx_i <= s.index:
-                self.seen.add(key)
-                entry = (sp.kind, float(sp.price), idx_i, conf_i)
-                self.stream.append(entry)
-                new.append(entry)
+        seen = self.seen
+        by_kind = self._seen_by_kind
+        if len(by_kind["high"]) + len(by_kind["low"]) != len(seen):
+            by_kind = {"high": set(), "low": set()}
+            for _k, _i in seen:
+                if _k in by_kind:
+                    by_kind[_k].add(_i)
+            self._seen_by_kind = by_kind
+        for lst in (s.recent_swing_highs, s.recent_swing_lows):
+            for sp in lst:
+                # Seen-first fast path (perf3): a known anchor is
+                # never re-added whatever its other fields read —
+                # the full validation below reaches the same skip.
+                kind = sp.kind
+                if kind in ("high", "low") \
+                        and type(sp.index) is int \
+                        and sp.index in by_kind[kind]:
+                    continue
+                if kind not in ("high", "low") \
+                        or not finite_positive(sp.price):
+                    continue
+                try:
+                    idx_i, conf_i = int(sp.index), int(sp.confirmed_at)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                key = (kind, idx_i)
+                # Anchor must exist by now: a future anchor with a
+                # past confirmation stamp is lookahead, absent.
+                if idx_i < 0 or conf_i < idx_i:
+                    continue
+                if key not in seen and conf_i <= s.index \
+                        and idx_i <= s.index:
+                    seen.add(key)
+                    by_kind[kind].add(idx_i)
+                    entry = (kind, float(sp.price), idx_i, conf_i)
+                    self.stream.append(entry)
+                    self._stream_by_kind[kind].append(entry)
+                    new.append(entry)
         return new
 
     def extend(self, df: pd.DataFrame) -> None:
@@ -124,6 +156,7 @@ class _Builder:
         """
         a = ohlcv_arrays(df)
         self.high, self.low, self.close = a["high"], a["low"], a["close"]
+        self._point_arrays()
         if hasattr(self, "open"):
             self.open = a["open"]
 
@@ -132,18 +165,36 @@ class _Builder:
         cfg = self.cfg
         kind, p2, i2, _conf = swing
         d = 1 if kind == "low" else -1
-        priors = [x for x in self.stream
-                  if x[0] == kind and x[2] < i2][-12:]
-        for _k, p1, i1, _c in reversed(priors):
-            if i2 - i1 < cfg.tl_min_sep:
+        # Perf6: the last 12 same-kind priors before i2, collected
+        # backwards — exactly the filtered list's tail, reversed
+        # (the loop below walks newest first either way).
+        priors = []
+        by_kind = self._stream_by_kind
+        if len(by_kind["high"]) + len(by_kind["low"]) \
+                == len(self.stream):
+            for x in reversed(by_kind.get(kind, ())):
+                if x[2] < i2:
+                    priors.append(x)
+                    if len(priors) == 12:
+                        break
+        else:
+            # A subclass fed ``stream`` directly (experiments'
+            # body-anchor builder) — the original scan, verbatim.
+            priors = [x for x in self.stream
+                      if x[0] == kind and x[2] < i2][-12:]
+            priors.reverse()
+        min_sep = cfg.tl_min_sep
+        slope_lo = cfg.tl_slope_min_atr * atr
+        slope_hi = cfg.tl_slope_max_atr * atr
+        for _k, p1, i1, _c in priors:
+            if i2 - i1 < min_sep:
                 continue
             if d == 1 and not p2 > p1:
                 continue                    # support needs HIGHER lows
             if d == -1 and not p2 < p1:
                 continue                    # resistance needs LOWER highs
             slope = (p2 - p1) / (i2 - i1)
-            if not (cfg.tl_slope_min_atr * atr <= abs(slope)
-                    <= cfg.tl_slope_max_atr * atr):
+            if not (slope_lo <= abs(slope) <= slope_hi):
                 continue
             if not self._valid_between(i1, p1, slope, d, i2, atr):
                 continue
@@ -167,26 +218,25 @@ class _Builder:
             seg = slice(i1 + 1, i2)
             low, high, close = self.low[seg], self.high[seg], \
                 self.close[seg]
-            if not (np.isfinite(low).all()
-                    and np.isfinite(high).all()
-                    and np.isfinite(close).all()):
+            if not self._finite[seg].all():
                 return False
-            lp = p1 + slope * (np.arange(i1 + 1, i2) - i1)
+            lp = p1 + slope * (self._idx[seg] - i1)
             if d == 1:
                 return not bool(((low < lp - tol)
                                  | (close < lp - tol)).any())
             return not bool(((high > lp + tol)
                              | (close > lp + tol)).any())
+        low_l, high_l, close_l = self._low_l, self._high_l, self._close_l
+        finite = self._finite
         for k in range(i1 + 1, i2):
-            if not (np.isfinite(self.low[k]) and np.isfinite(self.high[k])
-                    and np.isfinite(self.close[k])):
+            if not finite[k]:
                 return False            # unknown bar: no validation
             lp = p1 + slope * (k - i1)
-            if d == 1 and (self.low[k] < lp - tol
-                           or self.close[k] < lp - tol):
+            if d == 1 and (low_l[k] < lp - tol
+                           or close_l[k] < lp - tol):
                 return False
-            if d == -1 and (self.high[k] > lp + tol
-                            or self.close[k] > lp + tol):
+            if d == -1 and (high_l[k] > lp + tol
+                            or close_l[k] > lp + tol):
                 return False
         return True
 
@@ -200,7 +250,8 @@ class _Builder:
         for ln in self.lines:
             if ln.direction != d:
                 continue
-            if abs(ln.price_at(t) - cand_price) <= 0.25 * atr \
+            if abs(ln.p1 + ln.slope * (t - ln.i1) - cand_price) \
+                    <= 0.25 * atr \
                     and abs(ln.slope - slope) \
                     <= 0.25 * max(abs(slope), 1e-12):
                 return True
@@ -238,9 +289,11 @@ class _Builder:
         snapshot: list[Trendline] = []
         survivors: list[_Line] = []
         close_t, low_t, high_t = \
-            self.close[t], self.low[t], self.high[t]
+            self._close_l[t], self._low_l[t], self._high_l[t]
         max_age = self.cfg.tl_max_age
         max_drift = self.cfg.tl_max_drift_atr * atr
+        rearm = self.cfg.tl_rearm_bars
+        bounce_at = 0.25 * atr
         for ln in self.lines:
             lp = ln.p1 + ln.slope * (t - ln.i1)
             if t - ln.created_at > max_age \
@@ -256,16 +309,19 @@ class _Builder:
                 events.append(TrendlineEvent(
                     kind="break", direction=ln.direction, line_price=lp,
                     touches=ln.touches))
-                snapshot.append(ln.snapshot(state="BROKEN"))
+                snapshot.append(Trendline(
+                    ln.direction, ln.i1, ln.p1, ln.i2, ln.p2,
+                    ln.slope, ln.created_at, ln.touches,
+                    ln.last_touch_at, "BROKEN"))
                 continue
             if near:
-                if ln.bars_away >= self.cfg.tl_rearm_bars \
+                if ln.bars_away >= rearm \
                         and t > ln.created_at:
                     ln.touches += 1
                     ln.last_touch_at = t
                     ln.state = "ACTIVE"
                     rejection = (close_t - lp) * ln.direction
-                    kind = "bounce" if rejection >= 0.25 * atr else "touch"
+                    kind = "bounce" if rejection >= bounce_at else "touch"
                     events.append(TrendlineEvent(
                         kind=kind, direction=ln.direction,
                         line_price=lp, touches=ln.touches))
@@ -273,7 +329,9 @@ class _Builder:
             else:
                 ln.bars_away += 1
             survivors.append(ln)
-            snapshot.append(ln.snapshot())
+            snapshot.append(Trendline(
+                ln.direction, ln.i1, ln.p1, ln.i2, ln.p2, ln.slope,
+                ln.created_at, ln.touches, ln.last_touch_at, ln.state))
         self.lines = survivors
         return TrendlinesState(active=tuple(snapshot),
                                events=tuple(events))

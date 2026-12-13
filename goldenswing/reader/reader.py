@@ -42,6 +42,29 @@ from .state import (
 )
 
 
+def _swing_flags(arr, n, kind):
+    """Vectorised ``_is_swing`` for every centre (perf6): identical
+    comparisons — strict on the left, non-strict on the right, a
+    NaN centre or neighbour fails every comparison either way, and
+    centres without ``n`` bars on both sides are absent."""
+    flags = np.zeros(len(arr), dtype=bool)
+    if not isinstance(n, (int, np.integer)) or isinstance(n, bool) \
+            or n < 1 or len(arr) < 2 * n + 1:
+        return flags
+    v = arr[n:-n]
+    ok = np.isfinite(v)
+    if kind == "high":
+        for k in range(1, n + 1):
+            ok &= v > arr[n - k:len(arr) - n - k]
+            ok &= v >= arr[n + k:len(arr) - n + k]
+    else:
+        for k in range(1, n + 1):
+            ok &= v < arr[n - k:len(arr) - n - k]
+            ok &= v <= arr[n + k:len(arr) - n + k]
+    flags[n:-n] = ok
+    return flags
+
+
 def _latest_active(items, n):
     """Latest ``n`` active items, newest first.  Items are appended
     in created_at order, so a reverse scan collecting actives is
@@ -276,11 +299,12 @@ class MarketReader:
         # "days" (322 fragments vs 267 trading days on the export).
         bar_day = _trading_day_keys(index_utc)
         snap_by_day = self._daily_snapshots(df, bar_day, cfg)
+        # Perf6: day keys as ns ints — list(DatetimeIndex) builds
+        # a Timestamp per bar; grouping/lookup are identical.
+        snap_by_day = {day.value: v for day, v in snap_by_day.items()}
         # Perf3 locals: per-bar list reads instead of
         # DatetimeIndex/ndarray scalar construction.
-        bar_days = list(bar_day)
-        bar_dates = [ts.date() if not pd.isna(ts) else None
-                     for ts in bar_day]
+        bar_days = bar_day.asi8.tolist()
         index_list = list(index_utc)
         atr_list = atr_arr.tolist()
         atr_pct_list = atr_pct.tolist()
@@ -289,6 +313,14 @@ class MarketReader:
         ema9_list = ema9.tolist()
         ema21_list = ema21.tolist()
         ema50_list = ema50.tolist()
+        # Perf6: python-float OHLC for the per-bar loop (identical
+        # values; ndarray scalar reads/conversions dominated) and
+        # precomputed fractal flags for both swing kinds.
+        high_list = high.tolist()
+        low_list = low.tolist()
+        close_list = close.tolist()
+        swing_hi_flags = _swing_flags(high, cfg.fractal_n, "high").tolist()
+        swing_lo_flags = _swing_flags(low, cfg.fractal_n, "low").tolist()
 
         # ---- running structures -------------------------------------------
         swing_highs: list[SwingPoint] = []
@@ -312,6 +344,24 @@ class MarketReader:
         sess_key: tuple | None = None
         sess_hi = sess_lo = float("nan")
 
+        # Perf6 dealing-range monotonic deques: (swing index, price)
+        # for confirmed swings, max for highs / min for lows.  The
+        # snapshot's hs/ls scan is exactly these deques' fronts
+        # after expiring indices older than the lookback (appended
+        # swings are confirmed by construction, and a back-popped
+        # dominated entry expires no later than its dominator).
+        from collections import deque as _deque
+
+        range_hi_dq: _deque = _deque()
+        range_lo_dq: _deque = _deque()
+        range_lookback = cfg.range_lookback
+        fractal_n = cfg.fractal_n
+        max_level_age = cfg.max_level_age
+        max_pool_age = cfg.max_pool_age
+        flip_max_age = cfg.flip_max_age
+        disp_body_atr = cfg.disp_body_atr
+        _isfinite = math.isfinite
+
         states: list[MarketState] = []
 
         last_valid_close = float("nan")
@@ -320,70 +370,104 @@ class MarketReader:
             # Absent ATR (warm-up / corrupt) is 0, never 1e-9:
             # momentum divided by 1e-9 read ~1e10 ATRs and the
             # detector scored "momentum aligned" on warm-up bars.
-            if math.isfinite(atr_list[t]) and atr_list[t] > 0:
-                last_valid_atr = atr_list[t]
+            atr_t = atr_list[t]
+            if _isfinite(atr_t) and atr_t > 0:
+                last_valid_atr = atr_t
             a = last_valid_atr
             if ok_list[t]:
-                last_valid_close = float(close[t])
-            low_t, high_t, close_t = low[t], high[t], close[t]
+                last_valid_close = close_list[t]
+            low_t, high_t, close_t = low_list[t], high_list[t], close_list[t]
 
             # -- 1. mitigation of levels created before t -------------------
+            # Perf6: running lists hold ACTIVE structures only —
+            # terminal ones are filtered out the bar they die
+            # (order preserved; every consumer filtered them out
+            # anyway, snapshots hold their own lists).  The
+            # mitigated_at-is-None guards stay for safety.
+            _died = False
             for g in fvgs:
                 if g.mitigated_at is None and g.created_at < t:
-                    if t - g.created_at > cfg.max_level_age:
+                    if t - g.created_at > max_level_age:
                         g.mitigated_at = t
+                        _died = True
                     elif g.direction == 1 and low_t <= g.bottom:
                         g.mitigated_at = t
+                        _died = True
                     elif g.direction == -1 and high_t >= g.top:
                         g.mitigated_at = t
+                        _died = True
+            if _died:
+                fvgs[:] = [g for g in fvgs if g.mitigated_at is None]
+            _died = False
             for ob in obs:
                 if ob.mitigated_at is None and ob.created_at < t:
-                    if t - ob.created_at > cfg.max_level_age:
+                    if t - ob.created_at > max_level_age:
                         ob.mitigated_at = t
+                        _died = True
                     elif ob.direction == 1 and close_t < ob.bottom:
                         ob.mitigated_at = t
+                        _died = True
                     elif ob.direction == -1 and close_t > ob.top:
                         ob.mitigated_at = t
+                        _died = True
+            if _died:
+                obs[:] = [o for o in obs if o.mitigated_at is None]
 
             # -- 2. liquidity pool interaction (sweep / clear) --------------
+            _died = False
             for p in pools:
                 if p.swept_at is not None or p.cleared_at is not None \
                         or p.created_at >= t:
                     continue
-                if t - p.created_at > cfg.max_pool_age:
+                if t - p.created_at > max_pool_age:
                     p.cleared_at = t
+                    _died = True
                     continue
                 if p.side == "bsl":
                     if high_t > p.price and close_t < p.price:
                         p.swept_at = t
+                        _died = True
                         last_sweep = SweepEvent(
                             index=t, level=p.price, extreme=high_t, direction=-1
                         )
                     elif close_t > p.price:
                         p.cleared_at = t
+                        _died = True
                 else:  # ssl
                     if low_t < p.price and close_t > p.price:
                         p.swept_at = t
+                        _died = True
                         last_sweep = SweepEvent(
                             index=t, level=p.price, extreme=low_t, direction=+1
                         )
                     elif close_t < p.price:
                         p.cleared_at = t
+                        _died = True
+            if _died:
+                pools[:] = [p for p in pools
+                            if p.swept_at is None
+                            and p.cleared_at is None]
 
             # -- 3. fractal swing confirmation ------------------------------
-            i = t - cfg.fractal_n
-            if i >= cfg.fractal_n:
-                if self._is_swing(high, i, cfg.fractal_n, "high"):
-                    sp = SwingPoint(price=float(high[i]), index=i,
+            i = t - fractal_n
+            if i >= fractal_n:
+                if swing_hi_flags[i]:
+                    sp = SwingPoint(price=high_list[i], index=i,
                                     confirmed_at=t, kind="high")
                     swing_highs.append(sp)
                     last_sh, sh_broken = sp, False
+                    while range_hi_dq and range_hi_dq[-1][1] <= sp.price:
+                        range_hi_dq.pop()
+                    range_hi_dq.append((i, sp.price))
                     self._add_pool(pools, sp.price, "bsl", t, a, cfg)
-                if self._is_swing(low, i, cfg.fractal_n, "low"):
-                    sp = SwingPoint(price=float(low[i]), index=i,
+                if swing_lo_flags[i]:
+                    sp = SwingPoint(price=low_list[i], index=i,
                                     confirmed_at=t, kind="low")
                     swing_lows.append(sp)
                     last_sl, sl_broken = sp, False
+                    while range_lo_dq and range_lo_dq[-1][1] >= sp.price:
+                        range_lo_dq.pop()
+                    range_lo_dq.append((i, sp.price))
                     self._add_pool(pools, sp.price, "ssl", t, a, cfg)
 
             # -- 4. structure break on close --------------------------------
@@ -424,50 +508,58 @@ class MarketReader:
                         swing_index=last_sl.index if last_sl else t))
             # deactivate flip levels that price has reclaimed (closed back
             # beyond the level = the flip failed) or that are too old
+            _died = False
             for fl in flips:
                 if not fl.active:
                     continue
-                if t - fl.broken_at > cfg.flip_max_age:
+                if t - fl.broken_at > flip_max_age:
                     fl.active = False
+                    _died = True
                 elif fl.direction == -1 and close_t > fl.price + 0.2 * a:
-                    fl.active = False  # reclaimed: not resistance anymore
+                    fl.active = False  # reclaimed
+                    _died = True
                 elif fl.direction == 1 and close_t < fl.price - 0.2 * a:
-                    fl.active = False  # lost: not support anymore
+                    fl.active = False  # lost
+                    _died = True
+            if _died:
+                flips[:] = [f for f in flips if f.active]
 
             # -- 5. fair value gap creation (candles t-2, t-1, t) -----------
             if t >= 2:
-                if low_t > high[t - 2]:
-                    fvgs.append(FairValueGap(top=float(low_t),
-                                             bottom=float(high[t - 2]),
+                if low_t > high_list[t - 2]:
+                    fvgs.append(FairValueGap(top=low_t,
+                                             bottom=high_list[t - 2],
                                              direction=+1, created_at=t))
-                    if br_list[t] >= cfg.disp_body_atr:
+                    if br_list[t] >= disp_body_atr:
                         last_bull_disp_fvg = t
-                elif high_t < low[t - 2]:
-                    fvgs.append(FairValueGap(top=float(low[t - 2]),
-                                             bottom=float(high_t),
+                elif high_t < low_list[t - 2]:
+                    fvgs.append(FairValueGap(top=low_list[t - 2],
+                                             bottom=high_t,
                                              direction=-1, created_at=t))
-                    if br_list[t] <= -cfg.disp_body_atr:
+                    if br_list[t] <= -disp_body_atr:
                         last_bear_disp_fvg = t
 
             # -- 5b. displacement candle tracking ---------------------------
-            if br_list[t] >= cfg.disp_body_atr:
+            if br_list[t] >= disp_body_atr:
                 last_bull_disp = t
-            if br_list[t] <= -cfg.disp_body_atr:
+            if br_list[t] <= -disp_body_atr:
                 last_bear_disp = t
 
             # -- 6. session range -------------------------------------------
             # A corrupt bar is absent: it neither starts nor extends
             # the session range (max(nan, x) poisoned it forever).
-            key = (bar_dates[t], sess_names[t])
+            # Perf6: normalised day timestamp groups identically
+            # to its calendar date; no per-bar date() construction.
+            key = (bar_days[t], sess_names[t])
             if key != sess_key:
                 sess_key = key
-                sess_hi = float(high_t) if ok_list[t] else float("nan")
-                sess_lo = float(low_t) if ok_list[t] else float("nan")
+                sess_hi = high_t if ok_list[t] else float("nan")
+                sess_lo = low_t if ok_list[t] else float("nan")
             elif ok_list[t]:
-                sess_hi = float(high_t) if not math.isfinite(sess_hi) \
-                    else max(sess_hi, float(high_t))
-                sess_lo = float(low_t) if not math.isfinite(sess_lo) \
-                    else min(sess_lo, float(low_t))
+                sess_hi = high_t if not _isfinite(sess_hi) \
+                    else max(sess_hi, high_t)
+                sess_lo = low_t if not _isfinite(sess_lo) \
+                    else min(sess_lo, low_t)
 
             # -- 6b. compaction (perf lane 2026-12-12) ----------------------
             # Inactive structures never reactivate (swept/cleared/
@@ -477,12 +569,8 @@ class MarketReader:
             # Without this every bar rescans every structure ever
             # created — quadratic on a 10k-bar M5 frame.
             if t % 128 == 127:
-                pools[:] = [p for p in pools
-                            if p.swept_at is None
-                            and p.cleared_at is None]
-                fvgs[:] = [g for g in fvgs if g.mitigated_at is None]
-                obs[:] = [o for o in obs if o.mitigated_at is None]
-                flips[:] = [f for f in flips if f.active]
+                # pools/fvgs/obs/flips are active-only already
+                # (perf6 death-filter); swings still compact here.
                 for _sw in (swing_highs, swing_lows):
                     _keep_from = 0
                     while (_keep_from < len(_sw) - 8
@@ -495,22 +583,34 @@ class MarketReader:
             # -- 7. snapshot -------------------------------------------------
             d_bias, d_trend, d_sh, d_sl = snap_by_day.get(
                 bar_days[t], (0, "range", None, None))
+            _range_floor = t - range_lookback
+            while range_hi_dq and range_hi_dq[0][0] < _range_floor:
+                range_hi_dq.popleft()
+            while range_lo_dq and range_lo_dq[0][0] < _range_floor:
+                range_lo_dq.popleft()
+            _range = (range_hi_dq[0][1], range_lo_dq[0][1]) \
+                if range_hi_dq and range_lo_dq else None
             states.append(
                 self._snapshot(
                     t=t, ts=index_list[t],
                     # Corrupt bar: close is the last honest close
                     # (known at t), NaN only before any valid bar.
                     close=last_valid_close,
-                    atr=atr_list[t] if math.isfinite(atr_list[t])
-                    and atr_list[t] > 0 else 0.0,
+                    atr=atr_t if _isfinite(atr_t) and atr_t > 0 else 0.0,
                     trend=trend, swing_highs=swing_highs, swing_lows=swing_lows,
                     pools=pools, fvgs=fvgs, obs=obs, last_event=last_event,
                     last_sweep=last_sweep, atr_pct=atr_pct_list[t],
-                    momentum=float((close_t - close[t - 10]) / a)
+                    momentum=(close_t - close_list[t - 10]) / a
                     if t >= 10 and a > 0 and ok_list[t] and ok_list[t - 10] else 0.0,
                     body=br_list[t],
-                    bull_disp=max(0.0, max(br_list[max(0, t - 2):t + 1])),
-                    bear_disp=max(0.0, max(-v for v in br_list[max(0, t - 2):t + 1])),
+                    # br is nan_to_num'd finite, so the 3-bar
+                    # slice max is the direct max (perf6).
+                    bull_disp=max(0.0, br_list[t],
+                                  br_list[t - 1] if t >= 1 else 0.0,
+                                  br_list[t - 2] if t >= 2 else 0.0),
+                    bear_disp=max(0.0, -br_list[t],
+                                  -br_list[t - 1] if t >= 1 else 0.0,
+                                  -br_list[t - 2] if t >= 2 else 0.0),
                     session=sess_names[t], killzone=sess_kz[t],
                     sess_hi=sess_hi, sess_lo=sess_lo, high=high, low=low,
                     trend_since=trend_since,
@@ -522,7 +622,7 @@ class MarketReader:
                     daily_swing_high=d_sh, daily_swing_low=d_sl,
                     ema_stack=(1 if ema9_list[t] > ema21_list[t] > ema50_list[t] else
                                -1 if ema9_list[t] < ema21_list[t] < ema50_list[t] else 0),
-                    flips=flips, cfg=cfg,
+                    flips=flips, cfg=cfg, _range=_range,
                 )
             )
 
@@ -563,6 +663,8 @@ class MarketReader:
         d_ema = indicators.ema(d_close, cfg.daily_ema_period)
         n = cfg.daily_fractal_n
 
+        d_hi_flags = _swing_flags(d_high, n, "high").tolist()
+        d_lo_flags = _swing_flags(d_low, n, "low").tolist()
         snaps: dict = {}
         trend = "range"
         last_sh: float | None = None
@@ -584,9 +686,9 @@ class MarketReader:
             # complete day j: fractal swing centred at j-n confirms now
             i = j - n
             if i >= n:
-                if self._is_swing(d_high, i, n, "high"):
+                if d_hi_flags[i]:
                     last_sh, sh_broken = float(d_high[i]), False
-                if self._is_swing(d_low, i, n, "low"):
+                if d_lo_flags[i]:
                     last_sl, sl_broken = float(d_low[i]), False
             # daily structure break on day j's close
             if last_sh is not None and not sh_broken and d_close[j] > last_sh:
@@ -639,30 +741,41 @@ class MarketReader:
                   bear_disp_age=None, bull_disp_fvg_age=None,
                   bear_disp_fvg_age=None, daily_trend="range", daily_bias=0,
                   daily_swing_high=None, daily_swing_low=None,
-                  ema_stack=0, flips=None, cfg=None) -> MarketState:
+                  ema_stack=0, flips=None, cfg=None,
+                  _range="unset") -> MarketState:
         # cfg: the read's already-sanitized config (perf3 —
         # re-sanitizing per bar dominated the snapshot);
         # external callers omit it and get the same sanitize.
         if cfg is None:
             cfg = self.cfg.sanitized()
-        # heapq nsmallest/nlargest are documented equivalent
-        # to sorted(...)[:6] including tie order (perf3).
-        above = _nsmallest(
-            6, (p for p in pools if p.swept_at is None
-                and p.cleared_at is None and p.price > close),
-            key=_POOL_PRICE)
-        below = _nlargest(
-            6, (p for p in pools if p.swept_at is None
-                and p.cleared_at is None and p.price < close),
-            key=_POOL_PRICE)
+        # Perf6: one partition pass over pools (order preserved,
+        # so nsmallest/nlargest tie order is identical), instead
+        # of two generator scans feeding heapq.
+        _above_c: list = []
+        _below_c: list = []
+        for p in pools:
+            if p.swept_at is None and p.cleared_at is None:
+                if p.price > close:
+                    _above_c.append(p)
+                elif p.price < close:
+                    _below_c.append(p)
+        above = _nsmallest(6, _above_c, key=_POOL_PRICE)
+        below = _nlargest(6, _below_c, key=_POOL_PRICE)
 
-        # dealing range from confirmed swings inside the lookback
-        hs = [s.price for s in swing_highs
-              if s.index >= t - cfg.range_lookback and s.confirmed_at <= t]
-        ls = [s.price for s in swing_lows
-              if s.index >= t - cfg.range_lookback and s.confirmed_at <= t]
-        if hs and ls:
-            r_hi, r_lo = max(hs), min(ls)
+        # dealing range from confirmed swings inside the lookback;
+        # read() passes its monotonic-deque fronts as _range (a
+        # tuple, or None when either side is empty and the window
+        # fallback applies).  External callers omit it.
+        if _range == "unset":
+            hs = [s.price for s in swing_highs
+                  if s.index >= t - cfg.range_lookback
+                  and s.confirmed_at <= t]
+            ls = [s.price for s in swing_lows
+                  if s.index >= t - cfg.range_lookback
+                  and s.confirmed_at <= t]
+            _range = (max(hs), min(ls)) if hs and ls else None
+        if _range is not None:
+            r_hi, r_lo = _range
         else:
             w = slice(max(0, t - 50), t + 1)
             hw = high[w][np.isfinite(high[w])]
@@ -671,7 +784,7 @@ class MarketReader:
             r_lo = float(np.min(lw)) if len(lw) else float("nan")
         if np.isfinite(r_hi) and np.isfinite(r_lo) and r_hi > r_lo \
                 and np.isfinite(close):
-            eq = float(np.clip((close - r_lo) / (r_hi - r_lo), 0.0, 1.0))
+            eq = min(1.0, max(0.0, (close - r_lo) / (r_hi - r_lo)))
         else:
             eq = 0.5
         zone = "premium" if eq > 0.62 else "discount" if eq < 0.38 else "equilibrium"
