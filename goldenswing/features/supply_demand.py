@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from .common import ohlcv_arrays
+from .common import finite_positive, ohlcv_arrays
 from .config import FeatureConfig
 from .state import SDZone, ZonesState
 
@@ -55,12 +55,16 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
     out: list[ZonesState] = []
 
     for t in range(n):
-        atr_t = states[t].atr if states[t].atr > 0 else 1e-9
+        atr_ok = finite_positive(states[t].atr)
+        atr_t = states[t].atr if atr_ok else float("nan")
 
         # ---- update live zones with bar t ------------------------------
         survivors: list[_Zone] = []
         for z in zones:
             if t - z.created_at > cfg.sd_max_age:
+                continue
+            if not a["valid"][t]:
+                survivors.append(z)     # corrupt bar: no verdict
                 continue
             if z.direction == 1:      # demand: support below/around price
                 if close[t] < z.bottom:
@@ -78,7 +82,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
 
         # ---- detect a new zone departing at bar t ----------------------
         body = close[t] - open_[t]
-        if abs(body) >= cfg.sd_depart_body_atr * atr_t:
+        if atr_ok and a["valid"][t] \
+                and abs(body) >= cfg.sd_depart_body_atr * atr_t:
             d = 1 if body > 0 else -1
             base: list[int] = []
             j = t - 1
@@ -88,7 +93,9 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                 # that qualified the departure), never 1e-9 —
                 # that made every base body "too big" and no zone
                 # could form in the first ATR window.
-                b_atr = states[j].atr if states[j].atr > 1e-9 else atr_t
+                # > 1e-9 excludes the reader's warm-up ATR sentinel
+                b_atr = states[j].atr if finite_positive(states[j].atr) \
+                    and states[j].atr > 1e-9 else atr_t
                 if abs(close[j] - open_[j]) <= cfg.sd_base_body_atr * b_atr:
                     base.append(j)
                     j -= 1
@@ -114,21 +121,26 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                         top=base_hi, bottom=base_lo, direction=d,
                         created_at=t, base_bars=len(base),
                         departure=abs(body) / atr_t))
-                    zones = zones[-cfg.sd_max_zones:]
+                    # zones[-0:] is the WHOLE list — cap 0 means none
+                    zones = zones[-cfg.sd_max_zones:] \
+                        if cfg.sd_max_zones > 0 else []
 
         # ---- snapshot ----------------------------------------------------
         c = float(close[t])
         sup = [z for z in zones if z.direction == -1]
         dem = [z for z in zones if z.direction == 1]
-        n_sup = min(sup, key=lambda z: _edge_dist(c, z), default=None)
-        n_dem = min(dem, key=lambda z: _edge_dist(c, z), default=None)
+        if finite_positive(c):
+            n_sup = min(sup, key=lambda z: _edge_dist(c, z), default=None)
+            n_dem = min(dem, key=lambda z: _edge_dist(c, z), default=None)
+        else:
+            n_sup = n_dem = None
         out.append(ZonesState(
             nearest_supply=n_sup.snapshot() if n_sup else None,
             nearest_demand=n_dem.snapshot() if n_dem else None,
             supply_dist_atr=(_edge_dist(c, n_sup) / atr_t
-                             if n_sup else float("nan")),
+                             if n_sup and atr_ok else float("nan")),
             demand_dist_atr=(_edge_dist(c, n_dem) / atr_t
-                             if n_dem else float("nan")),
+                             if n_dem and atr_ok else float("nan")),
             in_supply=bool(n_sup and n_sup.bottom <= c <= n_sup.top),
             in_demand=bool(n_dem and n_dem.bottom <= c <= n_dem.top),
             # full live list — the AOC family clusters these (Phase 4.5)

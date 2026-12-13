@@ -46,9 +46,13 @@ below.
 """
 from __future__ import annotations
 
+import math
+
 
 def _near(price: float | None, target: float, tol: float) -> bool:
-    return price is not None and abs(price - target) <= tol
+    return price is not None and math.isfinite(price) \
+        and math.isfinite(target) and math.isfinite(tol) and tol >= 0 \
+        and abs(price - target) <= tol
 
 
 def _zone_dist(s, bottom: float, top: float) -> float:
@@ -108,6 +112,8 @@ def fib_gate(s, fs, d: int, kind: str) -> list:
         H1 structure has NOT flipped against the trade;
     (d) HTF agrees: daily bias or the MTF D1 bias points with ``d``.
     """
+    if d not in (1, -1) or fs is None:
+        return []
     f = fs.fib
     in_ote = (d == 1 and f.in_ote_long) or (d == -1 and f.in_ote_short)
     if not in_ote:
@@ -117,6 +123,9 @@ def fib_gate(s, fs, d: int, kind: str) -> list:
         return []                       # leg never broke structure
     if s.bias == -d:
         return []                       # structure flipped against us
+    if not (math.isfinite(s.momentum) and math.isfinite(s.atr)
+            and s.atr > 0 and math.isfinite(s.close)):
+        return []                       # corrupt read: silent
     if s.momentum * d > 0.35:
         return []                       # still extending, not pulling back
     htf_agrees = s.daily_bias == d or fs.mtf.d1_bias == d
@@ -139,11 +148,16 @@ def fib_gate(s, fs, d: int, kind: str) -> list:
 def zones_gate(s, fs, d: int, kind: str) -> list:
     """Zones speak only when FRESH, daily-bias aligned, and arrived
     at properly (slowing approach, no knife-through)."""
+    if d not in (1, -1) or fs is None:
+        return []
     z = fs.zones
     if s.daily_bias != d:
         return []                       # (b) daily bias must agree
+    if not (math.isfinite(s.momentum) and math.isfinite(s.body_ratio)):
+        return []
     slowing = abs(s.momentum) <= 1.0 and abs(s.body_ratio) <= 0.8
-    knife = (s.bear_disp_3 if d == 1 else s.bull_disp_3) >= 1.2
+    disp_opp = s.bear_disp_3 if d == 1 else s.bull_disp_3
+    knife = math.isfinite(disp_opp) and disp_opp >= 1.2
     if d == 1:
         zn = z.nearest_demand
         at = z.in_demand or (zn is not None
@@ -180,6 +194,8 @@ def ichimoku_gate(s, fs, d: int, kind: str) -> list:
     """Ichimoku speaks as CONTEXT: the D1 cloud is the bias vote; the
     H1 cloud may confirm entries only in an expansion phase — never
     inside a base/consolidation."""
+    if d not in (1, -1) or fs is None:
+        return []
     i = fs.ichimoku
     out = []
     # (a) regime vote from the DAILY cloud
@@ -216,6 +232,8 @@ def patterns_gate(s, fs, d: int, kind: str) -> list:
     Phase 4.5 repair: "major level" is an AOC pivot zone (>= 3
     independent families agreeing) — the old pool-proximity test
     let nearly every pattern through on H1."""
+    if d not in (1, -1) or fs is None:
+        return []
     p = fs.patterns
     disp = s.bull_disp_3 if d == 1 else s.bear_disp_3
     ev = s.last_structure_event
@@ -229,7 +247,8 @@ def patterns_gate(s, fs, d: int, kind: str) -> list:
     # preceded the pattern — the >=3-legs requirement, proxied by
     # range span since pattern instances carry no leg count)
     span = s.range_high - s.range_low
-    if s.atr <= 0 or span != span or span < 5.0 * s.atr:
+    if not (math.isfinite(s.atr) and s.atr > 0) \
+            or not math.isfinite(span) or span < 5.0 * s.atr:
         return []
     tol = 0.35 * s.atr
     out = []
@@ -237,7 +256,7 @@ def patterns_gate(s, fs, d: int, kind: str) -> list:
         if x.status != "broken":
             continue                    # pattern alone never scores
         height = abs(x.extreme - x.neckline)
-        if height < 1.5 * s.atr:
+        if not math.isfinite(height) or height < 1.5 * s.atr:
             continue
         if not (_aoc_major_level(fs, x.extreme, tol)
                 or _aoc_major_level(fs, x.neckline, tol)):
@@ -257,6 +276,8 @@ def footprints_gate(s, fs, d: int, kind: str) -> list:
     the retail-chase caution applies only at climax extremes.  CTA
     is not scored here at all: its information is the trend itself,
     which the core score already owns (Phase-3 dilution diagnosis)."""
+    if d not in (1, -1) or fs is None:
+        return []
     f = fs.footprints
     out = []
     if f.institutional_dir == d:
@@ -276,8 +297,9 @@ def footprints_gate(s, fs, d: int, kind: str) -> list:
     elif f.institutional_dir == -d:
         out.append((-4.0, "institutional signature AGAINST the move"))
     if f.retail_chase == d and fs.volume.climax:
-        extreme = (d == 1 and s.eq_position >= 0.88) or \
-            (d == -1 and s.eq_position <= 0.12)
+        extreme = math.isfinite(s.eq_position) and (
+            (d == 1 and s.eq_position >= 0.88) or
+            (d == -1 and s.eq_position <= 0.12))
         if extreme:
             out.append((-5.0, "retail chase at a climax extreme — the "
                                "crowd is late; do not join the chase"))
@@ -290,6 +312,8 @@ def footprints_gate(s, fs, d: int, kind: str) -> list:
 # --------------------------------------------------------------------- MTF
 def mtf_gate(s, fs, d: int, kind: str) -> list:
     """MTF confirms modestly — it never re-buys trend points."""
+    if d not in (1, -1) or fs is None:
+        return []
     m = fs.mtf
     if m.aligned_count(d) == 2:
         return [(3.0, "D1 + H4 both aligned (MTF confirmation)")]
@@ -300,6 +324,8 @@ def mtf_cap(s, fs, d: int) -> float | None:
     """The veto half of MTF: both HTFs strongly opposed caps the
     score below the golden threshold — the trade may still be seen,
     it may not be called a Golden Swing."""
+    if d not in (1, -1) or fs is None:
+        return None
     m = fs.mtf
     if m.opposed_count(d) == 2:
         return 59.0
@@ -321,8 +347,14 @@ def trendlines_score(s, fs, d: int, kind: str) -> list:
     - merely sitting near a validated line in trend direction earns a
       small proximity credit.
     """
+    if d not in (1, -1) or fs is None:
+        return []
     tl = fs.trendlines
+    if not (math.isfinite(s.atr) and s.atr > 0
+            and math.isfinite(s.close)):
+        return []
     disp = s.bull_disp_3 if d == 1 else s.bear_disp_3
+    disp = disp if math.isfinite(disp) else 0.0
     out = []
     for ev in tl.events:
         if ev.kind == "bounce":
@@ -389,10 +421,15 @@ def aoc_gate(s, fs, d: int, kind: str) -> list:
     Outside both situations the family is silent: no bonus, no
     penalty.
     """
+    if d not in (1, -1) or fs is None:
+        return []
     ao = fs.aoc if fs is not None else None
     if ao is None or not ao.zones:
         return []
-    tol = 0.35 * s.atr if s.atr and s.atr > 0 else 0.0
+    if not (math.isfinite(s.atr) and s.atr > 0
+            and math.isfinite(s.close)):
+        return []
+    tol = 0.35 * s.atr
     close = s.close
     out = []
     entry = _aoc_entry_support(ao, d, close, tol)
@@ -432,6 +469,8 @@ def divergence_gate(s, fs, d: int, kind: str) -> list:
       momentum disagrees with the trade.
     Outside both situations the family is silent.
     """
+    if d not in (1, -1) or fs is None:
+        return []
     dv = fs.divergence if fs is not None else None
     if dv is None or not dv.divergences:
         return []

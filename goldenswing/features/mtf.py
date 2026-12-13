@@ -14,28 +14,32 @@ import numpy as np
 import pandas as pd
 
 from ..reader.reader import MarketReader
+from .common import bar_duration, cleaned_frame, finite_positive
 from .state import MTFState
 
 _AGG = {"open": "first", "high": "max", "low": "min", "close": "last",
-        "volume": "sum"}
+        "volume": lambda s: s.sum(min_count=1)}
 _SPANS = {"4h": pd.Timedelta(hours=4), "1D": pd.Timedelta(days=1)}
 
 
 def _htf_states(df: pd.DataFrame, rule: str):
     """(known_at array, trend list, bias list, swing-high list,
     swing-low list) for one resampled timeframe."""
-    sub = df.resample(rule, origin="start_day").agg(_AGG).dropna(
-        subset=["open", "high", "low", "close"])
+    sub = cleaned_frame(df).resample(rule, origin="start_day").agg(
+        _AGG).dropna(subset=["open", "high", "low", "close"])
     if len(sub) == 0:
         return None
     states = MarketReader().read(sub)
     known_at = (sub.index + _SPANS[rule]).to_numpy()
     trends = [s.trend for s in states]
-    biases = [s.bias for s in states]
-    shs = [s.recent_swing_highs[-1].price if s.recent_swing_highs else None
-           for s in states]
-    sls = [s.recent_swing_lows[-1].price if s.recent_swing_lows else None
-           for s in states]
+    biases = [s.bias if s.bias in (1, -1) else 0 for s in states]
+    def _swing_price(swings):
+        if not swings:
+            return None
+        p = swings[-1].price
+        return float(p) if finite_positive(p) else None
+    shs = [_swing_price(s.recent_swing_highs) for s in states]
+    sls = [_swing_price(s.recent_swing_lows) for s in states]
     return known_at, trends, biases, shs, sls
 
 
@@ -44,7 +48,7 @@ def _map(h1_index: pd.DatetimeIndex, packed) -> list[tuple]:
     if packed is None:
         return [("range", 0, None, None)] * n
     known_at, trends, biases, shs, sls = packed
-    keys = (h1_index + pd.Timedelta(hours=1)).to_numpy()
+    keys = (h1_index + bar_duration(h1_index)).to_numpy()
     pos = np.searchsorted(known_at, keys, side="right") - 1
     out = []
     for p in pos:
@@ -58,7 +62,10 @@ def _map(h1_index: pd.DatetimeIndex, packed) -> list[tuple]:
 def compute(df: pd.DataFrame, states, cfg) -> list[MTFState]:
     idx = df.index
     if not isinstance(idx, pd.DatetimeIndex):
-        idx = pd.to_datetime(idx, utc=True)
+        try:
+            idx = pd.to_datetime(idx, utc=True)
+        except (ValueError, TypeError):
+            return [MTFState() for _ in states]
     df = df.copy()
     df.index = idx
     h4 = _map(idx, _htf_states(df, "4h"))
@@ -71,6 +78,7 @@ def compute(df: pd.DataFrame, states, cfg) -> list[MTFState]:
             h4_trend=h4t, h4_bias=h4b, d1_trend=d1t, d1_bias=d1b,
             h4_swing_high=h4sh, h4_swing_low=h4sl,
             d1_swing_high=d1sh, d1_swing_low=d1sl,
-            alignment=float(np.mean([d1b, h4b, s.bias])),
+            alignment=float(np.mean(
+                [d1b, h4b, s.bias if s.bias in (1, -1) else 0])),
         ))
     return out

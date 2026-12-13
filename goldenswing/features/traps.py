@@ -102,6 +102,30 @@ class TrapParams:
     use_beyond_fvg: bool = True
     use_inv_fvg: bool = True
 
+    def __post_init__(self):
+        """Degenerate params sanitize: atr_len 0 divided by zero,
+        swing_len -1 crashed rolling, NaN volume multiple silently
+        disabled confirmation.  Defaults/clamps, never a crash."""
+        import math
+        from dataclasses import fields as _fields
+        defaults = {f.name: f.default for f in _fields(self)}
+        for name, lo in (("swing_len", 1), ("atr_len", 1), ("vol_len", 1),
+                         ("trap_memory_bars", 0), ("brk_lookback", 0),
+                         ("zone_max_age", 0), ("max_inv_fvgs", 0)):
+            try:
+                v = int(getattr(self, name))
+            except (TypeError, ValueError, OverflowError):
+                v = defaults[name]
+            setattr(self, name, max(lo, v))
+        for name in ("trap_vol_mult", "fvg_min_pct", "fvg_atr_scale"):
+            try:
+                v = float(getattr(self, name))
+            except (TypeError, ValueError):
+                v = float(defaults[name])
+            if not math.isfinite(v) or v < 0:
+                v = float(defaults[name])
+            setattr(self, name, v)
+
 
 # ── internal primitives (same recipes as the godce ports) ───────────
 
@@ -120,11 +144,19 @@ def _atr(h: np.ndarray, l: np.ndarray, c: np.ndarray, n: int) -> np.ndarray:
 
 def _confirmed_pivots(x: np.ndarray, swing_len: int, high: bool) -> np.ndarray:
     """``swing_len``-bar fractal pivots, positioned at the confirmation
-    bar (pine ``ta.pivothigh/ta.pivotlow`` semantics)."""
+    bar (pine ``ta.pivothigh/ta.pivotlow`` semantics).  The centred
+    window is only a *labelling* device: the value is shifted to its
+    confirmation bar, so nothing is known before it could be.  A
+    window containing a corrupt bar confirms nothing."""
+    swing_len = max(1, int(swing_len))
     w = 2 * swing_len + 1
     s = pd.Series(x)
     roll = s.rolling(w, center=True, min_periods=w)
     is_p = (s == roll.max()).to_numpy() if high else (s == roll.min()).to_numpy()
+    ok = np.isfinite(x) & (x > 0)
+    window_ok = pd.Series(ok.astype(float)).rolling(
+        w, center=True, min_periods=w).sum().to_numpy() == w
+    is_p = is_p & window_ok
     return pd.Series(np.where(is_p, x, np.nan)).shift(swing_len).to_numpy()
 
 
@@ -174,13 +206,22 @@ def compute_trap_features(df: pd.DataFrame,
     missing = [c for c in need if c not in df.columns]
     if missing:
         raise ValueError(f"compute_trap_features: missing columns {missing}")
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise TypeError(
+            "compute_trap_features: DatetimeIndex required (UTC)")
 
     n = len(df)
-    O = df["open"].to_numpy(dtype=float)
-    H = df["high"].to_numpy(dtype=float)
-    L = df["low"].to_numpy(dtype=float)
-    C = df["close"].to_numpy(dtype=float)
-    V = df["volume"].to_numpy(dtype=float)
+    if n == 0:
+        return pd.DataFrame(
+            {name: pd.Series([], index=df.index, dtype=bool)
+             for name in COLUMNS}, index=df.index)[list(COLUMNS)]
+    # corrupt bars are absent: sanitized arrays make every trap
+    # comparison against them false instead of minting a signal
+    from .common import cleaned_frame, ohlcv_arrays
+    _a = ohlcv_arrays(df)
+    O, H, L, C, V = _a["open"], _a["high"], _a["low"], _a["close"], \
+        _a["volume"]
+    df = cleaned_frame(df)
 
     # ── vectorized precomputes ──
     atr = _atr(H, L, C, P.atr_len)
@@ -220,9 +261,9 @@ def compute_trap_features(df: pd.DataFrame,
 
     for i in range(n):
         a = atr[i]
-        a_ok = not np.isnan(a) and a > 0
+        a_ok = np.isfinite(a) and a > 0
         vs = vol_sma[i]
-        v_ok = not np.isnan(vs) and vs > 0
+        v_ok = np.isfinite(vs) and vs > 0 and np.isfinite(V[i])
 
         # last confirmed pivots (registered at the confirmation bar)
         if not np.isnan(PH[i]):

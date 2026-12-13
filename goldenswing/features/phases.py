@@ -40,7 +40,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .common import ohlcv_arrays, rolling_max, rolling_min
+from .common import finite_positive, ohlcv_arrays, rolling_max, rolling_min
 from .config import FeatureConfig
 from .state import PhaseState
 
@@ -57,18 +57,21 @@ def _fallback_manipulation(s, t: int, cfg: FeatureConfig):
     ev = s.last_structure_event
     if ev is None or ev.kind not in ("BOS", "CHOCH"):
         return None
-    if s.structure_event_age is None \
-            or s.structure_event_age > cfg.amd_fallback_bos_age:
+    def _age_ok(age, cap):
+        return age is not None and finite_positive(age + 1) \
+            and 0 <= age <= cap
+    if not _age_ok(s.structure_event_age, cfg.amd_fallback_bos_age):
         return None
     d = ev.direction
+    if d not in (1, -1):
+        return None
     sw = s.last_sweep
-    if sw is None or s.sweep_age is None \
-            or s.sweep_age > cfg.amd_fallback_sweep_age \
+    if sw is None or not _age_ok(s.sweep_age, cfg.amd_fallback_sweep_age) \
             or sw.direction != d:
         return None
     fresh = [g for g in s.active_fvgs
              if g.direction == d
-             and (t - g.created_at) <= cfg.amd_fallback_fvg_age]
+             and 0 <= (t - g.created_at) <= cfg.amd_fallback_fvg_age]
     if not fresh:
         return None
     evidence = (
@@ -104,15 +107,17 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[PhaseState]:
     out: list[PhaseState] = []
     for t in range(n):
         s = states[t]
-        atr = s.atr if s.atr > 0 else 1e-9
+        # inf ATR made width/drift 0 — a fabricated base
+        atr = s.atr if finite_positive(s.atr) else float("nan")
         event: str | None = None
         event_dir = 0
 
         base_candidate = False
-        if t >= w:
+        if t >= w and np.isfinite(atr) and a["valid"][t]:
             width = (r_hi[t] - r_lo[t]) / atr
             drift = abs(close[t] - close[t - w]) / atr
-            base_candidate = width <= cfg.amd_base_width_atr \
+            base_candidate = np.isfinite(width) and np.isfinite(drift) \
+                and width <= cfg.amd_base_width_atr \
                 and drift <= cfg.amd_base_drift_atr
 
         def enter_base() -> None:
@@ -149,7 +154,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[PhaseState]:
         elif in_base:
             # manipulation: a sweep through a base extreme this bar
             sw = s.last_sweep
-            if sw is not None and s.sweep_age == 0:
+            if sw is not None and s.sweep_age == 0 \
+                    and finite_positive(sw.extreme) and np.isfinite(atr):
                 if sw.direction == 1 and sw.extreme <= base_lo + 0.25 * atr:
                     phase, phase_start = "manipulation", t
                     manip_dir, manip_left = 1, cfg.amd_manip_bars

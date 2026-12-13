@@ -76,7 +76,15 @@ _MAX_SPAN_ATR = 1.0
 
 
 def _recency(age: int, half_life: float) -> float:
-    age = max(0, age)
+    # half_life 0 crashed, negative made recency explode past 1
+    if not math.isfinite(half_life) or half_life <= 0:
+        return 0.5
+    try:
+        age = max(0, float(age))
+    except (TypeError, ValueError):
+        return 0.5
+    if not math.isfinite(age):
+        return 0.5
     return 0.5 + 0.5 * (2.0 ** (-age / half_life))
 
 
@@ -96,16 +104,24 @@ def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
 
     def add(family: str, price: float, weight: float, created_at: int,
             timeless: bool = False) -> None:
-        if price != price:                    # NaN guard
+        # inf/negative levels and inf weights minted inf-score zones
+        if not (math.isfinite(price) and price > 0
+                and math.isfinite(weight) and weight >= 0):
             return
-        rec = 1.0 if timeless else _recency(t - created_at, hl)
+        try:
+            age = t - float(created_at)
+        except (TypeError, ValueError):
+            return
+        rec = 1.0 if timeless else _recency(age, hl)
         out.append(AOCMember(family=family, price=float(price),
                              weight=weight, recency=rec))
 
     # liquidity pools (the list holds only pools live at this bar)
     for pool in list(s.pools_above) + list(s.pools_below):
+        strength = pool.strength
+        strength = strength if math.isfinite(strength) else 1
         add("pool", pool.price,
-            _POOL_W + _POOL_STRENGTH_W * max(1, pool.strength),
+            _POOL_W + _POOL_STRENGTH_W * max(1, strength),
             pool.created_at)
 
     # supply / demand zones (the full live list, not just the nearest)
@@ -136,7 +152,7 @@ def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
         add("daily", s.daily_swing_high, _DAILY_W, 0, timeless=True)
     if s.daily_swing_low is not None:
         add("daily", s.daily_swing_low, _DAILY_W, 0, timeless=True)
-    if s.range_high == s.range_high and s.range_low == s.range_low:
+    if math.isfinite(s.range_high) and math.isfinite(s.range_low):
         add("eq", 0.5 * (s.range_high + s.range_low), _EQ_W, 0,
             timeless=True)
 
@@ -148,6 +164,12 @@ def cluster(levels: list[AOCMember], tol: float,
     """Greedy price-ordered clustering: a level joins the open cluster
     when it sits within ``tol`` of the last member, unless that would
     push the cluster wider than ``max_span``."""
+    if not (math.isfinite(tol) and tol >= 0
+            and math.isfinite(max_span) and max_span >= 0):
+        return []
+    levels = [m for m in levels
+              if math.isfinite(m.price) and m.price > 0
+              and math.isfinite(m.weight) and math.isfinite(m.recency)]
     clusters: list[list[AOCMember]] = []
     for m in sorted(levels, key=lambda m: m.price):
         if clusters and m.price - clusters[-1][-1].price <= tol \
@@ -179,7 +201,10 @@ def compute(df, states, cfg: FeatureConfig,
     out: list[AOCState] = []
     for t in range(n):
         s = states[t]
-        atr_t = s.atr if s.atr and s.atr > 0 else 1e-9
+        if not (math.isfinite(s.atr) and s.atr > 0):
+            out.append(AOCState())      # no ruler: no concentration
+            continue
+        atr_t = s.atr
         tol = cfg.aoc_tol_atr * atr_t
         max_span = _MAX_SPAN_ATR * atr_t
         zones: list[AOCZone] = []
@@ -188,8 +213,8 @@ def compute(df, states, cfg: FeatureConfig,
             if len({m.family for m in members}) >= cfg.aoc_min_families:
                 zones.append(_zone_of(members))
         zones.sort(key=lambda z: z.score, reverse=True)
-        zones = zones[:cfg.aoc_max_zones]
-        close = s.close
+        zones = zones[:cfg.aoc_max_zones] if cfg.aoc_max_zones > 0 else []
+        close = s.close if math.isfinite(s.close) else float("nan")
         above = min((z for z in zones if z.center > close),
                     key=lambda z: z.center, default=None)
         below = max((z for z in zones if z.center < close),

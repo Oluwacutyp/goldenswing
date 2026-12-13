@@ -49,8 +49,10 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
             cur_day = days[t]
             cum_pv = cum_v = 0.0
             last = float("nan")
-        v = vol[t] if finite_pos[t] else 0.0
-        cum_pv += tp[t] * v
+        # a corrupt bar contributes nothing: tp NaN/inf used to
+        # poison cum_pv for the rest of the session
+        v = vol[t] if finite_pos[t] and np.isfinite(tp[t]) else 0.0
+        cum_pv += tp[t] * v if v else 0.0
         cum_v += v
         if cum_v > 0:
             last = cum_pv / cum_v
@@ -68,6 +70,9 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[VolumeState]:
 
     out: list[VolumeState] = []
     for t in range(n):
+        if not a["valid"][t]:
+            out.append(VolumeState(available=available))
+            continue
         rv = float(rvol[t]) if np.isfinite(rvol[t]) else float("nan")
         climax = bool(available and np.isfinite(rv) and rv >= cfg.vol_climax_rvol)
         reversal = 0

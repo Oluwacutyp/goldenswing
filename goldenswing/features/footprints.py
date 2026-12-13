@@ -22,10 +22,12 @@ who traded.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
-from .common import ohlcv_arrays
+from .common import finite_positive, ohlcv_arrays
 from .config import FeatureConfig
 from .state import FootprintsState
 
@@ -45,23 +47,28 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
     out: list[FootprintsState] = []
     for t in range(n):
         s = states[t]
-        atr = s.atr if s.atr > 0 else 1e-9
+        atr = s.atr if finite_positive(s.atr) else float("nan")
         tags: list[str] = []
         evidence: list[str] = []
 
         # ---- institutional signature -----------------------------------
         fired_now = False
         sw = s.last_sweep
-        if sw is not None and s.sweep_age is not None \
-                and s.sweep_age <= cfg.fp_sweep_window:
+        if sw is not None and sw.direction in (1, -1) \
+                and s.sweep_age is not None \
+                and 0 <= s.sweep_age <= cfg.fp_sweep_window:
             d = sw.direction
             disp_age = s.bull_disp_age if d == 1 else s.bear_disp_age
-            if disp_age is not None and disp_age <= s.sweep_age:
+            if disp_age is not None and 0 <= disp_age <= s.sweep_age:
                 disp_bar = t - disp_age
-                rv = rvol[disp_bar] if disp_bar >= 0 else np.nan
-                if np.isfinite(rv) and rv >= cfg.fp_inst_rvol:
-                    peak = float(np.max(close[disp_bar:t + 1])) if d == 1 \
-                        else float(np.min(close[disp_bar:t + 1]))
+                rv = rvol[disp_bar] if 0 <= disp_bar < len(rvol) else np.nan
+                seg = close[disp_bar:t + 1]
+                seg = seg[np.isfinite(seg)]
+                if np.isfinite(rv) and rv >= cfg.fp_inst_rvol \
+                        and len(seg) and np.isfinite(close[t]) \
+                        and np.isfinite(atr):
+                    peak = float(np.max(seg)) if d == 1 \
+                        else float(np.min(seg))
                     giveback = d * (peak - close[t])
                     if giveback <= cfg.fp_inst_max_retrace_atr * atr:
                         fired_now = True
@@ -102,11 +109,13 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
         # ---- retail chase + trap ----------------------------------------
         chase = 0
         body = s.body_ratio
-        if abs(body) >= cfg.fp_chase_body_atr:
+        if math.isfinite(body) and math.isfinite(s.eq_position) \
+                and math.isfinite(s.momentum) and a["valid"][t] \
+                and abs(body) >= cfg.fp_chase_body_atr:
             d = 1 if body > 0 else -1
             at_extreme = (d == 1 and s.eq_position >= 0.88) or \
                 (d == -1 and s.eq_position <= 0.12)
-            rv = rvol[t]
+            rv = rvol[t] if t < len(rvol) else np.nan
             if at_extreme and abs(s.momentum) >= cfg.fp_chase_momentum_atr \
                     and np.isfinite(rv) and rv >= cfg.fp_chase_rvol:
                 chase = d
@@ -119,7 +128,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
         trap = 0
         if last_chase is not None and trap_fired_for != last_chase[0]:
             cbar, cdir, mid = last_chase
-            if cbar < t <= cbar + cfg.fp_trap_bars:
+            if cbar < t <= cbar + cfg.fp_trap_bars \
+                    and np.isfinite(close[t]) and np.isfinite(mid):
                 if (cdir == 1 and close[t] < mid) or \
                         (cdir == -1 and close[t] > mid):
                     trap = -cdir

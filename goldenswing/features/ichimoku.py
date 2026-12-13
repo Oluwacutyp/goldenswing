@@ -17,7 +17,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .common import ohlcv_arrays, rolling_max, rolling_min
+from .common import bar_duration, cleaned_frame, ohlcv_arrays, rolling_max, rolling_min
 from .config import FeatureConfig
 from .state import IchimokuState
 
@@ -40,7 +40,7 @@ def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig):
     idx = df.index
     if not isinstance(idx, pd.DatetimeIndex):
         idx = pd.to_datetime(idx, utc=True)
-    d = df.copy()
+    d = cleaned_frame(df)
     d.index = idx
     sub = d.resample("1D", origin="start_day").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}
@@ -67,13 +67,14 @@ def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig):
             bots.append(float("nan"))
             bulls.append(False)
     known_at = (sub.index + pd.Timedelta(days=1)).to_numpy()
-    keys = (idx + pd.Timedelta(hours=1)).to_numpy()
+    keys = (idx + bar_duration(idx)).to_numpy()
     pos_idx = np.searchsorted(known_at, keys, side="right") - 1
-    close = df["close"].to_numpy(dtype=float)
+    close = ohlcv_arrays(df)["close"]
     positions, bullish = [], []
     for t in range(n):
         p = int(pos_idx[t])
-        if p < 0 or tops[p] != tops[p]:
+        if p < 0 or not np.isfinite(tops[p]) \
+                or not np.isfinite(close[t]):
             positions.append("unknown")
             bullish.append(False)
             continue
@@ -105,7 +106,9 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[IchimokuState]
             sa, sb = float(span_a_raw[t - d]), float(span_b_raw[t - d])
             c_top, c_bot = max(sa, sb), min(sa, sb)
             bullish = sa > sb
-            if close[t] > c_top:
+            if not (np.isfinite(c_top) and np.isfinite(close[t])):
+                bullish, pos = False, "unknown"
+            elif close[t] > c_top:
                 pos = "above"
             elif close[t] < c_bot:
                 pos = "below"
@@ -116,7 +119,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[IchimokuState]
             bullish, pos = False, "unknown"
 
         tk = 0
-        if t >= 1 and np.isfinite(tenkan[t]) and np.isfinite(tenkan[t - 1]):
+        if t >= 1 and np.isfinite(tenkan[t]) and np.isfinite(tenkan[t - 1]) \
+                and np.isfinite(kijun[t]) and np.isfinite(kijun[t - 1]):
             if tenkan[t - 1] <= kijun[t - 1] and tenkan[t] > kijun[t]:
                 tk = 1
             elif tenkan[t - 1] >= kijun[t - 1] and tenkan[t] < kijun[t]:
@@ -126,13 +130,16 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[IchimokuState]
         if t - d - 1 >= cfg.senkou_b_period - 1:
             prev_diff = float(span_a_raw[t - d - 1] - span_b_raw[t - d - 1])
             diff = sa - sb
-            if prev_diff <= 0 < diff:
+            if not (np.isfinite(prev_diff) and np.isfinite(diff)):
+                twist = 0
+            elif prev_diff <= 0 < diff:
                 twist = 1
             elif prev_diff >= 0 > diff:
                 twist = -1
 
         chikou = 0
-        if t - d >= 0:
+        if t - d >= 0 and np.isfinite(close[t]) \
+                and np.isfinite(high[t - d]) and np.isfinite(low[t - d]):
             if close[t] > high[t - d]:
                 chikou = 1
             elif close[t] < low[t - d]:

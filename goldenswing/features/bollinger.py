@@ -32,11 +32,15 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[BollingerState
     with np.errstate(invalid="ignore", divide="ignore"):
         pct_b = (close - lower) / width
         bandwidth = width / mid
-    bw_pct = indicators.rolling_percentile(
-        np.nan_to_num(bandwidth, nan=0.0), cfg.bb_pct_window)
+    # NaN bandwidth stays NaN: mapping it to 0.0 minted a fake
+    # zero-width bar in every later percentile window.
+    bw_pct = indicators.rolling_percentile(bandwidth, cfg.bb_pct_window)
 
     out: list[BollingerState] = []
     for t in range(n):
+        if not a["valid"][t]:
+            out.append(BollingerState())   # corrupt bar: absent
+            continue
         walk = 0
         # a zero-width band (dead-flat window) rides nothing: every close
         # equals both bands, so walk/rejection require real width.
@@ -60,7 +64,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[BollingerState
             pct_b=float(pct_b[t]) if np.isfinite(pct_b[t]) else float("nan"),
             bandwidth=float(bandwidth[t]) if np.isfinite(bandwidth[t]) else float("nan"),
             bw_percentile=float(bw_pct[t]),
-            squeeze=bool(bw_pct[t] < cfg.bb_squeeze_pct),
+            squeeze=bool(np.isfinite(bandwidth[t])
+                         and bw_pct[t] < cfg.bb_squeeze_pct),
             walk=walk, rejection=rejection,
         ))
     return out

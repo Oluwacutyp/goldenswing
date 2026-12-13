@@ -39,7 +39,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .common import ohlcv_arrays
+from .common import finite_positive, ohlcv_arrays
 from .config import FeatureConfig
 from .state import Trendline, TrendlineEvent, TrendlinesState
 
@@ -89,11 +89,17 @@ class _Builder:
         builder can try to anchor lines on them)."""
         new = []
         for sp in list(s.recent_swing_highs) + list(s.recent_swing_lows):
-            key = (sp.kind, sp.index)
-            if key not in self.seen and sp.confirmed_at <= s.index:
+            if sp.kind not in ("high", "low") \
+                    or not finite_positive(sp.price):
+                continue
+            try:
+                idx_i, conf_i = int(sp.index), int(sp.confirmed_at)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            key = (sp.kind, idx_i)
+            if key not in self.seen and conf_i <= s.index:
                 self.seen.add(key)
-                entry = (sp.kind, float(sp.price), int(sp.index),
-                         int(sp.confirmed_at))
+                entry = (sp.kind, float(sp.price), idx_i, conf_i)
                 self.stream.append(entry)
                 new.append(entry)
         return new
@@ -145,6 +151,9 @@ class _Builder:
         anchors — a line price already cut through was never a line."""
         tol = self.cfg.tl_tol_atr * atr
         for k in range(i1 + 1, i2):
+            if not (np.isfinite(self.low[k]) and np.isfinite(self.high[k])
+                    and np.isfinite(self.close[k])):
+                return False            # unknown bar: no validation
             lp = p1 + slope * (k - i1)
             if d == 1 and (self.low[k] < lp - tol
                            or self.close[k] < lp - tol):
@@ -182,9 +191,13 @@ class _Builder:
 
     # ---------------------------------------------------------- lifecycle
     def update(self, t: int, s) -> TrendlinesState:
-        atr = s.atr if s.atr > 0 else 1e-9
-        for swing in self._ingest(s):
-            self._try_create(t, swing, atr)
+        atr_ok = finite_positive(s.atr)
+        atr = s.atr if atr_ok else float("nan")
+        if atr_ok:
+            for swing in self._ingest(s):
+                self._try_create(t, swing, atr)
+        else:
+            self._ingest(s)
 
         tol = self.cfg.tl_tol_atr * atr
         events: list[TrendlineEvent] = []

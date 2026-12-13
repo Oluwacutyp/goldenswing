@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from .common import finite_positive, ohlcv_arrays
 from .config import FeatureConfig
 from .state import PatternInstance, PatternsState
 
@@ -42,11 +43,18 @@ class _Tracker:
         # Swings confirm in index order (uniform fractal lag), so plain
         # appends keep the stream sorted by swing index.
         for sp in list(s.recent_swing_highs) + list(s.recent_swing_lows):
-            key = (sp.kind, sp.index)
-            if key not in self.seen_swings and sp.confirmed_at <= s.index:
+            if sp.kind not in ("high", "low") \
+                    or not finite_positive(sp.price):
+                continue                # corrupt swing: no evidence
+            try:
+                idx_i, conf_i = int(sp.index), int(sp.confirmed_at)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            key = (sp.kind, idx_i)
+            if key not in self.seen_swings and conf_i <= s.index:
                 self.seen_swings.add(key)
-                self.stream.append((sp.kind, sp.price, sp.index,
-                                    sp.confirmed_at))
+                self.stream.append((sp.kind, float(sp.price), idx_i,
+                                    conf_i))
 
     def _last(self, kind: str, k: int) -> list[tuple]:
         out: list[tuple] = []
@@ -78,6 +86,8 @@ class _Tracker:
 
     # -- formation ---------------------------------------------------------
     def _try_form(self, t: int, atr: float) -> PatternInstance | None:
+        if not finite_positive(atr):
+            return None                 # inf ATR formed anything
         cfg = self.cfg
         highs, lows = self._highs(), self._lows()
         formed: PatternInstance | None = None
@@ -166,6 +176,8 @@ class _Tracker:
             dead = False
             if t - inst.formed_at > self.cfg.pat_max_age:
                 dead = True
+            elif not finite_positive(close_t):
+                dead = False            # corrupt bar: no verdict
             elif inst.direction == -1 and close_t > inst.invalidation:
                 dead = True
             elif inst.direction == 1 and close_t < inst.invalidation:
@@ -192,6 +204,6 @@ class _Tracker:
 
 def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[PatternsState]:
     tracker = _Tracker(cfg)
-    close = df["close"].to_numpy(dtype=float)
+    close = ohlcv_arrays(df)["close"]
     return [tracker.update(t, s, float(close[t]))
             for t, s in enumerate(states)]

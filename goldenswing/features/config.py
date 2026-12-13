@@ -126,3 +126,94 @@ class FeatureConfig:
     div_max_sep: int = 120         # max bars between the two pivots
     div_min_drsi: float = 2.0      # min |RSI_b - RSI_a| in RSI points
     div_max_age: int = 30          # bars a confirmed divergence stays live
+
+    def __post_init__(self):
+        """Degenerate config is sanitized, never a crash and never a
+        lookahead: a negative displacement / ROC / pre-bar count
+        indexed FUTURE bars, a zero period crashed rolling windows,
+        and ``"false"`` as a switch string read truthy.  Invalid
+        values fall back to the field default; ranges clamp."""
+        import math
+        from dataclasses import fields as _fields
+
+        defaults = {f.name: f.default for f in _fields(self)}
+        _TRUE = {"1", "true", "yes", "on"}
+        _FALSE = {"0", "false", "no", "off", ""}
+        for name in ("bollinger", "fib", "ichimoku", "relstr", "patterns",
+                     "zones", "phases", "footprints", "volume", "mtf",
+                     "trendlines", "divergence", "aoc"):
+            v = getattr(self, name)
+            if isinstance(v, str):
+                lv = v.strip().lower()
+                v = True if lv in _TRUE else False if lv in _FALSE \
+                    else defaults[name]
+            setattr(self, name, bool(v))
+
+        def _int(name, lo):
+            try:
+                v = int(getattr(self, name))
+            except (TypeError, ValueError, OverflowError):
+                v = defaults[name]
+            setattr(self, name, max(lo, v))
+
+        def _float(name, lo=None, hi=None):
+            try:
+                v = float(getattr(self, name))
+            except (TypeError, ValueError):
+                v = float(defaults[name])
+            if not math.isfinite(v):
+                v = float(defaults[name])
+            if lo is not None:
+                v = max(lo, v)
+            if hi is not None:
+                v = min(hi, v)
+            setattr(self, name, v)
+
+        for name in ("bb_period", "bb_pct_window", "tenkan_period",
+                     "kijun_period", "senkou_b_period", "rs_pct_window",
+                     "amd_range_bars", "amd_prior_bars", "vol_window",
+                     "fp_cta_lookback", "tl_min_sep", "aoc_min_families",
+                     "aoc_major_families"):
+            _int(name, 1)
+        _int("div_rsi_period", 2)
+        # clamped: negatives here indexed future bars or sliced
+        # from the wrong end.  Age caps are NOT clamped — a negative
+        # cap is the established "family disabled" spelling and every
+        # consumer's age comparison already honours it.
+        for name in ("displacement", "rs_roc_bars",
+                     "sd_base_max_bars", "sd_pre_bars",
+                     "sd_max_zones", "amd_manip_bars",
+                     "amd_expansion_bars", "fp_cta_min_side",
+                     "tl_max_lines", "tl_rearm_bars",
+                     "aoc_max_zones", "div_pivot_left", "div_pivot_right"):
+            _int(name, 0)
+        for name in ("pat_max_age", "sd_max_age", "amd_fallback_bos_age",
+                     "amd_fallback_sweep_age", "amd_fallback_fvg_age",
+                     "fp_sweep_window", "fp_trap_bars", "tl_max_age",
+                     "div_min_sep", "div_max_sep", "div_max_age"):
+            _int(name, -10**9)
+        if 0 <= self.div_max_sep < self.div_min_sep:
+            self.div_max_sep = self.div_min_sep
+        for name in ("bb_mult", "fib_at_tol_atr", "rs_deadband",
+                     "pat_tol_atr", "pat_shoulder_tol_atr",
+                     "pat_shoulder_frac", "pat_min_depth_atr",
+                     "pat_min_valley_atr", "sd_base_body_atr",
+                     "sd_depart_body_atr", "amd_base_width_atr",
+                     "amd_base_drift_atr", "amd_prior_move_atr",
+                     "amd_exit_buffer_atr", "vol_climax_rvol",
+                     "vol_dry_rvol", "fp_inst_rvol",
+                     "fp_inst_max_retrace_atr", "fp_chase_body_atr",
+                     "fp_chase_momentum_atr", "fp_chase_rvol",
+                     "tl_tol_atr", "tl_slope_min_atr", "tl_slope_max_atr",
+                     "tl_max_drift_atr", "aoc_tol_atr", "div_min_drsi"):
+            _float(name, lo=0.0)
+        _float("bb_squeeze_pct", lo=0.0, hi=100.0)
+        for name in ("amd_fallback_confidence", "amd_direct_confidence",
+                     "amd_base_confidence", "amd_expansion_confidence"):
+            _float(name, lo=0.0, hi=1.0)
+        _float("aoc_recency_half_life")
+        if self.aoc_recency_half_life <= 0:
+            self.aoc_recency_half_life = float(
+                defaults["aoc_recency_half_life"])
+        self.tl_slope_max_atr = max(self.tl_slope_max_atr,
+                                    self.tl_slope_min_atr)

@@ -29,7 +29,8 @@ def _peer_series(gold_close: np.ndarray, peer_close: np.ndarray,
                  cfg: FeatureConfig) -> list[PeerRS]:
     n = len(gold_close)
     empty = [PeerRS()] * n
-    valid = np.isfinite(peer_close) & (peer_close > 0)
+    valid = np.isfinite(peer_close) & (peer_close > 0) \
+        & np.isfinite(gold_close) & (gold_close > 0)
     if int(valid.sum()) < MIN_RATIO_BARS:
         return empty
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -37,8 +38,7 @@ def _peer_series(gold_close: np.ndarray, peer_close: np.ndarray,
     # gaps filled causally (last known ratio); the percentile window is
     # trailing-only, so warm-up/gap handling cannot leak the future.
     filled = pd.Series(ratio).ffill().to_numpy(dtype=float)
-    pct = indicators.rolling_percentile(
-        np.nan_to_num(filled, nan=0.0), cfg.rs_pct_window)
+    pct = indicators.rolling_percentile(filled, cfg.rs_pct_window)
     out: list[PeerRS] = []
     for t in range(n):
         if not np.isfinite(ratio[t]):
@@ -59,8 +59,9 @@ def _peer_series(gold_close: np.ndarray, peer_close: np.ndarray,
 
 def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
             peers: dict | None = None) -> list[RSState]:
-    peers = peers or {}
-    gold_close = df["close"].to_numpy(dtype=float)
+    peers = peers if isinstance(peers, dict) else {}
+    from .common import ohlcv_arrays
+    gold_close = ohlcv_arrays(df)["close"]
     idx = df.index
     if not isinstance(idx, pd.DatetimeIndex):
         idx = pd.to_datetime(idx, utc=True)

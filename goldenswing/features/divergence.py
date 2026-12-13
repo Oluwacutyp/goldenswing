@@ -47,7 +47,13 @@ def rsi_wilder(close: np.ndarray, period: int) -> np.ndarray:
     out = np.full(n, 50.0)
     if n <= period or period < 2:
         return out
+    close = np.asarray(close, dtype=float)
     delta = np.diff(close)
+    # a corrupt close is no evidence: its delta (and the next bar's,
+    # measured off the corrupt print) contributes 0 instead of
+    # NaN-poisoning the Wilder recursion for the rest of the series
+    ok = np.isfinite(close) & (close > 0)
+    delta = np.where(ok[1:] & ok[:-1], delta, 0.0)
     gain = np.clip(delta, 0.0, None)
     loss = np.clip(-delta, 0.0, None)
     ag = float(gain[:period].mean())
@@ -78,9 +84,19 @@ def fractal_pivots(high: np.ndarray, low: np.ndarray,
     the fractal.  Strictly causal by construction.
     """
     n = len(high)
+    # negative confirmation lag would label a pivot known BEFORE it
+    # printed — clamp, never look ahead
+    left = max(0, int(left))
+    right = max(0, int(right))
     highs: list[tuple[int, int]] = []
     lows: list[tuple[int, int]] = []
     for i in range(left, n - right):
+        window = slice(i - left, i + right + 1)
+        if not (np.all(np.isfinite(high[window]))
+                and np.all(high[window] > 0)
+                and np.all(np.isfinite(low[window]))
+                and np.all(low[window] > 0)):
+            continue                    # corrupt window: no pivot
         is_high = all(high[i] > high[i - k] for k in range(1, left + 1)) \
             and all(high[i] >= high[i + k] for k in range(1, right + 1))
         is_low = all(low[i] < low[i - k] for k in range(1, left + 1)) \
@@ -151,6 +167,8 @@ def detect_divergences(high: np.ndarray, low: np.ndarray, rsi: np.ndarray,
     """All completed divergences on the series, sorted by confirmation
     bar.  Causal: a divergence appears only at its second pivot's
     confirmation bar."""
+    if not np.isfinite(min_drsi) or min_drsi < 0:
+        min_drsi = 2.0
     swing_highs, swing_lows = fractal_pivots(high, low, left, right)
     out: list[Divergence] = []
     for pivots, is_high in ((swing_highs, True), (swing_lows, False)):
@@ -161,6 +179,10 @@ def detect_divergences(high: np.ndarray, low: np.ndarray, rsi: np.ndarray,
             pa = high[ia] if is_high else low[ia]
             pb = high[ib] if is_high else low[ib]
             ra, rb = float(rsi[ia]), float(rsi[ib])
+            if not (np.isfinite(ra) and np.isfinite(rb)
+                    and np.isfinite(pa) and pa > 0
+                    and np.isfinite(pb) and pb > 0):
+                continue
             if abs(rb - ra) < min_drsi:
                 continue
             if is_high:
@@ -203,10 +225,12 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
         rsi = np.asarray(rsi_override, dtype=float)
         if len(rsi) != n:
             raise ValueError("rsi_override must align 1:1 with df bars")
-    else:
-        rsi = rsi_wilder(df["close"].to_numpy(dtype=float), period)
+    from .common import ohlcv_arrays
+    a = ohlcv_arrays(df)
+    if rsi_override is None:
+        rsi = rsi_wilder(a["close"], period)
     divs = detect_divergences(
-        df["high"].to_numpy(dtype=float), df["low"].to_numpy(dtype=float),
+        a["high"], a["low"],
         rsi, period, left=cfg.div_pivot_left, right=cfg.div_pivot_right,
         min_sep=cfg.div_min_sep, max_sep=cfg.div_max_sep,
         min_drsi=cfg.div_min_drsi)

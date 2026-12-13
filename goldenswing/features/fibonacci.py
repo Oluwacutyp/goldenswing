@@ -18,6 +18,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from .common import finite_positive
 from .config import FeatureConfig
 from .state import FibState
 
@@ -29,7 +30,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[FibState]:
     out: list[FibState] = []
     for s in states:
         r_hi, r_lo = s.range_high, s.range_low
-        if not (np.isfinite(r_hi) and np.isfinite(r_lo)) or r_hi <= r_lo:
+        if not (finite_positive(r_hi) and finite_positive(r_lo)) \
+                or r_hi <= r_lo or not finite_positive(s.close):
             out.append(FibState())
             continue
         span = r_hi - r_lo
@@ -38,11 +40,19 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[FibState]:
         leg = 0
         last_hi = s.recent_swing_highs[-1] if s.recent_swing_highs else None
         last_lo = s.recent_swing_lows[-1] if s.recent_swing_lows else None
-        if last_hi is not None and last_lo is not None:
-            leg = 1 if last_hi.index > last_lo.index else -1
-        elif last_hi is not None:
+        def _idx(sp):
+            try:
+                v = float(sp.index)
+            except (TypeError, ValueError, AttributeError):
+                return None
+            return v if np.isfinite(v) else None
+        hi_i = _idx(last_hi) if last_hi is not None else None
+        lo_i = _idx(last_lo) if last_lo is not None else None
+        if hi_i is not None and lo_i is not None:
+            leg = 1 if hi_i > lo_i else -1
+        elif hi_i is not None:
             leg = 1
-        elif last_lo is not None:
+        elif lo_i is not None:
             leg = -1
 
         nearest_frac, nearest_dist = float("nan"), float("inf")
@@ -50,7 +60,9 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[FibState]:
             d = abs(s.close - price)
             if d < nearest_dist:
                 nearest_frac, nearest_dist = f, d
-        dist_atr = nearest_dist / s.atr if s.atr > 0 else float("nan")
+        # inf ATR read dist 0.0 / at_fib=True — fabricated proximity
+        dist_atr = nearest_dist / s.atr if finite_positive(s.atr) \
+            else float("nan")
 
         ote_high = r_hi - OTE_LO * span
         ote_low = r_hi - OTE_HI * span

@@ -193,9 +193,13 @@ class MTFState:
     alignment: float = 0.0             # mean of (d1, h4, h1) biases, -1..1
 
     def aligned_count(self, direction: int) -> int:
+        if direction not in (1, -1):
+            return 0
         return sum(1 for b in (self.d1_bias, self.h4_bias) if b == direction)
 
     def opposed_count(self, direction: int) -> int:
+        if direction not in (1, -1):
+            return 0
         return sum(1 for b in (self.d1_bias, self.h4_bias)
                    if b == -direction and b != 0)
 
@@ -285,6 +289,9 @@ class AOCState:
         """The MAJOR (>= 3 families) pivot zone containing ``price``
         within ``tol``, or None.  This is the patterns gate's
         "major level" test (Phase 4.5 repair)."""
+        import math
+        if not (math.isfinite(price) and math.isfinite(tol) and tol >= 0):
+            return None
         best: AOCZone | None = None
         best_score = -1.0
         for z in self.zones:
