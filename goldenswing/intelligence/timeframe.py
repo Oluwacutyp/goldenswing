@@ -16,12 +16,13 @@ its last close is closed by ``as_of``).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 
-from .data import NINE_TFS, TF_MINUTES, to_utc
+from .data import NINE_TFS, TF_MINUTES, sound_bars, to_utc
 
 STRUCTURES = ("uptrend", "downtrend", "range", "unclear")
 REGIMES = ("trend", "range", "compression", "transition", "unclear")
@@ -68,17 +69,24 @@ class TimeframeState:
 
 
 def _atr(frame: pd.DataFrame, n: int = 14) -> float:
+    frame = sound_bars(frame)
+    if not len(frame) or n <= 0:
+        return 0.0
     high, low, close = frame["high"], frame["low"], frame["close"]
     prev = close.shift(1)
     tr = pd.concat([(high - low).abs(), (high - prev).abs(),
                     (low - prev).abs()], axis=1).max(axis=1)
-    return float(tr.tail(n).mean())
+    val = float(tr.tail(n).mean())
+    return val if math.isfinite(val) else 0.0
 
 
 def _swings(frame: pd.DataFrame, window: int = 3,
             limit: int = 8) -> list[dict]:
     """Pivot swings: a bar whose high (low) is the max (min) over
     ``window`` bars either side.  Exact bar time + price."""
+    frame = sound_bars(frame)
+    if window <= 0 or limit <= 0:
+        return []
     highs, lows = frame["high"], frame["low"]
     out: list[dict] = []
     for i in range(window, len(frame) - window):
@@ -112,7 +120,8 @@ def _structure(frame: pd.DataFrame, swings: list[dict]) -> str:
             return "downtrend"
         return "range"
     # Fall back to the slope of recent closes.
-    closes = frame["close"].tail(20)
+    frame = sound_bars(frame)
+    closes = frame["close"].tail(20) if len(frame) else frame.get("close", [])
     if len(closes) >= 10:
         slope = float(np.polyfit(np.arange(len(closes)), closes, 1)[0])
         atr = _atr(frame)
@@ -125,6 +134,9 @@ def _structure(frame: pd.DataFrame, swings: list[dict]) -> str:
 
 def _regime(frame: pd.DataFrame, atr: float, structure: str) -> str:
     """Regime from the timeframe's OWN volatility + displacement."""
+    frame = sound_bars(frame)
+    if not len(frame) or not math.isfinite(atr):
+        return "unclear"
     closes = frame["close"]
     if len(closes) < 30:
         return "unclear"
@@ -155,15 +167,28 @@ def get_timeframe_snapshot(
     """Independent snapshot of one timeframe at ``as_of`` (blueprint
     §4.1).  Reads ONLY that timeframe's own closed bars."""
     as_of = to_utc(as_of)
+    if timeframe not in TF_MINUTES:
+        raise ValueError(f"unknown timeframe {timeframe!r}")
     if frames is None:
         from .data import load_frames
         frames = load_frames(as_of, data_dir=data_dir, m1_dir=m1_dir)
-    frame = frames[timeframe]
     minutes = TF_MINUTES[timeframe]
+    raw = frames.get(timeframe) if isinstance(frames, dict) else None
+    frame = sound_bars(raw)
+    # Lookahead dead by construction: bars not closed by as_of are
+    # excluded, never read and never an assert crash.
+    if len(frame):
+        frame = frame[frame.index + pd.Timedelta(minutes=minutes)
+                      <= as_of]
+    if not len(frame):
+        return TimeframeState(
+            symbol=symbol, timeframe=timeframe, as_of=as_of,
+            last_close_ts=as_of, last_close=float("nan"),
+            structure="unclear", regime="unclear", atr=0.0,
+            n_bars=0, data_quality="missing",
+            source=SOURCE_BY_TF[timeframe],
+            provenance="no sound closed bars at or before as_of")
     last_ts = frame.index[-1]
-    # The frame is closed-bars-only; assert the last bar is closed.
-    assert last_ts + pd.Timedelta(minutes=minutes) <= as_of, (
-        f"{timeframe} last bar {last_ts} not closed by {as_of}")
     atr = _atr(frame)
     swings = _swings(frame)
     structure = _structure(frame, swings)
@@ -220,6 +245,9 @@ def get_timeframe_chart_spec(
     from .charts import build_chart_spec
     state = get_timeframe_snapshot(symbol, timeframe, as_of, frames,
                                    data_dir, m1_dir)
-    frame = (frames or {})[timeframe]
+    if frames is None:
+        from .data import load_frames
+        frames = load_frames(as_of, data_dir=data_dir, m1_dir=m1_dir)
+    frame = frames.get(timeframe)
     return build_chart_spec(symbol, timeframe, as_of, frame, state,
                             overlays or [])

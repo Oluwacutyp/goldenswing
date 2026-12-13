@@ -30,6 +30,7 @@ Relationship kinds:
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -85,10 +86,23 @@ def _pair_relation(hi: TimeframeState, lo: TimeframeState,
     """Classify the relationship between a higher and a lower
     timeframe state from their OWN structures (never a vote)."""
     hi_s, lo_s = hi.structure, lo.structure
+    def _last(s):
+        v = s.last_close
+        return (f"{v:.2f}" if isinstance(v, (int, float))
+                and math.isfinite(v) else "n/a")
     ev = (f"{hi.timeframe} {hi_s}/{hi.regime} (last "
-          f"{hi.last_close:.2f} @ {hi.last_close_ts}); "
+          f"{_last(hi)} @ {hi.last_close_ts}); "
           f"{lo.timeframe} {lo_s}/{lo.regime} (last "
-          f"{lo.last_close:.2f} @ {lo.last_close_ts})")
+          f"{_last(lo)} @ {lo.last_close_ts})")
+    if getattr(hi, "data_quality", "ok") != "ok" \
+            or getattr(lo, "data_quality", "ok") != "ok":
+        return Relationship(
+            kind="stale_or_missing", from_tf=hi.timeframe,
+            to_tf=lo.timeframe,
+            description=(f"{hi.timeframe} or {lo.timeframe} read is "
+                         "stale/missing — no relationship is claimed "
+                         "from an absent read"),
+            evidence=ev, confidence=0.5, timestamp=as_of)
     if hi_s in ("uptrend", "downtrend") and lo_s == hi_s:
         return Relationship(
             kind="alignment", from_tf=hi.timeframe, to_tf=lo.timeframe,
@@ -155,6 +169,11 @@ def explain_relationships(
     compared down the nine-ladder (D1→H4→H2→H1→M30→M15→M5→M3→M1)
     plus the H4→M5 sequence (formation → trigger).  Pairs are only
     built for timeframes present in ``states``."""
+    if not states:
+        return RelationshipExplanation(
+            relationships=[],
+            plain_language="No timeframe states — no relationship "
+                           "is claimed from absent reads.")
     as_of = max(s.as_of for s in states.values())
     pairs = [("D1", "H4"), ("H4", "H2"), ("H2", "H1"), ("H1", "M30"),
              ("M30", "M15"), ("M15", "M5"), ("M5", "M3"), ("M3", "M1")]

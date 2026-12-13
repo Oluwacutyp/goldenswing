@@ -12,6 +12,7 @@ The setup carries its own immutable timeframe-role map (see
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -56,6 +57,24 @@ class Setup:
     history: list = field(default_factory=list)
 
     def __post_init__(self):
+        if self.direction not in (1, -1) \
+                or isinstance(self.direction, bool):
+            raise ValueError("setup direction must be exactly +1/-1")
+        for name, v in (("entry", self.entry), ("stop", self.stop)):
+            if not isinstance(v, (int, float)) \
+                    or isinstance(v, bool) or not math.isfinite(v) \
+                    or v <= 0:
+                raise ValueError(f"setup {name} must be finite positive")
+        if (self.stop - self.entry) * self.direction >= 0:
+            raise ValueError("setup stop must sit on the loss side")
+        for t in self.targets or []:
+            if not isinstance(t, (int, float)) \
+                    or isinstance(t, bool) or not math.isfinite(t) \
+                    or t <= 0 or (t - self.entry) * self.direction <= 0:
+                raise ValueError(
+                    "setup targets must be finite, positive, ahead")
+        if self.state not in LIFECYCLE:
+            raise ValueError(f"unknown lifecycle state {self.state!r}")
         if not self.history:
             self.history.append({
                 "state": "observed",
@@ -70,8 +89,7 @@ class Setup:
         if new_state not in LIFECYCLE:
             raise ValueError(f"unknown lifecycle state {new_state!r}")
         allowed = _AFTER.get(self.state, ())
-        if new_state not in allowed and new_state not in (
-                "rejected", "invalidated", "expired"):
+        if new_state not in allowed:
             raise ValueError(
                 f"illegal transition {self.state!r} -> {new_state!r}")
         self.state = new_state

@@ -108,6 +108,8 @@ def market_states_for(tf: str, frame: pd.DataFrame) -> list:
     cached per (clock, last bar, length) so the three gated
     playbooks share one featurization.  Raises on featurization
     failure; the caller records that as BLOCKED with the reason."""
+    if frame is None or not len(frame):
+        raise ValueError(f"no {tf} frame to featurize")
     key = (tf, frame.index[-1], len(frame))
     cached = _MARKET_STATES_CACHE.get(key)
     if cached is not None:
@@ -240,6 +242,8 @@ def _candidate_to_setup(name: str, cand, trig_frame: pd.DataFrame,
     the playbook's own map."""
     sig = cand.outcome.signal
     formed_ts = _signal_ts(sig, trig_frame)
+    if sig.direction not in (1, -1) or isinstance(sig.direction, bool):
+        raise ValueError(f"candidate direction {sig.direction!r}")
     direction = int(sig.direction)
     role_map = role_map or role_map_for(name)
     setup = Setup(

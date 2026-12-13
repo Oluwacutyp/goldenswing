@@ -24,12 +24,12 @@ record lists every setup with its outcome and R.  The lead page
 from __future__ import annotations
 
 import copy
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
+from ..charts.safe_json import dumps_strict
 from .charts import (
     Overlay,
     build_chart_spec,
@@ -38,7 +38,7 @@ from .charts import (
     render_chart_html,
     visual_qa,
 )
-from .data import NINE_TFS, TF_MINUTES, feed_snapshot_id, to_utc
+from .data import NINE_TFS, TF_MINUTES, feed_snapshot_id, sound_bars, to_utc
 from .relationships import explain_relationships
 from .roles import TimeframeRoleMap
 from .setup import Setup
@@ -213,15 +213,15 @@ def _setup_charts(symbol: str, setup: Setup, as_of: pd.Timestamp,
                   if setup.targets else None)
     charts = {}
     for tf in SLICE_TFS:
-        view = frames[tf].tail(60)
-        lo = float(view["low"].min())
-        hi = float(view["high"].max())
+        view = sound_bars(frames.get(tf)).tail(60)
+        lo = float(view["low"].min()) if len(view) else 0.0
+        hi = float(view["high"].max()) if len(view) else 0.0
         keep = [ov for ov in setup_overlays
                 if lo - 1.0 <= ov.price <= hi + 1.0]
         lines = [ov for ov in keep
                  if ov.kind in ("entry", "stop", "target")]
         if (len(lines) == 3 and setup_span is not None
-                and setup_span / (hi - lo) < ZONE_THRESHOLD):
+                and hi > lo and setup_span / (hi - lo) < ZONE_THRESHOLD):
             keep = [ov for ov in keep
                     if ov.kind not in ("entry", "stop", "target",
                                        "touch")]
@@ -513,9 +513,9 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     # Persist the run record + the bundle manifest.
     record = bundle.run_record()
     (out_dir / "run_record.json").write_text(
-        json.dumps(record, indent=2, sort_keys=True))
+        dumps_strict(record, indent=2, sort_keys=True))
     (out_dir / "bundle.json").write_text(
-        json.dumps({
+        dumps_strict({
             "symbol": symbol, "as_of": pd.Timestamp(as_of).isoformat(),
             "feed_snapshot_id": bundle.feed_snapshot_id,
             "strategy_version": PLAYBOOK_VERSION,

@@ -23,14 +23,16 @@ judge and never replaces these checks.
 """
 from __future__ import annotations
 
-import json
+import html as _html
+import math
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
-from .data import to_utc
+from ..charts.safe_json import dumps_for_html
+from .data import sound_bars, to_utc
 from .timeframe import TimeframeState
 
 OVERLAY_KINDS = ("swing_high", "swing_low", "level", "entry", "stop",
@@ -129,7 +131,18 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
     Overlays default to the timeframe's own swings and levels
     (exact bar time + price, sourced from the reader)."""
     as_of = to_utc(as_of)
-    view = frame.tail(n_candles)
+    if not isinstance(n_candles, (int, float)) \
+            or isinstance(n_candles, bool) \
+            or not math.isfinite(n_candles) or n_candles <= 0:
+        n_candles = 60
+    frame = sound_bars(frame)
+    if len(frame):
+        from .data import TF_MINUTES
+        minutes = TF_MINUTES.get(timeframe)
+        if minutes is not None:
+            frame = frame[frame.index
+                          + pd.Timedelta(minutes=minutes) <= as_of]
+    view = frame.tail(int(n_candles))
     candles = [{
         "ts": idx.isoformat(), "open": float(r["open"]),
         "high": float(r["high"]), "low": float(r["low"]),
@@ -138,17 +151,29 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
     } for idx, r in view.iterrows()]
     ovs: list[Overlay] = []
     for s in state.swings:
+        if not (isinstance(s.get("price"), (int, float))
+                and math.isfinite(s["price"]) and s["price"] > 0):
+            continue
         kind = "swing_high" if s["kind"] == "high" else "swing_low"
         ovs.append(Overlay(
             kind=kind, timestamp=s["ts"], price=s["price"],
             label=f"{timeframe} swing {s['kind']} {s['price']:.2f}",
             source=f"{timeframe} reader pivot-window 3"))
     for lv in state.levels[:4]:
+        if not (isinstance(lv.get("price"), (int, float))
+                and math.isfinite(lv["price"]) and lv["price"] > 0):
+            continue
         ovs.append(Overlay(
             kind="level", timestamp=lv["ts"], price=lv["price"],
             label=f"{timeframe} {lv['kind']} {lv['price']:.2f}",
             source=f"{timeframe} reader swing levels"))
-    ovs.extend(overlays or [])
+    ovs.extend(o for o in (overlays or [])
+               if isinstance(o.price, (int, float))
+               and math.isfinite(o.price) and o.price > 0
+               and (o.price_end is None
+                    or (isinstance(o.price_end, (int, float))
+                        and math.isfinite(o.price_end)
+                        and o.price_end > 0)))
     title = (f"{symbol} {timeframe} — {state.structure}/{state.regime} "
              f"as of {as_of}")
     return ChartSpec(
@@ -432,7 +457,7 @@ def render_chart_html(spec: ChartSpec, path: str, symbol: str = "XAUUSD") -> str
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{data["title"]}</title>
+<title>{_html.escape(str(data["title"]))}</title>
 <style>{_CSS}</style>
 <script src="{LIB_FILENAME}"></script>
 </head>
@@ -446,7 +471,7 @@ no line is drawn that the data did not produce.</p>
 </div>
 <script>
 {_CHART_JS}
-var DATA = {json.dumps(data)};
+var DATA = {dumps_for_html(data)};
 var BUILT = buildChart(document.getElementById('chart'), DATA);
 window.addEventListener('resize', function () {{
   var el = document.getElementById('chart');
@@ -526,7 +551,7 @@ objects; nothing is drawn that the data did not produce.</p>
 </div>
 <script>
 {_CHART_JS}
-var DATAS = {json.dumps(datas)};
+var DATAS = {dumps_for_html(datas)};
 var REGISTRY = [];
 function syncFrom(source, param) {{
   if (!param || param.time === undefined) {{
@@ -595,7 +620,10 @@ def visual_qa(bundle) -> VisualQAReport:
     as_of = to_utc(bundle.as_of)
     setup = getattr(bundle, "setup", None)
     for tf, spec in bundle.charts.items():
-        frame = bundle.frames[tf]
+        frame = bundle.frames.get(tf)
+        if frame is None or not spec.candles:
+            failures.append(f"{tf}: no candles/frame to QA against")
+            continue
         lo = min(c["low"] for c in spec.candles)
         hi = max(c["high"] for c in spec.candles)
         for ov in spec.overlays:

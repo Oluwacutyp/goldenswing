@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from .data import feed_snapshot_id
+from .data import TF_MINUTES, feed_snapshot_id, sound_bars, to_utc
 
 
 def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
@@ -41,8 +41,14 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
     from ..live.atr_regime import wilder_atr_series as atr_series
     from ..live.regime import ATR_CONTRACTING, classify_regime
 
+    as_of = to_utc(as_of)
     per_tf: dict[str, dict] = {}
-    for tf, frame in frames.items():
+    for tf, frame in (frames or {}).items():
+        frame = sound_bars(frame)
+        minutes = TF_MINUTES.get(tf)
+        if minutes is not None and len(frame):
+            frame = frame[frame.index
+                          + pd.Timedelta(minutes=minutes) <= as_of]
         series = atr_series(frame).dropna()  # Wilder, current + baseline (one ruler)
         baseline = (float(series.tail(100).median())
                     if len(series) else 0.0)

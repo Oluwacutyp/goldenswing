@@ -239,7 +239,9 @@ def test_simulated_execution_records_outcome():
     assert outcome.r_net is not None
     # The replayed outcome must match the playbook's own simulation.
     assert outcome.exit == "target"
-    assert outcome.r_net == pytest.approx(2.02, abs=0.05)
+    # Gap-through-target fills at the open (4332.33), not the target
+    # level — live parity (intelligence lane); was 2.02 at the level.
+    assert outcome.r_net == pytest.approx(2.64, abs=0.05)
 
 
 def test_run_record_is_reproducible():

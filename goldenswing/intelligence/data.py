@@ -22,6 +22,7 @@ forward-filled).
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
@@ -55,13 +56,52 @@ def default_m1_dir() -> Path:
 
 
 def to_utc(ts) -> pd.Timestamp:
-    """Normalize a timestamp to UTC (naive -> localize, aware -> convert)."""
-    ts = pd.Timestamp(ts)
+    """Normalize a timestamp to UTC (naive -> localize, aware -> convert).
+    Garbage/NaT raises ValueError — a decision instant is never guessed."""
+    try:
+        ts = pd.Timestamp(ts)
+    except Exception as e:
+        raise ValueError(f"unusable timestamp {ts!r}") from e
+    if pd.isna(ts):
+        raise ValueError(f"unusable timestamp {ts!r}")
     if ts.tzinfo is None:
         return ts.tz_localize("UTC")
     return ts.tz_convert("UTC")
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+
+
+def sound_bars(frame) -> pd.DataFrame:
+    """Only geometrically possible bars on a real clock.
+
+    Corrupt bar = absent (never evidence): finite positive OHLC,
+    high >= low, open/close inside [low, high], finite non-negative
+    volume when present.  A non-datetime, unsorted or duplicated
+    clock is not a clock — the whole read is absent (empty), never
+    position-order guessed.  Clean frames pass through unchanged
+    in values."""
+    cols = ["open", "high", "low", "close"]
+    if not isinstance(frame, pd.DataFrame) or not len(frame):
+        return pd.DataFrame(columns=cols + ["volume"])
+    if not isinstance(frame.index, pd.DatetimeIndex) \
+            or not frame.index.is_monotonic_increasing \
+            or frame.index.has_duplicates or frame.index.isna().any():
+        return frame.iloc[0:0].copy()
+    if any(c not in frame.columns for c in cols):
+        return frame.iloc[0:0].copy()
+    out = frame.copy()
+    for c in cols + (["volume"] if "volume" in out.columns else []):
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+    ok = out[cols].notna().all(axis=1)
+    for c in cols:
+        ok &= out[c].map(math.isfinite) & (out[c] > 0)
+    ok &= out["high"] >= out["low"]
+    ok &= out["open"].between(out["low"], out["high"])
+    ok &= out["close"].between(out["low"], out["high"])
+    if "volume" in out.columns:
+        ok &= out["volume"].map(
+            lambda v: math.isfinite(v) and v >= 0)
+    return out[ok]
 
 
 def _closed(frame: pd.DataFrame, as_of: pd.Timestamp, tf: str) -> pd.DataFrame:
@@ -75,7 +115,8 @@ def _load_oanda(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path, parse_dates=["ts"])
     df["ts"] = pd.to_datetime(df["ts"], utc=True)
     df = df.set_index("ts").sort_index()
-    return df[["open", "high", "low", "close", "volume"]]
+    df = df[~df.index.duplicated(keep="last")]
+    return sound_bars(df[["open", "high", "low", "close", "volume"]])
 
 
 def _load_m1(m1_dir: Path, start: pd.Timestamp,
@@ -102,7 +143,8 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     out = pd.concat(frames).sort_index()
     out = out[(out.index >= start) & (out.index <= end)]
     out["volume"] = 0  # Dukascopy bid file carries no volume
-    return out[["open", "high", "low", "close", "volume"]]
+    out = out[~out.index.duplicated(keep="last")]
+    return sound_bars(out[["open", "high", "low", "close", "volume"]])
 
 
 def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
@@ -122,6 +164,9 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     When ``as_of`` is None (forward replay), bars are returned by
     their open time with no closed filter — the replay reads them
     as completed bars, like the native forward frames."""
+    lower = sound_bars(lower)
+    if not len(lower):
+        return lower
     agg = lower.resample(rule, origin="start_day").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last",
          "volume": "sum"})
@@ -150,6 +195,11 @@ def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
     real Dukascopy bid M1.
     """
     as_of = to_utc(as_of)
+    if not isinstance(m1_lookback_days, (int, float)) \
+            or isinstance(m1_lookback_days, bool) \
+            or not math.isfinite(m1_lookback_days) \
+            or m1_lookback_days <= 0:
+        raise ValueError("m1_lookback_days must be finite and positive")
     data_dir = Path(data_dir) if data_dir else DEFAULT_DATA_DIR
     if m1_dir is None:
         m1_dir = default_m1_dir()
@@ -196,6 +246,9 @@ def load_forward(as_of: pd.Timestamp, tf: str,
     closed bars at or before ``as_of``.  The replay uses them to
     record what happened to the setup after the decision instant."""
     as_of = to_utc(as_of)
+    if not isinstance(hours, (int, float)) or isinstance(hours, bool) \
+            or not math.isfinite(hours) or hours <= 0:
+        raise ValueError("forward hours must be finite and positive")
     data_dir = Path(data_dir) if data_dir else DEFAULT_DATA_DIR
     end = as_of + pd.Timedelta(hours=hours)
     if tf == "M1":
