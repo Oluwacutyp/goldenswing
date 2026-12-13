@@ -13,6 +13,8 @@ instant as the gold bar it aligns to.
 """
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -20,6 +22,26 @@ import pandas as pd
 from ..backtest.data import PEER_SYMBOLS, REPO_ROOT, clean_bars
 
 GOLD_SYMBOL = "GC=F"
+
+
+def _no_future(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop bars stamped after now — a future-stamped bar in a
+    backtest frame is lookahead however it got there (vendor clock
+    skew, poisoned cache)."""
+    if not len(df) or not isinstance(df.index, pd.DatetimeIndex):
+        return df
+    now = pd.Timestamp.now(tz="UTC")
+    idx = df.index
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    return df[idx <= now]
+
+
+def _safe_tag(tag) -> str:
+    """Cache-file name only: a tag/symbol carrying path separators
+    ("../../evil") must never write outside the data dir."""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(tag))
+    return cleaned.strip("._") or "cache"
 
 
 def fetch_intraday(symbol: str, interval: str, period: str,
@@ -35,11 +57,14 @@ def fetch_intraday(symbol: str, interval: str, period: str,
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
-        df = clean_bars(raw.rename(columns=str.lower))
+        df = _no_future(clean_bars(raw.rename(columns=str.lower)))
         if len(df) == 0:
             return None
+        cache_path = Path(cache_path)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(cache_path)
+        tmp = cache_path.with_suffix(cache_path.suffix + ".tmp")
+        df.to_csv(tmp)
+        os.replace(tmp, cache_path)
         return df
     except Exception:
         return None
@@ -49,7 +74,7 @@ def _load_cached(cache_path: Path) -> pd.DataFrame | None:
     if not cache_path.exists():
         return None
     try:
-        df = clean_bars(pd.read_csv(cache_path, index_col=0))
+        df = _no_future(clean_bars(pd.read_csv(cache_path, index_col=0)))
         if len(df) > 100:
             return df
     except Exception:
@@ -61,8 +86,8 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
                   refresh: bool = False) -> pd.DataFrame | None:
     """Load (cache-first) ``symbol`` at ``interval``; ``tag`` names
     the cache file (e.g. GCF_M15_60d)."""
-    cache_path = REPO_ROOT / "data" / f"{tag}.csv"
-    if not refresh:
+    cache_path = REPO_ROOT / "data" / f"{_safe_tag(tag)}.csv"
+    if refresh is not True:
         df = _load_cached(cache_path)
         if df is not None:
             return df
@@ -71,8 +96,8 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
 
 def _tag(symbol: str, interval: str, period: str) -> str:
     sym = {"GC=F": "GCF", "SI=F": "SILVER", "DX-Y.NYB": "DOLLAR"}.get(
-        symbol, symbol.replace("=", "").replace("-", ""))
-    return f"{sym}_{interval.upper()}_{period}"
+        symbol, _safe_tag(symbol))
+    return _safe_tag(f"{sym}_{str(interval).upper()}_{period}")
 
 
 def load_mode_universe(interval: str, period: str,
@@ -85,7 +110,7 @@ def load_mode_universe(interval: str, period: str,
     """
     gold = load_intraday(GOLD_SYMBOL, interval, period,
                          _tag(GOLD_SYMBOL, interval, period),
-                         refresh=refresh)
+                         refresh=refresh is True)
     if gold is None or len(gold) == 0:
         raise RuntimeError(
             f"gold {interval} data unavailable — mode cannot run")
@@ -93,5 +118,5 @@ def load_mode_universe(interval: str, period: str,
     for name, symbol in PEER_SYMBOLS.items():
         peers[name] = load_intraday(symbol, interval, period,
                                     _tag(symbol, interval, period),
-                                    refresh=refresh)
+                                    refresh=refresh is True)
     return gold, peers

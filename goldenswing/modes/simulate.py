@@ -20,6 +20,7 @@ buried inside r_net alone.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import pandas as pd
@@ -34,57 +35,107 @@ class ScalpOutcome(Outcome):
     target_r: float = 0.0   # reward-to-risk of the pool target
 
 
+def _fin_pos(v) -> float | None:
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
 def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
                    cost: float = 0.45, stop_buffer_atr: float = 0.25
                    ) -> ScalpOutcome | None:
-    t = sig.index
+    # Degenerate geometry is absent, never a fabricated outcome: a
+    # negative index must not wrap to the last bars, direction is
+    # exactly +/-1 (2 used to run the short branch at double risk),
+    # horizon < 1 must not book R off a bar at/before the signal.
+    if not isinstance(df, pd.DataFrame) \
+            or not {"open", "high", "low", "close"} <= set(df.columns):
+        return None
+    t = getattr(sig, "index", None)
+    if isinstance(t, bool) or not isinstance(t, int) or t < 0:
+        return None
+    d = getattr(sig, "direction", None)
+    if isinstance(d, bool) or d not in (1, -1):
+        return None
+    if isinstance(horizon, bool) or not isinstance(horizon, int) \
+            or horizon < 1:
+        return None
+    cost_f = _fin_pos(cost) if cost != 0 else 0.0
+    buffer_atr = _fin_pos(stop_buffer_atr) \
+        if stop_buffer_atr != 0 else 0.0
+    if cost_f is None or buffer_atr is None:
+        return None
     n = len(df)
     if t + 1 >= n:
         return None
-    open_ = df["open"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-
-    d = sig.direction
-    entry = open_[t + 1]
-    buffer = stop_buffer_atr * sig.atr if sig.atr > 0 else 0.0
-    stop = sig.invalidation - d * buffer
-    risk = (entry - stop) * d
-    if risk <= 0:
+    try:
+        open_ = df["open"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (TypeError, ValueError):
         return None
 
-    ahead = [p for p in sig.targets if (p - entry) * d > 0]
+    entry = _fin_pos(open_[t + 1])
+    invalidation = _fin_pos(getattr(sig, "invalidation", None))
+    if entry is None or invalidation is None:
+        return None
+    atr = _fin_pos(getattr(sig, "atr", None))
+    buffer = buffer_atr * atr if atr is not None else 0.0
+    stop = invalidation - d * buffer
+    risk = (entry - stop) * d
+    if not math.isfinite(risk) or risk <= 0:
+        return None
+
+    try:
+        raw_targets = list(sig.targets)
+    except TypeError:
+        return None
+    targets = [p for p in (_fin_pos(p) for p in raw_targets)
+               if p is not None]
+    ahead = [p for p in targets if (p - entry) * d > 0]
     if not ahead:
         return None  # no mapped pool ahead — no scalp target, no trade
     target = float(min(ahead, key=lambda p: abs(p - entry)))
-    if (open_[t + 1] - target) * d >= 0:
-        return None  # already ran to the pool before entry
 
     last = min(t + horizon, n - 1)
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     for k in range(t + 1, last + 1):
+        o, h, lo, c = open_[k], high[k], low[k], close[k]
+        # Corrupt bar in the walk voids the outcome (an inf high used
+        # to mint a target fill; a NaN timeout close booked NaN R).
+        # An exit on an earlier sound bar still books.
+        if not all(math.isfinite(v) and v > 0 for v in (o, h, lo, c)) \
+                or h < lo or not lo <= o <= h or not lo <= c <= h:
+            return None
         if d == 1:
-            if low[k] <= stop:            # stop first — wins ties
-                exit_price = stop if open_[k] > stop else open_[k]
+            if lo <= stop:                # stop first — wins ties
+                exit_price = stop if o > stop else o
                 exit_idx, reason = k, "stop"
                 break
-            if high[k] >= target:
-                exit_price = target if open_[k] < target else open_[k]
+            if h >= target:
+                exit_price = target if o < target else o
                 exit_idx, reason = k, "target"
                 break
         else:
-            if high[k] >= stop:
-                exit_price = stop if open_[k] < stop else open_[k]
+            if h >= stop:
+                exit_price = stop if o < stop else o
                 exit_idx, reason = k, "stop"
                 break
-            if low[k] <= target:
-                exit_price = target if open_[k] > target else open_[k]
+            if lo <= target:
+                exit_price = target if o > target else o
                 exit_idx, reason = k, "target"
                 break
+    else:
+        if _fin_pos(exit_price) is None:
+            return None
 
     r_gross = d * (exit_price - entry) / risk
-    cost_r = cost / risk
+    cost_r = cost_f / risk
     return ScalpOutcome(
         signal=sig, entry_index=t + 1, exit_index=exit_idx,
         exit_reason=reason, r_net=float(r_gross - cost_r),

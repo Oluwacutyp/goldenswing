@@ -18,6 +18,7 @@ modes.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from ..backtest.ablation import P2_FLAGS
@@ -42,6 +43,46 @@ class ModeConfig:
     horizon: int = 72              # max hold, bars of the mode timeframe
     stop_buffer_atr: float = 0.25  # for the nearest_pool simulator
     cost_per_oz: float = 0.45      # round trip, same as swing — on purpose
+
+    def __post_init__(self):
+        # Degenerate config is refused loudly at construction, never
+        # silently re-shaped: a NaN min_displacement used to switch
+        # the displacement filter OFF (nan > 0 is False), a string
+        # allowed_kinds substring-matched setup kinds ("cont" passed
+        # "continuation"), killzone_only="false" read truthy, a
+        # negative cost added R to every trade, junk exit_style fell
+        # into the scalp simulator in the runner.
+        for name in ("name", "interval", "period"):
+            v = getattr(self, name)
+            if not isinstance(v, str) or not v:
+                raise ValueError(f"ModeConfig.{name} must be a "
+                                 f"non-empty str, got {v!r}")
+        if self.exit_style not in ("swing_v2", "nearest_pool"):
+            raise ValueError(f"ModeConfig.exit_style unknown: "
+                             f"{self.exit_style!r}")
+        object.__setattr__(self, "killzone_only",
+                           self.killzone_only is True)
+        kinds = self.allowed_kinds
+        if isinstance(kinds, str):
+            kinds = frozenset({kinds})
+        elif kinds is not None:
+            try:
+                kinds = frozenset(k for k in kinds
+                                  if isinstance(k, str))
+            except TypeError:
+                raise ValueError("ModeConfig.allowed_kinds must be "
+                                 "None, a kind, or an iterable of kinds")
+        object.__setattr__(self, "allowed_kinds", kinds)
+        if isinstance(self.horizon, bool) \
+                or not isinstance(self.horizon, int) or self.horizon < 1:
+            raise ValueError(f"ModeConfig.horizon must be int >= 1, "
+                             f"got {self.horizon!r}")
+        for name, lo in (("threshold", None), ("min_displacement", 0.0),
+                         ("stop_buffer_atr", 0.0), ("cost_per_oz", 0.0)):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(v) or (lo is not None and v < lo):
+                raise ValueError(f"ModeConfig.{name} degenerate: {v!r}")
 
     def detector_config(self, route_table: object = None) -> DetectorConfig:
         """The one detector every mode shares (Combo A + Phase-2

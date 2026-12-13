@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 
 from ..backtest.data import REPO_ROOT
 from .config import FAST_SCALP, SCALP, SWING
@@ -17,11 +19,34 @@ from .runner import ModeRun, RoutingStudy, run_mode, run_swing_routing
 from ..golden.detector import PLAYBOOKS
 
 
+def _num(b: dict, key: str) -> float:
+    v = b.get(key, 0.0) if isinstance(b, dict) else 0.0
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not math.isfinite(v):
+        return 0.0
+    return float(v)
+
+
 def _book_row(label: str, b: dict) -> str:
-    return (f"| {label} | {b['trades']} | {b['win_rate']:.1f} | "
-            f"{b['pf']:.2f} | {b['return_pct']:+.2f}% | "
-            f"{b['max_dd_pct']:.2f}% | {b['sharpe']:.2f} | "
-            f"{b['avg_r']:+.3f} | {b['avg_hold']:.1f} |")
+    trades = b.get("trades", 0) if isinstance(b, dict) else 0
+    if isinstance(trades, bool) or not isinstance(trades, int):
+        trades = 0
+    return (f"| {label} | {trades} | {_num(b, 'win_rate'):.1f} | "
+            f"{_num(b, 'pf'):.2f} | {_num(b, 'return_pct'):+.2f}% | "
+            f"{_num(b, 'max_dd_pct'):.2f}% | {_num(b, 'sharpe'):.2f} | "
+            f"{_num(b, 'avg_r'):+.3f} | {_num(b, 'avg_hold'):.1f} |")
+
+
+def _strict(obj):
+    """Strict-JSON seam: non-finite floats become null, never bare
+    NaN/Infinity tokens that blank strict parsers."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _strict(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_strict(v) for v in obj]
+    return obj
 
 
 def _mode_section(r: ModeRun) -> list[str]:
@@ -51,10 +76,11 @@ def _mode_section(r: ModeRun) -> list[str]:
         _book_row("zero cost (signal quality only)", r.book_zero_cost),
         "",
         f"Shadow (all simulated signals, standalone): n="
-        f"{r.shadow['n']}, win {r.shadow['win_rate']:.1f}%, avg R "
-        f"{r.shadow['avg_r']:+.3f}, PF {r.shadow['pf']:.2f}. "
-        f"Shadow @≥60: n={r.shadow60['n']}, avg R "
-        f"{r.shadow60['avg_r']:+.3f}.",
+        f"{r.shadow.get('n', 0)}, win {_num(r.shadow, 'win_rate'):.1f}%, "
+        f"avg R {_num(r.shadow, 'avg_r'):+.3f}, "
+        f"PF {_num(r.shadow, 'pf'):.2f}. "
+        f"Shadow @≥60: n={r.shadow60.get('n', 0)}, avg R "
+        f"{_num(r.shadow60, 'avg_r'):+.3f}.",
     ]
     if r.cost_r_mean is not None:
         lines += [
@@ -119,9 +145,10 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         _book_row("Routing OFF @ ≥50", st.off_book50),
         _book_row("Routing ON @ ≥50", st.on_book50),
         "",
-        f"Shadow @≥60 avg R: OFF {st.off_shadow60['avg_r']:+.3f} "
-        f"(n={st.off_shadow60['n']}) → ON "
-        f"{st.on_shadow60['avg_r']:+.3f} (n={st.on_shadow60['n']}) "
+        f"Shadow @≥60 avg R: OFF {_num(st.off_shadow60, 'avg_r'):+.3f} "
+        f"(n={st.off_shadow60.get('n', 0)}) → ON "
+        f"{_num(st.on_shadow60, 'avg_r'):+.3f} "
+        f"(n={st.on_shadow60.get('n', 0)}) "
         f"— the ON shadow grade mechanically excludes the muted "
         f"cells from the ≥60 region, so it is not independent "
         f"evidence; the book comparison is the test.",
@@ -231,12 +258,18 @@ def main5(argv: list[str] | None = None) -> None:
             "on_shadow60": routing.on_shadow60,
         },
     }
-    (REPO_ROOT / "data" / "modes_results.json").write_text(
-        json.dumps(payload, indent=2, default=str))
+    results = REPO_ROOT / "data" / "modes_results.json"
+    results.parent.mkdir(parents=True, exist_ok=True)
+    tmp = results.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(_strict(payload), indent=2,
+                              default=str, allow_nan=False))
+    os.replace(tmp, results)
 
     report = build_modes_report(swing, scalp, fast, routing)
     out = REPO_ROOT / "MODES.md"
-    out.write_text(report)
+    tmp = out.with_suffix(".md.tmp")
+    tmp.write_text(report)
+    os.replace(tmp, out)
     print(report)
     print(f"\n[written to {out}]")
 

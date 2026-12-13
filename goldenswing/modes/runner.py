@@ -13,6 +13,7 @@ their own 60-day caches via modes.data.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -38,20 +39,48 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
     killzone tag, setup kind and displacement strength are all known
     at the signal bar's close, so filtering leaks nothing.
     """
-    if mode.killzone_only and not state.killzone:
+    # Direction is exactly +/-1 (0/2 used to read the bear side and
+    # pass), killzone is exactly True ("false" is truthy), and a
+    # corrupt displacement never passes (NaN < min is False, so a
+    # NaN read used to clear the fast-scalp strength gate).
+    if state is None or sig is None:
         return False
-    if mode.allowed_kinds is not None and sig.kind not in mode.allowed_kinds:
+    d = getattr(sig, "direction", None)
+    if isinstance(d, bool) or d not in (1, -1):
         return False
-    if mode.min_displacement > 0.0:
-        disp = state.bull_disp_3 if sig.direction == 1 else state.bear_disp_3
-        if disp < mode.min_displacement:
+    if mode.killzone_only is True and state.killzone is not True:
+        return False
+    kinds = mode.allowed_kinds
+    if isinstance(kinds, str):
+        kinds = frozenset({kinds})
+    if kinds is not None and sig.kind not in kinds:
+        return False
+    md = mode.min_displacement
+    if isinstance(md, bool) or not isinstance(md, (int, float)) \
+            or not math.isfinite(md):
+        return False
+    if md > 0.0:
+        disp = state.bull_disp_3 if d == 1 else state.bear_disp_3
+        if isinstance(disp, bool) or not isinstance(disp, (int, float)) \
+                or not math.isfinite(disp) or disp < md:
             return False
     return True
 
 
 def _years(df: pd.DataFrame) -> float:
-    span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
-    return span_days / 365.25
+    # Empty / non-datetime / unsorted clocks have no honest span:
+    # 0.0 (book_metrics already treats years<=0 as unmeasured)
+    # instead of a crash or negative years.
+    try:
+        if df is None or len(df) < 2 \
+                or not isinstance(df.index, pd.DatetimeIndex) \
+                or not df.index.is_monotonic_increasing:
+            return 0.0
+        span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+    years = span_days / 365.25
+    return years if math.isfinite(years) and years > 0 else 0.0
 
 
 def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
@@ -59,6 +88,9 @@ def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
     for sig in signals:
         if mode.exit_style == "swing_v2":
             o = simulate_signal_v2(df, sig, ExitConfig(cost=cost))
+        elif mode.exit_style != "nearest_pool":
+            raise ValueError(f"unknown exit_style {mode.exit_style!r} "
+                             f"— refusing to guess a simulator")
         else:
             o = simulate_scalp(df, sig, horizon=mode.horizon, cost=cost,
                                stop_buffer_atr=mode.stop_buffer_atr)
@@ -100,7 +132,10 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
     detector = GoldenSwingDetector(mode.detector_config())
     scanned = detector.scan(states)
     signals = [s for s in scanned
-               if signal_passes_mode(mode, states[s.index], s)]
+               if isinstance(getattr(s, "index", None), int)
+               and not isinstance(s.index, bool)
+               and 0 <= s.index < len(states)
+               and signal_passes_mode(mode, states[s.index], s)]
 
     outcomes = _simulate(mode, df, signals, mode.cost_per_oz)
     outcomes0 = _simulate(mode, df, signals, 0.0)
@@ -117,10 +152,16 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
             build_book(outcomes0, mode.threshold), years),
         shadow=slice_stats(outcomes),
         shadow60=slice_stats([o for o in outcomes
-                              if o.signal.score >= mode.threshold]),
+                              if isinstance(o.signal.score, (int, float))
+                              and math.isfinite(o.signal.score)
+                              and o.signal.score >= mode.threshold]),
     )
-    if outcomes and hasattr(outcomes[0], "cost_r"):
-        crs = np.array([o.cost_r for o in outcomes])
+    if outcomes and hasattr(outcomes[0], "cost_r") and any(
+            isinstance(o.cost_r, (int, float))
+            and math.isfinite(o.cost_r) for o in outcomes):
+        crs = np.array([o.cost_r for o in outcomes
+                        if isinstance(o.cost_r, (int, float))
+                        and math.isfinite(o.cost_r)])
         run.cost_r_mean = float(crs.mean())
         run.cost_r_median = float(np.median(crs))
         run.cost_r_p90 = float(np.percentile(crs, 90))
@@ -182,9 +223,13 @@ def run_swing_routing(refresh: bool = False) -> RoutingStudy:
         off_book60=book_metrics(build_book(outcomes_off, 60.0), years),
         off_book50=book_metrics(build_book(outcomes_off, 50.0), years),
         off_shadow60=slice_stats([o for o in outcomes_off
-                                  if o.signal.score >= 60.0]),
+                                  if isinstance(o.signal.score, (int, float))
+                                  and math.isfinite(o.signal.score)
+                                  and o.signal.score >= 60.0]),
         on_book60=book_metrics(build_book(outcomes_on, 60.0), years),
         on_book50=book_metrics(build_book(outcomes_on, 50.0), years),
         on_shadow60=slice_stats([o for o in outcomes_on
-                                 if o.signal.score >= 60.0]),
+                                 if isinstance(o.signal.score, (int, float))
+                                 and math.isfinite(o.signal.score)
+                                 and o.signal.score >= 60.0]),
     )

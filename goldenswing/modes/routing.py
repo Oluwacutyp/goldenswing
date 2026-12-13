@@ -22,6 +22,7 @@ out-of-sample proof.  MODES.md says so, in those words.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -52,7 +53,7 @@ PHASE_GROUPS = ("accumulation", "distribution", "consolidation",
 
 def phase_group(raw: str | None) -> str:
     """Group a raw AMD phase label for the routing matrix."""
-    if raw is None:
+    if not isinstance(raw, str):
         return "unknown"
     return _PHASE_GROUPS.get(raw, "unknown")
 
@@ -75,11 +76,33 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
     so the matrix and the router can never drift apart.
     """
     agg: dict[tuple[str, str], list[float]] = {}
+    if not outcomes or not states:
+        return {}
     for o in outcomes:
-        st = states[o.signal.index]
+        # A negative index must not wrap to the LAST state (phase
+        # misattributed from the future), an out-of-range index or a
+        # corrupt R is absent — one NaN outcome used to poison the
+        # cell avg to NaN, and NaN < 0 is False, silently un-muting
+        # a measured losing cell.
+        idx = getattr(getattr(o, "signal", None), "index", None)
+        if isinstance(idx, bool) or not isinstance(idx, int) \
+                or not 0 <= idx < len(states):
+            continue
+        st = states[idx]
+        if st is None:
+            continue
+        r = getattr(o, "r_net", None)
+        if isinstance(r, bool):
+            continue
+        try:
+            r = float(r)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(r):
+            continue
         raw = st.features.phase.phase if st.features is not None else None
         key = (phase_group(raw), playbook_of(st, o.signal.kind))
-        agg.setdefault(key, []).append(float(o.r_net))
+        agg.setdefault(key, []).append(r)
     cells: dict[tuple[str, str], CellStats] = {}
     for key, rs in agg.items():
         arr = np.array(rs)
@@ -107,7 +130,24 @@ class RouteTable:
     min_n: int = MUTE_MIN_N
     cap: float = 59.0
 
+    def __post_init__(self):
+        # A non-finite cap is no cap at all while the cell still
+        # reads muted; junk muted entries can never match honestly.
+        if isinstance(self.cap, bool) \
+                or not isinstance(self.cap, (int, float)) \
+                or not math.isfinite(self.cap):
+            self.cap = 59.0
+        try:
+            self.muted = frozenset(
+                k for k in self.muted
+                if isinstance(k, tuple) and len(k) == 2
+                and all(isinstance(x, str) for x in k))
+        except TypeError:
+            self.muted = frozenset()
+
     def cap_for(self, phase_raw: str | None, playbook: str) -> float | None:
+        if not isinstance(playbook, str):
+            return None
         if (phase_group(phase_raw), playbook) in self.muted:
             return self.cap
         return None
@@ -118,9 +158,22 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
                        golden_threshold: float = 60.0) -> RouteTable:
     """Mute exactly the cells that are measured losers with enough
     sample: avg R < 0 AND n >= min_n.  Nothing else is touched."""
+    if isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 1:
+        min_n = MUTE_MIN_N
+    if isinstance(golden_threshold, bool) \
+            or not isinstance(golden_threshold, (int, float)) \
+            or not math.isfinite(golden_threshold):
+        golden_threshold = 60.0
+    cells = cells if isinstance(cells, dict) else {}
     muted = frozenset(
         key for key, c in cells.items()
-        if c.n >= min_n and c.avg_r < 0.0)
+        if isinstance(key, tuple) and len(key) == 2
+        and isinstance(getattr(c, "n", None), int)
+        and not isinstance(c.n, bool)
+        and c.n >= min_n
+        and isinstance(getattr(c, "avg_r", None), (int, float))
+        and not isinstance(c.avg_r, bool)
+        and math.isfinite(c.avg_r) and c.avg_r < 0.0)
     return RouteTable(cells=dict(cells), muted=muted, min_n=min_n,
                       cap=golden_threshold - 1.0)
 
@@ -128,6 +181,7 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
 def matrix_rows(cells: dict[tuple[str, str], CellStats]):
     """Full (phase × playbook) grid for reporting — observed cells
     plus explicit empty cells, in stable order."""
+    cells = cells if isinstance(cells, dict) else {}
     for ph in PHASE_GROUPS:
         for pb in PLAYBOOKS:
             yield ph, pb, cells.get((ph, pb), CellStats())
