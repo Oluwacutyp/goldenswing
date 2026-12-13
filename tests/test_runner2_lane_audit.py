@@ -134,18 +134,15 @@ def test_max_ticks_exact_and_per_run():
     for mt, want in [(2, 2), (0, 0), (-1, 0)]:
         p = _pump([_tick(i) for i in range(5)])
         assert p.run(lambda t: None, max_ticks=mt) == want
-    # junk cap = no cap, bounded here by stop()
+    # Junk cap REFUSES loudly (feed-union accounting: this pin
+    # originally read junk as no-cap; the feed lane's refusal
+    # wins the union because a capped run silently becoming
+    # uncapped is the dangerous direction — either way a NaN
+    # cap never runs unbounded, which was the defect).
     for mt in (float("nan"), "2", True, 2.5):
         p = _pump([_tick(i) for i in range(5)])
-        cnt = [0]
-
-        def on(t, cnt=cnt, p=p):
-            cnt[0] += 1
-            if cnt[0] >= 3:
-                p.stop()
-
-        p.run(on, max_ticks=mt)
-        assert cnt[0] == 3
+        with pytest.raises(ValueError):
+            p.run(lambda t: None, max_ticks=mt)
     # reused pump: cap is per run
     p = _pump([_tick(i) for i in range(10)])
     assert p.run(lambda t: None, max_ticks=2) == 2

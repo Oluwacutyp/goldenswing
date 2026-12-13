@@ -91,21 +91,70 @@ class FeedConfig:
 
 
 # ------------------------------------------------------------- fetching
+_EMPTY_BARS = ["open", "high", "low", "close", "volume"]
+
+
+def _fin(value, default):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(float(value)):
+        return default
+    return float(value)
+
+
+def _since_or_none(since):
+    """Cursor seam: junk/NaT cursor is None (caller refuses /
+    full window, named) — never a comparison that silently
+    matches nothing forever."""
+    try:
+        ts = pd.Timestamp(since)
+    except Exception:  # noqa: BLE001
+        return None
+    if pd.isna(ts):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts
+
+
 def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
     """yfinance -> load_gold_h1 conventions (shared by warm start and
-    every poll so the two can never disagree on format)."""
-    if raw is None or len(raw) == 0:
-        return pd.DataFrame(
-            columns=["open", "high", "low", "close", "volume"])
-    if isinstance(raw.columns, pd.MultiIndex):
-        raw.columns = raw.columns.get_level_values(0)
-    df = raw.rename(columns=str.lower)
-    cols = [c for c in ("open", "high", "low", "close", "volume")
-            if c in df.columns]
-    df = df[cols].dropna(subset=["open", "high", "low", "close"])
+    every poll so the two can never disagree on format).
+
+    Sound bars only (feed2 lane): inf/negative/inverted OHLC
+    passed dropna and traded as phantom bars — the exact
+    2026-10-11 shape this feed family exists to refuse.
+    Junk frames/columns/indexes are an empty frame, never a
+    crash into the loop."""
+    empty = pd.DataFrame(columns=_EMPTY_BARS)
+    if not isinstance(raw, pd.DataFrame) or len(raw) == 0:
+        return empty
+    df = raw.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df.columns = [str(c).lower() for c in df.columns]
+    df = df.loc[:, ~df.columns.duplicated(keep="first")]
+    if not {"open", "high", "low", "close"} <= set(df.columns):
+        return empty
+    if "volume" not in df.columns:
+        df["volume"] = 0
+    df = df[_EMPTY_BARS]
+    for col in _EMPTY_BARS:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df.index = pd.to_datetime(df.index, utc=True, errors="coerce")
+    ohlc = df[["open", "high", "low", "close"]]
+    ok = pd.Series(df.index.notna(), index=df.index) \
+        & ohlc.notna().all(axis=1) \
+        & (ohlc.abs() != float("inf")).all(axis=1) \
+        & (ohlc > 0).all(axis=1) \
+        & (df["high"] >= df[["open", "close"]].max(axis=1)) \
+        & (df["low"] <= df[["open", "close"]].min(axis=1))
+    df = df[ok]
+    bad_vol = df["volume"].isna() \
+        | (df["volume"].abs() == float("inf")) | (df["volume"] < 0)
+    if bool(bad_vol.any()):
+        df.loc[bad_vol, "volume"] = 0
     df = df.sort_index()
     df = df[~df.index.duplicated(keep="last")]
-    df.index = pd.to_datetime(df.index, utc=True)
     return df
 
 
@@ -116,6 +165,12 @@ def fetch_recent(symbol: str, days: int = 5,
     The last returned bar is the currently-forming one — callers drop
     it and treat the rest as closed.
     """
+    if isinstance(days, bool) or not isinstance(days, int) \
+            or not 1 <= days <= 3650:
+        raise ValueError(f"invalid fetch days {days!r}")
+    if not isinstance(symbol, str) or not symbol.strip() \
+            or not isinstance(interval, str) or not interval.strip():
+        raise ValueError("invalid fetch symbol/interval")
     import yfinance as yf
 
     raw = yf.download(symbol, period=f"{days}d", interval=interval,
@@ -130,7 +185,9 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
     is picked up as closed on the next poll.  Slightly late beats
     trading an incomplete bar.
     """
-    return df.iloc[:-1] if len(df) else df
+    if not isinstance(df, pd.DataFrame) or len(df) == 0:
+        return pd.DataFrame(columns=_EMPTY_BARS)
+    return df.iloc[:-1]
 
 
 # ---------------------------------------------------------- market hours
@@ -169,15 +226,28 @@ class PollingFeed:
     # ------------------------------------------------------------ iface
     @property
     def poll_interval(self) -> float:
-        if self._failures:
-            backoff = self.cfg.poll_seconds * (2 ** self._failures)
-            return min(backoff, self.cfg.max_backoff_seconds)
-        return self.cfg.poll_seconds
+        # Capped exponent: 2**2000 failures OverflowError'd the
+        # loop's sleep computation.  Config re-validated at use.
+        base = _fin(self.cfg.poll_seconds, 300.0)
+        base = base if 0 < base <= 86400.0 else 300.0
+        cap = _fin(self.cfg.max_backoff_seconds, 900.0)
+        cap = cap if 0 <= cap <= 86400.0 else 900.0
+        failures = self._failures if isinstance(
+            self._failures, int) and self._failures > 0 else 0
+        if failures:
+            return min(base * (2 ** min(failures, 30)), cap)
+        return base
 
     def warm_start(self) -> pd.DataFrame:
         from ..backtest.data import load_gold_h1
 
-        history = load_gold_h1()
+        try:
+            history = normalize_bars(load_gold_h1())
+        except Exception as exc:  # noqa: BLE001 - degrade, named
+            # History load raising killed warm start outright;
+            # the contract is degrade loudly, keep running.
+            self._note_failure(f"history load failed: {exc}")
+            history = pd.DataFrame(columns=_EMPTY_BARS)
         try:
             recent = drop_forming_bar(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
@@ -191,6 +261,10 @@ class PollingFeed:
         return df
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
+        cursor = _since_or_none(since)
+        if cursor is None:
+            self._note_failure(f"unreadable cursor {since!r}")
+            return pd.DataFrame(columns=_EMPTY_BARS)
         try:
             recent = drop_forming_bar(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
@@ -198,25 +272,36 @@ class PollingFeed:
             self._note_success(recent)
         except Exception as exc:
             self._note_failure(str(exc))
-            return pd.DataFrame(columns=["open", "high", "low", "close",
-                                         "volume"])
-        return recent[recent.index > since]
+            return pd.DataFrame(columns=_EMPTY_BARS)
+        return recent[recent.index > cursor]
 
     def poll_status(self) -> dict:
         now = time.time()
         if self._last_poll_ok is None:
             return {"ok": False, "reason": "no successful poll yet"}
-        idle = (now - self._last_poll_ok) / 60.0
-        if idle > self.cfg.stale_poll_minutes:
+        last_ok = _fin(self._last_poll_ok, None)
+        if last_ok is None or last_ok > now + 300.0:
+            return {"ok": False,
+                    "reason": "last poll stamp unreadable/future"}
+        idle = (now - last_ok) / 60.0
+        stale_poll = _fin(self.cfg.stale_poll_minutes, 30.0)
+        if idle > (stale_poll if stale_poll > 0 else 30.0):
             return {"ok": False,
                     "reason": f"no successful poll for {idle:.0f} min "
                               f"(last error: {self._last_error})"}
+        grace = self.cfg.weekend_grace is True
         if self._last_bar_time is not None and not (
-                self.cfg.weekend_grace and market_closed_now()):
+                grace and market_closed_now()):
+            bar_ts = _since_or_none(self._last_bar_time)
+            if bar_ts is None:
+                return {"ok": False,
+                        "reason": "newest bar stamp unreadable"}
             age_h = (datetime.now(timezone.utc)
-                     - self._last_bar_time.to_pydatetime()) \
+                     - bar_ts.to_pydatetime()) \
                 .total_seconds() / 3600.0
-            if age_h > self.cfg.stale_bar_hours:
+            stale_bar = _fin(self.cfg.stale_bar_hours, 8.0)
+            if age_h < -1.0 or age_h > (
+                    stale_bar if stale_bar > 0 else 8.0):
                 return {"ok": False,
                         "reason": f"newest closed bar is {age_h:.1f}h old"}
         return {"ok": True, "reason": None,
@@ -227,8 +312,10 @@ class PollingFeed:
         self._failures = 0
         self._last_error = None
         self._last_poll_ok = time.time()
-        if len(df):
-            self._last_bar_time = df.index[-1]
+        if isinstance(df, pd.DataFrame) and len(df):
+            ts = _since_or_none(df.index[-1])
+            if ts is not None:
+                self._last_bar_time = ts
 
     def _note_failure(self, error: str) -> None:
         self._failures += 1
@@ -248,8 +335,15 @@ class ReplayFeed:
     def __init__(self, df: pd.DataFrame, warm_bars: int = 1500,
                  chunk_bars: int = 1) -> None:
         self._df = normalize_bars(df)
-        self._warm_bars = min(warm_bars, len(self._df))
-        self._chunk = max(1, chunk_bars)
+        # Negative warm_bars released most of the frame as
+        # "warm" and started the cursor inside it; junk chunk
+        # crashed slicing.
+        warm = warm_bars if isinstance(warm_bars, int) \
+            and not isinstance(warm_bars, bool) else 1500
+        self._warm_bars = min(max(warm, 0), len(self._df))
+        chunk = chunk_bars if isinstance(chunk_bars, int) \
+            and not isinstance(chunk_bars, bool) else 1
+        self._chunk = max(1, chunk)
         self._cursor = self._warm_bars
 
     @property
@@ -265,10 +359,13 @@ class ReplayFeed:
         return self._df.iloc[:self._warm_bars].copy()
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
+        cursor = _since_or_none(since)
+        if cursor is None:
+            return self._df.iloc[0:0].copy()
         # advance past anything the loop already has (defensive: the
         # loop owns the frame, we only track our release cursor)
         while self._cursor < len(self._df) \
-                and self._df.index[self._cursor] <= since:
+                and self._df.index[self._cursor] <= cursor:
             self._cursor += 1
         out = self._df.iloc[self._cursor:self._cursor + self._chunk]
         self._cursor += len(out)
