@@ -646,7 +646,7 @@ def test_subthreshold_feed_still_weighs_nothing():
     block = fe.forecast_block(
         ranks=_Ranks(), direction=1, horizon=H, fresh=True,
         book_view=earned,
-        fresh_gate={"live_allowed": True,
+        fresh_gate={"live_allowed": True, "status": "live",
                     "live_variant": "expanding_all"})
     assert block["trust"] == "trusted" and block["weighed"] is True
 

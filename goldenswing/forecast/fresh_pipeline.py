@@ -101,7 +101,13 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
 def due_blocks(state: dict | None, n_blocks: int) -> bool:
     """True when a new complete block has accumulated since
     the last evaluation — the automatic trigger."""
-    done = int((state or {}).get("blocks_evaluated") or 0)
+    state = state or {}
+    # The trigger count the last evaluation was started for:
+    # the MTF frame can grade fewer blocks than the H1 trigger
+    # counted (dropped rows), and comparing against graded
+    # blocks alone would re-run the evaluation every cycle.
+    done = int(state.get("trigger_blocks")
+               or state.get("blocks_evaluated") or 0)
     return n_blocks > done
 
 
@@ -110,7 +116,9 @@ def select_live(variants: dict) -> str | None:
     Never the best score — that is selection on the test."""
     for spec in VARIANTS:
         entry = variants.get(spec["name"]) or {}
-        if (entry.get("verdict") or {}).get("live_allowed"):
+        verdict = entry.get("verdict") or {}
+        if verdict.get("live_allowed") \
+                and verdict.get("status") == "live":
             return spec["name"]
     return None
 
@@ -259,7 +267,10 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
              "auc_dn": auc_dn, "horizon": HORIZON},
         calibration={"n": len(scored),
                      "ece": _ece(cal, y_u)},
-        friction={"n_signals": int(surviving.sum()),
+        # n_signals is the fired total (friction.py's
+        # convention); surviving here overstated the refused
+        # ratio and checked the minimum on the wrong set.
+        friction={"n_signals": int(fired.sum()),
                   "n_refused": int(refused.sum()),
                   "hit_rate": float(hit[surviving].mean())
                   if surviving.sum() else None},
@@ -273,7 +284,7 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
         "abstained": abstained,
         "auc_up": auc_up, "auc_dn": auc_dn,
         "ece_up": _ece(cal, y_u),
-        "fired": fired.sum(),
+        "fired": int(fired.sum()),
         "hit_rate": float(hit[surviving].mean())
         if surviving.sum() else None,
         "base_up": float(y_u.mean()), "base_dn": float(y_d.mean()),

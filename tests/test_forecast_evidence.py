@@ -43,7 +43,7 @@ ANTI = _book(bands=({"band": "80-90", "n": 15, "rate": 0.20},
                     {"band": "90+", "n": 10, "rate": 0.18}))
 # Post-Dec-11 fresh gate PASS (fresh_pipeline): weighed tests
 # state it explicitly; without it the vote is blocked.
-LIVE_GATE = {"live_allowed": True,
+LIVE_GATE = {"live_allowed": True, "status": "live",
              "live_variant": "expanding_all"}
 
 

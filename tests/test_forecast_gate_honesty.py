@@ -1,0 +1,140 @@
+"""Forecast gate honesty (forecast lane 2026-12-12): NaN or
+impossible measurements must never PASS, the fresh verdict
+payload must persist as JSON, friction counts fired signals,
+and a forged/inconsistent fresh_gate state never weighs."""
+import json
+import math
+
+import numpy as np
+import pandas as pd
+
+from goldenswing.execution.forecast_evidence import forecast_block
+from goldenswing.forecast.fresh_pipeline import due_blocks, evaluate_fresh, select_live
+from goldenswing.forecast.governance import evaluate_gates
+
+NAN = float("nan")
+GOOD = {
+    "oos":{"n_holdout": 100, "auc_up": 0.60, "auc_dn": 0.60,
+         "horizon": 24},
+    "calibration": {"n": 100, "ece": 0.05},
+    "friction": {"n_signals": 50, "n_refused": 2, "hit_rate": 0.60},
+    "stability": {"chunks": [{"n": 30, "auc": 0.60}] * 3,
+                  "pooled_auc": 0.60}}
+
+
+def _verdict(**over):
+    kw = {k: (dict(v) if isinstance(v, dict) else v)
+          for k, v in GOOD.items()}
+    kw.update(over)
+    return evaluate_gates(system="probe", **kw)
+
+
+def test_good_measurements_pass():
+    assert _verdict()["live_allowed"] is True
+
+
+def test_nan_measurements_never_pass():
+    for over in (
+            {"oos": {**GOOD["oos"], "auc_up": NAN}},
+            {"oos": {**GOOD["oos"], "auc_dn": NAN}},
+            {"calibration": {"n": 100, "ece": NAN}},
+            {"friction": {**GOOD["friction"], "hit_rate": NAN}},
+            {"stability": {"chunks": [{"n": 30, "auc": NAN}] * 3,
+                           "pooled_auc": NAN}}):
+        v = _verdict(**over)
+        assert v["live_allowed"] is False, over
+        assert v["status"] == "blocked"
+
+
+def test_impossible_measurements_never_pass():
+    for over in (
+            {"oos": {**GOOD["oos"], "auc_up": 1.5}},
+            {"calibration": {"n": 100, "ece": -0.5}},
+            {"friction": {**GOOD["friction"], "hit_rate": 1.5}},
+            {"friction": {"n_signals": 10, "n_refused": 50,
+                          "hit_rate": 0.9}},
+            {"stability": {"chunks": [{"n": 30, "auc": 9.0}] * 3,
+                           "pooled_auc": 9.0}}):
+        assert _verdict(**over)["live_allowed"] is False, over
+
+
+class _Ranks:
+    bar_time = "t"
+
+    def rank(self, horizon, word):
+        return 90.0 if word == "up" else 10.0
+
+
+_BOOK = {"horizons": {"24": {"up": {"base_rate": 0.3, "bands": [
+    {"band": "80-90", "n": 30, "rate": 0.6, "lift": 2.0}]}}}}
+
+
+def _block(fresh_gate):
+    return forecast_block(ranks=_Ranks(), direction=1, horizon=24,
+                          fresh=True, book_view=_BOOK,
+                          fresh_gate=fresh_gate)
+
+
+def test_forged_fresh_gate_never_weighs():
+    for forged in ({"live_allowed": True},
+                   {"live_allowed": True, "status": "blocked",
+                    "live_variant": "expanding_all"},
+                   {"live_allowed": True, "status": "live"},
+                   {"live_allowed": True, "status": "live",
+                    "live_variant": "not_a_variant"}):
+        block = _block(forged)
+        assert block["weighed"] is False, forged
+        assert block["fresh_gate"] == "blocked"
+
+
+def test_honest_fresh_gate_weighs():
+    block = _block({"live_allowed": True, "status": "live",
+                    "live_variant": "expanding_all"})
+    assert block["weighed"] is True
+    assert block["fresh_gate"] == "live"
+
+
+def test_select_live_requires_consistent_verdict():
+    variants = {"expanding_all": {"verdict": {
+        "live_allowed": True, "status": "blocked"}}}
+    assert select_live(variants) is None
+    variants["expanding_all"]["verdict"]["status"] = "live"
+    assert select_live(variants) == "expanding_all"
+
+
+def test_fresh_payload_json_persistable_and_friction_counts():
+    rng = np.random.default_rng(0)
+    n = 600
+    idx = pd.date_range("2026-11-01", periods=n, freq="h",
+                        tz="UTC")
+    X = pd.DataFrame({"a": rng.normal(size=n)}, index=idx)
+    yu = (rng.random(n) > 0.5).astype(float)
+    yd = 1.0 - yu
+
+    def fit_predict(Xv, yu_, yd_, mask, rows):
+        return (np.full(len(rows), 0.7), np.full(len(rows), 0.2),
+                np.full(len(rows), 0.7))
+
+    out = evaluate_fresh(
+        X, yu, yd, np.ones(n), np.full(n, 0.2),
+        fit_predict=fit_predict,
+        fresh_start=pd.Timestamp("2026-11-10", tz="UTC"),
+        block_bars=100)
+    json.dumps(out)  # calibration state save must not die
+    entry = out["variants"]["expanding_all"]
+    assert isinstance(entry["fired"], int)
+    # spread/atr = 0.2 > 0.10: every fired signal refused, so
+    # n_signals (fired total) == n_refused, ratio exactly 1.
+    fric = entry["verdict"]["gates"]["friction"]["measured"]
+    assert fric["n_signals"] == entry["fired"]
+    assert fric["n_refused"] == entry["fired"]
+    assert math.isclose(fric["refused_ratio"], 1.0)
+
+
+def test_due_blocks_uses_attempted_trigger():
+    # Evaluation graded fewer blocks than the H1 trigger count
+    # (MTF frame dropped rows): do not re-run every cycle.
+    state = {"blocks_evaluated": 1, "trigger_blocks": 2}
+    assert due_blocks(state, 2) is False
+    assert due_blocks(state, 3) is True
+    assert due_blocks({"blocks_evaluated": 1}, 2) is True

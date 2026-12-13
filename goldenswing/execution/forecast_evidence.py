@@ -187,8 +187,16 @@ def forecast_block(*, ranks: Any, direction: int,
         # the vote is live only on an honest cumulative PASS.
         # No verdict yet = blocked, fail-closed — the Oct-Dec
         # window failed and cannot be re-graded into a pass.
-        "fresh_gate": ("live" if (fresh_gate or {}).get(
-            "live_allowed") else "blocked"),
+        # Consistent verdict only: a persisted state carrying
+        # live_allowed without status/variant is corrupt or
+        # forged, never a PASS (forecast lane 2026-12-12).
+        "fresh_gate": ("live" if (
+            (fresh_gate or {}).get("live_allowed")
+            and (fresh_gate or {}).get("status") == "live"
+            and (fresh_gate or {}).get("live_variant") in (
+                "expanding_all", "trend_matched",
+                "vol_matched", "trend_vol_matched"))
+            else "blocked"),
         "fresh_gate_variant": (fresh_gate or {}).get(
             "live_variant"),
     }

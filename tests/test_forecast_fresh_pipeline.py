@@ -133,6 +133,7 @@ def test_vote_blocked_until_fresh_gate_passes():
     b = forecast_block(ranks=hot, direction=1, horizon=24,
                        fresh=True, book_view=_trusted_book(),
                        fresh_gate={"live_allowed": True,
+                                   "status": "live",
                                    "live_variant": "expanding_all"})
     assert b["weighed"] is True
     assert b["fresh_gate"] == "live"

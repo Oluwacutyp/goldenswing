@@ -26,6 +26,7 @@ fail-closed: live use needs all four gates PASS.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -146,6 +147,21 @@ def validate_split(train_idx, holdout_idx, horizon: int = 24
 
 # ------------------------------------------------------------ gate logic
 
+def _unit(value) -> bool:
+    """A measured rate/AUC/ECE: finite and inside [0, 1].
+    NaN comparisons are all False, so an unguarded gate PASSes
+    on NaN — measured 2026-12-12, all four gates live on NaN."""
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value) and 0.0 <= value <= 1.0)
+
+
+def _count(value) -> bool:
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
 def _gate(name: str, verdict: str, detail: str,
           measured: dict | None = None) -> dict:
     return {"verdict": verdict, "detail": detail,
@@ -166,13 +182,13 @@ def _oos_gate(oos) -> dict:
         return _gate("out_of_sample", FAIL,
                      f"measured at horizon {horizon}, "
                      f"gate is {GATES.oos_horizon}", measured)
-    if n is None or n < GATES.oos_min_holdout_n:
+    if not _count(n) or n < GATES.oos_min_holdout_n:
         return _gate("out_of_sample", FAIL,
                      f"n_holdout {n} < {GATES.oos_min_holdout_n}",
                      measured)
-    if auc_up is None or auc_dn is None:
+    if not _unit(auc_up) or not _unit(auc_dn):
         return _gate("out_of_sample", FAIL,
-                     "one direction has no AUC", measured)
+                     "one direction has no valid AUC", measured)
     if auc_up < GATES.oos_min_auc or auc_dn < GATES.oos_min_auc:
         return _gate(
             "out_of_sample", FAIL,
@@ -190,11 +206,12 @@ def _calibration_gate(calibration) -> dict:
     n = calibration.get("n")
     ece = calibration.get("ece")
     measured = {"n": n, "ece": ece}
-    if n is None or n < GATES.cal_min_n:
+    if not _count(n) or n < GATES.cal_min_n:
         return _gate("calibration", FAIL,
                      f"n {n} < {GATES.cal_min_n}", measured)
-    if ece is None:
-        return _gate("calibration", FAIL, "no ECE measured", measured)
+    if not _unit(ece):
+        return _gate("calibration", FAIL,
+                     "no valid ECE measured", measured)
     if ece > GATES.cal_max_ece:
         return _gate("calibration", FAIL,
                      f"ECE {ece:.3f} > {GATES.cal_max_ece}", measured)
@@ -209,20 +226,26 @@ def _friction_gate(friction) -> dict:
     n = friction.get("n_signals")
     refused = friction.get("n_refused")
     hit_rate = friction.get("hit_rate")
-    ratio = (refused / n) if n and refused is not None else None
+    ratio = (refused / n) if _count(n) and n \
+        and _count(refused) else None
     measured = {"n_signals": n, "n_refused": refused,
                 "refused_ratio": ratio, "hit_rate": hit_rate}
-    if n is None or n < GATES.friction_min_n:
+    if not _count(n) or n < GATES.friction_min_n:
         return _gate("friction", FAIL,
                      f"n_signals {n} < {GATES.friction_min_n}",
                      measured)
-    if ratio is not None and ratio > GATES.friction_max_ratio:
+    if ratio is None or ratio > 1.0:
+        return _gate("friction", FAIL,
+                     "refused count is not a valid subset of "
+                     "signals", measured)
+    if ratio > GATES.friction_max_ratio:
         return _gate("friction", FAIL,
                      f"refused ratio {ratio:.3f} > "
                      f"{GATES.friction_max_ratio}", measured)
-    if hit_rate is None:
+    if not _unit(hit_rate):
         return _gate("friction", FAIL,
-                     "no hit rate on the surviving set", measured)
+                     "no valid hit rate on the surviving set",
+                     measured)
     if hit_rate <= 0.50:
         return _gate("friction", FAIL,
                      f"surviving-set hit rate {hit_rate:.3f} <= 0.50",
@@ -246,12 +269,12 @@ def _stability_gate(stability) -> dict:
     for i, chunk in enumerate(chunks):
         n = chunk.get("n")
         auc = chunk.get("auc")
-        if n is None or n < GATES.stability_min_chunk_n:
+        if not _count(n) or n < GATES.stability_min_chunk_n:
             return _gate("stability", FAIL,
                          f"chunk {i}: n {n} < "
                          f"{GATES.stability_min_chunk_n}", measured)
-        if auc is None or auc < GATES.stability_min_auc:
-            shown = "None" if auc is None else f"{auc:.3f}"
+        if not _unit(auc) or auc < GATES.stability_min_auc:
+            shown = f"{auc:.3f}" if _unit(auc) else "invalid"
             return _gate("stability", FAIL,
                          f"chunk {i}: AUC {shown} < "
                          f"{GATES.stability_min_auc}", measured)

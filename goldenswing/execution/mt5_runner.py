@@ -7256,16 +7256,17 @@ class MT5Runner:
                         f"{payload}")
             if getattr(self, "_fresh_gate_running", False):
                 return
-            if not due_blocks(st.get("fresh_gate"),
-                              fresh_block_count(h1.index)):
+            trigger = fresh_block_count(h1.index)
+            if not due_blocks(st.get("fresh_gate"), trigger):
                 return
             self._fresh_gate_running = True
             frames_copy = dict(frames)
 
             def _run() -> None:
                 try:
-                    self._fresh_gate_result = (
-                        True, evaluate_frames(frames_copy))
+                    payload = evaluate_frames(frames_copy)
+                    payload["trigger_blocks"] = trigger
+                    self._fresh_gate_result = (True, payload)
                 except Exception as exc:  # noqa: BLE001
                     self._fresh_gate_result = (False, str(exc))
                 finally:

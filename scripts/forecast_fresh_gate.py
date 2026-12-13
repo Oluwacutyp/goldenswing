@@ -124,7 +124,7 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
              "horizon": HORIZON},
         calibration={"n": int(hold_mask.sum()),
                      "ece": ece(p_up_cal, yu)},
-        friction={"n_signals": int(surviving.sum()),
+        friction={"n_signals": int(fired.sum()),
                   "n_refused": int(refused.sum()),
                   "hit_rate": float(hit[surviving].mean())
                   if surviving.sum() else None},
