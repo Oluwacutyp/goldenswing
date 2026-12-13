@@ -236,10 +236,17 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     shifted = df.copy()
     shifted.index = df.index + step
     agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
-    if "volume" in shifted.columns:
-        agg["volume"] = lambda v: v.sum(min_count=1)
-    out = shifted.resample(_RESAMPLE_RULE[tf], closed="right",
-                           label="right").agg(agg)
+    has_volume = "volume" in shifted.columns
+    if has_volume:
+        # Plain sum + all-NaN mask (perf5): the lambda agg took
+        # pandas' slow per-bucket Python path for the identical
+        # sum(min_count=1) result.
+        agg["volume"] = "sum"
+    resampled = shifted.resample(_RESAMPLE_RULE[tf], closed="right",
+                                 label="right")
+    out = resampled.agg(agg)
+    if has_volume:
+        out.loc[resampled["volume"].count() == 0, "volume"] = float("nan")
     out = out.dropna(subset=["open", "high", "low", "close"])
     # A bucket whose surviving bars are geometrically impossible
     # (e.g. open from one bar, close outside the range) is absent.

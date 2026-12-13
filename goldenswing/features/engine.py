@@ -18,6 +18,7 @@ from ..reader.state import MarketState
 from . import (aoc, bollinger, divergence, fibonacci, footprints,
                ichimoku, mtf, patterns, phases, relstrength,
                supply_demand, trendlines, volume)
+from .common import cleaned_frame
 from .config import FeatureConfig
 from .state import (BollingerState, DivergenceState, FeatureSet, FibState,
                     FootprintsState, IchimokuState, MTFState, PatternsState,
@@ -48,6 +49,19 @@ class FeatureEngine:
         # A disabled family records 0.0, never a missing key.
         timings: dict[str, float] = {}
 
+        # One cleaned frame per featurize (perf5): ichimoku's
+        # daily cloud and both MTF resamples each rebuilt it.
+        # Lazy — a junk frame raises at the same family that
+        # raised before, never earlier.  Callers must not mutate
+        # the shared frame (ichimoku copies shallow before
+        # re-indexing; mtf only resamples).
+        _cleaned_box: list = []
+
+        def _cleaned_fn():
+            if not _cleaned_box:
+                _cleaned_box.append(cleaned_frame(df))
+            return _cleaned_box[0]
+
         def _timed(name, fn):
             t0 = time.perf_counter()
             out = fn()
@@ -61,7 +75,7 @@ class FeatureEngine:
             fibonacci.compute(df, states, cfg) if cfg.fib
             else [FibState()] * n))
         ich = _timed("ichimoku", lambda: (
-            ichimoku.compute(df, states, cfg) if cfg.ichimoku
+            ichimoku.compute(df, states, cfg, _cleaned_fn) if cfg.ichimoku
             else [IchimokuState()] * n))
         rs = _timed("relstr", lambda: (
             relstrength.compute(df, states, cfg, peers) if cfg.relstr
@@ -86,7 +100,7 @@ class FeatureEngine:
             timings["footprints"] = 0.0
             fp = [FootprintsState()] * n
         mt = _timed("mtf", lambda: (
-            mtf.compute(df, states, cfg) if cfg.mtf
+            mtf.compute(df, states, cfg, _cleaned_fn) if cfg.mtf
             else [MTFState()] * n))
         tl = _timed("trendlines", lambda: (
             trendlines.compute(df, states, cfg) if cfg.trendlines

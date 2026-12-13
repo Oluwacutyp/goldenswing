@@ -17,16 +17,25 @@ from ..reader.reader import MarketReader
 from .common import bar_duration, cleaned_frame, finite_positive
 from .state import MTFState
 
+# Plain "sum" + an explicit all-NaN-bucket mask below (perf5):
+# a lambda agg forces pandas' slow per-bucket Python path
+# (~107ms vs ~4ms on the H1 warmup frame) for the identical
+# result — sum(min_count=1) is sum() with NaN where the bucket
+# had no finite volume.
 _AGG = {"open": "first", "high": "max", "low": "min", "close": "last",
-        "volume": lambda s: s.sum(min_count=1)}
+        "volume": "sum"}
 _SPANS = {"4h": pd.Timedelta(hours=4), "1D": pd.Timedelta(days=1)}
 
 
-def _htf_states(df: pd.DataFrame, rule: str):
+def _htf_states(df: pd.DataFrame, rule: str, _cleaned_fn=None):
     """(known_at array, trend list, bias list, swing-high list,
     swing-low list) for one resampled timeframe."""
-    sub = cleaned_frame(df).resample(rule, origin="start_day").agg(
-        _AGG).dropna(subset=["open", "high", "low", "close"])
+    cleaned = _cleaned_fn() if _cleaned_fn is not None \
+        else cleaned_frame(df)
+    resampled = cleaned.resample(rule, origin="start_day")
+    sub = resampled.agg(_AGG)
+    sub.loc[resampled["volume"].count() == 0, "volume"] = float("nan")
+    sub = sub.dropna(subset=["open", "high", "low", "close"])
     if len(sub) == 0:
         return None
     states = MarketReader().read(sub)
@@ -55,16 +64,26 @@ def _map(h1_index: pd.DatetimeIndex, packed) -> list[tuple]:
     # state exactly as the Timestamp comparison read it.
     keys = h1_index.asi8 + bar_duration(h1_index).value
     pos = np.searchsorted(known_at, keys, side="right") - 1
-    out = []
-    for p in pos:
-        if p < 0:
-            out.append(("range", 0, None, None))
-        else:
-            out.append((trends[p], biases[p], shs[p], sls[p]))
+    # Run-length fill (perf5): the mapped HTF state changes only
+    # when an HTF bar closes (~500 runs on 8000 M15 bars, not
+    # 8000 tuple builds).  Tuples are read-only downstream.
+    out: list[tuple] = []
+    if n == 0:
+        return out
+    starts = np.flatnonzero(
+        np.concatenate(([True], pos[1:] != pos[:-1])))
+    ends = np.concatenate((starts[1:], [n]))
+    empty = ("range", 0, None, None)
+    for start, end in zip(starts.tolist(), ends.tolist()):
+        p = int(pos[start])
+        out.extend([empty if p < 0 else
+                    (trends[p], biases[p], shs[p], sls[p])]
+                   * (end - start))
     return out
 
 
-def compute(df: pd.DataFrame, states, cfg) -> list[MTFState]:
+def compute(df: pd.DataFrame, states, cfg,
+            _cleaned_fn=None) -> list[MTFState]:
     idx = df.index
     if not isinstance(idx, pd.DatetimeIndex):
         try:
@@ -73,17 +92,12 @@ def compute(df: pd.DataFrame, states, cfg) -> list[MTFState]:
             return [MTFState() for _ in states]
     df = df.copy()
     df.index = idx
-    h4 = _map(idx, _htf_states(df, "4h"))
-    d1 = _map(idx, _htf_states(df, "1D"))
-    out: list[MTFState] = []
-    for t, s in enumerate(states):
-        h4t, h4b, h4sh, h4sl = h4[t]
-        d1t, d1b, d1sh, d1sl = d1[t]
-        out.append(MTFState(
-            h4_trend=h4t, h4_bias=h4b, d1_trend=d1t, d1_bias=d1b,
-            h4_swing_high=h4sh, h4_swing_low=h4sl,
-            d1_swing_high=d1sh, d1_swing_low=d1sl,
-            alignment=(d1b + h4b
-                       + (s.bias if s.bias in (1, -1) else 0)) / 3.0,
-        ))
-    return out
+    h4 = _map(idx, _htf_states(df, "4h", _cleaned_fn))
+    d1 = _map(idx, _htf_states(df, "1D", _cleaned_fn))
+    if len(states) > len(h4):
+        raise IndexError("list index out of range")
+    return [MTFState(h4t, h4b, d1t, d1b, h4sh, h4sl, d1sh, d1sl,
+                     (d1b + h4b
+                      + (s.bias if s.bias in (1, -1) else 0)) / 3.0)
+            for (h4t, h4b, h4sh, h4sl), (d1t, d1b, d1sh, d1sl), s
+            in zip(h4, d1, states)]

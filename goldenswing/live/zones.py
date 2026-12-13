@@ -124,6 +124,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from operator import attrgetter
 
 import numpy as np
 import pandas as pd
@@ -465,8 +466,29 @@ def major_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
 
 # ---------------------------------------------------------------- scoring
 
+def _prepared_others(others):
+    """Confluence-scan snapshot (perf5): (zone, level,
+    atr-or-None, tf) for the others score_zone would not skip.
+    Valid while no level/atr/tf/status-class changes — during
+    compute()'s score refresh scoring mutates only flags,
+    departure_ratio and active->noise (both classes are in the
+    snapshot), so one snapshot serves the whole refresh."""
+    out = []
+    for other in others:
+        if other.status not in ("active", "noise"):
+            continue
+        if not _finite(other.level):
+            continue
+        out.append((other, other.level,
+                    other.atr if _finite(other.atr)
+                    and other.atr > 0 else None,
+                    other.tf))
+    return out
+
+
 def score_zone(zone: StructuralZone, others, *, age_d1: float,
-               silence_d1: float = 0.0) -> tuple[float, str]:
+               silence_d1: float = 0.0,
+               _prepared=None) -> tuple[float, str]:
     """New scoring (replaces the v1 buckets).  Pure function.
 
     ``others`` = all zones in the working set (for confluence /
@@ -546,17 +568,16 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
         provisional += 5.0
     confluence = False
     pool_n = 0
-    for other in others:
-        if other is zone or other.status not in ("active", "noise"):
-            continue
-        if not _finite(other.level):
+    if _prepared is None:
+        _prepared = _prepared_others(others)
+    for other, level, other_atr, other_tf in _prepared:
+        if other is zone:
             continue
         tol = OVERLAP_ATR * max(
-            atr, other.atr if _finite(other.atr) and other.atr > 0
-            else atr)
-        if abs(other.level - zone.level) <= tol:
+            atr, other_atr if other_atr is not None else atr)
+        if abs(level - zone.level) <= tol:
             pool_n += 1
-            if other.tf != zone.tf:
+            if other_tf != zone.tf:
                 confluence = True
     pool = pool_n + 1 >= 3  # +1 = this zone itself
     nearest_round = round(zone.level / ROUND_STEP) * ROUND_STEP
@@ -609,7 +630,7 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
     ordered = sorted((z for z in zones
                       if z.status in include_statuses
                       and _finite(z.level)),
-                     key=lambda z: z.level)
+                     key=attrgetter("level"))
     groups: list[list] = []
     cur: list = []
     for z in ordered:
@@ -1008,14 +1029,15 @@ class ZoneStore:
         working: dict[tuple, StructuralZone] = {}
         m15 = frames.get("M15")
 
-        def _working(zone: StructuralZone) -> StructuralZone:
+        def _working(key, zone: StructuralZone) -> StructuralZone:
             """Copy-on-touch: the first mutation of a zone in this
             transaction works on a copy; the mirror stays pristine
-            until persist()."""
-            key = zone.key
-            if key not in working:
-                working[key] = copy.copy(zone)
-            return working[key]
+            until persist().  The caller carries the key (perf5:
+            zone.key re-derives a Timestamp isoformat per call)."""
+            w = working.get(key)
+            if w is None:
+                w = working[key] = copy.copy(zone)
+            return w
 
         def _swings(frame):
             """{index -> (side, price)} for swings in the frame
@@ -1056,40 +1078,58 @@ class ZoneStore:
                 continue
             if not frame.index.is_monotonic_increasing:
                 frame = frame.sort_index()
+                ohlc = frame[["open", "high", "low", "close"]] \
+                    .to_numpy(dtype=float)
             last_ts = frame.index[-1]
             cursor_ts = self._cursors.get(tf)
             swing_mark = self._swing_marks.get(tf) or None
             # New bars: timestamps strictly after the cursor.
             if cursor_ts is None:
-                new_pos = list(range(len(frame)))
+                new_pos = range(len(frame))
             else:
                 try:
                     cut = pd.Timestamp(cursor_ts)
-                    new_pos = [p for p, ts in enumerate(frame.index)
-                               if pd.Timestamp(ts) > cut]
+                    idx = frame.index
+                    if isinstance(idx, pd.DatetimeIndex) \
+                            and not idx.hasnans:
+                        new_pos = range(
+                            int(idx.searchsorted(cut, side="right")),
+                            len(frame))
+                    else:
+                        new_pos = [p for p, ts in enumerate(idx)
+                                   if pd.Timestamp(ts) > cut]
                 except Exception:
-                    new_pos = list(range(len(frame)))
+                    new_pos = range(len(frame))
             swings = _swings(frame)
-            # Active zones of this TF, maintained incrementally:
-            # inserts append, terminal zones drop out (identity).
-            actives: list[StructuralZone] = []
-            for zone in self._mirror.values():
+            # Per-TF array context (perf5): bars/inserts read
+            # python-float lists + prefix ATR instead of
+            # frame.iloc row extraction and a Wilder recompute
+            # over the whole prefix per insert.  Values are the
+            # frame's own (degenerate-checked above).
+            ctx = self._tf_ctx(frame, ohlc)
+            # Active zones of this TF as (key, zone) pairs,
+            # maintained incrementally: inserts append, terminal
+            # zones drop out (identity).
+            actives: list[tuple] = []
+            for key, zone in self._mirror.items():
                 if zone.tf == tf and zone.status == "active":
-                    actives.append(working.get(zone.key, zone))
+                    actives.append((key, working.get(key, zone)))
             for key, zone in working.items():
                 if zone.tf == tf and zone.status == "active" \
                         and key not in self._mirror:
-                    actives.append(zone)
+                    actives.append((key, zone))
             max_swing_ts = swing_mark
             for p in new_pos:
                 if p < 2 * SWING_N:
                     continue  # swing window [p-6, p] incomplete
-                bar = self._bar_at(frame, p)
+                bar = self._bar_at_ctx(ctx, p)
                 just_inserted: set[tuple] = set()
                 # 1) Swing confirmed at q = p-3 (3 bars closed
                 # after it).  Insert + apply bars q+1..p.
                 q = p - 3
-                swing_ts = _ts_iso(frame.index[q])
+                swing_ts = ctx["iso"].get(q)
+                if swing_ts is None:
+                    swing_ts = ctx["iso"][q] = _ts_iso(frame.index[q])
                 if (swing_mark is None or swing_ts > swing_mark) \
                         and swings.get(q) is not None:
                     side, price = swings[q]
@@ -1097,75 +1137,84 @@ class ZoneStore:
                     if key not in self._mirror and key not in working:
                         zone = self._insert_zone(
                             tf, side, price, frame, q, p, m15,
-                            outcomes, working)
+                            outcomes, working, ctx)
                         if zone is not None:
                             just_inserted.add(key)
                             if zone.status == "active":
-                                actives.append(zone)
+                                actives.append((key, zone))
                 if max_swing_ts is None or swing_ts > max_swing_ts:
                     max_swing_ts = swing_ts
                 # 2) Apply bar p to every other active zone of tf.
-                for zone in list(actives):
-                    if zone.key in just_inserted:
+                # Terminal removals collect and filter once after
+                # the bar (perf5): zones later in this bar never
+                # read actives, so outcome order is unchanged.
+                dead: list[tuple] = []
+                for key, zone in actives:
+                    if key in just_inserted:
                         continue
-                    w = _working(zone)
+                    w = _working(key, zone)
                     term, note = self._apply_bar(w, bar, m15)
                     if term is not None:
                         outcomes.append(ZoneOutcome(
-                            zone_key=w.key, outcome=term,
+                            zone_key=key, outcome=term,
                             reason=note,
                             detail=w.describe(now=last_ts)))
                         if term in ("MITIGATED", "BROKEN"):
-                            actives[:] = [z for z in actives
-                                          if z is not zone]
+                            dead.append((key, zone))
+                if dead:
+                    dead_ids = {id(pair[1]) for pair in dead}
+                    actives[:] = [pair for pair in actives
+                                  if id(pair[1]) not in dead_ids]
             # 3) Expiry (untested minors only; majors never expire
             # on age — only on mitigation / break).
-            for zone in list(actives):
+            for key, zone in list(actives):
                 if zone.touches != 0:
                     continue
                 age_days = _age_d1(zone.swing_ts, last_ts)
                 if tf == "H4" and age_days * 24.0 > H4_EXPIRY_HOURS:
-                    w = _working(zone)
+                    w = _working(key, zone)
                     w.status = "expired"
                     outcomes.append(ZoneOutcome(
-                        zone_key=w.key, outcome="EXPIRED",
+                        zone_key=key, outcome="EXPIRED",
                         reason="H4 zone untested 100 bars",
                         detail=w.describe(now=last_ts)))
-                    actives[:] = [z for z in actives
-                                  if z is not zone]
+                    actives[:] = [pair for pair in actives
+                                  if pair[1] is not zone]
                 elif tf in ("H1", "M15", "M5") and \
                         age_days > INTRADAY_EXPIRY_DAYS:
-                    w = _working(zone)
+                    w = _working(key, zone)
                     w.status = "expired"
                     outcomes.append(ZoneOutcome(
-                        zone_key=w.key, outcome="EXPIRED",
+                        zone_key=key, outcome="EXPIRED",
                         reason="intraday zone untested 20 D1 bars",
                         detail=w.describe(now=last_ts)))
-                    actives[:] = [z for z in actives
-                                  if z is not zone]
+                    actives[:] = [pair for pair in actives
+                                  if pair[1] is not zone]
             # 4) Score refresh for the TF's actives (live age).
             # Copy-first: score_zone mutates confluence flags.
             view = self._view(working)
-            for zone in list(actives):
-                w = _working(zone)
+            prepared = _prepared_others(view)
+            for key, zone in list(actives):
+                w = _working(key, zone)
                 age = _age_d1(w.swing_ts, last_ts)
                 # A10: silence = time since last interaction
                 # (last_tested), NOT since birth (swing_ts).
                 silence = _age_d1(w.last_tested or w.swing_ts,
                                    last_ts)
                 score, tier = score_zone(w, view, age_d1=age,
-                                         silence_d1=silence)
+                                         silence_d1=silence,
+                                         _prepared=prepared)
                 if score != w.score or tier != w.tier:
                     w.score, w.tier = score, tier
                     w.age_d1 = age
                     if w.status == "active" and tier == "noise":
                         w.status = "noise"
                         outcomes.append(ZoneOutcome(
-                            zone_key=w.key, outcome="FADED",
+                            zone_key=key, outcome="FADED",
                             reason="score fell to noise",
                             detail=w.describe(now=last_ts)))
-                        actives[:] = [z for z in actives
-                                      if z is not zone]
+                        actives[:] = [pair for pair in actives
+                                      if pair[1] is not zone]
             new_marks[tf] = {"cursor": _ts_iso(last_ts),
                              "swing": max_swing_ts or swing_mark or ""}
         # 5) Cluster rule: slowest-TF BROKEN propagates to
@@ -1245,8 +1294,60 @@ class ZoneStore:
                 "high": float(row["high"]), "low": float(row["low"]),
                 "close": float(row["close"])}
 
+    @staticmethod
+    def _tf_ctx(frame, ohlc) -> dict:
+        """Array context for one TF frame in compute() (perf5).
+
+        ``atr`` is the full-frame Wilder series: its value at p
+        is exactly atr14(frame.iloc[:p+1]) for p+1 >= 14 (the
+        recursion is causal, same seed, same operations — a
+        seed that lands after p reads 0.0 both ways).  Short
+        prefixes keep atr14's raw mean-TR form via ``raw_tr``.
+        Volume arrays only when the columns are numeric-typed;
+        junk-typed volume keeps _insert_zone's original path.
+        """
+        from .atr import atr_series
+        high, low, close = ohlc[:, 1], ohlc[:, 2], ohlc[:, 3]
+        prev = np.empty_like(close)
+        if len(close):
+            prev[0] = close[0]
+            prev[1:] = close[:-1]
+        raw_tr = np.maximum(
+            high - low,
+            np.maximum(np.abs(high - prev), np.abs(low - prev)))
+        ctx = {
+            "open": ohlc[:, 0].tolist(),
+            "high": high.tolist(),
+            "low": low.tolist(),
+            "close": close.tolist(),
+            "index": frame.index,
+            "iso": {},
+            "atr": atr_series(high, low, close),
+            "raw_tr": raw_tr,
+            "volume": None,
+            "real_volume": None,
+        }
+        ctx["volume_junk"] = False
+        for col in ("volume", "real_volume"):
+            if col in frame:
+                if frame[col].dtype.kind in "fiu":
+                    ctx[col] = frame[col].to_numpy(dtype=float)
+                else:
+                    ctx["volume_junk"] = True
+        return ctx
+
+    @staticmethod
+    def _bar_at_ctx(ctx, p: int) -> dict:
+        ts_iso = ctx["iso"].get(p)
+        if ts_iso is None:
+            ts_iso = ctx["iso"][p] = _ts_iso(ctx["index"][p])
+        return {"ts": ctx["index"][p], "ts_iso": ts_iso,
+                "high": ctx["high"][p], "low": ctx["low"][p],
+                "close": ctx["close"][p]}
+
     def _insert_zone(self, tf, side, price, frame, q, p, m15,
-                     outcomes, working) -> StructuralZone | None:
+                     outcomes, working,
+                     ctx=None) -> StructuralZone | None:
         """Create a zone from a confirmed swing at ``q``; apply the
         bars after the swing (``q+1..p``) immediately.  A zone that
         goes terminal inside its own formation window is stored
@@ -1254,21 +1355,55 @@ class ZoneStore:
         if not _finite(price) or float(price) <= 0:
             return None
         try:
-            atr = float(atr14(frame.iloc[:p + 1]))
+            if ctx is not None and p + 1 >= 14:
+                atr = float(ctx["atr"][p])
+            elif ctx is not None and p + 1 >= 2:
+                atr = float(np.mean(ctx["raw_tr"][:p + 1]))
+            elif ctx is not None:
+                atr = 0.0
+            else:
+                atr = float(atr14(frame.iloc[:p + 1]))
         except Exception:
             return None
         if not _finite(atr) or atr <= 0:
             return None
         try:
-            vol_col = "real_volume" if "real_volume" in frame \
-                and float(frame.iloc[:p + 1]["real_volume"].sum()) > 0 \
-                else "volume"
-            vols = frame.iloc[:p + 1][vol_col].to_numpy(dtype=float)
-            mean_vol = float(vols.mean()) if len(vols) else 0.0
-            swing_vol = float(frame.iloc[q][vol_col]) \
-                if vol_col in frame else 0.0
-            volume_ratio = (swing_vol / mean_vol) if mean_vol > 0 \
-                else None
+            if ctx is not None and not ctx["volume_junk"] and (
+                    ctx["volume"] is not None
+                    or ctx["real_volume"] is not None):
+                # Same choice/sums as the frame path: pandas sum
+                # (skipna) decides real_volume, numpy mean over
+                # the same prefix values.
+                if ctx["real_volume"] is not None and float(
+                        pd.Series(ctx["real_volume"][:p + 1]).sum()
+                ) > 0:
+                    vols = ctx["real_volume"][:p + 1]
+                    swing_vol = float(ctx["real_volume"][q])
+                elif ctx["volume"] is not None:
+                    vols = ctx["volume"][:p + 1]
+                    swing_vol = float(ctx["volume"][q])
+                else:
+                    # real_volume present but not positive and no
+                    # volume column: the frame path KeyErrors.
+                    raise KeyError("volume")
+                mean_vol = float(vols.mean()) if len(vols) else 0.0
+                volume_ratio = (swing_vol / mean_vol) \
+                    if mean_vol > 0 else None
+            elif ctx is not None and not ctx["volume_junk"] \
+                    and "volume" not in frame \
+                    and "real_volume" not in frame:
+                volume_ratio = None
+            else:
+                vol_col = "real_volume" if "real_volume" in frame \
+                    and float(frame.iloc[:p + 1]["real_volume"]
+                              .sum()) > 0 else "volume"
+                vols = frame.iloc[:p + 1][vol_col] \
+                    .to_numpy(dtype=float)
+                mean_vol = float(vols.mean()) if len(vols) else 0.0
+                swing_vol = float(frame.iloc[q][vol_col]) \
+                    if vol_col in frame else 0.0
+                volume_ratio = (swing_vol / mean_vol) \
+                    if mean_vol > 0 else None
         except Exception:
             volume_ratio = None
         # A4 base length: consecutive bars ending at the swing
@@ -1289,20 +1424,28 @@ class ZoneStore:
             body_edges: list[tuple[float, float, float, float]] = []
             j = q
             while j >= 0 and base_bars < 12:
-                row = frame.iloc[j]
-                hi, lo = float(row["high"]), float(row["low"])
+                if ctx is not None:
+                    hi, lo = ctx["high"][j], ctx["low"][j]
+                    o, cl = ctx["open"][j], ctx["close"][j]
+                else:
+                    row = frame.iloc[j]
+                    hi, lo = float(row["high"]), float(row["low"])
+                    o, cl = float(row["open"]), float(row["close"])
                 if hi - lo > 1.0 * atr or hi < band_lo or lo > band_hi:
                     break
-                o, cl = float(row["open"]), float(row["close"])
                 body_edges.append((max(o, cl), min(o, cl), hi, lo))
                 base_bars += 1
                 j -= 1
             if not body_edges:
-                row = frame.iloc[q]
-                o, cl = float(row["open"]), float(row["close"])
+                if ctx is not None:
+                    o, cl = ctx["open"][q], ctx["close"][q]
+                    hi_q, lo_q = ctx["high"][q], ctx["low"][q]
+                else:
+                    row = frame.iloc[q]
+                    o, cl = float(row["open"]), float(row["close"])
+                    hi_q, lo_q = float(row["high"]), float(row["low"])
                 body_edges.append((max(o, cl), min(o, cl),
-                                   float(row["high"]),
-                                   float(row["low"])))
+                                   hi_q, lo_q))
             if side == "support":
                 base_proximal = max(e[0] for e in body_edges)
                 base_distal = min(e[3] for e in body_edges)
@@ -1323,7 +1466,9 @@ class ZoneStore:
             age_d1=_age_d1(frame.index[q], frame.index[p]))
         for j in range(q + 1, p + 1):
             term, note = self._apply_bar(
-                zone, self._bar_at(frame, j), m15)
+                zone,
+                self._bar_at_ctx(ctx, j) if ctx is not None
+                else self._bar_at(frame, j), m15)
             if term is not None:
                 outcomes.append(ZoneOutcome(
                     zone_key=zone.key, outcome=term, reason=note,
@@ -1384,7 +1529,7 @@ class ZoneStore:
         wick_beyond = (h > far) if zone.side == "resistance" \
             else (l < far)
         breakout_dir = 1 if zone.side == "resistance" else -1
-        ts_iso = _ts_iso(bar["ts"])
+        ts_iso = bar.get("ts_iso") or _ts_iso(bar["ts"])
         # P3 breaker provenance: liquidity was swept through the
         # far edge while this zone lived.  Recorded on ANY bar
         # whose wick pierces the far edge — if the zone later

@@ -26,7 +26,8 @@ def _midpoint(high: np.ndarray, low: np.ndarray, period: int) -> np.ndarray:
     return 0.5 * (rolling_max(high, period) + rolling_min(low, period))
 
 
-def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig):
+def _d1_cloud_loop(df: pd.DataFrame, cfg: FeatureConfig,
+                   _cleaned_fn=None):
     """The DAILY cloud mapped causally onto the H1 bars (Phase 4).
 
     Daily bars are resampled from the H1 frame; a daily bar's *known*
@@ -40,7 +41,8 @@ def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig):
     idx = df.index
     if not isinstance(idx, pd.DatetimeIndex):
         idx = pd.to_datetime(idx, utc=True)
-    d = cleaned_frame(df)
+    d = _cleaned_fn().copy(deep=False) \
+        if _cleaned_fn is not None else cleaned_frame(df)
     d.index = idx
     sub = d.resample("1D", origin="start_day").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}
@@ -88,11 +90,12 @@ def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig):
     return positions, bullish
 
 
-def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[IchimokuState]:
+def _compute_loop(df: pd.DataFrame, states, cfg: FeatureConfig,
+                  _cleaned_fn=None) -> list[IchimokuState]:
     a = ohlcv_arrays(df)
     high, low, close = a["high"], a["low"], a["close"]
     n = len(df)
-    d1_pos, d1_bull = _d1_cloud(df, cfg)
+    d1_pos, d1_bull = _d1_cloud(df, cfg, _cleaned_fn)
     tenkan = _midpoint(high, low, cfg.tenkan_period)
     kijun = _midpoint(high, low, cfg.kijun_period)
     span_b_raw = _midpoint(high, low, cfg.senkou_b_period)
@@ -153,3 +156,147 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[IchimokuState]
             d1_position=d1_pos[t], d1_cloud_bullish=d1_bull[t],
         ))
     return out
+
+
+_DAY_NS = 86_400_000_000_000
+_I64_MAX = 9_223_372_036_854_775_807
+
+
+def _shifted(values: np.ndarray, src: np.ndarray,
+             valid: np.ndarray) -> np.ndarray:
+    """values[src] where valid, NaN elsewhere (src clipped)."""
+    out = np.full(len(src), np.nan)
+    if valid.any():
+        out[valid] = values[src[valid]]
+    return out
+
+
+def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig,
+              _cleaned_fn=None):
+    """Vectorized _d1_cloud_loop (perf5): identical values —
+    the cloud known at daily bar j is the raw spans at
+    j - displacement (NaN before senkou_b_period - 1), mapped
+    by int64-ns searchsorted (the mtf seam).  Junk displacement
+    / period types and near-overflow clocks keep the loop's
+    exact behaviour (including its raises)."""
+    disp = cfg.displacement
+    sbp = cfg.senkou_b_period
+    if type(disp) is not int or disp < 0 or type(sbp) is not int:
+        return _d1_cloud_loop(df, cfg, _cleaned_fn)
+    idx = df.index
+    if not isinstance(idx, pd.DatetimeIndex):
+        idx = pd.to_datetime(idx, utc=True)
+    if len(idx) and int(idx.asi8.max()) > _I64_MAX - _DAY_NS:
+        return _d1_cloud_loop(df, cfg, _cleaned_fn)
+    d = _cleaned_fn().copy(deep=False) \
+        if _cleaned_fn is not None else cleaned_frame(df)
+    d.index = idx
+    sub = d.resample("1D", origin="start_day").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last"}
+    ).dropna(subset=["open", "high", "low", "close"])
+    n = len(df)
+    if len(sub) == 0:
+        return ["unknown"] * n, [False] * n
+    if int(sub.index.asi8.max()) > _I64_MAX - _DAY_NS:
+        return _d1_cloud_loop(df, cfg, _cleaned_fn)
+    hi = sub["high"].to_numpy(dtype=float)
+    lo = sub["low"].to_numpy(dtype=float)
+    tenkan = _midpoint(hi, lo, cfg.tenkan_period)
+    kijun = _midpoint(hi, lo, cfg.kijun_period)
+    span_a = 0.5 * (tenkan + kijun)
+    span_b = _midpoint(hi, lo, sbp)
+    src = np.arange(len(sub)) - disp
+    valid = src >= sbp - 1
+    sa = _shifted(span_a, src, valid)
+    sb = _shifted(span_b, src, valid)
+    # max(sa, sb) / min(sa, sb) with Python semantics: a NaN
+    # second operand never wins, a NaN first operand sticks.
+    tops = np.where(sb > sa, sb, sa)
+    bots = np.where(sb < sa, sb, sa)
+    bulls = sa > sb
+    known_at = sub.index.asi8 + _DAY_NS
+    keys = idx.asi8 + bar_duration(idx).value
+    pos_idx = np.searchsorted(known_at, keys, side="right") - 1
+    close = ohlcv_arrays(df)["close"]
+    clipped = np.clip(pos_idx, 0, len(sub) - 1)
+    top_p = tops[clipped]
+    bot_p = bots[clipped]
+    known = (pos_idx >= 0) & np.isfinite(top_p) & np.isfinite(close)
+    positions = np.where(
+        known & (close > top_p), "above",
+        np.where(known & (close < bot_p), "below",
+                 np.where(known, "inside", "unknown")))
+    bullish = np.where(known, bulls[clipped], False)
+    return positions.tolist(), bullish.tolist()
+
+
+def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
+            _cleaned_fn=None) -> list[IchimokuState]:
+    """Vectorized compute (perf5): every per-bar verdict is an
+    array mask with the loop's exact NaN semantics (see
+    _d1_cloud); junk displacement / period types keep the
+    loop.  ``_cleaned_fn`` is the engine's shared cleaned-frame
+    supplier (one cleaned_frame per featurize, not one per
+    family)."""
+    d = cfg.displacement
+    sbp = cfg.senkou_b_period
+    if type(d) is not int or d < 0 or type(sbp) is not int:
+        return _compute_loop(df, states, cfg, _cleaned_fn)
+    a = ohlcv_arrays(df)
+    high, low, close = a["high"], a["low"], a["close"]
+    n = len(df)
+    d1_pos, d1_bull = _d1_cloud(df, cfg, _cleaned_fn)
+    tenkan = _midpoint(high, low, cfg.tenkan_period)
+    kijun = _midpoint(high, low, cfg.kijun_period)
+    span_b_raw = _midpoint(high, low, sbp)
+    span_a_raw = 0.5 * (tenkan + kijun)
+    if n == 0:
+        return []
+    src = np.arange(n) - d
+    cloud_valid = src >= sbp - 1
+    sa = _shifted(span_a_raw, src, cloud_valid)
+    sb = _shifted(span_b_raw, src, cloud_valid)
+    c_top = np.where(sb > sa, sb, sa)
+    c_bot = np.where(sb < sa, sb, sa)
+    finite_top = np.isfinite(c_top)
+    finite_close = np.isfinite(close)
+    known = finite_top & finite_close
+    bullish = (sa > sb) & known
+    position = np.where(
+        known & (close > c_top), "above",
+        np.where(known & (close < c_bot), "below",
+                 np.where(known, "inside", "unknown")))
+    # TK cross vs the previous bar (NaN-padded shift).
+    ten_prev = np.concatenate(([np.nan], tenkan[:-1]))
+    kij_prev = np.concatenate(([np.nan], kijun[:-1]))
+    tk_known = (np.isfinite(tenkan) & np.isfinite(ten_prev)
+                & np.isfinite(kijun) & np.isfinite(kij_prev))
+    tk = np.where(
+        tk_known & (ten_prev <= kij_prev) & (tenkan > kijun), 1,
+        np.where(tk_known & (ten_prev >= kij_prev)
+                 & (tenkan < kijun), -1, 0))
+    # Cloud twist: span diff sign flip in the known series.
+    src1 = src - 1
+    prev_diff = _shifted(span_a_raw - span_b_raw, src1,
+                         src1 >= sbp - 1)
+    diff = sa - sb
+    twist_known = np.isfinite(prev_diff) & np.isfinite(diff)
+    twist = np.where(
+        twist_known & (prev_diff <= 0) & (diff > 0), 1,
+        np.where(twist_known & (prev_diff >= 0) & (diff < 0),
+                 -1, 0))
+    # Chikou: close vs the candle d bars ago.
+    high_d = _shifted(high, src, src >= 0)
+    low_d = _shifted(low, src, src >= 0)
+    ch_known = finite_close & np.isfinite(high_d) \
+        & np.isfinite(low_d)
+    chikou = np.where(
+        ch_known & (close > high_d), 1,
+        np.where(ch_known & (close < low_d), -1, 0))
+    return [IchimokuState(t_, k_, ct, cb, bool(b), pos, int(tk_),
+                         int(tw), int(ch), dp, db)
+            for t_, k_, ct, cb, b, pos, tk_, tw, ch, dp, db in zip(
+                tenkan.tolist(), kijun.tolist(), c_top.tolist(),
+                c_bot.tolist(), bullish.tolist(),
+                position.tolist(), tk.tolist(), twist.tolist(),
+                chikou.tolist(), d1_pos, d1_bull)]

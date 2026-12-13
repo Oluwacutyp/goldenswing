@@ -104,6 +104,314 @@ def _recency(age: int, half_life: float) -> float:
     return 0.5 + 0.5 * (2.0 ** (-age / half_life))
 
 
+def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
+                    rec_cache: dict, tpl_caches: dict | None):
+    """Harvest as plain tuples ``(price, seq, weight, recency,
+    family, bit)`` (perf5): the compute loop clusters/scores
+    ~28 members per bar and only the clusters that pass
+    ``aoc_min_families`` ever need real ``AOCMember`` objects —
+    minting a frozen dataclass per member per bar (222k on the
+    M15 warmup frame) was the family's top cost.  ``seq`` is the
+    harvest order, so a plain tuple sort reproduces the stable
+    price sort exactly (ties keep harvest order, never compare
+    past ``seq``).
+
+    ``tpl_caches`` (compute-loop only): per-family
+    ``id(structure) -> template``.  The reader snapshots hold the
+    SAME structure objects on every bar they live, and harvest
+    reads their final field values on every bar (list membership
+    is the causal truth — see harvest()); caching the first read
+    inside one compute() call is therefore identical, and the
+    objects stay alive via ``states``/``feature_sets`` for the
+    whole call, so ids cannot recycle.  ``None`` template =
+    refused level.  Trendline templates keep the raw anchor /
+    slope: the line's price still moves with ``t``.
+    """
+    out: list[tuple] = []
+    append = out.append
+    hl = cfg.aoc_recency_half_life
+    hl_ok = math.isfinite(hl) and hl > 0
+    isfinite = math.isfinite
+    cache_get = rec_cache.get
+    family_bit = _FAMILY_BIT
+
+    # Recency inlined at each site (perf5): _rec was 222k calls
+    # on the M15 frame.  Identical arithmetic/guards: int
+    # created_at skips float()/isfinite, junk created_at refuses
+    # the member, degenerate half-life reads 0.5, and the shared
+    # age cache makes the pow run once per distinct age.
+
+    # liquidity pools (the list holds only pools live at this bar)
+    bit = family_bit["pool"]
+    tpl = tpl_caches.get(bit) if tpl_caches is not None else None
+    if tpl_caches is not None and tpl is None:
+        tpl = tpl_caches[bit] = {}
+    for pools in (s.pools_above, s.pools_below):
+        for pool in pools:
+            if tpl is not None:
+                tmpl = tpl.get(id(pool), False)
+                if tmpl is False:
+                    strength = pool.strength
+                    strength = strength if isfinite(strength) else 1
+                    price = pool.price
+                    weight = _POOL_W + _POOL_STRENGTH_W * max(
+                        1, strength)
+                    tmpl = (float(price), weight,
+                            pool.created_at) if (
+                        isfinite(price) and price > 0
+                        and isfinite(weight) and weight >= 0) else None
+                    tpl[id(pool)] = tmpl
+            else:
+                strength = pool.strength
+                strength = strength if isfinite(strength) else 1
+                price = pool.price
+                weight = _POOL_W + _POOL_STRENGTH_W * max(1, strength)
+                tmpl = (float(price), weight, pool.created_at) if (
+                    isfinite(price) and price > 0
+                    and isfinite(weight) and weight >= 0) else None
+            if tmpl is None:
+                continue
+            price, weight, created_at = tmpl
+            if type(created_at) is int:
+                if not hl_ok:
+                    rec = 0.5
+                else:
+                    age = max(t - created_at, 0)
+                    rec = cache_get(age)
+                    if rec is None:
+                        rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                        rec_cache[age] = rec
+            else:
+                try:
+                    age = t - float(created_at)
+                except (TypeError, ValueError):
+                    continue
+                if not hl_ok or not isfinite(age):
+                    rec = 0.5
+                else:
+                    if age < 0:
+                        age = 0.0
+                    rec = cache_get(age)
+                    if rec is None:
+                        rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                        rec_cache[age] = rec
+            append((price, len(out), weight, rec, "pool", bit))
+
+    # supply / demand zones (the full live list, not just the nearest)
+    bit = family_bit["sd_zone"]
+    tpl = tpl_caches.get(bit) if tpl_caches is not None else None
+    if tpl_caches is not None and tpl is None:
+        tpl = tpl_caches[bit] = {}
+    for z in fs.zones.active:
+        if tpl is not None:
+            tmpl = tpl.get(id(z), False)
+            if tmpl is False:
+                price = 0.5 * (z.top + z.bottom)
+                tmpl = (float(price),
+                        _ZONE_FRESH_W if z.freshness == "fresh"
+                        else _ZONE_TESTED_W,
+                        z.created_at) if (
+                    isfinite(price) and price > 0) else None
+                tpl[id(z)] = tmpl
+        else:
+            price = 0.5 * (z.top + z.bottom)
+            tmpl = (float(price),
+                    _ZONE_FRESH_W if z.freshness == "fresh"
+                    else _ZONE_TESTED_W,
+                    z.created_at) if (
+                isfinite(price) and price > 0) else None
+        if tmpl is None:
+            continue
+        price, weight, created_at = tmpl
+        if type(created_at) is int:
+            if not hl_ok:
+                rec = 0.5
+            else:
+                age = max(t - created_at, 0)
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec_cache[age] = rec
+        else:
+            try:
+                age = t - float(created_at)
+            except (TypeError, ValueError):
+                continue
+            if not hl_ok or not isfinite(age):
+                rec = 0.5
+            else:
+                if age < 0:
+                    age = 0.0
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec_cache[age] = rec
+        append((price, len(out), weight, rec, "sd_zone", bit))
+
+    # order blocks and fair value gaps (the lists hold only the
+    # structures live at this bar — see the contract in harvest())
+    bit = family_bit["ob"]
+    tpl = tpl_caches.get(bit) if tpl_caches is not None else None
+    if tpl_caches is not None and tpl is None:
+        tpl = tpl_caches[bit] = {}
+    for ob in s.active_obs:
+        if tpl is not None:
+            tmpl = tpl.get(id(ob), False)
+            if tmpl is False:
+                price = 0.5 * (ob.top + ob.bottom)
+                tmpl = (float(price), _OB_W, ob.created_at) if (
+                    isfinite(price) and price > 0) else None
+                tpl[id(ob)] = tmpl
+        else:
+            price = 0.5 * (ob.top + ob.bottom)
+            tmpl = (float(price), _OB_W, ob.created_at) if (
+                isfinite(price) and price > 0) else None
+        if tmpl is None:
+            continue
+        price, weight, created_at = tmpl
+        if type(created_at) is int:
+            if not hl_ok:
+                rec = 0.5
+            else:
+                age = max(t - created_at, 0)
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec_cache[age] = rec
+        else:
+            try:
+                age = t - float(created_at)
+            except (TypeError, ValueError):
+                continue
+            if not hl_ok or not isfinite(age):
+                rec = 0.5
+            else:
+                if age < 0:
+                    age = 0.0
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec_cache[age] = rec
+        append((price, len(out), weight, rec, "ob", bit))
+
+    bit = family_bit["fvg"]
+    tpl = tpl_caches.get(bit) if tpl_caches is not None else None
+    if tpl_caches is not None and tpl is None:
+        tpl = tpl_caches[bit] = {}
+    for g in s.active_fvgs:
+        if tpl is not None:
+            tmpl = tpl.get(id(g), False)
+            if tmpl is False:
+                price = g.midpoint
+                tmpl = (float(price), _FVG_W, g.created_at) if (
+                    isfinite(price) and price > 0) else None
+                tpl[id(g)] = tmpl
+        else:
+            price = g.midpoint
+            tmpl = (float(price), _FVG_W, g.created_at) if (
+                isfinite(price) and price > 0) else None
+        if tmpl is None:
+            continue
+        price, weight, created_at = tmpl
+        if type(created_at) is int:
+            if not hl_ok:
+                rec = 0.5
+            else:
+                age = max(t - created_at, 0)
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec_cache[age] = rec
+        else:
+            try:
+                age = t - float(created_at)
+            except (TypeError, ValueError):
+                continue
+            if not hl_ok or not isfinite(age):
+                rec = 0.5
+            else:
+                if age < 0:
+                    age = 0.0
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec_cache[age] = rec
+        append((price, len(out), weight, rec, "fvg", bit))
+
+    # trendlines — the line's value AT this bar, live lines only
+    bit = family_bit["trendline"]
+    tpl = tpl_caches.get(bit) if tpl_caches is not None else None
+    if tpl_caches is not None and tpl is None:
+        tpl = tpl_caches[bit] = {}
+    for ln in fs.trendlines.active:
+        if tpl is not None:
+            tmpl = tpl.get(id(ln), False)
+            if tmpl is False:
+                tmpl = (ln.anchor1_price, ln.slope, ln.anchor1_index,
+                        _TL_ACTIVE_W if ln.state == "ACTIVE"
+                        else _TL_FORMING_W,
+                        ln.created_at) if ln.state in (
+                    "FORMING", "ACTIVE") else None
+                tpl[id(ln)] = tmpl
+        else:
+            tmpl = (ln.anchor1_price, ln.slope, ln.anchor1_index,
+                    _TL_ACTIVE_W if ln.state == "ACTIVE"
+                    else _TL_FORMING_W,
+                    ln.created_at) if ln.state in (
+                "FORMING", "ACTIVE") else None
+        if tmpl is None:
+            continue
+        anchor_price, slope, anchor_index, weight, created_at = tmpl
+        price = anchor_price + slope * (t - anchor_index)
+        if not (isfinite(price) and price > 0):
+            continue
+        price = float(price)
+        if type(created_at) is int:
+            if not hl_ok:
+                rec = 0.5
+            else:
+                age = max(t - created_at, 0)
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec_cache[age] = rec
+        else:
+            try:
+                age = t - float(created_at)
+            except (TypeError, ValueError):
+                continue
+            if not hl_ok or not isfinite(age):
+                rec = 0.5
+            else:
+                if age < 0:
+                    age = 0.0
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec_cache[age] = rec
+        append((price, len(out), weight, rec, "trendline", bit))
+
+    # Fib levels of the current leg (timeless while the leg is current)
+    bit = family_bit["fib"]
+    for _frac, price in fs.fib.levels:
+        if isfinite(price) and price > 0:
+            append((float(price), len(out), _FIB_W, 1.0, "fib", bit))
+
+    # daily swings (today's agreed pivots) and the dealing-range EQ
+    bit = family_bit["daily"]
+    for price in (s.daily_swing_high, s.daily_swing_low):
+        if price is not None and isfinite(price) and price > 0:
+            append((float(price), len(out), _DAILY_W, 1.0,
+                    "daily", bit))
+    if isfinite(s.range_high) and isfinite(s.range_low):
+        price = 0.5 * (s.range_high + s.range_low)
+        if isfinite(price) and price > 0:
+            append((float(price), len(out), _EQ_W, 1.0, "eq",
+                    family_bit["eq"]))
+
+    return out
+
+
 def harvest(s, fs, cfg: FeatureConfig, t: int,
             _rec_cache: dict | None = None) -> list[AOCMember]:
     """Every live level at bar ``t`` as (family, price, weight,
@@ -116,130 +424,11 @@ def harvest(s, fs, cfg: FeatureConfig, t: int,
     in the list was live at this bar.  Re-checking ``.active`` here
     would read *future* mutations, so this function trusts the
     lists and never re-checks the flags."""
-    out: list[AOCMember] = []
-    hl = cfg.aoc_recency_half_life
-    hl_ok = math.isfinite(hl) and hl > 0
-    append = out.append
-    isfinite = math.isfinite
-
-    # Inlined add() (perf3): identical guards/arithmetic, no
-    # per-level closure call.  inf/negative levels and inf
-    # weights minted inf-score zones — refused as before.
-    cache_get = _rec_cache.get if _rec_cache is not None \
-        else None
-
-    def _rec(created_at) -> float | None:
-        # Recency is a pure function of age (perf4): the
-        # compute loop shares one cache across bars, so
-        # the pow runs once per distinct age, not once
-        # per member per bar.  Identical float result.
-        # Int created_at (every real structure) skips the
-        # float()/isfinite guards — age is a finite int.
-        if type(created_at) is int:
-            if not hl_ok:
-                return 0.5
-            age = max(t - created_at, 0)
-            if cache_get is not None:
-                rec = cache_get(age)
-                if rec is None:
-                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
-                    _rec_cache[age] = rec
-                return rec
-            return 0.5 + 0.5 * (2.0 ** (-age / hl))
-        try:
-            age = t - float(created_at)
-        except (TypeError, ValueError):
-            return None
-        if not hl_ok or not isfinite(age):
-            return 0.5
-        if age < 0:
-            age = 0.0
-        if cache_get is not None:
-            rec = cache_get(age)
-            if rec is None:
-                rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
-                _rec_cache[age] = rec
-            return rec
-        return 0.5 + 0.5 * (2.0 ** (-age / hl))
-
-    # liquidity pools (the list holds only pools live at this bar)
-    for pools in (s.pools_above, s.pools_below):
-        for pool in pools:
-            strength = pool.strength
-            strength = strength if isfinite(strength) else 1
-            price = pool.price
-            weight = _POOL_W + _POOL_STRENGTH_W * max(1, strength)
-            if not (isfinite(price) and price > 0
-                    and isfinite(weight) and weight >= 0):
-                continue
-            rec = _rec(pool.created_at)
-            if rec is not None:
-                append(AOCMember("pool", float(price),
-                                 weight, rec))
-
-    # supply / demand zones (the full live list, not just the nearest)
-    for z in fs.zones.active:
-        price = 0.5 * (z.top + z.bottom)
-        if not (isfinite(price) and price > 0):
-            continue
-        rec = _rec(z.created_at)
-        if rec is not None:
-            append(AOCMember(
-                "sd_zone", float(price),
-                _ZONE_FRESH_W if z.freshness == "fresh"
-                else _ZONE_TESTED_W, rec))
-
-    # order blocks and fair value gaps (the lists hold only the
-    # structures live at this bar — see the contract above)
-    for ob in s.active_obs:
-        price = 0.5 * (ob.top + ob.bottom)
-        if not (isfinite(price) and price > 0):
-            continue
-        rec = _rec(ob.created_at)
-        if rec is not None:
-            append(AOCMember("ob", float(price),
-                             _OB_W, rec))
-    for g in s.active_fvgs:
-        price = g.midpoint
-        if not (isfinite(price) and price > 0):
-            continue
-        rec = _rec(g.created_at)
-        if rec is not None:
-            append(AOCMember("fvg", float(price),
-                             _FVG_W, rec))
-
-    # trendlines — the line's value AT this bar, live lines only
-    for ln in fs.trendlines.active:
-        if ln.state not in ("FORMING", "ACTIVE"):
-            continue
-        price = ln.anchor1_price + ln.slope * (t - ln.anchor1_index)
-        if not (isfinite(price) and price > 0):
-            continue
-        rec = _rec(ln.created_at)
-        if rec is not None:
-            append(AOCMember(
-                "trendline", float(price),
-                _TL_ACTIVE_W if ln.state == "ACTIVE"
-                else _TL_FORMING_W, rec))
-
-    # Fib levels of the current leg (timeless while the leg is current)
-    for _frac, price in fs.fib.levels:
-        if isfinite(price) and price > 0:
-            append(AOCMember("fib", float(price),
-                             _FIB_W, 1.0))
-
-    # daily swings (today's agreed pivots) and the dealing-range EQ
-    for price in (s.daily_swing_high, s.daily_swing_low):
-        if price is not None and isfinite(price) and price > 0:
-            append(AOCMember("daily", float(price),
-                             _DAILY_W, 1.0))
-    if isfinite(s.range_high) and isfinite(s.range_low):
-        price = 0.5 * (s.range_high + s.range_low)
-        if isfinite(price) and price > 0:
-            append(AOCMember("eq", float(price),
-                             _EQ_W, 1.0))
-
-    return out
+    return [AOCMember(family, price, weight, rec)
+            for price, _seq, weight, rec, family, _bit
+            in _harvest_tuples(
+                s, fs, cfg, t,
+                _rec_cache if _rec_cache is not None else {}, None)]
 
 
 def cluster(levels: list[AOCMember], tol: float,
@@ -269,6 +458,31 @@ def _cluster_valid(levels, tol, max_span):
             clusters[-1].append(m)
         else:
             clusters.append([m])
+    return clusters
+
+
+def _cluster_tuples(levels, tol, max_span):
+    """_cluster_valid over harvest tuples (perf5): plain tuple
+    sort is the stable price sort (seq breaks ties in harvest
+    order); first/last price tracked, no attribute reads."""
+    if not (math.isfinite(tol) and tol >= 0
+            and math.isfinite(max_span) and max_span >= 0):
+        return []
+    clusters: list[list[tuple]] = []
+    cur: list[tuple] = []
+    first = last = 0.0
+    for m in sorted(levels):
+        price = m[0]
+        if cur and price - last <= tol and price - first <= max_span:
+            cur.append(m)
+            last = price
+        else:
+            if cur:
+                clusters.append(cur)
+            cur = [m]
+            first = last = price
+    if cur:
+        clusters.append(cur)
     return clusters
 
 
@@ -306,31 +520,46 @@ def compute(df, states, cfg: FeatureConfig,
     filled); the engine attaches the result afterwards."""
     n = len(states)
     out: list[AOCState] = []
+    out_append = out.append
     rec_cache: dict = {}
-    family_bit = _FAMILY_BIT
+    tpl_caches: dict = {}
     family_tuples = _FAMILY_TUPLES
     min_families = cfg.aoc_min_families
+    tol_atr = cfg.aoc_tol_atr
+    max_zones = cfg.aoc_max_zones
+    isfinite = math.isfinite
     for t in range(n):
         s = states[t]
-        if not (math.isfinite(s.atr) and s.atr > 0):
-            out.append(AOCState())      # no ruler: no concentration
-            continue
         atr_t = s.atr
-        tol = cfg.aoc_tol_atr * atr_t
+        if not (isfinite(atr_t) and atr_t > 0):
+            out_append(AOCState())  # no ruler: no concentration
+            continue
+        tol = tol_atr * atr_t
         max_span = _MAX_SPAN_ATR * atr_t
         zones: list[AOCZone] = []
-        for members in _cluster_valid(
-                harvest(s, feature_sets[t], cfg, t, rec_cache),
+        for members in _cluster_tuples(
+                _harvest_tuples(s, feature_sets[t], cfg, t,
+                                rec_cache, tpl_caches),
                 tol, max_span):
             mask = 0
             for m in members:
-                mask |= family_bit[m.family]
+                mask |= m[5]
             if mask.bit_count() >= min_families:
-                zones.append(_zone_of(
-                    members, family_tuples[mask], True))
+                # _zone_of inlined over tuples (perf5); sums
+                # stay sum() over list comps (Neumaier — see
+                # _zone_of), members mint only for kept zones.
+                sw = sum([m[2] * m[3] for m in members])
+                cw = sum([m[2] * m[3] * m[0] for m in members])
+                bottom, top = members[0][0], members[-1][0]
+                zones.append(AOCZone(
+                    cw / sw if sw > 0 else bottom,
+                    top, bottom, top - bottom,
+                    family_tuples[mask], sw,
+                    tuple(AOCMember(m[4], m[0], m[2], m[3])
+                          for m in members)))
         zones.sort(key=_SCORE_OF, reverse=True)
-        zones = zones[:cfg.aoc_max_zones] if cfg.aoc_max_zones > 0 else []
-        close = s.close if math.isfinite(s.close) else float("nan")
+        zones = zones[:max_zones] if max_zones > 0 else []
+        close = s.close if isfinite(s.close) else float("nan")
         # Nearest above/below in one pass (perf4): strict
         # comparisons keep the first zone on a center tie,
         # exactly min()/max() over the score-ordered list.
@@ -344,7 +573,7 @@ def compute(df, states, cfg: FeatureConfig,
                                        or z.center
                                        > below.center):
                 below = z
-        out.append(AOCState(
+        out_append(AOCState(
             zones=tuple(zones),
             above=above, below=below,
             above_dist_atr=((above.center - close) / atr_t
