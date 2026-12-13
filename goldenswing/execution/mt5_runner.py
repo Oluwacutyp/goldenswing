@@ -166,6 +166,7 @@ from ..live.patterns import (detect_sweep as _ev_detect_sweep,
 from ..live.candle_taxonomy import detect_named_patterns as _ev_named_candles
 from ..live.setup_store import SetupStore, SetupStoreError
 from ..live.hierarchy import (LEG_ORDER, TimeframeStack, TF_MINUTES,
+                              bar_period_end,
                               check_live_trigger,
                               check_zone_touch, evaluate_hierarchy,
                               live_setup, live_setup_hold_state,
@@ -2979,8 +2980,10 @@ class MT5Runner:
         self._smt_read = None
         self._smt_unavailable_key: str = ""
         self._last_clock = None
-        # Rolling spread samples (dead-window proof, S3/S4).
+        # Rolling spread samples (dead-window proof, S3/S4),
+        # timestamped by tick time, at most one per second.
         self._spread_samples: list[float] = []
+        self._spread_sample_times: list = []
         self._spread_ratio: float | None = None
         # Per-signal decision context (alert_id -> ctx) captured
         # at acceptance, consumed at fill into the per-position
@@ -2995,6 +2998,10 @@ class MT5Runner:
         # when the layer fills (ticket -> [FundingEvent]).
         self._pending_funding: dict[int, list] = {}
         self._last_processed: dict[str, pd.Timestamp] = {}
+        # Next retry instant per TF after a no-append refresh:
+        # a due TF whose fetch appends nothing retries at the
+        # next period boundary, never per tick (fetch flood).
+        self._refresh_retry_at: dict[str, pd.Timestamp] = {}
         # TF roster the feed promised at warm start.  A TF whose
         # warm fetch came back empty never enters the stack, and
         # _refresh_bars iterating stack.frames alone would never
@@ -9469,8 +9476,8 @@ class MT5Runner:
                     # Last-processed CLOSE (= last closed bar's open + TF).
                     # Comparing closes to closes: a close-to-open mixup
                     # would refresh on every tick.
-                    self._last_processed[tf] = (
-                        frame.index[-1] + pd.Timedelta(minutes=TF_MINUTES[tf]))
+                    self._last_processed[tf] = bar_period_end(
+                        tf, frame.index[-1])
             # (The "history fetched" line already went out right after
             # the per-TF loop above — no second copy here.)
             # (The warm QM annotation scan that used to sit here
@@ -9922,16 +9929,45 @@ class MT5Runner:
             # spike proof — measured, never clock-assumed.
             try:
                 sp = float(tick.get("spread") or 0.0)
-                if sp > 0:
-                    self._spread_samples.append(sp)
-                    if len(self._spread_samples) > 600:
+                if math.isfinite(sp) and sp > 0:
+                    # Monday-open lane 2026-12-13: the old book
+                    # was the last 600 ticks (~150s at pump
+                    # cadence), so its "session norm" median WAS
+                    # the current wide spread minutes after a
+                    # wide open and the ratio read a fabricated
+                    # normal 1.0.  Samples are timestamped, at
+                    # most one per second, kept 2h; the ratio is
+                    # current vs the median of samples at least
+                    # 5min old — unmeasured (None) until such a
+                    # baseline exists, never normal-by-default.
+                    _t = pd.Timestamp(tick.get("time"))
+                    _times = getattr(
+                        self, "_spread_sample_times", None)
+                    if _times is None:
+                        _times = self._spread_sample_times = []
+                    if not _times or _t >= _times[-1] \
+                            + pd.Timedelta(seconds=1):
+                        self._spread_samples.append(sp)
+                        _times.append(_t)
+                    _cut = _t - pd.Timedelta(hours=2)
+                    while _times and _times[0] < _cut:
+                        _times.pop(0)
+                        self._spread_samples.pop(0)
+                    if len(self._spread_samples) > 7200:
                         self._spread_samples = \
-                            self._spread_samples[-600:]
-                    if len(self._spread_samples) >= 20:
-                        srt = sorted(self._spread_samples)
+                            self._spread_samples[-7200:]
+                        self._spread_sample_times = _times = \
+                            _times[-7200:]
+                    _aged = [v for v, tt in zip(
+                        self._spread_samples, _times)
+                        if tt <= _t - pd.Timedelta(minutes=5)]
+                    if len(_aged) >= 20:
+                        srt = sorted(_aged)
                         med = srt[len(srt) // 2]
-                        if med > 0:
-                            self._spread_ratio = sp / med
+                        self._spread_ratio = \
+                            sp / med if med > 0 else None
+                    else:
+                        self._spread_ratio = None
             except Exception as exc:
                 self._swallow_note(
                     'spread_ratio',
@@ -12187,19 +12223,55 @@ class MT5Runner:
         # NEVER fetches them: a feed fetch would be a second source
         # of truth for a frame the engine owns by derivation, so
         # they are excluded from the fetch loop like M1 is.
+        # Due = the next bar after the cursor has CLOSED, read
+        # off the cursor's own stamp alignment (Monday-open lane
+        # 2026-12-13).  The old UTC-floor closed_bar_close assumed
+        # UTC-aligned opens; MT5 stamps are server-aligned (H4
+        # opens 21/01/05Z, D1 21Z, W1 Sunday 21Z), so D1 read due
+        # every tick from Monday 00:00Z to its 21:00Z close and
+        # H4 for the hour before each close — a per-tick
+        # fetch_new_all flood appending nothing — while W1/MN1
+        # appended the forming bar as closed.  _last_processed
+        # is the cursor bar's close instant; the next bar closes
+        # one period later, under either alignment.
+        _retry = getattr(self, "_refresh_retry_at", None)
+        if _retry is None:
+            _retry = self._refresh_retry_at = {}
+
+        def _throttled(tf: str) -> bool:
+            at = _retry.get(tf)
+            return at is not None and tick_time < at
+
+        def _retry_boundary(tf: str):
+            """Next tick time a no-append TF may fetch again: the
+            next period boundary after this tick on the cursor's
+            alignment (a weekend D1 gap retries at the Monday
+            close, not every 30s all Monday); 30s when the TF
+            has no cursor yet (empty-warm recovery stays fast)."""
+            last = self._last_processed.get(tf)
+            if last is None or tf not in self._stack.frames:
+                return tick_time + pd.Timedelta(seconds=30)
+            if tf == "MN1":
+                t = bar_period_end(tf, last)
+                while t <= tick_time:
+                    t = bar_period_end(tf, t)
+                return t
+            period = pd.Timedelta(minutes=TF_MINUTES[tf])
+            steps = int((tick_time - last) / period) + 1
+            return last + steps * period
+
         closed_tfs = []
         for tf in _roster:
             if tf == "M1" or tf in DERIVATIONS:
                 continue
-            closed = MT5Feed.closed_bar_close(tf, tick_time)
             # A roster TF missing from the stack (empty warm
             # fetch) is always due: fetch_new_all with no cursor
             # returns recent closed bars and the append seeds
-            # the frame.  Defaulting last_processed to `closed`
-            # here would make it never due — the starvation
-            # this roster exists to prevent.
-            if tf not in self._stack.frames or \
-                    closed > self._last_processed.get(tf, closed):
+            # the frame — the starvation this roster prevents.
+            last = self._last_processed.get(tf)
+            due = tf not in self._stack.frames or last is None \
+                or tick_time >= bar_period_end(tf, last)
+            if due and not _throttled(tf):
                 closed_tfs.append(tf)
         # Phase 1b: the M1 refresh on its own minute clock.  M1 is
         # a full stack member since audit P4 (its own frame, cursor
@@ -12209,8 +12281,11 @@ class MT5Runner:
         appended: list[str] = []
         appended_counts: dict[str, int] = {}
         m1_close = MT5Feed.closed_bar_close("M1", tick_time)
-        if (self._last_processed.get("M1") is None
-                or m1_close > self._last_processed["M1"]):
+        _m1_last = self._last_processed.get("M1")
+        _m1_attempted = ((_m1_last is None
+                or tick_time >= bar_period_end("M1", _m1_last))
+                and not _throttled("M1"))
+        if _m1_attempted:
             try:
                 try:
                     _m1_new = self.feed.fetch_new_all(
@@ -12229,15 +12304,18 @@ class MT5Runner:
                     if _accepted:
                         appended.append("M1")
                         appended_counts["M1"] = _accepted
-                        self._last_processed["M1"] = (
-                            self._stack.cursors["M1"]
-                            + pd.Timedelta(minutes=TF_MINUTES["M1"]))
+                        self._last_processed["M1"] = bar_period_end(
+                            "M1", self._stack.cursors["M1"])
                 self._hot_scalp_m1_refresh_error_key = None
             except Exception as _m1_exc:
                 _error_key = f"{m1_close}:{type(_m1_exc).__name__}:{_m1_exc}"
                 if _error_key != self._hot_scalp_m1_refresh_error_key:
                     _log.warning("hot_scalp M1 refresh failed; scan will fail closed: %s", _m1_exc)
                     self._hot_scalp_m1_refresh_error_key = _error_key
+        if _m1_attempted and "M1" not in appended:
+            _retry["M1"] = _retry_boundary("M1")
+        elif "M1" in appended:
+            _retry.pop("M1", None)
         if not closed_tfs and not appended:
             return
         # Logged (info): this fetch is the live engine's normal
@@ -12271,9 +12349,8 @@ class MT5Runner:
                 continue
             appended.append(tf)
             appended_counts[tf] = accepted
-            self._last_processed[tf] = (
-                self._stack.cursors[tf]
-                + pd.Timedelta(minutes=TF_MINUTES[tf]))
+            self._last_processed[tf] = bar_period_end(
+                tf, self._stack.cursors[tf])
             if tf == "M5":
                 # Native M5 route (funnel §2): qm_m5 evaluates on
                 # the REAL M5 frame at every M5 close and can
@@ -12311,6 +12388,13 @@ class MT5Runner:
                 # (an earner on an unlisted clock would be dead
                 # live with no error anywhere).
                 self._run_earners(tf, stats)
+        for _tf in closed_tfs:
+            if _tf in appended:
+                _retry.pop(_tf, None)
+            else:
+                # Due but nothing appended (fetch empty/failed):
+                # retry at the next period boundary, not next tick.
+                _retry[_tf] = _retry_boundary(_tf)
         # Phase 2b — the derived owned frames (audit P4): H2 from
         # the freshly closed H1 bars, M3 from the freshly closed
         # M1 bars.  Same refresh, same as_of: a lower close
@@ -12326,9 +12410,8 @@ class MT5Runner:
                 if _accepted:
                     appended.append(_tf)
                     appended_counts[_tf] = _accepted
-                    self._last_processed[_tf] = (
-                        self._stack.cursors[_tf]
-                        + pd.Timedelta(minutes=TF_MINUTES[_tf]))
+                    self._last_processed[_tf] = bar_period_end(
+                        _tf, self._stack.cursors[_tf])
         # PASS 0 — MarketSituation (shadow): refresh the shared
         # market read from the just-appended closes, BEFORE this
         # cycle's evaluations run, so their funnel records carry

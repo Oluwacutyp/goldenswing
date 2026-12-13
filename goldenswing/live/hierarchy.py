@@ -124,6 +124,25 @@ TF_MINUTES: dict[str, float] = {
     "W1": 10080.0, "MN1": 43200.0,
 }
 
+def bar_period_end(tf: str, stamp):
+    """Close instant of the bar OPENED at ``stamp`` on ``tf``.
+
+    Stamp-agnostic: MT5 stamps are server-midnight aligned, so a
+    W1 bar opens Sunday 21:00Z (server UTC+3) and an MN1 bar on
+    the previous month's last day 21:00Z — calendar floors in UTC
+    (Monday 00:00 / month-start 00:00) release those bars as
+    "closed" hours after they open, freezing a forming snapshot
+    in the forward-only stack for the whole week/month
+    (Monday-open lane 2026-12-13).  Open + one period is exact
+    under either alignment: W1 is a fixed 7 days, MN1 one
+    calendar month (DateOffset clamps month-end stamps to the
+    next bar's open under both alignments)."""
+    ts = pd.Timestamp(stamp)
+    if tf == "MN1":
+        return ts + pd.DateOffset(months=1)
+    return ts + pd.Timedelta(minutes=TF_MINUTES[tf])
+
+
 #: Hard veto policy: OFF, unconditionally, in this module.
 HARD_VETO_ENABLED = False
 
@@ -267,14 +286,15 @@ def _causal_window(frame: pd.DataFrame, tf: str,
     if stamp == "close":
         cutoff = h1_close
     elif tf == "MN1":
-        # Calendar-exact: a monthly bar stamped at its open is closed
-        # iff its open month is strictly before h1_close's month.
-        # Duration arithmetic (open + 43200min) would release a
-        # 31-day month's bar a day early — never do that.  Year*12 +
-        # month integer comparison: tz-safe, no Period warning.
-        h1_month = h1_close.year * 12 + h1_close.month
+        # Calendar-exact AND stamp-agnostic: a monthly bar is
+        # closed iff open + one calendar month <= h1_close.
+        # Month-number comparison assumed UTC-midnight stamps;
+        # server stamps open on the previous month's last day
+        # 21:00Z, so it released the forming month hours after
+        # the open.  Duration arithmetic (open + 43200min) would
+        # release a 31-day month's bar a day early — never that.
         return frame[
-            (frame.index.year * 12 + frame.index.month) < h1_month
+            frame.index + pd.DateOffset(months=1) <= h1_close
         ].tail(window)
     else:
         minutes = TF_MINUTES.get(tf)

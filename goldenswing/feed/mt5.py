@@ -33,12 +33,12 @@ Two MT5 realities this adapter handles honestly:
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-import logging
 
 import pandas as pd
 
@@ -1013,28 +1013,23 @@ class MT5Feed:
                      now: datetime) -> pd.DataFrame:
         """Drop the still-forming bar: open + TF minutes must be <= now.
 
-        W1/MN1 use calendar floors, not duration arithmetic: a
-        monthly bar is closed iff its open month is strictly before
-        the current month (a fixed 43200min would release a 31-day
-        month's bar a day early); a weekly bar iff its open Monday
-        is strictly before this week's Monday.
+        Stamp-agnostic (Monday-open lane 2026-12-13): a bar is
+        closed iff open + one period <= now.  The old W1/MN1
+        UTC calendar floors (Monday 00:00 / month-start 00:00)
+        assumed UTC-midnight stamps; MT5 stamps are
+        server-midnight (W1 opens Sunday 21:00Z at UTC+3, MN1 on
+        the previous month's last day 21:00Z), so the floors
+        released the forming week/month as "closed" hours after
+        the open and the forward-only stack froze that snapshot
+        for the whole week/month.  MN1 uses one calendar month,
+        never 43200min (a 31-day month would close a day early).
         """
         if frame is None or len(frame) == 0:
             return frame
         now_ts = pd.Timestamp(now)
-        if tf == "W1":
-            # pandas floor() rejects "W-MON" (non-fixed frequency):
-            # Monday 00:00 UTC of the current week, by weekday math.
-            monday = now_ts.normalize() - pd.Timedelta(
-                days=now_ts.weekday())
-            return frame[frame.index < monday]
         if tf == "MN1":
-            # floor("MS") is also rejected (non-fixed frequency):
-            # first of the current month, 00:00 UTC.
-            month_start = now_ts.replace(
-                day=1, hour=0, minute=0, second=0, microsecond=0,
-                nanosecond=0)
-            return frame[frame.index < month_start]
+            return frame[
+                frame.index + pd.DateOffset(months=1) <= now_ts]
         cutoff = now_ts - pd.Timedelta(minutes=TF_MINUTES[tf])
         return frame[frame.index <= cutoff]
 
@@ -1335,8 +1330,34 @@ class TickPump:
         last_reconnect_at = None
 
         def _maybe_reconnect():
-            nonlocal last_reconnect_at
+            nonlocal last_new_at, last_reconnect_at
             now_c = self._clock()
+            if self._market_open is not None:
+                is_open = bool(self._market_open())
+                since_open = None
+            else:
+                from ..live.health import OPEN_GRACE_SEC
+                from ..live.market_hours import (
+                    seconds_since_market_open,
+                    xauusd_market_open,
+                )
+                is_open = xauusd_market_open()
+                since_open = seconds_since_market_open()
+                if is_open and since_open is not None \
+                        and since_open <= OPEN_GRACE_SEC:
+                    # Open grace (health's rule): the first tick
+                    # may legitimately lag the Sunday/daily open;
+                    # reconnecting into it churns the terminal at
+                    # the exact open moment.
+                    return
+            if not is_open:
+                # Silence across a closure is the calendar pause,
+                # never feed death: the silence clock resets
+                # while closed, so a weekend-running engine does
+                # not reconnect on the first duplicate tick after
+                # the Monday open (Monday-open lane 2026-12-13).
+                last_new_at = now_c
+                return
             if now_c - last_new_at < self.reconnect_after_sec:
                 return
             if last_reconnect_at is not None and \
@@ -1344,13 +1365,6 @@ class TickPump:
                 return
             reconnect = getattr(self.feed, "reconnect", None)
             if reconnect is None:
-                return
-            if self._market_open is not None:
-                is_open = bool(self._market_open())
-            else:
-                from ..live.market_hours import xauusd_market_open
-                is_open = xauusd_market_open()
-            if not is_open:
                 return
             last_reconnect_at = now_c
             try:
@@ -1419,5 +1433,5 @@ class TickPump:
                 self._sleep(self.interval)
                 continue
             self.delivered += 1
-            time.sleep(self.interval)
+            self._sleep(self.interval)
         return self.delivered

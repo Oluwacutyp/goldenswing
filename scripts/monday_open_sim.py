@@ -14,8 +14,12 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
 
+import pandas as pd
+
 from goldenswing.alerts.telegram import mirror_worthy
 from goldenswing.execution.playbook_registry import PLAYBOOK_NAMES
+from goldenswing.feed.mt5 import MT5Feed
+from goldenswing.feed.poll import market_closed_now
 from goldenswing.live.health import HealthMonitor
 from goldenswing.live.market_hours import seconds_since_market_open, xauusd_market_open
 
@@ -52,6 +56,20 @@ def main() -> int:
                        ("⚠️ feed stale", False)]:
         if mirror_worthy(text) is not want:
             fails.append(f"mirror {text!r}")
+    # Server-stamp gap: the forming W1 (opens Sun 21:00Z) must
+    # not release as closed at Monday 00:00Z.
+    w1 = pd.DataFrame(
+        {"open": 4300.0, "high": 4310.0, "low": 4290.0,
+         "close": 4305.0, "volume": 1.0},
+        index=pd.DatetimeIndex(
+            [pd.Timestamp("2026-12-06 21:00", tz="UTC"),
+             pd.Timestamp("2026-12-13 21:00", tz="UTC")]))
+    closed = MT5Feed._closed_only(w1, "W1", _dt("2026-12-14T00:00"))
+    if list(closed.index) != [w1.index[0]]:
+        fails.append("forming W1 released as closed Monday 00:00Z")
+    # Poll calendar agrees with the ET calendar in winter.
+    if not market_closed_now(_dt("2026-12-13T22:30")):
+        fails.append("poll calendar reads open Sun 22:30Z (winter)")
     since = seconds_since_market_open(_dt("2026-12-13T23:01"))
     print(f"registry {len(PLAYBOOK_NAMES)} playbooks; "
           f"since_open@23:01Z={since}")

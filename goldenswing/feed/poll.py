@@ -86,20 +86,16 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
 
 # ---------------------------------------------------------- market hours
 def market_closed_now(now: datetime | None = None) -> bool:
-    """Rough COMEX gold-futures hours: Sun 22:00 UTC – Fri 21:00 UTC,
-    daily break 21:00–22:00 UTC.  Used only for the staleness grace —
-    never for trading decisions."""
-    now = now or datetime.now(timezone.utc)
-    wd, hr = now.weekday(), now.hour
-    if wd == 5:                       # Saturday
-        return True
-    if wd == 6 and hr < 22:            # Sunday before the open
-        return True
-    if wd == 4 and hr >= 21:           # Friday after the close
-        return True
-    if hr == 21:                       # daily break
-        return True
-    return False
+    """The engine's own ET-anchored calendar (live.market_hours),
+    export-proven: Sunday 18:00 ET open, Friday 17:00 ET close,
+    daily 17:00-18:00 ET break, holidays computed.  The old
+    fixed-UTC table (Sun 22:00 / Fri 21:00 UTC) was an hour wrong
+    all winter — Sunday 22:00-23:00Z read open before the first
+    bar (false stale-bar alarm) and Friday 21:00-22:00Z read
+    closed while still trading.  Used only for the staleness
+    grace — never for trading decisions."""
+    from ..live.market_hours import xauusd_market_open
+    return not xauusd_market_open(now)
 
 
 # ---------------------------------------------------------- polling feed
