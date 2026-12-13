@@ -154,7 +154,10 @@ class _EarnerBase(Playbook):
             scan = scan.reset_index(drop=True)
         try:
             pairs = self._triggers(scan)
-        except Exception:  # noqa: BLE001 — fail closed, never guess
+        except Exception as exc:  # noqa: BLE001 — fail closed
+            # Never silent: a swallowed defect reads as a dead
+            # earner live (liveaudit 2026-12-12). Runner journals.
+            self.last_error = f"{type(exc).__name__}: {exc}"
             return []
         times = _times(frame)
         atr = atr_series(frame["high"].to_numpy(float),

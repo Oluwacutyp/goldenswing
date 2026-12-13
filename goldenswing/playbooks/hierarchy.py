@@ -765,7 +765,8 @@ class _HierarchyBase(Playbook):
 
         try:
             setups = sorted(self._setups(fr), key=lambda r: r[0])
-        except Exception:  # noqa: BLE001 — fail closed
+        except Exception as exc:  # noqa: BLE001 — fail closed
+            self.last_error = f"{type(exc).__name__}: {exc}"
             return []
         atr = atr_series(m5.h, m5.lo, m5.c)
         times = pd.DatetimeIndex(m5df["time"])

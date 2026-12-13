@@ -28943,11 +28943,18 @@ class MT5Runner:
             pb.set_frames(self._stack.frames.get("M5"),
                           self._stack.frames.get("H1"),
                           self._stack.frames.get("H4"))
-        return self._run_desk_native(
+        out = self._run_desk_native(
             name, pb, self._stack.frames.get(clock), clock, stats,
             source=source, cursor_attr=f"_{name}_last_logged",
             disabled_attr=f"_{name}_disabled_noted",
             style_key="intraday")
+        err = getattr(pb, "last_error", None)
+        if err:
+            self._swallow_note(
+                f"earner_{name}_candidates",
+                f"earner {name} candidates() failed closed on "
+                f"{clock}: {err}", RuntimeError(err), alert=True)
+        return out
 
     def _run_earners(self, clock, stats: dict | None = None, *,
                      source: str = _lifecycle.SOURCE_LIVE_CLOSE):
