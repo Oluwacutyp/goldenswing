@@ -128,21 +128,15 @@ def check_data_health(latest_h4_close: datetime | None,
     # freshness is judged as of the last market close (17:00 ET),
     # not as of wall-clock now — otherwise every Saturday reads
     # as a multi-bar outage and escalation clocks run on air.
-    from .market_hours import xauusd_market_open
+    from .market_hours import last_market_close, xauusd_market_open
     if not xauusd_market_open(now):
-        from zoneinfo import ZoneInfo
-        ny = now.astimezone(ZoneInfo("America/New_York"))
-        close = ny.replace(hour=17, minute=0, second=0,
-                           microsecond=0)
-        if ny < close:
-            close -= timedelta(days=1)
-        # Weekend: the last close is FRIDAY 17:00 ET, never
-        # Saturday/Sunday 17:00 — judging as of a phantom
-        # Saturday close invented a multi-bar gap every
-        # weekend from Saturday evening on.
-        while close.weekday() >= 5:
-            close -= timedelta(days=1)
-        now = close.astimezone(timezone.utc)
+        # Last REAL close (Fri 17:00 ET weekend, Thu 17:00
+        # before Good Friday, Dec 24 14:00 before Christmas).
+        # The old same-day-17:00 walk stopped on phantom
+        # holiday closes and invented multi-bar gaps.
+        close = last_market_close(now)
+        if close is not None:
+            now = close
 
     # --- H4: every completed 4h window must have its bar ---
     expected_h4 = _floor_4h(now)  # last completed window closed here

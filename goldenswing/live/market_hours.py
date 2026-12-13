@@ -75,6 +75,17 @@ def _holiday_closed(ny: datetime) -> bool:
         return t < _OPEN                 # reopen 18:00
     if d == _good_friday(d.year):
         return True
+    if d == _good_friday(d.year) - timedelta(days=1):
+        # Good-Friday eve: Thu 17:00 close, NO 18:00 reopen —
+        # the session into Good Friday does not exist (OANDA
+        # 2026-04-02 last bar 20:00Z, next 2026-04-05 22:00Z).
+        return t >= _CLOSE
+    if d.month == 12 and d.day == 31:
+        # New-Year eve: 17:00 close, NO 18:00 reopen into
+        # Jan 1 (OANDA 2025-12-31 last bar 21:00Z, next
+        # 2026-01-01 23:00Z).  Also kills a Dec-31 Sunday
+        # 18:00 open into the holiday.
+        return t >= _CLOSE
     if d == _thanksgiving(d.year):
         return time(15, 0) <= t < _OPEN  # early close, reopen 18:00
     if d == _july_observed(d.year):
@@ -82,11 +93,36 @@ def _holiday_closed(ny: datetime) -> bool:
     return False
 
 
+def _coerce(now) -> datetime | None:
+    """Aware UTC datetime, or None for a degenerate clock.
+
+    None means wall clock (the default); naive reads as UTC.
+    Garbage (str/int/date/NaT) and instants whose ET conversion
+    overflows are ABSENT — never a crash into the tick/order
+    path, never a guessed open."""
+    if now is None:
+        return datetime.now(timezone.utc)
+    try:
+        if hasattr(now, "to_pydatetime"):
+            now = now.to_pydatetime()
+        if not isinstance(now, datetime):
+            return None
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now.astimezone(_NY)  # overflow check (year 1 / 9999 edges)
+        return now
+    except Exception:  # noqa: BLE001 — degenerate clock is absent
+        return None
+
+
 def xauusd_market_open(now: datetime | None = None) -> bool:
-    """True when XAUUSD trades at ``now`` (naive read as UTC)."""
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    """True when XAUUSD trades at ``now`` (naive read as UTC).
+
+    A degenerate clock reads CLOSED — fail-closed, never open
+    on garbage."""
+    now = _coerce(now)
+    if now is None:
+        return False
     ny = now.astimezone(_NY)
     if _holiday_closed(ny):
         return False
@@ -100,17 +136,60 @@ def xauusd_market_open(now: datetime | None = None) -> bool:
     return not (_CLOSE <= t < _OPEN)  # daily break
 
 
+def _session_close(d: date) -> time | None:
+    """ET close time of date ``d``'s session, None if no session.
+
+    A session exists Mon-Fri except full holidays (Good Friday,
+    Christmas, New Year — those reopen 18:00 into the NEXT
+    date's session, whose close is that next date's).  Early
+    closes: Dec 24 14:00, Thanksgiving 15:00, July observed
+    13:00; otherwise 17:00."""
+    if d.weekday() >= 5:
+        return None
+    if d == _good_friday(d.year):
+        return None
+    if (d.month, d.day) in ((12, 25), (1, 1)):
+        return None
+    if (d.month, d.day) == (12, 24):
+        return time(14, 0)
+    if d == _thanksgiving(d.year):
+        return time(15, 0)
+    if d == _july_observed(d.year):
+        return time(13, 0)
+    return _CLOSE
+
+
+def last_market_close(now: datetime | None = None) -> datetime | None:
+    """Most recent close transition at or before ``now`` (UTC).
+
+    The freshness authority for calendar-closed judging: the
+    last REAL close (Friday 17:00 ET over a weekend, Thu 17:00
+    before Good Friday, Dec 24 14:00 before Christmas) — never
+    a phantom same-day 17:00 on a holiday, which invented
+    multi-bar feed gaps every Good Friday / Christmas."""
+    now = _coerce(now)
+    if now is None:
+        return None
+    ny = now.astimezone(_NY)
+    for back in range(15):
+        d = ny.date() - timedelta(days=back)
+        close_t = _session_close(d)
+        if close_t is None:
+            continue
+        cand = datetime.combine(d, close_t, tzinfo=_NY)
+        if cand <= now:
+            return cand.astimezone(timezone.utc)
+    return None
+
+
 def seconds_since_market_open(now: datetime | None = None) -> float | None:
     """Seconds since the most recent open transition, or None when
     the market is closed.  Sunday/daily open is 18:00 ET."""
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    if not xauusd_market_open(now):
+    now = _coerce(now)
+    if now is None or not xauusd_market_open(now):
         return None
     ny = now.astimezone(_NY)
     opened = ny.replace(hour=18, minute=0, second=0, microsecond=0)
     if ny.time() < _OPEN:  # after midnight ET, opened yesterday 18:00
-        from datetime import timedelta
         opened -= timedelta(days=1)
     return (ny - opened).total_seconds()

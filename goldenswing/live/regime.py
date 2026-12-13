@@ -122,6 +122,9 @@ def session_of(ts) -> str:
     if ts is None:
         return "unknown"
     try:
+        from ..reader.session_timeframes import _as_utc
+        if _as_utc(ts) is None:
+            return "unknown"  # garbage clock, not "offhours"
         from ..reader.session_timeframes import session_of as _dst
         name, _kz = _dst(ts)
     except Exception:

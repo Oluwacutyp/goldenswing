@@ -216,7 +216,13 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
     """Vectorised (session, killzone) labelling for a DatetimeIndex."""
     names: list[str] = []
     kzs: list[str | None] = []
-    for ts in index:
+    if index is None or isinstance(index, (str, bytes)):
+        return names, kzs
+    try:
+        iterator = iter(index)
+    except TypeError:
+        return names, kzs
+    for ts in iterator:
         n, k = session_of(ts)
         names.append(n)
         kzs.append(k)

@@ -357,13 +357,20 @@ class NewsCalendar:
         7 days (the owner's _generate_major fallback — CPI dates are
         not computable, so only NFP is synthesized)."""
         events: list[NewsEvent] = []
-        for i in range(8):
-            day = now + timedelta(days=i)
+        from datetime import time as _time
+        from zoneinfo import ZoneInfo
+        et_zone = ZoneInfo("America/New_York")
+        # Iterate ET dates, not UTC instants: adding days to a
+        # UTC ``now`` and reading the weekday there minted NFP
+        # on THURSDAY whenever now was Thu 00:00-05:00Z (the
+        # ET date of that instant is still Wednesday, and
+        # replace() landed on Thu 08:30 ET).
+        first_et = now.astimezone(et_zone).date()
+        for i in range(9):
+            day = first_et + timedelta(days=i)
             if day.weekday() == 4 and day.day <= 7:
-                from zoneinfo import ZoneInfo
-                et = day.astimezone(ZoneInfo("America/New_York"))
-                when = et.replace(hour=8, minute=30, second=0,
-                                  microsecond=0)
+                when = datetime.combine(day, _time(8, 30),
+                                        tzinfo=et_zone)
                 events.append(NewsEvent(
                     title="NFP",
                     time=when.astimezone(timezone.utc),
