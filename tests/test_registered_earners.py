@@ -65,7 +65,7 @@ OB_EARNERS = ("ob_midpoint_m15", "ob_midpoint_h1",
               # Hierarchy2 +4, deadcensus merge +3.
               "sweep_reversal_ha_hier", "inversion_hier_m1",
               "qm_m5_hier_m1", "owner_shape_ha_hier",
-              "ifvg_hier_m1", "rsi_div_counter_m1",
+              "ifvg_hier_m1", "bpr_hier_m1", "rsi_div_counter_m1",
               "stochrsi_hier_m1",
               # Indicators lane +10.
               "rsi_cross_hier_m1", "rsi_50_hier_m1",
@@ -91,7 +91,7 @@ CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
 
 
 def test_registry_57_earners_native_macd_absent():
-    assert len(PLAYBOOK_NAMES) == 104  # hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == 105  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
     for name in EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
@@ -207,7 +207,7 @@ def test_mtf_pattern_clocks_and_no_duplicates():
         assert spec is not None and spec.route == ROUTE_NATIVE
         assert spec.native_tf == tf, (name, spec.native_tf)
     # Same family, different clocks coexist; H1 shapes once each.
-    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 104  # hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 105  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
     for name in ("rectangle_dn_bias", "diamond_dn",
                  "abcd_loose_bias"):
         assert PLAYBOOK_NAMES.count(name) == 1

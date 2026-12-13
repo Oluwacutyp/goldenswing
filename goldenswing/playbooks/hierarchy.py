@@ -201,6 +201,69 @@ def fib_setups(m15: _F):
     return out
 
 
+def bpr_setups(m15: _F):
+    """M15 balanced price range (SMC-depth lane, predeclared):
+    bullish FVG overlapped within 40 FVGs by a bearish FVG (or
+    reverse); setup in the second FVG direction, stop beyond
+    the first zone far edge + 0.25 ATR."""
+    h, lo, c = m15.h, m15.lo, m15.c
+    atr = atr_series(h, lo, c)
+    fvgs = []
+    for i in range(2, len(c)):
+        if lo[i] > h[i - 2]:
+            fvgs.append((i, 1, h[i - 2], lo[i]))
+        if h[i] < lo[i - 2]:
+            fvgs.append((i, -1, h[i], lo[i - 2]))
+    out = []
+    for a in range(len(fvgs)):
+        _i1, s1, lo1, hi1 = fvgs[a]
+        for b in range(a + 1, min(a + 40, len(fvgs))):
+            i2, s2, lo2, hi2 = fvgs[b]
+            if s2 != -s1 and lo1 < hi2 and lo2 < hi1:
+                stop = (lo1 - 0.25 * atr[i2]) if s2 > 0 \
+                    else (hi1 + 0.25 * atr[i2])
+                out.append((m15.end[i2], s2, float(stop),
+                            float(c[i2])))
+                break
+    return out
+
+
+def eqraid_setups(m15: _F):
+    """M15 equal highs/lows liquidity raid (SMC-depth lane):
+    two fractal swings within 0.1 ATR, level swept with close
+    back inside; setup against the raid."""
+    h, lo, c = m15.h, m15.lo, m15.c
+    atr = atr_series(h, lo, c)
+    hs, ls = [], []
+    for i in range(3, len(c) - 3):
+        if h[i] == max(h[i - 3:i + 4]):
+            hs.append(i)
+        if lo[i] == min(lo[i - 3:i + 4]):
+            ls.append(i)
+    out = []
+    for a in range(len(hs) - 1):
+        i, j = hs[a], hs[a + 1]
+        if abs(h[i] - h[j]) < 0.1 * atr[j] and j - i < 96:
+            lvl = max(h[i], h[j])
+            for k in range(j + 3, min(j + 96, len(c))):
+                if h[k] > lvl and c[k] < lvl:
+                    out.append((m15.end[k], -1,
+                                float(h[k] + 0.25 * atr[k]),
+                                float(c[k])))
+                    break
+    for a in range(len(ls) - 1):
+        i, j = ls[a], ls[a + 1]
+        if abs(lo[i] - lo[j]) < 0.1 * atr[j] and j - i < 96:
+            lvl = min(lo[i], lo[j])
+            for k in range(j + 3, min(j + 96, len(c))):
+                if lo[k] < lvl and c[k] > lvl:
+                    out.append((m15.end[k], 1,
+                                float(lo[k] - 0.25 * atr[k]),
+                                float(c[k])))
+                    break
+    return out
+
+
 def ifvg_setups(m15: _F):
     """M15 inversion FVG (deadcensus predeclared definition)."""
     h, lo, c = m15.h, m15.lo, m15.c
@@ -523,6 +586,10 @@ class _HierarchyBase(Playbook):
             return fib_setups(fr["M15"])
         if self.shape == "ifvg":
             return ifvg_setups(fr["M15"])
+        if self.shape == "bpr":
+            return bpr_setups(fr["M15"])
+        if self.shape == "eqraid":
+            return eqraid_setups(fr["M15"])
         if self.shape == "divergence":
             return divergence_setups(fr["M15"])
         if self.shape == "stochrsi":
@@ -619,9 +686,9 @@ class _HierarchyBase(Playbook):
         need = {"M5": m5df, "H1": self._fr.get("H1"),
                 "H4": self._fr.get("H4"), "D1": self._fr.get("D1"),
                 "M15": self._fr.get("M15"), "M1": self._fr.get("M1")}
-        if self.shape in ("cisd", "cloud", "fib", "ifvg",
-                          "divergence", "stochrsi") \
-                or self.shape.startswith("ind:") \
+        if (self.shape in ("cisd", "cloud", "fib", "ifvg", "bpr",
+                           "eqraid", "divergence", "stochrsi")
+                or self.shape.startswith("ind:")) \
                 and need["M15"] is None:
             return []
         if self.base_cls is not None and need.get(
@@ -1328,3 +1395,17 @@ class HaTweezerTopM15HierM1Playbook(_HierarchyBase):
     context_description = (
         "M5 clock. Without threaded M1/M15/H1/H4/D1 frames it "
         "produces nothing.")
+
+class BprHierM1Playbook(_HierarchyBase):
+    name = "bpr_hier_m1"
+    shape = "bpr"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = ("hierarchy +0.287R n=102 halves +0.373/+0.201 "
+                "(SMC-depth lane); limit-midpoint form +0.134R")
+    description = ("M15 balanced price range setups inside "
+                   "D1+H4 EMA200 bias with M1 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+

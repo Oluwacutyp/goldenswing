@@ -46,7 +46,7 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          AuctionValueRejectionPlaybook,
                          CisdHaHierPlaybook, CloudHaHierPlaybook,
                          CloudHierM1Playbook, FibHierM1Playbook,
-                         InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, SweepReversalHaHierPlaybook, IfvgHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook, RsiCrossHierM1Playbook, Rsi50HierM1Playbook, StochHierM1Playbook, CciHierM1Playbook, VwapHierM1Playbook, PocHierM1Playbook, KeltnerHierM1Playbook, BbSqueezeHierM1Playbook, DonchianHierM1Playbook, AdxHaHierPlaybook, BearishEngulfingH1HierM1Playbook, TweezerTopH1HierPlaybook, BearishEngulfingM15HierM1Playbook, BearishHaramiM15HierM1Playbook, BullishEngulfingM15HaHierPlaybook, DarkCloudM15HierM1Playbook, HangingManM15HierM1Playbook, MarubozuBearishM15HierM1Playbook, ShootingStarM15HierM1Playbook, TweezerTopM15HierM1Playbook, HaThreeBlackCrowsH1HaHierPlaybook, HaBearishHaramiM15HierM1Playbook, HaHangingManM15HierM1Playbook, HaInvertedHammerM15HaHierPlaybook, HaThreeBlackCrowsM15HierM1Playbook, HaThreeWhiteSoldiersM15HaHierPlaybook, HaTweezerTopM15HierM1Playbook,
+                         InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, SweepReversalHaHierPlaybook, IfvgHierM1Playbook, BprHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook, RsiCrossHierM1Playbook, Rsi50HierM1Playbook, StochHierM1Playbook, CciHierM1Playbook, VwapHierM1Playbook, PocHierM1Playbook, KeltnerHierM1Playbook, BbSqueezeHierM1Playbook, DonchianHierM1Playbook, AdxHaHierPlaybook, BearishEngulfingH1HierM1Playbook, TweezerTopH1HierPlaybook, BearishEngulfingM15HierM1Playbook, BearishHaramiM15HierM1Playbook, BullishEngulfingM15HaHierPlaybook, DarkCloudM15HierM1Playbook, HangingManM15HierM1Playbook, MarubozuBearishM15HierM1Playbook, ShootingStarM15HierM1Playbook, TweezerTopM15HierM1Playbook, HaThreeBlackCrowsH1HaHierPlaybook, HaBearishHaramiM15HierM1Playbook, HaHangingManM15HierM1Playbook, HaInvertedHammerM15HaHierPlaybook, HaThreeBlackCrowsM15HierM1Playbook, HaThreeWhiteSoldiersM15HaHierPlaybook, HaTweezerTopM15HierM1Playbook,
                          FVGEdgeM15Playbook, FVGLimitH4Playbook,
                          FVGLimitPlaybook,
                          FVGMidlinePlaybook,
@@ -692,6 +692,10 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # Deadcensus merge 2026-12-12: +3 hierarchy earners
     # (ifvg/stochrsi/rsi-div); registry 74 -> 77.
     PlaybookSpec("ifvg_hier_m1", IfvgHierM1Playbook,
+                 "M5", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    # SMC-depth 2026-12-12: +1 BPR hierarchy earner; 104 -> 105.
+    PlaybookSpec("bpr_hier_m1", BprHierM1Playbook,
                  "M5", ROUTE_NATIVE,
                  management_horizon="intraday"),
     PlaybookSpec("rsi_div_counter_m1", RsiDivCounterM1Playbook,

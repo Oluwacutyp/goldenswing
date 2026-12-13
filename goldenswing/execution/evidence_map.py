@@ -1024,6 +1024,15 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "(deadcensus lane): ext1618 +0.280R PF 1.37 "
                  "n=77 halves +0.226/+0.333 on same entries.",
     },
+    "bpr_hier_m1": {
+        "route": "bpr_hier_m1_native",
+        "detector": "M15 balanced price range, D1+H4 EMA200 "
+                    "bias, M1 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 (SMC-depth lane). "
+                 "+0.287R n=102 halves +0.373/+0.201 exact "
+                 "pipeline; limit-midpoint form +0.134R n=475.",
+    },
     "ifvg_hier_m1": {
         "route": "ifvg_hier_m1_native",
         "detector": "M15 inversion FVG, D1+H4 EMA200 bias, "

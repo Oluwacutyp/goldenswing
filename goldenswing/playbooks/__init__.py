@@ -17,7 +17,7 @@ from .fvg_edge_m15 import FVGEdgeM15Playbook
 from .fvg_limit import FVGLimitH4Playbook, FVGLimitPlaybook
 from .hierarchy import (CisdHaHierPlaybook, CloudHaHierPlaybook,
                         CloudHierM1Playbook, FibHierM1Playbook,
-                        InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, IfvgHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook, RsiCrossHierM1Playbook, Rsi50HierM1Playbook, StochHierM1Playbook, CciHierM1Playbook, VwapHierM1Playbook, PocHierM1Playbook, KeltnerHierM1Playbook, BbSqueezeHierM1Playbook, DonchianHierM1Playbook, AdxHaHierPlaybook, BearishEngulfingH1HierM1Playbook, TweezerTopH1HierPlaybook, BearishEngulfingM15HierM1Playbook, BearishHaramiM15HierM1Playbook, BullishEngulfingM15HaHierPlaybook, DarkCloudM15HierM1Playbook, HangingManM15HierM1Playbook, MarubozuBearishM15HierM1Playbook, ShootingStarM15HierM1Playbook, TweezerTopM15HierM1Playbook, HaThreeBlackCrowsH1HaHierPlaybook, HaBearishHaramiM15HierM1Playbook, HaHangingManM15HierM1Playbook, HaInvertedHammerM15HaHierPlaybook, HaThreeBlackCrowsM15HierM1Playbook, HaThreeWhiteSoldiersM15HaHierPlaybook, HaTweezerTopM15HierM1Playbook,
+                        InversionHierM1Playbook, MacdHierM1Playbook, OwnerShapeHaHierPlaybook, QmM5HierM1Playbook, IfvgHierM1Playbook, BprHierM1Playbook, RsiDivCounterM1Playbook, StochrsiHierM1Playbook, RsiCrossHierM1Playbook, Rsi50HierM1Playbook, StochHierM1Playbook, CciHierM1Playbook, VwapHierM1Playbook, PocHierM1Playbook, KeltnerHierM1Playbook, BbSqueezeHierM1Playbook, DonchianHierM1Playbook, AdxHaHierPlaybook, BearishEngulfingH1HierM1Playbook, TweezerTopH1HierPlaybook, BearishEngulfingM15HierM1Playbook, BearishHaramiM15HierM1Playbook, BullishEngulfingM15HaHierPlaybook, DarkCloudM15HierM1Playbook, HangingManM15HierM1Playbook, MarubozuBearishM15HierM1Playbook, ShootingStarM15HierM1Playbook, TweezerTopM15HierM1Playbook, HaThreeBlackCrowsH1HaHierPlaybook, HaBearishHaramiM15HierM1Playbook, HaHangingManM15HierM1Playbook, HaInvertedHammerM15HaHierPlaybook, HaThreeBlackCrowsM15HierM1Playbook, HaThreeWhiteSoldiersM15HaHierPlaybook, HaTweezerTopM15HierM1Playbook,
                         SweepReversalHaHierPlaybook)
 from .fvg_midline import FVGMidlinePlaybook
 from .inversion import InversionPlaybook
@@ -116,7 +116,7 @@ __all__ = [
     "MacdHierM1Playbook", "CisdHaHierPlaybook",
     "CloudHierM1Playbook", "CloudHaHierPlaybook",
     "FibHierM1Playbook", "SweepReversalHaHierPlaybook",
-    "IfvgHierM1Playbook", "RsiDivCounterM1Playbook",
+    "IfvgHierM1Playbook", "BprHierM1Playbook", "RsiDivCounterM1Playbook",
     "StochrsiHierM1Playbook", "RsiCrossHierM1Playbook", "Rsi50HierM1Playbook", "StochHierM1Playbook", "CciHierM1Playbook", "VwapHierM1Playbook", "PocHierM1Playbook", "KeltnerHierM1Playbook", "BbSqueezeHierM1Playbook", "DonchianHierM1Playbook", "AdxHaHierPlaybook", "BearishEngulfingH1HierM1Playbook", "TweezerTopH1HierPlaybook", "BearishEngulfingM15HierM1Playbook", "BearishHaramiM15HierM1Playbook", "BullishEngulfingM15HaHierPlaybook", "DarkCloudM15HierM1Playbook", "HangingManM15HierM1Playbook", "MarubozuBearishM15HierM1Playbook", "ShootingStarM15HierM1Playbook", "TweezerTopM15HierM1Playbook", "HaThreeBlackCrowsH1HaHierPlaybook", "HaBearishHaramiM15HierM1Playbook", "HaHangingManM15HierM1Playbook", "HaInvertedHammerM15HaHierPlaybook", "HaThreeBlackCrowsM15HierM1Playbook", "HaThreeWhiteSoldiersM15HaHierPlaybook", "HaTweezerTopM15HierM1Playbook",
     "TrendlineRetestPlaybook",
     "LevelsH4SupBuyPlaybook",

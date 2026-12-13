@@ -30,7 +30,7 @@ NEW = (
 def test_registered():
     for name in NEW:
         assert name in PLAYBOOK_NAMES
-    assert len(PLAYBOOK_NAMES) == 104
+    assert len(PLAYBOOK_NAMES) == 105
 
 
 def test_no_frames_no_candidates():
