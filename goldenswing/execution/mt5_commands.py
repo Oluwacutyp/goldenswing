@@ -90,13 +90,20 @@ MT5_CALLBACK_PREFIX = "mt5"
 
 def mt5_control_keyboard() -> dict:
     """Pause / Resume / Trim / Cancel pending / Refresh (+ Config)."""
+    # Real platform colour with meaning (Bot API button style),
+    # never colour-by-emoji alone: stop/cancel = danger,
+    # resume = success, trim/refresh = primary.
     return {"inline_keyboard": [
-        [{"text": "⏸ Pause", "callback_data": "mt5:pause"},
-         {"text": "▶ Resume", "callback_data": "mt5:resume"}],
-        [{"text": "✂️ Trim", "callback_data": "mt5:trim"},
-         {"text": "❌ Cancel pending",
+        [{"text": "⏸ Pause", "style": "danger",
+          "callback_data": "mt5:pause"},
+         {"text": "▶ Resume", "style": "success",
+          "callback_data": "mt5:resume"}],
+        [{"text": "✂️ Trim", "style": "primary",
+          "callback_data": "mt5:trim"},
+         {"text": "❌ Cancel pending", "style": "danger",
           "callback_data": "mt5:cancel_pending"}],
-        [{"text": "🔄 Refresh", "callback_data": "mt5:refresh"},
+        [{"text": "🔄 Refresh", "style": "primary",
+          "callback_data": "mt5:refresh"},
          {"text": "⚙️ Config", "callback_data": "mt5:config"}],
     ]}
 
@@ -104,8 +111,10 @@ def mt5_control_keyboard() -> dict:
 def mt5_confirm_keyboard(token: str) -> dict:
     """Confirm / Cancel for one pending mutating action."""
     return {"inline_keyboard": [[
-        {"text": "✅ Confirm", "callback_data": f"mt5:confirm:{token}"},
-        {"text": "❌ Cancel", "callback_data": f"mt5:cancel:{token}"},
+        {"text": "✅ Confirm", "style": "success",
+         "callback_data": f"mt5:confirm:{token}"},
+        {"text": "❌ Cancel", "style": "danger",
+         "callback_data": f"mt5:cancel:{token}"},
     ]]}
 
 
@@ -182,8 +191,9 @@ MENU_KEYBOARD: dict = {
          {"text": "⏳ Pendings"}],
         [{"text": "🎯 Playbooks"}, {"text": "⚙️ Config"},
          {"text": "📊 Trades"}],
-        [{"text": "📦 Harvest"}, {"text": "⏸️ Pause"},
-         {"text": "▶️ Resume"}],
+        [{"text": "📦 Harvest"}, {"text": "⏸️ Pause",
+          "style": "danger"},
+         {"text": "▶️ Resume", "style": "success"}],
     ],
     "resize_keyboard": True,
     "one_time_keyboard": False,

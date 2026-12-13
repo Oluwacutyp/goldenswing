@@ -101,8 +101,10 @@ def _mirror_checks(snap: dict) -> list[Check]:
         ("fill mirrors", mirror_worthy("MT5 FILL ticket 1") is True),
         ("warning owner-only",
          mirror_worthy("⚠️ feed stale") is False),
-        ("chart signal mirrors",
-         mirror_worthy("setup", has_chart=True) is True),
+        ("take signal mirrors",
+         mirror_worthy("✅ TAKE — ob LONG") is True),
+        ("recap chart owner-only",
+         mirror_worthy("📅 daily recap", has_chart=True) is False),
     ]
     bad = [name for name, ok in probes if not ok]
     if bad:

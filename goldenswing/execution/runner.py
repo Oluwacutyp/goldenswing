@@ -1504,7 +1504,7 @@ class LiveRunner:
     def _dispatch_command(self, update: dict) -> None:
         """Answer one owner command (a no-op for everyone else)."""
         router = self._get_command_router()
-        result, _chat_id = router.dispatch(update, self._command_context())
+        result, chat_id = router.dispatch(update, self._command_context())
         if result is None:
             return                       # not a command / not the owner
         sender = self._telegram_sender()
@@ -1516,15 +1516,34 @@ class LiveRunner:
         # something, never silence (the old /db failure shape).
         failure = None
         try:
+            # Reply to the chat that asked (router reply_chat_id)
+            # — the alert recipient's /start welcome must land in
+            # THEIR chat, not the configured owner chat.
+            def _call(verb, *a, **kw):
+                fn = getattr(sender, verb)
+                try:
+                    return fn(*a, chat_id=chat_id, **kw)
+                except TypeError:
+                    if chat_id is None or str(chat_id) == str(
+                            getattr(sender, "chat_id", chat_id)):
+                        return fn(*a, **kw)
+                    raise TypeError(
+                        f"sender cannot target chat {chat_id}") \
+                        from None
             if result.text is not None and result.document is not None:
-                res = sender.send_text(result.text, silent=True)
+                res = _call("send_text", result.text, silent=True)
                 failure = send_failure_detail(res)
             if result.document is not None:
-                res = sender.send_document(result.document,
-                                           caption=result.caption)
+                res = _call("send_document", result.document,
+                            caption=result.caption)
                 failure = failure or send_failure_detail(res)
+            elif result.photo is not None:
+                res = _call("send_photo", result.photo,
+                            caption=result.caption or "",
+                            reply_markup=result.reply_markup)
+                failure = send_failure_detail(res)
             elif result.text is not None:
-                res = sender.send_text(result.text, silent=True)
+                res = _call("send_text", result.text, silent=True)
                 failure = send_failure_detail(res)
         except Exception as exc:
             failure = f"command reply failed: {exc}"

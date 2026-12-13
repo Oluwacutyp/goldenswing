@@ -67,7 +67,8 @@ def test_mirror_predicate_scoping():
     assert mirror_worthy("⚠️ feed stale") is False
     assert mirror_worthy("GOLD · BUY") is True
     assert mirror_worthy("MT5 CLOSE ticket 1") is True
-    assert mirror_worthy("setup", has_chart=True) is True
+    assert mirror_worthy("✅ TAKE — ob LONG") is True
+    assert mirror_worthy("📅 daily recap", has_chart=True) is False
     snap = _healthy()
     snap["alert_recipients"] = []
     c = _by_name(run_preflight(snap))["mirror scoping"]

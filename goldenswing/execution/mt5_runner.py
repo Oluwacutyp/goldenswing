@@ -31538,10 +31538,50 @@ class MT5Runner:
         # Straight to the split send (no command): the page view
         # already failed for this exact result, retrying it here
         # would only repeat the failure.
-        self._reply_command(result)
+        self._reply_command(result, chat_id=chat_id)
         return None
 
-    def _reply_command(self, result, command=None) -> None:
+    @staticmethod
+    def _sender_call(sender, verb, args, kwargs, chat_id=None):
+        """One sender verb, targeted at ``chat_id`` when given.
+
+        Legacy senders without reply_markup/chat_id support fall
+        back by dropping reply_markup first; chat_id is dropped
+        ONLY when it names the sender's own configured chat —
+        dropping a different target would misdeliver the reply
+        (the recipient /start welcome landing in the owner's
+        chat), so that case raises instead and the caller
+        surfaces the failure.
+        """
+        fn = getattr(sender, verb)
+        kw = dict(kwargs)
+        if chat_id is not None:
+            kw["chat_id"] = chat_id
+        droppable_chat = chat_id is None or str(chat_id) == str(
+            getattr(sender, "chat_id", chat_id))
+        attempts = [kw]
+        if droppable_chat and "chat_id" in kw:
+            attempts.append({k: v for k, v in kw.items()
+                             if k != "chat_id"})
+        attempts.append({k: v for k, v in kw.items()
+                         if k != "reply_markup"})
+        if droppable_chat:
+            attempts.append({k: v for k, v in kw.items()
+                             if k not in ("reply_markup",
+                                          "chat_id")})
+        last = None
+        for attempt in attempts:
+            try:
+                return fn(*args, **attempt)
+            except TypeError as exc:
+                last = exc
+        if not droppable_chat:
+            raise TypeError(
+                f"sender cannot target chat {chat_id}") from None
+        raise last
+
+    def _reply_command(self, result, command=None,
+                       chat_id=None) -> None:
         """Send one command result back (photo, document or text).
 
         Never silent on failure: a send that REPORTS non-delivery
@@ -31557,7 +31597,9 @@ class MT5Runner:
         multi-part text with a known command goes out as ONE
         live-page hub message instead of the split dump (owner
         order 2026-12-04); without it (background delivery) the
-        sender's lossless split still applies.
+        sender's lossless split still applies.  ``chat_id`` is
+        the chat that asked (router reply_chat_id): the reply
+        goes back there, never silently to the configured chat.
         """
         if result is None:
             return
@@ -31565,25 +31607,32 @@ class MT5Runner:
             failure = None
             try:
                 if result.photo is not None:
-                    failure = self._reply_result_photo(sender, result)
+                    failure = self._reply_result_photo(
+                        sender, result, chat_id=chat_id)
                 elif result.text is not None \
                         and result.document is not None:
                     failure = self._reply_result_text(
-                        sender, result, command=command)
-                    detail = self._reply_result_document(sender, result)
+                        sender, result, command=command,
+                        chat_id=chat_id)
+                    detail = self._reply_result_document(
+                        sender, result, chat_id=chat_id)
                     failure = failure or detail
                 elif result.document is not None:
-                    failure = self._reply_result_document(sender, result)
+                    failure = self._reply_result_document(
+                        sender, result, chat_id=chat_id)
                 elif result.text is not None:
                     failure = self._reply_result_text(
-                        sender, result, command=command)
+                        sender, result, command=command,
+                        chat_id=chat_id)
             except Exception as exc:  # noqa: BLE001 — reply failure surfaced as message
                 failure = f"command reply failed: {exc}"
             if failure:
                 self.journal.log_note(f"mt5: {failure}")
-                self._send_failure_notice(sender, failure)
+                self._send_failure_notice(sender, failure,
+                                          chat_id=chat_id)
 
-    def _reply_result_photo(self, sender, result) -> str | None:
+    def _reply_result_photo(self, sender, result,
+                            chat_id=None) -> str | None:
         """Send result.photo via one sender; failure detail or None.
 
         The photo seam the recap alerts use (sender.send_photo):
@@ -31598,18 +31647,16 @@ class MT5Runner:
         if not hasattr(sender, "send_photo"):
             sender.send(caption or "(photo unavailable on this sender)")
             return None
-        try:
-            res = sender.send_photo(
-                result.photo, caption=caption,
-                reply_markup=result.reply_markup)
-        except TypeError:
-            # Legacy sender without reply_markup support.
-            res = sender.send_photo(result.photo, caption=caption)
+        res = self._sender_call(
+            sender, "send_photo", (result.photo,),
+            {"caption": caption,
+             "reply_markup": result.reply_markup}, chat_id)
         detail = send_failure_detail(res)
         return f"photo not delivered: {detail}" if detail else None
 
     def _reply_result_text(self, sender, result,
-                           command=None) -> str | None:
+                           command=None,
+                           chat_id=None) -> str | None:
         """Send result.text via one sender; failure detail or None.
 
         A text that renders to several Telegram messages goes out
@@ -31634,61 +31681,56 @@ class MT5Runner:
                     pages = None
                 if pages:
                     self._store_live_pages(command, pages)
-                    return self._send_live_page(sender, pages[0])
+                    return self._send_live_page(
+                        sender, pages[0], chat_id=chat_id)
         if hasattr(sender, "send_text"):
-            try:
-                res = sender.send_text(
-                    result.text, silent=True,
-                    reply_markup=result.reply_markup)
-            except TypeError:
-                # Legacy sender without reply_markup support.
-                res = sender.send_text(result.text, silent=True)
+            res = self._sender_call(
+                sender, "send_text", (result.text,),
+                {"silent": True,
+                 "reply_markup": result.reply_markup}, chat_id)
         else:
             res = sender.send(result.text)
         detail = send_failure_detail(res)
         return f"message not delivered: {detail}" if detail else None
 
-    def _send_live_page(self, sender, page) -> str | None:
+    def _send_live_page(self, sender, page,
+                        chat_id=None) -> str | None:
         """Send one live page (already exactly one rendered part)
         via one sender; failure detail or None."""
         if hasattr(sender, "send_text"):
-            try:
-                res = sender.send_text(
-                    page.html, silent=True,
-                    reply_markup=page.reply_markup)
-            except TypeError:
-                # Legacy sender without reply_markup support.
-                res = sender.send_text(page.html, silent=True)
+            res = self._sender_call(
+                sender, "send_text", (page.html,),
+                {"silent": True,
+                 "reply_markup": page.reply_markup}, chat_id)
         else:
             res = sender.send(page.html)
         detail = send_failure_detail(res)
         return f"message not delivered: {detail}" if detail else None
 
-    def _reply_result_document(self, sender, result) -> str | None:
+    def _reply_result_document(self, sender, result,
+                               chat_id=None) -> str | None:
         """Send result.document via one sender; failure detail or
         None."""
         if not hasattr(sender, "send_document"):
             sender.send(f"{result.caption or ''} "
                         f"({result.document})")
             return None
-        try:
-            res = sender.send_document(
-                result.document,
-                caption=result.caption,
-                reply_markup=result.reply_markup)
-        except TypeError:
-            # Legacy sender without reply_markup support.
-            res = sender.send_document(result.document,
-                                       caption=result.caption)
+        res = self._sender_call(
+            sender, "send_document", (result.document,),
+            {"caption": result.caption,
+             "reply_markup": result.reply_markup}, chat_id)
         detail = send_failure_detail(res)
         return f"document not delivered: {detail}" if detail else None
 
-    def _send_failure_notice(self, sender, failure: str) -> None:
+    def _send_failure_notice(self, sender, failure: str,
+                             chat_id=None) -> None:
         """Best-effort plain-text notice that a reply failed — the
         owner hears SOMETHING even when the payload couldn't go."""
         try:
             if hasattr(sender, "send_text"):
-                sender.send_text(f"⚠️ {failure}", silent=True)
+                self._sender_call(sender, "send_text",
+                                  (f"⚠️ {failure}",),
+                                  {"silent": True}, chat_id)
             else:
                 sender.send(f"⚠️ {failure}")
         except Exception as exc:  # noqa: BLE001 — sender failure is best-effort
@@ -32453,7 +32495,8 @@ class MT5Runner:
             # send is an independent Bot API call.
             try:
                 try:
-                    holder["result"] = router.dispatch(upd, ctx)[0]
+                    holder["result"], holder["chat_id"] = \
+                        router.dispatch(upd, ctx)
                 except Exception as exc:  # noqa: BLE001 - delivered below
                     holder["error"] = exc
                 latency = time.monotonic() - t0
@@ -32490,7 +32533,9 @@ class MT5Runner:
                 record_latency(
                     self.journal, recorder, command, latency,
                     "acked_then_answered" if acked[0] else "answered")
-                self._reply_command(result, command=command)
+                self._reply_command(
+                    result, command=command,
+                    chat_id=holder.get("chat_id"))
             finally:
                 delivered.set()
 
@@ -32511,7 +32556,8 @@ class MT5Runner:
             # RETURNS — the worker delivers when the job finishes
             # and the poll loop (and the lock) stay free.
             try:
-                msg = upd.get("message") or {}
+                msg = upd.get("message") or \
+                    upd.get("edited_message") or {}
                 chat_id = (msg.get("chat") or {}).get("id")
                 state = state_line(
                     feed_status=getattr(ctx, "feed_status", None),
@@ -32838,8 +32884,10 @@ class MT5Runner:
                 _nav_cmd = {"assess_all": "/assess all",
                             "health": "/health",
                             "forecast_train": "/forecast_train"}[action]
-                if result.document is not None:
-                    self._reply_command(result, command=_nav_cmd)
+                if result.document is not None or \
+                        result.photo is not None:
+                    self._reply_command(result, command=_nav_cmd,
+                                        chat_id=chat_id)
                 elif message_id is not None:
                     self._edit_command_result(
                         chat_id, message_id, result,
@@ -32869,8 +32917,13 @@ class MT5Runner:
                     _answer("unknown button")
                     return
                 result = entry[1](self._command_context(), parts[1:])
-                if result.document is not None:
-                    self._reply_command(result, command=cmd_text)
+                if result.document is not None or \
+                        result.photo is not None:
+                    # A photo/document cannot edit a text message
+                    # in place — send it (the /desk button shape;
+                    # editing result.text=None showed nothing).
+                    self._reply_command(result, command=cmd_text,
+                                        chat_id=chat_id)
                 elif message_id is not None:
                     self._edit_command_result(
                         chat_id, message_id, result,
@@ -32915,8 +32968,10 @@ class MT5Runner:
                     _answer("unknown button")
                     return
                 result = entry[1](self._command_context(), parts[1:])
-                if result.document is not None:
-                    self._reply_command(result, command=cmd_text)
+                if result.document is not None or \
+                        result.photo is not None:
+                    self._reply_command(result, command=cmd_text,
+                                        chat_id=chat_id)
                 elif message_id is not None:
                     title = self._edit_command_result(
                         chat_id, message_id, result,

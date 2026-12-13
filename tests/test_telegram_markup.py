@@ -429,7 +429,7 @@ def test_edit_command_result_single_part_edits_with_html():
     calls = []
     fake = SimpleNamespace(
         _tg_api=lambda method, payload: calls.append((method, payload)),
-        _reply_command=lambda result: calls.append(("reply", result)))
+        _reply_command=lambda result, chat_id=None: calls.append(("reply", result)))
     MT5Runner._edit_command_result(
         fake, "1", 42, CommandResult(text="📡 Feed\n  mid: `1.0`"),
         fallback_markup={"inline_keyboard": []})
@@ -445,7 +445,7 @@ def test_edit_command_result_long_result_falls_back_to_split_send():
     calls = []
     fake = SimpleNamespace(
         _tg_api=lambda method, payload: calls.append((method, payload)),
-        _reply_command=lambda result: calls.append(("reply", result)))
+        _reply_command=lambda result, chat_id=None: calls.append(("reply", result)))
     kb = {"inline_keyboard": [[{"text": "x", "callback_data": "y"}]]}
     MT5Runner._edit_command_result(
         fake, "1", 42, CommandResult(text=_maximal_status()),

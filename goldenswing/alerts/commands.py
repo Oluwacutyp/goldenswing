@@ -192,10 +192,18 @@ def next_button_rows(*commands: str, back: bool = True) -> list:
         nxt = _next_command(cmd)
         if nxt not in mapped:
             mapped.append(nxt)
+    _styles = {"/pause": "danger", "/cancel_pending": "danger",
+               "/trim": "primary", "/resume": "success",
+               "/status": "primary"}
     rows: list = []
     for i in range(0, len(mapped), 2):
-        rows.append([{"text": c, "callback_data": f"mt5:cmd:{c}"}
-                     for c in mapped[i:i + 2]])
+        row = []
+        for c in mapped[i:i + 2]:
+            btn = {"text": c, "callback_data": f"mt5:cmd:{c}"}
+            if c in _styles:
+                btn["style"] = _styles[c]
+            row.append(btn)
+        rows.append(row)
     if back and "/status" not in mapped:
         rows.append([{"text": "« Back to Status",
                       "callback_data": "mt5:cmd:/status"}])

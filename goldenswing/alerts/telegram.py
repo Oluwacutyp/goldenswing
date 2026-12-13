@@ -63,14 +63,16 @@ def _skill_available() -> bool:
 
 def inline_keyboard(alert: Alert) -> dict:
     """The Execute / Paper / Skip inline keyboard for one alert."""
+    # Real platform colour with meaning (Bot API button style):
+    # execute = success, paper = primary, skip = danger.
     return {"inline_keyboard": [[
-        {"text": "✅ Execute",
+        {"text": "✅ Execute", "style": "success",
          "callback_data": make_callback_data(AlertAction.EXECUTE,
                                              alert.alert_id)},
-        {"text": "📄 Paper",
+        {"text": "📄 Paper", "style": "primary",
          "callback_data": make_callback_data(AlertAction.PAPER,
                                              alert.alert_id)},
-        {"text": "⏭ Skip",
+        {"text": "⏭ Skip", "style": "danger",
          "callback_data": make_callback_data(AlertAction.SKIP,
                                              alert.alert_id)},
     ]]}
@@ -107,11 +109,21 @@ class ErrorDeduper:
 #: the 2026-12-12 bug was this rule living in one place while
 #: documents/status fanned out from another.
 MIRROR_PREFIXES = ("MT5 FILL", "MT5 CLOSE", "MT5 LAYER",
-                   "MT5 PENDING", "MT5 BREAKEVEN", "GOLD ·")
+                   "MT5 PENDING", "MT5 BREAKEVEN", "MT5 PARTIAL",
+                   "MT5 PROFIT LOCK", "MT5 PANIC", "MT5 SCALP CAP",
+                   "MT5 DESK", "GOLD ·", "✅ TAKE")
 
 
 def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
-    return bool(has_chart) or (text or "").startswith(MIRROR_PREFIXES)
+    """Content decides, never chart presence.
+
+    The old ``has_chart`` bypass leaked the daily recap (which
+    rides a chart PNG) to alert recipients and dropped a TAKE
+    signal whose chart build failed.  ``has_chart`` stays in the
+    signature for callers, deliberately unused.
+    """
+    del has_chart
+    return (text or "").startswith(MIRROR_PREFIXES)
 
 
 class TelegramSender:
@@ -321,13 +333,18 @@ class TelegramSender:
 
     def send_text(self, text: str, *, silent: bool = False,
                   reply_markup: dict | None = None,
-                  mirror: bool = False) -> SendResult:
+                  mirror: bool = False,
+                  chat_id: str | None = None) -> SendResult:
         # mirror=True only for alerts/signals (owner order
         # 2026-12-12): command replies, status, summaries are
         # owner-only and never reach alert recipients.
+        # chat_id targets ONE chat (a command reply goes back to
+        # the chat that asked — the alert recipient's /start
+        # welcome included); an explicit target never fans out.
         result = self._primary_send_text(
-            text, silent=silent, reply_markup=reply_markup)
-        if not mirror:
+            text, silent=silent, reply_markup=reply_markup,
+            chat_id=chat_id)
+        if not mirror or chat_id is not None:
             return result
         return self._fan_out(result, "send_text", text,
                              silent=silent)
@@ -335,10 +352,12 @@ class TelegramSender:
     def send_document(self, path: str | Path, *,
                       caption: str | None = None,
                       reply_markup: dict | None = None,
-                      mirror: bool = False) -> SendResult:
+                      mirror: bool = False,
+                      chat_id: str | None = None) -> SendResult:
         result = self._primary_send_document(
-            path, caption=caption, reply_markup=reply_markup)
-        if not mirror:
+            path, caption=caption, reply_markup=reply_markup,
+            chat_id=chat_id)
+        if not mirror or chat_id is not None:
             return result
         return self._fan_out(result, "send_document", path,
                              caption=caption)
@@ -346,11 +365,12 @@ class TelegramSender:
     def send_photo(self, png: bytes, caption: str | None = None, *,
                    filename: str = "chart.png",
                    reply_markup: dict | None = None,
-                   mirror: bool = False) -> SendResult:
+                   mirror: bool = False,
+                   chat_id: str | None = None) -> SendResult:
         result = self._primary_send_photo(
             png, caption, filename=filename,
-            reply_markup=reply_markup)
-        if not mirror:
+            reply_markup=reply_markup, chat_id=chat_id)
+        if not mirror or chat_id is not None:
             return result
         return self._fan_out(result, "send_photo", png, caption,
                              filename=filename)
