@@ -361,16 +361,20 @@ class StructuralZone:
     def key(self) -> tuple:
         """Stable identity: (tf, side, swing_ts).  Unique in the DB.
 
-        Lazily cached: tf/side/swing_ts never mutate after
-        construction, and key is read once per zone per bar in the
+        Lazily cached: key is read once per zone per bar in the
         per-bar loop — recomputing pd.Timestamp().isoformat() on
-        every access was the seed's remaining hotspot.
+        every access was the seed's remaining hotspot.  The memo
+        validates against the raw fields (cheap equality), so a
+        mutated tf/side/swing_ts can never serve a stale key.
         """
         cached = self._key_cache
-        if cached is None:
-            cached = (self.tf, self.side, _ts_iso(self.swing_ts))
+        if cached is None or cached[0] != self.tf \
+                or cached[1] != self.side \
+                or cached[2] != self.swing_ts:
+            cached = (self.tf, self.side, self.swing_ts,
+                      _ts_iso(self.swing_ts))
             self._key_cache = cached
-        return cached
+        return (cached[0], cached[1], cached[3])
 
     @property
     def zone_id(self) -> str:
@@ -1447,7 +1451,15 @@ class ZoneStore:
         key = None
         if cache is not None:
             try:
-                key = (int(direction), _ts_iso(up_to_ts))
+                # The M15 snapshot is part of the identity: a
+                # different snapshot inside one transaction must
+                # not read the first snapshot's verdict (the
+                # _bos_ctx guard already knew this; the result
+                # memo did not).  The strong ref keeps id(m15)
+                # from recycling inside the transaction.
+                refs = cache.setdefault("_bos_refs", {})
+                refs[id(m15)] = m15
+                key = (id(m15), int(direction), _ts_iso(up_to_ts))
             except Exception:
                 key = None
             if key is not None and key in cache:

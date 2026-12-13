@@ -474,6 +474,9 @@ def _index_ns(index):
     if _clock_ok(index):
         try:
             ns = index.asi8
+            # The cached array is shared: a caller writing into
+            # it would poison every later visibility read.
+            ns.setflags(write=False)
         except Exception:  # noqa: BLE001 — not a clock
             ns = None
     if len(_INDEX_NS) > 64:

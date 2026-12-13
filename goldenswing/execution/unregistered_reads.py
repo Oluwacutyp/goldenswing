@@ -79,24 +79,33 @@ def unregistered_lines(frames: dict) -> list[str]:
     failure — a surface must never crash /status and never
     invent a read.
     """
-    # Cache on the M15 tail identity: /status is a hub, the
-    # read costs ~2s on real frames, and it cannot change
-    # until a new M15 bar closes.
-    m15_raw = frames.get("M15")
+    # Cache on the content of every tail the reads consume:
+    # /status is a hub and the read costs ~2s on real frames.
+    # The old key (M15 length + last close) served stale lines
+    # when H1/H4/D1/M5 moved under an unchanged M15 close, and
+    # crashed /status outright on a frame without a close
+    # column — the key path sat outside the families' guards
+    # (cache-identity lane).
+    tails: dict = {}
     key = None
-    if m15_raw is not None and len(m15_raw):
-        key = (len(m15_raw), float(m15_raw["close"].iloc[-1]))
-        if _CACHE.get("key") == key:
-            return list(_CACHE["lines"])
+    try:
+        tails = {tf: _tail(frames, tf) for tf in _TAILS}
+        from ..frame_identity import frames_content_key
+        key = frames_content_key(tails)
+    except Exception:  # noqa: BLE001 — surface, never crash
+        tails = {}
+        key = None
+    if key is not None and _CACHE.get("key") == key:
+        return list(_CACHE["lines"])
     lines: list[str] = []
-    m15, h1 = _tail(frames, "M15"), _tail(frames, "H1")
+    m15, h1 = tails.get("M15"), tails.get("H1")
 
     # Owner-method bias: all-align SMA direction per timeframe.
     try:
         from ..playbooks.owner_method import direction_series
         parts = []
         for tf in ("H4", "H1", "M15"):
-            df = _tail(frames, tf)
+            df = tails.get(tf)
             if df is None or len(df) < 200:
                 parts.append(f"{tf} ?")
             else:
@@ -137,8 +146,8 @@ def unregistered_lines(frames: dict) -> list[str]:
     # are the registration candidates; the read shows whether
     # the sequence is completing lately, not a trade call.
     try:
-        m5, h4, d1 = (_tail(frames, "M5"), _tail(frames, "H4"),
-                      _tail(frames, "D1"))
+        m5, h4, d1 = (tails.get("M5"), tails.get("H4"),
+                      tails.get("D1"))
         if m15 is None or m5 is None or h1 is None or h4 is None \
                 or len(m15) < 400:
             lines.append("sequence/MM: frames incomplete — "

@@ -168,6 +168,12 @@ class TimeframeStack:
     cursors: dict[str, pd.Timestamp | None] = field(default_factory=dict)
     rejected: dict[str, int] = field(default_factory=dict)
     accepted: dict[str, int] = field(default_factory=dict)
+    #: Bars ever accepted per TF (forming-bar sequence index).
+    #: Frame length pins at FRAME_CAPS, so len(frame) as a bar
+    #: index reads the same value on every later close — ages,
+    #: elapsed bars and once-per-close dedupes keyed on it died
+    #: at the cap (cache-identity lane).  seq only moves forward.
+    seq: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_frames(cls, frames: dict[str, pd.DataFrame]
@@ -177,6 +183,7 @@ class TimeframeStack:
             if df is not None and len(df):
                 stack.frames[tf] = df.sort_index()
                 stack.cursors[tf] = df.index[-1]
+                stack.seq[tf] = len(df)
         return stack
 
     def append(self, tf: str, df: pd.DataFrame
@@ -212,12 +219,26 @@ class TimeframeStack:
                 merged = merged.tail(cap)
             self.frames[tf] = merged
             self.cursors[tf] = merged.index[-1]
+            base = max(self.seq.get(tf, 0),
+                       len(cur) if cur is not None else 0)
+            self.seq[tf] = base + len(new)
         self.rejected[tf] = self.rejected.get(tf, 0) + n_rejected
         self.accepted[tf] = self.accepted.get(tf, 0) + int(len(new))
         return int(len(new)), n_rejected
 
     def last_ts(self, tf: str) -> pd.Timestamp | None:
         return self.cursors.get(tf)
+
+    def bar_seq(self, tf: str) -> int:
+        """Forming-bar sequence index for ``tf``: bars ever
+        accepted.  Equals len(frame) until the cap trims, then
+        keeps counting — differences are elapsed bars, always."""
+        frame = self.frames.get(tf)
+        # max(): a frame replaced directly (tests, replay) with
+        # more bars than the sequence knows still counts them;
+        # the sequence itself never rewinds.
+        return max(int(self.seq.get(tf, 0)),
+                   len(frame) if frame is not None else 0)
 
     def window(self, tf: str, n: int) -> pd.DataFrame:
         df = self.frames.get(tf)

@@ -54,6 +54,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from goldenswing.backtest.harness import ExitConfig, simulate_signal_v2
 from goldenswing.execution.geometry_floor import assess_geometry
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
+from goldenswing.frame_identity import arrays_content_key, frame_content_key
 from goldenswing.playbooks import ob_definitions as obd
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.common import confirmed_swings
@@ -109,8 +110,15 @@ _SWING_CACHE = {}
 
 
 def _swings(h, l, t):
-    key = (id(h), t)
+    # Content identity: id(h) alone served a dead array's swings
+    # to a recycled id, and l was not in the key at all.
+    content = arrays_content_key(h, l)
+    key = (content, t) if content is not None else None
+    if key is None:
+        return confirmed_swings(h, l, t - 3)
     if key not in _SWING_CACHE:
+        if len(_SWING_CACHE) >= 64:
+            _SWING_CACHE.clear()
         _SWING_CACHE[key] = confirmed_swings(h, l, t - 3)
     return _SWING_CACHE[key]
 
@@ -249,10 +257,18 @@ _ARR_CACHE = {}
 
 
 def _arrays(frame):
-    key = id(frame)
+    # Content identity, never id(frame): a recycled id must not
+    # inherit a dead frame's arrays.
+    key = frame_content_key(
+        frame, columns=("open", "high", "low", "close"))
+    if key is None:
+        return tuple(frame[k].to_numpy(float, copy=True)
+                     for k in ("open", "high", "low", "close"))
     if key not in _ARR_CACHE:
+        if len(_ARR_CACHE) >= 64:
+            _ARR_CACHE.clear()
         _ARR_CACHE[key] = tuple(
-            frame[k].to_numpy(float)
+            frame[k].to_numpy(float, copy=True)
             for k in ("open", "high", "low", "close"))
     return _ARR_CACHE[key]
 

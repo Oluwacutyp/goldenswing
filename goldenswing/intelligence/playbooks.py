@@ -77,10 +77,13 @@ VOL_CLOCKS: tuple[str, ...] = ("H4", "H1", "M15")
 VOL_PLAYBOOKS: tuple[str, ...] = (
     "vol_expansion_escape", "vol_failed_expansion")
 
-#: Cache for featurized formation frames, keyed exactly like the
-#: runner's ``_scan_states_cache`` — (clock, last bar, length) — so
-#: the three gated playbooks share one featurization per frame.
+#: Cache for featurized formation frames, keyed by (clock,
+#: content hash) so the three gated playbooks share one
+#: featurization per frame.  The old (clock, last bar, length)
+#: key collided for a revised interior on the same edges and
+#: grew one entry per close forever (cache-identity lane).
 _MARKET_STATES_CACHE: dict = {}
+_MARKET_STATES_CACHE_MAX = 8
 
 #: The bundle's established role maps for the two QM natives
 #: (blueprint §6, exact names).  qm_m5's M15 refinement is the
@@ -105,18 +108,24 @@ PLAYBOOK_VERSION = "slice a535b517"
 def market_states_for(tf: str, frame: pd.DataFrame) -> list:
     """Featurized MarketStates for one formation frame — the runner's
     ``_scan_states`` shape: ``read_and_featurize`` on the frame,
-    cached per (clock, last bar, length) so the three gated
+    cached per (clock, content hash) so the three gated
     playbooks share one featurization.  Raises on featurization
     failure; the caller records that as BLOCKED with the reason."""
     if frame is None or not len(frame):
         raise ValueError(f"no {tf} frame to featurize")
-    key = (tf, frame.index[-1], len(frame))
-    cached = _MARKET_STATES_CACHE.get(key)
-    if cached is not None:
-        return cached
+    from ..frame_identity import frame_content_key
+    content = frame_content_key(frame)
+    key = (tf, content) if content is not None else None
+    if key is not None:
+        cached = _MARKET_STATES_CACHE.get(key)
+        if cached is not None:
+            return cached
     from ..features import read_and_featurize
     states = read_and_featurize(frame, None)
-    _MARKET_STATES_CACHE[key] = states
+    if key is not None:
+        if len(_MARKET_STATES_CACHE) >= _MARKET_STATES_CACHE_MAX:
+            _MARKET_STATES_CACHE.clear()
+        _MARKET_STATES_CACHE[key] = states
     return states
 
 

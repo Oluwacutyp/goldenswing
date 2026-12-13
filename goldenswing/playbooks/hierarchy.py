@@ -59,7 +59,6 @@ returns [] — hierarchy cannot be measured, never guessed.
 """
 from __future__ import annotations
 
-import hashlib
 from typing import ClassVar
 
 import numpy as np
@@ -67,6 +66,7 @@ import pandas as pd
 
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
+from ..frame_identity import frame_content_key
 from ..golden.detector import GoldenSignal
 from ..heikin_ashi import heikin_ashi_arrays
 from ..live.atr import atr_series
@@ -115,9 +115,14 @@ class _F:
         self.tf = tf
         self.df = df
         self.end = (df["time"]
-                    + pd.Timedelta(minutes=TF_MIN[tf])).to_numpy()
+                    + pd.Timedelta(minutes=TF_MIN[tf])).to_numpy(
+                        copy=True)
+        # Copies, never views: the prep is cached and shared
+        # across earners, so a later in-place edit of the source
+        # frame must not rewrite cached bars under a stale
+        # EMA/HA (cache-identity lane).
         self.o, self.h, self.lo, self.c = [
-            df[x].to_numpy(float)
+            df[x].to_numpy(float, copy=True)
             for x in ("open", "high", "low", "close")]
         self.ema200 = pd.Series(self.c).ewm(
             span=200, adjust=False).mean().to_numpy()
@@ -141,15 +146,18 @@ _PREP_CACHE_MAX = 32
 
 
 def _frame_key(tf, df):
-    h = hashlib.blake2b(digest_size=16)
-    h.update(tf.encode())
-    h.update(pd.DatetimeIndex(df["time"]).asi8.tobytes())
-    for col in ("open", "high", "low", "close"):
-        h.update(df[col].to_numpy(float).tobytes())
-    return h.hexdigest()
+    # Content identity seam: index, time-column dtype (tz) and
+    # OHLC values.  The old hand hash missed the tz, so a naive
+    # and an aware frame with the same wall stamps collided.
+    key = frame_content_key(
+        df, columns=("time", "open", "high", "low", "close"))
+    return (tf, key) if key is not None else None
 
 
 def _cached(key, build):
+    if key is None or key[1] is None:
+        return build()  # unhashable frame: fresh, never cached
+    # key[1] is the (tf, content-hash) pair from _frame_key
     hit = _PREP_CACHE.get(key)
     if hit is not None:
         return hit
@@ -663,8 +671,9 @@ def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
                 for name, d in patterns_at(
                     o, h, lo, c, float(atr[i]), i)]
 
-    hits = _cached(("candle", _frame_key(f.tf, f.df), ha_candles),
-                   _scan)
+    _fk = _frame_key(f.tf, f.df)
+    hits = _cached(("candle", _fk, bool(ha_candles))
+                   if _fk is not None else None, _scan)
     out = []
     for i, name, d in hits:
         if name != pattern or d == 0:

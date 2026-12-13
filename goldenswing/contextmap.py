@@ -122,17 +122,17 @@ def measure_map(outcomes: list, states: list) -> dict[str, dict[str, dict]]:
     half_cut = n // 2
     # order outcomes by signal bar for the halves split
     ordered = sorted(outcomes, key=lambda o: o.signal.index)
-    half_of = {id(o): (0 if i < half_cut else 1)
-               for i, o in enumerate(ordered)}
     result: dict[str, dict[str, CellStats]] = {
         dim: {} for dim in DIMENSIONS}
-    for o in outcomes:
+    # Half by position, never id(o): the same outcome object
+    # listed twice occupies two positions (cache-identity lane).
+    for i, o in enumerate(ordered):
         t = o.signal.index
         if t >= len(states):
             continue
         s = states[t]
         d = o.signal.direction
-        half = half_of[id(o)]
+        half = 0 if i < half_cut else 1
         for dim, fn in DIMENSIONS.items():
             try:
                 level = str(fn(s, d))

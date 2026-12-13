@@ -7909,24 +7909,31 @@ class MT5Runner:
             dxy_frame = getattr(dxy, "frame", None) \
                 if dxy is not None else None
 
+            # Content identity, never (length, last stamp): a
+            # revised interior on the same edges is a different
+            # snapshot (cache-identity lane).  A present but
+            # unhashable frame voids the key — compute fresh.
+            from ..frame_identity import frame_content_key
+
             def _key(fr):
                 if fr is None or not len(fr):
-                    return None
-                return (len(fr), str(fr.index[-1]))
+                    return "absent"
+                return frame_content_key(fr)
 
-            key = (tf, _key(frame), _key(h1_frame),
-                   _key(dxy_frame))
+            parts = (_key(frame), _key(h1_frame), _key(dxy_frame))
+            key = (tf, parts) if all(parts) else None
             cache = getattr(self, "_census_cache", None)
             if cache is None:
                 cache = self._census_cache = {}
-            if key in cache:
+            if key is not None and key in cache:
                 return cache[key]
             snap = census_snapshot(
                 frame=frame, tf=tf, h1_frame=h1_frame,
                 dxy_frame=dxy_frame)
-            if len(cache) > 64:
-                cache.clear()
-            cache[key] = snap
+            if key is not None:
+                if len(cache) > 64:
+                    cache.clear()
+                cache[key] = snap
             return snap
         except Exception:
             # benign: census is observation-only; absent snapshot, no decision input
@@ -15203,8 +15210,17 @@ class MT5Runner:
         # One judgment per entry-clock close: several callers
         # (refresh hook, native routes, H1 close) can reach the
         # same close; evidence must argue once per bar.
-        judged_key = (clock, len(frame) if frame is not None
-                      else None)
+        # Stamp + sequence, NEVER length alone: a capped frame's
+        # length pins, so (clock, len) read "already judged" on
+        # every later close and validity re-judgment fired once
+        # per pending then died (cache-identity lane; the D1/H4
+        # timeout gate already carried this fix).
+        judged_key = (
+            clock,
+            str(frame.index[-1]) if frame is not None
+            and len(frame) else None,
+            len(frame) if frame is not None else None,
+            self._bar_seq(clock))
         if getattr(state, "_last_judged_key", None) == judged_key \
                 and frame is not None:
             return False
@@ -15246,7 +15262,8 @@ class MT5Runner:
                 current_score = current
         age = 0
         if frame is not None and len(frame):
-            age = max(0, len(frame) - 1 - int(state.entry_placed_bar))
+            age = max(0, self._bar_seq(clock) - 1
+                      - int(state.entry_placed_bar))
         atr = 0.0
         try:
             atr = float(atr14(frame)) \
@@ -15609,7 +15626,7 @@ class MT5Runner:
                     current_score = current
         age = 0
         if entry_frame is not None and len(entry_frame):
-            age = max(0, len(entry_frame) - 1
+            age = max(0, self._bar_seq(entry_tf) - 1
                       - int(state.entry_placed_bar))
         ctx = self._validity_ctx(
             direction=state.direction, level=state.level,
@@ -25333,26 +25350,46 @@ class MT5Runner:
     # The engine tracks every pending it places or adopts until it
     # fills, cancels, or expires — NEVER a stale pending.
 
-    def _current_h1_bar(self) -> int:
-        """Forming-H1-bar index (len of the closed H1 frame)."""
-        if self._stack is None:
+    def _bar_seq(self, tf: str) -> int:
+        """Forming-bar sequence index on ``tf`` (bars ever
+        accepted by the stack).  NEVER len(frame): frames pin
+        at FRAME_CAPS, so a length index reads the same value
+        on every later close — ages froze at 0, once-per-close
+        dedupes fired once, and the management pass was due
+        once then never (cache-identity lane).  Stacks without
+        a sequence (replay namespaces) fall back to length."""
+        stack = self._stack
+        if stack is None:
             return 0
-        h1 = self._stack.frames.get("H1")
-        return len(h1) if h1 is not None else 0
+        frame = getattr(stack, "frames", {}).get(tf)
+        fallback = len(frame) if frame is not None else 0
+        bar_seq = getattr(stack, "bar_seq", None)
+        if not callable(bar_seq):
+            return fallback
+        try:
+            return int(bar_seq(tf))
+        except Exception:  # noqa: BLE001 — length fallback
+            return fallback
+
+    def _current_h1_bar(self) -> int:
+        """Forming-H1-bar sequence index (see _bar_seq)."""
+        return self._bar_seq("H1")
 
     def _mgmt_bar_now(self, clock_tf: str) -> int:
         """XD-4: last closed bar INDEX on the given management
-        clock (len of that clock's closed frame, minus one).
-        A clock with no frame falls back to the H1 index —
-        fail-open, today's behaviour — never a skip."""
+        clock (sequence index minus one — see _bar_seq; a
+        length index pinned at the cap and the management
+        pass never came due again).  A clock with no frame
+        falls back to the H1 index — fail-open, today's
+        behaviour — never a skip."""
         frames = self._stack.frames if self._stack is not None \
             else {}
         frame = frames.get(clock_tf) if frames else None
         if frame is not None and len(frame):
-            return len(frame) - 1
+            return self._bar_seq(clock_tf) - 1
         h1 = frames.get("H1") if frames else None
         if h1 is not None and len(h1):
-            return len(h1) - 1
+            return self._bar_seq("H1") - 1
         return 0
 
     def _track_pending_order(self, order: PendingOrder, *,
@@ -25386,8 +25423,8 @@ class MT5Runner:
         premise = "native" if entry_clock != "H1" else "h1"
         if premise == "native" and self._stack is not None:
             _frame = self._stack.frames.get(entry_clock)
-            entry_placed = len(_frame) if _frame is not None \
-                else int(placed_bar)
+            entry_placed = self._bar_seq(entry_clock) \
+                if _frame is not None else int(placed_bar)
         else:
             entry_placed = int(placed_bar)
         # Rebuild 2026-11-28: M15 was missing here and defaulted
@@ -28642,17 +28679,21 @@ class MT5Runner:
         live_signal; every other playbook ignores the argument, so
         only those three pay the ~0.6s featurization, once per frame
         instead of once per playbook.  The cache holds one frame per
-        clock, keyed by (last bar, length) — a new close changes the
-        key, so a stale frame can never be reused.  A featurization
+        clock, keyed by content hash — a revised interior on the
+        same last bar/length is a different key, so a stale frame
+        can never be reused (cache-identity lane).  A featurization
         failure journals a note and returns [] (the gated playbooks
         then read no_setup, exactly as they did before this fix —
         never an exception out of the scan).
         """
         if frame is None or len(frame) == 0:
             return []
-        key = (intended_tf, frame.index[-1], len(frame))
+        from ..frame_identity import frame_content_key
+        content = frame_content_key(frame)
+        key = (intended_tf, content) if content is not None else None
         cached = self._scan_states_cache.get(intended_tf)
-        if cached is not None and cached[0] == key:
+        if key is not None and cached is not None \
+                and cached[0] == key:
             return cached[1]
         try:
             states = read_and_featurize(frame, None) or []
@@ -28661,7 +28702,8 @@ class MT5Runner:
                 f"mt5: scan states featurization failed for "
                 f"{intended_tf}: {exc}")
             states = []
-        self._scan_states_cache[intended_tf] = (key, states)
+        if key is not None:
+            self._scan_states_cache[intended_tf] = (key, states)
         return states
 
     def _sweep_eval_one(self, spec, frame, *, clock: str,

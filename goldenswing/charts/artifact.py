@@ -173,6 +173,8 @@ def panel_geometry(*, sub: bool = False) -> dict:
     the sub-pane scaffold's main axis differ; the record names
     which one its panel used.  Cached: the geometry is constant
     for a scaffold variant."""
+    if not isinstance(sub, bool):
+        raise TypeError(f"sub must be bool, got {type(sub).__name__}")
     key = "sub" if sub else "plain"
     if key in _GEOMETRY_CACHE:
         return dict(_GEOMETRY_CACHE[key])

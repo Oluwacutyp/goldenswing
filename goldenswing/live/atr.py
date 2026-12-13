@@ -163,25 +163,28 @@ class FrameAtr:
     """Per-frame Wilder ATR series, computed once and indexed per bar.
 
     Streaming engines hold one of these and call ``.at(h, l, c, t)``.
-    The series is (re)computed only when the frame changes — detected
-    by length + first/last values, O(1) to check — so a sequential
-    stream pays O(1) amortized per bar and a jump or frame swap stays
-    correct (the series is rebuilt from the new frame).
+    The series is (re)computed only when the frame changes, so a
+    sequential stream pays O(1) amortized per bar and a jump or
+    frame swap stays correct (the series is rebuilt from the new
+    frame).
+
+    Change detection (cache-identity lane): the old fingerprint
+    (length + edge values) served the previous frame's ATR to a
+    different frame sharing those edges.  Now: identity fast
+    path — the same array objects, held by strong reference so
+    their ids cannot recycle, with the same length — else an
+    exact content hash of h/l/c.  An explicit ``n`` never
+    rewrites the constructor default.
     """
 
     def __init__(self, n: int = ATR_N) -> None:
         self.n = n
         self._series: np.ndarray | None = None
-        self._key: tuple | None = None
-
-    def _fingerprint(self, high, low, close) -> tuple:
-        c = np.asarray(close, dtype=float)
-        h = np.asarray(high, dtype=float)
-        l = np.asarray(low, dtype=float)
-        if not len(c) or not len(h) or not len(l):
-            return (0, 0.0, 0.0, 0.0, 0.0)
-        return (len(c), float(c[0]), float(c[-1]),
-                float(h[-1]), float(l[0]))
+        self._refs: tuple | None = None
+        self._lens: tuple | None = None
+        self._hash: str | None = None
+        self._nn: int | None = None
+        self._edges: tuple | None = None
 
     def at(self, high, low, close, t: int, n: int | None = None) -> float:
         """Wilder ATR at closed bar ``t`` (0.0 when ``t`` is too early)."""
@@ -191,11 +194,38 @@ class FrameAtr:
                 or not isinstance(nn, (int, np.integer)) or nn < 1 \
                 or t < nn - 1:
             return 0.0
-        key = self._fingerprint(high, low, close)
-        if self._series is None or self._key != key or nn != self.n:
-            self._series = atr_series(high, low, close, nn)
-            self._key = key
-            self.n = nn
+        nn = int(nn)
+        try:
+            lens = (len(high), len(low), len(close))
+        except TypeError:
+            return 0.0
+        # Edge values ride the identity path so an in-place
+        # forming-bar update of the same arrays still misses.
+        try:
+            edges = tuple(
+                repr(float(a[i])) for a in (high, low, close)
+                for i in (0, -1)) if all(lens) else None
+        except Exception:  # noqa: BLE001 — degenerate: hash path
+            edges = None
+        hit = (
+            self._series is not None and self._nn == nn
+            and self._refs is not None
+            and self._refs[0] is high and self._refs[1] is low
+            and self._refs[2] is close and self._lens == lens
+            and edges is not None and edges == self._edges)
+        if not hit:
+            from ..frame_identity import arrays_content_key
+            content = arrays_content_key(high, low, close)
+            hit = (self._series is not None and self._nn == nn
+                   and content is not None
+                   and content == self._hash)
+            if not hit:
+                self._series = atr_series(high, low, close, nn)
+                self._hash = content
+            self._refs = (high, low, close)
+            self._lens = lens
+            self._nn = nn
+            self._edges = edges
         series = self._series
         if t >= len(series):
             return 0.0
@@ -204,4 +234,8 @@ class FrameAtr:
     def reset(self) -> None:
         """Drop the cached series (e.g. the engine is being reused)."""
         self._series = None
-        self._key = None
+        self._refs = None
+        self._lens = None
+        self._hash = None
+        self._nn = None
+        self._edges = None

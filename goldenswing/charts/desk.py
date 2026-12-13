@@ -420,7 +420,12 @@ def render_desk_card_cached(stats: dict) -> bytes:
     Never stale by construction: any input change is a
     different fingerprint."""
     fingerprint = hashlib.sha256(
-        json.dumps(stats, sort_keys=True, default=str).encode(
+        json.dumps(
+            stats, sort_keys=True,
+            # Type-tagged: str() alone lets distinct objects
+            # collide into one fingerprint.
+            default=lambda o: {"__type__": type(o).__name__,
+                               "__str__": str(o)}).encode(
             "utf-8")).hexdigest()
     if _DESK_CARD_CACHE["fingerprint"] == fingerprint \
             and _DESK_CARD_CACHE["png"] is not None:
