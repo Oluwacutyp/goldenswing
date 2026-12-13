@@ -213,6 +213,7 @@ from ..playbooks import (FVGEdgeM15Playbook, FVGLimitPlaybook,
                          TrendlineRetestPlaybook,
                          TurtleSoupPlaybook, VReversalPlaybook)
 from ..playbooks.base import EngineContext
+from ..playbooks.qm_m5 import QMPlaybookBase
 from .entry_gates import (
     DEFAULT_SESSION_MULTIPLIERS, EntryGate, EntryGateConfig,
     is_friday_close, session_multiplier, signal_fingerprint)
@@ -27228,22 +27229,27 @@ class MT5Runner:
                     reason="M5 frame unavailable or shorter than "
                            "30 bars — not evaluated")
                 return []
-            # Warmup window (owner alert 2026-12-08: qm_m5 warmup
-            # stuck 463s over the 300s bound): the QM pattern
-            # lookback is bounded (MAX_PATTERN_BARS 120 +
-            # MAX_RETRACE_BARS 48 + MAX_HOLD_BARS 48 + swing/ATR
-            # overhead ~ 250 bars), so a warmup scan over the full
-            # 9999-bar M5 frame re-simulates thousands of stale
-            # touches that can never trade.  A warmup scan only
-            # needs the recent window; live closes still use the
-            # full frame.  Instance keys are timestamps, so the
-            # durable seen set still dedups across restarts.
-            if source == "warmup_scan" and len(m5_df) > _QM_WARMUP_BARS:
+            # Scan window (owner alert 2026-12-08 warmup stuck
+            # 463s; Sunday-open lane 2026-12-13 live closes): the
+            # QM pattern lookback is bounded (MAX_PATTERN_BARS 120
+            # + MAX_RETRACE_BARS 48 + MAX_HOLD_BARS 48 + swing/ATR
+            # overhead ~ 250 bars), so scanning the full 9999-bar
+            # M5 frame re-simulates thousands of stale touches
+            # that can never trade — ~5-8s per M5 close on the
+            # build box, worse on the owner's t3.small, tick pump
+            # (and position management) blocked meanwhile, worst
+            # at the Sunday open.  Warmup AND live closes scan
+            # the recent window; recent-touch parity vs the full
+            # frame is pinned in test_sunday_lane_audit.  Instance
+            # keys are timestamps, so the durable seen set still
+            # dedups across restarts.
+            if len(m5_df) > _QM_WARMUP_BARS:
                 _n_full = len(m5_df)
                 m5_df = m5_df.iloc[-_QM_WARMUP_BARS:]
-                print(f"MT5 startup: warmup qm_m5 scanning last "
-                      f"{len(m5_df)} of {_n_full} M5 bars…",
-                      flush=True)
+                if source == "warmup_scan":
+                    print(f"MT5 startup: warmup qm_m5 scanning last "
+                          f"{len(m5_df)} of {_n_full} M5 bars…",
+                          flush=True)
             # Step 4: native-clock pending guards run first, on
             # every M5 close, before new candidates are evaluated.
             self._check_native_pendings("M5", stats)
@@ -27284,8 +27290,15 @@ class MT5Runner:
                           "head": lc0.get("head"),
                           "neckline": lc0.get("neckline"),
                           "tags": lc0.get("tags", [])}
-                self._qm_m5_last_touch = latest
-                self._qm_touch = latest
+                # Monotonic: the sliding scan window can lose a
+                # touch whose formation aged out while the touch
+                # is still recent — the annotation must never
+                # regress to an older touch.
+                _prev_touch = getattr(self, "_qm_m5_last_touch", None)
+                if _prev_touch is None \
+                        or latest["touch_ts"] >= _prev_touch["touch_ts"]:
+                    self._qm_m5_last_touch = latest
+                    self._qm_touch = latest
                 if (self._qm_m5_last_logged is not None
                         and m5_df.index[cand.signal_index]
                         <= self._qm_m5_last_logged):
@@ -29771,17 +29784,25 @@ class MT5Runner:
                     reason=f"{clock} frame unavailable or shorter "
                            f"than 30 bars — not evaluated")
                 return []
-            # Warmup window (the qm_m5 lesson, 2026-12-08): a
-            # warmup scan only needs the recent window; live
-            # closes use the full frame.  Instance keys are
-            # timestamps, so the durable seen set still dedups
-            # across restarts.
-            if source == "warmup_scan" and len(frame) > _QM_WARMUP_BARS:
+            # Scan window (the qm_m5 lesson, 2026-12-08; Sunday-
+            # open lane 2026-12-13): QM-family playbooks have a
+            # bounded pattern lookback (~250 bars), so warmup AND
+            # live closes scan the recent window instead of
+            # re-simulating the full frame every close and
+            # blocking the tick pump.  Non-QM routes (earners,
+            # levels_h4, fvg_edge) keep the full frame — their
+            # lookbacks are not proven bounded.  Instance keys
+            # are timestamps, so the durable seen set still
+            # dedups across restarts.
+            if len(frame) > _QM_WARMUP_BARS and (
+                    source == "warmup_scan"
+                    or isinstance(pb, QMPlaybookBase)):
                 _n_full = len(frame)
                 frame = frame.iloc[-_QM_WARMUP_BARS:]
-                print(f"MT5 startup: warmup {name} scanning last "
-                      f"{len(frame)} of {_n_full} {clock} bars…",
-                      flush=True)
+                if source == "warmup_scan":
+                    print(f"MT5 startup: warmup {name} scanning last "
+                          f"{len(frame)} of {_n_full} {clock} bars…",
+                          flush=True)
             self._check_native_pendings(clock, stats)
             last_bar_ts = frame.index[-1]
             now_ref = None

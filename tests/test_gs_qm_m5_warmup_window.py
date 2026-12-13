@@ -6,12 +6,16 @@ bound (463s) — the engine was not trading yet.  The warmup ran
 re-simulating thousands of stale touches that can never trade: the
 QM pattern lookback is bounded (~250 bars: 120 pattern + 48
 retrace + 48 hold + swing/ATR overhead).  The fix slices the frame
-to the last ``_QM_WARMUP_BARS`` bars for warmup scans only; live
-closes still use the full frame.
+to the last ``_QM_WARMUP_BARS`` bars for warmup scans; the
+Sunday-open lane (2026-12-13) extended the same window to live
+closes, which were re-simulating the full 9999-bar frame every
+M5 close (~5-8s, tick pump blocked).  An ancient touch was
+already consumed by the cursor/durable routed set when fresh;
+re-scanning it can only re-stamp a stale candidate.
 
 These tests pin that: a touch in the old part of a long frame is
-invisible to a warmup scan but visible to a live scan, and a touch
-in the recent window is found by both.
+invisible to warmup and live scans alike, and a touch in the
+recent window is found by both.
 """
 from mt5_fakes import FakeMT5
 from test_qm_m5 import BEARISH, _df
@@ -82,10 +86,16 @@ def test_warmup_scan_skips_old_touch(tmp_path):
     assert runner._qm_m5_last_touch is None
 
 
-def test_live_scan_still_sees_old_touch(tmp_path):
+def test_live_scan_windows_like_warmup(tmp_path):
     runner = _runner(tmp_path)
-    # Same old-touch frame, but a live close uses the full frame.
+    # Same old-touch frame: a live close windows too (Sunday-open
+    # lane) — the ancient touch is not re-scanned.
     frame = _frame_with_touch_at(0)
     out = runner._run_qm_m5(frame, {},
                             source="live_close")
-    assert len(out) >= 1
+    assert out == []
+    # A recent touch is still found on the live close.
+    runner2 = _runner(tmp_path)
+    out2 = runner2._run_qm_m5(_frame_with_touch_at(1500), {},
+                              source="live_close")
+    assert len(out2) >= 1

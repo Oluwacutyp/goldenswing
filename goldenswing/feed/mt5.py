@@ -323,6 +323,9 @@ class MT5Feed:
         #: are proven; persisted is provisional until the
         #: first fresh tick confirms or overrides it (DST).
         self._offset_source: str | None = None
+        #: Wide-residual recalibration candidate awaiting
+        #: live-stream proof: (raw_time, wall, snapped).
+        self._offset_candidate = None
         self.connected = False
         #: Tick-warning throttle: cause -> (last warned
         #: monotonic, suppressed count).  A zero/inverted
@@ -1444,13 +1447,39 @@ class MT5Feed:
             # Warm frames stay as stamped; new bars/ticks are
             # correct from here and cursors still advance
             # (shifted Friday stamps precede Monday's).
-            raw = raw_time - time.time()
+            wall = time.time()
+            raw = raw_time - wall
             snapped = round(raw / 1800.0) * 1800.0
-            if -12 * 3600 <= snapped <= 14 * 3600 \
-                    and abs(raw - snapped) <= 180.0:
+            residual = abs(raw - snapped)
+            # Sunday-open lane (2026-12-13): a first live tick
+            # lagging the wall clock by >180s (broker clock slow,
+            # slow first print at the open) never snapped, so the
+            # future-tick gate below rejected EVERY tick forever —
+            # engine LIVE but blind.  One sample cannot tell tick
+            # age from offset, but a live stream proves itself:
+            # its stamp advances with the wall clock, a frozen
+            # stale tick never does.  Wide-residual snaps (<900s,
+            # half the 1800s broker grid — unambiguous) therefore
+            # require that live-stream proof across two polls.
+            proven = residual <= 180.0
+            if not proven and residual < 900.0 \
+                    and -12 * 3600 <= snapped <= 14 * 3600:
+                cand = getattr(self, "_offset_candidate", None)
+                if cand is not None and cand[2] == snapped \
+                        and wall - cand[1] >= 2.0 \
+                        and raw_time - cand[0] >= wall - cand[1] - 2.0:
+                    # Resulting tick must be sane: not future,
+                    # not ancient (bounds the delayed-feed
+                    # ambiguity to a 30-minute grid step).
+                    age = wall - (raw_time - snapped)
+                    proven = -120.0 <= age <= 1800.0
+                if not proven:
+                    self._offset_candidate = (raw_time, wall, snapped)
+            if -12 * 3600 <= snapped <= 14 * 3600 and proven:
                 self._utc_offset_seconds = snapped
                 self._offset_calibrated = True
                 self._offset_source = "tick"
+                self._offset_candidate = None
                 self._persist_offset()
                 _log.warning(
                     "MT5 UTC offset recalibrated on fresh tick: "
