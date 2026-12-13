@@ -906,6 +906,11 @@ class _RosterHierBase(_EarnerBase):
         val = sign.asof(when)
         return val == direction
 
+    def _thread_inner(self, pb) -> None:
+        """Family producers need their formation frame threaded
+        exactly as the runner's scheduled scan threads it;
+        roster producers need nothing."""
+
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         frame = _norm(ctx.df)
         if frame is None or len(frame) < 40:
@@ -913,7 +918,9 @@ class _RosterHierBase(_EarnerBase):
         if self._d1 is None or self._h4 is None:
             return []
         try:
-            inner = self.roster_cls().candidates(ctx)
+            pb = self.roster_cls()
+            self._thread_inner(pb)
+            inner = pb.candidates(ctx)
         except Exception as exc:  # noqa: BLE001 — fail closed, loud
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
@@ -1011,3 +1018,32 @@ class KillzoneHierPlaybook(_RosterHierBase):
     def roster_cls(self):
         from .killzone_open import KillzoneOpenPlaybook
         return KillzoneOpenPlaybook
+
+
+class AuctionRejectionHierPlaybook(_RosterHierBase):
+    """Auction value-rejection family producer inside D1+H4
+    EMA200 hierarchy bias (families lane 2026-12-12,
+    scripts/families_hier_variants.py, predeclared): hier
+    +0.527R n=33 halves +0.522/+0.531 vs family base +0.189R
+    n=72 (h1 negative); counter -0.160R.  M15 trigger frame,
+    H1 formation threaded from the earner frames."""
+
+    name = "auction_rejection_hier"
+    roster_name = "auction_value_rejection"
+    _scan_tf = "M15"
+    measured = ("D1+H4 EMA200 aligned +0.527R n=33 halves "
+                "+0.522/+0.531 (family base +0.189R n=72; "
+                "families lane predeclared)")
+    description = ("Auction value-rejection family producer "
+                   "inside D1+H4 EMA200 hierarchy bias")
+    context_description = (
+        "M15 entries, any session. Needs threaded H1/D1/H4 "
+        "frames; without them it produces nothing.")
+
+    @property
+    def roster_cls(self):
+        from .auction_value import AuctionValueRejectionPlaybook
+        return AuctionValueRejectionPlaybook
+
+    def _thread_inner(self, pb) -> None:
+        pb.set_formation(self._h1, "H1")

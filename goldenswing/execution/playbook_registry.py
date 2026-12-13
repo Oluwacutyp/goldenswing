@@ -40,6 +40,7 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          AuctionLVNTraversalPlaybook,
                          BreakerMidpointH1Playbook, FvgMidlineHierPlaybook,
                          KillzoneHierPlaybook,
+                         AuctionRejectionHierPlaybook,
                          BreakerMidpointM15Playbook,
                          BreakerSeqPlaybook, DiamondDnPlaybook,
                          DoubleTopPlaybook,
@@ -666,6 +667,15 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  management_horizon="intraday"),
     PlaybookSpec("killzone_hier", KillzoneHierPlaybook,
                  "H1", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    # Families lane 2026-12-12: 13 family playbooks measured
+    # hierarchically, predeclared (scripts/
+    # families_hier_variants.py). auction_value_rejection hier
+    # +0.527R n=33 both halves positive, exp above family base
+    # +0.189R. Registry 108 -> 109.
+    PlaybookSpec("auction_rejection_hier",
+                 AuctionRejectionHierPlaybook,
+                 "M15", ROUTE_NATIVE,
                  management_horizon="intraday"),
     # Weakest lane 2026-12-12: fvg_limit earns only on H4
     # (+0.077R n=79 halves +0.006/+0.147 gate-passing;

@@ -152,7 +152,7 @@ class _AuctionValueBase(Playbook):
         """The formation clock + its frame for the scan
         about to run (the scan's own frame is the trigger
         clock's)."""
-        if tf:
+        if tf and str(tf) in _av.TRIGGER_TF_DOWN:
             self._formation_tf = str(tf)
         self._formation_frame = frame
         # A new formation frame invalidates the cached trend

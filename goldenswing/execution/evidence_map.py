@@ -1351,6 +1351,15 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "+0.532R n=94 halves +0.654/+0.411; roster base "
                  "+0.485R n=189.",
     },
+    "auction_rejection_hier": {
+        "route": "auction_rejection_hier_native",
+        "detector": "Auction value-rejection family producer "
+                    "inside D1+H4 EMA200 hierarchy bias",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12 families lane, "
+                 "predeclared. +0.527R n=33 halves "
+                 "+0.522/+0.531; family base +0.189R n=72.",
+    },
 }
 
 
