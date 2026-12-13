@@ -38,7 +38,8 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          TriangleBreakDnM15Playbook,
                          TriangleBreakDnM5Playbook, TripleTopM5Playbook,
                          AuctionLVNTraversalPlaybook,
-                         BreakerMidpointH1Playbook,
+                         BreakerMidpointH1Playbook, FvgMidlineHierPlaybook,
+                         KillzoneHierPlaybook,
                          BreakerMidpointM15Playbook,
                          BreakerSeqPlaybook, DiamondDnPlaybook,
                          DoubleTopPlaybook,
@@ -655,6 +656,17 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  BreakerMidpointH1Playbook,
                  "H1", ROUTE_NATIVE,
                  management_horizon="intraday", reversal=True),
+    # Roster lane 2026-12-12: roster producers composed with
+    # D1+H4 EMA200 hierarchy bias, predeclared variants
+    # (scripts/roster_hier_variants.py). fvg_midline hier
+    # +0.920R n=66, killzone hier +0.532R n=94, both halves
+    # positive, exp above roster base. Registry 106 -> 108.
+    PlaybookSpec("fvg_midline_hier", FvgMidlineHierPlaybook,
+                 "H1", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    PlaybookSpec("killzone_hier", KillzoneHierPlaybook,
+                 "H1", ROUTE_NATIVE,
+                 management_horizon="intraday"),
     # Weakest lane 2026-12-12: fvg_limit earns only on H4
     # (+0.077R n=79 halves +0.006/+0.147 gate-passing;
     # H1/M15 negative).  Registry 64 -> 65.

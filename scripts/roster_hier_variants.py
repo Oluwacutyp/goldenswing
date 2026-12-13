@@ -1,0 +1,99 @@
+"""Predeclared roster hierarchy variants (declared before measuring).
+
+Population: every candidate from the 16 ROSTER_SPECS playbooks on the
+real export, native route frames (H1 roster on H1; range family on the
+H1 timebase per _run_range_family; narrative stack-threaded on the
+live-capped window FRAME_CAPS, its batch scan being bar-by-bar).
+Outcome = candidate outcome.r_net (playbook's own machinery, replay-
+parity spread charged in common.simulate_exit).
+Variants per playbook:
+  base        all candidates
+  hier        D1+H4 EMA200 bias aligned with candidate direction
+              (bias at signal bar close, causal ffill)
+  hier_ha     same with Heikin Ashi D1+H4 closes
+  counter     D1+H4 EMA200 bias against direction
+Wire rule for a NEW hierarchy earner: exp>0, both halves>0, n>=30,
+exp>base exp. Roster playbooks themselves stay registered regardless.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from goldenswing.execution.playbook_registry import ROSTER_SPECS
+from goldenswing.playbooks import ob_definitions as obd
+from goldenswing.playbooks.base import EngineContext
+from goldenswing.reader.reader import MarketReader
+
+
+def summ(rs):
+    rs=[float(r) for r in rs]
+    if not rs: return {"n":0}
+    h=len(rs)//2
+    return {"n":len(rs),"exp":round(float(np.mean(rs)),4),
+            "total":round(float(np.sum(rs)),2),
+            "h1":round(float(np.mean(rs[:h])),4) if h else None,
+            "h2":round(float(np.mean(rs[h:])),4) if h else None}
+
+def ha_close(df):
+    o,h,l,c=[df[x].to_numpy(float) for x in ("open","high","low","close")]
+    hc=(o+h+l+c)/4; ho=np.empty_like(hc); ho[0]=(o[0]+c[0])/2
+    for i in range(1,len(hc)): ho[i]=(ho[i-1]+hc[i-1])/2
+    return pd.Series(hc,index=df.index)
+
+def bias_series(frames, ha=False):
+    out=None
+    for tf in ("D1","H4"):
+        df=frames[tf]
+        close=ha_close(df) if ha else df["close"].astype(float)
+        ema=close.ewm(span=200,adjust=False).mean()
+        b=np.sign(close-ema)
+        b.index=df.index
+        out=b if out is None else out
+        if tf=="H4": h4=b
+        else: d1=b
+    return d1,h4
+
+def main():
+    raw={tf:obd.load(tf) for tf in ("M5","M15","H1","H4","D1")}
+    frames={tf:df.set_index(pd.DatetimeIndex(df["time"])) for tf,df in raw.items()}
+    h1=frames["H1"]; states=MarketReader().read(h1)
+    ctx=EngineContext(df=h1,states=states,years=1.0,instrument="XAUUSD")
+    d1,h4=bias_series(frames); d1ha,h4ha=bias_series(frames,ha=True)
+    def aligned(sig_time,direction,d1s,h4s):
+        b1=d1s.asof(sig_time); b4=h4s.asof(sig_time)
+        return (b1==direction) and (b4==direction)
+    results={}
+    for s in ROSTER_SPECS:
+        pb=s.playbook_class()
+        if hasattr(pb,"set_stack_frames"): pb.set_stack_frames(frames)
+        if hasattr(pb,"set_h4_frame"): pb.set_h4_frame(frames["H4"])
+        use_ctx=ctx
+        if s.name=="narrative":
+            from goldenswing.live.hierarchy import FRAME_CAPS
+            cap={tf:f.tail(FRAME_CAPS[tf]) for tf,f in frames.items()}
+            if hasattr(pb,"set_stack_frames"): pb.set_stack_frames(cap)
+            ch1=cap["H1"]
+            use_ctx=EngineContext(df=ch1,states=MarketReader().read(ch1),years=1.0,instrument="XAUUSD")
+        try: cands=pb.candidates(use_ctx)
+        except Exception as e:  # noqa: BLE001
+            results[s.name]={"error":f"{type(e).__name__}: {e}"}; continue
+        rows=[]
+        for cd in cands:
+            t=use_ctx.df.index[min(cd.signal_index,len(use_ctx.df)-1)]
+            rows.append((cd.r_net,cd.direction,t))
+        results[s.name]={
+          "base":summ([r for r,_,_ in rows]),
+          "hier":summ([r for r,d,t in rows if aligned(t,d,d1,h4)]),
+          "hier_ha":summ([r for r,d,t in rows if aligned(t,d,d1ha,h4ha)]),
+          "counter":summ([r for r,d,t in rows if aligned(t,-d,d1,h4)]),
+        }
+        print(s.name,results[s.name],flush=True)
+    Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").write_text(json.dumps(results,indent=1))
+
+if __name__=="__main__": main()

@@ -30,7 +30,8 @@ from .order_block import OrderBlockPlaybook
 from .owner_shape import OwnerEmaDirPlaybook, OwnerShapePlaybook
 from .registered_earners import (AbcdLooseBiasPlaybook,
                                  AbcdStrictM15Playbook,
-                                 BreakerMidpointH1Playbook,
+                                 BreakerMidpointH1Playbook, FvgMidlineHierPlaybook,
+                                 KillzoneHierPlaybook,
                                  BreakerMidpointM15Playbook,
                                  BreakerSeqPlaybook,
                                  BumpRunDnM15Playbook,
@@ -183,6 +184,7 @@ __all__ = [
     "ObMidpointM15Playbook",
     "ObMidpointH1Playbook",
     "BreakerMidpointM15Playbook",
-    "BreakerMidpointH1Playbook",
+    "BreakerMidpointH1Playbook", "FvgMidlineHierPlaybook",
+    "KillzoneHierPlaybook",
     "NarrativePlaybook",
 ]

@@ -1333,6 +1333,24 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "+0.310R PF 1.55 n=70 both halves positive; "
                  "ungated +0.286 n=115.",
     },
+    "fvg_midline_hier": {
+        "route": "fvg_midline_hier_native",
+        "detector": "FVG midline roster producer inside D1+H4 "
+                    "EMA200 hierarchy bias",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12 roster lane, predeclared. "
+                 "+0.920R n=66 halves +0.966/+0.875; roster base "
+                 "+0.716R n=218.",
+    },
+    "killzone_hier": {
+        "route": "killzone_hier_native",
+        "detector": "Killzone-open roster producer inside D1+H4 "
+                    "EMA200 hierarchy bias",
+        "authority": "desk-native H1 route",
+        "notes": "Registered 2026-12-12 roster lane, predeclared. "
+                 "+0.532R n=94 halves +0.654/+0.411; roster base "
+                 "+0.485R n=189.",
+    },
 }
 
 

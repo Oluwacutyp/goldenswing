@@ -878,3 +878,136 @@ class BreakerMidpointH1Playbook(_ObMidpointBase):
     context_description = (
         "H1 entries, any session. Needs threaded H4 frame; "
         "without frames it produces nothing.")
+
+
+class _RosterHierBase(_EarnerBase):
+    """Roster playbook composed with D1+H4 EMA200 hierarchy bias
+    (roster lane 2026-12-12, scripts/roster_hier_variants.py,
+    predeclared): the roster producer runs unchanged; only
+    candidates whose direction agrees with BOTH HTF EMA200 biases
+    at the signal bar (causal asof) are produced.  Without threaded
+    D1/H4 frames it produces nothing — bias never guessed."""
+
+    _scan_tf = "H1"
+    roster_cls = None
+    roster_name = ""
+
+    def _triggers(self, frame):  # pragma: no cover - overridden path
+        return []
+
+    def _bias(self, frame_df, when, direction) -> bool:
+        if frame_df is None or len(frame_df) == 0:
+            return False
+        close = frame_df["close"].astype(float)
+        ema = close.ewm(span=200, adjust=False).mean()
+        sign = (close - ema).apply(
+            lambda v: 1 if v > 0 else (-1 if v < 0 else 0))
+        sign.index = _times(frame_df)
+        val = sign.asof(when)
+        return val == direction
+
+    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        frame = _norm(ctx.df)
+        if frame is None or len(frame) < 40:
+            return []
+        if self._d1 is None or self._h4 is None:
+            return []
+        try:
+            inner = self.roster_cls().candidates(ctx)
+        except Exception as exc:  # noqa: BLE001 — fail closed, loud
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return []
+        times = _times(frame)
+        out: list[Candidate] = []
+        for cand in inner:
+            i = cand.signal_index
+            if i < 0 or i >= len(frame):
+                continue
+            d = cand.direction
+            if d not in (1, -1):
+                continue
+            when = times[i]
+            if not (self._bias(self._d1, when, d)
+                    and self._bias(self._h4, when, d)):
+                continue
+            sig = cand.outcome.signal
+            entry = float(sig.entry_ref)
+            stop = float(sig.invalidation)
+            targets = [float(t) for t in (sig.targets or [])]
+            if not targets or (entry - stop) * d <= 0:
+                continue
+            context = dict(cand.context or {})
+            context.update({
+                "entry": entry, "stop": stop,
+                "target": targets[0], "targets": targets,
+                "direction": d,
+                self.name: {"roster": self.roster_name,
+                            "bias": "D1+H4 EMA200 aligned",
+                            "measured": self.measured},
+                "score": SLEEVE_BASE_SCORE,
+                "score_kind": "sleeve_placeholder",
+            })
+            sig.kind = self.name
+            sig.live_context = dict(context)
+            out.append(Candidate(
+                playbook=self.name, outcome=cand.outcome,
+                base_score=SLEEVE_BASE_SCORE,
+                thesis=(f"{self.name} {'LONG' if d > 0 else 'SHORT'}"
+                        f" @ {entry:.2f} — {self.measured}"),
+                context=context))
+        return out
+
+    def check_live_signal(self, signal, ctx: EngineContext,
+                          context: dict | None = None
+                          ) -> tuple[bool, str]:
+        c = context or getattr(signal, "live_context", None) or {}
+        need = ("entry", "stop", "target", "direction", self.name)
+        missing = [k for k in need if k not in c]
+        if missing:
+            return False, f"missing setup facts: {missing}"
+        d = int(c["direction"])
+        if d not in (1, -1):
+            return False, f"direction must be +/-1, got {d}"
+        entry, stop, target = (float(c["entry"]), float(c["stop"]),
+                               float(c["target"]))
+        if (entry - stop) * d <= 0:
+            return False, "stop on the wrong side"
+        if (target - entry) * d <= 0:
+            return False, "target behind entry"
+        return True, ""
+
+
+class FvgMidlineHierPlaybook(_RosterHierBase):
+    name = "fvg_midline_hier"
+    roster_name = "fvg_midline"
+    measured = ("D1+H4 EMA200 aligned +0.920R n=66 halves "
+                "+0.966/+0.875 (roster base +0.716R n=218; "
+                "roster lane predeclared)")
+    description = ("FVG midline roster producer inside D1+H4 "
+                   "EMA200 hierarchy bias")
+    context_description = (
+        "H1 entries, any session. Needs threaded D1+H4 frames; "
+        "without them it produces nothing.")
+
+    @property
+    def roster_cls(self):
+        from .fvg_midline import FVGMidlinePlaybook
+        return FVGMidlinePlaybook
+
+
+class KillzoneHierPlaybook(_RosterHierBase):
+    name = "killzone_hier"
+    roster_name = "killzone_open"
+    measured = ("D1+H4 EMA200 aligned +0.532R n=94 halves "
+                "+0.654/+0.411 (roster base +0.485R n=189; "
+                "roster lane predeclared)")
+    description = ("Killzone-open roster producer inside D1+H4 "
+                   "EMA200 hierarchy bias")
+    context_description = (
+        "H1 entries, any session. Needs threaded D1+H4 frames; "
+        "without them it produces nothing.")
+
+    @property
+    def roster_cls(self):
+        from .killzone_open import KillzoneOpenPlaybook
+        return KillzoneOpenPlaybook
