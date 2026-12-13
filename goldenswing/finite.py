@@ -27,3 +27,31 @@ def finite_or(x, default: float) -> float:
     except (TypeError, ValueError):
         return float(default)
     return v if math.isfinite(v) else float(default)
+
+
+def sanitize_finite(obj):
+    """Deep-copy ``obj`` into strict-JSON-safe data.
+
+    Non-finite floats (and numpy scalars, via their ``item()``)
+    become ``None`` — absent data, honestly absent, never a bare
+    ``NaN``/``Infinity`` token that strict JSON parsers reject
+    and lenient ones read back as poison.  Tuples become lists;
+    dict keys become str.  Everything else passes through.
+    """
+    if obj is None or isinstance(obj, (str, bool)):
+        return obj
+    if isinstance(obj, int):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): sanitize_finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_finite(v) for v in obj]
+    item = getattr(obj, "item", None)
+    if callable(item):  # numpy scalar
+        try:
+            return sanitize_finite(item())
+        except (ValueError, TypeError):
+            return None
+    return obj

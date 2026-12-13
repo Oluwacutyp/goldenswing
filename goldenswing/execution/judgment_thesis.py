@@ -88,12 +88,12 @@ from __future__ import annotations
 import copy
 import json
 import math
-import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..finite import clamp_finite
+from ..state_io import atomic_write_json
 
 SCENARIOS = ("bullish", "bearish", "range", "reversal",
              "continuation")
@@ -176,28 +176,14 @@ class ThesisStateStore:
         payload = dict(state)
         payload["saved_ts"] = time.time()
         try:
-            text = json.dumps(payload, default=str)
+            # state_io seam: unique tmp, fsync file + directory,
+            # strict JSON (non-finite -> null).  default=str
+            # keeps datetimes/Decimals serializable as before.
+            atomic_write_json(self.path, payload, default=str)
         except (TypeError, ValueError) as exc:
             raise ThesisStateError(
                 f"thesis state is not serializable: {exc}"
             ) from exc
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(
-                self.path.suffix + ".tmp")
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
-            try:  # the rename itself durable, where supported
-                dfd = os.open(str(self.path.parent), os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError:
-                pass
         except OSError as exc:
             raise ThesisStateError(
                 f"thesis state write failed: {exc}") from exc

@@ -49,6 +49,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..state_io import atomic_write_json, quarantine
 from .labels import build_labels_for_horizon, spec_for
 
 #: Percentile-rank bands for calibration.  Edges follow the
@@ -296,8 +297,31 @@ class CalibrationBook:
     persist it inside its state file verbatim."""
 
     def __init__(self, data: dict | None = None) -> None:
-        self.data: dict[str, Any] = data or {
+        # Persisted book data is untrusted after a crash/older
+        # build: a list/string store used to crash view()/add()
+        # far from the load.  Keep only well-shaped slots:
+        # store -> {key: {numeric fields}}.
+        clean: dict[str, Any] = {
             "dir": {}, "mag": {}, "base_dir": {}, "base_mag": {}}
+        if isinstance(data, dict):
+            for store in ("dir", "mag", "base_dir", "base_mag"):
+                slots = data.get(store)
+                if not isinstance(slots, dict):
+                    continue
+                for key, slot in slots.items():
+                    if not isinstance(slot, dict):
+                        continue
+                    nums = {}
+                    for f, v in slot.items():
+                        if isinstance(v, bool) or not isinstance(
+                                v, (int, float)) \
+                                or not math.isfinite(v):
+                            nums = None
+                            break
+                        nums[str(f)] = v
+                    if nums is not None:
+                        clean[store][str(key)] = nums
+        self.data = clean
 
     def add(self, record: dict, resolution: dict) -> int:
         """Fold one forecast's newly resolved horizons in.
@@ -422,29 +446,50 @@ def fresh_state() -> dict[str, Any]:
 
 def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     """(state, quarantined).  Missing file = fresh state.
-    Unreadable/corrupt = the file is renamed aside and a fresh
-    state returned — calibration history is evidence, and a torn
-    evidence file is quarantined, never silently overwritten."""
+    Unreadable/corrupt = the file is renamed aside (never
+    overwriting an earlier quarantine) and a fresh state
+    returned — calibration history is evidence, and a torn
+    evidence file is quarantined, never silently overwritten.
+    Well-formed JSON with poisoned field types is validated
+    field by field: a string ``pending`` or ``resolved_total``
+    used to crash the resolution cycle far from the load."""
     state = fresh_state()
     if not path.exists():
         return state, False
     try:
         loaded = json.loads(path.read_text())
         if not isinstance(loaded, dict):
-            raise ValueError("state is not an object")
-        for key, value in loaded.items():
-            state[key] = value
-        return state, False
-    except Exception:  # noqa: BLE001 - quarantine path
-        try:
-            path.rename(path.with_suffix(".corrupt"))
-        except Exception:  # noqa: BLE001
-            pass
+            raise TypeError("state is not an object")
+    except Exception:
+        quarantine(path)
         return state, True
+    for key in ("pending", "samples"):
+        if isinstance(loaded.get(key), list):
+            state[key] = [e for e in loaded[key]
+                          if isinstance(e, dict)]
+    for key in ("book", "prob_book", "fresh_gate"):
+        if isinstance(loaded.get(key), dict):
+            state[key] = loaded[key]
+    for key in ("resolved_total", "since_summary", "dropped",
+                "void"):
+        v = loaded.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) \
+                and v >= 0:
+            state[key] = v
+    for key in ("last_summary_day", "last_cycle_bar"):
+        if isinstance(loaded.get(key), str):
+            state[key] = loaded[key]
+    # Unknown keys ride along only when JSON-shaped scalars/
+    # containers — forward compatibility without type poison
+    # in the known fields above.
+    for key, value in loaded.items():
+        if key not in state:
+            state[key] = value
+    return state, False
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
-    """Atomic write (tmp + replace), the audit-state pattern."""
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, separators=(",", ":")))
-    tmp.replace(path)
+    """Atomic strict-JSON write via the state_io seam (unique
+    tmp, fsync, replace, directory fsync; non-finite -> null,
+    never a bare NaN token the next load reads back as poison)."""
+    atomic_write_json(path, state, separators=(",", ":"))

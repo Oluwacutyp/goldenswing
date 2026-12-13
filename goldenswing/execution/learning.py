@@ -21,10 +21,13 @@ is JSONL: one object per line, append-only, human-readable.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from ..state_io import append_jsonl
 
 
 def _now_iso() -> str:
@@ -33,9 +36,12 @@ def _now_iso() -> str:
 
 def _to_float(value, default=0.0) -> float:
     try:
-        return float(value)
+        v = float(value)
     except (TypeError, ValueError):
         return default
+    # A NaN/inf read from a poisoned journal line is absent
+    # data, not a number: it must not poison aggregates.
+    return v if math.isfinite(v) else default
 
 
 def pnl_or_none(value) -> float | None:
@@ -43,9 +49,10 @@ def pnl_or_none(value) -> float | None:
     unreadable value) stays None — unknown PnL is NEVER coerced
     to a lying $0.  Aggregates exclude it and count it."""
     try:
-        return float(value)
+        v = float(value)
     except (TypeError, ValueError):
         return None
+    return v if math.isfinite(v) else None
 
 
 def known_pnl(rows, key="pnl_money") -> tuple[float, int]:
@@ -173,8 +180,18 @@ class TradeJournal:
             for key in ("commit", "dirty_tree", "run_id"):
                 record.setdefault(key, self.provenance.get(key))
         try:
-            with self.path.open("a", encoding="utf-8", errors="replace") as fh:
-                fh.write(json.dumps(record, default=str) + "\n")
+            # One seam for durability (state_io.append_jsonl):
+            # per-path lock (concurrent appends cannot
+            # interleave), torn-tail quarantine (a crash
+            # fragment never swallows this record), strict
+            # JSON (non-finite -> null, never bare NaN), and
+            # fsync for the money records — an open/close that
+            # reached the broker must survive the crash that
+            # follows it.  Evaluation chatter stays unfsynced.
+            append_jsonl(
+                self.path, record, default=str,
+                fsync=record.get("type") in (
+                    "open", "close", "skip"))
         except Exception as exc:
             self.write_failures += 1
             self.last_write_error = (

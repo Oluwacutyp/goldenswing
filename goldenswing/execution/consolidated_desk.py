@@ -51,6 +51,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..state_io import append_jsonl
+
 # ---------------------------------------------------------------- risk classes
 
 RISK_LOW = "LOW"
@@ -405,9 +407,11 @@ class OpportunityLedger:
         if self._path is None:
             return
         try:
-            with self._path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record) + "\n")
-        except Exception:  # noqa: BLE001 — counted, never silent,
+            # state_io seam: lock, torn-tail quarantine, strict
+            # JSON (a NaN proposal entry used to persist as a
+            # bare NaN token and restore as NaN geometry).
+            append_jsonl(self._path, record)
+        except Exception:
             self.write_failures += 1  # never blocks trading
 
     def _restore(self) -> None:
@@ -416,7 +420,12 @@ class OpportunityLedger:
         if not self._path.exists():
             return
         by_id: dict[str, LedgerEntry] = {}
-        with self._path.open("rb") as fh:
+        try:
+            fh = self._path.open("rb")
+        except OSError:
+            self.restore_bad_lines += 1
+            return
+        with fh:
             for raw in fh:
                 line = raw.strip()
                 if not line:
@@ -435,12 +444,16 @@ class OpportunityLedger:
                     if eid and eid in by_id:
                         continue  # replayed append, already folded
                     entry = self._fold_entry(rec)
-                    if entry is not None:
+                    if entry is not None and entry.entry_id:
+                        # An empty id is not an identity: reviews
+                        # must never join to whichever empty-id
+                        # entry folded last.
                         by_id[entry.entry_id] = entry
                 elif kind == "desk_ledger_outcome":
                     self._fold_outcome(rec)
                 elif kind == "desk_ledger_review":
-                    entry = by_id.get(str(rec.get("entry_id", "")))
+                    rid = str(rec.get("entry_id", ""))
+                    entry = by_id.get(rid) if rid else None
                     verdict = rec.get("verdict")
                     if entry is not None and not entry.reviewed \
                             and verdict in self._verdict_counts:
@@ -457,12 +470,18 @@ class OpportunityLedger:
                 entry=float(rec["entry"]), stop=float(rec["stop"]),
                 tp1=float(rec["tp1"]),
                 session=str(rec.get("session", "unknown")))
+            if proposal.direction not in (1, -1) or not all(
+                    math.isfinite(v) for v in (
+                        proposal.entry, proposal.stop,
+                        proposal.tp1)):
+                raise ValueError("degenerate restored proposal")
+            ts = float(rec.get("ts", 0.0))
             entry = LedgerEntry(
                 proposal, str(rec["decision"]),
                 str(rec.get("reason", "")),
                 str(rec.get("risk_class", "")),
                 entry_id=str(rec.get("entry_id", "")),
-                ts=float(rec.get("ts", 0.0)))
+                ts=ts if math.isfinite(ts) else 0.0)
         except (KeyError, TypeError, ValueError):
             self.restore_bad_lines += 1
             return None
@@ -476,16 +495,20 @@ class OpportunityLedger:
             oid = str(rec.get("outcome_id", ""))
             if oid and oid in self._seen_outcome_ids:
                 return  # replayed append, already folded
+            # Validate first: a corrupt outcome must not consume
+            # its id and block the valid replay behind it.
+            r = float(rec["r"])
+            playbook = str(rec["playbook"])
+            risk_class = str(rec["risk_class"])
             if oid:
                 self._seen_outcome_ids.add(oid)
-            r = float(rec["r"])
             if not math.isfinite(r) or rec.get("result") == "unknown":
                 outcome = TradeOutcome(
-                    str(rec["playbook"]), str(rec["risk_class"]), 0.0,
+                    playbook, risk_class, 0.0,
                     "unknown", str(rec.get("session", "unknown")))
             else:
                 outcome = TradeOutcome(
-                    str(rec["playbook"]), str(rec["risk_class"]), r,
+                    playbook, risk_class, r,
                     "win" if r > 0 else (
                         "loss" if r < 0 else "breakeven"),
                     str(rec.get("session", "unknown")))
@@ -806,7 +829,7 @@ class ConsolidatedDesk:
             conviction = calibrated_conviction(
                 proposal.playbook, proposal.asym_score,
                 mode=conviction_mode)
-        except Exception:  # noqa: BLE001 — no conviction, no block
+        except Exception:
             conviction = None
         # The unified opportunity assessment (the single contract):
         # calibrated conviction, deduplicated evidence, and the
@@ -832,7 +855,7 @@ class ConsolidatedDesk:
                 lower_tf_measured=proposal.lower_tf_measured,
                 risk_class=risk.risk_class,
                 risk_reasons=list(risk.factors))
-        except Exception:  # noqa: BLE001 — no assessment, no block
+        except Exception:
             assessment = None
         # HARD rejections only (never the risk class — a HIGH-risk
         # trade is proposed, never deleted).

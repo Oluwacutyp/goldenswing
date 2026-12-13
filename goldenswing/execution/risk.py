@@ -46,6 +46,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from ..state_io import atomic_write_json, quarantine
+
 
 # ------------------------------------------------------------ symbol spec
 @dataclass(frozen=True)
@@ -272,32 +274,131 @@ class RiskGuards:
         }
 
     def _load(self) -> dict:
+        """Load + VALIDATE persisted state field by field.
+
+        A state file is untrusted input after a crash, a torn
+        write, or an older build: wrong types used to crash the
+        guards far from the load (a string day_start_balance
+        raised inside check_new_trade), a zero/negative day
+        start silently disabled the daily-drawdown halt for the
+        whole day (note_balance only anchors a None start), and
+        a torn file started FRESH — a latched halt cleared by
+        corruption, with load_error surfaced nowhere.
+
+        Now: every field is type/range-checked (invalid fields
+        reset to fresh defaults and are named in load_error);
+        an unreadable/non-object file is quarantined as
+        evidence and the guards start HALTED (cause
+        "state_corrupt") — unknown halt status fails closed
+        until a human resets it, never open.
+        """
         if not self.state_path.exists():
             return self._fresh_state()
         try:
             raw = json.loads(self.state_path.read_text())
+            if not isinstance(raw, dict):
+                raise TypeError(
+                    f"state is not an object "
+                    f"(got {type(raw).__name__})")
+        except Exception as exc:  # corrupt: quarantine + fail closed
+            kept = quarantine(self.state_path)
+            self.load_error = (
+                f"risk state unreadable ({exc}); quarantined"
+                f"{f' to {kept.name}' if kept else ''} and "
+                "halted fail-closed until reset")
             state = self._fresh_state()
-            state.update({k: raw[k] for k in state if k in raw})
-            # A poisoned file (NaN/Infinity written by an older
-            # build — Python's json accepts them, strict JSON does
-            # not) must not carry non-finite money into the guards:
-            # reset those fields to fresh defaults, keep the rest
-            # (a latched halt survives the sanitize).
-            fresh = self._fresh_state()
-            for key, value in list(state.items()):
-                if isinstance(value, float) and not math.isfinite(value):
-                    state[key] = fresh[key]
+            state.update(
+                halted=True,
+                halt_reason=("risk state corrupt at load — "
+                             "halt status unknown, fail closed"),
+                halt_causes=["state_corrupt"])
             return state
-        except Exception as exc:  # corrupt state must not silently pass
-            self.load_error = f"risk state unreadable ({exc}); started fresh"
-            return self._fresh_state()
+        state = self._fresh_state()
+        invalid: list[str] = []
+
+        def _num(key, *, positive=False):
+            if key not in raw:
+                return
+            v = raw[key]
+            if v is None and positive:
+                state[key] = None
+                return
+            if isinstance(v, bool) or not isinstance(
+                    v, (int, float)) or not math.isfinite(v) \
+                    or (positive and v <= 0):
+                invalid.append(key)
+                return
+            state[key] = float(v)
+
+        def _count(key):
+            if key not in raw:
+                return
+            v = raw[key]
+            if isinstance(v, bool) or not isinstance(v, int) \
+                    or v < 0:
+                invalid.append(key)
+                return
+            state[key] = v
+
+        for key in ("day", "week"):
+            if key in raw:
+                if isinstance(raw[key], str) and raw[key]:
+                    state[key] = raw[key]
+                else:
+                    invalid.append(key)
+        _num("day_start_balance", positive=True)
+        _num("week_start_balance", positive=True)
+        _num("peak_balance", positive=True)
+        _num("day_realized")
+        _num("week_realized")
+        for key in ("day_pnl_unknown", "week_pnl_unknown",
+                    "consecutive_losses", "trades_today"):
+            _count(key)
+        if "halted" in raw:
+            if isinstance(raw["halted"], bool):
+                state["halted"] = raw["halted"]
+            else:
+                invalid.append("halted")
+                # Unreadable halt flag: fail closed, same as a
+                # torn file — never guess "not halted".  The
+                # cause is named so the legacy-halt void (empty
+                # causes) cannot clear it.
+                state["halted"] = True
+                state["halt_causes"] = ["state_corrupt"]
+                state["halt_reason"] = (
+                    "halt flag unreadable at load — fail closed")
+        if "halt_reason" in raw:
+            if isinstance(raw["halt_reason"], str):
+                state["halt_reason"] = raw["halt_reason"]
+            else:
+                invalid.append("halt_reason")
+        if "halt_causes" in raw:
+            causes = raw["halt_causes"]
+            known = ("drawdown", "consecutive_losses",
+                     "state_corrupt")
+            if isinstance(causes, list) and all(
+                    c in known for c in causes):
+                if causes or not state["halt_causes"]:
+                    state["halt_causes"] = list(causes)
+            else:
+                invalid.append("halt_causes")
+                if state["halted"]:
+                    # A halt whose causes cannot be read is not
+                    # a legacy peak-era halt (those carry an
+                    # empty list): keep it latched, named.
+                    state["halt_causes"] = ["state_corrupt"]
+                    if not state["halt_reason"]:
+                        state["halt_reason"] = (
+                            "halt causes unreadable at load — "
+                            "fail closed")
+        if invalid:
+            self.load_error = (
+                "risk state fields invalid at load (reset to "
+                f"defaults): {', '.join(sorted(set(invalid)))}")
+        return state
 
     def _save(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self._state, indent=1,
-                                  allow_nan=False))
-        tmp.replace(self.state_path)
+        atomic_write_json(self.state_path, self._state, indent=1)
 
     def _roll_periods(self) -> None:
         today = self._today_fn()
@@ -314,9 +415,9 @@ class RiskGuards:
             # yesterday's loss never halts today.  A halt carrying
             # "consecutive_losses" is NOT day-bound and keeps
             # latching until a human resets it.
-            if self._state["halted"] and \
-                    "consecutive_losses" not in \
-                    (self._state.get("halt_causes") or []):
+            causes = self._state.get("halt_causes") or []
+            if self._state["halted"] and causes and all(
+                    c == "drawdown" for c in causes):
                 self._state.update(halted=False, halt_reason="",
                                    halt_causes=[])
             changed = True

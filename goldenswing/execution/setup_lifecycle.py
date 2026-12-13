@@ -54,9 +54,10 @@ trigger handoff; runner flag ``h1_trigger_handoff_enabled``):
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+from ..state_io import atomic_write_json
 
 #: Lifecycle stages (the journaled event names).
 STAGE_DETECTED = "candidate_detected"
@@ -235,7 +236,14 @@ class SetupLifecycleStore:
         self._setups: dict[str, TrackedSetup] = {}
         if self.path.exists():
             raw = json.loads(self.path.read_text())
+            if not isinstance(raw, dict) or not isinstance(
+                    raw.get("setups", []), list):
+                raise TypeError(
+                    "setup lifecycle state is not a setup map")
             for d in raw.get("setups", []):
+                if not isinstance(d, dict):
+                    raise TypeError(
+                        "setup record is not an object")
                 s = TrackedSetup.from_dict(d)
                 self._setups[s.setup_id] = s
 
@@ -244,9 +252,7 @@ class SetupLifecycleStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"setups": [s.to_dict() for s in
                               self._setups.values()]}
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload))
-        os.replace(tmp, self.path)
+        atomic_write_json(self.path, payload)
 
     # -- registration --------------------------------------------------
     def register(self, setup: TrackedSetup, *, ts: str) -> bool:

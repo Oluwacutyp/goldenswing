@@ -37,6 +37,9 @@ import struct
 import threading
 import zlib
 
+from ..finite import sanitize_finite
+from ..state_io import fsync_dir
+
 MAGIC = b"GSJ1"
 _HEADER = struct.Struct(">4sIQ Q Q I I")
 # header fields: magic, length(total after header excl crc+chain?), seq, epoch, term, token_version, payload_len
@@ -77,7 +80,9 @@ def fencing_token(secret: bytes, epoch: int, term: int, leader_id: str,
 
 def payload_hash(payload: dict) -> str:
     """Canonical payload hash — same payload, same hash."""
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    blob = json.dumps(sanitize_finite(payload), sort_keys=True,
+                      separators=(",", ":"),
+                      allow_nan=False).encode()
     return hashlib.sha256(blob).hexdigest()
 
 
@@ -230,6 +235,8 @@ class DeterministicJournal:
                 payload = json.loads(frame["payload"].decode())
             except (ValueError, UnicodeDecodeError):
                 continue
+            if not isinstance(payload, dict):
+                continue
             key = payload.get("idempotency_key")
             if key:
                 self._idempotency[str(key)] = {
@@ -348,8 +355,9 @@ class DeterministicJournal:
                     payload_obj["idempotency_key"] = str(
                         item["idempotency_key"])
                 payload = json.dumps(
-                    payload_obj, sort_keys=True,
-                    separators=(",", ":")).encode()
+                    sanitize_finite(payload_obj), sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False).encode()
                 blob = encode_frame(seq, int(item["epoch"]),
                                     int(item["term"]),
                                     int(item["token_version"]),
@@ -368,11 +376,33 @@ class DeterministicJournal:
                     meta["idempotency_key"] = str(item["idempotency_key"])
                 plan[idx] = meta
             if blobs:
-                with open(self.path, "ab") as fh:
-                    for blob in blobs:
-                        fh.write(blob)
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                # A write/fsync failure mid-batch (disk full,
+                # crash) must not leave complete orphan frames
+                # the in-memory head never adopted: the next
+                # append would reuse their seq/chain and the
+                # file would fail chain verification forever.
+                # Roll the file back to its pre-batch size.
+                existed = os.path.exists(self.path)
+                size_before = (os.path.getsize(self.path)
+                               if existed else 0)
+                try:
+                    with open(self.path, "ab") as fh:
+                        for blob in blobs:
+                            fh.write(blob)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except BaseException:
+                    try:
+                        with open(self.path, "r+b") as fh:
+                            fh.truncate(size_before)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                    raise
+                if not existed:
+                    fsync_dir(os.path.dirname(
+                        os.path.abspath(self.path)))
             for meta in plan:
                 if meta is None or meta.get("replayed") \
                         or "replay_of" in meta:

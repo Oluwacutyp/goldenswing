@@ -2222,9 +2222,16 @@ class MT5Runner:
                     _validity.EvidenceWeights.from_dict(json.loads(
                         self._validity_weights_path.read_text())))
         except Exception as _vw_exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
+            # Quarantine the torn file: the next save must not
+            # silently overwrite the evidence of what was lost.
+            try:
+                from ..state_io import quarantine
+                quarantine(self._validity_weights_path)
+            except Exception:  # noqa: BLE001, S110 - quarantine is best-effort
+                pass
             self.journal.log_note(
                 "validity: learned weights unreadable "
-                f"({_vw_exc}) — research priors stand")
+                f"({_vw_exc}) — quarantined, research priors stand")
         self._validity_watches: list = []
         # Validity snapshots of filled pendings, by position
         # ticket: the evidence/conviction that kept the setup
@@ -2387,6 +2394,9 @@ class MT5Runner:
         # (keyed by alert_id at order time, advanced at fill /
         # TP1 / breakeven / TP2 / close).
         self._desk_lifecycles: dict[str, TradeLifecycle] = {}
+        if self.guards.load_error:
+            self.journal.log_note(
+                f"risk guards: {self.guards.load_error}")
         if self.guards.legacy_halt_voided:
             self.journal.log_note(
                 "risk guards: legacy peak-era halt voided at load "
@@ -14691,12 +14701,9 @@ class MT5Runner:
 
     def _save_validity_weights(self) -> None:
         try:
-            path = self._validity_weights_path
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(
-                self._weights().to_dict()))
-            tmp.replace(path)
+            from ..state_io import atomic_write_json
+            atomic_write_json(self._validity_weights_path,
+                              self._weights().to_dict())
         except Exception as exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
             self._swallow_note(
                 'validity_weights_save',

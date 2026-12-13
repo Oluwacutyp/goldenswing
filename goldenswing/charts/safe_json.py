@@ -20,31 +20,7 @@ from __future__ import annotations
 import json
 import math
 
-
-def sanitize(obj):
-    """Deep-copy ``obj`` into strict-JSON-safe data.
-
-    Non-finite floats (and numpy scalars, via their ``item()``)
-    become ``None``; tuples become lists; dict keys become str.
-    Everything else passes through unchanged.
-    """
-    if obj is None or isinstance(obj, (str, bool)):
-        return obj
-    if isinstance(obj, int):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {str(k): sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [sanitize(v) for v in obj]
-    item = getattr(obj, "item", None)
-    if callable(item):  # numpy scalar
-        try:
-            return sanitize(item())
-        except (ValueError, TypeError):
-            return None
-    return obj
+from ..finite import sanitize_finite as sanitize
 
 
 def dumps_strict(obj, **kw) -> str:

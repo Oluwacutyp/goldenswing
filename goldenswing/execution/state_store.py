@@ -22,10 +22,13 @@ own durability contracts.
 from __future__ import annotations
 
 import json
+import os
 import pickle
 from pathlib import Path
 
 import pandas as pd
+
+from ..state_io import atomic_write_json, fsync_dir
 
 
 #: Bars kept in the rolling buffer.  Must exceed the reader's deepest
@@ -62,7 +65,10 @@ class StateStore:
         tmp = self.path / "bars.pkl.tmp"
         with tmp.open("wb") as f:
             pickle.dump(tail, f, protocol=pickle.HIGHEST_PROTOCOL)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(self._bars_path)
+        fsync_dir(self.path)
 
     def load_bars(self) -> pd.DataFrame | None:
         """The persisted buffer, or None when there is nothing (or it
@@ -72,6 +78,10 @@ class StateStore:
         try:
             with self._bars_path.open("rb") as f:
                 df = pickle.load(f)
+            if not isinstance(df, pd.DataFrame):
+                raise TypeError(
+                    f"bar buffer is not a frame "
+                    f"(got {type(df).__name__})")
             df = df.sort_index()
             # defensive: drop any duplicated timestamps, keep the last
             df = df[~df.index.duplicated(keep="last")]
@@ -83,18 +93,19 @@ class StateStore:
     # ----------------------------------------------------------------- meta
     def save_meta(self, meta: dict) -> None:
         self.path.mkdir(parents=True, exist_ok=True)
-        tmp = self._meta_path.with_suffix(".json.tmp")
         # timestamps -> isoformat for JSON safety
         clean = {k: (v.isoformat() if hasattr(v, "isoformat") else v)
                  for k, v in meta.items()}
-        tmp.write_text(json.dumps(clean, indent=1))
-        tmp.replace(self._meta_path)
+        atomic_write_json(self._meta_path, clean, indent=1)
 
     def load_meta(self) -> dict:
         if not self._meta_path.exists():
             return {}
         try:
-            return json.loads(self._meta_path.read_text())
+            data = json.loads(self._meta_path.read_text())
+            if not isinstance(data, dict):
+                raise TypeError("meta is not an object")
+            return data
         except Exception as exc:
             self.load_error = f"meta unreadable ({exc}); cold start"
             return {}
@@ -103,17 +114,22 @@ class StateStore:
     def save_playbook(self, name: str, state: dict) -> None:
         p = self._playbook_path(name)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, indent=1))
-        tmp.replace(p)
+        atomic_write_json(p, state, indent=1)
 
     def load_playbook(self, name: str) -> dict:
         p = self._playbook_path(name)
         if not p.exists():
             return {}
         try:
-            return json.loads(p.read_text())
-        except Exception:
+            data = json.loads(p.read_text())
+            if not isinstance(data, dict):
+                raise TypeError("playbook state is not an object")
+            return data
+        except Exception as exc:
+            # Was silent: a corrupt playbook state vanished
+            # without a trace.  Report like every other load.
+            self.load_error = (
+                f"playbook state unreadable ({exc}); cold start")
             return {}
 
     # -------------------------------------------------------- paper state
@@ -124,16 +140,18 @@ class StateStore:
     def save_paper(self, state: dict) -> None:
         """Persist the paper executor snapshot (cron --once resume)."""
         self.path.mkdir(parents=True, exist_ok=True)
-        tmp = self._paper_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, indent=1, default=str))
-        tmp.replace(self._paper_path)
+        atomic_write_json(self._paper_path, state, indent=1,
+                          default=str)
 
     def load_paper(self) -> dict:
         p = self._paper_path
         if not p.exists():
             return {}
         try:
-            return json.loads(p.read_text())
+            data = json.loads(p.read_text())
+            if not isinstance(data, dict):
+                raise TypeError("paper state is not an object")
+            return data
         except Exception as exc:
             self.load_error = f"paper state unreadable ({exc}); cold start"
             return {}
@@ -161,7 +179,10 @@ class StateStore:
         tmp = self.path / "stack.pkl.tmp"
         with tmp.open("wb") as f:
             pickle.dump(tailed, f, protocol=pickle.HIGHEST_PROTOCOL)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(self._stack_path)
+        fsync_dir(self.path)
 
     def load_stack(self) -> dict | None:
         """The persisted stack frames, or None when there is nothing
@@ -172,8 +193,13 @@ class StateStore:
         try:
             with self._stack_path.open("rb") as f:
                 frames = pickle.load(f)
+            if not isinstance(frames, dict):
+                raise TypeError("stack is not a frame map")
             out = {}
             for tf, df in frames.items():
+                if not isinstance(df, pd.DataFrame):
+                    raise TypeError(
+                        f"stack frame {tf} is not a frame")
                 df = df.sort_index()
                 df = df[~df.index.duplicated(keep="last")]
                 out[tf] = df

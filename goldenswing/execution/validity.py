@@ -230,26 +230,45 @@ class EvidenceWeights:
         return deltas
 
     def to_dict(self) -> dict:
-        return {"weights": dict(self.weights),
-                "outcomes": int(self.outcomes)}
+        # Persist only clamped finite weights: a poisoned
+        # in-memory dict must not write NaN/extremes to disk
+        # for the next restart to inherit.
+        return {
+            "weights": {str(k): self.weight(str(k))
+                        for k in self.weights},
+            "outcomes": max(0, int(self.outcomes))
+            if isinstance(self.outcomes, int) else 0}
 
     @classmethod
     def from_dict(cls, d: dict | None) -> EvidenceWeights:
-        if not d:
+        """Total: ANY persisted shape loads to sane weights.
+
+        A list state, a list ``weights``, a string/NaN
+        ``outcomes`` used to raise here — the runner caught it
+        and silently fell back to priors, discarding every
+        learned weight for one corrupt field."""
+        if not isinstance(d, dict) or not d:
             return cls()
         w = dict(DEFAULT_WEIGHTS)
-        for k, v in (d.get("weights") or {}).items():
-            try:
-                fv = float(v)
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(fv):
-                continue  # keep the default; NaN is not dominance
-            w[str(k)] = (0.0 if str(k) == "age" else
-                         max(WEIGHT_MIN, min(WEIGHT_MAX, fv)))
-        return cls(weights=w,
-                   outcomes=int(d.get("outcomes") or 0))
-
+        raw = d.get("weights")
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, bool):
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(fv):
+                    continue  # keep default; NaN is not dominance
+                w[str(k)] = (0.0 if str(k) == "age" else
+                             max(WEIGHT_MIN,
+                                 min(WEIGHT_MAX, fv)))
+        outcomes = d.get("outcomes")
+        if isinstance(outcomes, bool) or not isinstance(
+                outcomes, int) or outcomes < 0:
+            outcomes = 0
+        return cls(weights=w, outcomes=outcomes)
 
 @dataclass
 class ValidityState:

@@ -36,9 +36,9 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import tempfile
 from pathlib import Path
+
+from ..state_io import atomic_write_json
 
 #: FUNNEL PATCH §3: these lists are DERIVED from the one playbook
 #: registry (``playbook_registry.PLAYBOOK_REGISTRY``) — the runner's
@@ -102,9 +102,12 @@ def _clean(values: dict) -> dict:
     if not isinstance(values, dict):
         return out
     for key in ("max_layers", "pending_expiry_bars"):
+        raw = values.get(key)
+        if isinstance(raw, bool):
+            continue
         try:
-            val = int(values.get(key))
-        except (TypeError, ValueError):
+            val = int(raw)
+        except (TypeError, ValueError, OverflowError):
             continue
         lo, hi = ((MAX_LAYERS_MIN, MAX_LAYERS_MAX)
                   if key == "max_layers"
@@ -258,20 +261,8 @@ class LiveConfigStore:
 
     def save(self, values: dict) -> None:
         clean = _clean(values)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=self.path.name + ".",
-                                   dir=str(self.path.parent))
-        try:
-            with os.fdopen(fd, "w") as fh:
-                json.dump(clean, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(self.path, clean, indent=2,
+                          sort_keys=True)
 
     # ---------------------------------------------------------- runner glue
     def apply_to(self, cfg) -> None:
