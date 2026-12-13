@@ -50,6 +50,24 @@ _LEVEL_COLORS = {
 _TRENDLINE_COLORS = {"support": "#26a69a", "resistance": "#ef5350"}
 
 
+def _price(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def _field(read, name, default=None):
+    if read is None:
+        return default
+    if isinstance(read, dict):
+        return read.get(name, default)
+    return getattr(read, name, default)
+
+
 def _ts_of(index_value) -> int:
     """Unix seconds for a bar timestamp (LWC time)."""
     try:
@@ -76,58 +94,100 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     A TF whose read is absent contributes nothing — never
     invented.
     """
-    frame = (frames or {}).get(entry_clock)
+    frames = frames if isinstance(frames, dict) else {}
+    reads = reads if isinstance(reads, dict) else {}
+    direction = direction if direction in (1, -1) \
+        and not isinstance(direction, bool) else 0
+    entry, stop = _price(entry), _price(stop)
+    try:
+        frame = frames.get(entry_clock)
+    except TypeError:  # unhashable clock name
+        frame = None
     bars = []
     times = []
-    if frame is not None and len(frame):
-        tail = frame.iloc[-MAX_BARS:]
+    try:
+        tail = frame.iloc[-MAX_BARS:] if frame is not None \
+            and len(frame) else None
+    except Exception:  # noqa: BLE001 — unmeasurable frame, no bars
+        tail = None
+    if tail is not None:
         for ts, row in tail.iterrows():
-            t = _ts_of(ts)
+            try:
+                t = _ts_of(ts)
+                bar = {
+                    "time": t,
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": float(row.get("volume", 0.0) or 0.0),
+                }
+            except Exception:  # noqa: BLE001, S112 — a corrupt bar is
+                # dropped by clean_bar_dicts / skipped, never drawn
+                continue
             times.append(t)
-            bars.append({
-                "time": t,
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
-                "volume": float(row.get("volume", 0.0) or 0.0),
-            })
+            bars.append(bar)
     raw_times = times
     bars = clean_bar_dicts(bars)
     times = [b["time"] for b in bars]
     # RSI(14) on the entry clock's closes (data, not rendering).
     rsi = []
-    if frame is not None and len(frame) > RSI_PERIOD:
-        closes = frame["close"].to_numpy(dtype=float)[-MAX_BARS:]
-        values = rsi_wilder(closes, RSI_PERIOD)
-        rsi = [{"time": int(t), "value": round(float(v), 1)}
-               for t, v in zip(raw_times[-len(values):], values)
-               if math.isfinite(v)]
+    try:
+        if frame is not None and len(frame) > RSI_PERIOD:
+            closes = frame["close"].to_numpy(dtype=float)[-MAX_BARS:]
+            values = rsi_wilder(closes, RSI_PERIOD)
+            rsi = [{"time": int(t), "value": round(float(v), 1)}
+                   for t, v in zip(raw_times[-len(values):], values)
+                   if math.isfinite(v)]
+    except Exception:  # noqa: BLE001 — no RSI measured, none drawn
+        rsi = []
     # Fib from the entry clock's read.
     fib = []
-    entry_read = (reads or {}).get(entry_clock)
-    if entry_read is not None:
-        fib = [{"frac": float(f), "price": float(p)}
-               for f, p in (entry_read.fib_levels or [])]
+    try:
+        entry_read = reads.get(entry_clock)
+    except TypeError:
+        entry_read = None
+    raw_fib = _field(entry_read, "fib_levels") or []
+    if isinstance(raw_fib, (list, tuple)):
+        for item in raw_fib:
+            try:
+                frac, price = float(item[0]), _price(item[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+            if price is not None and math.isfinite(frac):
+                fib.append({"frac": frac, "price": price})
     # Trendlines from the H4/H1 reads: (bar index, price) -> time
     # via that TF's own frame index.
     trendlines = []
     for tf in ("H4", "H1"):
-        read = (reads or {}).get(tf)
-        tf_frame = (frames or {}).get(tf)
-        if read is None or tf_frame is None or not len(tf_frame):
+        read = reads.get(tf)
+        tf_frame = frames.get(tf)
+        try:
+            n_tf = len(tf_frame) if tf_frame is not None else 0
+        except TypeError:
+            n_tf = 0
+        if read is None or not n_tf:
             continue
         for kind, attr in (("resistance", "trendline_high"),
                            ("support", "trendline_low")):
-            points = getattr(read, attr, None)
-            if not points or len(points) != 2:
+            points = _field(read, attr)
+            if not isinstance(points, (list, tuple)) \
+                    or len(points) != 2:
                 continue
             try:
-                p1 = {"time": _ts_of(tf_frame.index[int(points[0][0])]),
-                      "price": float(points[0][1])}
-                p2 = {"time": _ts_of(tf_frame.index[int(points[1][0])]),
-                      "price": float(points[1][1])}
-            except (IndexError, ValueError, TypeError):
+                i1, i2 = int(points[0][0]), int(points[1][0])
+                price1, price2 = _price(points[0][1]), \
+                    _price(points[1][1])
+                # A negative/stale index wraps to a different bar
+                # on a capped frame — never drawn.
+                if not (0 <= i1 < n_tf and 0 <= i2 < n_tf) \
+                        or price1 is None or price2 is None:
+                    continue
+                p1 = {"time": _ts_of(tf_frame.index[i1]),
+                      "price": price1}
+                p2 = {"time": _ts_of(tf_frame.index[i2]),
+                      "price": price2}
+            except (IndexError, ValueError, TypeError, KeyError):
                 continue
             trendlines.append({
                 "p1": p1, "p2": p2,
@@ -136,29 +196,26 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
             })
     # Levels: the confluence zone, then the candidate's geometry.
     levels = []
-    if zone:
-        try:
-            top = float(zone.get("top"))
-            bottom = float(zone.get("bottom"))
+    if isinstance(zone, dict):
+        top, bottom = _price(zone.get("top")), _price(zone.get("bottom"))
+        if top is not None and bottom is not None and top >= bottom:
             levels.append({"price": top, "label": "zone top",
                            "color": _LEVEL_COLORS["zone_top"]})
             levels.append({"price": bottom, "label": "zone bottom",
                            "color": _LEVEL_COLORS["zone_bottom"]})
-        except (TypeError, ValueError):
-            pass
     if entry is not None:
-        levels.append({"price": float(entry), "label": "entry",
+        levels.append({"price": entry, "label": "entry",
                        "color": _LEVEL_COLORS["entry"]})
     if stop is not None:
-        levels.append({"price": float(stop), "label": "stop",
+        levels.append({"price": stop, "label": "stop",
                        "color": _LEVEL_COLORS["stop"]})
-    for i, target in enumerate(targets or []):
-        try:
-            levels.append({"price": float(target),
-                           "label": f"target {i + 1}",
-                           "color": _LEVEL_COLORS["target"]})
-        except (TypeError, ValueError):
-            continue
+    if isinstance(targets, (list, tuple)):
+        for i, target in enumerate(targets):
+            price = _price(target)
+            if price is not None:
+                levels.append({"price": price,
+                               "label": f"target {i + 1}",
+                               "color": _LEVEL_COLORS["target"]})
     # Markers: the entry on the last bar.
     markers = []
     if times and entry is not None and direction in (1, -1):
@@ -169,10 +226,10 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
             "shape": "arrowUp" if direction > 0 else "arrowDown",
             "text": "entry",
         })
-    title = (f"{symbol} {entry_clock} — {playbook} "
-             f"{'+' if direction > 0 else '-'}1 {alert_id}")
-    note = " ".join(p for p in (confluence_note, entry_source_note)
-                    if p)
+    side = {1: "+1", -1: "-1", 0: "no direction"}[direction]
+    title = f"{symbol} {entry_clock} — {playbook} {side} {alert_id}"
+    note = " ".join(str(p) for p in (confluence_note,
+                                     entry_source_note) if p)
     return {
         "symbol": symbol, "tf": entry_clock, "title": title,
         "note": note, "bars": bars, "fib": fib,
@@ -189,32 +246,38 @@ def _reader_html(reader) -> str:
     then the per-TF bias table — the chart below is the picture of
     this evidence, not a substitute for naming it.
     """
-    if not reader or not reader.get("available"):
-        line = (reader or {}).get(
-            "verdict_line", "Reader: no measurement on this page.")
-        return f'<p class="note">{html.escape(line)}</p>'
+    if not isinstance(reader, dict) or not reader.get("available"):
+        line = (reader.get("verdict_line")
+                if isinstance(reader, dict) else None) \
+            or "Reader: no measurement on this page."
+        return f'<p class="note">{html.escape(str(line))}</p>'
     state_word = {"agree": "agrees", "conflict": "fights it",
                   "neutral": "no direction", "missing": "no data"}
     rows = []
-    for r in reader["rows"]:
-        poc = f"{r['poc']:,.1f}" if r.get("poc") is not None else "—"
+    raw_rows = reader.get("rows")
+    for r in raw_rows if isinstance(raw_rows, (list, tuple)) else []:
+        if not isinstance(r, dict):
+            continue
+        poc_v = _price(r.get("poc"))
+        poc = f"{poc_v:,.1f}" if poc_v is not None else "—"
         rows.append(
-            f"<tr><td>{r['tf']}</td><td>{html.escape(r['bias_word'])}</td>"
-            f"<td>{html.escape(r['phase'] or '—')}</td>"
-            f"<td>{state_word.get(r['state'], r['state'])}</td>"
+            f"<tr><td>{html.escape(str(r.get('tf') or ''))}</td>"
+            f"<td>{html.escape(str(r.get('bias_word') or '—'))}</td>"
+            f"<td>{html.escape(str(r.get('phase') or '—'))}</td>"
+            f"<td>{html.escape(state_word.get(r.get('state'), str(r.get('state') or '—')))}</td>"
             f"<td>{poc}</td>"
-            f"<td>{html.escape(r['reaction'] or '—')}</td></tr>")
+            f"<td>{html.escape(str(r.get('reaction') or '—'))}</td></tr>")
     lines = "".join(
-        f'<p class="note">{html.escape(reader[k])}</p>'
+        f'<p class="note">{html.escape(str(reader[k]))}</p>'
         for k in ("confluence_line", "entry_line", "validity_line")
         if reader.get(k))
     return (
-        f'<p class="verdict">{html.escape(reader["verdict_line"])}</p>'
+        f'<p class="verdict">'
+        f'{html.escape(str(reader.get("verdict_line") or ""))}</p>'
         f"{lines}"
         f'<table class="reader"><thead><tr><th>TF</th><th>Bias</th>'
         f"<th>Phase</th><th>State</th><th>POC</th><th>Reaction</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>")
-
 
 def build_reader_chart_page(model: dict, *, path) -> Path | None:
     """Write the self-contained reader chart page.
@@ -224,15 +287,18 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     the path written, or None on failure (never raises into
     the signal path — the text alert still goes out).
     """
+    if not isinstance(model, dict):
+        return None
     try:
         lwc_js = _LWC_BUNDLE.read_text(encoding="utf-8")
         reader_js = _READER_JS.read_text(encoding="utf-8")
-    except OSError:
+        model_json = dumps_for_html(model, separators=(",", ":"))
+        title = html.escape(str(model.get("title") or "reader chart"))
+        note = html.escape(str(model.get("note") or ""))
+        reader_html = _reader_html(model.get("reader"))
+    except Exception:  # noqa: BLE001 — never raises into the
+        # signal path; the text alert still goes out
         return None
-    model_json = dumps_for_html(model, separators=(",", ":"))
-    title = html.escape(str(model.get("title") or "reader chart"))
-    note = html.escape(str(model.get("note") or ""))
-    reader_html = _reader_html(model.get("reader"))
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>{title}</title>

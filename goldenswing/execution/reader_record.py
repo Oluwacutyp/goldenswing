@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 
 
-def _plain(value):
+def _plain(value, _seen=None):
     """JSON-safe plain data, verbatim where possible.
 
     ChartRead / SetupValidity objects become their to_dict();
@@ -36,13 +36,21 @@ def _plain(value):
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
+    _seen = _seen if _seen is not None else set()
+    if id(value) in _seen:
+        return None  # a cycle is absent data, never a hang
+    _seen = _seen | {id(value)}
     to_dict = getattr(value, "to_dict", None)
     if callable(to_dict):
-        return _plain(to_dict())
+        try:
+            return _plain(to_dict(), _seen)
+        except Exception:  # noqa: BLE001 — a broken to_dict is
+            # named absence, never a journal crash
+            return None
     if isinstance(value, dict):
-        return {str(k): _plain(v) for k, v in value.items()}
+        return {str(k): _plain(v, _seen) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value]
+        return [_plain(v, _seen) for v in value]
     # numpy scalars and friends: a real number stays a number.
     try:
         number = float(value)
@@ -60,9 +68,10 @@ def reader_journal_block(reader_data) -> dict:
     in chart_reads — absent named per TF, never dropped, so the
     record distinguishes "read flat" from "not readable".
     """
-    if not reader_data:
+    if not isinstance(reader_data, dict) or not reader_data:
         return reader_absent_block("no reader measurement")
-    chart_reads = reader_data.get("chart_reads") or {}
+    chart_reads = reader_data.get("chart_reads")
+    chart_reads = chart_reads if isinstance(chart_reads, dict) else {}
     return {
         "status": "measured",
         "inputs": _plain(reader_data.get("inputs") or {}),

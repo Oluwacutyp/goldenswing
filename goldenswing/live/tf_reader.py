@@ -33,6 +33,7 @@ of every frame.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .chart_read import READER_TFS, atr_of, read_chart
@@ -44,11 +45,55 @@ from .chart_read import READER_TFS, atr_of, read_chart
 DESCENT: dict[str, tuple[str, ...]] = {
     "D1": ("H4", "H1", "M30", "M15", "M5"),
     "H4": ("H1", "M30", "M15"),
+    "H2": ("H1", "M30", "M15", "M5"),
     "H1": ("M15", "M5"),
     "M30": ("M15", "M5"),
     "M15": ("M5",),
     "M5": (),
+    "M3": (),
+    "M1": (),
 }
+
+
+def _direction(value) -> int:
+    return value if value in (1, -1) \
+        and not isinstance(value, bool) else 0
+
+
+def _price(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def _read_field(read, name, default=None):
+    if read is None:
+        return default
+    if isinstance(read, dict):
+        return read.get(name, default)
+    return getattr(read, name, default)
+
+
+def _bias_of(read) -> int:
+    return _direction(_read_field(read, "bias", 0))
+
+
+def _zone_geometry(zone):
+    """(top, bottom, tf) for a real zone, else (None, None, tf).
+
+    A NaN/inf/inverted/non-positive zone is not a zone: it must
+    not vote confluence, claim intact, or name a stop."""
+    if not isinstance(zone, dict) or not zone:
+        return None, None, None
+    top, bottom = _price(zone.get("top")), _price(zone.get("bottom"))
+    tf = str(zone.get("tf") or "") or None
+    if top is None or bottom is None or top < bottom:
+        return None, None, tf
+    return top, bottom, tf
 
 #: Confluence votes when at least this many pieces meet at the zone.
 CONFLUENCE_MIN_PIECES = 2
@@ -101,7 +146,8 @@ class SetupValidity:
     @property
     def reentry_left(self) -> int:
         """Re-entry attempts remaining for this idea."""
-        return max(0, self.max_reentry_attempts - self.reentry_attempts)
+        return max(0, max(0, self.max_reentry_attempts)
+                   - max(0, self.reentry_attempts))
 
     def to_dict(self) -> dict:
         """Plain data for the journal — the validity, verbatim."""
@@ -132,12 +178,15 @@ class TFReader:
     runner owns the cadence (re-read on closes + at triggers)."""
 
     def __init__(self, frames: dict | None = None):
-        self.frames: dict = dict(frames or {})
+        self.frames: dict = dict(frames) \
+            if isinstance(frames, dict) else {}
 
     def refresh(self, frames: dict | None) -> None:
-        """Point the reader at the current frames (after appends)."""
-        if frames:
-            self.frames = dict(frames)
+        """Point the reader at the current frames (after appends).
+
+        An empty refresh CLEARS: keeping the old frames would
+        present a stale read as the standing state."""
+        self.frames = dict(frames) if isinstance(frames, dict) else {}
 
     def read_all(self, *, direction: int = 0,
                  level: float | None = None,
@@ -149,6 +198,8 @@ class TFReader:
         TF can answer at the confluence zone while the entry
         clock has not.  A TF with no frame reads absent.
         """
+        direction = _direction(direction)
+        level, stop = _price(level), _price(stop)
         out = {}
         for tf in READER_TFS:
             frame = self.frames.get(tf)
@@ -179,14 +230,27 @@ class TFReader:
             if read is None:
                 per_tf[tf] = {"available": False}
                 continue
-            per_tf[tf] = {"available": True, "bias": int(read.bias),
-                          "phase": read.phase,
-                          "bias_detail": read.bias_detail}
-            if read.bias in votes:
-                votes[read.bias] += 1
+            bias = _bias_of(read)
+            per_tf[tf] = {"available": True, "bias": bias,
+                          "phase": str(_read_field(read, "phase", "")
+                                       or "unknown"),
+                          "bias_detail": str(_read_field(
+                              read, "bias_detail", "") or "")}
+            if bias in votes:
+                votes[bias] += 1
         majority = (1 if votes[1] > votes[-1]
                     else -1 if votes[-1] > votes[1] else 0)
         word = {1: "LONG", -1: "SHORT", 0: "no majority"}[majority]
+        # Structure clocks outrank an LTF majority in the headline
+        # (same rule as the reader surface): a split read is named
+        # split, never headlined by the fast clocks alone.
+        struct = [per_tf[tf]["bias"] for tf in ("D1", "H4", "H1")
+                  if per_tf[tf]["available"]]
+        struct_majority = (1 if struct.count(1) > struct.count(-1)
+                           else -1 if struct.count(-1) > struct.count(1)
+                           else 0)
+        split = bool(majority and struct_majority
+                     and struct_majority != majority)
         bits = []
         for tf in READER_TFS:
             entry = per_tf[tf]
@@ -196,7 +260,11 @@ class TFReader:
                 b = {1: "up", -1: "down", 0: "flat"}[entry["bias"]]
                 bits.append(f"{tf} {b}/{entry['phase']}")
         available = any(e["available"] for e in per_tf.values())
-        line = (f"reader: {word} majority · " + " · ".join(bits)
+        head = (f"reader: split — structure "
+                f"{'LONG' if struct_majority > 0 else 'SHORT'}, "
+                f"lower timeframes {word} majority"
+                if split else f"reader: {word} majority")
+        line = (head + " · " + " · ".join(bits)
                 if available else
                 "reader: no timeframe readable — no frames yet")
         return {"available": available, "per_tf": per_tf,
@@ -211,6 +279,8 @@ class TFReader:
         bias at all, votes nothing (direction 0).  It is evidence
         in the verdict, never a veto.
         """
+        direction = _direction(direction)
+        reads = reads if isinstance(reads, dict) else {}
         agree: list[str] = []
         conflict: list[str] = []
         absent: list[str] = []
@@ -225,17 +295,20 @@ class TFReader:
                 missing.append(tf)
                 absent.append(tf)
                 continue
-            if read.bias == 0:
+            if _bias_of(read) == 0:
                 # Read fine, but no direction measured — the TF
                 # is flat/neutral.  NOT missing: its bars are
                 # there, they just vote nothing.
                 neutral.append(tf)
                 absent.append(tf)
                 continue
-            votes[read.bias] = votes.get(read.bias, 0) + 1
-            if read.bias == direction:
+            bias = _bias_of(read)
+            votes[bias] = votes.get(bias, 0) + 1
+            # No candidate direction: a directional read neither
+            # agrees nor conflicts — it is measured, unclassified.
+            if direction and bias == direction:
                 agree.append(tf)
-            else:
+            elif direction:
                 conflict.append(tf)
         majority = 0
         if votes.get(1, 0) > votes.get(-1, 0):
@@ -276,16 +349,10 @@ class TFReader:
         reader must be able to NAME such a zone (level, TFs,
         pieces) in the journal — not just take the trade.
         """
+        direction = _direction(direction)
+        reads = reads if isinstance(reads, dict) else {}
         pieces: list[str] = []
-        zone_top = zone_bottom = None
-        zone_tf = None
-        if zone:
-            try:
-                zone_top = float(zone.get("top"))
-                zone_bottom = float(zone.get("bottom"))
-                zone_tf = str(zone.get("tf") or "")
-            except (TypeError, ValueError):
-                zone_top = zone_bottom = None
+        zone_top, zone_bottom, zone_tf = _zone_geometry(zone)
         zone_mid = None
         if zone_top is not None and zone_bottom is not None:
             zone_mid = (zone_top + zone_bottom) / 2.0
@@ -298,23 +365,32 @@ class TFReader:
             read = reads.get(tf)
             if read is None:
                 continue
-            if direction > 0 and read.trendline_low is not None:
-                (_i0, p0), (_i1, p1) = read.trendline_low
-                if p1 > p0:
-                    pieces.append(f"trendline:{tf}")
-                    break
-            if direction < 0 and read.trendline_high is not None:
-                (_i0, p0), (_i1, p1) = read.trendline_high
-                if p1 < p0:
-                    pieces.append(f"trendline:{tf}")
-                    break
+            attr = ("trendline_low" if direction > 0
+                    else "trendline_high" if direction < 0 else None)
+            points = _read_field(read, attr) if attr else None
+            try:
+                (_i0, p0), (_i1, p1) = points
+                p0, p1 = _price(p0), _price(p1)
+            except (TypeError, ValueError):
+                continue
+            if p0 is None or p1 is None:
+                continue
+            if (direction > 0 and p1 > p0) or \
+                    (direction < 0 and p1 < p0):
+                pieces.append(f"trendline:{tf}")
+                break
         # Fib flip: the zone mid near a 0.5 / OTE level.
         if zone_mid is not None and tol is not None:
             for tf in READER_TFS:
                 read = reads.get(tf)
-                if read is None or not read.fib_levels:
+                fib_levels = _read_field(read, "fib_levels")
+                if read is None or not fib_levels:
                     continue
-                by_frac = dict(read.fib_levels)
+                try:
+                    by_frac = {float(f): _price(p)
+                               for f, p in fib_levels}
+                except (TypeError, ValueError):
+                    continue
                 for frac in (0.5, 0.618, 0.786):
                     lvl = by_frac.get(frac)
                     if lvl is not None and abs(zone_mid - lvl) <= tol:
@@ -326,20 +402,26 @@ class TFReader:
         if zone_mid is not None and tol is not None:
             for tf in READER_TFS:
                 read = reads.get(tf)
-                if read is None or read.poc is None:
+                poc = _price(_read_field(read, "poc"))
+                if read is None or poc is None:
                     continue
-                if abs(read.poc - zone_mid) <= tol:
+                if abs(poc - zone_mid) <= tol:
                     pieces.append(f"poc:{tf}")
                     break
-        # Fresh zone: active and lightly tested.
-        if zone:
+        # Fresh zone: a REAL zone, active and lightly tested.
+        # Unknown/negative/non-finite touches are not "fresh".
+        if zone_mid is not None and isinstance(zone, dict):
             status = str(zone.get("status") or "active")
-            touches = zone.get("touches")
+            raw_touches = zone.get("touches")
             try:
-                touches = int(touches) if touches is not None else 0
-            except (TypeError, ValueError):
-                touches = 0
-            if status in ("active", "tested") \
+                touches = int(raw_touches) \
+                    if raw_touches is not None else 0
+                if isinstance(raw_touches, bool) or touches < 0 or \
+                        float(raw_touches) != touches:
+                    touches = None
+            except (TypeError, ValueError, OverflowError):
+                touches = None
+            if status in ("active", "tested") and touches is not None \
                     and touches <= FRESH_MAX_TOUCHES:
                 pieces.append("fresh_zone")
         direction_out = direction if len(pieces) >= CONFLUENCE_MIN_PIECES else 0
@@ -384,21 +466,34 @@ class TFReader:
         Returns (hunt_tf, decision, reason) where decision is
         "hunt", "setup" or "wait".
         """
+        direction = _direction(direction)
+        reads = reads if isinstance(reads, dict) else {}
+        if birth_tf not in DESCENT:
+            return (birth_tf, "wait",
+                    (f"unknown birth TF {birth_tf} — no descent "
+                     f"route measured, WAIT FOR CONFIRMATION"))
+        if not direction:
+            return (birth_tf, "wait",
+                    ("no candidate direction — nothing to hunt, "
+                     "WAIT FOR CONFIRMATION"))
         saw_read = False
         for hunt_tf in DESCENT.get(birth_tf, ()):
             read = reads.get(hunt_tf)
             if read is None:
                 continue
             saw_read = True
-            if read.bias not in (0, direction):
+            if _bias_of(read) not in (0, direction):
                 continue
-            if read.displacement in ("weak", "strong") \
-                    and read.displacement_direction == direction \
-                    and read.acceptance in ("accepted", "forming"):
+            displacement = _read_field(read, "displacement")
+            acceptance = _read_field(read, "acceptance")
+            if displacement in ("weak", "strong") \
+                    and _direction(_read_field(
+                        read, "displacement_direction")) == direction \
+                    and acceptance in ("accepted", "forming"):
                 return (hunt_tf, "hunt",
                         (f"{hunt_tf} confirms at the confluence "
-                         f"zone ({read.displacement} displacement, "
-                         f"{read.acceptance} acceptance) — hunt "
+                         f"zone ({displacement} displacement, "
+                         f"{acceptance} acceptance) — hunt "
                          f"down from {birth_tf}"))
         if not saw_read:
             return (birth_tf, "setup",
@@ -426,8 +521,10 @@ class TFReader:
         setup's own TF, or "wait"), the reason, and the TFs that
         agreed — a journaled field, never a silent branch.
         """
+        setup = setup if isinstance(setup, dict) else {}
+        confluence = confluence if isinstance(confluence, dict) else {}
         birth_tf = str(setup.get("birth_tf") or "H1")
-        direction = int(setup.get("direction") or 0)
+        direction = _direction(setup.get("direction"))
         hunt_tf, decision, reason = self.descent_route(
             birth_tf, reads, direction=direction,
             confluence=confluence,
@@ -443,8 +540,8 @@ class TFReader:
             "decision": decision,
             "hunt_tf": hunt_tf,
             "reason": reason,
-            "zone": (confluence or {}).get("zone"),
-            "confluence_pieces": (confluence or {}).get("pieces", []),
+            "zone": confluence.get("zone"),
+            "confluence_pieces": confluence.get("pieces", []),
         }
 
     # ------------------------------------------------- re-read at fire time
@@ -489,23 +586,25 @@ class TFReader:
         """
         if frames is not None:
             self.refresh(frames)
-        zone_top = zone_bottom = None
-        zone_tf = None
-        if zone:
-            try:
-                zone_top = float(zone.get("top"))
-                zone_bottom = float(zone.get("bottom"))
-                zone_tf = str(zone.get("tf") or "")
-            except (TypeError, ValueError):
-                zone_top = zone_bottom = None
-        zone_intact = True
+        setup = setup if isinstance(setup, dict) else {}
+        reads = reads if isinstance(reads, dict) else {}
+        direction = _direction(direction)
+        entry, stop = _price(entry), _price(stop)
+        invalidation = _price(invalidation)
+        zone_top, zone_bottom, zone_tf = _zone_geometry(zone)
+        # A supplied-but-degenerate zone is not intact; no zone
+        # at all leaves the zone leg unmeasured (intact by
+        # absence, thesis still judged on confluence/bias).
+        zone_intact = not (zone and zone_top is None)
         if zone_top is not None and zone_bottom is not None \
                 and zone_tf:
             frame = self.frames.get(zone_tf)
             atr = atr_of(frame)
             buf = 0.25 * atr if atr else 0.0
             try:
-                last_close = float(frame["close"].iloc[-1])
+                last_close = _price(frame["close"].iloc[-1])
+                if last_close is None:
+                    raise ValueError("corrupt close")
                 if direction > 0:
                     zone_intact = not (
                         last_close < zone_bottom - buf)
@@ -521,7 +620,8 @@ class TFReader:
         if thesis_intact:
             for tf in ("D1", "H4"):
                 read = reads.get(tf)
-                if read is not None and read.bias not in (0, direction):
+                if read is not None and _bias_of(read) \
+                        not in (0, direction):
                     thesis_intact = False
                     break
         # The stop belongs under the reader-named structure: the
@@ -532,16 +632,26 @@ class TFReader:
             cands = [c for c in (zone_bottom,) if c is not None]
             for tf in ("H4", "H1"):
                 read = reads.get(tf)
-                if read is not None and read.trendline_low is not None:
-                    cands.append(read.trendline_low[-1][1])
+                points = _read_field(read, "trendline_low")
+                try:
+                    cand = _price(points[-1][1])
+                except (TypeError, IndexError, KeyError):
+                    cand = None
+                if cand is not None:
+                    cands.append(cand)
             if cands:
                 stop_belongs_at = max(cands)
         elif direction < 0:
             cands = [c for c in (zone_top,) if c is not None]
             for tf in ("H4", "H1"):
                 read = reads.get(tf)
-                if read is not None and read.trendline_high is not None:
-                    cands.append(read.trendline_high[-1][1])
+                points = _read_field(read, "trendline_high")
+                try:
+                    cand = _price(points[-1][1])
+                except (TypeError, IndexError, KeyError):
+                    cand = None
+                if cand is not None:
+                    cands.append(cand)
             if cands:
                 stop_belongs_at = min(cands)
         decision = self.entry_source_decision(
@@ -550,28 +660,23 @@ class TFReader:
         if decision["decision"] == "hunt" and zone is not None:
             # The hunted entry is the confluence zone's proximal
             # edge (the edge price meets first).
-            try:
-                if direction > 0:
-                    entry_moved_to = float(zone.get("top"))
-                elif direction < 0:
-                    entry_moved_to = float(zone.get("bottom"))
-            except (TypeError, ValueError):
-                entry_moved_to = None
+            entry_moved_to = zone_top if direction > 0 else \
+                zone_bottom if direction < 0 else None
         return SetupValidity(
             setup_id=str(setup.get("setup_id") or ""),
             playbook=str(setup.get("playbook") or ""),
-            direction=int(direction),
+            direction=direction,
             zone_top=zone_top, zone_bottom=zone_bottom,
             zone_tf=zone_tf,
-            entry_level=(float(entry) if entry is not None else None),
-            stop_level=(float(stop) if stop is not None else None),
-            invalidation=(float(invalidation)
-                          if invalidation is not None else None),
+            entry_level=entry, stop_level=stop,
+            invalidation=invalidation,
             zone_intact=bool(zone_intact),
             thesis_intact=bool(thesis_intact),
             entry_moved_to=entry_moved_to,
             stop_belongs_at=stop_belongs_at,
-            reentry_attempts=int(reentry_attempts),
+            reentry_attempts=max(0, int(reentry_attempts))
+            if isinstance(reentry_attempts, (int, float))
+            and math.isfinite(float(reentry_attempts)) else 0,
             reason=reason or (
                 "zone intact, thesis intact" if
                 (zone_intact and thesis_intact) else

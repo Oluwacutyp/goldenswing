@@ -15,8 +15,10 @@ per-TF read.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
+from ..finite import sanitize_finite
 from .displacement import measure_reaction
 from .multitf import (
     OTE_BAND,
@@ -56,6 +58,43 @@ MIN_BARS = 20
 #: The flip fraction: a level that was resistance-turned-support
 #: (or the reverse) at the fib 0.5 / OTE confluence.
 FLIP_FRACTION = 0.5
+
+
+def _price(value) -> float | None:
+    """A finite positive price, or None (absent, never invented)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def _direction(value) -> int:
+    return value if value in (1, -1) and not isinstance(value, bool) else 0
+
+
+def _frame_ok(frame) -> bool:
+    """Closed bars the reader may measure: OHLC present, finite,
+    positive, and geometrically possible on EVERY bar.  One
+    corrupt bar (NaN close, inf high, negative/inverted prices)
+    poisons swings/fib/POC alike — the read is absent, never a
+    bias measured through corruption (feed bars are cleaned
+    upstream; this is the reader's own floor)."""
+    try:
+        cols = {c: frame[c].to_numpy(dtype=float)
+                for c in ("open", "high", "low", "close")}
+    except Exception:  # noqa: BLE001 — unmeasurable frame
+        return False
+    o, h, lo, c = cols["open"], cols["high"], cols["low"], cols["close"]
+    import numpy as np
+    if not all(bool(np.isfinite(arr).all()) and bool((arr > 0).all())
+               for arr in cols.values()):
+        return False
+    return bool((h >= lo).all()
+                and (h >= o).all() and (h >= c).all()
+                and (lo <= o).all() and (lo <= c).all())
 
 
 @dataclass
@@ -103,7 +142,7 @@ class ChartRead:
 
     def to_dict(self) -> dict:
         """Plain data for the journal — the read, verbatim."""
-        return {
+        return sanitize_finite({
             "tf": self.tf,
             "bias": self.bias,
             "bias_detail": self.bias_detail,
@@ -140,7 +179,7 @@ class ChartRead:
             "follow_through_direction": self.follow_through_direction,
             "retracement_frac": self.retracement_frac,
             "bars_count": self.bars_count,
-        }
+        })
 
 
 def read_chart(frame, *, tf: str, direction: int = 0,
@@ -156,15 +195,21 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     Returns None when the frame is missing or too short to
     read — absent, never invented.
     """
-    if frame is None or len(frame) < MIN_BARS:
+    try:
+        n_bars = len(frame)
+    except TypeError:
         return None
+    if frame is None or n_bars < MIN_BARS or not _frame_ok(frame):
+        return None
+    direction = _direction(direction)
+    level, stop = _price(level), _price(stop)
     try:
         highs, lows = find_swings(frame["high"], frame["low"], 3)
     except Exception:  # noqa: BLE001 — no confirmed swings
         # means no read, never an invented one
         return None
     detail = evaluate_bias_detail(frame, swing_n=3)
-    bias = int(detail.get("bias") or 0)
+    bias = _direction(detail.get("bias"))
     phase = ("trend" if bias != 0 else
              "range" if (highs and lows) else "unknown")
     # Trendline points: the last two confirmed swings per side.
@@ -182,11 +227,15 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     rng = swing_range(frame)
     if rng is not None:
         hi, lo = rng
-        fib_levels = fib_levels_from_range(hi, lo)
-        if fib_levels:
+        fib_levels = [(float(f), float(p)) for f, p in
+                      fib_levels_from_range(hi, lo)
+                      if _price(p) is not None]
+        if fib_levels and _price(hi) and _price(lo) and hi > lo:
             fib_range = (hi, lo)
             by_frac = dict(fib_levels)
-            ote_band = (by_frac[OTE_BAND[0]], by_frac[OTE_BAND[1]])
+            if OTE_BAND[0] in by_frac and OTE_BAND[1] in by_frac:
+                ote_band = (by_frac[OTE_BAND[0]],
+                            by_frac[OTE_BAND[1]])
     # POC / value area on this TF.
     try:
         prof = volume_profile(frame, window=poc_window_bars(tf))
@@ -210,13 +259,11 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         trendline_high=tl_high, trendline_low=tl_low,
         fib_levels=fib_levels, fib_range=fib_range,
         ote_band=ote_band,
-        poc=(float(prof["poc"]) if prof.get("poc") is not None
-             else None),
-        vah=(float(prof["vah"]) if prof.get("vah") is not None
-             else None),
-        val=(float(prof["val"]) if prof.get("val") is not None
-             else None),
-        zones=zones, bars_count=len(frame))
+        poc=_price(prof.get("poc")), vah=_price(prof.get("vah")),
+        val=_price(prof.get("val")),
+        zones=[sanitize_finite(z) for z in zones
+               if isinstance(z, dict)],
+        bars_count=len(frame))
     # Reaction at the level, on this TF's bars — only when the
     # candidate's geometry is given; otherwise absent.
     if level is not None and stop is not None and direction in (1, -1):
@@ -229,27 +276,30 @@ def read_chart(frame, *, tf: str, direction: int = 0,
             reaction = None
         if reaction:
             read.displacement = reaction["displacement"]
-            read.displacement_direction = reaction[
-                "displacement_direction"]
-            read.displacement_atr = reaction["displacement_atr"]
+            read.displacement_direction = _direction(reaction["displacement_direction"])
+            _atr = reaction["displacement_atr"]
+            read.displacement_atr = (
+                float(_atr) if _atr is not None
+                and math.isfinite(float(_atr)) else None)
             read.acceptance = reaction["acceptance"]
-            read.acceptance_direction = reaction[
-                "acceptance_direction"]
+            read.acceptance_direction = _direction(reaction["acceptance_direction"])
             read.acceptance_closes = reaction["acceptance_closes"]
             read.follow_through = reaction["follow_through"]
-            read.follow_through_direction = reaction[
-                "follow_through_direction"]
-            read.retracement_frac = reaction["retracement_frac"]
+            read.follow_through_direction = _direction(reaction["follow_through_direction"])
+            _frac = reaction["retracement_frac"]
+            read.retracement_frac = (
+                float(_frac) if _frac is not None
+                and math.isfinite(float(_frac)) else None)
     return read
 
 
 def atr_of(frame) -> float | None:
     """ATR14 at the frame's last bar (the buffer scale), or None."""
-    if frame is None or len(frame) < 2:
-        return None
     try:
+        if frame is None or len(frame) < 2 or not _frame_ok(frame):
+            return None
         value = float(atr14(frame))
-        return value if value > 0 else None
+        return value if math.isfinite(value) and value > 0 else None
     except Exception:  # noqa: BLE001 — no ATR means no buffer,
         # never an invented one
         return None
