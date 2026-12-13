@@ -1,6 +1,6 @@
 """Pin the registry and standing rules.
 
-- Executing (64): ALL registered playbooks — there is NO shadow
+- Executing (125): ALL registered playbooks — there is NO shadow
   tier (owner order 2026-12-10: no shadow means no shadow, under
   any name — not a grading tier, not a holding pen, not "flagged
   off").  A playbook is live and trading, or it is being fixed
@@ -25,7 +25,8 @@
   missing from the hand-maintained list (14), which made them
   unkillable via Telegram and silently dropped their persisted
   kill entries — the registry derivation is the fix, and this
-  test pins the full 64.
+  test pins the full roster (64 at the FUNNEL fix, 125 after
+  the 2026-12-12/13 measured-earner registrations).
 - No shadow tier exists.  A playbook leaves execution only via
   the per-playbook kill switch (``disabled_playbooks``), an
   operator control — never silently, never by a rule.
@@ -62,7 +63,7 @@ from goldenswing.reader import session_timeframes
 
 
 def test_full_roster_executes_and_is_live():
-    """All 105 registered playbooks execute and are live — no
+    """All 125 registered playbooks execute and are live — no
     shadow tier (owner order 2026-12-10)."""
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
@@ -101,7 +102,10 @@ def test_full_roster_executes_and_is_live():
         "fvg_edge_m15",
         # Registered earners 2026-12-12 (owner order: nothing for
         # decorations) — measured composition shapes, desk-native.
-        "owner_shape", "breaker_seq", "two_touch_seq",
+        "owner_shape",
+        # Owner-method lane 2026-12-12: his EMA200 H1+M15
+        # direction on owner-shape triggers (registry 106).
+        "owner_ema_dir", "breaker_seq", "two_touch_seq",
         "mm_displacement", "kijun_bounce", "double_top",
         "sweep_reclaim_a",
         # Chart-pattern sheet earners 2026-12-12.
@@ -116,6 +120,11 @@ def test_full_roster_executes_and_is_live():
         "trend_ema_bounce_trail", "ob_midpoint_m15",
         "ob_midpoint_h1", "breaker_midpoint_m15",
         "breaker_midpoint_h1",
+        # Roster/families/QM hierarchy earners 2026-12-12/13
+        # (registry 106 -> 112).
+        "fvg_midline_hier", "killzone_hier",
+        "auction_rejection_hier", "qm_m5_hier", "qm_m15_hier",
+        "qm_m15_daily_hier",
         # Hierarchy / indicator / candle earners 2026-12-12
         # (registry 64 -> 105).
         "fvg_limit_h4", "macd_hier_m1", "cisd_ha_hier",
@@ -127,6 +136,14 @@ def test_full_roster_executes_and_is_live():
         "cci_hier_m1", "vwap_hier_m1", "poc_hier_m1",
         "keltner_hier_m1", "bb_squeeze_hier_m1",
         "donchian_hier_m1", "adx_ha_hier",
+        # Indicator-depth earners 2026-12-12 (registry
+        # 112 -> 125).
+        "supertrend_hier_m1", "ema_cross_hier_m1",
+        "williams_hier_m1", "aroon_hier_m1", "sar_hier_m1",
+        "hull_ha_hier", "roc_hier_m1", "tsi_hier_m1",
+        "ao_hier_m1", "macd_hist_hier_m1",
+        "bb_reversion_counter_m1", "pivot_hier_m1",
+        "obv_ha_hier",
         "bearish_engulfing_h1_hier_m1", "tweezer_top_h1_hier",
         "bearish_engulfing_m15_hier_m1",
         "bearish_harami_m15_hier_m1",

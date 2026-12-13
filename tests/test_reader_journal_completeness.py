@@ -147,7 +147,13 @@ def test_signal_log_preserves_reader_refusal_decisions(tmp_path):
 
 def test_journal_write_failure_is_counted_and_named(tmp_path):
     journal = TradeJournal(tmp_path / "j.jsonl")
-    journal.path = tmp_path / "nope" / "j.jsonl"
+    # A missing parent directory is no longer a write failure:
+    # the state_io seam creates parents on append (state lane).
+    # A file where the parent directory must be is a genuine
+    # failure the journal must count and name.
+    blocker = tmp_path / "nope"
+    blocker.write_text("not a directory")
+    journal.path = blocker / "j.jsonl"
     try:
         journal.append({"type": "note", "text": "x"})
         raise AssertionError("append should have raised")

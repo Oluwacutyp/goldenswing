@@ -192,7 +192,10 @@ def test_except_return_census():
     # (pin stale by three on d654427, census red on pristine)
     # plus _valid_ladder_split's reasoned return-False; the
     # other config parsers surface via _log, not except-return.
-    assert len(ending) == 156
+    # 157 after the entry lane (0f8aab3): trigger binding's
+    # zone-parse guard ends in continue — a corrupt entry_zone
+    # is skipped, never crashes the bind (reasoned).
+    assert len(ending) == 157
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -209,7 +212,10 @@ def test_except_return_census():
     # 56 after the config lane: base already carried 55 (pin
     # stale by one on d654427, census red on pristine) plus
     # _valid_ladder_split's reasoned return-False.
-    assert len(single) == 56
+    # 57 after the entry lane (0f8aab3): the same zone-parse
+    # continue counted above is single-statement, reasoned
+    # in place.
+    assert len(single) == 57
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

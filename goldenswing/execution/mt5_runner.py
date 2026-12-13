@@ -8028,6 +8028,9 @@ class MT5Runner:
             conviction = 1.0 / (1.0 + _math.exp(-lo))
             return conviction < _validity.KILL_CONVICTION
         except Exception:
+            # benign: unreadable conviction is corrupt, and
+            # corrupt conviction expires (entry lane) — never
+            # alive-by-default.
             return True
 
     def _emit_trigger_binding(self, *, direction: int, verdict,
@@ -20916,6 +20919,9 @@ class MT5Runner:
                     continue
                 lo, hi = float(min(zone)), float(max(zone))
             except (TypeError, ValueError):
+                # benign: a corrupt entry_zone simply cannot
+                # bracket the entry; the distance pass below
+                # still ranks this setup by its entry_ref.
                 continue
             if math.isfinite(lo) and math.isfinite(hi) \
                     and hi > lo > 0 and lo <= entry <= hi:
