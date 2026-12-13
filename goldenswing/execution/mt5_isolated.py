@@ -44,7 +44,15 @@ import pandas as pd
 
 from ..console import child_env
 from ..feed.mt5 import MT5FeedConfig
-from .executor import AccountState, OrderRequest, OrderResult, PendingOrder, Position
+from .executor import (
+    AccountState,
+    OrderRequest,
+    OrderResult,
+    PendingOrder,
+    Position,
+    _finite_positive,
+    _integral,
+)
 from .risk import SymbolSpec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -481,8 +489,10 @@ class IsolatedMT5Executor:
                  worker_mt5_module: str | None = None,
                  worker_mt5_kwargs: dict | None = None,
                  on_native_kill=None, marker_path=None) -> None:
-        self.deviation = int(deviation)
-        self.magic = int(magic)
+        dev = _integral(deviation)
+        self.deviation = dev if dev is not None and dev >= 0 else 20
+        mg = _integral(magic)
+        self.magic = mg if mg is not None and mg >= 0 else 260101
         self.client = client or _WorkerClient(
             worker_mt5_module=worker_mt5_module,
             worker_mt5_kwargs=worker_mt5_kwargs,
@@ -551,14 +561,34 @@ class IsolatedMT5Executor:
                            {"symbol": symbol}) or [])]
 
     def cancel_pending(self, ticket: int) -> OrderResult:
+        ticket_i = _integral(ticket)
+        if ticket_i is None or ticket_i <= 0:
+            return OrderResult(
+                False, message=f"cancel refused: ticket {ticket!r} "
+                               f"is not a positive integer",
+                reason_code="order.invalid_request")
         return OrderResult(**self._call(
-            "executor.cancel_pending", {"ticket": int(ticket)}))
+            "executor.cancel_pending", {"ticket": ticket_i}))
 
     def modify_sl(self, ticket: int, sl: float,
                   tp: float | None = None) -> OrderResult:
+        ticket_i = _integral(ticket)
+        if ticket_i is None or ticket_i <= 0:
+            return OrderResult(
+                False, message=f"modify_sl refused: ticket "
+                               f"{ticket!r} is not a positive integer",
+                reason_code="order.invalid_request")
+        if not _finite_positive(sl) or (
+                tp is not None and not _finite_positive(tp)):
+            return OrderResult(
+                False, ticket=ticket_i,
+                message=f"modify_sl refused: sl {sl!r} / tp {tp!r} "
+                        f"is not a finite positive price",
+                reason_code="order.invalid_stops")
         return OrderResult(**self._call(
             "executor.modify_sl",
-            {"ticket": int(ticket), "sl": float(sl), "tp": tp}))
+            {"ticket": ticket_i, "sl": float(sl),
+             "tp": float(tp) if tp is not None else None}))
 
     def sl_constraints(self, symbol: str) -> dict | None:
         result = self._call("executor.sl_constraints",
@@ -567,9 +597,22 @@ class IsolatedMT5Executor:
 
     def close_position(self, ticket: int,
                        volume: float | None = None) -> OrderResult:
+        ticket_i = _integral(ticket)
+        if ticket_i is None or ticket_i <= 0:
+            return OrderResult(
+                False, message=f"close refused: ticket {ticket!r} "
+                               f"is not a positive integer",
+                reason_code="order.invalid_request")
+        if volume is not None and not _finite_positive(volume):
+            return OrderResult(
+                False, ticket=ticket_i,
+                message=f"close volume {volume!r} is not a finite "
+                        f"positive lot size",
+                reason_code="order.invalid_close_volume")
         return OrderResult(**self._call(
             "executor.close_position",
-            {"ticket": int(ticket), "volume": volume}))
+            {"ticket": ticket_i,
+             "volume": float(volume) if volume is not None else None}))
 
     def close_all(self, symbol: str | None = None
                   ) -> list[OrderResult]:
@@ -578,8 +621,11 @@ class IsolatedMT5Executor:
                            {"symbol": symbol}) or [])]
 
     def closing_deal(self, ticket: int) -> dict | None:
+        ticket_i = _integral(ticket)
+        if ticket_i is None or ticket_i <= 0:
+            return None
         result = self._call("executor.closing_deal",
-                            {"ticket": int(ticket)})
+                            {"ticket": ticket_i})
         return None if result is None else dict(result)
 
 

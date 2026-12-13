@@ -60,11 +60,39 @@ class OrderRequest:
 
 
 def _finite_positive(value) -> bool:
+    # bool is not a price/volume: True == 1.0 passed as a 1-lot
+    # volume and a stop-loss of 1.0 (orderpath lane probe).
+    if isinstance(value, bool):
+        return False
     try:
         v = float(value)
     except (TypeError, ValueError):
         return False
     return math.isfinite(v) and v > 0
+
+
+def _integral(value) -> int | None:
+    """Exact int for ticket/magic/retcode shapes, else None.
+
+    bool, NaN/inf, non-integral floats and strings are NOT
+    integers here: int() coercion turned True into ticket 1,
+    "10030" into a filling-retry retcode, and raised outright
+    on NaN — into the order path, after the send."""
+    if isinstance(value, bool):
+        return None
+    try:
+        import operator
+        return int(operator.index(value))
+    except TypeError:
+        pass
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(value, str) or not math.isfinite(v) \
+            or v != int(v):
+        return None
+    return int(v)
 
 
 def validate_order_request(request: OrderRequest) -> OrderResult | None:
@@ -78,7 +106,8 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
     Returns the refusal, or None when the request is sane.
     Side-of-entry checks stay with each executor (they need the
     live tick / pending price)."""
-    if request.direction not in (1, -1):
+    if isinstance(request.direction, bool) \
+            or request.direction not in (1, -1):
         return OrderResult(
             False, message=f"bad direction {request.direction!r}",
             reason_code="order.invalid_request")
@@ -99,6 +128,18 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
             False, message=f"take_profit {request.take_profit!r} "
                            f"is not a finite positive price",
             reason_code="order.invalid_stops")
+    if not isinstance(request.symbol, str) \
+            or not request.symbol.strip():
+        return OrderResult(
+            False, message=f"symbol {request.symbol!r} is not a "
+                           f"usable instrument name",
+            reason_code="order.invalid_request")
+    magic = _integral(getattr(request, "magic", 0))
+    if magic is None or magic < 0:
+        return OrderResult(
+            False, message=f"magic {request.magic!r} is not a "
+                           f"non-negative integer",
+            reason_code="order.invalid_request")
     return None
 
 
