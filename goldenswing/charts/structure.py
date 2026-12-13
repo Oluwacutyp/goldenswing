@@ -380,13 +380,19 @@ def _day_groups(frame) -> list[tuple[object, int, int]]:
     """(trading-day date, first bar, last bar) per NY trading
     day.  UTC-calendar grouping made Sunday evening a stub
     "Sunday" session completed at UTC midnight and cut it out
-    of Monday's levels (dayroll lane 2026-12-13)."""
+    of Monday's levels (dayroll lane 2026-12-13).  A stamp in
+    the closed weekend keys to Saturday/Sunday — there is no
+    such session, so it is absent, never a stub level that
+    becomes the prior range (battery3 lane 2026-12-13)."""
     from ..live.day_context import trading_day_keys
     idx = frame.index
     days: list[tuple[object, int, int]] = []
     cur = None
     for i, key in enumerate(trading_day_keys(idx)):
         d = key.date() if key is not None else None
+        if d is None or d.weekday() >= 5:
+            cur = None
+            continue
         if d != cur:
             days.append((d, i, i))
             cur = d
@@ -431,12 +437,15 @@ def session_range_band(frame) -> dict:
     as the band, plus the developing range of the day in progress.
 
     ``prior`` is None when no session has completed yet;
-    ``current`` is None only for an empty frame (rejected above).
+    ``current`` is None when the frame holds no session bar
+    at all (weekend stamps only).
     """
     df = _frame(frame)
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
     days = _day_groups(df)
+    if not days:
+        return {"prior": None, "current": None}
     prior = None
     if len(days) > 1:
         date, first, last = days[-2]

@@ -86,10 +86,18 @@ def test_merge_bid_ask_bars():
 
 
 def test_compose_method_frames_and_validate():
-    frames = compose_method_frames(_m1_frame(), "M1")
+    # Three whole trading days from the Sunday 18:00 ET open
+    # (23:00Z winter): the old single UTC day split 276+12
+    # across trading days and its median read 144, not a day
+    # (battery3 lane 2026-12-13).
+    frames = compose_method_frames(
+        _m1_frame(60 * 24 * 3, start="2026-01-04 23:00"), "M1")
+    # H4 buckets floor to the UTC epoch grid, so the 23:00Z
+    # start adds one partial bucket: 19, not 18.
     assert {tf: len(f) for tf, f in frames.items()} == {
-        "M5": 288, "M15": 96, "H1": 24, "H4": 6}
-    assert frames["H4"]["source_bars"].iloc[0] == 240
+        "M5": 864, "M15": 288, "H1": 72, "H4": 19}
+    assert frames["H4"]["source_bars"].iloc[0] == 60
+    assert frames["H4"]["source_bars"].iloc[1] == 240
     rep = validate_frame(frames["M5"], "M5")
     assert rep["ok"] and rep["ohlc_violations"] == 0
     assert rep["median_bars_per_trading_day"] == 288

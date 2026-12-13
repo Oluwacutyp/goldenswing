@@ -69,17 +69,22 @@ def traced():
 
 @pytest.fixture(scope="module")
 def sessions_frame():
-    """Thu 2026-11-19 + Fri 2026-11-20 + Mon 2026-11-23 (H1)."""
+    """Thu 2026-11-19 + Fri 2026-11-20 + Mon 2026-11-23 trading
+    days (H1): each opens 18:00 ET the evening before (23:00Z
+    winter) and holds 23 bars to the 17:00 ET close; Monday is
+    13 bars into its session.  The old continuous-UTC fixture
+    ran through the weekend close and minted a Saturday stub
+    under trading-day grouping (battery3 lane 2026-12-13)."""
     rng = np.random.default_rng(7)
-    n = 24 + 24 + 13
+    n = 23 + 23 + 13
     steps = rng.normal(0.0, 1.5, n).cumsum()
     close = 4100.0 + steps
     idx = pd.to_datetime(
-        [pd.Timestamp("2026-11-19 00:00", tz="UTC")
-         + pd.Timedelta(hours=i) for i in range(24)]
-        + [pd.Timestamp("2026-11-20 00:00", tz="UTC")
-           + pd.Timedelta(hours=i) for i in range(24)]
-        + [pd.Timestamp("2026-11-23 00:00", tz="UTC")
+        [pd.Timestamp("2026-11-18 23:00", tz="UTC")
+         + pd.Timedelta(hours=i) for i in range(23)]
+        + [pd.Timestamp("2026-11-19 23:00", tz="UTC")
+           + pd.Timedelta(hours=i) for i in range(23)]
+        + [pd.Timestamp("2026-11-22 23:00", tz="UTC")
            + pd.Timedelta(hours=i) for i in range(13)])
     open_ = np.roll(close, 1)
     open_[0] = close[0]
@@ -179,14 +184,14 @@ def test_session_levels_named_and_exact(sessions_frame):
              l["label_low"]) for l in lvls] == [
         ("2026-11-19", "Thursday", "Thursday H", "Thursday L"),
         ("2026-11-20", "Friday", "Friday H", "Friday L")]
-    thu = sessions_frame.iloc[0:24]
-    fri = sessions_frame.iloc[24:48]
+    thu = sessions_frame.iloc[0:23]
+    fri = sessions_frame.iloc[23:46]
     assert lvls[0]["high"] == pytest.approx(thu["high"].max())
     assert lvls[0]["low"] == pytest.approx(thu["low"].min())
     assert lvls[1]["high"] == pytest.approx(fri["high"].max())
     assert lvls[1]["low"] == pytest.approx(fri["low"].min())
     assert lvls[0]["high_bar"] == int(thu["high"].argmax())
-    assert lvls[1]["low_bar"] == 24 + int(fri["low"].argmin())
+    assert lvls[1]["low_bar"] == 23 + int(fri["low"].argmin())
 
 
 def test_session_levels_never_include_the_forming_day(sessions_frame):
@@ -197,8 +202,8 @@ def test_session_levels_never_include_the_forming_day(sessions_frame):
 
 def test_session_range_band(sessions_frame):
     band = st.session_range_band(sessions_frame)
-    fri = sessions_frame.iloc[24:48]
-    mon = sessions_frame.iloc[48:]
+    fri = sessions_frame.iloc[23:46]
+    mon = sessions_frame.iloc[46:]
     assert band["prior"]["label"] == "Friday range"
     assert band["prior"]["top"] == pytest.approx(fri["high"].max())
     assert band["prior"]["bottom"] == pytest.approx(fri["low"].min())
@@ -212,7 +217,7 @@ def test_expected_path_targets_the_prior_low(sessions_frame):
     assert path is not None
     assert path["target"] == "prior_low"
     assert path["target_label"] == "Friday L"
-    fri_low = sessions_frame.iloc[24:48]["low"].min()
+    fri_low = sessions_frame.iloc[23:46]["low"].min()
     assert path["target_price"] == pytest.approx(fri_low)
     assert path["marker"] == "$"
     # Points run in time order — the A-jay zigzag shape: the recent

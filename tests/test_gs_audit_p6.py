@@ -79,6 +79,15 @@ def test_latency_recorded_on_real_command_path(tmp_path):
     runner = _runner(tmp_path)
     api = FakeApi([_owner_update("/status")])
     _poll_with(runner, api)
+    # The dispatcher is async past the ack threshold: under
+    # load the reply + latency record land on the worker, so
+    # wait for them like the slow-command pins below instead
+    # of asserting in the same instant (battery3 2026-12-13).
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not (
+            runner.senders[0].texts
+            and _latency_records(runner)):
+        time.sleep(0.005)
     assert runner.senders[0].texts, "no reply was sent at all"
     recs = _latency_records(runner)
     assert recs, "no command_latency record in the journal"
