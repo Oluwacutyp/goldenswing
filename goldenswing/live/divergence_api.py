@@ -41,10 +41,11 @@ the claim file is.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
+import hmac
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -53,6 +54,39 @@ from datetime import datetime, timezone
 
 from goldenswing.live.journal_lock import append_journal_record
 from goldenswing.live.monitor import JOURNAL_RECORD_VERSION
+
+try:
+    import fcntl
+except ImportError:  # Windows (the live MT5 box): msvcrt byte locks.
+    # A bare `import fcntl` made this whole module unimportable on
+    # the owner's box — the terminal's divergence list/resolve died
+    # with a 500 there while working everywhere else.
+    fcntl = None
+    import msvcrt
+
+
+def _try_lock(fd: int) -> bool:
+    """Non-blocking exclusive lock on ``fd``. False = held elsewhere."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 log = logging.getLogger(__name__)
 
@@ -126,10 +160,17 @@ def _normalize_divergence_seq(value) -> int:
         f"{value!r}")
 
 
+_FIELD_CAPS = {"reason": 2000}
+
+
 def _validate_str_field(name: str, value) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(
             f"field '{name}': must be a non-empty string, got {value!r}")
+    cap = _FIELD_CAPS.get(name, 256)
+    if len(value) > cap:
+        raise ValidationError(
+            f"field '{name}': longer than {cap} characters")
     return value
 
 
@@ -175,7 +216,7 @@ def _find_active_divergence_seq(journal_path: str, trade_id: str) -> int | None:
             continue
         if rec.get("type") == "reconciliation" and rec.get("needs_review"):
             seq = rec.get("seq")
-            if isinstance(seq, int):
+            if isinstance(seq, int) and not isinstance(seq, bool):
                 active = seq
         elif (rec.get("type") == "review"
                 and rec.get("event") == DIVERGENCE_CLEARED):
@@ -201,7 +242,7 @@ def list_active_divergences(journal_path: str) -> list[dict]:
             continue
         if rec.get("type") == "reconciliation" and rec.get("needs_review"):
             seq = rec.get("seq")
-            if isinstance(seq, int):
+            if isinstance(seq, int) and not isinstance(seq, bool):
                 active[trade_id] = {
                     "trade_id": trade_id,
                     "divergence_seq": seq,
@@ -235,7 +276,11 @@ _SAFE_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
 def _claim_paths(claims_dir: str, idempotency_key: str) -> tuple[str, str]:
     """(claim_file, lock_file). Keys with path-unsafe characters are mapped
     to their sha256 so a key can never escape claims_dir."""
-    name = idempotency_key if _SAFE_KEY.match(idempotency_key) else \
+    # Long keys hash too: a 300-char safe key overflowed the
+    # filesystem's filename limit and 500'd the resolve.
+    name = idempotency_key if (
+        len(idempotency_key) <= 64
+        and _SAFE_KEY.match(idempotency_key)) else \
         hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
     return (os.path.join(claims_dir, name + ".json"),
             os.path.join(claims_dir, name + ".lock"))
@@ -279,7 +324,7 @@ class _Claim:
                 self.remove()
         finally:
             try:
-                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+                _unlock(self.lock_fd)
             finally:
                 os.close(self.lock_fd)
 
@@ -293,16 +338,21 @@ def _acquire_claim(claims_dir: str, idempotency_key: str, fingerprint: str,
     the deadline expires."""
     os.makedirs(claims_dir, exist_ok=True)
     claim_path, lock_path = _claim_paths(claims_dir, idempotency_key)
-    deadline = time.monotonic() + max(0.0, timeout_s)
+    try:
+        wait = float(timeout_s)
+    except (TypeError, ValueError):
+        wait = 0.0
+    if not math.isfinite(wait) or wait < 0:
+        wait = 0.0  # a corrupt timeout never wedges a worker forever
+    deadline = time.monotonic() + min(wait, 60.0)
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
     acquired = False
     try:
         while True:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _try_lock(lock_fd):
                 acquired = True
-                break  # we hold the flock
-            except BlockingIOError:
+                break  # we hold the lock
+            else:
                 if time.monotonic() >= deadline:
                     raise PendingOperation(
                         f"resolution for idempotency_key "
@@ -343,7 +393,7 @@ def _acquire_claim(claims_dir: str, idempotency_key: str, fingerprint: str,
             # Flock held but claim creation failed: release flock + fd so
             # the (absent) claim cannot wedge later attempts.
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                _unlock(lock_fd)
             finally:
                 os.close(lock_fd)
         raise
@@ -513,6 +563,8 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
       - a single expected-token string (actor becomes "dashboard"),
       - None (no verifier configured -> every token is invalid).
     """
+    if not token:
+        return None  # an empty token never authenticates, any config
     if callable(actor_from_token):
         try:
             actor = actor_from_token(token)
@@ -520,10 +572,20 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
             return None
         return actor if isinstance(actor, str) and actor.strip() else None
     if isinstance(actor_from_token, dict):
-        actor = actor_from_token.get(token)
-        return actor if isinstance(actor, str) and actor.strip() else None
+        # Constant-time per entry: dict lookup leaks match length
+        # through timing on a network-facing compare.
+        for configured, actor in actor_from_token.items():
+            if isinstance(configured, str) and configured and \
+                    hmac.compare_digest(
+                        configured.encode(), token.encode()):
+                return actor if isinstance(actor, str) \
+                    and actor.strip() else None
+        return None
     if isinstance(actor_from_token, str):
-        return "dashboard" if token == actor_from_token else None
+        if not actor_from_token:
+            return None
+        return "dashboard" if hmac.compare_digest(
+            actor_from_token.encode(), token.encode()) else None
     return None
 
 
@@ -542,12 +604,22 @@ def handle_resolve_request(
     try:
         # Auth: "Bearer <token>" must verify to an actor. No journal work
         # happens before this passes.
-        auth = (headers or {}).get("Authorization") if isinstance(headers, dict) else None
+        # Header names and the Bearer scheme are case-insensitive
+        # (RFC 9110/6750); the handler preserves the client's case,
+        # so an exact "Authorization"/"Bearer " match 401'd valid
+        # clients that sent either in lower case.
+        auth = None
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                if isinstance(key, str) and \
+                        key.lower() == "authorization":
+                    auth = value
+                    break
         actor = None
-        if isinstance(auth, str) and auth.startswith("Bearer "):
-            token = auth[len("Bearer "):].strip()
-            if token:
-                actor = _resolve_actor(actor_from_token, token)
+        if isinstance(auth, str):
+            scheme, _, rest = auth.partition(" ")
+            if scheme.lower() == "bearer" and rest.strip():
+                actor = _resolve_actor(actor_from_token, rest.strip())
         if actor is None:
             return 401, {"status": "error", "error": "unauthorized"}
 

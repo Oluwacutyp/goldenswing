@@ -158,20 +158,37 @@ def evidence_surface_model() -> dict:
     }
 
 
-def render_evidence_section(model: dict) -> str:
-    """The section HTML for an evidence_surface_model dict."""
-    out = [(f'<p class="reader-verdict">'
-           f'{html.escape(model["verdict_line"])}</p>')]
+def _rows(value) -> list:
+    return [r for r in value if isinstance(r, dict)] \
+        if isinstance(value, (list, tuple)) else []
+
+
+def _text(value) -> str:
+    return html.escape(str(value)) if value is not None else ""
+
+
+def render_evidence_section(model) -> str:
+    """The section HTML for an evidence_surface_model dict.
+
+    Total on a degenerate model: a missing/junk section reads as
+    its named absence, never a KeyError blanking the page (the
+    live /evidence route serves this directly).
+    """
+    if not isinstance(model, dict):
+        model = {}
+    verdict = model.get("verdict_line") or \
+        "Evidence map: no measurement on this page."
+    out = [(f'<p class="reader-verdict">{_text(verdict)}</p>')]
     # Census first: what votes, what is recorded only and why.
     rows = []
-    for c in model["census"]:
-        badge = ("votes" if c["state"] == "votes"
+    for c in _rows(model.get("census")):
+        badge = ("votes" if c.get("state") == "votes"
                  else "recorded only")
-        cls = "agree" if c["state"] == "votes" else "missing"
+        cls = "agree" if c.get("state") == "votes" else "missing"
         rows.append(
-            f"<tr><td>{html.escape(c['words'])}</td>"
+            f"<tr><td>{_text(c.get('words'))}</td>"
             f'<td><span class="pillstate {cls}">{badge}</span></td>'
-            f"<td>{html.escape(c['line'])}</td></tr>")
+            f"<td>{_text(c.get('line'))}</td></tr>")
     out.append(
         '<div class="mut" style="margin-top:12px">Census '
         "families — recorded on every evaluation; only the "
@@ -183,33 +200,37 @@ def render_evidence_section(model: dict) -> str:
         f"<tbody>{''.join(rows)}</tbody></table></div>")
     # Playbooks grouped by evidence state, expandable detail
     # (the Audit Log shape: summary row, detail on open).
-    for g in model["groups"]:
+    for g in _rows(model.get("groups")):
         items = []
-        for p in g["playbooks"]:
-            note = (f'<p><b>Note:</b> {html.escape(p["notes"])}</p>'
-                    if p["notes"] else "")
+        for p in _rows(g.get("playbooks")):
+            note = (f'<p><b>Note:</b> {_text(p.get("notes"))}</p>'
+                    if p.get("notes") else "")
             items.append(
                 f'<details class="ev-row"><summary>'
-                f'<b>{html.escape(p["name"])}</b> '
-                f'<span class="mut">· {html.escape(p["route"])}'
+                f'<b>{_text(p.get("name"))}</b> '
+                f'<span class="mut">· {_text(p.get("route"))}'
                 f"</span></summary>"
                 f'<div class="ev-detail">'
                 f'<p><b>What it reads:</b> '
-                f'{html.escape(p["detector"])}</p>'
+                f'{_text(p.get("detector"))}</p>'
                 f'<p><b>Who may order:</b> '
-                f'{html.escape(p["authority"])}</p>{note}'
+                f'{_text(p.get("authority"))}</p>{note}'
                 f"</div></details>")
+        count = g.get("count")
+        count = count if isinstance(count, int) \
+            and not isinstance(count, bool) else len(items)
         out.append(
             f'<div class="mut" style="margin-top:14px">'
-            f'<b>{html.escape(g["title"])}</b> · {g["count"]} — '
-            f'{html.escape(g["meaning"])}</div>'
+            f'<b>{_text(g.get("title"))}</b> · {count} — '
+            f'{_text(g.get("meaning"))}</div>'
             + "".join(items))
-    shared = "".join(
-        f"<li>{html.escape(s)}</li>"
-        for s in model["shared_decision_inputs"])
-    mgmt = "".join(
-        f"<li>{html.escape(s)}</li>"
-        for s in model["shared_management_only"])
+    def _items(value) -> str:
+        if not isinstance(value, (list, tuple)):
+            return ""
+        return "".join(f"<li>{_text(v)}</li>" for v in value)
+
+    shared = _items(model.get("shared_decision_inputs"))
+    mgmt = _items(model.get("shared_management_only"))
     out.append(
         '<div class="mut" style="margin-top:14px"><b>Shared '
         "decision inputs</b> — what the trigger path adds beyond "

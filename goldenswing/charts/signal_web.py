@@ -100,6 +100,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -694,7 +695,7 @@ let chart=null, candle=null, vol=null, rsiSeries=null, fibLines=[];
 function drawChart(tf){
   const wrap=document.getElementById('chart');
   if(chart){chart.remove(); chart=null;}
-  const data=MODEL.charts[tf]; if(!data||!data.bars.length){wrap.innerHTML='<p class="mut">No bars for '+tf+' in this export.</p>';return;}
+  const data=MODEL.charts[tf]; if(!data||!data.bars.length){wrap.textContent='No bars for '+tf+' in this export.';return;}
   chart=LightweightCharts.createChart(wrap,{layout:{background:{color:'#12161f'},textColor:'#9aa3b2'},
     grid:{vertLines:{color:'#1c2330'},horzLines:{color:'#1c2330'}},width:wrap.clientWidth,height:420,
     timeScale:{timeVisible:true,secondsVisible:false}});
@@ -755,15 +756,17 @@ BODY.addEventListener('click',e=>{
   const c=MODEL.groups.flatMap(g=>g.candidates).find(x=>String(x.time)===tr.dataset.time);
   if(!c) return;
   const g=MODEL.groups.find(g=>g.code===c.reason);
+  const esc=x=>String(x==null?'':x).replace(/[&<>"']/g,
+    ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   document.getElementById('dlg-body').innerHTML=
-    '<h3>'+c.time+' UTC</h3><p class="mut" style="margin:0">'+(g?g.title+' — '+g.meaning:'')+'</p>'+
+    '<h3>'+esc(c.time)+' UTC</h3><p class="mut" style="margin:0">'+(g?esc(g.title)+' — '+esc(g.meaning):'')+'</p>'+
     '<dl>'+
     '<div><dt>Entry</dt><dd>'+Number(c.entry).toFixed(2)+'</dd></div>'+
     '<div><dt>Stop</dt><dd>'+Number(c.stop).toFixed(2)+'</dd></div>'+
     '<div><dt>Target</dt><dd>'+(c.target==null?'—':Number(c.target).toFixed(2))+'</dd></div>'+
     '<div><dt>ATR at entry</dt><dd>'+Number(c.atr).toFixed(2)+'</dd></div>'+
     '<div><dt>Result</dt><dd>'+(Number(c.r)>=0?'+':'')+Number(c.r).toFixed(2)+'R</dd></div>'+
-    '<div><dt>Held</dt><dd>'+c.hold+' bars</dd></div></dl>';
+    '<div><dt>Held</dt><dd>'+esc(c.hold)+' bars</dd></div></dl>';
   document.getElementById('dlg').showModal();
 });
 </script>
@@ -783,119 +786,154 @@ def _evidence_section(model: dict) -> str:
                                    or _evidence_model())
 
 
-def _fmt(x: float, digits: int = 2) -> str:
-    return f"{float(x):,.{digits}f}"
+def _num(value, default=0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def _count(value) -> int:
+    return max(0, int(_num(value)))
+
+
+def _rows(value) -> list:
+    return [r for r in value if isinstance(r, dict)] \
+        if isinstance(value, (list, tuple)) else []
+
+
+def _esc(value) -> str:
+    return html.escape(str(value)) if value is not None else ""
+
+
+def _fmt(x, digits: int = 2) -> str:
+    return f"{_num(x):,.{digits}f}"
 
 
 def _hub_rows(model: dict) -> str:
     rows = []
-    for h in model["hub"]:
-        if not h["available"]:
-            rows.append(f"<tr><td>{h['tf']}</td>"
+    for h in _rows(model.get("hub")):
+        if not h.get("available"):
+            rows.append(f"<tr><td>{_esc(h.get('tf'))}</td>"
                         f"<td>No bars in this export</td></tr>")
             continue
-        trend = h["trend"]
+        trend = h.get("trend")
         cls = "up" if trend == "up" else "dn" if trend == "down" else ""
         rows.append(
-            f"<tr><td><b>{h['tf']}</b> · "
-            f"<span class=\"{cls}\">{trend}</span> · "
-            f"{h['regime']}</td>"
-            f"<td>{_fmt(h['last_close'])} · ATR {_fmt(h['atr'])}</td></tr>")
+            f"<tr><td><b>{_esc(h.get('tf'))}</b> · "
+            f"<span class=\"{cls}\">{_esc(trend)}</span> · "
+            f"{_esc(h.get('regime'))}</td>"
+            f"<td>{_fmt(h.get('last_close'))} · ATR "
+            f"{_fmt(h.get('atr'))}</td></tr>")
     return "\n".join(rows)
 
 
 def _outcome_bars(model: dict) -> str:
-    total = max(1, sum(g["count"] for g in model["groups"]))
+    groups = _rows(model.get("groups"))
+    total = max(1, sum(_count(g.get("count")) for g in groups))
     colors = {"target": "#34c487", "stop": "#ef5350",
               "timeout": "#f0b90b", "invalidation": "#9aa3b2",
               "open": "#38bdf8"}
     rows = []
-    for g in model["groups"]:
-        pct = 100.0 * g["count"] / total
+    for g in groups:
+        pct = 100.0 * _count(g.get("count")) / total
         rows.append(
-            f"<div class=\"row\"><span>{html.escape(g['title'])}</span>"
+            f"<div class=\"row\"><span>{_esc(g.get('title'))}</span>"
             f"<span class=\"bar\"><i style=\"width:{pct:.0f}%;"
-            f"background:{colors.get(g['code'], '#9aa3b2')}\"></i></span>"
-            f"<span class=\"n\">{g['count']}</span></div>")
+            f"background:{colors.get(g.get('code'), '#9aa3b2')}\"></i></span>"
+            f"<span class=\"n\">{_count(g.get('count'))}</span></div>")
     return ("<div class=\"mut\" style=\"margin-top:14px\">Outcomes — "
             "share of all trades</div>" + "\n".join(rows))
 
 
 def _group_cards(model: dict) -> str:
     cards = []
-    for g in model["groups"]:
-        sign = "+" if g["total_r"] >= 0 else ""
-        cls = "up" if g["total_r"] >= 0 else "dn"
+    for g in _rows(model.get("groups")):
+        total_r = _num(g.get("total_r"))
+        sign = "+" if total_r >= 0 else ""
+        cls = "up" if total_r >= 0 else "dn"
         cards.append(
             f"<div class=\"card\" data-spot style=\"margin-bottom:14px\">"
-            f"<h3>{html.escape(g['title'])} · {g['count']}</h3>"
-            f"<div class=\"mut\">{html.escape(g['meaning'])}</div>"
+            f"<h3>{_esc(g.get('title'))} · {_count(g.get('count'))}</h3>"
+            f"<div class=\"mut\">{_esc(g.get('meaning'))}</div>"
             f"<div style=\"margin-top:8px;font-family:var(--font-num);"
             f"font-size:18px\" class=\"{cls}\">{sign}"
-            f"{g['total_r']:.2f}R in total</div>"
-            f"<button class=\"cta\" data-filter=\"{g['code']}\">"
+            f"{total_r:.2f}R in total</div>"
+            f"<button class=\"cta\" data-filter=\"{_esc(g.get('code'))}\">"
             f"Show these trades →</button></div>")
     return "\n".join(cards)
 
 
 def _cand_rows(model: dict) -> str:
     out = []
-    for g in model["groups"]:
+    for g in _rows(model.get("groups")):
+        code = _esc(g.get("code"))
         out.append(
-            f"<tr class=\"grouphead\" data-group=\"{g['code']}\">"
-            f"<td colspan=\"8\">{html.escape(g['title'])} — "
-            f"{g['count']} trade(s) · {html.escape(g['meaning'])}</td></tr>")
-        for c in g["candidates"]:
-            r = float(c["r"])
+            f"<tr class=\"grouphead\" data-group=\"{code}\">"
+            f"<td colspan=\"8\">{_esc(g.get('title'))} — "
+            f"{_count(g.get('count'))} trade(s) · "
+            f"{_esc(g.get('meaning'))}</td></tr>")
+        for c in _rows(g.get("candidates")):
+            r = _num(c.get("r"))
             cls = "up" if r >= 0 else "dn"
             out.append(
-                f"<tr data-code=\"{g['code']}\" data-time=\"{c['time']}\">"
-                f"<td>{html.escape(str(c['time']))}</td>"
-                f"<td>{_fmt(c['entry'])}</td><td>{_fmt(c['stop'])}</td>"
-                f"<td>{'—' if c.get('target') is None else _fmt(c['target'])}</td>"
-                f"<td>{_fmt(c['atr'])}</td>"
+                f"<tr data-code=\"{code}\" "
+                f"data-time=\"{_esc(c.get('time'))}\">"
+                f"<td>{_esc(c.get('time'))}</td>"
+                f"<td>{_fmt(c.get('entry'))}</td>"
+                f"<td>{_fmt(c.get('stop'))}</td>"
+                f"<td>{'—' if c.get('target') is None else _fmt(c.get('target'))}</td>"
+                f"<td>{_fmt(c.get('atr'))}</td>"
                 f"<td class=\"{cls}\">{r:+.2f}R</td>"
-                f"<td>{c['hold']}</td>"
-                f"<td><span class=\"badge {g['code']}\">"
-                f"{html.escape(g['title'])}</span></td></tr>")
+                f"<td>{_count(c.get('hold'))}</td>"
+                f"<td><span class=\"badge {code}\">"
+                f"{_esc(g.get('title'))}</span></td></tr>")
     return "\n".join(out)
 
 
 def _reader_section(model: dict) -> str:
     """The reader evidence section, or its named absence."""
-    reader = model.get("reader")
-    if not reader or not reader.get("available"):
+    reader = model.get("reader") if isinstance(model, dict) else None
+    if not isinstance(reader, dict) or not reader.get("available"):
         line = (reader or {}).get(
             "verdict_line",
-            "Reader: no measurement on this page.")
-        return f'<p class="reader-verdict">{html.escape(line)}</p>'
+            "Reader: no measurement on this page.") \
+            if isinstance(reader, dict) else \
+            "Reader: no measurement on this page."
+        return f'<p class="reader-verdict">{_esc(line)}</p>'
     state_word = {"agree": "agrees", "conflict": "fights it",
                   "neutral": "no direction", "missing": "no data"}
     rows = []
-    for r in reader["rows"]:
-        poc = f"{r['poc']:,.1f}" if r.get("poc") is not None else "—"
-        ote = ("–".join(f"{v:,.1f}" for v in r["ote_band"])
-               if r.get("ote_band") else "—")
-        bias_cls = ("up" if r["bias_word"] == "long"
-                    else "dn" if r["bias_word"] == "short" else "")
+    for r in _rows(reader.get("rows")):
+        poc = f"{_num(r.get('poc')):,.1f}" \
+            if r.get("poc") is not None else "—"
+        band = r.get("ote_band")
+        ote = ("–".join(f"{_num(v):,.1f}" for v in band)
+               if isinstance(band, (list, tuple)) and band else "—")
+        bias_cls = ("up" if r.get("bias_word") == "long"
+                    else "dn" if r.get("bias_word") == "short" else "")
+        state = r.get("state")
         rows.append(
-            f"<tr><td>{r['tf']}</td>"
-            f"<td class=\"{bias_cls}\">{html.escape(r['bias_word'])}</td>"
-            f"<td>{html.escape(r['phase'] or '—')}</td>"
-            f"<td><span class=\"pillstate {r['state']}\">"
-            f"{state_word.get(r['state'], r['state'])}</span></td>"
+            f"<tr><td>{_esc(r.get('tf'))}</td>"
+            f"<td class=\"{bias_cls}\">{_esc(r.get('bias_word'))}</td>"
+            f"<td>{_esc(r.get('phase') or '—')}</td>"
+            f"<td><span class=\"pillstate {_esc(state)}\">"
+            f"{_esc(state_word.get(state, state))}</span></td>"
             f"<td>{poc}</td><td>{ote}</td>"
-            f"<td>{html.escape(r['reaction'] or '—')}</td></tr>")
+            f"<td>{_esc(r.get('reaction') or '—')}</td></tr>")
     lines = "".join(
-        f"<p>{html.escape(reader[k])}</p>"
+        f"<p>{_esc(reader[k])}</p>"
         for k in ("confluence_line", "entry_line", "validity_line")
         if reader.get(k))
     as_of = (f'<p class="mut">Read on closed bars as of '
-             f"{html.escape(str(reader['as_of']))} UTC.</p>"
+             f"{_esc(reader.get('as_of'))} UTC.</p>"
              if reader.get("as_of") else "")
     return (
         f'<p class="reader-verdict">'
-        f"{html.escape(reader['verdict_line'])}</p>"
+        f"{_esc(reader.get('verdict_line'))}</p>"
         f'<div class="reader-lines">{lines}</div>'
         f'<div class="tblwrap"><table class="reader"><thead><tr>'
         f"<th>Timeframe</th><th>Bias</th><th>Phase</th><th>State</th>"
@@ -920,18 +958,29 @@ def _coverage_section(model: dict) -> str:
     unchanged; shares/widths are proportions of those numbers.
     Only present sessions get table rows; absent sessions
     collapse into the tracker cells + one named line."""
-    cov = model.get("coverage")
-    if not cov:
+    cov = model.get("coverage") if isinstance(model, dict) else None
+    if not isinstance(cov, dict) or not cov:
         return ('<p class="reader-verdict">Coverage: no '
                 'measurement on this page.</p>')
-    sessions = cov.get("sessions") or []
+    # Normalize once: every sink below reads plain/counts/total_r
+    # directly, so junk here crashed or printed NaN in the table.
+    sessions = [{
+        **row,
+        "plain": str(row.get("plain") or row.get("session") or ""),
+        "candidates": _count(row.get("candidates")),
+        "finished": _count(row.get("finished")),
+        "total_r": _num(row.get("total_r")),
+        "expectancy": (None if row.get("expectancy") is None
+                       else _num(row.get("expectancy"))),
+    } for row in _rows(cov.get("sessions"))]
     present = [s for s in sessions if s.get("present")]
-    absent = cov.get("absent_sessions") or []
-    total = sum(s["candidates"] for s in sessions)
-    finished = sum(s["finished"] for s in sessions)
+    absent = cov.get("absent_sessions")
+    absent = absent if isinstance(absent, (list, tuple)) else []
+    total = sum(_count(s.get("candidates")) for s in sessions)
+    finished = sum(_count(s.get("finished")) for s in sessions)
     canonical = [s for s in sessions
-                 if s["session"] in _SESSION_COLORS
-                 and s["session"] != "unknown"]
+                 if s.get("session") in _SESSION_COLORS
+                 and s.get("session") != "unknown"]
     present_canonical = sum(1 for s in canonical
                             if s.get("present"))
     verdict = (f'<p class="reader-verdict">'
@@ -960,9 +1009,10 @@ def _coverage_section(model: dict) -> str:
     tracker = ""
     if cells:
         blind_names = ", ".join(
-            html.escape(s["plain"]) for s in canonical
-            if not s.get("present"))
-        label = (f"Session tracker: {present_canonical} of "
+            s["plain"] for s in canonical
+            if not s.get("present"))  # label escapes the whole attr
+        label = html.escape(
+            f"Session tracker: {present_canonical} of "
                  f"{len(canonical)} sessions have candidates"
                  + (f"; blind in {blind_names}" if blind_names
                     else ""))
@@ -1049,92 +1099,98 @@ def _coverage_section(model: dict) -> str:
         absent_line = (
             '<p class="mut">No candidate constructed in '
             + html.escape(", ".join(
-                SESSION_PLAIN.get(s, s) for s in absent))
+                str(SESSION_PLAIN.get(s, s))
+                if isinstance(s, str) else str(s) for s in absent))
             + " — blind there on this replay.</p>")
     return verdict + kpis + catbar + tracker + table + absent_line
 
 
-def build_signal_web_page(model: dict) -> str:
-    """The self-contained signal-web page for a model dict."""
+def build_signal_web_page(model) -> str:
+    """The self-contained signal-web page for a model dict.
+
+    Total on a degenerate model (absent sections read as their
+    named absence, numbers finite or zero) and single-pass
+    placeholder substitution: sequential ``str.replace`` let a
+    payload string containing e.g. ``%%N%%`` be rewritten by a
+    later replacement — placeholder injection corrupting the
+    embedded model JSON.
+    """
+    if not isinstance(model, dict):
+        model = {}
     lwc = _LWC_BUNDLE.read_text(encoding="utf-8")
-    s = model["summary"]
-    h1 = model["h1"]
-    page = _PAGE_TEMPLATE
-    page = page.replace("%%MODEL_JSON%%",
-                        dumps_for_html(model, separators=(",", ":")))
-    page = page.replace("%%LWC%%", lwc)
-    page = page.replace("%%SYMBOL%%", html.escape(model["symbol"]))
-    page = page.replace("%%PLAYBOOK%%", html.escape(model["playbook"]))
-    page = page.replace("%%AS_OF%%", html.escape(str(model["as_of"])))
-    page = page.replace("%%N%%", str(s["n"]))
-    page = page.replace("%%WINS%%", str(s["wins"]))
-    page = page.replace("%%VERDICT%%",
-                        html.escape(str(model["verdict"])))
-    page = page.replace("%%VERDICT_CLASS%%",
-                        "take" if model["verdict"] == "TAKE" else "hold")
-    page = page.replace("%%VERDICT_LINE%%",
-                        html.escape(model["verdict_line"]))
-    page = page.replace("%%EXP%%", f"{s['expectancy']:.2f}")
-    page = page.replace("%%EXP_CLASS%%",
-                        "up" if s["expectancy"] >= 0 else "dn")
-    page = page.replace("%%TOTAL_R%%", f"{s['total_r']:.2f}")
-    page = page.replace("%%TOTAL_CLASS%%",
-                        "up" if s["total_r"] >= 0 else "dn")
-    page = page.replace("%%WIN_PCT%%", f"{100.0 * s['win_rate']:.0f}")
-    pf = s["profit_factor"]
-    page = page.replace("%%PF%%", "∞" if pf == float("inf")
-                        else f"{pf:.2f}")
-    page = page.replace("%%LAST_CLOSE%%",
-                        f"{h1['last_close']:.2f}"
-                        if h1["last_close"] is not None else "0")
-    page = page.replace("%%H1_ATR%%",
-                        f"{h1['atr']:.2f}" if h1["atr"] is not None
-                        else "0")
-    page = page.replace("%%H1_RSI%%",
-                        f"{h1['rsi']:.0f}" if h1["rsi"] is not None
-                        else "0")
-    page = page.replace("%%HUB_ROWS%%", _hub_rows(model))
-    page = page.replace(
-        "%%READER_LINE%%",
-        html.escape(str(model.get("reader_line")
-                        or "reader: not measured in this export")))
-    page = page.replace("%%READER_SECTION%%", _reader_section(model))
-    page = page.replace("%%EVIDENCE_SECTION%%",
-                        _evidence_section(model))
-    page = page.replace("%%COVERAGE_SECTION%%",
-                        _coverage_section(model))
-    page = page.replace("%%OUTCOME_BARS%%", _outcome_bars(model))
-    page = page.replace("%%GROUP_CARDS%%", _group_cards(model))
-    page = page.replace("%%CAND_ROWS%%", _cand_rows(model))
-    page = page.replace("%%TF_BUTTONS%%", "".join(
-        f"<button class=\"tf{' on' if tf == 'H1' else ''}\" "
-        f"data-tf=\"{tf}\">{tf}</button>" for tf in CHART_TFS))
-    page = page.replace("%%FILTER_BUTTONS%%", "".join(
-        [(f"<button class=\"flt on\" data-code=\"all\">All "
-          f"({model['candidate_count']})</button>")] +
-        [f"<button class=\"flt\" data-code=\"{g['code']}\">"
-         f"{html.escape(g['title'])} ({g['count']})</button>"
-         for g in model["groups"]]))
-    page = page.replace("%%TABLE_CAPTION%%",
-                        f"{model['candidate_count']} trades from the "
-                        f"{html.escape(model['playbook'])} route, "
-                        f"grouped by outcome, oldest first inside each "
-                        f"group.")
-    fib_note = ("Fib 0–1.2 " + html.escape(model["fib_note"])
-                if model["fib"] else "No fib: " +
-                html.escape(model["fib_note"]))
-    levels = model["session_levels"]
-    level_note = (f"{len(levels)} named session level(s) drawn"
-                  if levels else "no named session level measured")
-    page = page.replace("%%FIB_NOTE%%", fib_note)
-    page = page.replace("%%LEVEL_NOTE%%", level_note)
-    page = page.replace("%%DATA_LINE%%",
-                        f"Replay of the {html.escape(model['playbook'])} "
-                        f"route on the export ending "
-                        f"{html.escape(str(model['as_of']))} UTC — "
-                        f"{model['candidate_count']} trades, "
-                        f"{s['n']} finished. ")
-    return page
+    summary = model.get("summary")
+    s = summary if isinstance(summary, dict) else {}
+    h1_raw = model.get("h1")
+    h1 = h1_raw if isinstance(h1_raw, dict) else {}
+    groups = _rows(model.get("groups"))
+    candidate_count = _count(model.get("candidate_count"))
+    playbook = _esc(model.get("playbook"))
+    as_of = _esc(model.get("as_of"))
+    exp = _num(s.get("expectancy"))
+    total_r = _num(s.get("total_r"))
+    pf = s.get("profit_factor")
+    pf_text = "∞" if pf == float("inf") else f"{_num(pf):.2f}"
+    levels = model.get("session_levels")
+    fib_note = ("Fib 0–1.2 " + _esc(model.get("fib_note"))
+                if model.get("fib") else "No fib: " +
+                _esc(model.get("fib_note")))
+    values = {
+        "MODEL_JSON": dumps_for_html(model, separators=(",", ":")),
+        "LWC": lwc,
+        "SYMBOL": _esc(model.get("symbol")),
+        "PLAYBOOK": playbook,
+        "AS_OF": as_of,
+        "N": str(_count(s.get("n"))),
+        "WINS": str(_count(s.get("wins"))),
+        "VERDICT": _esc(model.get("verdict")),
+        "VERDICT_CLASS": "take" if model.get("verdict") == "TAKE"
+                         else "hold",
+        "VERDICT_LINE": _esc(model.get("verdict_line")),
+        "EXP": f"{exp:.2f}",
+        "EXP_CLASS": "up" if exp >= 0 else "dn",
+        "TOTAL_R": f"{total_r:.2f}",
+        "TOTAL_CLASS": "up" if total_r >= 0 else "dn",
+        "WIN_PCT": f"{100.0 * _num(s.get('win_rate')):.0f}",
+        "PF": pf_text,
+        "LAST_CLOSE": f"{_num(h1.get('last_close')):.2f}"
+                      if h1.get("last_close") is not None else "0",
+        "H1_ATR": f"{_num(h1.get('atr')):.2f}"
+                  if h1.get("atr") is not None else "0",
+        "H1_RSI": f"{_num(h1.get('rsi')):.0f}"
+                  if h1.get("rsi") is not None else "0",
+        "HUB_ROWS": _hub_rows(model),
+        "READER_LINE": _esc(model.get("reader_line")
+                            or "reader: not measured in this export"),
+        "READER_SECTION": _reader_section(model),
+        "EVIDENCE_SECTION": _evidence_section(model),
+        "COVERAGE_SECTION": _coverage_section(model),
+        "OUTCOME_BARS": _outcome_bars(model),
+        "GROUP_CARDS": _group_cards(model),
+        "CAND_ROWS": _cand_rows(model),
+        "TF_BUTTONS": "".join(
+            f"<button class=\"tf{' on' if tf == 'H1' else ''}\" "
+            f"data-tf=\"{tf}\">{tf}</button>" for tf in CHART_TFS),
+        "FILTER_BUTTONS": "".join(
+            [(f"<button class=\"flt on\" data-code=\"all\">All "
+              f"({candidate_count})</button>")] +
+            [f"<button class=\"flt\" data-code=\"{_esc(g.get('code'))}\">"
+             f"{_esc(g.get('title'))} ({_count(g.get('count'))})</button>"
+             for g in groups]),
+        "TABLE_CAPTION": (
+            f"{candidate_count} trades from the {playbook} route, "
+            f"grouped by outcome, oldest first inside each group."),
+        "FIB_NOTE": fib_note,
+        "LEVEL_NOTE": (f"{len(levels)} named session level(s) drawn"
+                       if isinstance(levels, (list, tuple)) and levels
+                       else "no named session level measured"),
+        "DATA_LINE": (
+            f"Replay of the {playbook} route on the export ending "
+            f"{as_of} UTC — {candidate_count} trades, "
+            f"{_count(s.get('n'))} finished. "),
+    }
+    return re.sub(r"%%([A-Z0-9_]+)%%",
+                  lambda m: values.get(m.group(1), m.group(0)),
+                  _PAGE_TEMPLATE)
 
 
 def load_export_frames(export_dir) -> dict:

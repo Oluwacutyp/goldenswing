@@ -39,6 +39,7 @@ as a result.
 from __future__ import annotations
 
 import html
+import math
 
 from .safe_json import dumps_strict
 
@@ -76,22 +77,43 @@ text-transform:uppercase}
 """
 
 
+def _num(value, default=0.0) -> float:
+    """Finite float or the default: NaN is absent, never a verdict."""
+    if isinstance(value, bool):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def _count(value) -> int:
+    return max(0, int(_num(value)))
+
+
 def _cls(v: float) -> str:
     return "up" if v > 0 else "down" if v < 0 else ""
 
 
-def _split_table(title: str, split: dict) -> str:
-    rows = [(k, v) for k, v in sorted(split.items())
-            if v.get("closed")]
+def _split_table(title: str, split) -> str:
+    if not isinstance(split, dict):
+        return ""
+    rows = [(k, v) for k, v in sorted(split.items(), key=lambda kv: str(kv[0]))
+            if isinstance(v, dict) and _count(v.get("closed"))]
     if not rows:
         return ""
-    body = "".join(
-        f"<tr><td>{html.escape(str(k))}</td>"
-        f"<td>{v['closed']}</td>"
-        f"<td class='{_cls(v['expectancy'])}'>"
-        f"{v['expectancy']:+.3f}R</td>"
-        f"<td>{v['win_rate']:.0%}</td></tr>"
-        for k, v in rows)
+    def _row(k, v):
+        exp = _num(v.get("expectancy"), None)
+        win = _num(v.get("win_rate"), None)
+        return (
+            f"<tr><td>{html.escape(str(k))}</td>"
+            f"<td>{_count(v.get('closed'))}</td>"
+            f"<td class='{_cls(exp or 0.0)}'>"
+            f"{'—' if exp is None else f'{exp:+.3f}R'}</td>"
+            f"<td>{'—' if win is None else f'{win:.0%}'}</td></tr>")
+
+    body = "".join(_row(k, v) for k, v in rows)
     return (f"<h2>{html.escape(title)}</h2><table><tr><th>Name</th>"
             f"<th>Closed</th><th>Expectancy</th><th>Win rate</th>"
             f"</tr>{body}</table>")
@@ -99,20 +121,28 @@ def _split_table(title: str, split: dict) -> str:
 
 def render_desk_web(stats: dict, *, day: str = "") -> str:
     """One self-contained HTML page from the desk ledger stats."""
-    closed = int(stats.get("closed") or 0)
-    exp = float(stats.get("expectancy") or 0.0)
-    if closed:
+    if not isinstance(stats, dict):
+        stats = {}
+    closed = _count(stats.get("closed"))
+    exp = _num(stats.get("expectancy"), None)
+    if closed and exp is not None:
         verdict = (f"Desk expectancy {exp:+.3f}R "
                    f"over {closed} closed")
         vcls = _cls(exp)
+    elif closed:
+        # Closed trades but no measured expectancy: say so, never
+        # +0.000R dressed as a result.
+        verdict = (f"Desk closed {closed} — "
+                   f"expectancy not measured")
+        vcls = ""
     else:
         verdict = "No closed trades yet — desk is measuring"
         vcls = ""
-    evaluated = int(stats.get("evaluated") or 0)
-    proposed = int(stats.get("proposed") or 0)
-    part = float(stats.get("participation_rate") or 0.0)
-    missed = int(stats.get("missed") or 0)
-    justified = int(stats.get("justified") or 0)
+    evaluated = _count(stats.get("evaluated"))
+    proposed = _count(stats.get("proposed"))
+    part = _num(stats.get("participation_rate"))
+    missed = _count(stats.get("missed"))
+    justified = _count(stats.get("justified"))
     kpis = [
         ("Evaluated", f"{evaluated}"),
         ("Proposed", f"{proposed}"),
@@ -131,7 +161,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         + _split_table("Expectancy by playbook",
                        stats.get("by_playbook") or {}))
     payload = html.escape(dumps_strict(stats, sort_keys=True))
-    day_line = f" · {html.escape(day)}" if day else ""
+    day_line = f" · {html.escape(str(day))}" if day else ""
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

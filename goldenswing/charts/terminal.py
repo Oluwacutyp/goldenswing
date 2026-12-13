@@ -62,6 +62,8 @@ reference chart); dark theme is the amber-on-black terminal.
 """
 from __future__ import annotations
 
+import html
+
 TERMINAL_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -149,6 +151,8 @@ function setTheme(name){PAL=PALETTES[name];UP=PAL.UP;DN=PAL.DN;GOLD=PAL.GOLD;TXT
 let tf='H1',bars=[],sessions=[],studies=null,status=null,structure=null,mtf=null;
 let start=0,end=0,hover=-1,dragX=null,before=null,xDiv=1;
 function ov(id){return document.getElementById(id).checked}
+function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
+  c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 const OV_MAP={'ov-slevels':'session_levels','ov-srange':'session_range','ov-path':'expected_path','ov-swings':'swings','ov-breaks':'breaks','ov-fvg':'fvgs','ov-liq':'liquidity','ov-vol':'volatility'};
 function overlayParam(){return Object.keys(OV_MAP).filter(id=>ov(id)).map(id=>OV_MAP[id]).join(',');}
 function fmt(x){return x.toLocaleString(undefined,{minimumFractionDigits:1,maximumFractionDigits:1})}
@@ -295,11 +299,11 @@ function showFresh(){const el=document.getElementById('fresh');
   if(!status){el.textContent='Connecting…';return;}
   const s=status.tfs[tf];
   let hist='';
-  if(before){hist=' · viewing up to '+before.replace('T',' ')+' (historical)';}
-  if(!status.market_open){el.innerHTML='MARKET CLOSED · last '+tf+' bar '+(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
+  if(before){hist=' · viewing up to '+esc(before.replace('T',' '))+' (historical)';}
+  if(!status.market_open){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
   else if(!s){el.textContent='No '+tf+' bars from the engine.'+hist;}
-  else if(s.stale){el.innerHTML='<span class="stale">STALE · '+tf+' last bar '+s.last_bar+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
-  else{el.innerHTML='<span class="live">LIVE · '+tf+' last bar '+s.last_bar+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
+  else if(s.stale){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
+  else{el.innerHTML='<span class="live">LIVE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   const pv=document.getElementById('prov');
   if(studies&&studies.signal){pv.textContent='Studies from latest signal '+studies.signal+' at '+studies.signal_time+'.';}
   else{pv.textContent='No signal studies yet — candles + sessions only.';}
@@ -315,8 +319,8 @@ function showMtf(){const el=document.getElementById('mtf');if(!mtf)return;
   Object.keys(mtf.tfs).forEach(t=>{
     const s=mtf.tfs[t];const chip=document.createElement('span');
     chip.className='chip'+(t===tf?' on':'');
-    if(!s.available){chip.innerHTML='<span class="t">'+t+'</span> · unavailable';}
-    else{chip.innerHTML='<span class="t">'+t+'</span> · '+s.trend+' · '+s.regime;}
+    if(!s.available){chip.innerHTML='<span class="t">'+esc(t)+'</span> · unavailable';}
+    else{chip.innerHTML='<span class="t">'+esc(t)+'</span> · '+esc(s.trend)+' · '+esc(s.regime);}
     chip.addEventListener('click',()=>loadTF(t,false));
     el.appendChild(chip);});}
 async function loadTF(t,keepWin){tf=t;
@@ -408,4 +412,8 @@ loadTF('H1',false);poll();setInterval(poll,30000);
 
 def build_terminal_page(*, instrument: str = "XAUUSD") -> str:
     """The terminal page with the instrument baked into the title."""
-    return TERMINAL_PAGE.replace("__INSTRUMENT__", instrument)
+    # The instrument is config text interpolated into HTML: an
+    # unescaped "</span><script>…" symbol was stored XSS on the
+    # owner's own terminal page.
+    return TERMINAL_PAGE.replace(
+        "__INSTRUMENT__", html.escape(str(instrument)))

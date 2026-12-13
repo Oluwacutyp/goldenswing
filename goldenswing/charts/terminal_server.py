@@ -94,7 +94,7 @@ ALL_OVERLAYS = ("session_levels", "session_range", "expected_path",
                 "swings", "breaks", "liquidity", "fvgs", "volatility")
 
 
-def filter_structure(structure: dict, overlays) -> dict:
+def filter_structure(structure, overlays) -> dict:
     """Return the structure payload carrying only `overlays` groups.
 
     Unrequested list groups come back empty; the session range
@@ -104,8 +104,8 @@ def filter_structure(structure: dict, overlays) -> dict:
     facts, never filtered — a group that could not be measured
     still says so.
     """
-    wanted = set(overlays)
-    out = dict(structure)
+    wanted = set(overlays or ())
+    out = dict(structure) if isinstance(structure, dict) else {}
     for key in ("swings", "breaks", "liquidity", "fvgs",
                 "session_levels"):
         if key not in wanted:
@@ -125,6 +125,11 @@ def bars_to_rows(frame) -> list:
     A sixth element (volume) rides along when the frame carries
     a volume column; rows stay five elements otherwise.
     """
+    if frame is None or not hasattr(frame, "iloc") \
+            or not hasattr(frame, "columns"):
+        return []
+    if not {"open", "high", "low", "close"} <= set(frame.columns):
+        return []
     vol_col = next((c for c in ("tick_volume", "volume",
                                 "real_volume") if c in frame), None)
     rows = []
@@ -143,6 +148,8 @@ def bars_to_rows(frame) -> list:
 
 def session_spans(frame) -> list:
     """Killzone runs over the capped window, as [start_i, end_i]."""
+    if frame is None or not hasattr(frame, "iloc"):
+        return []
     view = frame.iloc[-_BARS_CAP:]
     spans = []
     run_start = None
@@ -161,8 +168,8 @@ def session_spans(frame) -> list:
     return spans
 
 
-def _parse_iso(value: str | None):
-    if not value:
+def _parse_iso(value):
+    if not isinstance(value, str) or not value:
         return None
     try:
         dt = datetime.fromisoformat(value)
@@ -176,12 +183,23 @@ def _parse_iso(value: str | None):
 def compute_status(*, server_time: str, market_open: bool,
                    last_bars: dict, now: datetime | None = None) -> dict:
     """Freshness payload: per-TF last bar, age, and stale flag."""
-    now = now or datetime.now(timezone.utc)
+    if not isinstance(now, datetime):
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    # Exactly True is open: bool("false") read a closed market open.
+    market_open = market_open is True
+    if not isinstance(last_bars, dict):
+        last_bars = {}
     tfs = {}
     for tf in TF_ORDER:
         last = last_bars.get(tf)
+        if not isinstance(last, str):
+            last = None
         last_dt = _parse_iso(last)
         age = (now - last_dt).total_seconds() if last_dt else None
+        if age is not None and age < 0:
+            age = None  # future-stamped bar: age unknown, never negative
         stale = bool(market_open and age is not None
                      and age > 2 * TF_INTERVALS[tf])
         tfs[tf] = {"last_bar": last, "age_s": age, "stale": stale}
@@ -189,32 +207,112 @@ def compute_status(*, server_time: str, market_open: bool,
             "tfs": tfs}
 
 
-def make_handler(provider, instrument: str):
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
+_SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cache-Control", "no-store"),
+    ("Content-Security-Policy",
+     ("default-src 'self'; script-src 'unsafe-inline'; "
+      "style-src 'unsafe-inline'; img-src 'self' data:; "
+      "connect-src 'self'; frame-ancestors 'none'; "
+      "base-uri 'none'; form-action 'self'")),
+)
+
+
+def _host_allowed(host_header, bound_host: str) -> bool:
+    """DNS-rebinding guard.
+
+    Bound to loopback, a browser tricked by a rebinding domain
+    still sends that domain in Host — refuse anything that is
+    not a loopback name (or the bound host). A wildcard bind is
+    the owner's explicit LAN exposure; Host cannot protect it.
+    A missing Host (HTTP/1.0 local tools) is allowed: browsers
+    always send one, so its absence is not the attack shape.
+    """
+    if bound_host in _WILDCARD_HOSTS:
+        return True
+    if host_header is None or not str(host_header).strip():
+        return True
+    host = str(host_header).strip().lower()
+    if host.startswith("["):  # [::1]:8899
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host in _LOOPBACK_HOSTS or host == bound_host.lower()
+
+
+def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
     """Build the request handler class bound to one provider."""
 
     class TerminalHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        server_version = "GoldenSwing"
+        sys_version = ""
+        # A stalled client must not pin a thread forever.
+        timeout = 10
 
         def log_message(self, *args):  # keep the engine log clean
             pass
 
-        def _send_json(self, code: int, payload: dict) -> None:
-            body = dumps_strict(payload).encode()
+        def _guard(self) -> bool:
+            """Host + size gate shared by every method."""
+            if len(self.path or "") > 8192:
+                self.close_connection = True
+                self._send_json(414, {"error": "path too long"})
+                return False
+            if not _host_allowed(self.headers.get("Host"), bound_host):
+                self.close_connection = True
+                self._send_json(403, {"error": "host not allowed"})
+                return False
+            return True
+
+        def _send(self, code: int, data: bytes,
+                  content_type: str) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            for name, value in _SECURITY_HEADERS:
+                self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            self._send(code, dumps_strict(payload).encode(),
+                       "application/json")
 
         def _send_html(self, code: int, body: str) -> None:
-            data = body.encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            self._send(code, body.encode(),
+                       "text/html; charset=utf-8")
 
         def do_GET(self):  # noqa: N802 - stdlib handler name
+            if not self._guard():
+                return
+            # A GET body is never read; leftover bytes would poison
+            # the next request on a keep-alive connection.
+            try:
+                if int(self.headers.get("Content-Length") or 0) > 0:
+                    self.close_connection = True
+            except ValueError:
+                self.close_connection = True
+            try:
+                self._do_get()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception:  # noqa: BLE001 — never drop the socket
+                # Provider junk used to reset the connection with no
+                # response at all; answer a generic 500 instead and
+                # never leak internals (paths, journal locations).
+                self.close_connection = True
+                try:
+                    self._send_json(500, {"error": "internal error"})
+                except Exception:  # noqa: BLE001, S110 — socket gone
+                    pass
+
+        def _do_get(self):
             parsed = urlparse(self.path)
             path = parsed.path
             if path == "/":
@@ -240,9 +338,9 @@ def make_handler(provider, instrument: str):
                         "<h1>GoldenSwing — evidence map</h1>"
                         + body + "</body></html>")
                     self._send_html(200, page)
-                except Exception as exc:  # noqa: BLE001
-                    self._send_json(
-                        500, {"error": f"evidence: {exc}"})
+                except Exception:  # noqa: BLE001
+                    self._send_json(500, {"error": "evidence "
+                                                  "unavailable"})
                 return
             if path == "/api/frames":
                 tf = (parse_qs(parsed.query).get("tf") or [None])[0]
@@ -278,18 +376,23 @@ def make_handler(provider, instrument: str):
                         return
                 try:
                     frame = provider.frames(tf)
-                except Exception as exc:
-                    self._send_json(500, {"error": f"provider: {exc}"})
+                except Exception:
+                    self._send_json(500, {"error": "provider error"})
                     return
-                if frame is None or len(frame) == 0:
+                if frame is None or not hasattr(frame, "iloc") \
+                        or not hasattr(frame, "index"):
+                    self._send_json(404, {"error": f"no bars for {tf}"})
+                    return
+                if len(frame) == 0:
                     self._send_json(404, {"error": f"no bars for {tf}"})
                     return
                 if before is not None:
                     try:
                         frame = frame.loc[frame.index <= before]
-                    except Exception as exc:
+                    except Exception:
                         self._send_json(
-                            500, {"error": f"before slice: {exc}"})
+                            400, {"error": "before does not slice "
+                                           "this frame"})
                         return
                     if len(frame) == 0:
                         self._send_json(
@@ -312,7 +415,7 @@ def make_handler(provider, instrument: str):
                     studies = None
                 try:
                     structure = measure_workspace(frame)
-                except Exception as exc:
+                except Exception:
                     structure = {"as_of": None, "bars": len(frame),
                                  "swings": [], "breaks": [],
                                  "liquidity": [], "fvgs": [],
@@ -322,7 +425,8 @@ def make_handler(provider, instrument: str):
                                  "volatility": {"regime": "unknown"},
                                  "expected_path": None,
                                  "missing": [{"what": "structure",
-                                              "reason": str(exc)}]}
+                                              "reason": "measure "
+                                              "failed"}]}
                 structure = filter_structure(structure, overlays)
                 self._send_json(200, {
                     "tf": tf, "bars": bars_to_rows(frame),
@@ -335,32 +439,39 @@ def make_handler(provider, instrument: str):
                 for tf in TF_ORDER:
                     try:
                         frame = provider.frames(tf)
-                    except Exception as exc:
+                    except Exception:
                         states[tf] = {"tf": tf, "available": False,
-                                      "reason": f"provider: {exc}"}
+                                      "reason": "provider error"}
                         continue
-                    if frame is None or len(frame) == 0:
+                    if frame is None or not hasattr(frame, "iloc") \
+                            or len(frame) == 0:
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "no bars"}
                         continue
                     try:
                         states[tf] = mtf_state(frame, tf=tf)
-                    except Exception as exc:
+                    except Exception:
                         states[tf] = {"tf": tf, "available": False,
-                                      "reason": str(exc)}
+                                      "reason": "measure failed"}
                 self._send_json(200, {"tfs": states})
                 return
             if path == "/api/status":
                 try:
                     raw = provider.status()
-                except Exception as exc:
-                    self._send_json(500, {"error": f"provider: {exc}"})
+                except Exception:
+                    self._send_json(500, {"error": "provider error"})
                     return
+                if not isinstance(raw, dict):
+                    self._send_json(500, {"error": "provider error"})
+                    return
+                tfs_raw = raw.get("tfs")
                 payload = compute_status(
-                    server_time=raw.get("server_time", ""),
-                    market_open=bool(raw.get("market_open", False)),
-                    last_bars={tf: (raw.get("tfs") or {}).get(tf)
-                               for tf in TF_ORDER})
+                    server_time=raw.get("server_time")
+                    if isinstance(raw.get("server_time"), str) else "",
+                    market_open=raw.get("market_open") is True,
+                    last_bars={tf: tfs_raw.get(tf)
+                               for tf in TF_ORDER}
+                    if isinstance(tfs_raw, dict) else {})
                 payload["instrument"] = instrument
                 self._send_json(200, payload)
                 return
@@ -371,15 +482,37 @@ def make_handler(provider, instrument: str):
                         404, {"error": "divergences not wired"})
                     return
                 try:
-                    rows = hook() or []
-                except Exception as exc:  # noqa: BLE001 — provider read
-                    self._send_json(500, {"error": f"provider: {exc}"})
+                    rows = hook()
+                except Exception:  # noqa: BLE001 — provider read
+                    self._send_json(500, {"error": "provider error"})
+                    return
+                if rows is None:
+                    rows = []
+                if not isinstance(rows, (list, tuple)):
+                    self._send_json(500, {"error": "provider error"})
                     return
                 self._send_json(200, {"divergences": list(rows)})
                 return
             self._send_json(404, {"error": "unknown path"})
 
         def do_POST(self):  # noqa: N802 - stdlib handler name
+            if not self._guard():
+                return
+            # The one write is never keep-alive: unread/extra body
+            # bytes cannot smuggle a second request.
+            self.close_connection = True
+            try:
+                self._do_post()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception:  # noqa: BLE001
+                try:
+                    self._send_json(500, {"status": "error",
+                                          "error": "internal error"})
+                except Exception:  # noqa: BLE001, S110 — socket gone
+                    pass
+
+        def _do_post(self):
             # The one write: divergence clearance, and only when the
             # provider wired the hook. Everything else stays 405 —
             # the read-only boundary is the default, not a promise.
@@ -411,14 +544,25 @@ def make_handler(provider, instrument: str):
                 self._send_json(500, {"status": "error",
                                       "error": "internal error"})
                 return
-            self._send_json(int(code), dict(payload))
+            if isinstance(code, bool) or not isinstance(code, int) \
+                    or not 100 <= code <= 599 \
+                    or not isinstance(payload, dict):
+                self._send_json(500, {"status": "error",
+                                      "error": "internal error"})
+                return
+            self._send_json(code, payload)
 
         def _method_not_allowed(self) -> None:
+            if not self._guard():
+                return
+            self.close_connection = True
             self._send_json(405, {"error": "terminal is read-only"})
 
         do_PUT = _method_not_allowed  # noqa: N802
         do_DELETE = _method_not_allowed  # noqa: N802
         do_PATCH = _method_not_allowed  # noqa: N802
+        do_HEAD = _method_not_allowed
+        do_OPTIONS = _method_not_allowed
 
     return TerminalHandler
 
@@ -428,25 +572,51 @@ class TerminalServer:
 
     def __init__(self, provider, *, host: str = "127.0.0.1",
                  port: int = 8899, instrument: str = "XAUUSD"):
-        self._httpd = ThreadingHTTPServer(
-            (host, port), make_handler(provider, instrument))
-        self._httpd.daemon_threads = True
-        self.host = host
+        # host="" binds EVERY interface in socketserver — a blank
+        # config must never silently become LAN exposure.
+        if not isinstance(host, str) or not host.strip():
+            raise ValueError("terminal host must be a non-empty string")
+        if isinstance(port, bool) or not isinstance(port, int) \
+                or not 0 <= port <= 65535:
+            raise ValueError("terminal port must be an int in [0, 65535]")
+        self._provider = provider
+        self._instrument = instrument
+        self.host = host.strip()
+        self._requested_port = port
+        self._httpd = self._bind()
         self.port = self._httpd.server_address[1]
         self._thread: Thread | None = None
+        self._closed = False
+
+    def _bind(self):
+        httpd = ThreadingHTTPServer(
+            (self.host, self._requested_port),
+            make_handler(self._provider, self._instrument, self.host))
+        httpd.daemon_threads = True
+        return httpd
 
     @property
     def url(self) -> str:
-        return f"http://{self.host}:{self.port}/"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host}:{self.port}/"
 
     @property
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
     def start(self) -> str:
-        """Start serving in a daemon thread; idempotent."""
+        """Start serving in a daemon thread; idempotent.
+
+        Restarting after stop() rebinds: serving on the closed
+        socket died in the thread while start() still returned
+        the URL as if live.
+        """
         if self.running:
             return self.url
+        if self._closed:
+            self._httpd = self._bind()
+            self.port = self._httpd.server_address[1]
+            self._closed = False
         self._thread = Thread(target=self._httpd.serve_forever,
                               kwargs={"poll_interval": 0.25},
                               daemon=True)
@@ -454,9 +624,11 @@ class TerminalServer:
         return self.url
 
     def stop(self) -> None:
-        """Stop serving; safe to call when never started."""
-        if self._thread is None:
+        """Stop serving; safe to call when never started, twice."""
+        if self._closed:
             return
-        self._httpd.shutdown()
+        self._closed = True
+        if self._thread is not None:
+            self._httpd.shutdown()
+            self._thread = None
         self._httpd.server_close()
-        self._thread = None

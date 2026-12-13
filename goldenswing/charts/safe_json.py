@@ -37,6 +37,8 @@ def dumps_for_html(obj, **kw) -> str:
 
 
 def _finite(value) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -53,8 +55,12 @@ def clean_bar_dicts(bars) -> list:
     """
     by_time = {}
     for bar in bars or []:
+        if not isinstance(bar, dict):
+            continue
         t = bar.get("time")
-        if t is None:
+        if t is None or isinstance(t, bool):
+            continue
+        if isinstance(t, float) and not math.isfinite(t):
             continue
         ohlc = [_finite(bar.get(k))
                 for k in ("open", "high", "low", "close")]
@@ -65,24 +71,38 @@ def clean_bar_dicts(bars) -> list:
         vol = _finite(bar.get("volume"))
         if "volume" in clean:
             clean["volume"] = vol if vol is not None and vol > 0 else 0.0
-        by_time[t] = clean
-    return [by_time[t] for t in sorted(by_time)]
+        try:
+            by_time[t] = clean
+        except TypeError:  # unhashable time — absent bar
+            continue
+    try:
+        ordered = sorted(by_time)
+    except TypeError:  # mixed time types — string order, never crash
+        ordered = sorted(by_time, key=str)
+    return [by_time[t] for t in ordered]
 
 
 def clean_bar_rows(rows) -> list:
     """Row-form bars ``[time, o, h, l, c, ...]``, same contract."""
     by_time = {}
     for row in rows or []:
-        if not row:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        if row[0] is None or isinstance(row[0], bool):
+            continue
+        if isinstance(row[0], float) and not math.isfinite(row[0]):
             continue
         ohlc = [_finite(v) for v in row[1:5]]
-        if len(ohlc) < 4 or any(v is None for v in ohlc):
+        if any(v is None for v in ohlc):
             continue
         clean = [row[0], *ohlc, *row[5:]]
         if len(clean) > 5:
             vol = _finite(clean[5])
             clean[5] = vol if vol is not None and vol > 0 else None
-        by_time[row[0]] = clean
+        try:
+            by_time[row[0]] = clean
+        except TypeError:  # unhashable time — absent bar
+            continue
     try:
         ordered = sorted(by_time)
     except TypeError:  # mixed time types — ISO strings sort true
