@@ -41,6 +41,8 @@ replacement for the live counters).
 """
 from __future__ import annotations
 
+import math
+
 
 #: Decisions a raw signal record can carry.  "management" (P3)
 #: covers position-management events journaled against an open
@@ -91,27 +93,48 @@ def log_signal(journal, *, signal_id: str, playbook: str,
     floor refusal never journals ``reason: ""``).  Absent on
     clean passes and other refusals: those records are
     byte-identical to before."""
-    if decision not in DECISIONS:
-        decision = "gated"
-        reason = f"unknown decision recorded as gated; was: {decision!r}"
-    if floor_verdict and not reason:
-        reason = str(floor_verdict.get("line") or "")
-    if reason_code is None and floor_verdict:
-        reason_code = floor_verdict.get("reason_code")
     try:
+        if decision not in DECISIONS:
+            # Name the ORIGINAL decision: the coercion note
+            # used to read "was: 'gated'" (the value after
+            # reassignment), losing why it was coerced.
+            reason = (f"unknown decision recorded as gated; "
+                      f"was: {decision!r}"
+                      + (f"; {reason}" if reason else ""))
+            decision = "gated"
+        if not isinstance(floor_verdict, dict):
+            floor_verdict = None
+        if floor_verdict and not reason:
+            reason = str(floor_verdict.get("line") or "")
+        if reason_code is None and floor_verdict:
+            reason_code = floor_verdict.get("reason_code")
+        clean_direction = (direction if isinstance(direction, int)
+                           and not isinstance(direction, bool)
+                           and direction in (1, -1) else 0)
+        try:
+            clean_score = float(score)
+            if not math.isfinite(clean_score):
+                clean_score = None
+        except (TypeError, ValueError):
+            clean_score = None
         record = {
             "type": "signal",
-            "signal_id": signal_id,
-            "playbook": playbook,
-            "direction": int(direction),
-            "score": float(score),
+            "signal_id": str(signal_id),
+            "playbook": str(playbook),
+            "direction": clean_direction,
+            "score": clean_score,
             "decision": decision,
             "reason": reason or "",
             "confluence": confluence,
             "bar_ts": str(bar_ts) if bar_ts is not None else None,
             "entry": entry, "stop": stop,
-            "targets": [float(x) for x in (targets or [])],
-            "factors": list(factors or []),
+            "targets": [float(x) for x in targets
+                        if isinstance(x, (int, float))
+                        and not isinstance(x, bool)
+                        and math.isfinite(float(x))]
+                       if isinstance(targets, (list, tuple)) else [],
+            "factors": list(factors)
+                       if isinstance(factors, (list, tuple)) else [],
             "dxy_corr": dxy_corr,
             "urgency": urgency,
             "hierarchy": hierarchy,
@@ -145,7 +168,8 @@ def log_signal(journal, *, signal_id: str, playbook: str,
         if decision != "management" and callable(provider):
             try:
                 record["shared_evidence"] = provider(
-                    direction=int(direction), playbook=str(playbook),
+                    direction=clean_direction,
+                    playbook=str(playbook),
                     entry=entry, bar_ts=bar_ts, context=context or {})
             except Exception as exc:  # observational failure never blocks a signal
                 record["shared_evidence"] = {
@@ -161,7 +185,10 @@ def log_signal(journal, *, signal_id: str, playbook: str,
 
 def signal_records(records: list[dict]) -> list[dict]:
     """All structured signal records in a journal read."""
-    return [r for r in records if r.get("type") == "signal"]
+    if isinstance(records, (str, bytes, dict)) or records is None:
+        return []
+    return [r for r in records
+            if isinstance(r, dict) and r.get("type") == "signal"]
 
 
 def summarize_signals(records: list[dict]) -> dict:
@@ -175,21 +202,24 @@ def summarize_signals(records: list[dict]) -> dict:
     by_reason: dict[str, int] = {}
     by_reason_code: dict[str, int] = {}
     for r in signal_records(records):
-        pb = r.get("playbook", "?")
-        dec = r.get("decision", "?")
+        pb = str(r.get("playbook") or "?")
+        dec = str(r.get("decision") or "?")
         slot = by_playbook.setdefault(pb, {})
         slot[dec] = slot.get(dec, 0) + 1
         slot["total"] = slot.get("total", 0) + 1
-        reason = r.get("reason") or ""
+        reason = str(r.get("reason") or "")
         if dec in ("gated", "invalidated", "manipulation_blocked",
                    "below_floor") and reason:
             by_reason[reason] = by_reason.get(reason, 0) + 1
         # The machine-readable twin: a floor refusal's reason
         # text carries its numbers, so text counts fragment —
         # the code counts cleanly.
+        verdict = r.get("floor_verdict")
         code = r.get("reason_code") or (
-            (r.get("floor_verdict") or {}).get("reason_code"))
+            verdict.get("reason_code")
+            if isinstance(verdict, dict) else None)
         if code:
+            code = str(code)
             by_reason_code[code] = by_reason_code.get(code, 0) + 1
     return {"by_playbook": by_playbook, "by_reason": by_reason,
             "by_reason_code": by_reason_code}

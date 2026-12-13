@@ -489,6 +489,10 @@ class OpportunityLedger:
 
     def _fold_entry(self, rec: dict) -> LedgerEntry | None:
         try:
+            if isinstance(rec["direction"], bool) or isinstance(
+                    rec["entry"], bool) or isinstance(
+                    rec["stop"], bool):
+                raise TypeError("bool geometry in restored entry")
             proposal = DeskProposal(
                 playbook=str(rec["playbook"]),
                 direction=int(rec["direction"]),
@@ -524,6 +528,8 @@ class OpportunityLedger:
                 return  # replayed append, already folded
             # Validate first: a corrupt outcome must not consume
             # its id and block the valid replay behind it.
+            if isinstance(rec["r"], bool):
+                raise TypeError("bool r in restored outcome")
             r = float(rec["r"])
             playbook = str(rec["playbook"])
             risk_class = str(rec["risk_class"])
@@ -589,6 +595,19 @@ class OpportunityLedger:
     @_locked
     def record(self, proposal: DeskProposal, decision: str,
                reason: str, risk_class: str) -> LedgerEntry:
+        # Labels are strings in every count/persisted record:
+        # an unhashable decision used to crash AFTER the
+        # entry was appended, leaving memory and disk split.
+        decision = str(decision)
+        reason = str(reason)
+        risk_class = str(risk_class)
+        # Read the persisted fields before mutating anything.
+        persisted = {
+            "playbook": str(proposal.playbook),
+            "direction": proposal.direction,
+            "entry": proposal.entry, "stop": proposal.stop,
+            "tp1": proposal.tp1,
+            "session": str(proposal.session)}
         entry = LedgerEntry(
             proposal, decision, reason, risk_class,
             entry_id=uuid.uuid4().hex, ts=time.time())
@@ -597,10 +616,7 @@ class OpportunityLedger:
             self._decision_counts.get(decision, 0) + 1
         self._append({
             "type": "desk_ledger_entry", "entry_id": entry.entry_id,
-            "ts": entry.ts, "playbook": proposal.playbook,
-            "direction": proposal.direction, "entry": proposal.entry,
-            "stop": proposal.stop, "tp1": proposal.tp1,
-            "session": proposal.session, "decision": decision,
+            "ts": entry.ts, **persisted, "decision": decision,
             "reason": reason, "risk_class": risk_class})
         if len(self._entries) > 2 * self.RETAIN_CAP:
             self._trim()
@@ -610,13 +626,19 @@ class OpportunityLedger:
     def record_outcome(self, playbook: str, risk_class: str,
                        r: float,
                        session: str = "unknown") -> TradeOutcome:
-        if not math.isfinite(r):
+        playbook = str(playbook)
+        risk_class = str(risk_class)
+        # A corrupt R (junk, bool, NaN/inf) is UNKNOWN: never
+        # a crash on the close path, never a fabricated win.
+        if isinstance(r, bool) or not isinstance(r, (int, float)) \
+                or not math.isfinite(r):
             result, r = "unknown", 0.0
         else:
+            r = float(r)
             result = ("win" if r > 0
                       else ("loss" if r < 0 else "breakeven"))
         outcome = TradeOutcome(playbook, risk_class, r, result,
-                               session or "unknown")
+                               str(session or "unknown"))
         self._apply_outcome(outcome)
         self._trim()
         oid = uuid.uuid4().hex

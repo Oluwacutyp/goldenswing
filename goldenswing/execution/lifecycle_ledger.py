@@ -55,6 +55,8 @@ error, never a silent gap.
 """
 from __future__ import annotations
 
+import math
+
 from . import funnel as _funnel
 from .journal_audit import (
     LIVE_DECISION_SOURCES,
@@ -150,7 +152,9 @@ class LedgerFold:
     """
 
     def __init__(self, registered_names=()):
-        self._names = tuple(registered_names) or ALL_ROUTES
+        if isinstance(registered_names, str):
+            registered_names = (registered_names,)
+        self._names = tuple(registered_names or ()) or ALL_ROUTES
         self.reset()
 
     def reset(self) -> None:
@@ -238,27 +242,36 @@ class LedgerFold:
 
     def _add_open(self, rec: dict) -> None:
         # Filled: an `open` record is a position open on a
-        # confirmed fill (see the module docstring).
+        # confirmed fill (see the module docstring).  A
+        # duplicate open for an alert still outstanding is a
+        # replayed record, not a second fill, and never
+        # rewrites attribution; a fresh open after a close
+        # is id reuse and clears close suppression.
         name = str(rec.get("playbook") or "?")
+        alert_key = (str(rec["alert_id"])
+                     if rec.get("alert_id") not in (None, "")
+                     else None)
+        if alert_key is not None and alert_key in self._opens_by_alert:
+            return
         self._by_route.setdefault(name, _new_row())["filled"] += 1
-        if rec.get("alert_id") is not None:
-            self._opens_by_alert[str(rec["alert_id"])] = rec
-        try:
-            if rec.get("ticket") is not None:
-                self._opens_by_ticket[int(rec["ticket"])] = rec
-        except (TypeError, ValueError):
-            pass
+        if alert_key is not None:
+            self._opens_by_alert[alert_key] = rec
+            self._seen_close_keys.discard(("alert", alert_key))
+        ticket = rec.get("ticket")
+        if isinstance(ticket, int) and not isinstance(ticket, bool):
+            self._opens_by_ticket[ticket] = rec
+            self._seen_close_keys.discard(("ticket", ticket))
 
     def _add_management(self, rec: dict) -> None:
         name = str(rec.get("playbook") or "?")
         row = self._by_route.setdefault(name, _new_row())
         row["management_verdicts"] += 1
         for flag in row["managed_by_verdict"]:
-            if rec.get(flag):
+            if rec.get(flag) is True:
                 row["managed_by_verdict"][flag] += 1
         if rec.get("ticket") is not None:
             self._managed_tickets.setdefault(name, set()).add(
-                rec["ticket"])
+                str(rec["ticket"]))
 
     def _close_one(self, *, name, reason, r_value,
                    alert_id, ticket) -> None:
@@ -275,11 +288,13 @@ class LedgerFold:
             key = str(reason)
             row["closed_by_reason"][key] = \
                 row["closed_by_reason"].get(key, 0) + 1
-        if r_value is not None:
+        if r_value is not None and not isinstance(r_value, bool):
             try:
                 r_float = float(r_value)
             except (TypeError, ValueError):
                 return
+            if not math.isfinite(r_float):
+                return  # corrupt R is ungraded, never averaged
             row["fully_graded"] += 1
             row["total_r"] += r_float
             if r_float > 0:
@@ -290,14 +305,28 @@ class LedgerFold:
     def _add_close(self, rec: dict) -> None:
         alert_id = rec.get("alert_id")
         ticket = rec.get("ticket")
-        key = (("ticket", ticket) if ticket is not None
-               else ("alert", alert_id))
-        if key in self._seen_close_keys:
+        alert_key = (str(alert_id)
+                     if alert_id not in (None, "") else None)
+        ticket_key = (ticket if isinstance(ticket, int)
+                      and not isinstance(ticket, bool) else None)
+        # Suppress on EITHER identity: a duplicate close
+        # carrying only the alert_id after one carrying the
+        # ticket (or vice versa) is still the same outcome.
+        keys = [k for k in (("ticket", ticket_key),
+                            ("alert", alert_key)) if k[1] is not None]
+        if any(k in self._seen_close_keys for k in keys):
             self._duplicates_suppressed += 1
             return
-        self._seen_close_keys.add(key)
-        op = (self._opens_by_alert.get(str(alert_id))
-              if alert_id is not None else None)
+        self._seen_close_keys.update(keys)
+        # Attribution is consumed: the open is closed, a
+        # later open reusing the id starts a new trade.
+        op = (self._opens_by_alert.pop(alert_key, None)
+              if alert_key is not None else None)
+        if ticket_key is not None:
+            self._opens_by_ticket.pop(ticket_key, None)
+        if op is not None and isinstance(op.get("ticket"), int) \
+                and not isinstance(op.get("ticket"), bool):
+            self._opens_by_ticket.pop(op["ticket"], None)
         self._close_one(
             name=(op.get("playbook") if op is not None else None),
             reason=rec.get("reason"),
@@ -306,20 +335,21 @@ class LedgerFold:
 
     def _add_trade(self, rec: dict) -> None:
         trade_id = rec.get("trade_id")
-        ticket = None
-        try:
-            ticket = int(trade_id) if trade_id is not None \
-                else None
-        except (TypeError, ValueError):
-            ticket = None
+        ticket = (trade_id if isinstance(trade_id, int)
+                  and not isinstance(trade_id, bool) else None)
+        if ticket is None and isinstance(trade_id, str) \
+                and trade_id.strip().lstrip("-").isdigit():
+            ticket = int(trade_id)
         key = (("ticket", ticket) if ticket is not None
-               else ("trade", trade_id))
+               else ("trade", str(trade_id)))
         if key in self._seen_close_keys:
             self._duplicates_suppressed += 1
             return
         self._seen_close_keys.add(key)
-        op = self._opens_by_ticket.get(ticket) \
+        op = self._opens_by_ticket.pop(ticket, None) \
             if ticket is not None else None
+        if op is not None and op.get("alert_id") not in (None, ""):
+            self._opens_by_alert.pop(str(op["alert_id"]), None)
         self._close_one(
             name=(op.get("playbook") if op is not None else None),
             reason="broker_close",
@@ -446,6 +476,8 @@ def build_ledger(records: list[dict],
     disagree.
     """
     fold = LedgerFold(registered_names=registered_names)
+    if isinstance(records, (str, bytes, dict)):
+        records = []
     for rec in records or []:
         fold.add_record(rec)
     return fold.result()

@@ -21,9 +21,11 @@ own durability contracts.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pickle
+import tempfile
 from pathlib import Path
 
 import pandas as pd
@@ -40,7 +42,13 @@ class StateStore:
     def __init__(self, path: str | Path,
                  buffer_bars: int = BUFFER_BARS) -> None:
         self.path = Path(path)
-        self.buffer_bars = int(buffer_bars)
+        # Degenerate config falls back to the default buffer:
+        # tail(-2) silently kept almost everything, tail(0)
+        # kept nothing — neither is a buffer size.
+        self.buffer_bars = (
+            buffer_bars if isinstance(buffer_bars, int)
+            and not isinstance(buffer_bars, bool)
+            and 0 < buffer_bars <= 100_000 else BUFFER_BARS)
         self.load_error: str | None = None
 
     # ---------------------------------------------------------------- paths
@@ -53,22 +61,48 @@ class StateStore:
         return self.path / "meta.json"
 
     def _playbook_path(self, name: str) -> Path:
+        name = str(name)
         safe = "".join(c if c.isalnum() or c in "-_" else "_"
                        for c in name)
+        if safe != name or not safe:
+            # Sanitization must not merge two playbooks into
+            # one state file ("a/b" vs "a_b"): names that
+            # needed rewriting carry a hash of the original.
+            digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+            safe = f"{safe or 'playbook'}-{digest}"
         return self.path / "playbooks" / f"{safe}.json"
+
+    def _atomic_pickle(self, dest: Path, obj) -> None:
+        """Pickle via a UNIQUE tmp in the same directory:
+        the fixed ``bars.pkl.tmp`` name let two writers
+        interleave into one torn file and replace each
+        other's state (the state_io seam's whole point)."""
+        self.path.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=dest.name + ".",
+                                   suffix=".tmp",
+                                   dir=str(self.path))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                pickle.dump(obj, f,
+                            protocol=pickle.HIGHEST_PROTOCOL)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, dest)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        fsync_dir(self.path)
 
     # ----------------------------------------------------------------- bars
     def save_bars(self, df: pd.DataFrame) -> None:
         """Persist the rolling buffer (tail of ``df``)."""
-        self.path.mkdir(parents=True, exist_ok=True)
-        tail = df.tail(self.buffer_bars)
-        tmp = self.path / "bars.pkl.tmp"
-        with tmp.open("wb") as f:
-            pickle.dump(tail, f, protocol=pickle.HIGHEST_PROTOCOL)
-            f.flush()
-            os.fsync(f.fileno())
-        tmp.replace(self._bars_path)
-        fsync_dir(self.path)
+        if not isinstance(df, pd.DataFrame):
+            raise TypeError("bar buffer must be a DataFrame")
+        self._atomic_pickle(
+            self._bars_path, df.tail(self.buffer_bars))
 
     def load_bars(self) -> pd.DataFrame | None:
         """The persisted buffer, or None when there is nothing (or it
@@ -92,6 +126,8 @@ class StateStore:
 
     # ----------------------------------------------------------------- meta
     def save_meta(self, meta: dict) -> None:
+        if not isinstance(meta, dict):
+            raise TypeError("meta must be a dict")
         self.path.mkdir(parents=True, exist_ok=True)
         # timestamps -> isoformat for JSON safety
         clean = {k: (v.isoformat() if hasattr(v, "isoformat") else v)
@@ -102,7 +138,7 @@ class StateStore:
         if not self._meta_path.exists():
             return {}
         try:
-            data = json.loads(self._meta_path.read_text())
+            data = json.loads(self._meta_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise TypeError("meta is not an object")
             return data
@@ -112,6 +148,8 @@ class StateStore:
 
     # ------------------------------------------------------------- playbooks
     def save_playbook(self, name: str, state: dict) -> None:
+        if not isinstance(state, dict):
+            raise TypeError("playbook state must be a dict")
         p = self._playbook_path(name)
         p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(p, state, indent=1)
@@ -121,7 +159,7 @@ class StateStore:
         if not p.exists():
             return {}
         try:
-            data = json.loads(p.read_text())
+            data = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise TypeError("playbook state is not an object")
             return data
@@ -139,6 +177,8 @@ class StateStore:
 
     def save_paper(self, state: dict) -> None:
         """Persist the paper executor snapshot (cron --once resume)."""
+        if not isinstance(state, dict):
+            raise TypeError("paper state must be a dict")
         self.path.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self._paper_path, state, indent=1,
                           default=str)
@@ -148,7 +188,7 @@ class StateStore:
         if not p.exists():
             return {}
         try:
-            data = json.loads(p.read_text())
+            data = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise TypeError("paper state is not an object")
             return data
@@ -170,19 +210,19 @@ class StateStore:
         without ``stack.pkl`` is a pre-MTF store: callers cold-start
         the stack from the feed (forward-compatible, never an error).
         """
+        if not isinstance(frames, dict):
+            raise TypeError("stack frames must be a dict")
         caps = {"D1": 800, "H4": 1500, "H1": 2000,
                 "M15": 4000, "M30": 4000, "M5": 4000}
-        self.path.mkdir(parents=True, exist_ok=True)
-        tailed = {tf: df.tail(caps.get(tf, 2000))
-                  for tf, df in frames.items()
-                  if df is not None and len(df)}
-        tmp = self.path / "stack.pkl.tmp"
-        with tmp.open("wb") as f:
-            pickle.dump(tailed, f, protocol=pickle.HIGHEST_PROTOCOL)
-            f.flush()
-            os.fsync(f.fileno())
-        tmp.replace(self._stack_path)
-        fsync_dir(self.path)
+        tailed = {}
+        for tf, df in frames.items():
+            if df is None:
+                continue
+            if not isinstance(df, pd.DataFrame):
+                raise TypeError(f"stack frame {tf} is not a frame")
+            if len(df):
+                tailed[str(tf)] = df.tail(caps.get(str(tf), 2000))
+        self._atomic_pickle(self._stack_path, tailed)
 
     def load_stack(self) -> dict | None:
         """The persisted stack frames, or None when there is nothing

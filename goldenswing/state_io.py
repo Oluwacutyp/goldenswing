@@ -41,7 +41,11 @@ _append_locks_guard = threading.Lock()
 
 
 def _lock_for(path: Path) -> threading.Lock:
-    key = str(path.resolve()) if path.parent.exists() else str(path)
+    # Canonicalize unconditionally: a relative path whose
+    # parent does not exist yet and the same file named
+    # absolutely after mkdir must share ONE lock, or two
+    # writers interleave lines into torn records.
+    key = str(path.resolve())
     with _append_locks_guard:
         return _append_locks.setdefault(key, threading.Lock())
 
@@ -98,15 +102,34 @@ def quarantine(path: str | Path) -> Path | None:
         return None
     # Established naming: state.json -> state.corrupt, then
     # state.corrupt2, ... — never overwriting earlier evidence.
-    dest = path.with_suffix(".corrupt")
     n = 1
-    while dest.exists():
-        n += 1
-        dest = path.with_suffix(f".corrupt{n}")
-    try:
-        path.rename(dest)
-    except OSError:
-        return None
+    while True:
+        dest = path.with_suffix(
+            ".corrupt" if n == 1 else f".corrupt{n}")
+        try:
+            # link+unlink is exclusive: two concurrent
+            # quarantines can never rename over each other's
+            # evidence the way exists-check + rename could.
+            os.link(path, dest)
+        except FileExistsError:
+            n += 1
+            continue
+        except OSError:
+            # Filesystem without hard links: fall back to
+            # rename, still refusing an occupied dest.
+            if dest.exists():
+                n += 1
+                continue
+            try:
+                path.rename(dest)
+            except OSError:
+                return None
+            break
+        try:
+            path.unlink()
+        except OSError:
+            return None
+        break
     fsync_dir(path.parent)
     return dest
 
@@ -120,6 +143,13 @@ def append_jsonl(path: str | Path, record: dict, *,
     remains exactly one bad line for readers to count, instead
     of swallowing this record into the same unparseable line.
     """
+    if not isinstance(record, dict):
+        # Every JSONL reader counts a non-object line as
+        # damage: writing one is silent record loss, refused
+        # loudly at the seam instead.
+        raise TypeError(
+            f"append_jsonl record must be a dict, "
+            f"got {type(record).__name__}")
     path = Path(path)
     line = json.dumps(sanitize_finite(record), allow_nan=False,
                       default=default) + "\n"
@@ -135,10 +165,20 @@ def append_jsonl(path: str | Path, record: dict, *,
         except FileNotFoundError:
             pass
         existed = path.exists()
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(prefix + line)
-            fh.flush()
+        # O_APPEND + one write of prefix+line: the kernel
+        # positions at the true end atomically, so a second
+        # process appending concurrently cannot interleave
+        # inside this record the way buffered text writes can.
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT
+                     | os.O_APPEND, 0o666)
+        try:
+            data = (prefix + line).encode("utf-8")
+            while data:
+                written = os.write(fd, data)
+                data = data[written:]
             if fsync:
-                os.fsync(fh.fileno())
+                os.fsync(fd)
+        finally:
+            os.close(fd)
         if not existed:
             fsync_dir(path.parent)

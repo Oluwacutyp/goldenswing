@@ -27,7 +27,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..state_io import append_jsonl
+from ..finite import sanitize_finite
+from ..state_io import append_jsonl, atomic_write_text
 
 
 def _now_iso() -> str:
@@ -42,6 +43,26 @@ def _to_float(value, default=0.0) -> float:
     # A NaN/inf read from a poisoned journal line is absent
     # data, not a number: it must not poison aggregates.
     return v if math.isfinite(v) else default
+
+
+def _to_int(value, default=0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _identity_key(value) -> str | None:
+    """Join identity for an alert_id: None/empty is NOT an
+    identity (unrelated no-id records must never join to
+    each other); anything else joins on its string form, so
+    123 and "123" are one trade in every fold and an
+    unhashable id from a corrupt line cannot crash the book."""
+    if value is None or (isinstance(value, str) and not value):
+        return None
+    return str(value)
 
 
 def pnl_or_none(value) -> float | None:
@@ -78,10 +99,10 @@ def _join_open_close(o: dict, r: dict) -> dict:
     reporting — reporting imports this module, so the reverse
     import would be a cycle.  Reporting re-exports it."""
     return {
-        "alert_id": r["alert_id"],
+        "alert_id": r.get("alert_id"),
         "ticket": r.get("ticket") or o.get("ticket"),
         "playbook": o.get("playbook", "?"),
-        "direction": int(o.get("direction") or 0),
+        "direction": _to_int(o.get("direction")),
         "score": _to_float(o.get("score")),
         "entry": _to_float(o.get("entry")),
         "stop": _to_float(o.get("stop")),
@@ -91,7 +112,7 @@ def _join_open_close(o: dict, r: dict) -> dict:
         "reason": r.get("reason", "?"),
         "pnl_money": pnl_or_none(r.get("pnl_money")),
         "r_net": _to_float(r.get("r_net")),
-        "hold_bars": int(r.get("hold_bars") or 0),
+        "hold_bars": _to_int(r.get("hold_bars")),
         "opened_ts": o.get("ts"),
         "closed_ts": r.get("ts"),
     }
@@ -149,7 +170,7 @@ class TradeJournal:
         self._index_bad_lines = 0
         self._index_last_record: dict | None = None
         self._index_opens: dict[str, dict] = {}
-        self._index_closed_ids: set[str] = set()
+        self._index_closed_ids: dict[str, None] = {}
         self._index_closed: list[dict] = []
         self._index_closed_total = 0
         self._index_last_open: dict | None = None
@@ -183,7 +204,14 @@ class TradeJournal:
 
     # ------------------------------------------------------------ writing
     def append(self, record: dict) -> dict:
-        record = {"ts": _now_iso(), **record}
+        if not isinstance(record, dict):
+            raise TypeError(
+                f"journal record must be a dict, "
+                f"got {type(record).__name__}")
+        # The returned record is the persisted record:
+        # non-finite values are null in both, never NaN in
+        # memory beside null on disk.
+        record = sanitize_finite({"ts": _now_iso(), **record})
         if self.provenance:
             # Audit P0: every record carries the build commit, the
             # dirty flag and the run id — setdefault, so a caller
@@ -304,7 +332,12 @@ class TradeJournal:
             return
         bad = 0
         try:
-            with self.path.open("rb") as fh:
+            fh = self.path.open("rb")
+        except FileNotFoundError:
+            self.last_read_bad_lines = 0
+            return
+        try:
+            with fh:
                 for raw in fh:
                     line = raw.strip()
                     if not line:
@@ -366,7 +399,12 @@ class TradeJournal:
         label during the build window only — transient, and
         far better than killing the box.
         """
-        if n <= 0 or not self.path.exists():
+        if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+            return []
+        # Bounded means bounded: an absurd n must not turn
+        # the tail read back into a whole-journal load.
+        n = min(n, 100_000)
+        if not self.path.exists():
             return []
         try:
             size = self.path.stat().st_size
@@ -377,7 +415,11 @@ class TradeJournal:
         data = b""
         pos = size
         newlines = 0
-        with self.path.open("rb") as fh:
+        try:
+            fh = self.path.open("rb")
+        except FileNotFoundError:
+            return []
+        with fh:
             while pos > 0 and newlines <= n:
                 take = min(block, pos)
                 pos -= take
@@ -441,7 +483,7 @@ class TradeJournal:
         self._index_bad_lines = 0
         self._index_last_record = None
         self._index_opens = {}
-        self._index_closed_ids = set()
+        self._index_closed_ids = {}
         self._index_closed = []
         self._index_closed_total = 0
         self._index_last_open = None
@@ -472,9 +514,12 @@ class TradeJournal:
         into["last_record"] = rec
         rtype = rec.get("type")
         if rtype == "open":
-            aid = rec.get("alert_id")
+            aid = _identity_key(rec.get("alert_id"))
             if aid is not None:
-                into["opens"][str(aid)] = rec
+                # First open wins (the PerformanceBook fold):
+                # a duplicate open never rewrites the trade.
+                into["opens"].setdefault(aid, rec)
+                into["closed_ids"].pop(aid, None)
             # The last open by timestamp (the paper /status
             # "last signal" is max-ts, not last-in-file — the
             # two agree on append-ordered journals, and max-ts
@@ -484,14 +529,31 @@ class TradeJournal:
                     cur.get("ts") or ""):
                 into["last_open"] = rec
         elif rtype == "close":
-            aid = rec.get("alert_id")
-            if aid is not None and str(aid) in into["opens"]:
-                # Memory bound (2026-12-12): a closed open is
-                # dropped, never retained for the process life;
-                # joined closes are capped to the recent window
-                # (full-history consumers stream the journal).
-                into["closed"].append(
-                    _join_open_close(into["opens"].pop(str(aid)), rec))
+            aid = _identity_key(rec.get("alert_id"))
+            duplicate = aid is not None \
+                and aid in into["closed_ids"]
+            if aid is not None:
+                into["closed_ids"][aid] = None
+                # Bounded duplicate-suppression window, same
+                # cap as the retained closes: a duplicate
+                # older than the window is a full-history
+                # consumer's stream fold, not the index's.
+                while len(into["closed_ids"]) > INDEX_CLOSED_CAP:
+                    into["closed_ids"].pop(
+                        next(iter(into["closed_ids"])))
+            if duplicate:
+                pass  # graded once, in both folds; subscribers below
+            else:
+            # A close with no open still grades (money/R are
+            # real, playbook honestly "?") — the same fold
+            # PerformanceBook does, so index and book agree
+            # on every stream, not only well-formed ones.
+            # Memory bound (2026-12-12): a closed open is
+            # dropped, never retained for the process life;
+            # joined closes are capped to the recent window
+            # (full-history consumers stream the journal).
+                opened = into["opens"].pop(aid, {}) if aid else {}
+                into["closed"].append(_join_open_close(opened, rec))
                 into["closed_total"] = into.get("closed_total", 0) + 1
                 if len(into["closed"]) > INDEX_CLOSED_CAP:
                     del into["closed"][:len(into["closed"])
@@ -619,7 +681,7 @@ class TradeJournal:
         into: dict = {
             "record_count": 0, "bad_lines": 0,
             "last_record": None, "opens": {},
-            "closed_ids": set(), "closed": [], "closed_total": 0,
+            "closed_ids": {}, "closed": [], "closed_total": 0,
             "last_open": None, "latest_eval": {},
         }
         if not fresh:
@@ -630,7 +692,7 @@ class TradeJournal:
             into["bad_lines"] = self._index_bad_lines
             into["last_record"] = self._index_last_record
             into["opens"] = dict(self._index_opens)
-            into["closed_ids"] = set(self._index_closed_ids)
+            into["closed_ids"] = dict(self._index_closed_ids)
             into["closed"] = list(self._index_closed)
             into["closed_total"] = self._index_closed_total
             into["last_open"] = self._index_last_open
@@ -759,7 +821,9 @@ class PerformanceBook:
             if not isinstance(r, dict):
                 continue
             if r.get("type") == "open":
-                aid = r.get("alert_id")
+                aid = _identity_key(r.get("alert_id"))
+                if aid is None:
+                    continue  # no identity: never joinable
                 if aid in opens:
                     self.duplicate_opens += 1
                     continue
@@ -773,14 +837,15 @@ class PerformanceBook:
                 continue
             if r.get("type") != "close":
                 continue
-            aid = r.get("alert_id")
-            if aid in closed_ids:
+            aid = _identity_key(r.get("alert_id"))
+            if aid is not None and aid in closed_ids:
                 self.duplicate_closes += 1
                 continue
-            closed_ids.add(aid)
-            o = opens.pop(aid, {})
+            if aid is not None:
+                closed_ids.add(aid)
+            o = opens.pop(aid, {}) if aid else {}
             self.rows.append({
-                "alert_id": aid,
+                "alert_id": r.get("alert_id"),
                 "phase": o.get("phase", "unknown"),
                 "playbook": o.get("playbook", "unknown"),
                 "mode": o.get("mode", "unknown"),
@@ -814,28 +879,35 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     forecaster retrain consumes.  Label = 1 when the trade made money,
     with the realised R kept alongside — ranking and sizing models
     want the R, classifiers want the label.  Returns rows written."""
+    # Materialize once: records may be a generator, and the
+    # book fold + open lookup must see the SAME records.
+    records = [r for r in records if isinstance(r, dict)]
     book = PerformanceBook(records)
     opens: dict = {}
     for r in records:
         if r.get("type") == "open":
-            opens.setdefault(r.get("alert_id"), r)
+            key = _identity_key(r.get("alert_id"))
+            if key is not None:
+                opens.setdefault(key, r)
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    n = 0
-    with path.open("w", encoding="utf-8", errors="replace") as fh:
-        for row in book.rows:
-            o = opens.get(row["alert_id"], {})
-            features = dict(o.get("features") or {})
-            if not features:
-                features = {"score": row["score"],
-                            "direction": row["direction"],
-                            "phase": row["phase"],
-                            "playbook": row["playbook"],
-                            "mode": row["mode"]}
-            fh.write(json.dumps({
-                "alert_id": row["alert_id"], "features": features,
-                "label": 1 if row["r_net"] > 0 else 0,
-                "r_net": row["r_net"], "pnl_money": row["pnl_money"],
-            }, default=str) + "\n")
-            n += 1
-    return n
+    lines = []
+    for row in book.rows:
+        o = opens.get(_identity_key(row["alert_id"]), {})
+        features = o.get("features")
+        features = dict(features) if isinstance(features, dict) \
+            else {}
+        if not features:
+            features = {"score": row["score"],
+                        "direction": row["direction"],
+                        "phase": row["phase"],
+                        "playbook": row["playbook"],
+                        "mode": row["mode"]}
+        lines.append(json.dumps(sanitize_finite({
+            "alert_id": row["alert_id"], "features": features,
+            "label": 1 if row["r_net"] > 0 else 0,
+            "r_net": row["r_net"], "pnl_money": row["pnl_money"],
+        }), allow_nan=False, default=str))
+    # Atomic: a crash mid-export never leaves a torn file
+    # where the previous complete export stood.
+    atomic_write_text(path, "".join(line + "\n" for line in lines))
+    return len(lines)

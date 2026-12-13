@@ -49,6 +49,30 @@ _CRC_LEN = 4
 _CHAIN_LEN = 32
 _ZERO_CHAIN = b"\x00" * 32
 
+# One append lock per journal path, process-wide: two journal
+# instances on the same file (a stale handle beside the live
+# one) must serialize, or each appends at its cached head and
+# the chain forks into permanent corruption.
+_path_locks: dict[str, threading.RLock] = {}
+_path_locks_guard = threading.Lock()
+
+
+def _lock_for_path(path: str) -> threading.RLock:
+    key = os.path.realpath(os.path.abspath(path))
+    with _path_locks_guard:
+        return _path_locks.setdefault(key, threading.RLock())
+
+
+def _exact_int(value, name: str) -> int:
+    """Fencing numbers are exact ints: 1.9 truncating to 1 or
+    True reading as epoch 1 is a stale writer passing the
+    fence by coercion."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"{name} must be an exact int, "
+            f"got {type(value).__name__}")
+    return value
+
 
 class JournalError(Exception):
     """Base journal failure."""
@@ -92,7 +116,15 @@ def _crc(data: bytes) -> int:
 
 def encode_frame(seq: int, epoch: int, term: int, token_version: int,
                  payload: bytes, prev_chain: bytes) -> bytes:
-    """Encode one frame (no validation — caller owns fencing/seq)."""
+    """Encode one frame (caller owns fencing/seq assignment)."""
+    for _name, _value in (("seq", seq), ("epoch", epoch),
+                          ("term", term),
+                          ("token_version", token_version)):
+        if _exact_int(_value, _name) < 0:
+            raise ValueError(f"{_name} must be >= 0")
+    if not isinstance(payload, (bytes, bytearray)):
+        raise TypeError("payload must be bytes")
+    payload = bytes(payload)
     header = _HEADER.pack(MAGIC, len(payload), seq, epoch, term,
                           token_version, len(payload))
     crc = _crc(header + payload)
@@ -108,13 +140,24 @@ def decode_frame(buf: bytes, offset: int):
     torn tail (fewer bytes than a complete frame).  Raises
     :class:`CorruptionError` for bad magic / CRC / chain.
     """
+    if isinstance(offset, bool) or not isinstance(offset, int) \
+            or offset < 0 or offset > len(buf):
+        raise CorruptionError(f"bad frame offset {offset!r}")
     if len(buf) - offset < _HEADER.size + _CRC_LEN + _CHAIN_LEN:
         return None, offset  # torn tail: not enough bytes for any frame
     header = buf[offset:offset + _HEADER.size]
-    magic, _length, seq, epoch, term, token_version, plen = \
+    magic, length, seq, epoch, term, token_version, plen = \
         _HEADER.unpack(header)
     if magic != MAGIC:
         raise CorruptionError(f"bad magic at offset {offset}")
+    if length != plen:
+        # The header carries the payload length twice; a
+        # disagreement is corruption in one of them.  Reading
+        # plen alone turned a corrupted plen into a "torn
+        # tail" and truncated every committed frame after it.
+        raise CorruptionError(
+            f"length mismatch at offset {offset}: "
+            f"{length} != {plen}")
     total = _HEADER.size + plen + _CRC_LEN + _CHAIN_LEN
     if len(buf) - offset < total:
         return None, offset  # torn tail: partial frame
@@ -136,10 +179,15 @@ class FencedAuthority:
 
     def __init__(self, epoch: int, term: int, leader_id: str,
                  token_version: int, secret: bytes):
-        self.epoch = int(epoch)
-        self.term = int(term)
-        self.leader_id = str(leader_id)
-        self.token_version = int(token_version)
+        self.epoch = _exact_int(epoch, "epoch")
+        self.term = _exact_int(term, "term")
+        if not isinstance(leader_id, str) or not leader_id:
+            raise TypeError("leader_id must be a non-empty str")
+        self.leader_id = leader_id
+        self.token_version = _exact_int(token_version,
+                                        "token_version")
+        if not isinstance(secret, (bytes, bytearray)) or not secret:
+            raise TypeError("secret must be non-empty bytes")
         self.secret = bytes(secret)
 
     def token(self) -> str:
@@ -149,19 +197,24 @@ class FencedAuthority:
     def validate(self, epoch: int, term: int, leader_id: str,
                  token_version: int, token: str) -> None:
         """Raise FencingError unless the proposal matches authority."""
-        if int(term) < self.term or int(epoch) < self.epoch:
+        epoch = _exact_int(epoch, "epoch")
+        term = _exact_int(term, "term")
+        token_version = _exact_int(token_version, "token_version")
+        if not isinstance(leader_id, str):
+            raise FencingError("leader_id must be a str")
+        if term < self.term or epoch < self.epoch:
             raise FencingError(
                 f"stale epoch/term: got epoch={epoch} term={term}, "
                 f"current epoch={self.epoch} term={self.term}")
-        if int(term) == self.term and str(leader_id) != self.leader_id:
+        if term == self.term and leader_id != self.leader_id:
             raise FencingError(
                 f"wrong leader for term {term}: {leader_id!r} != "
                 f"{self.leader_id!r}")
-        if int(token_version) < self.token_version:
+        if token_version < self.token_version:
             raise FencingError(
                 f"stale token_version: {token_version} < {self.token_version}")
-        expected = fencing_token(self.secret, int(epoch), int(term),
-                                 str(leader_id), int(token_version))
+        expected = fencing_token(self.secret, epoch, term,
+                                 leader_id, token_version)
         if not hmac.compare_digest(str(token), expected):
             raise FencingError("fencing token HMAC mismatch")
 
@@ -176,9 +229,12 @@ class DeterministicJournal:
         self._frames: list[dict] = []
         self._head_chain = _ZERO_CHAIN
         self._idempotency: dict[str, dict] = {}
+        self._file_size = 0
+        self._poisoned: str | None = None
         os.makedirs(os.path.dirname(os.path.abspath(self.path)),
                     exist_ok=True)
-        self._load()
+        with _lock_for_path(self.path):
+            self._load()
 
     # ---------------------------------------------------------- load / verify
     def _load(self) -> None:
@@ -215,6 +271,15 @@ class DeterministicJournal:
             if not frames and frame["seq"] != 1:
                 raise CorruptionError(
                     f"first seq must be 1, got {frame['seq']}")
+            if frames and (frame["epoch"] < frames[-1]["epoch"]
+                           or frame["term"] < frames[-1]["term"]
+                           or frame["token_version"]
+                           < frames[-1]["token_version"]):
+                # Fencing fields only ever move forward; a
+                # regression is a stale writer's frame or
+                # corruption, never a journal to build on.
+                raise CorruptionError(
+                    f"fencing regression at seq {frame['seq']}")
             frames.append(frame)
             prev_chain = frame["chain"]
             offset = nxt
@@ -226,6 +291,7 @@ class DeterministicJournal:
                 os.fsync(fh.fileno())
         self._frames = frames
         self._head_chain = prev_chain if frames else _ZERO_CHAIN
+        self._file_size = offset
         self._rebuild_idempotency()
 
     def _rebuild_idempotency(self) -> None:
@@ -238,10 +304,14 @@ class DeterministicJournal:
             if not isinstance(payload, dict):
                 continue
             key = payload.get("idempotency_key")
-            if key:
-                self._idempotency[str(key)] = {
-                    "payload_hash": payload.get("payload_hash") or
-                    payload_hash(payload.get("data") or {}),
+            if isinstance(key, str) and key:
+                stored = payload.get("payload_hash")
+                self._idempotency[key] = {
+                    "payload_hash": stored if isinstance(stored, str)
+                    and stored else payload_hash(
+                        payload.get("data")
+                        if isinstance(payload.get("data"), dict)
+                        else {}),
                     "seq": frame["seq"],
                     "payload": payload,
                 }
@@ -295,9 +365,23 @@ class DeterministicJournal:
 
     def append_batch(self, items: list[dict]) -> list[dict]:
         """Append a batch with ONE fsync (group commit)."""
+        if isinstance(items, (str, bytes, dict)) or not hasattr(
+                items, "__iter__"):
+            raise TypeError("items must be a list of dicts")
+        items = list(items)
         if not items:
             return []
-        with self._lock:
+        for item in items:
+            if not isinstance(item, dict):
+                raise TypeError("batch items must be dicts")
+            if not isinstance(item.get("data"), dict):
+                raise TypeError("batch item data must be a dict")
+            key = item.get("idempotency_key")
+            if key is not None and not (isinstance(key, str) and key):
+                raise TypeError(
+                    "idempotency_key must be a non-empty str or None")
+        with _lock_for_path(self.path), self._lock:
+            self._adopt_external_locked()
             # 1. Validate fencing for EVERY item before ANY durability.
             for item in items:
                 self.authority.validate(
@@ -400,6 +484,8 @@ class DeterministicJournal:
                     except OSError:
                         pass
                     raise
+                self._file_size = size_before + sum(
+                    len(b) for b in blobs)
                 if not existed:
                     fsync_dir(os.path.dirname(
                         os.path.abspath(self.path)))
@@ -430,9 +516,45 @@ class DeterministicJournal:
                     plan[idx] = {**first, "replayed": True}
             return plan
 
+    def _adopt_external_locked(self) -> None:
+        """Reconcile with the file before appending.
+
+        Another instance (or process) may have appended since
+        this handle loaded: appending at the cached head
+        would reuse a seq and fork the chain into permanent
+        corruption.  Adopt committed external frames by
+        reloading; a head that regressed or a chain that
+        diverged is fail-closed poison, never built on.
+        Caller holds the path lock."""
+        if self._poisoned is not None:
+            raise CorruptionError(self._poisoned)
+        try:
+            size = os.path.getsize(self.path)
+        except FileNotFoundError:
+            if self._file_size or self._frames:
+                self._poisoned = (
+                    "journal file vanished under a live handle")
+                raise CorruptionError(self._poisoned)
+            return
+        if size == self._file_size:
+            return
+        old_head, old_chain = self.head, self._head_chain
+        self._load()  # truncates only a torn tail; raises on rot
+        if self.head < old_head or (
+                self.head == old_head
+                and self._head_chain != old_chain):
+            self._poisoned = (
+                f"journal head regressed/diverged externally: "
+                f"{old_head} -> {self.head}")
+            raise CorruptionError(self._poisoned)
+
     # ---------------------------------------------------------- verify / replay
     def verify(self) -> bool:
         """Re-read from disk and verify the full chain.  True = clean."""
+        with _lock_for_path(self.path):
+            return self._verify_locked()
+
+    def _verify_locked(self) -> bool:
         try:
             other = DeterministicJournal.__new__(DeterministicJournal)
             other.path = self.path
