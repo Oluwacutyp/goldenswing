@@ -62,6 +62,8 @@ same_bar`` / ``test_meanrev_stands_down_when_sweep_fires_same_bar``.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -81,22 +83,65 @@ RANGE_TRAIL_TRIGGER_R = 1.5
 RANGE_TRAIL_DIST_R = 1.0
 
 
+def _fin_pos(value) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) and out > 0 else None
+
+
+def _range_sound(rd) -> bool:
+    return rd is not None \
+        and _fin_pos(getattr(rd, "high", None)) is not None \
+        and _fin_pos(getattr(rd, "low", None)) is not None \
+        and _fin_pos(getattr(rd, "mid", None)) is not None \
+        and _fin_pos(getattr(rd, "atr", None)) is not None \
+        and rd.high > rd.low and rd.low <= rd.mid <= rd.high
+
+
 def _arrays(df):
-    return (
-        df["open"].to_numpy(dtype=float),
-        df["high"].to_numpy(dtype=float),
-        df["low"].to_numpy(dtype=float),
-        df["close"].to_numpy(dtype=float),
-    )
+    """OHLC arrays with corrupt bars absent (all-NaN).
+
+    A corrupt bar (non-finite / non-positive / high<low)
+    must neither mint a sweep head, a wick ratio, a
+    breakout close nor a QM neckline — NaN comparisons
+    are false everywhere downstream, so absence is the
+    honest reading.  Clean bars pass byte-identical.
+    """
+    opens = df["open"].to_numpy(dtype=float)
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    closes = df["close"].to_numpy(dtype=float)
+    sound = (np.isfinite(opens) & np.isfinite(highs)
+             & np.isfinite(lows) & np.isfinite(closes)
+             & (opens > 0) & (highs > 0) & (lows > 0)
+             & (closes > 0) & (highs >= lows))
+    if not sound.all():
+        opens = np.where(sound, opens, np.nan)
+        highs = np.where(sound, highs, np.nan)
+        lows = np.where(sound, lows, np.nan)
+        closes = np.where(sound, closes, np.nan)
+    return opens, highs, lows, closes
 
 
 def _wick_ratio(o: float, h: float, l: float, c: float,
                 direction: int) -> float:
-    """Rejection-wick size / body size (inf when body is ~0)."""
+    """Rejection-wick size / body size (inf when body is ~0).
+
+    A corrupt bar reads 0.0 — an inf high must not mint
+    an inf rejection ratio.
+    """
+    if direction not in (1, -1) or isinstance(direction, bool):
+        return 0.0
+    if any(_fin_pos(v) is None for v in (o, h, l, c)) or h < l:
+        return 0.0
     body = abs(c - o)
     wick = (h - max(o, c)) if direction < 0 else (min(o, c) - l)
+    if wick <= 0:
+        return 0.0
     if body < 1e-9:
-        return float("inf") if wick > 0 else 0.0
+        return float("inf")
     return wick / body
 
 
@@ -113,10 +158,17 @@ def attainable_r_to_target(*, entry_fill: float, stop: float,
     measured-and-rejected, not live).  ``R_FLOOR`` is the hot-scalp
     conservative fallback, not a Paul/Nina number.
     """
-    risk = (entry_fill - stop) * direction
+    if direction not in (1, -1) or isinstance(direction, bool):
+        return 0.0
+    entry = _fin_pos(entry_fill)
+    stop_v = _fin_pos(stop)
+    target_v = _fin_pos(target)
+    if entry is None or stop_v is None or target_v is None:
+        return 0.0
+    risk = (entry - stop_v) * direction
     if risk <= 0:
         return 0.0
-    return direction * (target - entry_fill) / risk
+    return direction * (target_v - entry) / risk
 
 
 def compression_score(*, width_atr: float, displacement_atr: float,
@@ -132,9 +184,15 @@ def compression_score(*, width_atr: float, displacement_atr: float,
     uncalibrated, same status as the other three range scores, and
     must not be presented as measured.  Cap 78.0, the family cap.
     """
-    width_part = min(5.0, 5.0 * width_atr / 6.0)
-    disp_part = min(10.0, 10.0 * displacement_atr)
-    body_part = min(5.0, 5.0 * confirm_body_atr)
+    def _term(value):
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, out) if math.isfinite(out) else 0.0
+    width_part = min(5.0, 5.0 * _term(width_atr) / 6.0)
+    disp_part = min(10.0, 10.0 * _term(displacement_atr))
+    body_part = min(5.0, 5.0 * _term(confirm_body_atr))
     return min(60.0 + disp_part + width_part + body_part, 78.0)
 
 
@@ -149,7 +207,22 @@ def _breakout_absorption(o, h, l, c, v, t: int, level: float,
     score change.  Without volume the read is "unavailable"
     (score None): a displacement-only number is not the same read.
     """
-    a = float(atr_value or 0.0)
+    a = _fin_pos(atr_value) or 0.0
+    if direction not in (1, -1) or isinstance(direction, bool) \
+            or isinstance(t, bool) or not isinstance(t, int) \
+            or t < 0 or _fin_pos(level) is None:
+        return {"volume_ratio": None, "rejection_atr": 0.0,
+                "body_atr": 0.0, "score": None,
+                "read": "unavailable"}
+    try:
+        bar = (float(o[t]), float(h[t]), float(l[t]),
+               float(c[t]))
+    except Exception:  # noqa: BLE001 — degenerate absent
+        bar = (float("nan"),) * 4
+    if any(_fin_pos(x) is None for x in bar):
+        return {"volume_ratio": None, "rejection_atr": 0.0,
+                "body_atr": 0.0, "score": None,
+                "read": "unavailable"}
     if a > 0:
         if direction == 1:
             rejection = (float(c[t]) - float(l[t])) / a
@@ -161,8 +234,10 @@ def _breakout_absorption(o, h, l, c, v, t: int, level: float,
         body = 0.0
     volume_ratio = None
     if v is not None:
-        vols = [float(x) for x in v[max(0, t - 20):t]]
-        if len(vols) >= 5:
+        vols = [float(x) for x in v[max(0, t - 20):t]
+                if math.isfinite(float(x)) and float(x) >= 0]
+        if len(vols) >= 5 and math.isfinite(float(v[t])) \
+                and float(v[t]) >= 0:
             med = float(np.median(vols))
             if med > 0:
                 volume_ratio = float(v[t]) / med
@@ -205,24 +280,48 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
     actual fill), same buffered stop, same cost, same 72-bar horizon
     and same stop-first ordering as v2; only the exit shape changes.
     """
-    t = sig.index
-    n = len(df)
+    t = getattr(sig, "index", None)
+    d = getattr(sig, "direction", None)
+    if isinstance(t, bool) or not isinstance(t, int) or t < 0 \
+            or d not in (1, -1) or isinstance(d, bool) \
+            or _fin_pos(getattr(sig, "invalidation", None)) is None \
+            or _fin_pos(tp2_price) is None \
+            or (tp1_price is not None
+                and _fin_pos(tp1_price) is None):
+        return None
+    try:
+        frac1 = float(frac1)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(frac1) or not 0.0 < frac1 < 1.0:
+        return None
+    atr_v = getattr(sig, "atr", 0.0)
+    if atr_v is None or (isinstance(atr_v, float)
+                         and not math.isfinite(atr_v)) \
+            or (isinstance(atr_v, (int, float)) and atr_v < 0):
+        return None
+    try:
+        n = len(df)
+        open_, high, low, close = _arrays(df)
+    except Exception:  # noqa: BLE001 — degenerate absent
+        return None
     if t + 1 >= n:
         return None
-    open_ = df["open"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-    d = sig.direction
-    entry = open_[t + 1]
+    entry = _fin_pos(open_[t + 1])
+    if entry is None:
+        return None
     stop0 = sig.invalidation - d * STOP_BUFFER_ATR * sig.atr \
         if sig.atr > 0 else sig.invalidation
     risk = (entry - stop0) * d
     if risk <= 0:
         return None
-    tp1 = float(sig.targets[0]) if tp1_price is None \
-        else float(tp1_price)
-    tp2 = float(tp2_price)
+    targets = getattr(sig, "targets", None)
+    tp1_raw = targets[0] if tp1_price is None and targets \
+        else tp1_price
+    tp1 = _fin_pos(tp1_raw)
+    tp2 = _fin_pos(tp2_price)
+    if tp1 is None or tp2 is None:
+        return None
     if (tp1 - entry) * d <= 0 or (tp2 - entry) * d <= 0:
         return None
     last = min(t + HORIZON, n - 1)
@@ -272,7 +371,8 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
                     exit_price, exit_idx, reason = fill, k, "target"
                     break
         fav = high[k] if d == 1 else low[k]
-        best_r = max(best_r, d * (fav - entry) / risk)
+        if math.isfinite(fav):
+            best_r = max(best_r, d * (fav - entry) / risk)
         if runner and best_r >= RANGE_TRAIL_TRIGGER_R:
             lvl = entry + d * (best_r - RANGE_TRAIL_DIST_R) * risk
             if trail_level is None or (d == 1 and lvl > trail_level) \
@@ -280,6 +380,8 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
                 trail_level = lvl
     else:
         exit_price, exit_idx, reason = float(close[last]), last, "timeout"
+    if _fin_pos(exit_price) is None or not math.isfinite(r_banked):
+        return None
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
         - COST_PER_OZ / risk
     return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
@@ -294,7 +396,8 @@ def _sweep_reclaim_fires_at(o, h, l, c, j: int,
     """Does the sweep_reclaim detector fire at bar ``j``?  The exact
     sweep conditions, factored out so QM and mean-reversion can stand
     down on the same bar (the mutual-exclusion fix, §13d)."""
-    if j < 2:
+    if isinstance(j, bool) or not isinstance(j, int) or j < 2 \
+            or not _range_sound(range_def):
         return False
     atr = range_def.atr
     s = j - 1
@@ -309,7 +412,18 @@ def _sweep_reclaim_fires_at(o, h, l, c, j: int,
 
 def _to_signal(*, index, timestamp, direction, score, kind, factors,
                entry_ref, invalidation, targets, atr,
-               context: dict) -> GoldenSignal:
+               context: dict) -> GoldenSignal | None:
+    # Central seam: no signal with a corrupt entry,
+    # invalidation, target, atr or score ever leaves
+    # the range family, whatever a detector read.
+    if direction not in (1, -1) or isinstance(direction, bool) \
+            or _fin_pos(entry_ref) is None \
+            or _fin_pos(invalidation) is None \
+            or _fin_pos(atr) is None \
+            or not targets \
+            or any(_fin_pos(t) is None for t in targets) \
+            or not math.isfinite(float(score)):
+        return None
     sig = GoldenSignal(
         index=index, timestamp=timestamp, direction=direction,
         score=float(score), kind=kind, factors=list(factors),
@@ -377,7 +491,20 @@ class _RangeBase(Playbook):
         O(n) total, not O(n^2) like the old per-bar full-prefix
         ``detect_range`` calls.
         """
-        if self._h4 is None:
+        if self._h4 is None or isinstance(j, bool) \
+                or not isinstance(j, int):
+            return None
+        try:
+            if not isinstance(df.index, pd.DatetimeIndex) \
+                    or not df.index.is_monotonic_increasing \
+                    or df.index.hasnans \
+                    or not isinstance(self._h4.index,
+                                      pd.DatetimeIndex) \
+                    or not self._h4.index.is_monotonic_increasing \
+                    or self._h4.index.hasnans \
+                    or j < 0 or j >= len(df):
+                return None
+        except Exception:  # noqa: BLE001 — degenerate absent
             return None
         h1_close = df.index[j] + pd.Timedelta(minutes=60)
         # CAUSAL SLICE (gs-clock pass): only H4 bars CLOSED by H1
@@ -410,9 +537,18 @@ class _RangeBase(Playbook):
         bars (edges move slowly; the cache is never fed a bar
         past ``j``).  Yields ``(j, signal, range_def)``.
         """
-        o, h, l, c = _arrays(df)
-        vols = df["volume"].to_numpy(dtype=float) \
-            if "volume" in df.columns else None
+        if isinstance(start, bool) or not isinstance(start, int) \
+                or isinstance(end, bool) \
+                or not isinstance(end, int):
+            return
+        try:
+            o, h, l, c = _arrays(df)
+            vols = df["volume"].to_numpy(dtype=float) \
+                if "volume" in df.columns else None
+        except Exception:  # noqa: BLE001 — degenerate absent
+            return
+        start = max(0, start)
+        end = min(end, len(c) - 1)
         cached: RangeDef | None = None
         cached_at = -1
         for j in range(start, end + 1):
@@ -424,7 +560,7 @@ class _RangeBase(Playbook):
                     or j == end:
                 cached = self._range_upto(df, j)
                 cached_at = j
-            if cached is None:
+            if not _range_sound(cached):
                 continue
             sig = self._detect_at(o, h, l, c, j, cached, df.index[j],
                                   v=vols)
@@ -432,7 +568,9 @@ class _RangeBase(Playbook):
                 yield j, sig, cached
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, int) \
+                or t < 0 or t >= len(df):
             return []
         out = [sig for _j, sig, _r in
                self._scan(df, self._processed + 1, t)]
@@ -451,8 +589,11 @@ class _RangeBase(Playbook):
         (``enforce_attainable_r``) applies in both modes — it is an
         entry gate, not an exit variant.
         """
-        df = ctx.df
-        if df is None or len(df) < 40:
+        df = getattr(ctx, "df", None)
+        try:
+            if df is None or len(df) < 40:
+                return []
+        except Exception:  # noqa: BLE001 — degenerate absent
             return []
         mode = exit_mode or ("range" if self.range_exit_live else "control")
         opens = df["open"].to_numpy(dtype=float)
@@ -510,7 +651,11 @@ class _RangeBase(Playbook):
         return {"processed": self._processed}
 
     def import_state(self, state: dict) -> None:
-        self._processed = int((state or {}).get("processed", -1))
+        proc = state.get("processed", -1) \
+            if isinstance(state, dict) else -1
+        self._processed = proc if isinstance(proc, int) \
+            and not isinstance(proc, bool) and proc >= -1 \
+            else -1
 
 
 class RangeSweepReclaimPlaybook(_RangeBase):

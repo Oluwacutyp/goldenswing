@@ -127,6 +127,8 @@ order).
 """
 from __future__ import annotations
 
+import math
+
 from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
@@ -194,15 +196,36 @@ def _ts(frame, k):
         return None
 
 
+def _exact_dir(value) -> int | None:
+    """Exactly +/-1 (bool / float / string refused)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value in (1, -1) else None
+
+
+def _fin_pos(value) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) and out > 0 else None
+
+
 def _value_block(state: dict | None) -> dict | None:
     """The developing-value summary carried on contexts
     and arm records: levels, day, migration — and the
     volume basis, named on every record (tick volume,
     never dressed as traded volume)."""
-    if not state or state.get("status") != "ok":
+    if not isinstance(state, dict) \
+            or state.get("status") != "ok":
         return None
-    return {"poc": state["poc"], "vah": state["vah"],
-            "val": state["val"],
+    poc = _fin_pos(state.get("poc"))
+    vah = _fin_pos(state.get("vah"))
+    val = _fin_pos(state.get("val"))
+    if poc is None or vah is None or val is None \
+            or vah < val or not val <= poc <= vah:
+        return None
+    return {"poc": poc, "vah": vah, "val": val,
             "day_key": state.get("day_key"),
             "bars": state.get("bars"),
             "volume_basis": state.get("volume_basis"),
@@ -321,12 +344,20 @@ class _MeanReversionBase(Playbook):
 
     def _pair_kinds(self, snap: dict) -> dict:
         kinds: dict = {}
-        for rel in snap.get("relationships") or []:
+        rels = snap.get("relationships") \
+            if isinstance(snap, dict) else None
+        if not isinstance(rels, (list, tuple)):
+            return kinds
+        for rel in rels:
+            if not isinstance(rel, dict):
+                continue
             if rel.get("source") == "engine":
                 kinds[(rel.get("htf"), rel.get("ltf"))] = \
                     rel.get("kind")
         if not kinds:
-            for rel in snap.get("relationships") or []:
+            for rel in rels:
+                if not isinstance(rel, dict):
+                    continue
                 kinds.setdefault(
                     (rel.get("htf"), rel.get("ltf")),
                     rel.get("kind"))
@@ -341,9 +372,14 @@ class _MeanReversionBase(Playbook):
         snap = self._situation
         if not isinstance(snap, dict):
             return None
-        own = (snap.get("per_tf") or {}).get(
-            self._formation_tf) or {}
-        div = (own.get("momentum") or {}).get("divergence")
+        per_tf = snap.get("per_tf")
+        own = per_tf.get(self._formation_tf) \
+            if isinstance(per_tf, dict) else None
+        if not isinstance(own, dict):
+            return None
+        mom = own.get("momentum")
+        div = mom.get("divergence") \
+            if isinstance(mom, dict) else None
         return dict(div) if isinstance(div, dict) else None
 
     @staticmethod
@@ -362,19 +398,22 @@ class _MeanReversionBase(Playbook):
         if not isinstance(div, dict):
             return {"verdict": "absent", "family": None,
                     "direction": None}
-        if not div.get("active"):
+        fade = _exact_dir(fade_d)
+        if fade is None:
+            return {"verdict": "absent", "family": None,
+                    "direction": None}
+        if div.get("active") is not True:
             return {"verdict": "none",
                     "family": div.get("family"),
                     "direction": div.get("direction", 0)}
-        try:
-            direction = int(div.get("direction"))
-        except (TypeError, ValueError):
+        direction = _exact_dir(div.get("direction"))
+        if direction is None:
             return {"verdict": "absent",
                     "family": div.get("family"),
                     "direction": None}
-        if direction == int(fade_d):
+        if direction == fade:
             verdict = "for"
-        elif direction == -int(fade_d):
+        elif direction == -fade:
             verdict = "against"
         else:
             verdict = "none"
@@ -432,8 +471,11 @@ class _MeanReversionBase(Playbook):
         here: it stays context-only (the §G precedent)."""
         snap = self._situation
         if isinstance(snap, dict):
-            h4 = (snap.get("per_tf") or {}).get(self._htf_tf) \
-                or {}
+            per_tf = snap.get("per_tf")
+            h4 = per_tf.get(self._htf_tf) \
+                if isinstance(per_tf, dict) else None
+            if not isinstance(h4, dict):
+                h4 = {}
             phase = h4.get("structure_phase")
             bias = h4.get("bias")
             if phase is not None or bias is not None:
@@ -443,8 +485,8 @@ class _MeanReversionBase(Playbook):
                     "source": "situation",
                     "agrees_with_extension": bool(
                         phase in TREND_PHASES
-                        and bias is not None
-                        and int(bias) == int(d))}
+                        and _exact_dir(bias) is not None
+                        and _exact_dir(bias) == _exact_dir(d))}
         frame = self._htf_frame
         if frame is not None and df is not None \
                 and 0 <= m < len(df):
@@ -466,8 +508,9 @@ class _MeanReversionBase(Playbook):
                         "source": "frame",
                         "agrees_with_extension": bool(
                             phase in TREND_PHASES
-                            and bias is not None
-                            and int(bias) == int(d))}
+                            and _exact_dir(bias) is not None
+                            and _exact_dir(bias)
+                            == _exact_dir(d))}
         return {"tf": self._htf_tf, "structure_phase": None,
                 "bias": None, "source": "absent",
                 "agrees_with_extension": None}
@@ -491,8 +534,11 @@ class _MeanReversionBase(Playbook):
         source = None
         snap = self._situation
         if isinstance(snap, dict):
-            per_tf = snap.get("per_tf") or {}
-            own = per_tf.get(formation_tf) or {}
+            per_tf = snap.get("per_tf")
+            own = per_tf.get(formation_tf) \
+                if isinstance(per_tf, dict) else None
+            if not isinstance(own, dict):
+                own = {}
             phase = own.get("structure_phase")
             bias = own.get("bias")
             pair = self._pair_kinds(snap).get(
@@ -597,8 +643,11 @@ class _MeanReversionBase(Playbook):
         ``regime_refused`` so the refusal journals as
         its own record.  None when no episode is live or
         resolved-and-standing.  Pure."""
-        if df is None or self._formation_frame is None \
-                or len(df) < 2:
+        try:
+            if df is None or self._formation_frame is None \
+                    or len(df) < 2:
+                return None
+        except Exception:  # noqa: BLE001 — degenerate absent
             return None
         m = len(df) - 1
         prep = _mr.PreparedReversion(
@@ -697,7 +746,9 @@ class _MeanReversionBase(Playbook):
                 yield m, sig
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, int) \
+                or t < 0 or t >= len(df):
             return []
         out = [sig for _m, sig in
                self._scan(df, self._processed + 1, t)]
@@ -746,10 +797,21 @@ class _MeanReversionBase(Playbook):
         identical in both arms — only the exit differs (the
         ladder may refuse sub-floor setups; it never invents
         a trade)."""
-        df = ctx.df
-        if df is None or len(df) < 30 \
-                or self._formation_frame is None:
+        df = getattr(ctx, "df", None)
+        try:
+            if df is None or len(df) < 30 \
+                    or self._formation_frame is None:
+                return []
+        except Exception:  # noqa: BLE001 — degenerate absent
             return []
+        if cost is not None:
+            try:
+                cost = float(cost)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"degenerate cost {cost!r}") from None
+            if not math.isfinite(cost) or cost < 0:
+                raise ValueError(f"degenerate cost {cost!r}")
         mode = exit_mode or self.default_exit_mode
         if mode not in ("control", "ladder"):
             raise ValueError(
@@ -767,7 +829,7 @@ class _MeanReversionBase(Playbook):
         else:
             exits = ExitConfig(
                 nina_ladder=(mode == "ladder"),
-                cost=float(cost))
+                cost=cost)
         out: list[Candidate] = []
         for m, sig in self._scan(
                 df, 0, len(df) - 1,
@@ -791,7 +853,13 @@ class _MeanReversionBase(Playbook):
         return {"processed": self._processed}
 
     def import_state(self, state: dict) -> None:
-        self._processed = int((state or {}).get("processed", -1))
+        # Corrupt persisted cursor = rescan from -1,
+        # never a crash and never a fabricated skip.
+        proc = state.get("processed", -1) \
+            if isinstance(state, dict) else -1
+        self._processed = proc if isinstance(proc, int) \
+            and not isinstance(proc, bool) and proc >= -1 \
+            else -1
 
     # -- shared signal construction ---------------------------
 
@@ -826,13 +894,21 @@ class _MeanReversionBase(Playbook):
         is consumed, not a target — if POC itself is
         behind the entry the rotation already ran
         without us and there is no signal."""
-        d = int(ep["direction"])
-        poc = float(ep["ref"]["poc"])
-        far_edge = float(ep["ref"]["val"] if d > 0
-                         else ep["ref"]["vah"])
-        targets = [t for t in (poc, far_edge)
-                   if (t - entry) * -d > 0]
-        return targets
+        if not isinstance(ep, dict):
+            return []
+        d = _exact_dir(ep.get("direction"))
+        entry = _fin_pos(entry)
+        ref = ep.get("ref")
+        if d is None or entry is None \
+                or not isinstance(ref, dict):
+            return []
+        poc = _fin_pos(ref.get("poc"))
+        far_edge = _fin_pos(ref.get("val") if d > 0
+                            else ref.get("vah"))
+        if poc is None or far_edge is None:
+            return []
+        return [t for t in (poc, far_edge)
+                if (t - entry) * -d > 0]
 
     def _context(self, *, hypothesis, ep, state, gate,
                  terms, extra) -> dict:
@@ -966,7 +1042,11 @@ class MeanReversionExtensionFadePlaybook(_MeanReversionBase):
         window disqualify later ones (one episode, one
         turn — the first break is the entry; bars after
         it are the trade running)."""
-        closes = df["close"].to_numpy(dtype=float)
+        closes = prep_t.c  # sanitized: corrupt = NaN absent
+        if not isinstance(m, int) or isinstance(m, bool) \
+                or m < 0 or m >= len(closes):
+            return False
+        m0 = max(0, m0)
         for k in range(m0, m + 1):
             known = [(p, v) for p, v in
                      prep_t.swings_known(
@@ -1005,14 +1085,18 @@ class MeanReversionExtensionFadePlaybook(_MeanReversionBase):
         if not self._turn_bar(prep_t, df, m, m0, m_ext,
                               fade_d):
             return None
-        entry = float(df["close"].iloc[m])
+        entry = _fin_pos(df["close"].iloc[m])
+        if entry is None:
+            return None
         targets = self._targets(ep, entry)
         if not targets:
             return None
-        atr_f = prep_f.atr(ep["stall_bar"])
-        if not atr_f:
+        atr_f = _fin_pos(prep_f.atr(ep["stall_bar"]))
+        if atr_f is None:
             return None
-        extreme = float(ep["extreme_price"])
+        extreme = _fin_pos(ep["extreme_price"])
+        if extreme is None:
+            return None
         stop = extreme + d * _mr.STOP_BUFFER_ATR * atr_f
         mom = ep["momentum_at_stall"] or {}
         score = 64.0 + (4.0 if prep_t.body_dominated(
@@ -1162,17 +1246,21 @@ class MeanReversionFailedContinuationPlaybook(
             trigger_tf=self._trigger_tf)
         if m != m0:
             return None
-        entry = float(df["close"].iloc[m])
-        poc = float(ep["ref"]["poc"])
+        entry = _fin_pos(df["close"].iloc[m])
+        poc = _fin_pos(ep["ref"]["poc"])
+        if entry is None or poc is None:
+            return None
         if (entry - poc) * d <= 0:
             return None
         targets = self._targets(ep, entry)
         if not targets:
             return None
-        atr_f = prep_f.atr(break_bar)
-        if not atr_f:
+        atr_f = _fin_pos(prep_f.atr(break_bar))
+        if atr_f is None:
             return None
-        extreme = float(ep["extreme_price"])
+        extreme = _fin_pos(ep["extreme_price"])
+        if extreme is None:
+            return None
         stop = extreme + d * _mr.STOP_BUFFER_ATR * atr_f
         gate = self._regime_gate(prep_f, ep, f_idx)
         defended = float(ep["defended_swing"])

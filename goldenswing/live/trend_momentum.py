@@ -414,8 +414,12 @@ def _clock_ok(index) -> bool:
     hit = _CLOCK_OK.get(key)
     if hit is not None and hit[0] is index:
         return hit[1]
-    ok = not (isinstance(index, pd.DatetimeIndex) and (
-        index.hasnans or not index.is_monotonic_increasing))
+    # A non-datetime index is NOT a clock: the old reading
+    # let RangeIndex frames through and the visibility
+    # helpers fell back to the LAST bar — lookahead.
+    ok = isinstance(index, pd.DatetimeIndex) \
+        and not index.hasnans \
+        and index.is_monotonic_increasing
     if len(_CLOCK_OK) > 64:
         _CLOCK_OK.clear()
     _CLOCK_OK[key] = (index, ok)

@@ -265,6 +265,12 @@ class PreparedReversion:
             raise ValueError(
                 f"unknown reference_mode {reference_mode!r} "
                 f"(want one of {REFERENCE_MODES})")
+        # Degenerate frame = absent frame, never a crash
+        # in the scan (None / non-DataFrame included).
+        if not isinstance(frame, pd.DataFrame):
+            frame = pd.DataFrame(
+                columns=["open", "high", "low", "close",
+                         "volume"])
         self.frame = frame
         self.n = len(frame)
         self.reference_mode = reference_mode
@@ -296,7 +302,9 @@ class PreparedReversion:
         all day; None when the frame carries no prior day
         or its profile is unmeasurable (volume_profile's
         own MIN_BARS gate) — absent stays absent."""
-        if j < 0 or j >= self.n:
+        if isinstance(j, bool) \
+                or not isinstance(j, int) \
+                or j < 0 or j >= self.n:
             return None
         key = self._day_keys[j]
         if key is None:
@@ -366,6 +374,8 @@ def _defended_swing(prep: PreparedReversion, j: int,
     outside-value swing is confirmed yet — the failed-
     continuation hypothesis then has no break level
     for this episode, stated, never invented."""
+    if direction not in (1, -1):
+        return None, None
     known = prep.f.swings_known(j, highs=direction < 0)
     best = None
     for pos, price in known:
@@ -389,7 +399,9 @@ def reversion_episode_at(prep: PreparedReversion,
     formed by ``j``.  The walk is over the day's bars
     up to ``j`` only, each read a function of what was
     observable at that bar."""
-    if prep is None or j < 0 or j >= prep.n:
+    if prep is None or isinstance(j, bool) \
+            or not isinstance(j, int) \
+            or j < 0 or j >= prep.n:
         return None
     frame = prep.frame
     pos = prep.values.day_positions(j)

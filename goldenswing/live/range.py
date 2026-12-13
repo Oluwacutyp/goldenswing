@@ -29,6 +29,7 @@ bar whose high/low came within 0.25x ATR14(H1) of the edge level.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import pandas as pd
@@ -42,6 +43,32 @@ MAX_OUTSIDE_CLOSES = 2   # H1 closes outside the band (last 60) before
 #                          the range is declared broken / expanding
 LOOKBACK_H1 = 120        # H1 bars scanned for touches (~5 days)
 COMPRESS_ATR_RATIO = 0.75  # recent ATR < this x longer ATR = compressed
+
+
+def _fin_pos(value) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) and out > 0 else None
+
+
+def _sound_bar(high, low, close) -> bool:
+    """Finite, positive, high >= low (close may gap
+    outside the range legitimately)."""
+    h, l, c = _fin_pos(high), _fin_pos(low), _fin_pos(close)
+    return h is not None and l is not None and c is not None \
+        and h >= l
+
+
+def _range_sound(rd) -> bool:
+    return isinstance(rd, RangeDef) \
+        and _fin_pos(rd.high) is not None \
+        and _fin_pos(rd.low) is not None \
+        and _fin_pos(rd.mid) is not None \
+        and _fin_pos(rd.atr) is not None \
+        and rd.high > rd.low \
+        and rd.low <= rd.mid <= rd.high
 
 
 @dataclass(frozen=True)
@@ -71,19 +98,42 @@ class RangeDef:
 
     @classmethod
     def from_dict(cls, d: dict) -> "RangeDef":
-        return cls(high=float(d["high"]), low=float(d["low"]),
-                   mid=float(d["mid"]), width=float(d["width"]),
-                   atr=float(d["atr"]),
-                   touches_high=int(d["touches_high"]),
-                   touches_low=int(d["touches_low"]),
-                   compressed=bool(d["compressed"]),
-                   high_index=int(d["high_index"]),
-                   low_index=int(d["low_index"]))
+        # Degenerate persisted range = ValueError
+        # (fail-closed; packaging callers already catch),
+        # never a NaN-edged range trading downstream.
+        if not isinstance(d, dict):
+            raise ValueError(  # noqa: TRY004 — payload verdict
+                "range payload is not a dict")
+        high, low = _fin_pos(d.get("high")), _fin_pos(d.get("low"))
+        mid, atr = _fin_pos(d.get("mid")), _fin_pos(d.get("atr"))
+        width = _fin_pos(d.get("width"))
+        if high is None or low is None or mid is None \
+                or atr is None or width is None \
+                or not high > low or not low <= mid <= high:
+            raise ValueError(f"degenerate range payload {d!r}")
+        def _count(key):
+            v = d.get(key)
+            if isinstance(v, bool) or not isinstance(v, int) \
+                    or v < 0:
+                raise ValueError(f"degenerate range {key} {v!r}")
+            return v
+        comp = d.get("compressed")
+        if not isinstance(comp, bool):
+            raise ValueError(  # noqa: TRY004 — payload verdict
+                f"degenerate range compressed {comp!r}")
+        return cls(high=high, low=low, mid=mid, width=width,
+                   atr=atr,
+                   touches_high=_count("touches_high"),
+                   touches_low=_count("touches_low"),
+                   compressed=comp,
+                   high_index=_count("high_index"),
+                   low_index=_count("low_index"))
 
     def describe(self) -> str:
         return (
             f"RANGE {self.low:.1f}–{self.high:.1f} "
-            f"(width {self.width:.1f} = {self.width / self.atr:.1f}x ATR, "
+            f"(width {self.width:.1f} = "
+            f"{self.width / self.atr if _fin_pos(self.atr) else float('nan'):.1f}x ATR, "
             f"touches H{self.touches_high}/L{self.touches_low}, "
             f"mid {self.mid:.1f}"
             + (", compressed" if self.compressed else "") + ")"
@@ -101,6 +151,8 @@ class RangeDef:
             kind = "support"
         else:
             raise ValueError(f"side must be 'high'/'low', got {side!r}")
+        if not _range_sound(self):
+            raise ValueError("degenerate range definition")
         half = 0.5 * self.atr
         return {"kind": kind, "level": float(level),
                 "top": float(level + half),
@@ -114,12 +166,21 @@ class RangeDef:
 
 def _inside_bars(frame: pd.DataFrame, n: int = 10) -> int:
     """Count inside bars among the last ``n`` bars of ``frame``."""
-    tail = frame.tail(n)
-    highs = tail["high"].to_numpy(dtype=float)
-    lows = tail["low"].to_numpy(dtype=float)
+    try:
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            return 0
+        tail = frame.tail(n)
+        highs = tail["high"].to_numpy(dtype=float)
+        lows = tail["low"].to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001 — degenerate absent
+        return 0
     count = 0
     for i in range(1, len(highs)):
-        if highs[i] <= highs[i - 1] and lows[i] >= lows[i - 1]:
+        if _sound_bar(highs[i], lows[i], highs[i]) \
+                and _sound_bar(highs[i - 1], lows[i - 1],
+                               highs[i - 1]) \
+                and highs[i] <= highs[i - 1] \
+                and lows[i] >= lows[i - 1]:
             count += 1
     return count
 
@@ -157,14 +218,32 @@ def detect_range(d1, h4, h1, *, swing_n: int = 3,
     ``TimeframeStack`` H4 into the range playbooks; the hierarchy
     passes its sliced native H4).
     """
-    if h1 is None or len(h1) < 30:
+    if isinstance(swing_n, bool) \
+            or not isinstance(swing_n, int) or swing_n < 1:
+        swing_n = 3
+    if isinstance(min_touches, bool) \
+            or not isinstance(min_touches, int) \
+            or min_touches < 1:
+        min_touches = MIN_TOUCHES
+    if _fin_pos(min_width_atr) is None:
+        min_width_atr = MIN_WIDTH_ATR
+    try:
+        if h1 is None or len(h1) < 30:
+            return None
+        if h4 is None or len(h4) < 2 * swing_n + 5:
+            return None
+        highs, lows = find_swings(
+            h4["high"].to_numpy(dtype=float),
+            h4["low"].to_numpy(dtype=float), swing_n)
+        # Corrupt H1 bars are absent evidence: they can
+        # neither touch an edge nor break the band, and
+        # they must not poison ATR.
+        h1 = h1[[_sound_bar(h, l, c) for h, l, c in zip(
+            h1["high"], h1["low"], h1["close"])]]
+        if len(h1) < 30:
+            return None
+    except Exception:  # noqa: BLE001 — degenerate absent
         return None
-    if h4 is None:
-        return None
-    if h4 is None or len(h4) < 2 * swing_n + 5:
-        return None
-    highs, lows = find_swings(h4["high"].to_numpy(),
-                              h4["low"].to_numpy(), swing_n)
     if not highs or not lows:
         return None
     high_idx, high = highs[-1]
@@ -172,7 +251,9 @@ def detect_range(d1, h4, h1, *, swing_n: int = 3,
     if not high > low:
         return None
     atr_h1 = atr14(h1)
-    if atr_h1 <= 0:
+    if _fin_pos(atr_h1) is None:
+        return None
+    if _fin_pos(high) is None or _fin_pos(low) is None:
         return None
     width = float(high - low)
     if width < min_width_atr * atr_h1:
@@ -212,8 +293,13 @@ def _ewm_atr(trs: list[float], period: int = 14) -> float:
     detector uses this on its stored TR history so its ATR matches
     the stateless path bit-for-bit (up to float rounding).
     """
+    trs = [float(t) for t in trs
+           if _fin_pos(t) is not None or t == 0]
     if not trs:
         return 0.0
+    if isinstance(period, bool) or not isinstance(period, int) \
+            or period < 1:
+        period = 14
     if len(trs) < period:
         return float(sum(trs) / len(trs))
     ema = float(trs[0])
@@ -255,9 +341,16 @@ class RangeDetector:
     def __init__(self, *, swing_n: int = 3,
                  min_touches: int = MIN_TOUCHES,
                  min_width_atr: float = MIN_WIDTH_ATR) -> None:
-        self.swing_n = int(swing_n)
-        self.min_touches = int(min_touches)
-        self.min_width_atr = float(min_width_atr)
+        self.swing_n = swing_n if isinstance(swing_n, int) \
+            and not isinstance(swing_n, bool) and swing_n >= 1 \
+            else 3
+        self.min_touches = min_touches \
+            if isinstance(min_touches, int) \
+            and not isinstance(min_touches, bool) \
+            and min_touches >= 1 else MIN_TOUCHES
+        self.min_width_atr = float(min_width_atr) \
+            if _fin_pos(min_width_atr) is not None \
+            else MIN_WIDTH_ATR
         self._h4_high: list[float] = []
         self._h4_low: list[float] = []
         self._h4_last_ts = None
@@ -274,7 +367,11 @@ class RangeDetector:
     # ------------------------------------------------------------ feed
     def update(self, h4, h1) -> None:
         """Append newly closed bars from full ``h4`` / ``h1`` frames."""
-        if h4 is not None and len(h4):
+        try:
+            h4_len = len(h4) if h4 is not None else 0
+        except Exception:  # noqa: BLE001
+            h4_len = 0
+        if h4_len:
             idx = h4.index
             # INCREMENTAL JUMP (gs-clock pass): the old loop walked
             # the WHOLE frame on every call to find the few new
@@ -299,17 +396,36 @@ class RangeDetector:
                         start = 0
                 except Exception:
                     start = 0
-            new = h4.iloc[start:]
-            highs = new["high"].to_numpy(dtype=float)
-            lows = new["low"].to_numpy(dtype=float)
+            try:
+                new = h4.iloc[start:]
+                highs = new["high"].to_numpy(dtype=float)
+                lows = new["low"].to_numpy(dtype=float)
+            except Exception:  # noqa: BLE001 — absent frame
+                highs = lows = []
+                new = h4.iloc[0:0]
             for ts, hi, lo in zip(new.index, highs, lows):
-                if self._h4_last_ts is not None and ts <= self._h4_last_ts:
+                try:
+                    if self._h4_last_ts is not None \
+                            and ts <= self._h4_last_ts:
+                        continue
+                except Exception:  # noqa: BLE001,S112 — bad clock absent
                     continue
                 self._h4_last_ts = ts
-                self._h4_high.append(float(hi))
-                self._h4_low.append(float(lo))
+                # Corrupt bar = absent (NaN placeholder
+                # keeps swing positions honest; it can
+                # neither confirm nor be confirmed).
+                if _sound_bar(hi, lo, hi):
+                    self._h4_high.append(float(hi))
+                    self._h4_low.append(float(lo))
+                else:
+                    self._h4_high.append(float("nan"))
+                    self._h4_low.append(float("nan"))
             self._confirm_new_swings()
-        if h1 is not None and len(h1):
+        try:
+            h1_len = len(h1) if h1 is not None else 0
+        except Exception:  # noqa: BLE001
+            h1_len = 0
+        if h1_len:
             idx = h1.index
             start = 0
             if self._h1_last_ts is not None:
@@ -321,18 +437,33 @@ class RangeDetector:
                         start = 0
                 except Exception:
                     start = 0
-            new = h1.iloc[start:]
-            highs = new["high"].to_numpy(dtype=float)
-            lows = new["low"].to_numpy(dtype=float)
-            closes = new["close"].to_numpy(dtype=float)
+            try:
+                new = h1.iloc[start:]
+                highs = new["high"].to_numpy(dtype=float)
+                lows = new["low"].to_numpy(dtype=float)
+                closes = new["close"].to_numpy(dtype=float)
+            except Exception:  # noqa: BLE001 — absent frame
+                highs = lows = closes = []
+                new = h1.iloc[0:0]
             for ts, high, low, close in zip(new.index, highs, lows,
                                             closes):
-                if self._h1_last_ts is not None and ts <= self._h1_last_ts:
+                try:
+                    if self._h1_last_ts is not None \
+                            and ts <= self._h1_last_ts:
+                        continue
+                except Exception:  # noqa: BLE001,S112 — bad clock absent
                     continue
                 self._h1_last_ts = ts
                 high = float(high)
                 low = float(low)
                 close = float(close)
+                if not _sound_bar(high, low, close):
+                    # Absent bar: placeholder only — no
+                    # touch, no outside close, no ATR
+                    # poison, prev_close stays honest.
+                    nan = float("nan")
+                    self._h1.append((nan, nan, nan))
+                    continue
                 self._h1.append((high, low, close))
                 if self._prev_close is None:
                     tr = high - low
@@ -398,7 +529,9 @@ class RangeDetector:
         # Below 14 bars atr14 returns the mean of TRs, not the EWM.
         atr_h1 = self._atr if self._atr_count >= 14 else \
             (sum(self._trs) / len(self._trs) if self._trs else 0.0)
-        if atr_h1 <= 0:
+        if _fin_pos(atr_h1) is None \
+                or _fin_pos(high) is None \
+                or _fin_pos(low) is None:
             return None
         width = float(high - low)
         if width < self.min_width_atr * atr_h1:
@@ -448,8 +581,11 @@ def resolve_range_touch(range_def: RangeDef,
     uses.  A price inside a band is AT that edge; anything else is
     between edges, waiting.
     """
+    price = _fin_pos(mid_price)
+    if price is None or not _range_sound(range_def):
+        return None
     for edge in range_def.edges():
-        if edge["bottom"] <= mid_price <= edge["top"]:
+        if edge["bottom"] <= price <= edge["top"]:
             return edge
     return None
 
@@ -467,16 +603,23 @@ def range_setup(range_def: RangeDef, *, bias_h4: int = 0,
     a per-edge direction/zone before arming the pending.  ``zone``
     is None for the same reason; ``edges`` carries both bands.
     """
-    atr = float(atr_h1 if atr_h1 is not None else range_def.atr)
+    atr = _fin_pos(atr_h1) or _fin_pos(
+        getattr(range_def, "atr", None)) or 0.0
+    bias = bias_h4 if isinstance(bias_h4, int) \
+        and not isinstance(bias_h4, bool) \
+        and bias_h4 in (1, -1, 0) else 0
     return {
-        "regime": "range", "bias_d1": 0, "bias_h4": int(bias_h4),
+        "regime": "range", "bias_d1": 0, "bias_h4": bias,
         "h4_context": h4_context, "direction": 0, "zone": None,
         "edges": range_def.edges(), "range": range_def.to_dict(),
         "ref_level": ref_level, "atr_h1": atr,
-        "buf": float(buf if buf is not None else 0.5 * atr),
+        "buf": float(buf) if _fin_pos(buf) is not None
+        else 0.5 * atr,
         "h4_highs": list(h4_highs or []),
         "h4_lows": list(h4_lows or []),
-        "swing_n": int(swing_n),
+        "swing_n": swing_n if isinstance(swing_n, int)
+        and not isinstance(swing_n, bool) and swing_n >= 1
+        else 3,
     }
 
 
@@ -707,10 +850,21 @@ class BoundaryTracker:
         cursors resume from the persisted last-processed closes,
         so ``update()`` skips already-counted bars.
         """
-        self.lock_remaining = int(state.lock_remaining_h1 or 0)
-        self.breakout_direction = int(state.breakout_direction or 0)
-        self.breakout_edge = state.breakout_edge
-        self.regime = str(state.regime or "range")
+        def _counter(value):
+            return value if isinstance(value, int) \
+                and not isinstance(value, bool) and value >= 0 \
+                else 0
+        self.lock_remaining = _counter(
+            getattr(state, "lock_remaining_h1", 0))
+        direction = getattr(state, "breakout_direction", 0)
+        self.breakout_direction = direction \
+            if direction in (1, -1) \
+            and not isinstance(direction, bool) else 0
+        edge = getattr(state, "breakout_edge", None)
+        self.breakout_edge = edge if edge in EDGE_SIDES else None
+        regime = getattr(state, "regime", "range")
+        self.regime = regime if regime in (
+            "range", "breakout_trend") else "range"
         self.retest_held = False
         self.pending_revert = False
         self.retest_remaining = 0
@@ -722,55 +876,65 @@ class BoundaryTracker:
             # re-checking the touch rather than trusting a flag).
             self.retest_remaining = RETEST_WINDOW_M15
             self.breakout_id = 1  # restored breakout already fired
-        if state.breakout_edge in EDGE_SIDES:
-            self.edge[state.breakout_edge]["beyond_closes"] = int(
-                state.breakout_confirm_count or 0)
+        if self.breakout_edge in EDGE_SIDES:
+            self.edge[self.breakout_edge]["beyond_closes"] = \
+                _counter(getattr(
+                    state, "breakout_confirm_count", 0))
             if self.regime == "breakout_trend":
-                self.edge[state.breakout_edge]["state"] = \
+                self.edge[self.breakout_edge]["state"] = \
                     "awaiting_retest"
-        for key, val in (state.cooldown_remaining_h1 or {}).items():
-            if key in EDGE_SIDES:
-                self.cooldown_remaining[key] = int(val or 0)
-        for entry in state.sweep_pending or []:
+        cooldowns = getattr(state, "cooldown_remaining_h1", None)
+        if isinstance(cooldowns, dict):
+            for key, val in cooldowns.items():
+                if key in EDGE_SIDES:
+                    self.cooldown_remaining[key] = _counter(val)
+        pending = getattr(state, "sweep_pending", None)
+        for entry in pending if isinstance(pending, (list, tuple)) \
+                else []:
+            if not isinstance(entry, dict):
+                continue
             side = entry.get("edge")
-            if side not in EDGE_SIDES:
+            wick = _fin_pos(entry.get("wick_price"))
+            if side not in EDGE_SIDES or wick is None:
                 continue
             st = self.edge[side]
-            st["wick_price"] = entry.get("wick_price")
-            st["wick_age_m15"] = int(entry.get("wick_age_m15") or 0)
-            st["reclaim_bars"] = int(
-                entry.get("reclaim_bars_confirmed") or 0)
-            st["state"] = "sweep_confirmed" if entry.get("confirmed") \
+            st["wick_price"] = wick
+            st["wick_age_m15"] = _counter(
+                entry.get("wick_age_m15"))
+            st["reclaim_bars"] = _counter(
+                entry.get("reclaim_bars_confirmed"))
+            confirmed = entry.get("confirmed") is True
+            st["state"] = "sweep_confirmed" if confirmed \
                 else "wick"
-            if entry.get("confirmed"):
+            if confirmed:
                 self.sweep_confirmed.add(side)
             if entry.get("wick_ts"):
                 try:
                     st["wick_ts"] = pd.Timestamp(entry["wick_ts"])
                 except Exception:
                     st["wick_ts"] = None
-        if state.last_processed_bar_close:
+        if getattr(state, "last_processed_bar_close", None):
             try:
                 self.last_h1_ts = pd.Timestamp(
-                    state.last_processed_bar_close)
+                    getattr(state, "last_processed_bar_close"))  # noqa: B009
             except Exception:
                 self.last_h1_ts = None
-        if state.last_processed_m15_close:
+        if getattr(state, "last_processed_m15_close", None):
             try:
                 self.last_m15_ts = pd.Timestamp(
-                    state.last_processed_m15_close)
+                    getattr(state, "last_processed_m15_close"))  # noqa: B009
             except Exception:
                 self.last_m15_ts = None
-        if state.breakout_first_close_time:
+        if getattr(state, "breakout_first_close_time", None):
             try:
                 self.breakout_first_close_ts = pd.Timestamp(
-                    state.breakout_first_close_time)
+                    getattr(state, "breakout_first_close_time"))  # noqa: B009
             except Exception:
                 self.breakout_first_close_ts = None
-        if state.regime_since_ts:
+        if getattr(state, "regime_since_ts", None):
             try:
                 self.regime_since_ts = pd.Timestamp(
-                    state.regime_since_ts)
+                    getattr(state, "regime_since_ts"))  # noqa: B009
             except Exception:
                 self.regime_since_ts = None
 
@@ -784,19 +948,36 @@ class BoundaryTracker:
         are skipped — idempotent across restarts and re-feeds.
         """
         events: list[BoundaryEvent] = []
-        if m15 is not None and len(m15):
+        if not _range_sound(self.range_def):
+            return events
+        try:
+            m15_len = len(m15) if m15 is not None else 0
+        except Exception:  # noqa: BLE001
+            m15_len = 0
+        if m15_len:
             events.extend(self._process_m15(m15))
-        if h1 is not None and len(h1):
+        try:
+            h1_len = len(h1) if h1 is not None else 0
+        except Exception:  # noqa: BLE001
+            h1_len = 0
+        if h1_len:
             events.extend(self._process_h1(h1, m15))
         return events
 
     def _new_bars(self, frame, last_ts):
         """(positions, timestamps) of bars newer than ``last_ts``."""
         out = []
-        for pos in range(len(frame)):
-            ts = frame.index[pos]
-            if last_ts is None or ts > last_ts:
-                out.append((pos, ts))
+        try:
+            n = len(frame)
+        except Exception:  # noqa: BLE001
+            return out
+        for pos in range(n):
+            try:
+                ts = frame.index[pos]
+                if last_ts is None or ts > last_ts:
+                    out.append((pos, ts))
+            except Exception:  # noqa: BLE001,S112 — bad clock absent
+                continue
         return out
 
     def _process_m15(self, m15) -> list[BoundaryEvent]:
@@ -811,10 +992,14 @@ class BoundaryTracker:
                 low = float(row["low"])
             except Exception:
                 continue
+            if not _sound_bar(high, low, close):
+                continue  # corrupt bar is absent evidence
             prev_close = None
             if pos > 0:
                 try:
                     prev_close = float(m15.iloc[pos - 1]["close"])
+                    if _fin_pos(prev_close) is None:
+                        prev_close = None
                 except Exception:
                     prev_close = None
             for side in EDGE_SIDES:
@@ -947,6 +1132,8 @@ class BoundaryTracker:
                 low = float(row["low"])
             except Exception:
                 continue
+            if not _sound_bar(high, low, close):
+                continue  # corrupt bar ticks no clock
             # --- hysteresis clocks tick on H1 closes.
             if self.lock_remaining > 0:
                 self.lock_remaining -= 1
@@ -995,7 +1182,11 @@ class BoundaryTracker:
                     # M15 bars of this same update ran first), else
                     # the machine waits in beyond2_no_bos.
                     bos = False
-                    if m15 is not None and len(m15):
+                    try:
+                        m15_len = len(m15) if m15 is not None else 0
+                    except Exception:  # noqa: BLE001
+                        m15_len = 0
+                    if m15_len:
                         bos = self._m15_bos(
                             m15, +1 if side == "high" else -1,
                             close_price=float(m15.iloc[-1]["close"]),
@@ -1161,7 +1352,12 @@ class BoundaryTracker:
         confirmed swings (3 bars each side), so the reference can
         never be the forming / unconfirmed extreme.
         """
-        if upto_pos is None or upto_pos < 2 * 3 + 5:
+        if direction not in (1, -1) \
+                or isinstance(direction, bool) \
+                or _fin_pos(close_price) is None \
+                or isinstance(upto_pos, bool) \
+                or not isinstance(upto_pos, int) \
+                or upto_pos < 2 * 3 + 5:
             return False
         try:
             sub = m15.iloc[:upto_pos + 1]
@@ -1171,8 +1367,12 @@ class BoundaryTracker:
         except Exception:
             return False
         if direction > 0:
-            return bool(highs) and close_price > highs[-1][1]
-        return bool(lows) and close_price < lows[-1][1]
+            return bool(highs) \
+                and _fin_pos(highs[-1][1]) is not None \
+                and close_price > highs[-1][1]
+        return bool(lows) \
+            and _fin_pos(lows[-1][1]) is not None \
+            and close_price < lows[-1][1]
 
     def _has_fvg(self, m15, direction: int, *, upto_pos: int) -> bool:
         """Unfilled fair-value gap in ``direction`` ending at ``upto_pos``.
@@ -1183,6 +1383,11 @@ class BoundaryTracker:
         FVG_LOOKBACK_M15 M15 bars — the gap must belong to the
         reclaim move, not ancient history.
         """
+        if direction not in (1, -1) \
+                or isinstance(direction, bool) \
+                or isinstance(upto_pos, bool) \
+                or not isinstance(upto_pos, int) or upto_pos < 0:
+            return False
         start = max(0, upto_pos - (FVG_LOOKBACK_M15 - 1))
         try:
             window = m15.iloc[start:upto_pos + 1]
@@ -1191,6 +1396,11 @@ class BoundaryTracker:
         except Exception:
             return False
         for i in range(1, len(highs) - 1):
+            if _fin_pos(highs[i - 1]) is None \
+                    or _fin_pos(lows[i - 1]) is None \
+                    or _fin_pos(highs[i + 1]) is None \
+                    or _fin_pos(lows[i + 1]) is None:
+                continue
             if direction < 0 and lows[i - 1] > highs[i + 1]:
                 return True
             if direction > 0 and highs[i - 1] < lows[i + 1]:
