@@ -65,14 +65,34 @@ DEFAULT_SLIPPAGE_WARN_ATR = 0.5
 MAX_SAMPLES = 100
 
 
+def _threshold(value, default: float) -> float:
+    """A warn threshold must be finite and non-negative.  A NaN
+    threshold compares False against every sample — the breach
+    goes silent forever (fail-open); inf never breaches; a typo
+    must not crash startup.  Degenerate -> the default."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return v if math.isfinite(v) and v >= 0 else float(default)
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(
+        tzinfo=timezone.utc)
+
+
 class HealthMonitor:
     def __init__(self, *, tick_stale_sec: float = DEFAULT_TICK_STALE_SEC,
                  latency_warn_sec: float = DEFAULT_LATENCY_WARN_SEC,
                  slippage_warn_atr: float = DEFAULT_SLIPPAGE_WARN_ATR
                  ) -> None:
-        self.tick_stale_sec = float(tick_stale_sec)
-        self.latency_warn_sec = float(latency_warn_sec)
-        self.slippage_warn_atr = float(slippage_warn_atr)
+        self.tick_stale_sec = _threshold(
+            tick_stale_sec, DEFAULT_TICK_STALE_SEC)
+        self.latency_warn_sec = _threshold(
+            latency_warn_sec, DEFAULT_LATENCY_WARN_SEC)
+        self.slippage_warn_atr = _threshold(
+            slippage_warn_atr, DEFAULT_SLIPPAGE_WARN_ATR)
         self._last_tick: datetime | None = None
         # Broker market state as last reported by the runner:
         # True = open, False = KNOWN closed, None = unknown.
@@ -87,9 +107,26 @@ class HealthMonitor:
         """Record a tick arrival.  Accepts datetime / Timestamp / ISO
         string (the pump's tick['time'] is a datetime)."""
         try:
-            self._last_tick = pd.Timestamp(tick_time).to_pydatetime()
+            ts = pd.Timestamp(tick_time)
+            if pd.isna(ts):
+                return
+            parsed = _aware(ts.to_pydatetime())
         except Exception:
-            pass
+            return
+        # Degenerate stamps never overwrite a good tick:
+        # epoch/ancient (numeric 0 parses as 1970), far-future
+        # (clock poison — age would clamp live, then the
+        # regression guard below would lock real ticks out),
+        # and out-of-order arrivals (freshness never regresses).
+        if parsed.year < 2000:
+            return
+        if (parsed - datetime.now(timezone.utc)).total_seconds() \
+                > self.tick_stale_sec:
+            return
+        if self._last_tick is not None \
+                and parsed <= _aware(self._last_tick):
+            return
+        self._last_tick = parsed
 
     def note_market_open(self, is_open) -> None:
         """Record the broker's market state (True = open, False =
@@ -97,7 +134,21 @@ class HealthMonitor:
         from the feed's own market check — the same answer the
         order path gates on, so health and execution never read
         two different markets."""
-        self._market_open = None if is_open is None else bool(is_open)
+        if is_open is None:
+            self._market_open = None
+        elif isinstance(is_open, str):
+            word = is_open.strip().lower()
+            self._market_open = (
+                True if word in ("true", "1", "yes", "open")
+                else False if word in ("false", "0", "no", "closed")
+                else None)
+        elif isinstance(is_open, bool):
+            self._market_open = is_open
+        elif isinstance(is_open, (int, float)) \
+                and math.isfinite(float(is_open)):
+            self._market_open = bool(is_open)
+        else:
+            self._market_open = None
 
     @property
     def market_open_state(self) -> bool | None:
@@ -107,27 +158,37 @@ class HealthMonitor:
         self.orders_placed += 1
         # A NaN/inf sample poisons mean/max forever and the
         # breach comparison reads False — silence, not health.
-        if math.isfinite(float(latency_sec)):
-            self._latencies.append(float(latency_sec))
+        # Negative latency is a clock artifact, not a sample.
+        try:
+            v = float(latency_sec)
+        except (TypeError, ValueError):
+            return
+        if math.isfinite(v) and v >= 0:
+            self._latencies.append(v)
 
     def note_fill(self, adverse_slip: float, atr: float) -> None:
         """Adverse slippage in price units + the ATR it is measured
         against.  ATR <= 0 -> the sample is dropped (no ratio)."""
-        if atr is None or not math.isfinite(float(atr)) or atr <= 0 \
-                or not math.isfinite(float(adverse_slip)):
+        try:
+            slip, a = float(adverse_slip), float(atr)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(a) or a <= 0 \
+                or not math.isfinite(slip):
+            return
+        ratio = slip / a
+        if not math.isfinite(ratio):  # overflow: inf poisons stats
             return
         self.fills_recorded += 1
-        self._slippages.append(float(adverse_slip) / float(atr))
+        self._slippages.append(ratio)
 
     # ----------------------------------------------------------- readings
     def tick_age_sec(self, now: datetime | None = None) -> float | None:
         if self._last_tick is None:
             return None
-        now = now or datetime.now(timezone.utc)
-        last = self._last_tick
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
-        return max(0.0, (now - last).total_seconds())
+        now = _aware(now or datetime.now(timezone.utc))
+        return max(0.0, (now - _aware(self._last_tick))
+                   .total_seconds())
 
     def calendar_disagreement(self, now: datetime | None = None) -> str | None:
         """Broker flag vs the engine's weekly calendar, when they differ.
@@ -165,10 +226,8 @@ class HealthMonitor:
         """
         age = self.tick_age_sec(now)
         if self._last_tick is not None:
-            now_dt = now or datetime.now(timezone.utc)
-            last = self._last_tick
-            if last.tzinfo is None:
-                last = last.replace(tzinfo=timezone.utc)
+            now_dt = _aware(now or datetime.now(timezone.utc))
+            last = _aware(self._last_tick)
             if (last - now_dt).total_seconds() > self.tick_stale_sec:
                 # Future-stamped tick: age clamps to 0 and reads
                 # live forever.  Clock skew is a feed failure.

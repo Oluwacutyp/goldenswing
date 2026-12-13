@@ -51,6 +51,7 @@ written back to the store.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -103,6 +104,13 @@ class FreshnessVerdict:
 
 
 # ---------------------------------------------------------------- helpers
+
+def _finite_positive(value) -> bool:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
 
 def _zf(zone, name, default=None):
     """Zone field, StructuralZone attribute or dict key."""
@@ -176,7 +184,8 @@ def _scan_lifecycle(frame, zone, atr: float, m15=None) -> dict:
            "mitigation_volume_ratio": None, "break": False,
            "break_ts": None, "false_break": False,
            "disp_after_3rd_touch": 0.0, "events_since_update": []}
-    if frame is None or len(frame) == 0 or atr <= 0:
+    if frame is None or len(frame) == 0 \
+            or not _finite_positive(atr):
         return out
     bars = _bars_since(frame, swing_ts)
     if len(bars) == 0:
@@ -332,7 +341,9 @@ def evaluate_zone_freshness(zone, frame, atr: float, *, m15=None,
         return verdict("consumed", ["stored_status_" + stored_status],
                        f"STATE 1 skip: {tf} {level:.1f} stored "
                        f"status {stored_status} — not unmitigated")
-    if frame is None or len(frame) == 0 or atr <= 0:
+    if frame is None or len(frame) == 0 \
+            or not _finite_positive(atr):
+        # NaN ATR compared False against <= 0 and armed blind.
         return verdict("dormant", ["no_bars_to_verify"],
                        f"STATE 1 skip: {tf} {level:.1f} no bars "
                        "to verify freshness — never arm blind")
@@ -464,12 +475,22 @@ def scan_state1(zones, frames: dict, price: float, atr: float, *,
     status is never trusted).  First ACTIVE zone arms; consumed
     zones log a skip and the scan moves on."""
     out = State1Scan()
-    if not zones or atr <= 0:
+    if not zones or not _finite_positive(atr) \
+            or not _finite_positive(price) \
+            or not _finite_positive(radius_atr):
+        # NaN price/radius or an inf radius arms zones at any
+        # distance; degenerate scan inputs arm nothing.
         return out
+    def _level(z):
+        try:
+            v = float(_zf(z, "level", 0.0))
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) else None
     cands = [z for z in zones
              if str(_zf(z, "status", "")) == "active"
-             and abs(float(_zf(z, "level", 0.0)) - price)
-             <= radius_atr * atr]
+             and _level(z) is not None
+             and abs(_level(z) - price) <= radius_atr * atr]
     cands.sort(key=lambda z: -float(_zf(z, "score", 0.0) or 0.0))
     m15 = (frames or {}).get("M15")
     for zone in cands:

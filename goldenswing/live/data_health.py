@@ -15,10 +15,11 @@ Monitor interaction: skipped cycles write no lines to checks.jsonl, so
 _sustained_degraded()'s window counter pauses naturally — neither advancing
 (false HALT) nor resetting (amnesty for a degrading strategy).
 """
+import json
+import math
+import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import json
-import os
 
 H4_SECONDS = 4 * 3600
 H4_TOLERANCE = timedelta(minutes=30)   # normal broker feed delay after close
@@ -36,6 +37,39 @@ class DataHealth:
         return self.healthy
 
 
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(
+        tzinfo=timezone.utc)
+
+
+def _close_or_none(value, now: datetime,
+                   max_future: timedelta) -> datetime | None:
+    """Normalize a latest-close stamp; degenerate = missing.
+
+    Naive is UTC (the feed convention), ISO strings parse.
+    NaT/None/garbage/ancient stamps are missing bars, never
+    fresh ones.  A close more than one bar-duration in the
+    future is corrupt (a forming bar's close is legitimately
+    < one duration ahead); treating it as fresh would mask a
+    real gap behind a poisoned cursor."""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(
+                value.replace("Z", "+00:00"))
+        # pandas NaT and friends: NaT != NaT, and it carries no
+        # usable tzinfo arithmetic.
+        if value != value:  # noqa: PLR0124 — NaT self-inequality
+            return None
+        ts = _aware(value)
+    except Exception:  # noqa: BLE001 — degenerate stamp = missing
+        return None
+    if ts.year < 2000 or ts - now > max_future:
+        return None
+    return ts
+
+
 def _floor_4h(ts: datetime) -> datetime:
     epoch = int(ts.timestamp())
     floored = epoch - (epoch % H4_SECONDS)
@@ -50,9 +84,11 @@ def check_data_health(latest_h4_close: datetime | None,
     latest_h4_close: close time of the newest H4 bar we hold (None = none).
     latest_d1_close: close time of the newest D1 bar we hold (None = none).
     """
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    now = _aware(now or datetime.now(timezone.utc))
+    latest_h4_close = _close_or_none(
+        latest_h4_close, now, timedelta(hours=4))
+    latest_d1_close = _close_or_none(
+        latest_d1_close, now, timedelta(days=1))
     # Calendar-closed is not a feed gap (2026-12-12 feed lane):
     # over the weekend / daily break no new H4/D1 bars exist, so
     # freshness is judged as of the last market close (17:00 ET),
@@ -139,6 +175,50 @@ class GapEvent:
     reason: str
 
 
+def _heat_or_holding(value) -> float:
+    """Heat at gap start.  Unknown/degenerate heat assumes
+    HOLDING (1.0): NaN heat compared False against > 0 and
+    silently stretched the escalation threshold 24h -> 48h."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    return v if math.isfinite(v) and v >= 0 else 1.0
+
+
+def _gap_bars(value) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, v)
+
+
+def _valid_gap_state(raw) -> dict | None:
+    """Total validation of the persisted gap state.  A partial
+    open_gap is repaired field-by-field (the gap itself is
+    real); a non-dict / unparseable-start shape is corrupt."""
+    if not isinstance(raw, dict):
+        return None
+    gap = raw.get("open_gap")
+    if gap is None:
+        return {"open_gap": None}
+    if not isinstance(gap, dict):
+        return None
+    try:
+        started = _aware(datetime.fromisoformat(
+            str(gap["started_at"]).replace("Z", "+00:00")))
+    except Exception:  # noqa: BLE001 — unparseable start = corrupt
+        return None
+    return {"open_gap": {
+        "started_at": started.isoformat(),
+        "h4_gap_bars": _gap_bars(gap.get("h4_gap_bars")),
+        "heat_at_start_pct": _heat_or_holding(
+            gap.get("heat_at_start_pct")),
+        "alerted": bool(gap.get("alerted", False)),
+    }}
+
+
 class GapTracker:
     """Tracks feed gaps across cycles; fires position-aware escalations."""
 
@@ -159,27 +239,33 @@ class GapTracker:
         if os.path.exists(self.state_path):
             try:
                 with open(self.state_path) as f:
-                    return json.load(f)
-            except (json.JSONDecodeError, ValueError):
-                pass
+                    raw = json.load(f)
+            except (json.JSONDecodeError, ValueError, OSError):
+                raw = None
+            state = _valid_gap_state(raw)
+            if state is not None:
+                return state
+            # Corrupt/type-poisoned sidecar: quarantine the
+            # evidence, start clean — never crash the cycle,
+            # never silently trust nonsense shapes.
+            from ..state_io import quarantine
+            quarantine(self.state_path)
         return {"open_gap": None}
 
     def _save(self):
-        tmp = self.state_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", errors="replace") as f:
-            json.dump(self._state, f)
-        os.replace(tmp, self.state_path)
+        from ..state_io import atomic_write_json
+        atomic_write_json(self.state_path, self._state)
 
     def _log(self, event: GapEvent):
-        with open(self.gap_path, "a", encoding="utf-8", errors="replace") as f:
-            f.write(json.dumps({
-                "kind": event.kind, "started_at": event.started_at,
-                "ended_at": event.ended_at,
-                "duration_s": event.duration.total_seconds(),
-                "h4_gap_bars": event.h4_gap_bars,
-                "heat_at_start_pct": event.heat_at_start_pct,
-                "reason": event.reason,
-            }) + "\n")
+        from ..state_io import append_jsonl
+        append_jsonl(self.gap_path, {
+            "kind": event.kind, "started_at": event.started_at,
+            "ended_at": event.ended_at,
+            "duration_s": event.duration.total_seconds(),
+            "h4_gap_bars": event.h4_gap_bars,
+            "heat_at_start_pct": event.heat_at_start_pct,
+            "reason": event.reason,
+        }, fsync=True)
 
     def update(self, health: DataHealth, now: datetime,
                current_heat_pct: float,
@@ -197,6 +283,8 @@ class GapTracker:
         If the backdated start already exceeds the threshold, escalation
         fires on the first update, which is the correct fail-safe.
         """
+        now = _aware(now)
+        heat = _heat_or_holding(current_heat_pct)
         now_iso = now.isoformat()
         open_gap = self._state["open_gap"]
 
@@ -204,13 +292,15 @@ class GapTracker:
             if open_gap is None:
                 return None
             # Gap ended: close it out.
-            started = datetime.fromisoformat(open_gap["started_at"])
+            started = _aware(datetime.fromisoformat(
+                open_gap["started_at"]))
+            duration = max(timedelta(0), now - started)
             event = GapEvent(
                 kind="ended", started_at=open_gap["started_at"],
-                ended_at=now_iso, duration=now - started,
+                ended_at=now_iso, duration=duration,
                 h4_gap_bars=open_gap["h4_gap_bars"],
                 heat_at_start_pct=open_gap["heat_at_start_pct"],
-                reason=(f"feed recovered after {now - started}; "
+                reason=(f"feed recovered after {duration}; "
                         f"backfill + reconcile before resuming entries"),
             )
             self._state["open_gap"] = None
@@ -220,26 +310,30 @@ class GapTracker:
 
         # Unhealthy: open or extend the gap.
         if open_gap is None:
-            start_iso = started_at.isoformat() if started_at else now_iso
+            start = (_aware(started_at) if started_at else now)
+            start = min(start, now)  # future start = corrupt
+            start_iso = start.isoformat()
             open_gap = {
                 "started_at": start_iso,
-                "h4_gap_bars": health.h4_gap_bars,
-                "heat_at_start_pct": current_heat_pct,
+                "h4_gap_bars": _gap_bars(health.h4_gap_bars),
+                "heat_at_start_pct": heat,
                 "alerted": False,
             }
             self._state["open_gap"] = open_gap
             self._save()
             event = GapEvent(
                 kind="started", started_at=start_iso, ended_at=None,
-                duration=timedelta(0), h4_gap_bars=health.h4_gap_bars,
-                heat_at_start_pct=current_heat_pct, reason=health.reason,
+                duration=now - start,
+                h4_gap_bars=_gap_bars(health.h4_gap_bars),
+                heat_at_start_pct=heat, reason=health.reason,
             )
             self._log(event)
             return event
 
         # Gap ongoing: check escalation (once per gap).
-        started = datetime.fromisoformat(open_gap["started_at"])
-        duration = now - started
+        started = _aware(datetime.fromisoformat(
+            open_gap["started_at"]))
+        duration = max(timedelta(0), now - started)
         holding = open_gap["heat_at_start_pct"] > 0
         threshold = MAX_STALE_WITH_POSITIONS if holding else MAX_STALE_FLAT
         if not open_gap["alerted"] and duration >= threshold:
@@ -260,7 +354,9 @@ class GapTracker:
             return event
 
         # Update the running gap bar count (informational).
-        open_gap["h4_gap_bars"] = max(open_gap["h4_gap_bars"], health.h4_gap_bars)
+        open_gap["h4_gap_bars"] = max(
+            _gap_bars(open_gap["h4_gap_bars"]),
+            _gap_bars(health.h4_gap_bars))
         self._save()
         return None
 

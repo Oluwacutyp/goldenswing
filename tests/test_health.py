@@ -29,8 +29,10 @@ def test_fresh_tick_is_not_stale_old_tick_is():
     h.note_tick(NOW - timedelta(seconds=30))
     assert h.tick_age_sec(NOW) == pytest.approx(30.0)
     assert "tick_stale" not in h.breaches(NOW)
-    h.note_tick(NOW - timedelta(seconds=300))
-    assert "tick_stale" in h.breaches(NOW)
+    # Aging is judged by the clock advancing, not by an
+    # out-of-order older tick regressing freshness (health
+    # lane: note_tick never moves _last_tick backwards).
+    assert "tick_stale" in h.breaches(NOW + timedelta(seconds=300))
 
 
 def test_latency_stats_and_breach():
