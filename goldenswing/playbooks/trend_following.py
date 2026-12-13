@@ -331,7 +331,9 @@ def simulate_exit(ctx: TrendContext, t: Trigger, mode: str,
             else (t.entry - ctx.lo[j]) / risk
         stopped = ctx.lo[j] <= stop if d > 0 else ctx.h[j] >= stop
         if stopped:
-            r = (stop - t.entry) * d / risk - cost
+            fill = min(float(ctx.o[j]), stop) if d > 0 \
+                else max(float(ctx.o[j]), stop)  # gap fills at open
+            r = (fill - t.entry) * d / risk - cost
             return {"r": float(r), "exit": j, "why": "stop",
                     "mfe": float(mfe), "giveback": float(mfe - r),
                     "hold": j - i}

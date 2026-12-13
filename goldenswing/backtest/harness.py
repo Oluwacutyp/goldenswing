@@ -67,8 +67,11 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
     d = sig.direction
     entry = open_[t + 1]
     stop = sig.invalidation
+    if d not in (1, -1) or not np.isfinite(
+            [entry, stop, cost]).all() or cost < 0:
+        return None
     risk = (entry - stop) * d
-    if risk <= 0:
+    if not np.isfinite(risk) or risk <= 0:
         return None
     # target: nearest pool beyond entry, 2R floor
     ahead = [p for p in sig.targets if (p - entry) * d > 0]
@@ -188,10 +191,14 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     d = sig.direction
     entry = open_[t + 1]
     inv = sig.invalidation
-    buffer = exits.stop_buffer_atr * sig.atr if sig.atr > 0 else 0.0
+    if d not in (1, -1) or not np.isfinite(
+            [entry, inv, exits.cost]).all() or exits.cost < 0:
+        return None
+    buffer = exits.stop_buffer_atr * sig.atr \
+        if np.isfinite(sig.atr) and sig.atr > 0 else 0.0
     stop0 = inv - d * buffer
     risk = (entry - stop0) * d
-    if risk <= 0:
+    if not np.isfinite(risk) or risk <= 0:
         return None
 
     # R on the actual fill: refuse when the fill collapses R below the
@@ -319,10 +326,14 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
     d = sig.direction
     entry = open_[t + 1]
     inv = sig.invalidation
-    buffer = exits.stop_buffer_atr * sig.atr if sig.atr > 0 else 0.0
+    if d not in (1, -1) or not np.isfinite(
+            [entry, inv, exits.cost]).all() or exits.cost < 0:
+        return None
+    buffer = exits.stop_buffer_atr * sig.atr \
+        if np.isfinite(sig.atr) and sig.atr > 0 else 0.0
     stop0 = inv - d * buffer
     risk = (entry - stop0) * d
-    if risk <= 0:
+    if not np.isfinite(risk) or risk <= 0:
         return None
 
     # partial target: nearest pool ahead at least partial_min_r away
@@ -398,7 +409,12 @@ def book_metrics(outcomes: list[Outcome], years: float) -> dict:
     if not outcomes:
         return {"trades": 0, "win_rate": 0.0, "pf": 0.0, "return_pct": 0.0,
                 "max_dd_pct": 0.0, "sharpe": 0.0, "avg_r": 0.0, "avg_hold": 0.0}
-    rs = np.array([o.r_net for o in outcomes])
+    rs = np.array([o.r_net for o in outcomes
+                   if np.isfinite(o.r_net)])
+    if not len(rs):
+        return {"trades": 0, "win_rate": 0.0, "pf": 0.0,
+                "return_pct": 0.0, "max_dd_pct": 0.0, "sharpe": 0.0,
+                "avg_r": 0.0, "avg_hold": 0.0}
     equity = np.cumprod(1.0 + RISK_PCT * rs)
     curve = np.concatenate([[1.0], equity])
     peak = np.maximum.accumulate(curve)
@@ -586,7 +602,10 @@ def main(argv: list[str] | None = None) -> None:
 def slice_stats(outcomes: list[Outcome]) -> dict:
     if not outcomes:
         return {"n": 0, "win_rate": 0.0, "avg_r": 0.0, "pf": 0.0}
-    rs = np.array([o.r_net for o in outcomes])
+    rs = np.array([o.r_net for o in outcomes
+                   if np.isfinite(o.r_net)])
+    if not len(rs):
+        return {"n": 0, "win_rate": 0.0, "avg_r": 0.0, "pf": 0.0}
     wins = rs[rs > 0]
     losses = rs[rs <= 0]
     pf = float(wins.sum() / abs(losses.sum())) if len(losses) and losses.sum() != 0 \

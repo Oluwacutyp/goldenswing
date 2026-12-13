@@ -60,7 +60,7 @@ def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
 def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
     """Entry close[i]; exits from i+1, stop-first. Returns R or None."""
     c = df["close"].to_numpy(float); h = df["high"].to_numpy(float)
-    lo = df["low"].to_numpy(float)
+    lo = df["low"].to_numpy(float); o = df["open"].to_numpy(float)
     entry = c[i]; risk = abs(entry - stop)
     if risk <= 0 or i + 1 >= len(df):
         return None
@@ -69,12 +69,12 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
     for j in range(i + 1, min(len(df), i + 1 + timeout)):
         if d > 0:
             if lo[j] <= stop:
-                return -1.0 - cost
+                return (min(float(o[j]), stop) - entry) / risk - cost
             if h[j] >= target:
                 return rr - cost
         else:
             if h[j] >= stop:
-                return -1.0 - cost
+                return (entry - max(float(o[j]), stop)) / risk - cost
             if lo[j] <= target:
                 return rr - cost
     j = min(len(df) - 1, i + timeout)

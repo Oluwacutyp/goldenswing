@@ -105,13 +105,14 @@ def test_limit_ladder_banks_tp1_tp2_and_beats_fixed_on_runaway():
     o, h, l, c = _limit_arrays(after=after)
     zone = _limit_zone()
     control = _simulate(zone, 60, o, h, l, c)
-    assert control is not None and control[3] == pytest.approx(1.5)
+    assert control is not None and control[3] == pytest.approx(
+        1.5 - 0.24 / 10.5)  # net of spread (backtest parity lane)
     lad = _simulate_ladder(zone, 60, o, h, l, c,
                            pools=[121.0, 131.5])
     assert lad is not None
     entry, _stop, r_net, _exit_idx, reason, metrics = lad
     assert entry == pytest.approx(100.0)
-    assert r_net == pytest.approx(1.75)  # 0.5*2 + 0.25*3 + 0.25*0
+    assert r_net == pytest.approx(1.75 - 0.24 / 10.5)  # legs - spread
     assert reason == "hold"
     assert metrics["tp1_reached"] is True
     assert metrics["tp2_reached"] is True
@@ -146,8 +147,8 @@ def test_limit_ladder_stop_unchanged():
     zone = _limit_zone()
     control = _simulate(zone, 60, o, h, l, c)
     lad = _simulate_ladder(zone, 60, o, h, l, c, pools=[121.0])
-    assert control[3] == pytest.approx(-1.0)
-    assert lad[2] == pytest.approx(-1.0)
+    assert control[3] == pytest.approx(-1.0 - 0.24 / 10.5)
+    assert lad[2] == pytest.approx(-1.0 - 0.24 / 10.5)
     assert lad[4] == "stop"
 
 
@@ -159,9 +160,11 @@ def test_limit_ladder_invalidation_exits_rest():
     o, h, l, c = _limit_arrays(after=after)
     zone = _limit_zone()
     lad = _simulate_ladder(zone, 60, o, h, l, c, pools=[121.0])
-    assert lad[4] == "invalidation"
-    # 0.50*2R + 0.50*(89-100)/10.5
-    assert lad[2] == pytest.approx(1.0 + 0.5 * (89.0 - 100.0) / 10.5)
+    # bar 62 low 88 is through the 89.5 stop intrabar: stop wins
+    # over the invalidation close (time order, backtest parity lane)
+    assert lad[4] == "stop"
+    assert lad[2] == pytest.approx(
+        1.0 + 0.5 * (89.5 - 100.0) / 10.5 - 0.24 / 10.5)
 
 
 def test_limit_ladder_runner_dropped_at_hold():
@@ -174,7 +177,7 @@ def test_limit_ladder_runner_dropped_at_hold():
     zone = _limit_zone()
     lad = _simulate_ladder(zone, 60, o, h, l, c, pools=[121.0])
     assert lad[4] == "hold"
-    assert lad[2] == pytest.approx(1.0)  # 0.50*2R only
+    assert lad[2] == pytest.approx(1.0 - 0.24 / 10.5)  # 0.50*2R - spread
     assert lad[5]["legs_banked"] == ["tp1"]
 
 

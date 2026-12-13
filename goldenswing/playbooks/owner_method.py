@@ -181,7 +181,7 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
              timeout: int = 96) -> dict | None:
     """Entry at trigger-bar close; exits from next bar, stop-first."""
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
-    c = df["close"].to_numpy(float)
+    c = df["close"].to_numpy(float); o = df["open"].to_numpy(float)
     risk = abs(t.entry - t.stop)
     if risk <= 0 or t.index + 1 >= len(df):
         return None
@@ -192,13 +192,17 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
     for j in range(t.index + 1, end):
         if t.direction > 0:
             if lo[j] <= t.stop:
-                return {"r": -1.0 - cost_r, "exit": j, "why": "stop"}
+                fill = min(float(o[j]), t.stop)  # gap fills at open
+                return {"r": (fill - t.entry) / risk - cost_r,
+                        "exit": j, "why": "stop"}
             if h[j] >= t.target:
                 return {"r": (t.target - t.entry) / risk - cost_r,
                         "exit": j, "why": "target"}
         else:
             if h[j] >= t.stop:
-                return {"r": -1.0 - cost_r, "exit": j, "why": "stop"}
+                fill = max(float(o[j]), t.stop)
+                return {"r": (t.entry - fill) / risk - cost_r,
+                        "exit": j, "why": "stop"}
             if lo[j] <= t.target:
                 return {"r": (t.entry - t.target) / risk - cost_r,
                         "exit": j, "why": "target"}

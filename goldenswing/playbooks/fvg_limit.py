@@ -67,7 +67,7 @@ from ..golden.detector import GoldenSignal
 from ..live.shared_mechanisms import R_FLOOR, declare_ladder, ladder_progress
 from ..v2_confluence.fvg import FVGTracker, FVGZone
 from .base import Candidate, EngineContext, Playbook
-from .common import confirmed_swings
+from .common import SPREAD, confirmed_swings
 
 #: Validated instruments (XAUUSD H1).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -190,29 +190,39 @@ def _simulate(zone: FVGZone, touch_idx: int,
     entry, stop, target, risk = fill
     d = zone.direction
 
-    # --- walk forward: invalidation first, then stop/target stop-first ---
+    # --- walk forward, time-ordered (backtest lane parity):
+    # intrabar stop/target first (stop wins ties, gap fills at
+    # open), invalidation close is bar-end knowledge; spread
+    # charged once — live parity, as common.simulate_exit.
+    cost_r = SPREAD / risk
     r, exit_idx, reason = None, None, None
     for k in range(touch_idx + 1, min(touch_idx + MAX_HOLD_BARS + 1, n)):
-        if d == 1 and c[k] < zone.bottom:
-            r, exit_idx, reason = (c[k] - entry) / risk, k, "invalidation"
-            break
-        if d == -1 and c[k] > zone.top:
-            r, exit_idx, reason = (entry - c[k]) / risk, k, "invalidation"
-            break
         if d == 1:
             if l[k] <= stop:
-                r, exit_idx, reason = (stop - entry) / risk, k, "stop"
+                fill = min(float(o[k]), stop)
+                r, exit_idx, reason = (fill - entry) / risk, k, "stop"
                 break
             if h[k] >= target:
-                r, exit_idx, reason = TARGET_R, k, "target"
+                fill = max(float(o[k]), target)
+                r, exit_idx, reason = (fill - entry) / risk, k, "target"
+                break
+            if c[k] < zone.bottom:
+                r, exit_idx, reason = (c[k] - entry) / risk, k, "invalidation"
                 break
         else:
             if h[k] >= stop:
-                r, exit_idx, reason = (entry - stop) / risk, k, "stop"
+                fill = max(float(o[k]), stop)
+                r, exit_idx, reason = (entry - fill) / risk, k, "stop"
                 break
             if l[k] <= target:
-                r, exit_idx, reason = TARGET_R, k, "target"
+                fill = min(float(o[k]), target)
+                r, exit_idx, reason = (entry - fill) / risk, k, "target"
                 break
+            if c[k] > zone.top:
+                r, exit_idx, reason = (entry - c[k]) / risk, k, "invalidation"
+                break
+    if r is not None:
+        r -= cost_r
     if r is None:
         return None  # unresolved after 48 bars: dropped, as validated
     return entry, stop, target, r, exit_idx, reason
@@ -309,6 +319,18 @@ def _simulate_ladder(zone: FVGZone, touch_idx: int,
         remaining = 1.0 - sum(
             leg["fraction"] for leg in ladder.legs
             if leg["role"] in banked)
+        # intrabar stop before invalidation close (bar-end);
+        # gap through stop fills at open (backtest lane parity)
+        if d == 1 and l[k] <= stop:
+            fill = min(float(o[k]), stop)
+            r_net, exit_idx, reason = (
+                banked_r + remaining * (fill - entry) / risk, k, "stop")
+            break
+        if d == -1 and h[k] >= stop:
+            fill = max(float(o[k]), stop)
+            r_net, exit_idx, reason = (
+                banked_r + remaining * (entry - fill) / risk, k, "stop")
+            break
         if d == 1 and c[k] < zone.bottom:
             exit_r = (c[k] - entry) / risk
             r_net, exit_idx, reason = (
@@ -318,14 +340,6 @@ def _simulate_ladder(zone: FVGZone, touch_idx: int,
             exit_r = (entry - c[k]) / risk
             r_net, exit_idx, reason = (
                 banked_r + remaining * exit_r, k, "invalidation")
-            break
-        if d == 1 and l[k] <= stop:
-            r_net, exit_idx, reason = (
-                banked_r + remaining * -1.0, k, "stop")
-            break
-        if d == -1 and h[k] >= stop:
-            r_net, exit_idx, reason = (
-                banked_r + remaining * -1.0, k, "stop")
             break
         price = h[k] if d == 1 else l[k]
         prog = ladder_progress(ladder=ladder, direction=d, price=price,
@@ -341,6 +355,7 @@ def _simulate_ladder(zone: FVGZone, touch_idx: int,
         if not banked:
             return None
         r_net, exit_idx, reason = sum(banked.values()), last, "hold"
+    r_net -= SPREAD / risk  # spread charged once, live parity
     metrics = {
         "mfe_r": mfe, "mae_r": mae,
         "tp1_reached": "tp1" in banked,

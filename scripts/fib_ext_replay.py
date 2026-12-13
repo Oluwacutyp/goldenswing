@@ -38,6 +38,7 @@ def main():
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float)
+    o = m15["open"].to_numpy(float)
     atr = atr_series(h, lo, c)
     swing_list = swings(h, lo)
 
@@ -77,7 +78,8 @@ def main():
                 continue
             if v == "ladder":
                 sim = simulate_ladder(h, lo, c, t,
-                                      extension_target(t, 1.618))
+                                      extension_target(t, 1.618),
+                                      open_=o)
             else:
                 sim = simulate(m15, replace(t, target=float(tgt)))
             if sim is None:

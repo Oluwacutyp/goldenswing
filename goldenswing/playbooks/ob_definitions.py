@@ -274,9 +274,10 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
     cache = _DF_CACHE.get(id(df))
     if cache is None:
         cache = (df["high"].to_numpy(float), df["low"].to_numpy(float),
-                 df["close"].to_numpy(float), df["time"].to_numpy())
+                 df["close"].to_numpy(float), df["time"].to_numpy(),
+                 df["open"].to_numpy(float))
         _DF_CACHE[id(df)] = cache
-    h, lo, c, times = cache
+    h, lo, c, times, opn = cache
     d, top, bottom, mid = (setup["direction"], setup["top"],
                            setup["bottom"], setup["mid"])
     atr = setup["atr"]
@@ -339,12 +340,14 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
         # inside a bar that continues through).
         if d > 0:
             if lo[k] <= stop:
-                r = -1.0 - cost; break
+                fill = min(float(opn[k]), stop) if k > entry_bar else stop
+                r = (fill - entry_price) / risk - cost; break
             if h[k] >= target:
                 r = (target - entry_price) / risk - cost; break
         else:
             if h[k] >= stop:
-                r = -1.0 - cost; break
+                fill = max(float(opn[k]), stop) if k > entry_bar else stop
+                r = (entry_price - fill) / risk - cost; break
             if lo[k] <= target:
                 r = (entry_price - target) / risk - cost; break
     if r is None:  # horizon mark-to-market, labelled in record

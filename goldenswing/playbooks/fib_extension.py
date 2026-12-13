@@ -67,7 +67,7 @@ def structural_target(t: Trigger, swing_list: list) -> float | None:
 
 def simulate_ladder(high, low, close, t: Trigger, t2: float,
                     spread: float = SPREAD_GOLD,
-                    timeout: int = 96) -> dict | None:
+                    timeout: int = 96, open_=None) -> dict | None:
     """50% at t.target (impulse extreme), 50% runner to t2.
 
     Same-bar stop-first throughout: a bar touching the stop exits
@@ -88,7 +88,12 @@ def simulate_ladder(high, low, close, t: Trigger, t2: float,
         stopped = low[j] <= t.stop if t.direction > 0 \
             else high[j] >= t.stop
         if stopped:
-            r = (0.5 * t1_r - 0.5) if partial else -1.0
+            fill = t.stop
+            if open_ is not None:  # gap through stop fills at open
+                fill = min(float(open_[j]), t.stop) \
+                    if t.direction > 0 else max(float(open_[j]), t.stop)
+            stop_r = (fill - t.entry) * t.direction / risk
+            r = (0.5 * t1_r + 0.5 * stop_r) if partial else stop_r
             return {"r": float(r - cost_r), "exit": j,
                     "why": "partial_stop" if partial else "stop"}
         hit2 = high[j] >= t2 if t.direction > 0 else low[j] <= t2

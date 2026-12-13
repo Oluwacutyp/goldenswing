@@ -195,6 +195,7 @@ def simulate(m15: pd.DataFrame, sig: ReclaimSignal, *,
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float)
+    o = m15["open"].to_numpy(float)
     risk = abs(sig.entry - sig.stop)
     if risk <= 0:
         return 0.0
@@ -203,12 +204,14 @@ def simulate(m15: pd.DataFrame, sig: ReclaimSignal, *,
     for j in range(sig.index + 1, end):
         if sig.direction > 0:
             if lo[j] <= sig.stop:
-                return -1.0 - spread / risk
+                fill = min(float(o[j]), sig.stop)
+                return (fill - sig.entry) / risk - spread / risk
             if h[j] >= sig.target:
                 return target_r - spread / risk
         else:
             if h[j] >= sig.stop:
-                return -1.0 - spread / risk
+                fill = max(float(o[j]), sig.stop)
+                return (sig.entry - fill) / risk - spread / risk
             if lo[j] <= sig.target:
                 return target_r - spread / risk
     j = end - 1

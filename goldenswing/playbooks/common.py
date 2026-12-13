@@ -86,8 +86,15 @@ def simulate_exit(direction: int, entry: float, stop: float,
     trade is unresolved after ``max_hold`` bars (dropped,
     never booked).
     """
+    if direction not in (1, -1):
+        return None
+    if not all(np.isfinite(v) for v in
+               (entry, stop, invalidation, target, spread)):
+        return None
+    if spread < 0 or (target - entry) * direction <= 0:
+        return None
     risk = (entry - stop) * direction
-    if risk <= 0:
+    if not np.isfinite(risk) or risk <= 0:
         return None
     cost_r = spread / risk
     n = len(c)
