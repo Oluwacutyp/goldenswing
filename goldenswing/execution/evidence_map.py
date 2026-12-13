@@ -113,7 +113,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "of a fresh untraded FVG",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "Measured 2026-12-12 roster lane base +0.716R n=218 halves +1.141/+0.291.",
     },
     "inversion": {
         "route": "h1_roster",
@@ -138,7 +138,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "then the real move at the London open",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "Measured 2026-12-12 roster lane base +0.648R n=42 halves +0.737/+0.559.",
     },
     "killzone_open": {
         "route": "h1_roster",
@@ -148,7 +148,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "bars after breakout",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "Measured 2026-12-12 roster lane base +0.485R n=189 halves +0.569/+0.402.",
     },
     "narrative": {
         "route": "h1_roster",
@@ -173,7 +173,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "x ATR14, threshold))",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "Measured 2026-12-12 roster lane base +0.328R n=172 halves +0.490/+0.166.",
     },
     "retracement_trap": {
         "route": "h1_roster",
@@ -182,7 +182,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "confirmed swing level",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "Measured 2026-12-12 roster lane base -0.077R n=222 halves -0.189/+0.035; stays live, desk governs.",
     },
     "sweep_reversal": {
         "route": "h1_roster",
@@ -205,7 +205,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "away, first return touch within 12 bars",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "Measured 2026-12-12 roster lane base +0.132R n=38 halves +0.204/+0.060.",
     },
     "turtle_soup": {
         "route": "h1_roster",
@@ -213,7 +213,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "20-bar extreme",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "Measured 2026-12-12 roster lane base -0.060R n=44 halves +0.045/-0.166; stays live, desk governs.",
     },
     "v_reversal": {
         "route": "h1_roster",
@@ -221,7 +221,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "20-bar extreme + capitulation reclaim",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "",
+        "notes": "Measured 2026-12-12 roster lane base -0.070R n=80 halves -0.130/-0.010; hier thin +0.198R n=29 not wired.",
     },
     "range_sweep_reclaim": {
         "route": "range_h4_h1 (§G)",
@@ -679,12 +679,11 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "the order path",
         "authority": "native M5 order path (live_close source, "
                      "inside validity window)",
-        "notes": "",
+        "notes": "Measured 2026-12-12 qmlevels lane base +0.265R n=775, spread charged.",
     },
     # Consolidated desk (owner order 2026-12-11): the reference
     # bot's QM M15, M15 QM Daily and Levels H4 SUP Buy M15.
-    # UNVALIDATED — no backtest, no win rate; forward live-demo
-    # performance is the measurement.
+    # Measured 2026-12-12 qmlevels lane, spread charged.
     "qm_m15": {
         "route": "native M15",
         "detector": "M15 closed bars only (the shared QM engine, "
@@ -694,9 +693,8 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "live_close to reach the order path",
         "authority": "native M15 order path (live_close source, "
                      "inside validity window)",
-        "notes": "UNVALIDATED (consolidated desk 2026-12-11): no "
-                 "backtest, no win rate — forward live-demo "
-                 "performance is the measurement.",
+        "notes": "Measured 2026-12-12 qmlevels lane base "
+                 "+0.277R n=252, spread charged.",
     },
     "qm_m15_daily": {
         "route": "native M15",
@@ -708,9 +706,8 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "must be live_close to reach the order path",
         "authority": "native M15 order path (live_close source, "
                      "inside validity window)",
-        "notes": "UNVALIDATED (consolidated desk 2026-12-11): no "
-                 "backtest, no win rate — forward live-demo "
-                 "performance is the measurement.",
+        "notes": "Measured 2026-12-12 qmlevels lane causal "
+                 "base +0.072R n=88 h1 negative, spread charged.",
     },
     "levels_h4_sup_buy": {
         "route": "native M15",

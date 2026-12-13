@@ -99,7 +99,7 @@ def _state_of(row: dict) -> str:
     notes = row.get("notes") or ""
     if "DOES NOT REPRODUCE" in notes:
         return "does_not_reproduce"
-    if notes.startswith("MEASURED"):
+    if notes.upper().startswith(("MEASURED", "REGISTERED")):
         return "measured"
     if notes.startswith("UNVALIDATED"):
         return "unvalidated"

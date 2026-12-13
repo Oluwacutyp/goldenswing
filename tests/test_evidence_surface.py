@@ -51,7 +51,9 @@ def test_states_match_the_map_notes():
     # Route-fixed and re-measured: no longer unvalidated.
     assert state["levels_h4_sup_buy"] == "measured"
     assert "+1.549" in PLAYBOOK_EVIDENCE["levels_h4_sup_buy"]["notes"]
-    assert state["qm_m15"] == "unvalidated"
+    # Measured 2026-12-12 qmlevels lane: no longer unvalidated.
+    assert state["qm_m15"] == "measured"
+    assert state["qm_m15_daily"] == "measured"
     assert state["qm_d1"] == "uncertain"
 
 
