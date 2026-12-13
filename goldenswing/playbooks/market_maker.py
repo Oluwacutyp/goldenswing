@@ -159,33 +159,83 @@ def build_context(m15, m5, h1, h4) -> Context:
     q = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
     key = np.zeros(len(m15), dtype=bool)
     mid4 = np.full(len(h4), np.nan)
+    # Cold-start lane: identical windows/comparisons, evaluated
+    # with swing/FVG arrays + bars grouped by their H4 bar k
+    # instead of rescanning every swing/FVG per bar.  Swings are
+    # bar-ordered (owner_method.swings), so a k-window is a slice.
+    if sw:
+        si = np.array([r[0] for r in sw])
+        sp = np.array([r[1] for r in sw], dtype=float)
+        skd = np.array([r[2] for r in sw])
+    else:
+        si = np.empty(0, dtype=int)
+        sp = np.empty(0, dtype=float)
+        skd = np.empty(0, dtype=int)
+    ks_all = np.arange(len(h4))
+    win_lo = np.searchsorted(si, ks_all - 60)
+    win_hi = np.searchsorted(si, ks_all - 2, side="right")
     for k in range(len(h4)):
-        lv = [p for (i, p, kd) in sw if k - 60 <= i and i + 2 <= k]
-        hi = [p for (i, p, kd) in sw if k - 60 <= i and i + 2 <= k
-              and kd > 0]
-        lw = [p for (i, p, kd) in sw if k - 60 <= i and i + 2 <= k
-              and kd < 0]
-        if hi and lw:
-            mid4[k] = (max(hi) + min(lw)) / 2
-        _ = lv
-    for n in range(len(m15)):
-        k = np.searchsorted(end, q[n], side="right") - 1
-        if k < 0 or not np.isfinite(atr4[k]) or atr4[k] <= 0:
+        a, b = win_lo[k], win_hi[k]
+        if a >= b:
             continue
-        tol = 0.25 * atr4[k]
-        levels = [p for (i, p, _) in sw if k - 60 <= i and i + 2 <= k]
-        if any(abs(price[n] - p) <= tol for p in levels):
-            key[n] = True
-            continue
-        for (i, d, zlo, zhi) in fvgs:
-            if i > k or i < k - 60:
+        kinds = skd[a:b]
+        hi = sp[a:b][kinds > 0]
+        lw = sp[a:b][kinds < 0]
+        if len(hi) and len(lw):
+            mid4[k] = (hi.max() + lw.min()) / 2
+    if fvgs:
+        fi = np.array([r[0] for r in fvgs])
+        fd = np.array([r[1] for r in fvgs])
+        flo = np.array([r[2] for r in fvgs], dtype=float)
+        fhi = np.array([r[3] for r in fvgs], dtype=float)
+        # First fill bar per FVG (j > i): filled at k iff that
+        # bar is <= k — the same any() over lo/h[i+1:k+1].
+        bars = np.arange(len(h4))
+        fill_at = np.full(len(fvgs), len(h4), dtype=int)
+        for s in range(0, len(fvgs), 256):
+            e = min(len(fvgs), s + 256)
+            hit = np.where(
+                (fd[s:e] > 0)[:, None],
+                lo[None, :] <= flo[s:e, None],
+                h[None, :] >= fhi[s:e, None])
+            hit &= bars[None, :] > fi[s:e, None]
+            any_hit = hit.any(axis=1)
+            fill_at[s:e] = np.where(any_hit, hit.argmax(axis=1),
+                                    len(h4))
+    else:
+        fi = np.empty(0, dtype=int)
+        flo = fhi = np.empty(0, dtype=float)
+        fill_at = np.empty(0, dtype=int)
+    if len(m15) and len(h4):
+        k_of_n = np.searchsorted(end, q, side="right") - 1
+        for k in np.unique(k_of_n[k_of_n >= 0]):
+            if not np.isfinite(atr4[k]) or atr4[k] <= 0:
                 continue
-            seg = slice(i + 1, k + 1)
-            filled = (lo[seg] <= zlo).any() if d > 0 else \
-                (h[seg] >= zhi).any()
-            if not filled and zlo - tol <= price[n] <= zhi + tol:
-                key[n] = True
-                break
+            tol = 0.25 * atr4[k]
+            ns = np.flatnonzero(k_of_n == k)
+            prices = price[ns]
+            a, b = win_lo[k], win_hi[k]
+            if a < b:
+                near = (np.abs(prices[:, None] - sp[None, a:b])
+                        <= tol).any(axis=1)
+                key[ns[near]] = True
+                ns = ns[~near]
+                if not len(ns):
+                    continue
+                prices = price[ns]
+            fa = np.searchsorted(fi, k - 60)
+            fb = np.searchsorted(fi, k, side="right")
+            if fa >= fb:
+                continue
+            live = fill_at[fa:fb] > k
+            if not live.any():
+                continue
+            zlo = flo[fa:fb][live]
+            zhi = fhi[fa:fb][live]
+            inside = ((prices[:, None] >= zlo[None, :] - tol)
+                      & (prices[:, None] <= zhi[None, :] + tol)
+                      ).any(axis=1)
+            key[ns[inside]] = True
     bos_by_bar: dict[int, list[int]] = {}
     m5_end = (m5["time"] + pd.Timedelta(minutes=5)).to_numpy()
     m15_end = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
