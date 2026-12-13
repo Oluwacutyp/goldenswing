@@ -69,6 +69,7 @@ stretch), and an unread value is a dash + its reason, never 0.
 from __future__ import annotations
 
 import html as _html
+import math
 import os
 
 import numpy as np
@@ -776,35 +777,87 @@ def stamp(png: bytes, rung: str | None) -> bytes:
 
 
 # ---------------------------------------------------------------- bento
+def _bento_fin(x):
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _bento_count(x):
+    if isinstance(x, bool):
+        return None
+    try:
+        v = int(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if v == x and v >= 0 else None
+
+
 def build_bento_model(stats: dict, *, kind: str,
                       ticker_text: str | None = None) -> dict:
     """The bento card model: every formatted string the desk /
     recap cards draw, computed ONCE here so the JS page and the
     matplotlib fallback render the same numbers and the same
-    honesty language. ``kind`` is "desk" or "recap"."""
+    honesty language. ``kind`` is "desk" or "recap".
+
+    Corrupt values are unavailable, never printed: a NaN P&L
+    rendered "+nan", ``halted="false"`` read as a risk halt, a
+    150% win rate and negative counts drew as fact. Absent P&L
+    with no closes stays the real zero the contract names; a
+    present-but-corrupt P&L is a dash."""
     if kind not in ("desk", "recap"):
         raise ValueError(f"unknown bento kind {kind!r}")
-    day = str(stats.get("day") or "")
-    pnl = float(stats.get("pnl") or 0.0)
-    r_net = float(stats.get("r_net") or 0.0)
-    trades = int(stats.get("trades") or 0)
-    wins = int(stats.get("wins") or 0)
-    losses = int(stats.get("losses") or 0)
-    win_rate = stats.get("win_rate")
-    open_positions = stats.get("open_positions")
-    equity = stats.get("equity")
-    balance = stats.get("balance")
-    currency = str(stats.get("currency") or "")
-    drawdown = stats.get("drawdown_pct")
-    limit = float(stats.get("drawdown_limit") or 0.15)
-    halted = bool(stats.get("halted"))
-    halt_reason = str(stats.get("halt_reason") or "")
-    target = stats.get("monthly_target")
-    month_pnl = stats.get("month_pnl")
-    month_pct = stats.get("month_pct")
-    month_label = str(stats.get("month_label") or "")
-    if trades:
-        pnl_sub = f"{r_net:+.2f}R · {trades} closed · {wins}W / {losses}L"
+    if not isinstance(stats, dict):
+        stats = {}
+    day = stats.get("day") if isinstance(stats.get("day"), str) \
+        else ""
+    pnl_raw = stats.get("pnl")
+    pnl = _bento_fin(pnl_raw)
+    pnl_known = pnl is not None or pnl_raw is None
+    if pnl is None:
+        pnl = 0.0
+    r_net = _bento_fin(stats.get("r_net"))
+    trades = _bento_count(stats.get("trades")) or 0
+    wins = _bento_count(stats.get("wins")) or 0
+    losses = _bento_count(stats.get("losses")) or 0
+    if wins + losses > trades:
+        # Inconsistent book: counts cannot be stated as fact.
+        trades = wins = losses = 0
+    win_rate = _bento_fin(stats.get("win_rate"))
+    if win_rate is not None and not 0.0 <= win_rate <= 100.0:
+        win_rate = None
+    if not trades:
+        win_rate = None
+    open_positions = _bento_count(stats.get("open_positions"))
+    equity = _bento_fin(stats.get("equity"))
+    balance = _bento_fin(stats.get("balance"))
+    currency = stats.get("currency") \
+        if isinstance(stats.get("currency"), str) else ""
+    drawdown = _bento_fin(stats.get("drawdown_pct"))
+    if drawdown is not None and drawdown < 0:
+        drawdown = None
+    limit = _bento_fin(stats.get("drawdown_limit"))
+    if limit is None or not 0.0 < limit <= 1.0:
+        limit = 0.15
+    halted = stats.get("halted") is True
+    halt_reason = stats.get("halt_reason") \
+        if isinstance(stats.get("halt_reason"), str) else ""
+    target = _bento_fin(stats.get("monthly_target"))
+    if target is not None and target <= 0:
+        target = None
+    month_pnl = _bento_fin(stats.get("month_pnl"))
+    month_pct = _bento_fin(stats.get("month_pct"))
+    month_label = stats.get("month_label") \
+        if isinstance(stats.get("month_label"), str) else ""
+    if not pnl_known:
+        pnl_sub = "P&L unavailable — journal read corrupt"
+    elif trades:
+        r_txt = f"{r_net:+.2f}R · " if r_net is not None else ""
+        pnl_sub = f"{r_txt}{trades} closed · {wins}W / {losses}L"
     else:
         pnl_sub = "no closed trades — nothing realized"
     if currency:
@@ -816,33 +869,38 @@ def build_bento_model(stats: dict, *, kind: str,
         "halt_badge": ("RISK HALT ACTIVE"
                        + (f" — {halt_reason[:80]}" if halt_reason
                           else "")) if halted else None,
-        "pnl": pnl, "pnl_text": f"{pnl:+,.2f}", "pnl_sub": pnl_sub,
+        "pnl": pnl if pnl_known else None,
+        "pnl_text": f"{pnl:+,.2f}" if pnl_known else "—",
+        "pnl_sub": pnl_sub,
         "win_rate_text": (None if win_rate is None
-                          else f"{float(win_rate):.0f}%"),
+                          else f"{win_rate:.0f}%"),
         "win_rate_sub": f"{wins}W / {losses}L of {trades} closed",
         "win_rate_unavailable": "no closed trades this day",
-        "trades": trades,
+        "trades": trades, "wins": wins, "losses": losses,
+        "open_positions": open_positions,
+        "equity": equity, "balance": balance,
         "equity_text": (None if equity is None
-                        else f"{float(equity):,.2f}"),
+                        else f"{equity:,.2f}"),
         "equity_sub": None,
         "equity_unavailable": "account read n/a",
         "drawdown": drawdown, "drawdown_limit": limit,
         "drawdown_label": f"DAY DRAWDOWN vs {limit:.0%} DAILY HALT",
-        "ticker_text": ticker_text,
+        "ticker_text": ticker_text if isinstance(ticker_text, str)
+        else None,
     }
     if equity is not None and balance is not None:
-        bal = f"bal {float(balance):,.2f}"
+        bal = f"bal {balance:,.2f}"
         if currency:
             bal += " " + currency
         model["equity_sub"] = bal
     if kind == "desk":
         sub = "closed" if trades else "nothing closed"
         if trades and open_positions is not None:
-            sub += f" · {int(open_positions)} open"
+            sub += f" · {open_positions} open"
         model["trades_sub"] = sub
     else:
         model["open_text"] = (None if open_positions is None
-                              else str(int(open_positions)))
+                              else str(open_positions))
         model["open_unavailable"] = "read n/a"
     if target is not None:
         lab = "MONTH TARGET"
@@ -851,8 +909,8 @@ def build_bento_model(stats: dict, *, kind: str,
         strip = {"label": lab, "pct": month_pct,
                  "unavailable": month_pnl is None or month_pct is None}
         if not strip["unavailable"]:
-            strip["pct_text"] = f"{float(month_pct):+.0f}%"
-            amt = f"{float(month_pnl):+,.2f} of {float(target):,.2f}"
+            strip["pct_text"] = f"{month_pct:+.0f}%"
+            amt = f"{month_pnl:+,.2f} of {target:,.2f}"
             if currency:
                 amt += " " + currency
             strip["amount_text"] = amt
@@ -863,10 +921,9 @@ def build_bento_model(stats: dict, *, kind: str,
         model["drawdown_unavailable"] = (
             "drawdown unavailable — no day-start balance recorded")
     else:
-        dd = float(drawdown)
+        dd = drawdown
         model["drawdown_text"] = f"{dd:.1%}"
-        model["drawdown_frac"] = (max(0.0, min(1.0, dd / limit))
-                                  if limit > 0 else 0.0)
+        model["drawdown_frac"] = max(0.0, min(1.0, dd / limit))
         if halted:
             model["drawdown_state"] = "HALTED"
             model["drawdown_state_down"] = True
@@ -940,8 +997,9 @@ def build_bento_page(model: dict) -> str:
     """The desk/recap bento card as a self-contained HTML page
     (Magic UI Bento Grid composition, one accent: P&L sign)."""
     kind = model["kind"]
-    accent = "#26a69a" if model["pnl"] > 0 else \
-        "#ef5350" if model["pnl"] < 0 else "#6e7686"
+    _pnl = model.get("pnl")
+    accent = "#26a69a" if _pnl is not None and _pnl > 0 else \
+        "#ef5350" if _pnl is not None and _pnl < 0 else "#6e7686"
     if kind == "desk":
         header = ('<span class="wordmark">GOLDENSWING</span>'
                   '<span class="sub">DAILY DESK</span>')

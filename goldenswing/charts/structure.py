@@ -60,14 +60,86 @@ class SwingPoint:
     kind: str  # "high" | "low"
 
 
+def _fin(x):
+    """Finite non-bool float, else None (corrupt = absent)."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if np.isfinite(v) else None
+
+
+def _count(x, default, *, lo=0):
+    """Exact non-negative int config, else the default."""
+    if isinstance(x, bool):
+        return default
+    try:
+        v = int(x)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if v != x or v < lo:
+        return default
+    return v
+
+
 def _frame(frame) -> pd.DataFrame:
-    """A sorted, validated copy of the bars frame."""
-    if frame is None or len(frame) == 0:
+    """A sorted, validated copy of the bars frame.
+
+    The clock must be a real DatetimeIndex (a RangeIndex read as
+    epoch-ns invented 1970 sessions; NaT invented a weekday).
+    Duplicate stamps keep the last read. A corrupt bar (non-finite
+    or non-positive OHLC, high below low) is absent — dropped, so
+    one inf high can never mint an inf swing / session level /
+    FVG the JSON payload then cannot carry. Clean frames pass
+    through byte-identical apart from the sort.
+    """
+    if frame is None or not isinstance(frame, pd.DataFrame) \
+            or len(frame) == 0:
         raise ValueError("workspace structure needs a non-empty frame")
     for col in ("open", "high", "low", "close"):
-        if col not in frame:
+        if col not in frame or list(frame.columns).count(col) != 1:
             raise ValueError(f"frame is missing column {col!r}")
+    if not isinstance(frame.index, pd.DatetimeIndex):
+        raise ValueError("frame index is not a clock")
     out = frame.sort_index()
+    out = out[~out.index.isna()]
+    out = out[~out.index.duplicated(keep="last")]
+    cols = {}
+    for col in ("open", "high", "low", "close"):
+        cols[col] = pd.to_numeric(out[col], errors="coerce") \
+            .to_numpy(dtype=float)
+    sound = np.ones(len(out), dtype=bool)
+    for v in cols.values():
+        sound &= np.isfinite(v) & (v > 0)
+    sound &= cols["high"] >= cols["low"]
+    if not sound.all():
+        out = out[sound]
+    if len(out) == 0:
+        raise ValueError("workspace structure needs a non-empty frame")
+    return out
+
+
+def _clean_swings(swings, n):
+    """Only real SwingPoints inside the frame survive: exact int
+    index in range, finite positive price, kind high/low. A
+    negative index wrapped to the last bars and minted breaks
+    from before the swing existed."""
+    out = []
+    for s in swings or ():
+        if not isinstance(s, SwingPoint):
+            continue
+        if s.kind not in ("high", "low"):
+            continue
+        if isinstance(s.index, bool) or not isinstance(s.index, int):
+            continue
+        if not 0 <= s.index < n:
+            continue
+        price = _fin(s.price)
+        if price is None or price <= 0:
+            continue
+        out.append(s)
     return out
 
 
@@ -90,6 +162,8 @@ def swing_points(frame, *, left: int = 2, right: int = 2
     that is the causality guarantee, not a bug.  Consecutive
     swings of the same kind collapse to the more extreme one.
     """
+    left = _count(left, 2, lo=1)
+    right = _count(right, 2, lo=1)
     df = _frame(frame)
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
@@ -122,7 +196,13 @@ def label_swings(points) -> list[dict]:
     the same kind — the same rule as ``engine._swing_labels``."""
     out = []
     prev: dict[str, float] = {}
-    for p in sorted(points, key=lambda q: q.index):
+    clean = [p for p in (points or ())
+             if isinstance(p, SwingPoint)
+             and p.kind in ("high", "low")
+             and isinstance(p.index, int)
+             and not isinstance(p.index, bool) and p.index >= 0
+             and _fin(p.price) is not None and p.price > 0]
+    for p in sorted(clean, key=lambda q: q.index):
         kind = p.kind
         if kind not in prev:
             lab = "H" if kind == "high" else "L"
@@ -150,11 +230,12 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
     second, linked event.  Returns the most recent
     ``_BREAK_CAP`` events, oldest first.
     """
+    fail_bars = _count(fail_bars, 5)
     df = _frame(frame)
     close = df["close"].to_numpy(dtype=float)
     n = len(df)
     events: list[dict] = []
-    for s in swings:
+    for s in _clean_swings(swings, n):
         tail = close[s.index + 1:]
         if len(tail) == 0:
             continue
@@ -216,7 +297,7 @@ def detect_liquidity(frame, swings) -> list[dict]:
     low = df["low"].to_numpy(dtype=float)
     close = df["close"].to_numpy(dtype=float)
     events: list[dict] = []
-    for s in swings:
+    for s in _clean_swings(swings, len(df)):
         if s.kind == "high":
             hits = np.where(
                 (high[s.index + 1:] > s.price)
@@ -318,13 +399,14 @@ def session_levels(frame, *, count: int = 2) -> list[dict]:
     presented as finished.  Each level carries the weekday name
     the owner reads on the chart ("Friday H", "Thursday L").
     """
+    count = _count(count, 2)
     df = _frame(frame)
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
     days = _day_groups(df)
     completed = days[:-1] if len(days) > 1 else []
     out: list[dict] = []
-    for date, first, last in completed[-count:]:
+    for date, first, last in (completed[-count:] if count else []):
         hi_bar = first + int(np.argmax(high[first:last + 1]))
         lo_bar = first + int(np.argmin(low[first:last + 1]))
         weekday = date.strftime("%A")
@@ -380,6 +462,14 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
     median runs over the trailing ``window`` ATR values.  The run
     walks back from the last bar while the regime label holds.
     """
+    period = _count(period, 14, lo=1)
+    window = _count(window, 50, lo=1)
+    expand = _fin(expand)
+    contract = _fin(contract)
+    if expand is None or expand <= 1.0:
+        expand = 1.5
+    if contract is None or not 0.0 < contract < 1.0:
+        contract = 0.7
     df = _frame(frame)
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
@@ -398,7 +488,7 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
 
     def _label(r: float) -> str:
         if not np.isfinite(r):
-            return "normal"
+            return "unknown"
         if r >= expand:
             return "expansion"
         if r <= contract:
@@ -409,8 +499,11 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
     run_start = len(df) - 1
     while run_start > 0 and _label(float(ratio[run_start - 1])) == regime:
         run_start -= 1
-    return {"regime": regime, "atr": float(atr[-1]),
-            "median_atr": float(med[-1]), "ratio": last,
+    return {"regime": regime,
+            "atr": float(atr[-1]) if np.isfinite(atr[-1]) else None,
+            "median_atr": (float(med[-1])
+                           if np.isfinite(med[-1]) else None),
+            "ratio": last if np.isfinite(last) else None,
             "run_start_bar": int(run_start),
             "run_start_ts": _iso(df.index[run_start]),
             "run_bars": int(len(df) - run_start)}
@@ -431,20 +524,28 @@ def expected_path(frame, levels, *, target: str = "prior_low",
     forecast: it says where the target sits, never that price
     will go there.  Returns None when no session level exists.
     """
-    if not levels:
+    if target not in ("prior_high", "prior_low"):
         return None
+    if not isinstance(levels, (list, tuple)) or not levels:
+        return None
+    swing_cap = _count(swing_cap, 3)
     df = _frame(frame)
     prior = levels[-1]
-    if target == "prior_high":
-        target_price = float(prior["high"])
-        target_label = prior["label_high"]
-    else:
-        target_price = float(prior["low"])
-        target_label = prior["label_low"]
+    if not isinstance(prior, dict):
+        return None
+    key = "high" if target == "prior_high" else "low"
+    target_price = _fin(prior.get(key))
+    end_bar = prior.get("end_bar")
+    if target_price is None or target_price <= 0 \
+            or isinstance(end_bar, bool) \
+            or not isinstance(end_bar, int) \
+            or not 0 <= end_bar < len(df):
+        return None
+    target_label = str(prior.get(f"label_{key}") or "")
     swings = swing_points(df)
-    current_start = prior["end_bar"] + 1
+    current_start = end_bar + 1
     recent = [s for s in swings if s.index >= current_start]
-    recent = recent[-swing_cap:]
+    recent = recent[-swing_cap:] if swing_cap else []
     points: list[dict] = []
     last_i = len(df) - 1
     points.append({"bar": int(last_i), "ts": _iso(df.index[last_i]),
@@ -525,6 +626,7 @@ def mtf_state(frame, *, tf: str) -> dict:
     from its own prior session range.  Nothing is borrowed from
     another timeframe.
     """
+    tf = tf if isinstance(tf, str) and tf else "unknown"
     try:
         df = _frame(frame)
     except ValueError as exc:

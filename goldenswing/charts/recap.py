@@ -67,22 +67,25 @@ def _render_daily_recap_mpl(stats: dict) -> bytes:
     existed.  Same numbers as the desk card by construction
     (one stats source), same neutral target grammar.
     """
-    day = str(stats.get("day") or "")
-    pnl = float(stats.get("pnl") or 0.0)
-    win_rate = stats.get("win_rate")
-    open_positions = stats.get("open_positions")
-    equity = stats.get("equity")
-    balance = stats.get("balance")
-    drawdown = stats.get("drawdown_pct")
-    limit = float(stats.get("drawdown_limit") or 0.15)
-    halted = bool(stats.get("halted"))
-    halt_reason = str(stats.get("halt_reason") or "")
-    target = stats.get("monthly_target")
-    has_target = target is not None
+    if not isinstance(stats, dict):
+        stats = {}
     from .study_page import build_bento_model
     _model = build_bento_model(stats, kind="recap")
-    month_pnl = stats.get("month_pnl")
-    month_pct = stats.get("month_pct")
+    day = _model["day"]
+    pnl = _model["pnl"] or 0.0
+    win_rate = _model["win_rate_text"]
+    open_positions = _model["open_positions"]
+    equity = _model["equity"]
+    balance = _model["balance"]
+    drawdown = _model["drawdown"]
+    limit = _model["drawdown_limit"]
+    halted = _model["halted"]
+    halt_reason = stats.get("halt_reason") \
+        if isinstance(stats.get("halt_reason"), str) else ""
+    has_target = _model["target"] is not None
+    month_pct = (_model["target"] or {}).get("pct")
+    month_pnl = None if (_model["target"] or {}).get(
+        "unavailable", True) else 0.0
 
     # Vertical rhythm: with the target strip showing, the middle
     # row steps up to make room for it; without one, every
@@ -189,7 +192,7 @@ def _render_daily_recap_mpl(stats: dict) -> bytes:
                     va="center")
         else:
             _target_bar(ax, x0=0.315, x1=0.60, y=0.297, h=0.022,
-                        pct=float(month_pct), tick_label="")
+                        pct=month_pct, tick_label="")
             pct_s = _model["target"]["pct_text"]
             ax.text(0.635, 0.315, pct_s, fontsize=13,
                     fontweight="bold", family=_MONO, color=_TEXT,
@@ -206,7 +209,7 @@ def _render_daily_recap_mpl(stats: dict) -> bytes:
                 "drawdown unavailable — no day-start balance recorded",
                 fontsize=11.5, color=_MUTED, ha="center", va="center")
     else:
-        dd = float(drawdown)
+        dd = drawdown
         drawdown_bar(ax, x0=0.045, x1=0.70, y=0.085, h=0.045,
                      drawdown=dd, limit=limit, halted=halted)
         dd_s = _model["drawdown_text"]

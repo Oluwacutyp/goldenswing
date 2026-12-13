@@ -20,9 +20,64 @@ Honesty rules, enforced here so neither renderer can drift:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 _NATIVE_PLAYBOOKS = ("qm_m5", "qm_d1")
+
+
+def _fin(x):
+    """Finite non-bool float, else None (corrupt = absent)."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _price(x):
+    v = _fin(x)
+    return v if v is not None and v > 0 else None
+
+
+def _direction(x):
+    """Exactly +/-1, else 0 (unknown — never a fabricated side)."""
+    if isinstance(x, bool):
+        return 0
+    try:
+        v = int(x)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return v if v == x and v in (1, -1) else 0
+
+
+def _bias(x):
+    if isinstance(x, bool):
+        return 0
+    try:
+        v = int(x)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return v if v == x and v in (1, -1) else 0
+
+
+def _text(x):
+    return x.strip() if isinstance(x, str) else ""
+
+
+def _price_list(values):
+    """Finite positive prices from a real sequence; a string is
+    never iterated into per-character targets."""
+    if isinstance(values, (str, bytes, dict)) or values is None:
+        return []
+    try:
+        items = list(values)
+    except TypeError:
+        return []
+    return [v for v in (_price(t) for t in items) if v is not None]
+
 
 
 def panel_role(tf: str, *, playbook: str, entry_clock: str) -> str:
@@ -33,7 +88,9 @@ def panel_role(tf: str, *, playbook: str, entry_clock: str) -> str:
     entry clock. On H1-roster routes H1 is the trigger. H4/D1 are
     structure on every route; anything else is context.
     """
-    if tf == entry_clock:
+    tf, playbook, entry_clock = _text(tf), _text(playbook), \
+        _text(entry_clock)
+    if tf and tf == entry_clock:
         return "entry"
     if playbook in _NATIVE_PLAYBOOKS:
         return "structure" if tf in ("H4", "D1") else "context"
@@ -47,7 +104,9 @@ def panel_role(tf: str, *, playbook: str, entry_clock: str) -> str:
 def score_text(decision_score: float | None, *,
                fallback: float | None = None) -> str:
     """Score line for a page: the decision score, or the honest gap."""
-    v = decision_score if decision_score is not None else fallback
+    v = _fin(decision_score)
+    if v is None:
+        v = _fin(fallback)
     if v is None:
         return "Score unavailable"
     return f"Score {v:.0f}"
@@ -113,12 +172,17 @@ def chart_clocks_for(*, playbook: str = "", route: str = "",
     native TF; anything unknown falls to the standing default
     (H1 management / H4 context / the recorded entry clock) with
     the fallback stamped in ``source`` — never a silent guess."""
-    pb = (playbook or "").strip()
-    rt = (route or "").strip()
-    ec = (entry_clock or "").strip()
+    pb = _text(playbook)
+    rt = _text(route)
+    ec = _text(entry_clock)
+    horizon = _text(horizon)
+    native_tf = _text(native_tf) or None
     declared: dict = {}
     if isinstance(clocks, dict):
-        declared = {k: str(v) for k, v in clocks.items() if v}
+        declared = {k: _text(v) for k, v in clocks.items()
+                    if isinstance(k, str) and _text(v)}
+    if isinstance(available, (str, bytes)):
+        available = None
 
     hold = False
     if pb == "hot_scalp" or rt == "hot_scalp":
@@ -179,12 +243,16 @@ def effective_r(*, entry: float, broker_stop: float | None,
     effective R cannot be stated before the broker stop exists, and
     the structural distance is not a substitute for it.
     """
-    if broker_stop is None or not targets:
+    entry = _price(entry)
+    broker_stop = _price(broker_stop)
+    legs = _price_list(targets)
+    if entry is None or broker_stop is None or not legs:
         return None
     risk = abs(entry - broker_stop)
     if risk <= 0:
         return None
-    return abs(float(targets[0]) - entry) / risk
+    r = abs(legs[0] - entry) / risk
+    return r if math.isfinite(r) else None
 
 
 def admit_level_bounds(lo: float, hi: float, values, *,
@@ -202,12 +270,22 @@ def admit_level_bounds(lo: float, hi: float, values, *,
     span from the original range is drawn (it clips) but never
     admitted to the axis.
     """
+    lo, hi = _fin(lo), _fin(hi)
+    if lo is None or hi is None:
+        return (0.0, 1.0)
+    if hi < lo:
+        lo, hi = hi, lo
+    mult = _fin(mult)
+    if mult is None or mult < 0:
+        mult = 1.6
     span = max(hi - lo, 1e-9)
-    out_lo, out_hi = float(lo), float(hi)
-    for v in values:
+    out_lo, out_hi = lo, hi
+    if isinstance(values, (str, bytes, dict)):
+        values = ()
+    for raw in values or ():
+        v = _fin(raw)
         if v is None:
             continue
-        v = float(v)
         if lo - mult * span <= v <= hi + mult * span:
             out_lo, out_hi = min(out_lo, v), max(out_hi, v)
     return out_lo, out_hi
@@ -228,9 +306,19 @@ def chart_targets(targets, *, entry: float, direction: int,
     trade order, so a label can name its true rank (``T24`` is
     the ladder top, never a renumbered ``T4``).
     """
-    legs = [float(t) for t in (targets or [])
-            if t is not None and float(t) == float(t)]
-    if direction >= 0:
+    entry = _price(entry)
+    direction = _direction(direction)
+    if entry is None or direction == 0:
+        return [], 0
+    if isinstance(cap, bool):
+        cap = 3
+    try:
+        cap = int(cap)
+    except (TypeError, ValueError, OverflowError):
+        cap = 3
+    cap = max(cap, 0)
+    legs = _price_list(targets)
+    if direction > 0:
         legs = sorted(t for t in legs if t > entry) or sorted(legs)
     else:
         legs = sorted((t for t in legs if t < entry), reverse=True) \
@@ -338,7 +426,7 @@ _LEGACY_OVERLAY_KINDS = ("ema_pair", "qm")
 def study_kind(name: str) -> StudyKind:
     """The registry row for a study name — ValueError when the
     name was never declared (fail loudly, never skip silently)."""
-    row = STUDY_KINDS.get((name or "").strip())
+    row = STUDY_KINDS.get(_text(name))
     if row is None:
         raise ValueError(
             f"undeclared chart study {name!r}: not in the "
@@ -352,8 +440,9 @@ def study_spec(name: str, *, params: dict | None = None,
     pane + default label)."""
     row = study_kind(name)
     return StudySpec(kind=row.kind, pane=row.pane,
-                     params=dict(params or {}),
-                     label=label or row.label)
+                     params=dict(params) if isinstance(params, dict)
+                     else {},
+                     label=_text(label) or row.label)
 
 
 def study_clock_tf(spec: StudySpec, clocks: ChartClocks) -> str:
@@ -376,9 +465,11 @@ def resolve_study_specs(declared, clocks: ChartClocks) -> tuple:
     overrides from recorded evidence).  Undeclared names raise."""
     from dataclasses import replace as _replace
     out = []
+    if isinstance(declared, (str, bytes)):
+        declared = (declared,)
     for item in declared or ():
         spec = item if isinstance(item, StudySpec) \
-            else study_spec(str(item))
+            else study_spec(item)
         out.append(_replace(
             spec, clock_tf=study_clock_tf(spec, clocks)))
     return tuple(out)
@@ -434,6 +525,70 @@ class LifecycleStudy:
     exit_reason: str = ""            # display string from the close
                                      # classifier ("SL hit (profit_lock)")
 
+    def __post_init__(self):
+        # Corrupt recorded values are absent, never drawn: a NaN
+        # fill / inf stop / string target list must not reach a
+        # label spec or an axis bound.
+        object.__setattr__(self, "direction",
+                           _direction(self.direction))
+        object.__setattr__(self, "entry_ref",
+                           _price(self.entry_ref) or 0.0)
+        object.__setattr__(self, "structural_stop",
+                           _price(self.structural_stop) or 0.0)
+        object.__setattr__(self, "targets",
+                           tuple(_price_list(self.targets)))
+        zone = _price_list(self.entry_zone)
+        object.__setattr__(
+            self, "entry_zone",
+            (min(zone[:2]), max(zone[:2])) if len(zone) >= 2
+            else None)
+        object.__setattr__(
+            self, "state",
+            self.state if self.state in ("planned", "open", "closed")
+            else "planned")
+        ticket = self.ticket
+        object.__setattr__(
+            self, "ticket",
+            ticket if isinstance(ticket, int)
+            and not isinstance(ticket, bool) and ticket > 0 else None)
+        for name in ("volume",):
+            v = _fin(getattr(self, name))
+            object.__setattr__(self, name,
+                               v if v is not None and v > 0 else None)
+        for name in ("fill_price", "initial_broker_stop",
+                     "exit_price"):
+            object.__setattr__(self, name,
+                               _price(getattr(self, name)))
+        for name in ("fill_ts", "exit_ts"):
+            v = _fin(getattr(self, name))
+            object.__setattr__(self, name,
+                               v if v is not None and v >= 0 else None)
+        stops = []
+        for e in self.stop_events or ():
+            if isinstance(e, StopEvent) and _price(e.level) \
+                    and _fin(e.ts) is not None and e.ts >= 0:
+                stops.append(StopEvent(
+                    ts=float(e.ts), level=float(e.level),
+                    reason=e.reason if isinstance(e.reason, str)
+                    else ""))
+        object.__setattr__(self, "stop_events", tuple(stops))
+        legs = []
+        for leg in self.partials or ():
+            if isinstance(leg, PartialExit) and _price(leg.price) \
+                    and _fin(leg.ts) is not None and leg.ts >= 0 \
+                    and _fin(leg.volume) is not None \
+                    and leg.volume >= 0:
+                legs.append(PartialExit(
+                    ts=float(leg.ts), price=float(leg.price),
+                    volume=float(leg.volume),
+                    reason=leg.reason
+                    if isinstance(leg.reason, str) else ""))
+        object.__setattr__(self, "partials", tuple(legs))
+        object.__setattr__(
+            self, "exit_reason",
+            self.exit_reason if isinstance(self.exit_reason, str)
+            else "")
+
     @property
     def current_broker_stop(self) -> float | None:
         if self.stop_events:
@@ -477,6 +632,71 @@ class ContextStudy:
     studies: tuple = ()        # StudySpec — declared studies drawn
                                # on the context panel (SPEC §8.4)
 
+    def __post_init__(self):
+        swings = []
+        for item in self.swings or ():
+            try:
+                bar, price, lab = item
+            except (TypeError, ValueError):
+                continue
+            if isinstance(bar, int) and not isinstance(bar, bool) \
+                    and bar >= 0 and _price(price) \
+                    and lab in ("H", "L", "HH", "LH", "HL", "LL"):
+                swings.append((bar, float(price), lab))
+        object.__setattr__(self, "swings", tuple(swings))
+        ev = self.structure_event
+        if isinstance(ev, dict) and _price(ev.get("level")) \
+                and _direction(ev.get("direction")) \
+                and isinstance(ev.get("bar"), int) \
+                and not isinstance(ev.get("bar"), bool) \
+                and ev["bar"] >= 0:
+            age = ev.get("age_bars")
+            object.__setattr__(self, "structure_event", {
+                "kind": ev.get("kind") if isinstance(
+                    ev.get("kind"), str) else "",
+                "direction": _direction(ev.get("direction")),
+                "level": float(ev["level"]), "bar": ev["bar"],
+                "age_bars": age if isinstance(age, int)
+                and not isinstance(age, bool) and age >= 0 else 0})
+        else:
+            object.__setattr__(self, "structure_event", None)
+        zones = []
+        for z in self.zones or ():
+            if isinstance(z, ZoneBand) and _price(z.top) \
+                    and _price(z.bottom) and z.top >= z.bottom \
+                    and _direction(z.direction) \
+                    and isinstance(z.created_bar, int) \
+                    and not isinstance(z.created_bar, bool) \
+                    and z.created_bar >= 0:
+                zones.append(z)
+        object.__setattr__(self, "zones", tuple(zones))
+        pools = []
+        for item in self.pools or ():
+            try:
+                price, side, strength = item
+            except (TypeError, ValueError):
+                continue
+            if _price(price) and side in ("above", "below") \
+                    and isinstance(strength, int) \
+                    and not isinstance(strength, bool):
+                pools.append((float(price), side, strength))
+        object.__setattr__(self, "pools", tuple(pools))
+        levels = []
+        for item in self.htf_levels or ():
+            try:
+                price, tf, tier = item
+            except (TypeError, ValueError):
+                continue
+            if _price(price):
+                levels.append((float(price), _text(tf), _text(tier)))
+        object.__setattr__(self, "htf_levels", tuple(levels))
+        object.__setattr__(self, "trigger", _text(self.trigger))
+        object.__setattr__(self, "bias_d1", _bias(self.bias_d1))
+        object.__setattr__(self, "bias_h4", _bias(self.bias_h4))
+        object.__setattr__(self, "studies", tuple(
+            x for x in (self.studies or ())
+            if isinstance(x, StudySpec)))
+
     def overlay_families(self) -> tuple:
         fams = []
         if self.zones:
@@ -518,15 +738,43 @@ class EntryStudy:
         # declaring studies gets the legacy overlay names derived;
         # a legacy caller naming overlays gets registry-resolved
         # specs.  Both given → both trusted as declared.
-        studies = tuple(self.studies or ())
-        overlays = tuple(self.overlays or ())
+        studies = self.studies
+        if isinstance(studies, StudySpec):
+            studies = (studies,)
+        studies = tuple(s for s in (studies or ())
+                        if isinstance(s, StudySpec))
+        overlays = self.overlays
+        if isinstance(overlays, str):
+            overlays = (overlays,)
+        overlays = tuple(o for o in (overlays or ())
+                         if isinstance(o, str))
         if studies and not overlays:
-            object.__setattr__(self, "overlays", tuple(
+            overlays = tuple(
                 s.kind for s in studies
-                if s.kind in _LEGACY_OVERLAY_KINDS))
+                if s.kind in _LEGACY_OVERLAY_KINDS)
         elif overlays and not studies:
-            object.__setattr__(self, "studies", tuple(
-                study_spec(k) for k in overlays))
+            studies = tuple(study_spec(k) for k in overlays)
+        object.__setattr__(self, "studies", studies)
+        object.__setattr__(self, "overlays", overlays)
+        zone = _price_list(self.entry_zone)
+        object.__setattr__(
+            self, "entry_zone",
+            (min(zone[:2]), max(zone[:2])) if len(zone) >= 2
+            else None)
+        for name in ("formation_ts", "first_touch_ts"):
+            v = _fin(getattr(self, name))
+            object.__setattr__(self, name,
+                               v if v is not None and v >= 0 else None)
+        object.__setattr__(self, "zone_kind", _text(self.zone_kind))
+        object.__setattr__(self, "trigger_label",
+                           _text(self.trigger_label))
+        if not isinstance(self.qm_pattern, dict):
+            object.__setattr__(self, "qm_pattern", None)
+        lines = self.reason_lines
+        if isinstance(lines, str):
+            lines = (lines,)
+        object.__setattr__(self, "reason_lines", tuple(
+            x for x in (lines or ()) if isinstance(x, str)))
 
     def overlay_families(self) -> tuple:
         fams = ["entry_zone"] if self.entry_zone else []
@@ -557,47 +805,51 @@ def lifecycle_from_events(*, direction: int, entry_ref: float,
     recorded is left empty — never reconstructed from prices.
     """
     stops = []
-    fill_t = fill_ts
-    for ev in events or ():
+    fill_t = _fin(fill_ts)
+    if fill_t is not None and fill_t < 0:
+        fill_t = None
+    for ev in events if isinstance(events, (list, tuple)) else ():
         if not isinstance(ev, dict):
             continue
-        if ev.get("kind") == "sl" and ev.get("level") is not None:
-            stops.append(StopEvent(ts=float(ev.get("ts") or 0.0),
-                                   level=float(ev["level"]),
-                                   reason=str(ev.get("reason") or "")))
-        elif ev.get("kind") == "open" and fill_t is None \
-                and ev.get("ts") is not None:
-            fill_t = float(ev["ts"])
+        if ev.get("kind") == "sl":
+            level, ts = _price(ev.get("level")), _fin(ev.get("ts"))
+            if level is not None:
+                stops.append(StopEvent(
+                    ts=ts if ts is not None and ts >= 0 else 0.0,
+                    level=level,
+                    reason=ev.get("reason")
+                    if isinstance(ev.get("reason"), str) else ""))
+        elif ev.get("kind") == "open" and fill_t is None:
+            ts = _fin(ev.get("ts"))
+            if ts is not None and ts >= 0:
+                fill_t = ts
     legs = []
-    for p in partials or ():
+    for p in partials if isinstance(partials, (list, tuple)) else ():
         if isinstance(p, PartialExit):
             legs.append(p)
-        elif isinstance(p, dict) and p.get("price") is not None:
-            legs.append(PartialExit(
-                ts=float(p.get("ts") or 0.0), price=float(p["price"]),
-                volume=float(p.get("volume") or 0.0),
-                reason=str(p.get("reason") or "")))
+        elif isinstance(p, dict):
+            price = _price(p.get("price"))
+            vol = _fin(p.get("volume"))
+            ts = _fin(p.get("ts"))
+            if price is not None and vol is not None and vol >= 0:
+                legs.append(PartialExit(
+                    ts=ts if ts is not None and ts >= 0 else 0.0,
+                    price=price, volume=vol,
+                    reason=p.get("reason")
+                    if isinstance(p.get("reason"), str) else ""))
     stops.sort(key=lambda e: e.ts)
     legs.sort(key=lambda e: e.ts)
     return LifecycleStudy(
-        direction=int(direction), entry_ref=float(entry_ref),
-        structural_stop=float(structural_stop),
-        targets=tuple(float(t) for t in (targets or ())),
-        entry_zone=(tuple(float(x) for x in entry_zone)
-                    if entry_zone else None),
-        state=str(state), ticket=ticket,
-        volume=(float(volume) if volume is not None else None),
-        fill_price=(float(fill_price) if fill_price is not None
-                    else None),
-        fill_ts=fill_t,
-        initial_broker_stop=(float(initial_broker_stop)
-                             if initial_broker_stop is not None
-                             else None),
+        direction=_direction(direction),
+        entry_ref=_price(entry_ref) or 0.0,
+        structural_stop=_price(structural_stop) or 0.0,
+        targets=tuple(_price_list(targets)),
+        entry_zone=entry_zone, state=state, ticket=ticket,
+        volume=volume, fill_price=fill_price, fill_ts=fill_t,
+        initial_broker_stop=initial_broker_stop,
         stop_events=tuple(stops), partials=tuple(legs),
-        exit_price=(float(exit_price) if exit_price is not None
-                    else None),
-        exit_ts=exit_ts, exit_reason=str(exit_reason or ""))
-
+        exit_price=exit_price, exit_ts=exit_ts,
+        exit_reason=exit_reason)
 
 def context_study_from_state(state, *, entry: float, trigger: str = "",
                              bias_d1: int = 0, bias_h4: int = 0,
@@ -621,7 +873,12 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
     def _labs(points, kind):
         out = []
         prev = None
-        for p in sorted(points, key=lambda q: q.index):
+        clean = [p for p in (points if isinstance(
+            points, (list, tuple)) else ())
+            if isinstance(getattr(p, "index", None), int)
+            and not isinstance(p.index, bool) and p.index >= 0
+            and _price(getattr(p, "price", None))]
+        for p in sorted(clean, key=lambda q: q.index):
             if prev is None:
                 lab = "H" if kind == "high" else "L"
             elif kind == "high":
@@ -638,41 +895,72 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
                     "low")
     ev = getattr(state, "last_structure_event", None)
     event = None
-    if ev is not None:
-        event = {"kind": str(ev.kind), "direction": int(ev.direction),
-                 "level": float(ev.level), "bar": int(ev.index),
-                 "age_bars": (int(getattr(state,
-                                         "structure_event_age", 0) or 0))}
+    if ev is not None and _price(getattr(ev, "level", None)) \
+            and _direction(getattr(ev, "direction", None)) \
+            and isinstance(getattr(ev, "index", None), int) \
+            and not isinstance(ev.index, bool) and ev.index >= 0:
+        age = getattr(state, "structure_event_age", 0)
+        event = {"kind": _text(getattr(ev, "kind", "")),
+                 "direction": _direction(ev.direction),
+                 "level": float(ev.level), "bar": ev.index,
+                 "age_bars": age if isinstance(age, int)
+                 and not isinstance(age, bool) and age >= 0 else 0}
+    state_index = getattr(state, "index", None)
+    if not isinstance(state_index, int) \
+            or isinstance(state_index, bool):
+        state_index = 0
     zones: list[ZoneBand] = []
-    for g in getattr(state, "active_fvgs", []) or []:
-        zones.append(ZoneBand(
-            kind="FVG", top=float(g.top), bottom=float(g.bottom),
-            direction=int(g.direction), created_bar=int(g.created_at),
-            age_bars=int(state.index) - int(g.created_at)))
-    for ob in getattr(state, "active_obs", []) or []:
-        zones.append(ZoneBand(
-            kind="OB", top=float(ob.top), bottom=float(ob.bottom),
-            direction=int(ob.direction),
-            created_bar=int(ob.created_at),
-            age_bars=int(state.index) - int(ob.created_at)))
-    zones.sort(key=lambda z: abs(0.5 * (z.top + z.bottom) - entry))
+    for kind, attr in (("FVG", "active_fvgs"), ("OB", "active_obs")):
+        items = getattr(state, attr, []) or []
+        for g in items if isinstance(items, (list, tuple)) else ():
+            top, bottom = _price(getattr(g, "top", None)), \
+                _price(getattr(g, "bottom", None))
+            created = getattr(g, "created_at", None)
+            if top is None or bottom is None or top < bottom \
+                    or not _direction(getattr(g, "direction", None)) \
+                    or not isinstance(created, int) \
+                    or isinstance(created, bool) or created < 0:
+                continue
+            zones.append(ZoneBand(
+                kind=kind, top=top, bottom=bottom,
+                direction=_direction(g.direction),
+                created_bar=created,
+                age_bars=max(0, state_index - created)))
+    entry_v = _price(entry)
+    if entry_v is not None:
+        zones.sort(key=lambda z: abs(0.5 * (z.top + z.bottom)
+                                     - entry_v))
+    if isinstance(max_zones, bool) or not isinstance(max_zones, int) \
+            or max_zones < 0:
+        max_zones = 4
     zones = zones[:max_zones]
     pools: list[tuple[float, str, int]] = []
-    above = getattr(state, "pools_above", []) or []
-    below = getattr(state, "pools_below", []) or []
-    if above:
-        p = min(above, key=lambda q: q.price)
-        pools.append((float(p.price), "above", int(p.strength)))
-    if below:
-        p = max(below, key=lambda q: q.price)
-        pools.append((float(p.price), "below", int(p.strength)))
+    for side, attr, pick in (("above", "pools_above", min),
+                             ("below", "pools_below", max)):
+        items = getattr(state, attr, []) or []
+        clean = [q for q in (items if isinstance(
+            items, (list, tuple)) else ())
+            if _price(getattr(q, "price", None))
+            and isinstance(getattr(q, "strength", None), int)
+            and not isinstance(q.strength, bool)]
+        if clean:
+            p = pick(clean, key=lambda q: q.price)
+            pools.append((float(p.price), side, int(p.strength)))
+    levels = []
+    for item in htf_levels if isinstance(
+            htf_levels, (list, tuple)) else ():
+        try:
+            lvl, tf, tier = item
+        except (TypeError, ValueError):
+            continue
+        if _price(lvl):
+            levels.append((float(lvl), _text(tf), _text(tier)))
     return ContextStudy(
         swings=tuple(swings), structure_event=event,
         zones=tuple(zones), pools=tuple(pools),
-        htf_levels=tuple((float(lvl), str(tf), str(tier))
-                         for lvl, tf, tier in htf_levels),
-        trigger=str(trigger or ""), bias_d1=int(bias_d1),
-        bias_h4=int(bias_h4))
+        htf_levels=tuple(levels),
+        trigger=_text(trigger), bias_d1=_bias(bias_d1),
+        bias_h4=_bias(bias_h4))
 
 
 def label_spec(value: float, text: str, color: str, *, bold: bool = False,
@@ -684,8 +972,13 @@ def label_spec(value: float, text: str, color: str, *, bold: bool = False,
     de-collision pass, so no label set can land on another (the
     whole-surface law). Tests assert on these lists directly.
     """
-    return {"value": float(value), "text": text, "color": color,
-            "bold": bool(bold), "size": float(size)}
+    size_v = _fin(size)
+    return {"value": _fin(value) or 0.0,
+            "text": text if isinstance(text, str) else "",
+            "color": color if isinstance(color, str) else "",
+            "bold": bold is True,
+            "size": size_v if size_v is not None and size_v > 0
+            else 9.0}
 
 
 def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
@@ -749,11 +1042,23 @@ def decollide_label_ys(values_px: list[float], *, min_gap: float,
     when more labels than space exist, which the callers avoid by
     capping targets).
     """
-    n = len(values_px)
+    if isinstance(values_px, (str, bytes, dict)) \
+            or values_px is None:
+        return []
+    values = [_fin(v) for v in values_px]
+    n = len(values)
     if n == 0:
         return []
-    order = sorted(range(n), key=lambda i: values_px[i])
-    adj = [float(v) for v in values_px]
+    gap = _fin(min_gap)
+    min_gap = gap if gap is not None and gap >= 0 else 0.0
+    top = _fin(top)
+    bottom = _fin(bottom)
+    if top is not None and bottom is not None and top < bottom:
+        top, bottom = bottom, top
+    # Corrupt positions are absent: they keep their slot (callers
+    # zip by index) at 0.0 and never poison the stack ordering.
+    adj = [v if v is not None else 0.0 for v in values]
+    order = sorted(range(n), key=lambda i: adj[i])
     for k in range(1, n):
         prev, cur = order[k - 1], order[k]
         if adj[cur] < adj[prev] + min_gap:

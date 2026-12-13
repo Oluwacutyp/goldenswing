@@ -64,7 +64,8 @@ def clean_bar_dicts(bars) -> list:
             continue
         ohlc = [_finite(bar.get(k))
                 for k in ("open", "high", "low", "close")]
-        if any(v is None for v in ohlc):
+        if any(v is None or v <= 0 for v in ohlc) \
+                or ohlc[1] < ohlc[2]:
             continue
         clean = dict(bar)
         clean.update(zip(("open", "high", "low", "close"), ohlc))
@@ -93,7 +94,8 @@ def clean_bar_rows(rows) -> list:
         if isinstance(row[0], float) and not math.isfinite(row[0]):
             continue
         ohlc = [_finite(v) for v in row[1:5]]
-        if any(v is None for v in ohlc):
+        if any(v is None or v <= 0 for v in ohlc) \
+                or ohlc[1] < ohlc[2]:
             continue
         clean = [row[0], *ohlc, *row[5:]]
         if len(clean) > 5:

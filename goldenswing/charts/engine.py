@@ -47,6 +47,7 @@ the detector's backing-factor list.
 from __future__ import annotations
 
 import io
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -89,6 +90,16 @@ _FIGSIZE = (16, 10)          # at 100 dpi -> 1600x1000 px
 _DPI = 100
 _SIGNAL_FIGSIZE = (12, 15)   # phone-first alert chart -> 1200x1500 px
 
+def _fin(x):
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 _THEMES = {
     "classic": dict(bg="#ffffff", grid="#e6e8ee", text="#131722",
                     up="#26a69a", down="#ef5350", candle_alpha=1.0),
@@ -115,12 +126,14 @@ class ForecastNote:
 
     def line(self) -> str | None:
         parts = []
-        if self.text:
+        if isinstance(self.text, str) and self.text:
             parts.append(self.text)
-        if self.prob_direction is not None:
-            parts.append(f"P(move) {self.prob_direction:.2f}")
-        if self.rank_pct is not None:
-            top = max(1.0, 100.0 - self.rank_pct)
+        prob = _fin(self.prob_direction)
+        if prob is not None and 0.0 <= prob <= 1.0:
+            parts.append(f"P(move) {prob:.2f}")
+        rank = _fin(self.rank_pct)
+        if rank is not None and 0.0 <= rank <= 100.0:
+            top = max(1.0, 100.0 - rank)
             parts.append(f"rank: top {top:.0f}% of bars")
         if not parts:
             return None
@@ -139,7 +152,13 @@ def _swing_labels(points, kind: str) -> list[tuple[int, float, str]]:
     previous swing of the same kind: HH/LH for highs, HL/LL lows."""
     out = []
     prev = None
-    for p in sorted(points, key=lambda q: q.index):
+    clean = [p for p in (points if isinstance(
+        points, (list, tuple)) else ())
+        if isinstance(getattr(p, "index", None), int)
+        and not isinstance(p.index, bool) and p.index >= 0
+        and _fin(getattr(p, "price", None)) is not None
+        and p.price > 0]
+    for p in sorted(clean, key=lambda q: q.index):
         if prev is None:
             lab = "H" if kind == "high" else "L"
         elif kind == "high":
@@ -152,7 +171,8 @@ def _swing_labels(points, kind: str) -> list[tuple[int, float, str]]:
 
 
 def _fmt(x: float) -> str:
-    return f"{x:,.1f}"
+    v = _fin(x)
+    return f"{v:,.1f}" if v is not None else "—"
 
 
 # ------------------------------------------------------------------- render
@@ -642,27 +662,46 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
                 f"trend {state.trend} · {state.vol_regime} vol · "
                 f"{state.session}"]
     d = signal.direction
-    arrow = "LONG ▲" if d == 1 else "SHORT ▼"
-    golden = " · ★ GOLDEN" if signal.is_golden else ""
+    arrow = "LONG ▲" if d == 1 else "SHORT ▼" if d == -1 \
+        else "DIRECTION UNKNOWN"
+    golden = " · ★ GOLDEN" if signal.is_golden is True else ""
+    score = _fin(getattr(signal, "score", None))
+    score_txt = f"{score:.0f}" if score is not None else "unavailable"
+    zone = getattr(signal, "entry_zone", None)
+    zone_vals = []
+    if isinstance(zone, (list, tuple)):
+        zone_vals = [v for v in (_fin(x) for x in zone[:2])
+                     if v is not None and v > 0]
+    zone_txt = (f" (zone {_fmt(min(zone_vals))}–"
+                f"{_fmt(max(zone_vals))})"
+                if len(zone_vals) == 2 else "")
     lines = [
-        f"{arrow} {instrument} — score {signal.score:.0f}{golden}",
+        f"{arrow} {instrument} — score {score_txt}{golden}",
         f"{signal.kind}" + (f" · mode: {mode}" if mode else "")
         + f" · {ts_txt}",
-        f"Entry {_fmt(signal.entry_ref)} "
-        f"(zone {_fmt(signal.entry_zone[0])}–{_fmt(signal.entry_zone[1])})",
+        f"Entry {_fmt(signal.entry_ref)}{zone_txt}",
         f"Stop  {_fmt(signal.invalidation)}",
     ]
-    if signal.targets:
+    targets = signal.targets if isinstance(
+        signal.targets, (list, tuple)) else ()
+    shown = [t for t in targets if _fin(t) is not None and t > 0]
+    if shown:
         lines.append("Targets " + " · ".join(
-            f"T{j + 1} {_fmt(t)}" for j, t in enumerate(signal.targets)))
-    risk = abs(signal.entry_ref - signal.invalidation)
-    if signal.atr > 0:
-        lines.append(f"Risk dist {risk:.1f} ({risk / signal.atr:.2f}x ATR)")
+            f"T{j + 1} {_fmt(t)}" for j, t in enumerate(shown)))
+    entry_v, stop_v = _fin(signal.entry_ref), _fin(signal.invalidation)
+    atr_v = _fin(getattr(signal, "atr", None))
+    if entry_v is not None and stop_v is not None \
+            and atr_v is not None and atr_v > 0:
+        risk = abs(entry_v - stop_v)
+        lines.append(f"Risk dist {risk:.1f} ({risk / atr_v:.2f}x ATR)")
     lines.append("Backing:")
-    for f in signal.factors[:8]:
+    factors = signal.factors if isinstance(
+        signal.factors, (list, tuple)) else ()
+    factors = [f for f in factors if isinstance(f, str)]
+    for f in factors[:8]:
         lines.append(f" • {f}")
-    if len(signal.factors) > 8:
-        lines.append(f" • … +{len(signal.factors) - 8} more")
+    if len(factors) > 8:
+        lines.append(f" • … +{len(factors) - 8} more")
     if forecast is not None:
         fl = forecast.line()
         if fl:
@@ -847,17 +886,34 @@ def _mt5_panel_ylim(view, *, entry: float, stop: float,
                     extra: list[float] | None = None,
                     ) -> tuple[float, float]:
     """Y limits from the panel's own candles + the shared levels."""
-    l = view["low"].to_numpy(dtype=float)
-    h = view["high"].to_numpy(dtype=float)
-    lo_v, hi_v = float(np.nanmin(l)), float(np.nanmax(h))
-    cand = [stop, entry] + list(targets) \
-        + [float(v) for v in (extra or []) if v is not None]
-    if broker_stop is not None:
-        cand.append(broker_stop)
-    if fill_price is not None:
-        cand.append(fill_price)
-    if zone is not None and zone.get("top") and zone.get("bottom"):
-        cand += [float(zone["top"]), float(zone["bottom"])]
+    try:
+        l = pd.to_numeric(view["low"], errors="coerce") \
+            .to_numpy(dtype=float)
+        h = pd.to_numeric(view["high"], errors="coerce") \
+            .to_numpy(dtype=float)
+    except Exception:
+        l = h = np.array([], dtype=float)
+    lows = l[np.isfinite(l) & (l > 0)]
+    highs = h[np.isfinite(h) & (h > 0)]
+    if len(lows) == 0 or len(highs) == 0:
+        return (0.0, 1.0)
+    lo_v, hi_v = float(lows.min()), float(highs.max())
+    cand = [v for v in (_fin(stop), _fin(entry)) if v is not None]
+    cand += [v for v in (_fin(t) for t in
+                         (targets if isinstance(
+                             targets, (list, tuple)) else ()))
+             if v is not None]
+    cand += [v for v in (_fin(v) for v in
+                         (extra if isinstance(
+                             extra, (list, tuple)) else ()))
+             if v is not None]
+    for v in (_fin(broker_stop), _fin(fill_price)):
+        if v is not None:
+            cand.append(v)
+    if isinstance(zone, dict):
+        cand += [v for v in (_fin(zone.get("top")),
+                             _fin(zone.get("bottom")))
+                 if v is not None and v > 0]
     # Admission against the ORIGINAL bounds (admit_level_bounds):
     # the old growing-bounds loop let a target ladder ratchet the
     # axis hundreds of points above the candles.
@@ -873,20 +929,26 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
     (the band already shows that ground). Only dicts come out, so the
     renderer never imports the cache's types.
     """
+    if isinstance(cap, bool):
+        cap = 8
+    try:
+        cap = int(cap)
+    except (TypeError, ValueError, OverflowError):
+        cap = 8
+    if cap < 0:
+        cap = 0
+    entry_v = _fin(entry)
     sig_lo = sig_hi = 0.0
-    if signal_zone:
-        try:
-            sig_lo = float(signal_zone.get("bottom", 0) or 0)
-            sig_hi = float(signal_zone.get("top", 0) or 0)
-        except Exception:
-            sig_lo = sig_hi = 0.0
+    if isinstance(signal_zone, dict):
+        lo_v, hi_v = _fin(signal_zone.get("bottom")), \
+            _fin(signal_zone.get("top"))
+        if lo_v is not None and hi_v is not None \
+                and 0 < lo_v <= hi_v:
+            sig_lo, sig_hi = lo_v, hi_v
     out = []
-    for z in zones or []:
-        try:
-            lvl = float(getattr(z, "level", 0) or 0)
-        except Exception:
-            continue
-        if not lvl:
+    for z in zones if isinstance(zones, (list, tuple)) else ():
+        lvl = _fin(getattr(z, "level", None))
+        if lvl is None or lvl <= 0:
             continue
         if sig_lo and sig_hi and sig_lo <= lvl <= sig_hi:
             continue
@@ -903,7 +965,8 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
                                  if hasattr(_swing_ts, "isoformat")
                                  else (str(_swing_ts)
                                        if _swing_ts else ""))})
-    out.sort(key=lambda d: abs(d["level"] - entry))
+    if entry_v is not None:
+        out.sort(key=lambda d: abs(d["level"] - entry_v))
     return out[:cap]
 
 
@@ -950,8 +1013,13 @@ def _mt5_nearby_lines(ax, x_hi, nearby_zones, theme) -> list[dict]:
     whenever the zone sits near the entry, which is the common case.
     """
     specs: list[dict] = []
-    for z in nearby_zones or []:
-        lvl = float(z["level"])
+    for z in nearby_zones if isinstance(
+            nearby_zones, (list, tuple)) else ():
+        if not isinstance(z, dict):
+            continue
+        lvl = _fin(z.get("level"))
+        if lvl is None or lvl <= 0:
+            continue
         side = z.get("side", "")
         tier = z.get("tier", "")
         col = (theme["up"] if side == "support"
@@ -978,14 +1046,22 @@ def _mt5_fib(ax, x_hi, fib_levels, ote_band, theme) -> list[dict]:
     collide with the trade labels they sit next to.
     """
     specs: list[dict] = []
-    for frac, price in fib_levels or []:
-        ax.axhline(price, color="#8d6e00", linewidth=0.6,
+    for item in fib_levels if isinstance(
+            fib_levels, (list, tuple)) else ():
+        try:
+            frac, price = item
+        except (TypeError, ValueError):
+            continue
+        frac_v, price_v = _fin(frac), _fin(price)
+        if frac_v is None or price_v is None or price_v <= 0:
+            continue
+        ax.axhline(price_v, color="#8d6e00", linewidth=0.6,
                    linestyle=(0, (4, 3)), zorder=2)
-        specs.append({"value": float(price), "text": f" {frac:.3f} ",
+        specs.append({"value": price_v, "text": f" {frac_v:.3f} ",
                       "color": "#8d6e00", "bold": False, "size": 7.5})
-    if ote_band is not None:
-        lo, hi = ote_band
-        if hi > lo:
+    if isinstance(ote_band, (list, tuple)) and len(ote_band) >= 2:
+        lo, hi = _fin(ote_band[0]), _fin(ote_band[1])
+        if lo is not None and hi is not None and hi > lo > 0:
             ax.axhspan(lo, hi, color="#8d6e00", alpha=0.10, zorder=1)
             specs.append({"value": float(hi), "text": " OTE ",
                           "color": "#8d6e00", "bold": True, "size": 7.5})

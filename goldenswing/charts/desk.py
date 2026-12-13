@@ -49,6 +49,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 
 import matplotlib
 
@@ -86,11 +87,21 @@ _SESSION_WORDS = {
 }
 
 
+def _fin(x):
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _age_words(age) -> str:
     """A tick age in words: seconds, then minutes, then hours."""
-    if age is None:
+    secs = _fin(age)
+    if secs is None or secs < 0:
         return "age unknown"
-    secs = float(age)
     if secs < 90:
         return f"{secs:.0f}s ago"
     if secs < 5400:
@@ -113,32 +124,41 @@ def ticker_line(ticker: dict) -> str:
     card draws this line and the /desk caption carries it, so
     the two can never disagree.
     """
+    if not isinstance(ticker, dict):
+        ticker = {}
     parts: list[str] = []
-    symbol = str(ticker.get("symbol") or "XAUUSD")
-    price = ticker.get("price")
-    state = str(ticker.get("tick_state") or "no_ticks")
+    symbol = ticker.get("symbol") \
+        if isinstance(ticker.get("symbol"), str) \
+        and ticker.get("symbol") else "XAUUSD"
+    price = _fin(ticker.get("price"))
+    if price is not None and price <= 0:
+        price = None
+    state = ticker.get("tick_state") \
+        if isinstance(ticker.get("tick_state"), str) else "no_ticks"
     age = ticker.get("tick_age_s")
     if price is None:
         reason = ("market closed — no tick yet"
                   if state == "closed_expected" else "no tick yet")
         parts.append(symbol + " — " + reason)
     else:
-        seg = f"{symbol} {float(price):,.2f}"
+        seg = f"{symbol} {price:,.2f}"
         if state == "stale":
             seg = seg + f" (stale — last tick {_age_words(age)})"
         elif state == "closed_expected":
             seg = seg + (f" (market closed — last tick "
                          f"{_age_words(age)})")
         parts.append(seg)
-    dxy = ticker.get("dxy")
-    if dxy is not None:
-        parts.append(f"DXY {float(dxy):,.2f}")
+    dxy = _fin(ticker.get("dxy"))
+    if dxy is not None and dxy > 0:
+        parts.append(f"DXY {dxy:,.2f}")
     else:
-        status = str(ticker.get("dxy_status") or "unavailable")
+        status = ticker.get("dxy_status") \
+            if isinstance(ticker.get("dxy_status"), str) \
+            and ticker.get("dxy_status") else "unavailable"
         if status.startswith("fetch failed"):
             status = "feed fetch failed"
         parts.append("DXY — " + status)
-    label = _SESSION_WORDS.get(str(ticker.get("session") or ""))
+    label = _SESSION_WORDS.get(ticker.get("session"))
     if label:
         parts.append(label)
     return " · ".join(parts)
@@ -179,28 +199,33 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
     the strip draws even with every market value unavailable:
     a dead feed is named on the strip, never silently absent.
     """
-    day = str(stats.get("day") or "")
-    pnl = float(stats.get("pnl") or 0.0)
-    trades = int(stats.get("trades") or 0)
-    win_rate = stats.get("win_rate")
-    equity = stats.get("equity")
-    balance = stats.get("balance")
-    drawdown = stats.get("drawdown_pct")
-    limit = float(stats.get("drawdown_limit") or 0.15)
-    halted = bool(stats.get("halted"))
-    halt_reason = str(stats.get("halt_reason") or "")
-    target = stats.get("monthly_target")
-    has_target = target is not None
-    month_pnl = stats.get("month_pnl")
-    month_pct = stats.get("month_pct")
+    if not isinstance(stats, dict):
+        stats = {}
     ticker = stats.get("ticker")
     has_ticker = isinstance(ticker, dict)
     # Every drawn string comes from the ONE bento model both
-    # rungs read (study_page.build_bento_model).
+    # rungs read (study_page.build_bento_model) — and every
+    # drawn NUMBER too: corrupt stats are unavailable in the
+    # model, never re-read raw here.
     from .study_page import build_bento_model
     _model = build_bento_model(
         stats, kind="desk",
         ticker_text=ticker_line(ticker) if has_ticker else None)
+    day = _model["day"]
+    pnl = _model["pnl"] or 0.0
+    trades = _model["trades"]
+    win_rate = _model["win_rate_text"]
+    equity = _model["equity"]
+    balance = _model["balance"]
+    drawdown = _model["drawdown"]
+    limit = _model["drawdown_limit"]
+    halted = _model["halted"]
+    halt_reason = stats.get("halt_reason") \
+        if isinstance(stats.get("halt_reason"), str) else ""
+    has_target = _model["target"] is not None
+    month_pct = (_model["target"] or {}).get("pct")
+    month_pnl = None if (_model["target"] or {}).get(
+        "unavailable", True) else 0.0
 
     # Vertical rhythm: each optional strip (month target, market
     # ticker) steps the middle rows up to make room for it; with
@@ -325,7 +350,7 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
                     va="center")
         else:
             _target_bar(ax, x0=0.315, x1=0.60, y=0.262 + target_dy,
-                        h=0.022, pct=float(month_pct), tick_label="")
+                        h=0.022, pct=month_pct, tick_label="")
             pct_s = _model["target"]["pct_text"]
             ax.text(0.635, 0.28 + target_dy, pct_s, fontsize=13,
                     fontweight="bold", family=_MONO, color=_TEXT,
@@ -349,7 +374,7 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
                 "drawdown unavailable — no day-start balance recorded",
                 fontsize=11.5, color=_MUTED, ha="center", va="center")
     else:
-        dd = float(drawdown)
+        dd = drawdown
         drawdown_bar(ax, x0=0.045, x1=0.70, y=0.105, h=0.04,
                      drawdown=dd, limit=limit, halted=halted)
         dd_s = _model["drawdown_text"]
@@ -384,6 +409,8 @@ def render_desk_card(stats: dict) -> bytes:
     strings cannot drift between mediums.
     """
     from . import study_page
+    if not isinstance(stats, dict):
+        stats = {}
     ticker = stats.get("ticker")
     model = study_page.build_bento_model(
         stats, kind="desk",
@@ -419,9 +446,12 @@ def render_desk_card_cached(stats: dict) -> bytes:
     market, closed market, same-tick repeat) reuses the bytes.
     Never stale by construction: any input change is a
     different fingerprint."""
+    if not isinstance(stats, dict):
+        stats = {}
+    from .safe_json import sanitize as sanitize_finite
     fingerprint = hashlib.sha256(
         json.dumps(
-            stats, sort_keys=True,
+            sanitize_finite(stats), sort_keys=True,
             # Type-tagged: str() alone lets distinct objects
             # collide into one fingerprint.
             default=lambda o: {"__type__": type(o).__name__,

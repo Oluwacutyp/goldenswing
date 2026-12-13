@@ -16,6 +16,8 @@ on its P&L figure's sign colour.
 """
 from __future__ import annotations
 
+import math
+
 from matplotlib.patches import FancyBboxPatch, Rectangle
 
 #: The classic chart theme (charts/engine.py) + tile neutrals.
@@ -68,8 +70,16 @@ def drawdown_bar(ax, *, x0: float, x1: float, y: float, h: float,
     is spent on the P&L sign).  ``drawdown`` / ``limit`` are
     fractions (0.212 vs a 0.15 limit).
     """
-    frac = max(0.0, min(1.0, drawdown / limit)) if limit > 0 else 0.0
-    breached = drawdown >= limit
+    try:
+        dd, lim = float(drawdown), float(limit)
+    except (TypeError, ValueError):
+        dd, lim = float("nan"), 0.0
+    if not math.isfinite(dd) or dd < 0:
+        dd = 0.0
+    if not math.isfinite(lim) or lim <= 0:
+        lim = 0.0
+    frac = max(0.0, min(1.0, dd / lim)) if lim > 0 else 0.0
+    breached = lim > 0 and dd >= lim
     bar_color = DOWN if (breached or halted) else BAR_IDLE
     ax.add_patch(Rectangle((x0, y), x1 - x0, h,
                            facecolor=EDGE, edgecolor="none"))
@@ -95,7 +105,13 @@ def target_bar(ax, *, x0: float, x1: float, y: float, h: float,
     own length, and a negative month fills nothing) — the number
     beside the bar carries the truth, overshoot included.
     """
-    frac = max(0.0, min(1.0, pct / 100.0))
+    try:
+        pct_v = float(pct)
+    except (TypeError, ValueError):
+        pct_v = float("nan")
+    if not math.isfinite(pct_v):
+        pct_v = 0.0
+    frac = max(0.0, min(1.0, pct_v / 100.0))
     ax.add_patch(Rectangle((x0, y), x1 - x0, h,
                            facecolor=EDGE, edgecolor="none"))
     if frac > 0:

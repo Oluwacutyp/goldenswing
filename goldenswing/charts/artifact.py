@@ -59,6 +59,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from itertools import pairwise
@@ -94,13 +95,33 @@ _GEOMETRY_CACHE: dict = {}
 
 def _fmt(x: float) -> str:
     """Chart price format — identical to ``engine._fmt``."""
-    return f"{x:,.1f}"
+    v = _fin(x)
+    return f"{v:,.1f}" if v is not None else "—"
+
+
+def _fin(x):
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _text(x):
+    return x if isinstance(x, str) else ""
 
 
 # ------------------------------------------------------- source IDs
 def bar_obs_id(tf: str, ts) -> str:
     """``bar:{tf}:{iso_ts}`` for one bar of one owned frame."""
-    ts = pd.Timestamp(ts)
+    try:
+        ts = pd.Timestamp(ts)
+    except (TypeError, ValueError):
+        return ""
+    if pd.isna(ts) or not _text(tf):
+        return ""
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
     return f"bar:{tf}:{ts.isoformat()}"
@@ -108,17 +129,23 @@ def bar_obs_id(tf: str, ts) -> str:
 
 def signal_obs_id(alert_id: str, as_of: str) -> str:
     """``signal:{alert_id}:{as_of_iso}`` — the signal itself."""
+    if not _text(alert_id) or not _text(as_of):
+        return ""
     return f"signal:{alert_id}:{as_of}"
 
 
 def event_obs_id(kind: str, ts_epoch: float) -> str:
     """``event:{kind}:{epoch_ts}`` for one journaled event."""
-    return f"event:{kind}:{float(ts_epoch):.3f}"
+    ts = _fin(ts_epoch)
+    if not _text(kind) or ts is None or ts < 0:
+        return ""
+    return f"event:{kind}:{ts:.3f}"
 
 
 def situation_obs_id(situation_id: str) -> str:
     """``situation:{situation_id}`` — state-derived, weaker."""
-    return f"situation:{situation_id}"
+    return f"situation:{situation_id}" if _text(situation_id) \
+        else ""
 
 
 def _parse_bar_obs(obs_id: str):
@@ -136,8 +163,14 @@ def _parse_bar_obs(obs_id: str):
 
 
 def _iso_from_epoch(ts_epoch: float) -> str:
-    return datetime.fromtimestamp(float(ts_epoch),
-                                  tz=timezone.utc).isoformat()
+    ts = _fin(ts_epoch)
+    if ts is None or ts < 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(
+            ts, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 # ------------------------------------------------------- the object
@@ -902,18 +935,27 @@ def build_artifact_record(*, chart_id: str, instrument: str,
     height_px and frame span, as the collector computed them.
     ``record_sha`` is the SHA-256 of the canonical JSON of the
     record without the hash field itself."""
+    def _dicts(items):
+        out = []
+        for o in items if isinstance(items, (list, tuple)) else ():
+            if isinstance(o, ChartObject):
+                out.append(o.as_dict())
+            elif isinstance(o, dict):
+                out.append(dict(o))
+        return out
+
     record = {
-        "chart_id": chart_id,
-        "instrument": instrument,
-        "playbook": playbook,
-        "tf": tf,
-        "as_of": as_of,
-        "renderer": renderer,
-        "provenance": dict(provenance or {}),
-        "objects": [o.as_dict() if isinstance(o, ChartObject)
-                    else dict(o) for o in objects],
-        "refused": [dict(r) for r in refused],
-        "panels": [dict(p) for p in panels],
+        "chart_id": _text(chart_id),
+        "instrument": _text(instrument),
+        "playbook": _text(playbook),
+        "tf": _text(tf),
+        "as_of": _text(as_of),
+        "renderer": _text(renderer),
+        "provenance": dict(provenance)
+        if isinstance(provenance, dict) else {},
+        "objects": _dicts(objects),
+        "refused": _dicts(refused),
+        "panels": _dicts(panels),
     }
     record["record_sha"] = record_sha(record)
     return record
@@ -921,8 +963,12 @@ def build_artifact_record(*, chart_id: str, instrument: str,
 
 def record_sha(record: dict) -> str:
     """SHA-256 of the record's canonical JSON (minus the hash)."""
+    if not isinstance(record, dict):
+        record = {}
     body = {k: v for k, v in record.items() if k != "record_sha"}
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":"),
+    from .safe_json import sanitize
+    raw = json.dumps(sanitize(body), sort_keys=True,
+                     separators=(",", ":"), allow_nan=False,
                      default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -930,10 +976,18 @@ def record_sha(record: dict) -> str:
 def panel_record(role: str, tf: str, ylim, height_px: float,
                  frame) -> dict:
     """One panel's record entry, from the collector's ylim."""
+    try:
+        lo, hi = _fin(ylim[0]), _fin(ylim[1])
+    except (TypeError, IndexError, KeyError):
+        lo = hi = None
+    if lo is None or hi is None or hi <= lo:
+        lo, hi = 0.0, 1.0
+    height = _fin(height_px)
     return {
-        "role": role, "tf": tf,
-        "ylim": [float(ylim[0]), float(ylim[1])],
-        "height_px": float(height_px),
+        "role": _text(role), "tf": _text(tf),
+        "ylim": [lo, hi],
+        "height_px": height if height is not None and height > 0
+        else 0.0,
         "frame_start": (str(frame.index[0])
                         if frame is not None and len(frame)
                         else ""),
@@ -958,14 +1012,16 @@ def panels_for_trio(*, frames, lifecycle, context=None,
     geo = panel_geometry(sub=False)
     geo_sub = panel_geometry(sub=True) if sub_entry else geo
     panels = []
-    mgmt_frame = (frames or {}).get(mgmt_tf)
+    if not isinstance(frames, dict):
+        frames = {}
+    mgmt_frame = frames.get(mgmt_tf)
     if lifecycle is not None and mgmt_frame is not None \
             and len(mgmt_frame):
         panels.append(panel_record(
             "trade", mgmt_tf,
             _panel_ylim_trade(mgmt_frame, lifecycle),
             geo["height_px"], mgmt_frame))
-    ctx_frame = (frames or {}).get(ctx_tf)
+    ctx_frame = frames.get(ctx_tf)
     if lifecycle is not None and ctx_frame is not None \
             and len(ctx_frame):
         panels.append(panel_record(
@@ -973,7 +1029,7 @@ def panels_for_trio(*, frames, lifecycle, context=None,
             _panel_ylim_context(ctx_frame, lifecycle, context,
                                 workspace),
             geo["height_px"], ctx_frame))
-    entry_frame = (frames or {}).get(entry_tf)
+    entry_frame = frames.get(entry_tf)
     if lifecycle is not None and entry_frame is not None \
             and len(entry_frame):
         panels.append(panel_record(
@@ -1028,28 +1084,44 @@ def panels_for_blueprint(*, frames, entry: float, stop: float,
     else:
         panel_tfs = ["H4", "H1", "M15"]
     roles = ["trade", "context", "entry"]
-    wins = [window, h4_window, entry_window]
+
+    def _win(w, default):
+        if isinstance(w, bool):
+            return default
+        try:
+            v = int(w)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return v if v == w and v > 0 else default
+
+    wins = [_win(window, 120), _win(h4_window, 60),
+            _win(entry_window, 60)]
+    if not isinstance(frames, dict):
+        frames = {}
     show_zone = [False, True, False]
     geo = panel_geometry_blueprint()
     panels = []
     for i, (role, tf, win, sz) in enumerate(
             zip(roles, panel_tfs, wins, show_zone)):
-        frame = (frames or {}).get(tf)
+        frame = frames.get(tf)
         if frame is None or len(frame) == 0:
             continue
         view = frame.iloc[-win:]
         qm_extra = []
-        if i == 2 and qm_pattern:
-            qm_extra = [float(qm_pattern[k]) for k in
-                        ("head", "neckline", "level")
-                        if qm_pattern.get(k) is not None]
+        if i == 2 and isinstance(qm_pattern, dict):
+            qm_extra = [v for v in (_fin(qm_pattern.get(k))
+                                    for k in ("head", "neckline",
+                                              "level"))
+                        if v is not None and v > 0]
         ylim = _mt5_panel_ylim(
-            view, entry=float(entry), stop=float(stop),
-            broker_stop=(float(broker_stop)
-                         if broker_stop is not None else None),
-            targets=[float(t) for t in (targets or ())],
-            fill_price=(float(fill_price)
-                        if fill_price is not None else None),
+            view, entry=_fin(entry) or 0.0, stop=_fin(stop) or 0.0,
+            broker_stop=_fin(broker_stop),
+            targets=[v for v in (_fin(t) for t in
+                                 (targets if isinstance(
+                                     targets, (list, tuple))
+                                  else ()))
+                     if v is not None and v > 0],
+            fill_price=_fin(fill_price),
             zone=zone if sz else None,
             extra=qm_extra)
         panels.append(panel_record(role, tf, ylim,
@@ -1084,10 +1156,48 @@ def review_chart(record: dict, *, frames, signal) -> dict:
         defects.append(d)
 
     try:
-        objects = record.get("objects") or []
-        refused = record.get("refused") or []
-        panels = {p.get("role"): p
-                  for p in (record.get("panels") or [])}
+        if not isinstance(record, dict) or not record:
+            raise ValueError("empty artifact record")
+        objects = record.get("objects")
+        refused = record.get("refused")
+        panel_list = record.get("panels")
+        if not isinstance(objects, list) or not objects:
+            raise ValueError("record carries no objects")
+        if not isinstance(panel_list, list) or not panel_list:
+            raise ValueError("record carries no panels")
+        if refused is None:
+            refused = []
+        if not isinstance(refused, list):
+            raise ValueError(  # noqa: TRY004 — review REJECT channel
+                "record refused list is corrupt")
+        panels = {}
+        for panel in panel_list:
+            if not isinstance(panel, dict) \
+                    or not _text(panel.get("role")):
+                raise ValueError("record panel is corrupt")
+            ylim = panel.get("ylim")
+            try:
+                lo, hi = _fin(ylim[0]), _fin(ylim[1])
+            except (TypeError, IndexError, KeyError):
+                lo = hi = None
+            height = _fin(panel.get("height_px"))
+            if lo is None or hi is None or hi <= lo \
+                    or height is None or height <= 0:
+                raise ValueError(
+                    f"panel {panel.get('role')} geometry is corrupt")
+            panels[panel["role"]] = panel
+        for o in objects:
+            if not isinstance(o, dict):
+                raise ValueError(  # noqa: TRY004 — review REJECT channel
+                    "record object is corrupt")
+            if o.get("price") is not None \
+                    and _fin(o.get("price")) is None:
+                raise ValueError(
+                    f"object {o.get('role', '?')} price is corrupt")
+        for r in refused:
+            if not isinstance(r, dict):
+                raise ValueError(  # noqa: TRY004 — review REJECT channel
+                    "record refused entry is corrupt")
         for r in refused:
             defect("refused-object",
                    f"{r.get('kind', '?')} "
@@ -1123,7 +1233,7 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                            o.get("source_obs_id", ""))
                 else:
                     tf, ts = parsed
-                    frame = (frames or {}).get(tf)
+                    frame = frames.get(tf)
                     if frame is None or len(frame) == 0:
                         defect("unverifiable-source",
                                f"bar-sourced object "
@@ -1203,13 +1313,13 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                            f"{MIN_LABEL_GAP_PX:.0f}px minimum")
                     break
         # ---- signal mismatch (one tick)
-        if signal:
+        if isinstance(signal, dict) and signal:
             tol = SIGNAL_MISMATCH_TOL + 1e-9
             by_role = {}
             for o in objects:
                 if o.get("panel") == "trade":
                     by_role.setdefault(o.get("role"), o)
-            entry = signal.get("entry")
+            entry = _fin(signal.get("entry"))
             if entry is not None:
                 e = by_role.get("entry")
                 f = by_role.get("fill")
@@ -1224,7 +1334,7 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                            "entry: chart shows no entry and no "
                            "fill, signal says "
                            f"{float(entry):.2f}")
-            stop = signal.get("stop")
+            stop = _fin(signal.get("stop"))
             if stop is not None:
                 s = by_role.get("stop")
                 if s is None:
@@ -1236,8 +1346,12 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                            f"stop: chart shows "
                            f"{float(s['price']):.2f}, signal says "
                            f"{float(stop):.2f}")
-            for rank, t in enumerate(signal.get("targets") or (),
-                                     start=1):
+            _targets = signal.get("targets")
+            if not isinstance(_targets, (list, tuple)):
+                _targets = ()
+            for rank, t in enumerate(
+                    [v for v in (_fin(x) for x in _targets)
+                     if v is not None], start=1):
                 o = by_role.get(f"target-{rank}")
                 if o is None:
                     defect("signal-mismatch",
@@ -1264,7 +1378,11 @@ def stamp_chart_png(png: bytes, record: dict) -> bytes:
     Chart-Record (the record hash), Chart-Commit and Chart-Run
     (P0 provenance).  The stamp is the chart's own claim about
     itself; the sidecar JSON carries the full record."""
-    prov = record.get("provenance") or {}
+    if not isinstance(record, dict):
+        record = {}
+    prov = record.get("provenance")
+    if not isinstance(prov, dict):
+        prov = {}
     stamps = {
         "Chart-Record": record.get("record_sha", ""),
         "Chart-Commit": str(prov.get("commit", "")),
@@ -1284,8 +1402,11 @@ def png_pixel_diff(a: bytes, b: bytes) -> dict:
     small diff."""
     import matplotlib.image as mpimg
 
-    arr_a = mpimg.imread(io.BytesIO(a))
-    arr_b = mpimg.imread(io.BytesIO(b))
+    try:
+        arr_a = mpimg.imread(io.BytesIO(a))
+        arr_b = mpimg.imread(io.BytesIO(b))
+    except Exception as exc:
+        raise ValueError(f"not a readable PNG: {exc}") from exc
     if arr_a.shape != arr_b.shape:
         raise ValueError(
             f"PNG shape mismatch: {arr_a.shape} vs {arr_b.shape}")
