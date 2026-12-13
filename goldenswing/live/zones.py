@@ -379,9 +379,9 @@ class StructuralZone:
                 or cached[1] != self.side \
                 or cached[2] != self.swing_ts:
             cached = (self.tf, self.side, self.swing_ts,
-                      _ts_iso(self.swing_ts))
+                      (self.tf, self.side, _ts_iso(self.swing_ts)))
             self._key_cache = cached
-        return (cached[0], cached[1], cached[3])
+        return cached[3]
 
     @property
     def zone_id(self) -> str:
@@ -481,13 +481,21 @@ def _prepared_others(others, _sort=True):
     snapshot), so one snapshot serves the whole refresh."""
     out = _PreparedOthers()
     max_atr = None
+    isfinite = math.isfinite
     for other in others:
         if other.status not in ("active", "noise"):
             continue
-        if not _finite(other.level):
+        level = other.level
+        if type(level) is float or type(level) is int:
+            if not isfinite(level):
+                continue
+        elif not _finite(level):
             continue
-        o_atr = other.atr if _finite(other.atr) \
-            and other.atr > 0 else None
+        atr = other.atr
+        if type(atr) is float or type(atr) is int:
+            o_atr = atr if isfinite(atr) and atr > 0 else None
+        else:
+            o_atr = atr if _finite(atr) and atr > 0 else None
         if o_atr is not None and (max_atr is None
                                   or o_atr > max_atr):
             max_atr = o_atr
@@ -509,6 +517,81 @@ class _PreparedOthers(list):
     """Confluence snapshot; levels set only when level-sorted."""
     levels = None
     max_atr = None
+
+
+# perf9: incremental level-sorted index over the transaction's
+# working set, so insert/breaker scoring slices the confluence
+# window instead of rebuilding _prepared_others over every zone
+# per insert (3212 inserts x ~1800 zones on the seed).  Entries
+# are [level_float, seq, zone]; the zone pointer is swapped to
+# the working copy on copy-on-touch, so status reads at window
+# time are exactly the _view(working) rebuild semantics.
+# Zones with a non-finite level never enter (the rebuild skips
+# them); level/atr/tf never mutate inside compute().
+
+def _score_index_new(mirror) -> dict:
+    state = {"entries": [], "levels": [], "by_key": {},
+             "max_atr": None, "seq": 0}
+    for key, zone in mirror.items():
+        _score_index_add(state, key, zone)
+    return state
+
+
+def _score_index_add(state, key, zone) -> None:
+    level = zone.level
+    if type(level) is float or type(level) is int:
+        if not math.isfinite(level):
+            return
+        level = float(level)
+    elif _finite(level):
+        level = float(level)
+    else:
+        return
+    atr = zone.atr
+    if ((type(atr) is float or type(atr) is int)
+            and math.isfinite(atr) and atr > 0) \
+            or (_finite(atr) and atr > 0):
+        if state["max_atr"] is None or atr > state["max_atr"]:
+            state["max_atr"] = atr
+    pos = bisect.bisect_right(state["levels"], level)
+    entry = [level, state["seq"], zone]
+    state["seq"] += 1
+    state["entries"].insert(pos, entry)
+    state["levels"].insert(pos, level)
+    state["by_key"][key] = entry
+
+
+def _score_index_window(state, zone) -> _PreparedOthers:
+    """_PreparedOthers for score_zone, window-sliced.
+
+    Bound is a superset of every entry's tolerance (max_atr
+    tracks all indexed zones, eligible or not, and never
+    shrinks), and the per-entry filter/check inside score_zone
+    is unchanged — pool_n/confluence identical to the rebuild.
+    """
+    atr = zone.atr if zone.atr > 0 else 1.0
+    bound = OVERLAP_ATR * max(
+        atr, state["max_atr"] if state["max_atr"] is not None
+        else atr)
+    levels = state["levels"]
+    lo = bisect.bisect_left(levels, zone.level - bound)
+    hi = bisect.bisect_right(levels, zone.level + bound)
+    out = _PreparedOthers()
+    isfinite = math.isfinite
+    for level, _seq, other in state["entries"][lo:hi]:
+        if other.status not in ("active", "noise"):
+            continue
+        o_atr_raw = other.atr
+        if type(o_atr_raw) is float or type(o_atr_raw) is int:
+            o_atr = o_atr_raw if isfinite(o_atr_raw) \
+                and o_atr_raw > 0 else None
+        else:
+            o_atr = o_atr_raw if _finite(o_atr_raw) \
+                and o_atr_raw > 0 else None
+        out.append((other, level, o_atr, other.tf))
+    out.levels = [e[1] for e in out]
+    out.max_atr = state["max_atr"]
+    return out
 
 
 def score_zone(zone: StructuralZone, others, *, age_d1: float,
@@ -1064,6 +1147,7 @@ class ZoneStore:
         outcomes: list[ZoneOutcome] = []
         working: dict[tuple, StructuralZone] = {}
         m15 = frames.get("M15")
+        score_index = _score_index_new(self._mirror)
 
         def _working(key, zone: StructuralZone) -> StructuralZone:
             """Copy-on-touch: the first mutation of a zone in this
@@ -1073,6 +1157,9 @@ class ZoneStore:
             w = working.get(key)
             if w is None:
                 w = working[key] = copy.copy(zone)
+                entry = score_index["by_key"].get(key)
+                if entry is not None:
+                    entry[2] = w
             return w
 
         def _swings(frame):
@@ -1173,7 +1260,8 @@ class ZoneStore:
                     if key not in self._mirror and key not in working:
                         zone = self._insert_zone(
                             tf, side, price, frame, q, p, m15,
-                            outcomes, working, ctx)
+                            outcomes, working, ctx,
+                            score_index=score_index)
                         if zone is not None:
                             just_inserted.add(key)
                             if zone.status == "active":
@@ -1258,7 +1346,8 @@ class ZoneStore:
         # Same-transaction scope only: a parent that broke in an
         # earlier transaction is already dead; a sub-zone that
         # holds on its own afterwards is a genuine hold.
-        self._apply_cluster_rule(outcomes, working, frames)
+        self._apply_cluster_rule(outcomes, working, frames,
+                                 score_index=score_index)
         # 6) P3 BREAKER records (canon-conditional): a zone that
         # was SWEPT FIRST (liquidity taken through its far edge
         # while it lived) and then BROKE leaves a flipped-polarity
@@ -1268,12 +1357,14 @@ class ZoneStore:
         # retest interest (the break carried no trapped liquidity
         # story).  Runs after the cluster rule so cluster-broken
         # sub-zones are judged on their final state.
-        self._record_breakers(outcomes, working, frames)
+        self._record_breakers(outcomes, working, frames,
+                              score_index=score_index)
         changed = [w for w in working.values()
                    if w != self._mirror.get(w.key)]
         return outcomes, changed, new_marks
 
-    def _record_breakers(self, outcomes, working, frames) -> None:
+    def _record_breakers(self, outcomes, working, frames,
+                         score_index=None) -> None:
         """Create breaker records for this transaction's BROKEN
         outcomes whose zones were swept first.  Mutates ``working``
         + ``outcomes`` only (compute() stays pure)."""
@@ -1305,12 +1396,20 @@ class ZoneStore:
                 base_distal=zone.base_distal,
                 base_bars=int(zone.base_bars), is_breaker=True,
                 age_d1=0.0)
-            score, tier = score_zone(breaker, view + [breaker],
-                                     age_d1=0.0)
+            if score_index is not None:
+                score, tier = score_zone(
+                    breaker, (), age_d1=0.0,
+                    _prepared=_score_index_window(
+                        score_index, breaker))
+            else:
+                score, tier = score_zone(
+                    breaker, view + [breaker], age_d1=0.0)
             breaker.score, breaker.tier = score, tier
             if tier == "noise":
                 breaker.status = "noise"
             working[bkey] = breaker
+            if score_index is not None:
+                _score_index_add(score_index, bkey, breaker)
             outcomes.append(ZoneOutcome(
                 zone_key=bkey, outcome="BREAKER",
                 reason=("swept first, then broke — flipped "
@@ -1383,7 +1482,8 @@ class ZoneStore:
 
     def _insert_zone(self, tf, side, price, frame, q, p, m15,
                      outcomes, working,
-                     ctx=None) -> StructuralZone | None:
+                     ctx=None, score_index=None
+                     ) -> StructuralZone | None:
         """Create a zone from a confirmed swing at ``q``; apply the
         bars after the swing (``q+1..p``) immediately.  A zone that
         goes terminal inside its own formation window is stored
@@ -1511,12 +1611,21 @@ class ZoneStore:
                     detail=zone.describe(now=frame.index[p])))
                 break
         if zone.status == "active":
-            score, tier = score_zone(zone, self._view(working),
-                                     age_d1=zone.age_d1)
+            if score_index is not None:
+                score, tier = score_zone(
+                    zone, (), age_d1=zone.age_d1,
+                    _prepared=_score_index_window(
+                        score_index, zone))
+            else:
+                score, tier = score_zone(
+                    zone, self._view(working),
+                    age_d1=zone.age_d1)
             zone.score, zone.tier = score, tier
             if tier == "noise":
                 zone.status = "noise"
         working[zone.key] = zone
+        if score_index is not None:
+            _score_index_add(score_index, zone.key, zone)
         return zone
 
     def _apply_bar(self, zone: StructuralZone, bar: dict, m15
@@ -1533,21 +1642,42 @@ class ZoneStore:
         c, h, l = bar["close"], bar["high"], bar["low"]
         # A degenerate bar is no evidence: it must not count a
         # touch (NaN close fell into the away branch), sweep, or
-        # move displacement.
-        if not (_finite(c) and _finite(h) and _finite(l)
-                and c > 0 and h > 0 and l > 0
-                and _finite(zone.level) and _finite(zone.top)
-                and _finite(zone.bottom)):
+        # move displacement.  perf9: plain-float fast path
+        # inlines _finite (743k calls on the seed); junk types
+        # keep the original conversion verdicts.
+        level, top, bottom = zone.level, zone.top, zone.bottom
+        if type(c) is float and type(h) is float \
+                and type(l) is float and type(level) is float \
+                and type(top) is float and type(bottom) is float:
+            isfinite = math.isfinite
+            if not (isfinite(c) and isfinite(h) and isfinite(l)
+                    and c > 0 and h > 0 and l > 0
+                    and isfinite(level) and isfinite(top)
+                    and isfinite(bottom)):
+                return None, ""
+        elif not (_finite(c) and _finite(h) and _finite(l)
+                  and c > 0 and h > 0 and l > 0
+                  and _finite(level) and _finite(top)
+                  and _finite(bottom)):
             return None, ""
-        atr = zone.atr if _finite(zone.atr) and zone.atr > 0 else 1.0
-        # Displacement: max excursion AWAY from the zone.
-        if zone.side == "resistance":
-            exc = (zone.level - l) / atr
+        z_atr = zone.atr
+        if type(z_atr) is float or type(z_atr) is int:
+            atr = z_atr if math.isfinite(z_atr) \
+                and z_atr > 0 else 1.0
         else:
-            exc = (h - zone.level) / atr
+            atr = z_atr if _finite(z_atr) and z_atr > 0 else 1.0
+        # Displacement: max excursion AWAY from the zone.
+        resistance = zone.side == "resistance"
+        if resistance:
+            exc = (level - l) / atr
+        else:
+            exc = (h - level) / atr
         # A near-zero formation ATR makes the ratio overflow to
         # inf; clamp so departure/displacement stay finite facts.
-        exc = min(exc, 1000.0) if _finite(exc) else 0.0
+        if type(exc) is float:
+            exc = min(exc, 1000.0) if math.isfinite(exc) else 0.0
+        else:
+            exc = min(exc, 1000.0) if _finite(exc) else 0.0
         if exc > zone.displacement_atr:
             zone.displacement_atr = exc
         # A3: formation departure tracks the same excursion ONLY
@@ -1557,14 +1687,12 @@ class ZoneStore:
         if zone.touches == 0 and not zone.seen_inside \
                 and exc > zone.departure_atr:
             zone.departure_atr = exc
-        far = zone.top if zone.side == "resistance" else zone.bottom
-        near = zone.bottom if zone.side == "resistance" else zone.top
-        inside = zone.bottom <= c <= zone.top
-        beyond = (c > far) if zone.side == "resistance" else (c < far)
-        away = (c < near) if zone.side == "resistance" else (c > near)
-        wick_beyond = (h > far) if zone.side == "resistance" \
-            else (l < far)
-        breakout_dir = 1 if zone.side == "resistance" else -1
+        far = top if resistance else bottom
+        near = bottom if resistance else top
+        inside = bottom <= c <= top
+        beyond = (c > far) if resistance else (c < far)
+        wick_beyond = (h > far) if resistance else (l < far)
+        breakout_dir = 1 if resistance else -1
         ts_iso = bar.get("ts_iso") or _ts_iso(bar["ts"])
         # P3 breaker provenance: liquidity was swept through the
         # far edge while this zone lived.  Recorded on ANY bar
@@ -1579,8 +1707,7 @@ class ZoneStore:
             zone.consec_beyond = 0
             zone.seen_inside = True
             zone.last_tested = ts_iso
-            penetration = (c - near) if zone.side == "resistance" \
-                else (near - c)
+            penetration = (c - near) if resistance else (near - c)
             if penetration >= MITIGATION_PUSH_ATR * atr:
                 zone.status = "mitigated"
                 zone.last_pattern = "sweep" if wick_beyond else "OB"
@@ -1608,8 +1735,7 @@ class ZoneStore:
         if zone.consec_beyond > 0:
             zone.weak_break = True  # beyond close, returned
         zone.consec_beyond = 0
-        reached = (h >= near) if zone.side == "resistance" \
-            else (l <= near)
+        reached = (h >= near) if resistance else (l <= near)
         if reached:
             zone.touches += 1
             zone.last_tested = ts_iso
@@ -1733,7 +1859,8 @@ class ZoneStore:
             return bool(highs) and close > highs[-1][1]
         return bool(lows) and close < lows[-1][1]
 
-    def _apply_cluster_rule(self, outcomes, working, frames) -> None:
+    def _apply_cluster_rule(self, outcomes, working, frames,
+                            score_index=None) -> None:
         """Cluster consistency: a BROKEN slowest-TF zone breaks
         its faster-TF sub-zones inside its band (BROKEN wins over
         MITIGATED / TOUCHED / NONE).  Each zone keeps exactly one
@@ -1756,50 +1883,77 @@ class ZoneStore:
         # candidates are computed before the loop mutates outcomes.
         terminal_keys = {o.zone_key for o in outcomes
                          if o.outcome in terminal}
-        candidates = [
-            z for z in view
-            if z.status == "active" or z.key in terminal_keys]
+        candidates = []
+        key_of = {}
+        for z in view:
+            if z.status == "active" or z.key in terminal_keys:
+                candidates.append(z)
+                key_of[id(z)] = z.key
+        # perf9: broken_keys / first-outcome maintained
+        # incrementally (the per-cluster rebuild over all
+        # outcomes was clusters x outcomes).  Mutations only
+        # ADD broken keys and append BROKEN outcomes for subs
+        # that are then status-broken (never reprocessed), so
+        # the incremental sets see exactly what the rebuild
+        # saw; final order = surviving originals + appends in
+        # processing order, as the in-place replace produced.
+        broken_keys = {o.zone_key for o in outcomes
+                       if o.outcome == "BROKEN"}
+        first_outcome = {}
+        for o in outcomes:
+            if o.zone_key not in first_outcome:
+                first_outcome[o.zone_key] = o.outcome
+        removed_keys = set()
+        appended = []
+        tf_rank = {tf: i for i, tf in enumerate(TF_ORDER)}
         for cluster in find_clusters(
                 candidates,
                 include_statuses=("active", "broken", "mitigated")):
             zones = cluster["zones"]
-            # Recomputed per cluster: prior iterations mutate
-            # outcomes (sub-zone -> BROKEN), and the original code
-            # saw the mutated list here.
-            broken_keys = {o.zone_key for o in outcomes
-                           if o.outcome == "BROKEN"}
-            broken = [z for z in zones if z.key in broken_keys]
+            broken = [z for z in zones
+                      if key_of[id(z)] in broken_keys]
             if not broken:
                 continue
-            parent = min(broken, key=lambda z: TF_ORDER.index(z.tf))
+            parent = min(broken, key=lambda z: tf_rank[z.tf])
+            parent_key = key_of[id(parent)]
+            parent_rank = tf_rank[parent.tf]
             for sub in zones:
-                if sub.key == parent.key:
+                sub_key = key_of[id(sub)]
+                if sub_key == parent_key:
                     continue
-                if TF_ORDER.index(sub.tf) <= TF_ORDER.index(parent.tf):
+                if tf_rank[sub.tf] <= parent_rank:
                     continue
                 if not (parent.bottom <= sub.level <= parent.top):
                     continue
-                w = working.get(sub.key)
+                w = working.get(sub_key)
                 if w is None:
                     w = copy.copy(sub)
-                    working[sub.key] = w
+                    working[sub_key] = w
+                    if score_index is not None:
+                        entry = score_index["by_key"].get(sub_key)
+                        if entry is not None:
+                            entry[2] = w
                 if w.status == "broken":
                     continue
-                prev = next((o.outcome for o in outcomes
-                             if o.zone_key == sub.key), "NONE")
+                prev = first_outcome.get(sub_key, "NONE")
                 w.status = "broken"
                 w.last_pattern = "sweep"
                 # Replace the sub-zone's outcome (one per zone).
-                outcomes[:] = [o for o in outcomes
-                               if o.zone_key != sub.key]
-                outcomes.append(ZoneOutcome(
-                    zone_key=sub.key, outcome="BROKEN",
+                removed_keys.add(sub_key)
+                broken_keys.add(sub_key)
+                frame = frames.get(sub.tf)
+                appended.append(ZoneOutcome(
+                    zone_key=sub_key, outcome="BROKEN",
                     reason=("cluster broken, sub-zones broken with "
                             f"parent (was {prev})"),
                     detail=w.describe(
-                        now=_ts_iso(frames.get(sub.tf).index[-1])
-                        if frames.get(sub.tf) is not None
-                        and len(frames[sub.tf]) else None)))
+                        now=_ts_iso(frame.index[-1])
+                        if frame is not None and len(frame)
+                        else None)))
+        if appended:
+            outcomes[:] = [o for o in outcomes
+                           if o.zone_key not in removed_keys] \
+                + appended
 
     def persist(self, changed, new_marks, tick_id) -> None:
         """Write ``changed`` + watermarks + tick id in ONE SQLite

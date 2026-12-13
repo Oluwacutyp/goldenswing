@@ -187,12 +187,9 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             if type(created_at) is int:
                 if rec_list is not None:
                     age = t - created_at
-                    if age < 0:
-                        rec = rec_list[0]
-                    elif age < rec_len:
-                        rec = rec_list[age]
-                    else:
-                        rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    rec = rec_list[age] if 0 <= age < rec_len else (
+                        rec_list[0] if age < 0 else
+                        0.5 + 0.5 * (2.0 ** (-age / hl)))
                 elif not hl_ok:
                     rec = 0.5
                 else:
@@ -248,12 +245,9 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if type(created_at) is int:
             if rec_list is not None:
                 age = t - created_at
-                if age < 0:
-                    rec = rec_list[0]
-                elif age < rec_len:
-                    rec = rec_list[age]
-                else:
-                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                rec = rec_list[age] if 0 <= age < rec_len else (
+                    rec_list[0] if age < 0 else
+                    0.5 + 0.5 * (2.0 ** (-age / hl)))
             elif not hl_ok:
                 rec = 0.5
             else:
@@ -304,12 +298,9 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if type(created_at) is int:
             if rec_list is not None:
                 age = t - created_at
-                if age < 0:
-                    rec = rec_list[0]
-                elif age < rec_len:
-                    rec = rec_list[age]
-                else:
-                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                rec = rec_list[age] if 0 <= age < rec_len else (
+                    rec_list[0] if age < 0 else
+                    0.5 + 0.5 * (2.0 ** (-age / hl)))
             elif not hl_ok:
                 rec = 0.5
             else:
@@ -358,12 +349,9 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if type(created_at) is int:
             if rec_list is not None:
                 age = t - created_at
-                if age < 0:
-                    rec = rec_list[0]
-                elif age < rec_len:
-                    rec = rec_list[age]
-                else:
-                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                rec = rec_list[age] if 0 <= age < rec_len else (
+                    rec_list[0] if age < 0 else
+                    0.5 + 0.5 * (2.0 ** (-age / hl)))
             elif not hl_ok:
                 rec = 0.5
             else:
@@ -421,12 +409,9 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if type(created_at) is int:
             if rec_list is not None:
                 age = t - created_at
-                if age < 0:
-                    rec = rec_list[0]
-                elif age < rec_len:
-                    rec = rec_list[age]
-                else:
-                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                rec = rec_list[age] if 0 <= age < rec_len else (
+                    rec_list[0] if age < 0 else
+                    0.5 + 0.5 * (2.0 ** (-age / hl)))
             elif not hl_ok:
                 rec = 0.5
             else:
