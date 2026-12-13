@@ -2,7 +2,7 @@
 
 One consolidated trading desk for XAUUSD. **MT5 is the source of
 truth** — prices, bars, ticks, volumes, account, and positions all
-come from the MT5 terminal. The registered playbooks (105,
+come from the MT5 terminal. The registered playbooks (125,
 below) keep their own identities and methodologies; one desk
 evaluates every opportunity,
 one judgment (fixed code — no LLM in the live decision path) decides,
@@ -220,6 +220,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (5,971 test
-functions in 533 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (5,983 test
+functions in 534 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

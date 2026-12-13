@@ -106,34 +106,58 @@ class GeometryAssessment:
 
 
 def _finite(value) -> float | None:
-    """float(value) when it is a real, finite number, else None."""
+    """float(value) when it is a real, finite number, else None.
+
+    Bool is not a price (True == 1.0 minted a 1.0 entry) and a
+    numeric string is a corrupt shape, not a producer price."""
+    if isinstance(value, (bool, str, bytes)):
+        return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
 
 
+def _price(value) -> float | None:
+    out = _finite(value)
+    return out if out is not None and out > 0 else None
+
+
+def _direction(value) -> int:
+    """Exactly +1/-1 (int or float); True/1.9/"1" are corrupt."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value) if value in (1, -1) else 0
+
+
 def _nearest_target(targets, entry: float, direction: int):
-    """(nearest target ahead, any declared) — the floor measures
+    """(nearest target ahead, declared state) — the floor measures
     the NEAREST declared target in the trade direction, never
     targets[0]: producers do not guarantee ordering, and a far
     first target must not pass a nearest target inside noise
-    (audit 2026-12-12).  None ahead + declared = every target
-    is wrong-side."""
+    (audit 2026-12-12).  State is "none" (no declared target —
+    target check skipped), "ok", "wrong_side" (a declared rung
+    at/behind entry — corrupt geometry, a far rung must not
+    mask it), or "corrupt" (a declared rung that is not a
+    positive finite price — NaN/inf/junk must refuse, never
+    read as "no target" and skip the check)."""
     if targets is None:
-        return None, False
+        return None, "none"
+    if isinstance(targets, (str, bytes, dict)):
+        return None, "corrupt"
     try:
         seq = list(targets)
     except TypeError:
         seq = [targets]
-    vals = [v for v in (_finite(t) for t in seq) if v is not None]
-    if not vals:
-        return None, False
-    ahead = [v for v in vals if (v - entry) * direction > 0]
-    if not ahead:
-        return None, True
-    return min(ahead, key=lambda v: (v - entry) * direction), True
+    if not seq:
+        return None, "none"
+    vals = [_price(t) for t in seq]
+    if any(v is None for v in vals):
+        return None, "corrupt"
+    if any((v - entry) * direction <= 0 for v in vals):
+        return None, "wrong_side"
+    return min(vals, key=lambda v: (v - entry) * direction), "ok"
 
 
 def assess_geometry(*, entry, invalidation, targets=None,
@@ -142,7 +166,7 @@ def assess_geometry(*, entry, invalidation, targets=None,
 
     entry / invalidation: the proposed entry level and the
     structural invalidation (price units).  targets: the
-    declared target price(s) — first target used, None/empty
+    declared target price(s) — nearest ahead measured, None/empty
     means no declared target (target check skipped, not
     failed).  direction: +1 long / -1 short.  atr: the
     signal's own ATR at the bar (price units).
@@ -150,14 +174,11 @@ def assess_geometry(*, entry, invalidation, targets=None,
     Never raises: any input defect is a refusal with the defect
     named in ``detail`` (fail closed).
     """
-    entry_f = _finite(entry)
-    inv_f = _finite(invalidation)
+    entry_f = _price(entry)
+    inv_f = _price(invalidation)
     atr_f = _finite(atr)
-    try:
-        d = int(direction)
-    except (TypeError, ValueError):
-        d = 0
-    if entry_f is None or inv_f is None or atr_f is None or d not in (1, -1):
+    d = _direction(direction)
+    if entry_f is None or inv_f is None or atr_f is None or d == 0:
         return GeometryAssessment(
             refused=True, atr=atr_f,
             detail="geometry floor: entry/invalidation/atr/direction "
@@ -171,6 +192,11 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    "no volatility unit to measure geometry "
                    "against, no order")
     inv_signed = (entry_f - inv_f) * d
+    if not math.isfinite(inv_signed):
+        return GeometryAssessment(
+            refused=True, atr=atr_f,
+            detail="geometry floor: invalidation distance is not "
+                   "finite — unmeasurable geometry, no order")
     if inv_signed <= 0:
         return GeometryAssessment(
             refused=True, atr=atr_f, inv_distance=inv_signed,
@@ -179,29 +205,42 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    f"direction {d:+d}) — the thesis is already "
                    "dead, no order")
     inv_x = inv_signed / atr_f
-    if inv_x < MIN_INVALIDATION_ATR:
-        # Measure the target leg too: the refusal record must
-        # carry BOTH numbers that refused it (invalidation/ATR
-        # and target/ATR vs their floors), not only the leg
-        # that tripped first.
-        _tgt_f, _declared = _nearest_target(targets, entry_f, d)
-        _tgt_signed = ((_tgt_f - entry_f) * d
-                       if _tgt_f is not None else None)
+    tgt_f, declared = _nearest_target(targets, entry_f, d)
+    tgt_signed = ((tgt_f - entry_f) * d
+                  if tgt_f is not None else None)
+    tgt_x = (tgt_signed / atr_f
+             if tgt_signed is not None else None)
+    range_distance = (inv_signed + tgt_signed
+                      if tgt_signed is not None else None)
+    range_x = (inv_x + tgt_x if tgt_x is not None else None)
+    if not all(math.isfinite(v) for v in
+               (inv_x, tgt_x, range_distance, range_x)
+               if v is not None):
+        return GeometryAssessment(
+            refused=True, atr=atr_f,
+            detail="geometry floor: measured distances are not "
+                   "finite — unmeasurable geometry, no order")
+    measured = {"atr": atr_f, "inv_distance": inv_signed,
+                "inv_x": inv_x, "tgt_distance": tgt_signed,
+                "tgt_x": tgt_x, "range_distance": range_distance,
+                "range_x": range_x}
+    if declared == "corrupt":
         return GeometryAssessment(
             refused=True, atr=atr_f, inv_distance=inv_signed,
-            inv_x=inv_x, tgt_distance=_tgt_signed,
-            tgt_x=(_tgt_signed / atr_f
-                   if _tgt_signed is not None else None),
-            range_distance=(inv_signed + _tgt_signed
-                            if _tgt_signed is not None else None),
-            range_x=(inv_x + _tgt_signed / atr_f
-                     if _tgt_signed is not None else None),
+            inv_x=inv_x,
+            detail="geometry floor: a declared target is not a "
+                   "positive finite price — corrupt target "
+                   "geometry, no order")
+    if inv_x < MIN_INVALIDATION_ATR:
+        # The refusal record carries BOTH measured legs, not
+        # only the leg that tripped first.
+        return GeometryAssessment(
+            refused=True, **measured,
             detail=f"geometry floor: invalidation distance "
                    f"{inv_signed:.2f} = {inv_x:.2f}x ATR < "
                    f"{MIN_INVALIDATION_ATR:.2f}x ATR — the stop "
                    "fits inside noise, no order")
-    tgt_f, _declared = _nearest_target(targets, entry_f, d)
-    if tgt_f is None and not _declared:
+    if declared == "none":
         return GeometryAssessment(
             refused=False, atr=atr_f, inv_distance=inv_signed,
             inv_x=inv_x, range_distance=inv_signed,
@@ -210,30 +249,22 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    f"= {inv_x:.2f}x ATR >= "
                    f"{MIN_INVALIDATION_ATR:.2f}x ATR; no declared "
                    "target (target check skipped)")
-    if tgt_f is None:
+    if declared == "wrong_side":
         return GeometryAssessment(
             refused=True, atr=atr_f, inv_distance=inv_signed,
             inv_x=inv_x,
             detail="geometry floor: target does not pay in the "
                    f"trade direction (entry {entry_f}, direction "
                    f"{d:+d}) — no order")
-    tgt_signed = (tgt_f - entry_f) * d
-    tgt_x = tgt_signed / atr_f
-    range_x = inv_x + tgt_x
     if tgt_x < MIN_TARGET_ATR:
         return GeometryAssessment(
-            refused=True, atr=atr_f, inv_distance=inv_signed,
-            inv_x=inv_x, tgt_distance=tgt_signed, tgt_x=tgt_x,
-            range_distance=inv_signed + tgt_signed,
-            range_x=range_x,
+            refused=True, **measured,
             detail=f"geometry floor: target distance "
                    f"{tgt_signed:.2f} = {tgt_x:.2f}x ATR < "
                    f"{MIN_TARGET_ATR:.2f}x ATR — the target fits "
                    "inside noise, no order")
     return GeometryAssessment(
-        refused=False, atr=atr_f, inv_distance=inv_signed,
-        inv_x=inv_x, tgt_distance=tgt_signed, tgt_x=tgt_x,
-        range_distance=inv_signed + tgt_signed, range_x=range_x,
+        refused=False, **measured,
         detail=f"geometry ok: invalidation {inv_signed:.2f} = "
                f"{inv_x:.2f}x ATR >= {MIN_INVALIDATION_ATR:.2f}x "
                f"ATR; target {tgt_signed:.2f} = {tgt_x:.2f}x ATR "
@@ -241,8 +272,16 @@ def assess_geometry(*, entry, invalidation, targets=None,
                f"{range_x:.2f}x ATR")
 
 
+def _clean(value):
+    """Finite float or None — a foreign assessment carrying
+    inf/NaN must never print or journal a fabricated figure."""
+    out = _finite(value)
+    return out
+
+
 def _x_text(value) -> str:
-    return f"{value:.2f}x ATR" if value is not None else "not measured"
+    out = _clean(value)
+    return f"{out:.2f}x ATR" if out is not None else "not measured"
 
 
 def floor_verdict_line(geo: GeometryAssessment) -> str:
@@ -277,13 +316,13 @@ def floor_verdict_block(geo: GeometryAssessment) -> dict:
         "verdict": "refused" if geo.refused else "passed",
         "line": floor_verdict_line(geo),
         "detail": geo.detail,
-        "atr": geo.atr,
-        "invalidation_distance": geo.inv_distance,
-        "target_distance": geo.tgt_distance,
-        "range_distance": geo.range_distance,
-        "invalidation_atr": geo.inv_x,
-        "target_atr": geo.tgt_x,
-        "range_atr": geo.range_x,
+        "atr": _clean(geo.atr),
+        "invalidation_distance": _clean(geo.inv_distance),
+        "target_distance": _clean(geo.tgt_distance),
+        "range_distance": _clean(geo.range_distance),
+        "invalidation_atr": _clean(geo.inv_x),
+        "target_atr": _clean(geo.tgt_x),
+        "range_atr": _clean(geo.range_x),
         "floors": {"invalidation_atr": MIN_INVALIDATION_ATR,
                    "target_atr": MIN_TARGET_ATR},
     }

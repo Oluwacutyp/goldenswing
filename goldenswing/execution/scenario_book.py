@@ -262,7 +262,14 @@ def targets_as_prices(targets) -> list[float]:
                 continue
         return prices
     if isinstance(targets, (list, tuple)):
+        # Bool is not a price (True == 1.0); non-finite values
+        # ride through so the geometry gate sees the corrupt
+        # rung instead of reading "no target".
+        if any(isinstance(x, bool) for x in targets):
+            raise TypeError("a target is not a price")
         return [float(x) for x in targets]
+    if isinstance(targets, bool):
+        raise TypeError("a target is not a price")
     return [float(targets)]
 
 
@@ -281,21 +288,30 @@ def scenario_geometry_reason(*, entry, stop, targets,
     """
     import math
 
-    try:
-        entry_f = float(entry)
-        stop_f = float(stop)
-    except (TypeError, ValueError):
-        return "entry/stop are not numbers"
-    if not (math.isfinite(entry_f) and math.isfinite(stop_f)):
-        return "entry/stop are not finite"
+    def _price(v):
+        if isinstance(v, (bool, str, bytes)):
+            return None
+        try:
+            out_v = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return out_v if math.isfinite(out_v) and out_v > 0 else None
+
+    entry_f = _price(entry)
+    stop_f = _price(stop)
+    if entry_f is None or stop_f is None:
+        return "entry/stop are not finite positive prices"
+    if isinstance(direction, bool) \
+            or not isinstance(direction, (int, float)) \
+            or direction not in (1, -1):
+        return "direction is not +1/-1"
+    d = int(direction)
     if entry_f == stop_f:
         return "stop equals entry (no risk distance)"
-    if int(direction) > 0 and not stop_f < entry_f:
+    if d > 0 and not stop_f < entry_f:
         return "stop is not below entry for a long"
-    if int(direction) < 0 and not stop_f > entry_f:
+    if d < 0 and not stop_f > entry_f:
         return "stop is not above entry for a short"
-    if int(direction) == 0:
-        return "direction is zero"
     try:
         prices = targets_as_prices(targets)
     except (TypeError, ValueError):
@@ -303,11 +319,11 @@ def scenario_geometry_reason(*, entry, stop, targets,
     if not prices:
         return "no target"
     for target in prices:
-        if not math.isfinite(target):
-            return "a target is not finite"
-        if int(direction) > 0 and not target > entry_f:
+        if not math.isfinite(target) or target <= 0:
+            return "a target is not a finite positive price"
+        if d > 0 and not target > entry_f:
             return "a target is not ahead of entry for a long"
-        if int(direction) < 0 and not target < entry_f:
+        if d < 0 and not target < entry_f:
             return "a target is not ahead of entry for a short"
     return None
 

@@ -170,9 +170,19 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     only ever need recent swings, and a full rescan from bar 0 on
     every call would be O(n^2) over a 2-year frame.
     """
-    h = np.asarray(high, dtype=float)
-    l = np.asarray(low, dtype=float)
-    if len(h) != len(l) or n < 1 or lookback < 0:
+    if isinstance(n, bool) or isinstance(lookback, bool) \
+            or isinstance(up_to, bool):
+        return [], []
+    try:
+        n = int(n)
+        lookback = int(lookback)
+        up_to = int(up_to)
+        h = np.asarray(high, dtype=float)
+        l = np.asarray(low, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return [], []
+    if h.ndim != 1 or l.ndim != 1 or len(h) != len(l) \
+            or n < 1 or lookback < 0:
         return [], []
     lo = max(n, up_to - lookback)
     hi = min(up_to, len(h) - n - 1)
@@ -259,15 +269,37 @@ def floor_aware_invalidation(high, low, entry: float,
     geometry the desk floor will refuse.  This selects among
     real levels; it never invents a price at the floor.
     """
-    if atr <= 0 or direction not in (1, -1):
+    def _price(v):
+        if isinstance(v, (bool, str, bytes)):
+            return None
+        try:
+            out_v = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return out_v if np.isfinite(out_v) and out_v > 0 else None
+
+    entry_f = _price(entry)
+    atr_f = _price(atr)
+    d = direction if (not isinstance(direction, bool)
+                      and isinstance(direction, (int, float))
+                      and direction in (1, -1)) else 0
+    if entry_f is None or atr_f is None or d == 0:
         return None
-    highs, lows = confirmed_swings(high, low, entry_bar - 3)
+    if isinstance(entry_bar, bool) \
+            or not isinstance(entry_bar, (int, float)) \
+            or not np.isfinite(entry_bar) \
+            or int(entry_bar) != entry_bar or entry_bar < 0:
+        return None
+    entry, atr, direction = entry_f, atr_f, int(d)
+    highs, lows = confirmed_swings(high, low, int(entry_bar) - 3)
     if direction > 0:
         pool = [p for _i, p in lows if p < entry]
     else:
         pool = [p for _i, p in highs if p > entry]
-    pool += [float(p) for p in extra_levels
-             if p is not None and (entry - float(p)) * direction > 0]
+    extra = extra_levels if isinstance(
+        extra_levels, (list, tuple)) else []
+    pool += [p for p in (_price(v) for v in extra)
+             if p is not None and (entry - p) * direction > 0]
     for level in sorted(set(pool),
                         key=lambda p: (entry - p) * direction):
         dist_atr = (entry - level) * direction / atr

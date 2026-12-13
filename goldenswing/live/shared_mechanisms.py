@@ -67,6 +67,47 @@ LADDER_FRACTIONS = (0.50, 0.25, 0.25)
 LADDER_MIN_STEP_R = 1.0
 
 
+def _num(value) -> float | None:
+    """Finite real number or None.  Bool is not a price and a
+    numeric string is a corrupt shape, not a producer price."""
+    if isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _price(value) -> float | None:
+    out = _num(value)
+    return out if out is not None and out > 0 else None
+
+
+def _direction(value) -> int:
+    """Exactly +1/-1; True/1.9/"1" are corrupt, never truncated."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value) if value in (1, -1) else 0
+
+
+def _price_list(values) -> list[float] | None:
+    """Declared prices as a list, or None when the container or
+    any element is corrupt.  A string iterates characters and a
+    dict iterates labels — neither is a target list.  A scalar
+    price is one declared target.  None/empty is []."""
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes, dict)):
+        return None
+    try:
+        seq = list(values)
+    except TypeError:
+        seq = [values]
+    out = [_price(v) for v in seq]
+    return None if any(v is None for v in out) else out
+
+
 # ------------------------------------------------------- 1. R floor
 def _net_r(*, attainable: float, stop: float, target: float,
            direction: int, spread: float) -> float:
@@ -75,10 +116,11 @@ def _net_r(*, attainable: float, stop: float, target: float,
     attainable entry to the structural stop; the exit
     half-spread comes off the leg's reward."""
     risk = (attainable - stop) * direction
-    if risk <= 0:
+    if not math.isfinite(risk) or risk <= 0:
         return 0.0
     gross = (target - attainable) * direction
-    return (gross - float(spread) / 2.0) / risk
+    net = (gross - float(spread) / 2.0) / risk
+    return net if math.isfinite(net) else 0.0
 
 
 def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
@@ -112,46 +154,50 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
       proceeds — the family slices close this by declaring
       targets; the gate refuses only what it can measure).
     """
-    try:
-        fill = float(entry_fill)
-        stop_f = float(stop)
-        spread_f = float(spread or 0.0)
-        d = int(direction)
-    except (TypeError, ValueError):
-        return {"decision": "refuse", "first_target": None,
-                "first_net_r": 0.0, "planned_target": None,
-                "planned_net_r": 0.0,
+    fill = _price(entry_fill)
+    stop_f = _price(stop)
+    spread_f = 0.0 if spread is None else _num(spread)
+    floor_f = _num(floor)
+    d = _direction(direction)
+    refuse = {"decision": "refuse", "first_target": None,
+              "first_net_r": 0.0, "planned_target": None,
+              "planned_net_r": 0.0}
+    if fill is None or stop_f is None or d == 0:
+        return {**refuse,
                 "reason": "r_floor: entry/stop/direction unreadable "
                           "— cannot measure the floor"}
-    if d not in (1, -1):
-        return {"decision": "refuse", "first_target": None,
-                "first_net_r": 0.0, "planned_target": None,
-                "planned_net_r": 0.0,
-                "reason": f"r_floor: direction {d!r} is not +1/-1"}
-    if not (math.isfinite(fill) and math.isfinite(stop_f)):
-        return {"decision": "refuse", "first_target": None,
-                "first_net_r": 0.0, "planned_target": None,
-                "planned_net_r": 0.0,
-                "reason": "r_floor: entry or stop is not finite"}
+    if spread_f is None or spread_f < 0:
+        return {**refuse,
+                "reason": "r_floor: spread is not a finite "
+                          "non-negative price distance — cannot "
+                          "measure the floor"}
+    if floor_f is None or floor_f <= 0:
+        return {**refuse,
+                "reason": "r_floor: floor is not a finite positive "
+                          "R multiple — a corrupt floor never "
+                          "disables the gate"}
     # The attainable entry: the executable side of the quote
     # (ask for a long, bid for a short) — the spread/slippage
     # between the mid reference and the fill is paid there.
     attainable = fill + d * spread_f / 2.0
     risk = (attainable - stop_f) * d
-    if risk <= 0:
-        return {"decision": "refuse", "first_target": None,
-                "first_net_r": 0.0, "planned_target": None,
-                "planned_net_r": 0.0,
+    if not math.isfinite(attainable) or attainable <= 0 \
+            or not math.isfinite(risk) or risk <= 0:
+        return {**refuse,
                 "reason": "r_floor: no risk distance — the fill "
                           "sits on the stop"}
-    ahead = []
-    for t in (targets or []):
-        try:
-            t_f = float(t)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(t_f) and (t_f - attainable) * d > 0:
-            ahead.append(t_f)
+    declared = _price_list(targets)
+    if declared is None:
+        return {**refuse,
+                "reason": "r_floor: a declared target is not a "
+                          "positive finite price — corrupt target "
+                          "geometry, no trade"}
+    if any((t - attainable) * d <= 0 for t in declared):
+        return {**refuse,
+                "reason": "r_floor: a declared target does not pay "
+                          "in the trade direction — corrupt target "
+                          "geometry, no trade"}
+    ahead = list(declared)
     ahead.sort(key=lambda t: (t - attainable) * d)
     if not ahead:
         return {"decision": "unassessed", "first_target": None,
@@ -164,30 +210,30 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
     first = ahead[0]
     first_r = _net_r(attainable=attainable, stop=stop_f,
                      target=first, direction=d, spread=spread_f)
-    if first_r >= float(floor):
+    if first_r >= floor_f:
         return {"decision": "trade", "first_target": first,
                 "first_net_r": first_r, "planned_target": first,
                 "planned_net_r": first_r,
                 "reason": f"r_floor: first target {first:.2f} pays "
-                          f"{first_r:.2f}R net >= {float(floor):.2f}R "
+                          f"{first_r:.2f}R net >= {floor_f:.2f}R "
                           f"({R_FLOOR_NOTE})"}
     for t in ahead[1:]:
         net_r = _net_r(attainable=attainable, stop=stop_f,
                        target=t, direction=d, spread=spread_f)
-        if net_r >= float(floor):
+        if net_r >= floor_f:
             return {"decision": "plan_further",
                     "first_target": first, "first_net_r": first_r,
                     "planned_target": t, "planned_net_r": net_r,
                     "reason": f"r_floor: first target {first:.2f} "
                               f"pays {first_r:.2f}R net < "
-                              f"{float(floor):.2f}R — planning to "
+                              f"{floor_f:.2f}R — planning to "
                               f"the further target {t:.2f} "
                               f"({net_r:.2f}R net) instead"}
     return {"decision": "refuse", "first_target": first,
             "first_net_r": first_r, "planned_target": None,
             "planned_net_r": 0.0,
             "reason": f"r_floor: first target {first:.2f} pays "
-                      f"{first_r:.2f}R net < {float(floor):.2f}R "
+                      f"{first_r:.2f}R net < {floor_f:.2f}R "
                       f"and no further target clears the floor — "
                       f"no trade at this target ({R_FLOOR_NOTE})"}
 
@@ -206,9 +252,19 @@ class LadderDeclaration:
 
     def journal(self) -> dict:
         """JSON-safe record for the management block / journal."""
-        return {"tp1": self.tp1, "tp2": self.tp2,
-                "runner": self.runner,
-                "legs": [dict(leg) for leg in self.legs],
+        def clean(v):
+            out = _num(v)
+            return out
+        legs = []
+        for leg in self.legs or []:
+            if not isinstance(leg, dict):
+                continue
+            legs.append({k: (clean(v) if isinstance(v, float)
+                             else v)
+                         for k, v in leg.items()})
+        return {"tp1": clean(self.tp1), "tp2": clean(self.tp2),
+                "runner": clean(self.runner),
+                "legs": legs,
                 "fractions": list(LADDER_FRACTIONS)}
 
 
@@ -230,26 +286,21 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     50/25/25 (TP1 banks half, TP2 a quarter, the runner rides
     the last quarter while its thesis holds).
     """
-    try:
-        entry_f = float(entry)
-        stop_f = float(stop)
-        d = int(direction)
-    except (TypeError, ValueError):
-        return LadderDeclaration(None, None, None, [])
-    if d not in (1, -1):
+    entry_f = _price(entry)
+    stop_f = _price(stop)
+    d = _direction(direction)
+    if entry_f is None or stop_f is None or d == 0:
         return LadderDeclaration(None, None, None, [])
     risk = (entry_f - stop_f) * d
     if risk <= 0 or not math.isfinite(risk):
         return LadderDeclaration(None, None, None, [])
     ahead: list[float] = []
     for src in (targets, structural_levels):
-        for t in (src or []):
-            try:
-                t_f = float(t)
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(t_f) and (t_f - entry_f) * d > 0:
-                ahead.append(t_f)
+        prices = _price_list(src)
+        if prices is None:
+            return LadderDeclaration(None, None, None, [])
+        ahead.extend(t for t in prices
+                     if (t - entry_f) * d > 0)
     ahead = sorted(set(ahead), key=lambda t: (t - entry_f) * d)
     step = LADDER_MIN_STEP_R * risk
 
@@ -275,6 +326,9 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
         runner_p = entry_f + d * (tp2_r + LADDER_MIN_STEP_R) * risk
         runner_src = "r_rung"
     runner_r = (runner_p - entry_f) * d / risk
+    if not all(math.isfinite(v) and v > 0 for v in
+               (tp1, tp2, runner_p, tp1_r, tp2_r, runner_r)):
+        return LadderDeclaration(None, None, None, [])
     legs = [
         {"role": "tp1", "price": float(tp1),
          "fraction": LADDER_FRACTIONS[0], "r_multiple": tp1_r,
@@ -296,7 +350,8 @@ def _ladder_legs(ladder) -> list:
     if isinstance(ladder, LadderDeclaration):
         return list(ladder.legs)
     if isinstance(ladder, dict):
-        return list(ladder.get("legs") or [])
+        legs = ladder.get("legs")
+        return list(legs) if isinstance(legs, (list, tuple)) else []
     return []
 
 
@@ -312,28 +367,39 @@ def ladder_progress(*, ladder, direction: int, price: float,
     Pure: the caller banks the fractions and moves the broker
     TP; nothing here touches a broker.
     """
-    try:
-        d = int(direction)
-        price_f = float(price)
-    except (TypeError, ValueError):
-        return {"bank": [], "banked_roles": list(banked or []),
-                "runner_lives": bool(thesis_holds),
+    # Direction 0 banked every leg ((price-leg)*0 >= 0); an inf
+    # price banked every leg; "false" kept the runner alive.
+    # Corrupt reads bank nothing and the runner does not live
+    # on a non-True thesis.
+    if isinstance(banked, str):
+        done = {banked} if banked else set()
+    elif isinstance(banked, (list, tuple, set, frozenset)):
+        done = {r for r in banked if isinstance(r, str) and r}
+    else:
+        done = set()
+    lives = thesis_holds is True
+    d = _direction(direction)
+    price_f = _price(price)
+    if d == 0 or price_f is None:
+        return {"bank": [], "banked_roles": sorted(done),
+                "runner_lives": lives,
                 "reason": "ladder: price/direction unreadable"}
-    done = set(banked or [])
     bank: list = []
     for leg in _ladder_legs(ladder):
-        role = str(leg.get("role") or "")
-        if role in done or role == "runner":
+        if not isinstance(leg, dict):
             continue
-        try:
-            leg_price = float(leg.get("price"))
-            frac = float(leg.get("fraction") or 0.0)
-        except (TypeError, ValueError):
+        role = leg.get("role")
+        if not isinstance(role, str) or not role \
+                or role in done or role == "runner":
             continue
-        if (price_f - leg_price) * d >= 0 and frac > 0:
+        leg_price = _price(leg.get("price"))
+        frac = _num(leg.get("fraction"))
+        if leg_price is None or frac is None \
+                or not 0 < frac <= 1:
+            continue
+        if (price_f - leg_price) * d >= 0:
             bank.append((role, leg_price, frac))
             done.add(role)
-    lives = bool(thesis_holds)
     if bank:
         reason = ("ladder: banked " + ", ".join(
             f"{r} {p:.2f} ({f:.0%})" for r, p, f in bank)
@@ -549,5 +615,9 @@ def resolve_decision_geometry(*, trigger_geometry,
     one marked as the decision geometry.
     """
     return {"decision_geometry": "executed",
-            "decision": dict(executed_geometry or {}),
-            "evidence": dict(trigger_geometry or {})}
+            "decision": (dict(executed_geometry)
+                         if isinstance(executed_geometry, dict)
+                         else {}),
+            "evidence": (dict(trigger_geometry)
+                         if isinstance(trigger_geometry, dict)
+                         else {})}

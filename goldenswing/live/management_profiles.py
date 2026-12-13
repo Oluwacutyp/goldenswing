@@ -13,6 +13,7 @@ table).  Profiles here are data; the runner enacts them.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 
@@ -212,25 +213,50 @@ def tp_ladder(*, entry: float, stop: float, direction: int,
     runner already consumes (tp prices + banking fractions +
     a human log).
     """
-    risk = abs(entry - stop)
     out = {"tp1": None, "tp2": None, "tp3": None,
            "tp1_pct": 0.0, "tp2_pct": 0.0, "tp3_pct": 0.0,
            "exit_all_at_tp2": False, "allow_runner": True,
            "trail_cap_price": None, "trail_lock_r": None,
            "log": []}
-    if risk <= 0:
+
+    def _price(v):
+        if isinstance(v, (bool, str, bytes)):
+            return None
+        try:
+            out_v = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return out_v if math.isfinite(out_v) and out_v > 0 else None
+
+    entry_f = _price(entry)
+    stop_f = _price(stop)
+    d = direction if (not isinstance(direction, bool)
+                      and isinstance(direction, (int, float))
+                      and direction in (1, -1)) else 0
+    if entry_f is None or stop_f is None or d == 0:
+        out["log"].append("tp ladder: entry/stop/direction "
+                          "unreadable — no rungs")
+        return out
+    entry, stop, direction = entry_f, stop_f, int(d)
+    # abs() accepted a wrong-side stop as risk distance.
+    risk = (entry - stop) * direction
+    if not math.isfinite(risk) or risk <= 0:
         out["log"].append("tp ladder: no risk distance — R rungs")
         return out
     rungs: list[float] = []
     labels: list[str] = []
     zones = []
-    for z in zones_ahead or []:
+    zone_seq = zones_ahead if isinstance(
+        zones_ahead, (list, tuple)) else []
+    for z in zone_seq:
+        if not isinstance(z, dict):
+            continue
         prox = z.get("proximal")
         if prox is None:
             prox = z.get("level")
+        prox = _price(prox)
         if prox is None:
             continue
-        prox = float(prox)
         if (prox - entry) * direction <= 0:
             continue  # not actually ahead
         zones.append(prox)
@@ -253,11 +279,17 @@ def tp_ladder(*, entry: float, stop: float, direction: int,
         # is the same exit three times (audit 2026-12-12).
         if rungs and (price - rungs[-1]) * direction < 1.0 * risk:
             continue
+        if not math.isfinite(price) or price <= 0:
+            continue
         rungs.append(price)
         labels.append(label)
     if not rungs:
         rungs = [entry + direction * risk * m
                  for m in (1.0, 2.0, 3.0)]
+        if not all(math.isfinite(r) and r > 0 for r in rungs):
+            out["log"].append("tp ladder: R rungs not finite "
+                              "positive prices — no rungs")
+            return out
         labels = ["1R rung", "2R rung", "3R rung"]
     pcts = {3: (0.5, 0.25, 0.25), 2: (0.5, 0.5, 0.0),
             1: (1.0, 0.0, 0.0)}[len(rungs)]
