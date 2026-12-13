@@ -1318,7 +1318,9 @@ class TickManager:
             time_map = self.tick_cfg.time_exit_bars
             if time_map and regime_structure is not None:
                 horizon = int(time_map.get(regime_structure, horizon))
-        if bar_index - pos.signal_bar >= horizon:
+        pos.bars_held += 1
+        if max(bar_index - pos.signal_bar,
+               pos.bars_held) >= horizon:
             return [TickAction("timeout", level=None, volume=pos.volume,
                                reason="timeout")]
         return []

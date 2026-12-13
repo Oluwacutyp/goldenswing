@@ -69,6 +69,10 @@ class TrackedPosition:
     no_partial: bool = False
     #: Tiered partials fired so far (TickManager only).
     tiers_done: int = 0
+    #: Closes counted since entry.  Frame indices die on capped
+    #: sliding frames (bar_index pins at cap-1); the horizon
+    #: counts closes, index difference is only a floor.
+    bars_held: int = 0
     #: Worst adverse excursion in R (panic-candle accounting).
     worst_r: float = 0.0
     #: Scalp position (holding cap applies).
@@ -188,7 +192,9 @@ class ExitStepper:
                     or (d == -1 and lvl < pos.trail_level):
                 pos.trail_level = lvl
         # 4. time stop: horizon bars after the SIGNAL bar (backtest parity)
-        if bar_index - pos.signal_bar >= ex.horizon:
+        pos.bars_held += 1
+        if max(bar_index - pos.signal_bar,
+               pos.bars_held) >= ex.horizon:
             pos.closed = True
             events.append(ExitEvent("close", "timeout", pos.volume, None,
                                     pos.wicked_inv))

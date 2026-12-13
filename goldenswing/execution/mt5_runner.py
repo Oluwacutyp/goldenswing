@@ -596,6 +596,34 @@ SESSION_JUDGMENT_ROUTE_NAMES: frozenset = frozenset(
     spec.name for spec in SESSION_SPECS)
 
 
+def _signal_gap_suppressed(last_ts, sig_ts, tf: str,
+                           gap_bars: int) -> bool:
+    """Signal-gap dedupe on timestamps, never frame indices.
+
+    Index differences die on capped sliding frames: the last
+    signal and every later one both sit near cap-1, so an
+    index gap suppresses the playbook forever.  Timestamps
+    keep the gap in bars of the entry clock."""
+    if last_ts is None or sig_ts is None or gap_bars <= 0:
+        return False
+    minutes = TF_MINUTES.get(str(tf or "H1"), 60)
+    elapsed_bars = (pd.Timestamp(sig_ts)
+                    - pd.Timestamp(last_ts)).total_seconds() \
+        / (60.0 * float(minutes))
+    return elapsed_bars < gap_bars
+
+
+def _sig_alert_id(pb_name: str, sig, suffix: str = "") -> str:
+    """Signal identity on its bar TIMESTAMP when stamped.
+
+    A frame index repeats on a capped sliding frame — the same
+    alert_id for a different bar collides in lifecycle/sizing
+    dicts.  Unstamped signals keep the legacy index form."""
+    ts = getattr(sig, "timestamp", None)
+    ident = ts if ts is not None else getattr(sig, "index", "?")
+    return f"MT5-{pb_name}-{ident}{suffix}"
+
+
 @dataclass
 class MT5RunnerConfig:
     symbol: str = "XAUUSD"
@@ -2740,7 +2768,7 @@ class MT5Runner:
         # XD-4: last seen closed-frame length per slow clock,
         # for gating the horizon-timeout evaluation to that
         # clock's closes (D1/H4 positions only).
-        self._timeout_seen_bars: dict[str, int] = {}
+        self._timeout_seen_bars: dict[str, object] = {}  # clk -> last bar ts
         # Confluence rework (arrival pass): per-ticket RiskPool
         # ledgers (A13), the latest Asymmetry Score breakdown per
         # playbook (journal/status), funding-event keys already
@@ -2800,7 +2828,7 @@ class MT5Runner:
         # iterates this roster union the stack, so an empty-at-
         # startup TF recovers on its first close.
         self._expected_tfs: tuple[str, ...] = ()
-        self._last_sig_bar: dict[str, int] = {}
+        self._last_sig_bar: dict[str, object] = {}  # pb -> signal ts
         self._tick_count = 0
         self._last_tick: dict | None = None
         # UTC date of the last tick seen (rollover recap clock).
@@ -3444,7 +3472,7 @@ class MT5Runner:
         log_signal(
             self.journal,
             signal_id=signal_id or (
-                f"MT5-{pb.name}-{getattr(sig, 'index', '?')}"),
+                _sig_alert_id(pb.name, sig)),
             playbook=pb.name, direction=int(sig.direction),
             score=float(score if score is not None
                         else getattr(sig, "score", 0.0) or 0.0),
@@ -16238,11 +16266,17 @@ class MT5Runner:
         for _clk in ("D1", "H4"):
             _tframe = (self._stack.frames.get(_clk)
                        if self._stack else None)
-            _tlen = len(_tframe) if _tframe is not None else 0
+            # Last-bar TIMESTAMP, never frame length: a capped
+            # frame's length pins at the cap, so a length check
+            # reads "already evaluated" on every later close and
+            # D1/H4 time stops die until restart.
+            _tlast = (_tframe.index[-1]
+                      if _tframe is not None and len(_tframe)
+                      else None)
             _timeout_due[_clk] = (
-                self._timeout_seen_bars.get(_clk) != _tlen)
+                self._timeout_seen_bars.get(_clk) != _tlast)
             if _timeout_due[_clk]:
-                self._timeout_seen_bars[_clk] = _tlen
+                self._timeout_seen_bars[_clk] = _tlast
         for ticket in list(self.tick_manager.tickets()):
             _tctx = self._position_ctx.get(int(ticket))
             _tclock = str((_tctx or {}).get("management_clock")
@@ -21086,11 +21120,15 @@ class MT5Runner:
         else:
             sigs = pb.live_signal(ctx.states, t, frame) or []
         for sig in sigs:
-            alert_id = f"MT5-{pb.name}-{sig.index}"
-            if injected_sig is None and \
-                    sig.index - self._last_sig_bar.get(
-                        pb.name, -10 ** 9) \
-                    < self.cfg.signal_gap_bars:
+            if getattr(sig, "timestamp", None) is None \
+                    and 0 <= sig.index < len(frame):
+                sig.timestamp = frame.index[sig.index]
+            alert_id = _sig_alert_id(pb.name, sig)
+            if injected_sig is None and _signal_gap_suppressed(
+                    self._last_sig_bar.get(pb.name),
+                    frame.index[sig.index]
+                    if 0 <= sig.index < len(frame) else None,
+                    eval_clock, self.cfg.signal_gap_bars):
                 continue
             # Step 15: stamp the candidate's declared execution
             # intent — every funnel record for this candidate
@@ -21858,7 +21896,8 @@ class MT5Runner:
                         trigger_source = "post_print_fade"
                 except Exception:
                     pass  # trigger-source label only; arrival_score stands
-            self._last_sig_bar[pb.name] = sig.index
+            if 0 <= sig.index < len(frame):
+                self._last_sig_bar[pb.name] = frame.index[sig.index]
             stats["signals"] += 1
             self._signal_counts[pb.name] = \
                 self._signal_counts.get(pb.name, 0) + 1
@@ -22591,7 +22630,7 @@ class MT5Runner:
                 f"{decision.get('reason')}")
             log_signal(
                 self.journal,
-                signal_id=f"MT5-{pb.name}-{getattr(sig, 'index', '?')}-layer",
+                signal_id=_sig_alert_id(pb.name, sig, "-layer"),
                 playbook=pb.name, direction=int(sig.direction),
                 score=float(getattr(sig, "score", 0.0) or 0.0),
                 decision="gated",
@@ -22679,7 +22718,7 @@ class MT5Runner:
                 f"mt5: layer skipped {pb.name}: {snapshot_fail} — "
                 f"unknown broker state fails closed")
             return
-        trigger_key = f"MT5-{pb.name}-{getattr(sig, 'index', '?')}"
+        trigger_key = _sig_alert_id(pb.name, sig)
         # Funding events not yet consumed by this position.
         consumed = self._funded_events.setdefault(ticket, set())
         new_events = [e for e in (funding.events if funding else [])
@@ -22768,7 +22807,7 @@ class MT5Runner:
                 "minimum — layer skipped, ceiling preserved")
             log_signal(
                 self.journal,
-                signal_id=f"MT5-{pb.name}-{sig.index}-layer",
+                signal_id=_sig_alert_id(pb.name, sig, "-layer"),
                 playbook=pb.name, direction=int(sig.direction),
                 score=float(sig.score), decision="gated",
                 reason="layer_headroom: headroom cannot fit "
@@ -22788,7 +22827,7 @@ class MT5Runner:
                 f"raw {result.raw_lots} lots")
             log_signal(
                 self.journal,
-                signal_id=f"MT5-{pb.name}-{sig.index}-layer",
+                signal_id=_sig_alert_id(pb.name, sig, "-layer"),
                 playbook=pb.name, direction=int(sig.direction),
                 score=float(sig.score), decision="gated",
                 reason=f"sizing_decline: {result.verdict}",
@@ -22799,7 +22838,7 @@ class MT5Runner:
                 pool=pool.state())
             return
         self._sizing_detail[
-            f"MT5-{pb.name}-{sig.index}-layer"] = {
+            _sig_alert_id(pb.name, sig, "-layer")] = {
                 "authorized_risk": float(result.risk_money),
                 "realized_risk": float(result.realized_risk),
                 "estimated_stop_exposure":
@@ -22854,7 +22893,7 @@ class MT5Runner:
             return
         layer = self.tick_manager.add_layer(
             ticket, entry=float(fill), volume=float(lots), sl=float(stop0),
-            alert_id=f"MT5-{pb_name}-{sig.index}-layer",
+            alert_id=_sig_alert_id(pb_name, sig, "-layer"),
             playbook=pb_name)
         if layer is None:
             return
@@ -22864,7 +22903,7 @@ class MT5Runner:
         # (stacking policy trigger_duplicate input).  Marked on
         # fill, never on placement attempt.
         self._layer_trigger_ids.setdefault(ticket, set()).add(
-            f"MT5-{pb_name}-{getattr(sig, 'index', '?')}")
+            _sig_alert_id(pb_name, sig))
         layers = self.tick_manager.layers(ticket)
         # RiskPool booking + funding-event consumption (A13/§4.2).
         if not self._pool_book_layer(
@@ -24120,7 +24159,7 @@ class MT5Runner:
                 _lc = TradeLifecycle(_desk_decision)
                 _lc.advance("setup")
                 _lc.advance("confirmed")
-                _lc_id = (f"MT5-{pb.name}-{sig.index}")
+                _lc_id = (_sig_alert_id(pb.name, sig))
                 self._desk_lifecycles[_lc_id] = _lc
         # Survey finding 4.3: the judgment thesis lifecycle is
         # EVIDENCE at the shared order boundary, never a refusal
@@ -24283,9 +24322,17 @@ class MT5Runner:
             # treats sig.index this way.)
             trigger_key = str(getattr(sig, "trigger_key", "") or "")
             if not trigger_key:
-                _idx = getattr(sig, "index", None)
-                if _idx is not None:
-                    trigger_key = f"bar:{_idx}"
+                # Timestamp identity: a frame index repeats on a
+                # capped sliding frame (same index, different
+                # bar = false same-event; same bar, shifted
+                # index = false new event).
+                _ts = getattr(sig, "timestamp", None)
+                if _ts is not None:
+                    trigger_key = f"bar:{_ts}"
+                else:
+                    _idx = getattr(sig, "index", None)
+                    if _idx is not None:
+                        trigger_key = f"bar:{_idx}"
             # CLOCK: the gate reads the evaluation clock (the tick
             # clock, wall fallback) — the same basis the Friday
             # close below already uses.  A wall clock here makes a
@@ -24458,7 +24505,7 @@ class MT5Runner:
                     f"raw {result.raw_lots} lots")
                 log_signal(
                     self.journal,
-                    signal_id=f"MT5-{pb.name}-{sig.index}",
+                    signal_id=_sig_alert_id(pb.name, sig),
                     playbook=pb.name, direction=int(sig.direction),
                     score=float(sig.score), decision="gated",
                     reason=f"sizing_decline: {result.verdict}",
@@ -24469,7 +24516,7 @@ class MT5Runner:
                     trigger_source="arrival_score")
                 return
             lots = float(result.lots)
-            self._sizing_detail[f"MT5-{pb.name}-{sig.index}"] = {
+            self._sizing_detail[_sig_alert_id(pb.name, sig)] = {
                 "authorized_risk": float(result.risk_money),
                 "realized_risk": float(result.realized_risk),
                 # Estimated stop exposure at order time (NOT the
@@ -24766,7 +24813,7 @@ class MT5Runner:
             take_profit=_take_profit,
             targets=list(_targets),
             atr=float(sig.atr), risk_money=0.0,
-            alert_id=f"MT5-{pb.name}-{sig.index}",
+            alert_id=_sig_alert_id(pb.name, sig),
             bar_index=int(sig.index), magic=self.cfg.magic,
             order_kind=kind,
             order_price=float(level) if kind != "market" else 0.0)
