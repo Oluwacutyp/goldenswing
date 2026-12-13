@@ -19,8 +19,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..backtest.harness import COST_PER_OZ, ExitConfig
-from .executor import (AccountState, Executor, OrderRequest, OrderResult,
-                        Position)
+from .executor import (
+    AccountState,
+    Executor,
+    OrderRequest,
+    OrderResult,
+    Position,
+    _finite_positive,
+    validate_order_request,
+)
 from .manager import ExitEvent, ExitStepper, TrackedPosition
 from .risk import SymbolSpec, gold_spec
 
@@ -111,10 +118,9 @@ class PaperExecutor(Executor):
         return out
 
     def place_order(self, request: OrderRequest) -> OrderResult:
-        if request.direction not in (1, -1):
-            return OrderResult(False, message=f"bad direction {request.direction}")
-        if request.volume <= 0:
-            return OrderResult(False, message="volume must be positive")
+        refusal = validate_order_request(request)
+        if refusal is not None:
+            return refusal
         if request.entry_ref and \
                 (request.entry_ref - request.stop_loss) * request.direction <= 0:
             return OrderResult(
@@ -129,6 +135,12 @@ class PaperExecutor(Executor):
 
     def modify_sl(self, ticket: int, sl: float,
                   tp: float | None = None) -> OrderResult:
+        if not _finite_positive(sl):
+            return OrderResult(
+                False, ticket=ticket,
+                message=f"modify_sl refused: sl {sl!r} is not a "
+                        f"finite positive price",
+                reason_code="order.invalid_stops")
         pos = self._tracked.get(ticket)
         if pos is None:
             return OrderResult(False, message=f"no open position {ticket}")
@@ -137,6 +149,12 @@ class PaperExecutor(Executor):
 
     def close_position(self, ticket: int,
                        volume: float | None = None) -> OrderResult:
+        if volume is not None and not _finite_positive(volume):
+            return OrderResult(
+                False, ticket=ticket,
+                message=f"close volume {volume!r} is not a finite "
+                        f"positive lot size",
+                reason_code="order.invalid_close_volume")
         if ticket not in self._tracked:
             return OrderResult(False, message=f"no open position {ticket}")
         self._pending_closes.append((ticket, volume))

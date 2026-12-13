@@ -24665,6 +24665,17 @@ class MT5Runner:
                 f"mt5: order FAILED {pb.name}: {res.message}")
             return
         fill = res.price or sig.entry_ref
+        # Partial fill (DONE_PARTIAL): the broker filled less than
+        # requested — track the FILLED volume, never the requested
+        # lots, or management banks partials against phantom size.
+        _filled_vol = float(getattr(res, "volume", 0.0) or 0.0)
+        if 0 < _filled_vol < float(lots):
+            self.journal.log_note(
+                f"mt5: PARTIAL FILL {pb.name}: filled "
+                f"{_filled_vol} of {lots} lots (ticket "
+                f"{res.ticket}) — tracking filled volume")
+            lots = _filled_vol
+            track_request.volume = _filled_vol
         # Slippage: adverse fill vs the tick mid the order aimed at
         # (long filled above the aim, short below it), in ATR units.
         self._health.note_fill(

@@ -24,8 +24,16 @@ rejects the request — the standard deviation/filling handling.
 """
 from __future__ import annotations
 
-from .executor import (AccountState, Executor, OrderRequest, OrderResult,
-                        PendingOrder, Position)
+from .executor import (
+    AccountState,
+    Executor,
+    OrderRequest,
+    OrderResult,
+    PendingOrder,
+    Position,
+    _finite_positive,
+    validate_order_request,
+)
 from .risk import SymbolSpec
 
 #: retcodes that mean "the order went through"
@@ -166,6 +174,15 @@ def select_order_type(*, direction: int, price: float,
     The zone-failed INVALID verdict binds both families: when the
     premise is gone, no thesis resurrects it.
     """
+    if direction not in (1, -1) or not _finite_positive(price):
+        return ("invalid", 0.0,
+                (f"degenerate selection inputs: direction "
+                 f"{direction!r}, price {price!r}"))
+    if entry_ref is None or not _finite_positive(entry_ref) \
+            and entry_ref != 0:
+        return ("invalid", 0.0,
+                "entry_ref is not finite — no level to select "
+                "against")
     if entry_ref <= 0:
         return "market", float(price), "no entry_ref: market at price"
     tol = _AT_LEVEL_ATR * float(atr) if atr and atr > 0 else 0.0
@@ -282,14 +299,16 @@ def build_ladder(*, direction: int, entry_ref: float,
     the runner); on fill the remaining rungs are discarded (further
     entries go through the layer mechanism, not the ladder).
     """
-    if zone is None or rungs < 2 or lots <= 0 or entry_ref <= 0:
+    if zone is None or rungs < 2 or not _finite_positive(lots) \
+            or not _finite_positive(entry_ref):
         return []
     try:
         bottom = float(zone.get("bottom", 0.0))
         top = float(zone.get("top", 0.0))
     except (TypeError, ValueError):
         return []
-    if top <= bottom:
+    if not (_finite_positive(bottom) and _finite_positive(top)) \
+            or top <= bottom:
         return []
     edge = bottom if direction > 0 else top
     lo, hi = min(entry_ref, edge), max(entry_ref, edge)
@@ -489,8 +508,19 @@ class MT5Executor(Executor):
         last: OrderResult | None = None
         for filling in self._filling_modes(base["symbol"]):
             request = dict(base, type_filling=filling)
-            res = mt5.order_send(request)
-            if res is None:
+            try:
+                res = mt5.order_send(request)
+            except Exception as exc:  # noqa: BLE001 — outcome
+                # UNKNOWN: the send may have executed before the
+                # failure.  Never raise into a caller retry and
+                # never resend; reconcile against positions.
+                return OrderResult(
+                    False, message=f"order_send raised "
+                                  f"{type(exc).__name__}: {exc} — "
+                                  f"outcome unknown, reconcile "
+                                  f"against positions",
+                    reason_code="order.unknown_broker")
+            if res is None or getattr(res, "retcode", None) is None:
                 # Outcome UNKNOWN — the order may have executed.
                 # Never retry: reconcile against positions instead.
                 return OrderResult(
@@ -498,11 +528,27 @@ class MT5Executor(Executor):
                                   f"None: {mt5.last_error()}",
                     reason_code="order.unknown_broker")
             if int(res.retcode) in _DONE:
+                ticket = int(getattr(res, "order", 0) or
+                             getattr(res, "deal", 0) or 0)
+                if ticket <= 0:
+                    # Executed (or held) with no ticket to track:
+                    # tracking ticket 0 is a phantom position.
+                    # Unknown outcome — reconcile adopts the real
+                    # position from positions_get.
+                    return OrderResult(
+                        False, message=f"retcode {res.retcode} "
+                                       f"with no order/deal ticket "
+                                       f"— outcome unknown, "
+                                       f"reconcile against positions",
+                        retcode=int(res.retcode),
+                        reason_code="order.unknown_broker")
+                price = float(getattr(res, "price", 0.0) or 0.0)
+                volume = float(getattr(res, "volume", 0.0) or 0.0)
                 return OrderResult(
-                    True, ticket=int(getattr(res, "order", 0) or
-                                     getattr(res, "deal", 0)),
-                    price=float(getattr(res, "price", 0.0)),
-                    volume=float(getattr(res, "volume", base.get("volume", 0.0))),
+                    True, ticket=ticket,
+                    price=price if _finite_positive(price) else 0.0,
+                    volume=volume if _finite_positive(volume)
+                    else float(base.get("volume", 0.0)),
                     message=str(getattr(res, "comment", "") or "done"),
                     retcode=int(res.retcode))
             last = OrderResult(
@@ -578,6 +624,9 @@ class MT5Executor(Executor):
         the broker — the broker would reject it anyway, and a
         refusal here is a clean error, not a broker rejection.
         """
+        refusal = validate_order_request(request)
+        if refusal is not None:
+            return refusal
         kind = getattr(request, "order_kind", "market") or "market"
         if kind in ("limit", "stop"):
             return self._place_pending(request, kind)
@@ -592,9 +641,15 @@ class MT5Executor(Executor):
                 False, message=f"symbol_select({symbol}) failed",
                 reason_code="order.symbol_unavailable")
         tick = mt5.symbol_info_tick(symbol)
-        if tick is None:
-            return OrderResult(False, message=f"no tick for {symbol}",
-                               reason_code="order.no_tick")
+        if tick is None or not _finite_positive(
+                getattr(tick, "bid", None)) or not _finite_positive(
+                getattr(tick, "ask", None)) \
+                or float(tick.ask) < float(tick.bid):
+            return OrderResult(
+                False, message=f"no sane tick for {symbol} "
+                               f"(bid {getattr(tick, 'bid', None)!r}, "
+                               f"ask {getattr(tick, 'ask', None)!r})",
+                reason_code="order.no_tick")
         price = float(tick.ask) if request.direction == 1 else float(tick.bid)
         refusal = self._stops_refusal(
             1 if request.direction == 1 else -1, price,
@@ -636,8 +691,8 @@ class MT5Executor(Executor):
                 False, message=f"symbol_select({symbol}) failed",
                 reason_code="order.symbol_unavailable")
         price = float(request.order_price) if request.order_price \
-            else float(request.entry_ref)
-        if price <= 0:
+            else float(request.entry_ref or 0.0)
+        if not _finite_positive(price):
             return OrderResult(False, message="pending order needs a price",
                                reason_code="order.invalid_price")
         # Wrong-sided pending prices are refused, not sent: a BUY_LIMIT
@@ -648,7 +703,19 @@ class MT5Executor(Executor):
         # exact Bid/Ask snapshot — both sides — and the order type,
         # so the assessment can show WHY it was refused.
         tick = mt5.symbol_info_tick(symbol)
-        if tick is not None:
+        if tick is None or not _finite_positive(
+                getattr(tick, "bid", None)) or not _finite_positive(
+                getattr(tick, "ask", None)) \
+                or float(tick.ask) < float(tick.bid):
+            # No sane tick = the wrong-sided backstop cannot run;
+            # placing blind can rest a BUY_LIMIT above the ask
+            # (immediate fill at a worse price than the POI).
+            return OrderResult(
+                False, message=f"no sane tick for {symbol} — "
+                               f"pending side unverifiable, "
+                               f"refused rather than placed blind",
+                reason_code="order.no_tick")
+        if True:
             ask, bid = float(tick.ask), float(tick.bid)
             snap = f"(bid {bid:.2f}, ask {ask:.2f})"
             if request.direction == 1 and kind == "limit" \
@@ -705,12 +772,28 @@ class MT5Executor(Executor):
             "comment": comment,
             "type_time": mt5.ORDER_TIME_GTC,
         }
-        res = mt5.order_send(base)
-        if res is None:
+        try:
+            res = mt5.order_send(base)
+        except Exception as exc:  # noqa: BLE001 — unknown outcome
+            return OrderResult(
+                False, message=f"order_send raised "
+                               f"{type(exc).__name__}: {exc} — "
+                               f"outcome unknown, reconcile "
+                               f"against orders_get",
+                reason_code="order.unknown_broker")
+        if res is None or getattr(res, "retcode", None) is None:
             return OrderResult(False, message=f"order_send returned None: "
                                               f"{mt5.last_error()}",
                                reason_code="order.unknown_broker")
         if int(res.retcode) in _DONE:
+            if int(getattr(res, "order", 0) or 0) <= 0:
+                return OrderResult(
+                    False, message=f"retcode {res.retcode} with no "
+                                   f"order ticket — outcome "
+                                   f"unknown, reconcile against "
+                                   f"orders_get",
+                    retcode=int(res.retcode),
+                    reason_code="order.unknown_broker")
             return OrderResult(
                 True, ticket=int(getattr(res, "order", 0) or 0),
                 price=price, volume=float(request.volume),
@@ -766,11 +849,21 @@ class MT5Executor(Executor):
         the caller reconciles against ``orders_get`` + positions to
         tell a fill from an external cancel."""
         mt5 = self._lib()
-        res = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE,
-                              "order": int(ticket)})
-        if res is None:
-            return OrderResult(False, message=f"order_send returned None: "
-                                              f"{mt5.last_error()}")
+        try:
+            res = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE,
+                                  "order": int(ticket)})
+        except Exception as exc:  # noqa: BLE001 — unknown outcome;
+            # the caller reconciles fill-vs-cancel either way.
+            return OrderResult(
+                False, ticket=int(ticket),
+                message=f"cancel send raised "
+                        f"{type(exc).__name__}: {exc}",
+                reason_code="order.unknown_broker")
+        if res is None or getattr(res, "retcode", None) is None:
+            return OrderResult(False, ticket=int(ticket),
+                               message=f"order_send returned None: "
+                                       f"{mt5.last_error()}",
+                               reason_code="order.unknown_broker")
         if int(res.retcode) in _DONE:
             return OrderResult(True, ticket=int(ticket),
                                message=str(getattr(res, "comment", "")
@@ -780,15 +873,46 @@ class MT5Executor(Executor):
             False, ticket=int(ticket),
             message=f"remove failed: retcode {res.retcode}: "
                     f"{getattr(res, 'comment', '')}",
-            retcode=int(res.retcode))
+            retcode=int(res.retcode),
+            reason_code=broker_reason_code(int(res.retcode)))
 
     def modify_sl(self, ticket: int, sl: float,
                   tp: float | None = None) -> OrderResult:
+        # A degenerate SL must never reach the broker: NaN fails
+        # open through comparisons and 0.0 REMOVES the stop.
+        # (SL on the profit side of entry is legitimate — trailing
+        # / breakeven — so no side check on sl itself; TP must sit
+        # on the profit side of the entry.)
+        if not _finite_positive(sl):
+            return OrderResult(
+                False, ticket=int(ticket),
+                message=f"modify_sl refused: sl {sl!r} is not a "
+                        f"finite positive price (0 would remove "
+                        f"the stop)",
+                reason_code="order.invalid_stops")
+        if tp is not None and not _finite_positive(tp):
+            return OrderResult(
+                False, ticket=int(ticket),
+                message=f"modify_sl refused: tp {tp!r} is not a "
+                        f"finite positive price",
+                reason_code="order.invalid_stops")
         mt5 = self._lib()
         raw = mt5.positions_get(ticket=ticket)
         if not raw:
             return OrderResult(False, message=f"no position {ticket}")
         p = raw[0]
+        if tp is not None:
+            is_long = int(p.type) == int(mt5.POSITION_TYPE_BUY)
+            entry = float(p.price_open)
+            if _finite_positive(entry) and (
+                    (is_long and float(tp) <= entry)
+                    or (not is_long and float(tp) >= entry)):
+                return OrderResult(
+                    False, ticket=int(ticket),
+                    message=f"modify_sl refused: tp {float(tp):.2f} "
+                            f"not on the profit side of entry "
+                            f"{entry:.2f}",
+                    reason_code="order.invalid_stops")
         request = {
             "action": mt5.TRADE_ACTION_SLTP,
             "position": int(ticket),
@@ -796,17 +920,28 @@ class MT5Executor(Executor):
             "sl": float(sl),
             "tp": float(tp) if tp is not None else float(p.tp or 0.0),
         }
-        res = mt5.order_send(request)
-        if res is not None and int(res.retcode) in _DONE:
+        try:
+            res = mt5.order_send(request)
+        except Exception as exc:  # noqa: BLE001 — unknown outcome
+            return OrderResult(
+                False, ticket=int(ticket),
+                message=f"modify send raised "
+                        f"{type(exc).__name__}: {exc}",
+                reason_code="order.unknown_broker")
+        if res is not None and getattr(res, "retcode", None) \
+                is not None and int(res.retcode) in _DONE:
             return OrderResult(True, ticket=ticket,
                                message=str(getattr(res, "comment", "") or "done"),
                                retcode=int(res.retcode))
         return OrderResult(
             False, ticket=ticket,
             message=f"modify failed: {mt5.last_error() if res is None else res.comment}",
-            retcode=int(res.retcode) if res is not None else None,
+            retcode=int(res.retcode) if res is not None
+            and getattr(res, "retcode", None) is not None else None,
             reason_code=broker_reason_code(
-                int(res.retcode) if res is not None else None))
+                int(res.retcode) if res is not None
+                and getattr(res, "retcode", None) is not None
+                else None))
 
     #: MT5 DEAL_REASON_* -> journal words.
     _DEAL_REASONS = {0: "client", 1: "mobile", 2: "web", 3: "expert",
@@ -850,9 +985,24 @@ class MT5Executor(Executor):
         if not outs:
             return None
         d = max(outs, key=lambda x: float(getattr(x, "time", 0) or 0))
+        # Partial closes leave several OUT deals: the exit is
+        # their volume-weighted price and the money is the SUM
+        # (profit + swap + commission), not the last leg alone.
+        def _num(x, name):
+            v = float(getattr(x, name, 0.0) or 0.0)
+            import math as _math
+            return v if _math.isfinite(v) else 0.0
+        total_vol = sum(max(_num(x, "volume"), 0.0) for x in outs)
+        if total_vol > 0:
+            price = sum(_num(x, "price") * max(_num(x, "volume"), 0.0)
+                        for x in outs) / total_vol
+        else:
+            price = _num(d, "price")
+        profit = sum(_num(x, "profit") + _num(x, "swap")
+                     + _num(x, "commission") for x in outs)
         return {
-            "price": float(getattr(d, "price", 0.0) or 0.0),
-            "profit": float(getattr(d, "profit", 0.0) or 0.0),
+            "price": price,
+            "profit": profit,
             "reason": self._DEAL_REASONS.get(
                 int(getattr(d, "reason", -1) or -1), "other"),
             "time": int(getattr(d, "time", 0) or 0),
@@ -885,6 +1035,12 @@ class MT5Executor(Executor):
         if not raw:
             return OrderResult(False, message=f"no position {ticket}")
         p = raw[0]
+        if volume is not None and not _finite_positive(volume):
+            return OrderResult(
+                False, ticket=int(ticket),
+                message=f"close volume {volume!r} is not a finite "
+                        f"positive lot size",
+                reason_code="order.invalid_close_volume")
         vol = float(volume) if volume is not None else float(p.volume)
         vol = min(vol, float(p.volume))
         if volume is not None and vol < float(p.volume):
@@ -905,8 +1061,15 @@ class MT5Executor(Executor):
                             f"broker minimum after step rounding",
                     reason_code="order.invalid_close_volume")
         tick = mt5.symbol_info_tick(p.symbol)
-        if tick is None:
-            return OrderResult(False, message=f"no tick for {p.symbol}")
+        if tick is None or not _finite_positive(
+                getattr(tick, "bid", None)) or not _finite_positive(
+                getattr(tick, "ask", None)) \
+                or float(tick.ask) < float(tick.bid):
+            return OrderResult(
+                False, ticket=int(ticket),
+                message=f"no sane tick for {p.symbol} — close "
+                        f"refused rather than priced blind",
+                reason_code="order.no_tick")
         is_long = int(p.type) == int(mt5.POSITION_TYPE_BUY)
         base = {
             "action": mt5.TRADE_ACTION_DEAL,

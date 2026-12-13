@@ -10,6 +10,7 @@ Nothing in this module imports MetaTrader5.
 """
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -56,6 +57,49 @@ class OrderRequest:
     order_kind: str = "market"      # "market" | "limit" | "stop"
     order_price: float = 0.0        # pending price (limit/stop only)
     is_scalp: bool = False          # scalp holding cap applies
+
+
+def _finite_positive(value) -> bool:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
+
+
+def validate_order_request(request: OrderRequest) -> OrderResult | None:
+    """Degenerate-request refusal shared by every executor.
+
+    Non-finite values fail OPEN through ordinary comparisons
+    (``nan <= 0`` is False), so a NaN volume / stop / target used
+    to reach the broker verbatim, and a zero stop-loss meant a
+    naked position.  Direction, volume and stop-loss must be
+    real; take-profit, when present, must be a real price.
+    Returns the refusal, or None when the request is sane.
+    Side-of-entry checks stay with each executor (they need the
+    live tick / pending price)."""
+    if request.direction not in (1, -1):
+        return OrderResult(
+            False, message=f"bad direction {request.direction!r}",
+            reason_code="order.invalid_request")
+    if not _finite_positive(request.volume):
+        return OrderResult(
+            False, message=f"volume {request.volume!r} is not a "
+                           f"finite positive lot size",
+            reason_code="order.invalid_volume")
+    if not _finite_positive(request.stop_loss):
+        return OrderResult(
+            False, message=f"stop_loss {request.stop_loss!r} is not "
+                           f"a finite positive price — no naked "
+                           f"positions",
+            reason_code="order.invalid_stops")
+    if request.take_profit is not None and \
+            not _finite_positive(request.take_profit):
+        return OrderResult(
+            False, message=f"take_profit {request.take_profit!r} "
+                           f"is not a finite positive price",
+            reason_code="order.invalid_stops")
+    return None
 
 
 @dataclass
