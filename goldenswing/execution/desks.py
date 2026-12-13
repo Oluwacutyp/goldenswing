@@ -125,6 +125,27 @@ _MAX_TARGET_R = 6.0
 _SWING_N = 3
 
 
+# ------------------------------------------------------------ degenerate seam
+def _fin(v) -> float | None:
+    """A finite real number, or None: bool/string/NaN/inf are
+    absent evidence, never a price, an ATR or a spread (desks2
+    lane: inf ATR planned sl=-inf/tp=inf, NaN price planned)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def _pos(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None and f > 0 else None
+
+
+def _sub(state: dict | None, key: str) -> dict:
+    v = (state or {}).get(key)
+    return v if isinstance(v, dict) else {}
+
+
 # ------------------------------------------------------------ frames / levels
 def h2_frame_from_h1(h1_frame: pd.DataFrame,
                      as_of: pd.Timestamp | None = None) -> pd.DataFrame:
@@ -134,6 +155,9 @@ def h2_frame_from_h1(h1_frame: pd.DataFrame,
     ARE the 2-hour aggregation of H1 bars on even-UTC-hour
     boundaries; the live stack carries no H2 frame, so the swing
     desk derives it here at evaluation time."""
+    if not isinstance(h1_frame, pd.DataFrame) or not {
+            "open", "high", "low", "close"} <= set(h1_frame.columns):
+        return pd.DataFrame()
     return _aggregate(h1_frame, "2h", 120, as_of)
 
 
@@ -145,9 +169,17 @@ def liquidity_levels(frame: pd.DataFrame,
     nearest-first from the frame's last close outward.  The desk
     target pools are the same levels read off the situation
     states' confirmed swings; this is the frame-side form."""
+    if not isinstance(frame, pd.DataFrame) or not {
+            "high", "low"} <= set(frame.columns):
+        return [], []
+    if isinstance(swing_n, bool) or not isinstance(swing_n, int) \
+            or swing_n < 1:
+        swing_n = _SWING_N
     highs, lows = find_swings(frame["high"], frame["low"], swing_n)
-    above = sorted({price for _, price in highs})
-    below = sorted({price for _, price in lows}, reverse=True)
+    above = sorted({q for _, price in highs
+                    if (q := _pos(price)) is not None})
+    below = sorted({q for _, price in lows
+                    if (q := _pos(price)) is not None}, reverse=True)
     return above, below
 
 
@@ -212,9 +244,14 @@ def effective_max_hold_secs(desk: str,
     """The wall-clock max hold that binds for a desk's position:
     the desk's own max hold, except the scalp desk, where the
     runner's 15-min scalp cap is harder and binds first."""
+    if desk not in _DESK_MAX_HOLD_SECS:
+        raise ValueError(f"unknown desk {desk!r}")
     hold = _DESK_MAX_HOLD_SECS[desk]
     if desk == "scalp":
-        hold = min(hold, int(scalp_cap_minutes * 60))
+        cap = _pos(scalp_cap_minutes)
+        # A degenerate cap sanitizes to the 15-min default: NaN
+        # raised, negative closed at once, inf never closed.
+        hold = min(hold, int((cap if cap is not None else 15.0) * 60))
     return hold
 
 
@@ -228,10 +265,13 @@ class DeskStats:
     sum_r: float = 0.0
 
     def record_close(self, r: float) -> None:
+        f = _fin(r)
+        if f is None:
+            return  # corrupt R is absent, never poisoned stats
         self.n += 1
-        if r > 0:
+        if f > 0:
             self.wins += 1
-        self.sum_r += r
+        self.sum_r += f
 
 
 class DeskState:
@@ -248,13 +288,19 @@ class DeskState:
         self._cooldown_until: float | None = None
 
     def record_close(self, r: float, now: float) -> None:
-        self.stats.record_close(r)
-        if r < 0:
-            self._cooldown_until = now + 3 * _TRIGGER_SECS[self.desk]
+        f, t = _fin(r), _fin(now)
+        if f is None:
+            return
+        self.stats.record_close(f)
+        if f < 0 and t is not None:
+            self._cooldown_until = t + 3 * _TRIGGER_SECS[self.desk]
 
     def in_cooldown(self, now: float) -> bool:
-        return (self._cooldown_until is not None
-                and now < self._cooldown_until)
+        if self._cooldown_until is None:
+            return False
+        t = _fin(now)
+        # An unreadable clock never clears a standing cooldown.
+        return t is None or t < self._cooldown_until
 
 
 @dataclass
@@ -267,7 +313,10 @@ class DeskEvaluation:
 
 # ------------------------------------------------------------ state readers
 def _per_tf(situation: dict | None) -> dict:
-    return (situation or {}).get("per_tf") or {}
+    if not isinstance(situation, dict):
+        return {}
+    per_tf = situation.get("per_tf")
+    return per_tf if isinstance(per_tf, dict) else {}
 
 
 def _tf_state(situation: dict | None, tf: str) -> dict | None:
@@ -278,28 +327,21 @@ def _tf_state(situation: dict | None, tf: str) -> dict | None:
 def _bias(state: dict | None) -> int | None:
     if not state:
         return None
-    bias = state.get("bias")
-    return bias if bias in (1, -1) else None
+    bias = _fin(state.get("bias"))
+    return int(bias) if bias in (1.0, -1.0) else None
 
 
 def _regime_conf(state: dict | None) -> float | None:
     if not state:
         return None
-    conf = state.get("regime_confidence")
-    if isinstance(conf, (int, float)) and not math.isnan(conf):
-        return float(conf)
-    return None
+    conf = _fin(state.get("regime_confidence"))
+    return conf if conf is not None and 0.0 <= conf <= 1.0 else None
 
 
 def _atr(state: dict | None) -> float | None:
     if not state:
         return None
-    vol = state.get("volatility") or {}
-    atr = vol.get("atr")
-    if isinstance(atr, (int, float)) and not math.isnan(atr) \
-            and atr > 0:
-        return float(atr)
-    return None
+    return _pos(_sub(state, "volatility").get("atr"))
 
 
 def _range_pos(state: dict | None, price: float) -> float | None:
@@ -308,13 +350,13 @@ def _range_pos(state: dict | None, price: float) -> float | None:
     desk skips rather than guessing a location."""
     if not state:
         return None
-    phase = state.get("phase") or {}
-    high, low = phase.get("range_high"), phase.get("range_low")
-    if (not isinstance(high, (int, float))
-            or not isinstance(low, (int, float))
-            or high <= low):
+    phase = _sub(state, "phase")
+    high = _pos(phase.get("range_high"))
+    low = _pos(phase.get("range_low"))
+    px = _pos(price)
+    if high is None or low is None or px is None or high <= low:
         return None
-    return (price - low) / (high - low)
+    return (px - low) / (high - low)
 
 
 def _swing_price(state: dict | None, side: str) -> float | None:
@@ -322,13 +364,12 @@ def _swing_price(state: dict | None, side: str) -> float | None:
     low for a long, the high for a short."""
     if not state:
         return None
-    swings = state.get("swings") or {}
+    swings = _sub(state, "swings")
     key = "confirmed_low" if side == "long" else "confirmed_high"
-    swing = swings.get(key) or {}
-    price = swing.get("price")
-    if isinstance(price, (int, float)) and not math.isnan(price):
-        return float(price)
-    return None
+    swing = swings.get(key)
+    if not isinstance(swing, dict):
+        return None
+    return _pos(swing.get("price"))
 
 
 def _breaks_in_dir(state: dict | None, direction: int) -> bool:
@@ -336,19 +377,16 @@ def _breaks_in_dir(state: dict | None, direction: int) -> bool:
     character change, not a break — it never counts here."""
     if not state:
         return False
-    event = state.get("last_structure_event") or {}
+    event = _sub(state, "last_structure_event")
+    edir = _fin(event.get("direction"))
     return (event.get("kind") in ("bos", "choch")
-            and event.get("direction") == direction)
+            and edir in (1.0, -1.0) and int(edir) == direction)
 
 
 def _momentum(state: dict | None) -> float | None:
     if not state:
         return None
-    mom = state.get("momentum") or {}
-    value = mom.get("velocity_atr")
-    if isinstance(value, (int, float)) and not math.isnan(value):
-        return float(value)
-    return None
+    return _fin(_sub(state, "momentum").get("velocity_atr"))
 
 
 # ------------------------------------------------------------ geometry
@@ -369,11 +407,13 @@ def _stop_for(state: dict | None, direction: int, price: float,
     else:
         sl = price - direction * 1.5 * atr
     dist = abs(price - sl)
+    if not math.isfinite(dist):
+        return None
     if dist < min_mult * atr:
         sl = price - direction * min_mult * atr
     elif dist > max_mult * atr:
         return None
-    return sl
+    return sl if _pos(sl) is not None else None
 
 
 def _nearest_pool(situation: dict | None, tfs: tuple[str, ...],
@@ -408,8 +448,12 @@ def _build_plan(desk: str, direction: int, price: float, sl: float,
     no-op — no graduated Python forecast exists — and the plan
     records that instead of faking one."""
     geo = _DESK_GEOMETRY[desk]
+    if _pos(price) is None or _pos(sl) is None \
+            or direction not in (1, -1):
+        return DeskEvaluation(
+            None, "desk geometry unreadable — no plan")
     risk = abs(price - sl)
-    if risk <= 0:
+    if not math.isfinite(risk) or risk <= 0:
         return DeskEvaluation(None, "desk stop at the entry — no risk")
     tp = price + direction * geo["fallback_rr"] * risk
     tag = "rr"
@@ -419,6 +463,9 @@ def _build_plan(desk: str, direction: int, price: float, sl: float,
         tp = pool
         tag = "pool"
     rr = abs(tp - price) / risk
+    if _pos(tp) is None or not math.isfinite(rr):
+        return DeskEvaluation(
+            None, "desk target unreadable — no plan")
     if rr < geo["min_rr"]:
         return DeskEvaluation(
             None, f"desk target RR {rr:.2f} below the {geo['min_rr']} "
@@ -459,6 +506,17 @@ def evaluate_desk(desk: str, *, situation: dict | None,
     names the reason the desk skipped."""
     if desk not in _DESK_GEOMETRY:
         raise ValueError(f"unknown desk {desk!r}")
+    if _pos(price) is None:
+        return DeskEvaluation(
+            None, f"{desk} desk: price unreadable — no plan")
+    price = float(price)
+    spread_f = _fin(spread)
+    if spread_f is None or spread_f < 0:
+        # An unreadable spread never passes the friction gate:
+        # NaN compared False against 0.2 x ATR and planned.
+        return DeskEvaluation(
+            None, f"{desk} desk: spread unreadable — no plan")
+    spread = spread_f
     per_tf = _per_tf(situation)
     d1_state, h4_state = per_tf.get("D1"), per_tf.get("H4")
     d1, h4 = _bias(d1_state), _bias(h4_state)
@@ -471,7 +529,7 @@ def evaluate_desk(desk: str, *, situation: dict | None,
     if side == 0:
         return DeskEvaluation(None, anchor["reason"])
     direction = side
-    frames = frames or {}
+    frames = frames if isinstance(frames, dict) else {}
 
     if desk == "swing":
         return _evaluate_swing(situation, frames, direction, price,
@@ -549,7 +607,7 @@ def _evaluate_intraday(situation, direction, price,
             None, f"intraday desk: H1 bias {h1_bias} not with the "
                   f"anchor {direction:+d}")
     if not _breaks_in_dir(m15_state, direction):
-        event = (m15_state.get("last_structure_event") or {})
+        event = _sub(m15_state, "last_structure_event")
         return DeskEvaluation(
             None, "intraday desk: no M15 break in the anchor's "
                   f"direction (last event: {event.get('kind')} "
@@ -579,7 +637,7 @@ def _evaluate_intraday(situation, direction, price,
         return DeskEvaluation(
             None, "intraday desk: stop too far — the M15 swing stop "
                   f"sits beyond {geo['stop_max']} ATR")
-    event = (m15_state.get("last_structure_event") or {})
+    event = _sub(m15_state, "last_structure_event")
     return _build_plan(
         "intraday", direction, price, sl, situation,
         f"anchor {direction:+d}, H1 bias {h1_bias:+d}, "
@@ -590,7 +648,8 @@ def _evaluate_intraday(situation, direction, price,
 def _evaluate_scalp(situation, direction, price, spread,
                     utc_hour) -> DeskEvaluation:
     lo, hi = _SCALP_SESSION_HOURS
-    if not lo <= utc_hour < hi:
+    if isinstance(utc_hour, bool) or not isinstance(utc_hour, int) \
+            or not lo <= utc_hour < hi:
         return DeskEvaluation(
             None, f"scalp desk: outside its session — the scalp desk "
                   f"trades {lo:02d}–{hi:02d} UTC only (hour {utc_hour})")
@@ -602,7 +661,7 @@ def _evaluate_scalp(situation, direction, price, spread,
             None, "scalp desk: M5, M1 or H1 state missing from the "
                   "situation")
     if not _breaks_in_dir(m5_state, direction):
-        event = (m5_state.get("last_structure_event") or {})
+        event = _sub(m5_state, "last_structure_event")
         return DeskEvaluation(
             None, "scalp desk: no M5 break in the anchor's direction "
                   f"(last event: {event.get('kind')} "
@@ -634,7 +693,7 @@ def _evaluate_scalp(situation, direction, price, spread,
         return DeskEvaluation(
             None, "scalp desk: stop too far — the M5 swing stop sits "
                   f"beyond {geo['stop_max']} ATR")
-    event = (m5_state.get("last_structure_event") or {})
+    event = _sub(m5_state, "last_structure_event")
     return _build_plan(
         "scalp", direction, price, sl, situation,
         f"anchor {direction:+d}, H1 {h1_bias:+d}, "
@@ -653,10 +712,22 @@ def manage_positions(positions, *, anchor_side, now,
     rule here.  Returns ``[{ticket, desk, reason}]`` for the
     positions to close; anything else rides."""
     actions = []
-    for pos in positions:
-        desk = pos["desk"]
-        direction = pos["dir"]
-        held = now - pos["opened"]
+    anchor = _fin(anchor_side)
+    anchor_side = int(anchor) if anchor in (1.0, -1.0) else 0
+    now_f = _fin(now)
+    for pos in positions if isinstance(
+            positions, (list, tuple)) else ():
+        if not isinstance(pos, dict):
+            continue
+        desk = pos.get("desk")
+        direction = _fin(pos.get("dir"))
+        opened = _fin(pos.get("opened"))
+        if desk not in _DESK_MAX_HOLD_SECS \
+                or direction not in (1.0, -1.0) \
+                or opened is None or now_f is None:
+            continue  # corrupt row: never fabricate a close
+        direction = int(direction)
+        held = now_f - opened
         if held >= effective_max_hold_secs(
                 desk, scalp_cap_minutes=scalp_cap_minutes):
             actions.append({"ticket": pos["ticket"], "desk": desk,
