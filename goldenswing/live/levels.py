@@ -67,10 +67,23 @@ def detect_h4_supports(h4_df: pd.DataFrame,
     came within ``touch_tol_atr`` of the level and closed above it
     (a respected level).  Pure: no I/O, no state.
     """
-    if h4_df is None or len(h4_df) < 2 * swing_n + 1:
+    if h4_df is None or swing_n is None or swing_n < 1 \
+            or len(h4_df) < 2 * swing_n + 1:
+        return []
+    if not {"high", "low", "close"} <= set(h4_df.columns):
         return []
     lows = np.asarray(h4_df["low"], dtype=float)
     closes = np.asarray(h4_df["close"], dtype=float)
+    highs = np.asarray(h4_df["high"], dtype=float)
+    # Corrupt bars are no evidence: a NaN/inf/non-positive price
+    # must never mint a support level.
+    if not (np.isfinite(lows).all() and np.isfinite(closes).all()
+            and np.isfinite(highs).all()
+            and (lows > 0).all() and (closes > 0).all()):
+        return []
+    if touch_tol_atr is None or not np.isfinite(touch_tol_atr) \
+            or touch_tol_atr < 0:
+        touch_tol_atr = 0.0
     atr_vals = atr(h4_df)
     levels: list[SupportLevel] = []
     for i in range(swing_n, len(lows) - swing_n):
@@ -107,6 +120,9 @@ class PreparedLevels:
         """The nearest support at or below ``price`` that was usable
         by H4 bar ``f_idx`` (its pivot confirmed: first_seen <=
         f_idx).  None when no level qualifies."""
+        if price is None or not np.isfinite(price) \
+                or f_idx is None or not np.isfinite(f_idx):
+            return None
         best: SupportLevel | None = None
         for level in self.levels:
             if level.first_seen > f_idx:
@@ -121,6 +137,9 @@ class PreparedLevels:
                         f_idx: int) -> SupportLevel | None:
         """The nearest support to ``price`` (either side) that was
         usable by H4 bar ``f_idx``.  None when no level qualifies."""
+        if price is None or not np.isfinite(price) \
+                or f_idx is None or not np.isfinite(f_idx):
+            return None
         best: SupportLevel | None = None
         for level in self.levels:
             if level.first_seen > f_idx:

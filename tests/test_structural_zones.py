@@ -68,10 +68,13 @@ def test_3year_zone_persists_major_never_expires_on_age(tmp_path):
                  if z.tf == "D1" and z.side == "support")
     w1_hi = next(z for z in act.values() if z.tf == "W1")
     assert d1_hi.level == pytest.approx(4300.0)
-    assert d1_hi.tier == "MAJOR" and d1_hi.status == "active"
+    # Zones lane: the A10 silence decay's -10 tier (>180d) was
+    # unreachable (ascending loop broke at -5); at full decay the
+    # untested D1 zones grade MINOR but NEVER expire on age.
+    assert d1_hi.tier == "MINOR" and d1_hi.status == "active"
     assert d1_hi.age_d1 > 800  # ~2.5y old, still active
     assert d1_lo.level == pytest.approx(4100.0)
-    assert d1_lo.tier == "MAJOR"
+    assert d1_lo.tier == "MINOR" and d1_lo.status == "active"
     assert w1_hi.level == pytest.approx(4400.0)
     assert w1_hi.status == "active"  # W1 never expires on age
     store.close()

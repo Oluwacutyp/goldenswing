@@ -125,6 +125,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
 from .multitf import atr14, find_swings
@@ -183,16 +184,34 @@ def _ts_iso(ts) -> str:
         return str(ts)
 
 
+def _finite(x) -> bool:
+    try:
+        return math.isfinite(float(x))
+    except (TypeError, ValueError):
+        return False
+
+
 def _age_d1(swing_ts, now_ts) -> float:
-    """Zone age in days from swing timestamp to ``now_ts``."""
+    """Zone age in days from swing timestamp to ``now_ts``.
+
+    A future swing clamps to 0 (never a negative age delaying
+    expiry); an unparseable timestamp is infinitely old — corrupt
+    provenance earns no recency premium and expires on schedule,
+    never reads as fresh.
+    """
     try:
         delta = pd.Timestamp(now_ts) - pd.Timestamp(swing_ts)
-        return float(delta.total_seconds() / 86400.0)
+        age = float(delta.total_seconds() / 86400.0)
     except Exception:
-        return 0.0
+        return math.inf
+    if not math.isfinite(age):
+        return math.inf
+    return max(0.0, age)
 
 
 def _fmt_age(age_d1: float) -> str:
+    if not _finite(age_d1):
+        return "unknown age"
     if age_d1 >= 365:
         return f"{age_d1 / 365:.1f}y"
     if age_d1 >= 1:
@@ -270,7 +289,8 @@ class StructuralZone:
         exists it WINS (the base's body edge is where the
         imbalance actually starts — Sam Seiden's proximal line);
         legacy rows fall back to the swing band edge."""
-        if self.base_proximal is not None:
+        if self.base_proximal is not None \
+                and _finite(self.base_proximal):
             return float(self.base_proximal)
         return self.top if self.side == "support" else self.bottom
 
@@ -278,7 +298,7 @@ class StructuralZone:
     def distal(self) -> float:
         """A11 distal edge: the stop reference — base wick extreme
         where base geometry exists, else the far band edge."""
-        if self.base_distal is not None:
+        if self.base_distal is not None and _finite(self.base_distal):
             return float(self.base_distal)
         return self.bottom if self.side == "support" else self.top
 
@@ -287,7 +307,9 @@ class StructuralZone:
         """Formation base width in price (proximal -> distal);
         the swing band width when no base geometry was stored."""
         if self.base_proximal is not None \
-                and self.base_distal is not None:
+                and self.base_distal is not None \
+                and _finite(self.base_proximal) \
+                and _finite(self.base_distal):
             return abs(float(self.base_proximal)
                        - float(self.base_distal))
         return abs(float(self.top) - float(self.bottom))
@@ -299,13 +321,13 @@ class StructuralZone:
         minimum; Seiden's 3:1 grades higher in score_zone).
         Legacy rows without a computable ratio fall back to the
         ATR form (>= 2 formation ATR)."""
-        if self.departure_ratio > 0:
+        if _finite(self.departure_ratio) and self.departure_ratio > 0:
             return self.departure_ratio >= DEPARTURE_RATIO_MIN
         # Same effective-departure fallback score_zone grades by:
         # formation departure when known, else the displacement.
-        disp = self.departure_atr if self.departure_atr > 0 \
-            else self.displacement_atr
-        return disp >= 2.0
+        disp = self.departure_atr if _finite(self.departure_atr) \
+            and self.departure_atr > 0 else self.displacement_atr
+        return _finite(disp) and disp >= 2.0
 
     # ------------------------------------------------ A2 lifecycle
     @property
@@ -318,9 +340,9 @@ class StructuralZone:
         on confirmation.  A non-active zone (mitigated / broken /
         expired) is used_up by definition — a broken zone survives
         in the store as its A7 breaker record, never as a trade."""
-        if self.status != "active":
+        if self.status != "active" or self.touches < 0:
             return "used_up"
-        if self.touches <= 0:
+        if self.touches == 0:
             return "fresh"
         if self.touches < TIRED_TOUCH:
             return "tested"
@@ -355,7 +377,8 @@ class StructuralZone:
         return f"{self.tf}:{self.side}:{_ts_iso(self.swing_ts)}"
 
     def to_dict(self) -> dict:
-        return {
+        from ..finite import sanitize_finite
+        return sanitize_finite({
             "tf": self.tf, "side": self.side, "level": float(self.level),
             "top": float(self.top), "bottom": float(self.bottom),
             "score": float(self.score), "tier": self.tier,
@@ -389,7 +412,7 @@ class StructuralZone:
             "departure_validated": bool(self.departure_validated),
             "is_breaker": bool(self.is_breaker),
             "swept_first": bool(self.swept_first),
-        }
+        })
 
     def describe(self, *, now=None, cluster: bool = False) -> str:
         """``W1 4100, 2.1y old, score 90, 3 touches, unmitigated``.
@@ -400,8 +423,13 @@ class StructuralZone:
         age = _age_d1(self.swing_ts, now) if now is not None \
             else float(self.age_d1)
         word = "unmitigated" if self.status == "active" else self.status
-        out = (f"{self.tf} {self.level:.1f}, {_fmt_age(age)} old, "
-               f"score {self.score:.0f}, {self.touches} touches, {word}")
+        level = f"{self.level:.1f}" if _finite(self.level) else "?"
+        score = f"{self.score:.0f}" if _finite(self.score) else "?"
+        age_txt = _fmt_age(age)
+        if age_txt != "unknown age":
+            age_txt += " old"
+        out = (f"{self.tf} {level}, {age_txt}, "
+               f"score {score}, {self.touches} touches, {word}")
         if cluster:
             out += ", CLUSTER"
         return out
@@ -419,13 +447,15 @@ class ZoneOutcome:
 
 def active_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
     """Tradeable/watchable zones: status active (MAJOR + MINOR)."""
-    return [z for z in zones if z.status == "active"]
+    return [z for z in zones if z.status == "active"
+            and _finite(z.level)]
 
 
 def major_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
     """Active MAJOR zones, score desc."""
     return sorted((z for z in zones
-                   if z.status == "active" and z.tier == "MAJOR"),
+                   if z.status == "active" and z.tier == "MAJOR"
+                   and _finite(z.level) and _finite(z.score)),
                   key=lambda z: -z.score)
 
 
@@ -446,6 +476,18 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     NOT the zone's age: compute() derives it from ``last_tested``
     (falling back to the swing time for never-tested zones).
     """
+    # Degenerate geometry earns nothing: a non-finite level/ATR
+    # zone is corrupt, never MAJOR by TF weight alone (legacy
+    # atr == 0 rows keep the 1.0 ruler fallback).
+    if not _finite(zone.level) or not _finite(zone.atr):
+        zone.confluence = zone.liquidity = zone.round_number = False
+        return 0.0, "noise"
+    if not _finite(age_d1):
+        age_d1 = math.inf      # corrupt age: no recency premium
+    if not _finite(silence_d1):
+        silence_d1 = math.inf  # corrupt silence: long silence
+    age_d1 = max(0.0, float(age_d1))
+    silence_d1 = max(0.0, float(silence_d1))
     atr = zone.atr if zone.atr > 0 else 1.0
     provisional = TF_WEIGHT.get(zone.tf, 0.0)
     # A1 (v2): the v1 term paid +10 per touch (cap +30) — the
@@ -459,9 +501,9 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     # loses significance even if its birthday is recent — graded
     # deduction, never a veto (freshness.py's reaction penalties
     # still apply separately on the decision path).
-    for days, penalty in SILENCE_DECAY_DAYS:
+    for days, penalty in sorted(SILENCE_DECAY_DAYS, reverse=True):
         if silence_d1 > days:
-            provisional += penalty
+            provisional += penalty  # largest applicable tier
             break
     # A3 departure validation (P3 ratio form): where the base
     # width is known, the impulse that left the base is graded
@@ -471,9 +513,10 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     # The ratio is (re)computed here and stashed on the zone —
     # scoring is the only writer, matching the flag precedent.
     width = zone.base_width
-    if width > 0 and zone.departure_atr > 0:
+    if _finite(width) and width > 0 and _finite(zone.departure_atr) \
+            and zone.departure_atr > 0:
         zone.departure_ratio = zone.departure_atr * atr / width
-    if zone.departure_ratio > 0:
+    if _finite(zone.departure_ratio) and zone.departure_ratio > 0:
         if zone.departure_ratio >= DEPARTURE_RATIO_MIN:
             provisional += 15.0
         elif zone.departure_ratio >= 1.0:
@@ -482,13 +525,13 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
             provisional -= 10.0
     else:
         # Legacy fallback: ATR-denominated departure (v2 form).
-        disp = zone.departure_atr if zone.departure_atr > 0 \
-            else zone.displacement_atr
-        if disp >= 2.0:
+        disp = zone.departure_atr if _finite(zone.departure_atr) \
+            and zone.departure_atr > 0 else zone.displacement_atr
+        if _finite(disp) and disp >= 2.0:
             provisional += 15.0
-        elif disp >= 1.0:
+        elif _finite(disp) and disp >= 1.0:
             provisional += 5.0
-        elif zone.departure_atr > 0:
+        elif _finite(zone.departure_atr) and zone.departure_atr > 0:
             provisional -= 10.0
     # A4 (v2): base length grades the departure's quality — a short
     # base precedes a strong departure; a long base weakens it.
@@ -502,7 +545,11 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     for other in others:
         if other is zone or other.status not in ("active", "noise"):
             continue
-        tol = OVERLAP_ATR * max(atr, other.atr if other.atr > 0 else atr)
+        if not _finite(other.level):
+            continue
+        tol = OVERLAP_ATR * max(
+            atr, other.atr if _finite(other.atr) and other.atr > 0
+            else atr)
         if abs(other.level - zone.level) <= tol:
             pool_n += 1
             if other.tf != zone.tf:
@@ -516,7 +563,8 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
         provisional += 10.0
     if round_number:
         provisional += 5.0
-    if zone.volume_ratio is not None and zone.volume_ratio > 1.0:
+    if zone.volume_ratio is not None \
+            and _finite(zone.volume_ratio) and zone.volume_ratio > 1.0:
         provisional += 10.0
     if provisional >= MAJOR_MIN:
         recency = 10.0 if age_d1 < 5 else (5.0 if age_d1 < 20 else 0.0)
@@ -555,7 +603,8 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
     broke THIS transaction still clusters with its sub-zones.
     """
     ordered = sorted((z for z in zones
-                      if z.status in include_statuses),
+                      if z.status in include_statuses
+                      and _finite(z.level)),
                      key=lambda z: z.level)
     groups: list[list] = []
     cur: list = []
@@ -565,8 +614,8 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
             continue
         prev = cur[-1]
         tol = OVERLAP_ATR * max(
-            z.atr if z.atr > 0 else 1.0,
-            prev.atr if prev.atr > 0 else 1.0)
+            z.atr if _finite(z.atr) and z.atr > 0 else 1.0,
+            prev.atr if _finite(prev.atr) and prev.atr > 0 else 1.0)
         if abs(z.level - prev.level) <= tol:
             cur.append(z)
         else:
@@ -584,8 +633,10 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
             "zones": list(g),
             "same_direction": same,
             "conflict": not same,
-            "combined_score": (min(100.0, max(z.score for z in g) + 10.0)
-                               if same else None),
+            "combined_score": (
+                min(100.0, max(
+                    (z.score for z in g if _finite(z.score)),
+                    default=0.0) + 10.0) if same else None),
             "levels": [z.level for z in g],
         })
     return out
@@ -727,7 +778,19 @@ class ZoneStore:
     def _load(self) -> None:
         rows = self._conn.execute("SELECT * FROM zones").fetchall()
         for row in rows:
-            zone = self._row_to_zone(row)
+            try:
+                zone = self._row_to_zone(row)
+            except (TypeError, ValueError, KeyError,
+                    IndexError) as exc:
+                _log.warning("zone store: skipping corrupt row %s",
+                             exc)
+                continue
+            if not (_finite(zone.level) and _finite(zone.top)
+                    and _finite(zone.bottom)):
+                _log.warning(
+                    "zone store: skipping degenerate zone %s",
+                    zone.key)
+                continue
             self._mirror[zone.key] = zone
         for row in self._conn.execute("SELECT key, value FROM meta"):
             # Cursors are TIMESTAMPS (ISO), not frame indices: a
@@ -819,6 +882,9 @@ class ZoneStore:
         Used when the mirror must be rebuilt from disk without a
         full scan — e.g. cache recovery.  Not on the tick path.
         """
+        if not (_finite(price) and _finite(atr) and atr > 0
+                and _finite(radius_atr) and radius_atr >= 0):
+            return []
         lo, hi = price - radius_atr * atr, price + radius_atr * atr
         if self.rtree_available:
             rows = self._conn.execute(
@@ -838,7 +904,10 @@ class ZoneStore:
         Existing keys are skipped (INSERT OR IGNORE).  Mirror
         adopts the inserted rows.
         """
-        zones = list(zones)
+        zones = [z for z in zones
+                 if _finite(z.level) and _finite(z.top)
+                 and _finite(z.bottom) and _finite(z.score)
+                 and _finite(z.atr)]
         if not zones:
             return 0
         inserted = 0
@@ -964,6 +1033,22 @@ class ZoneStore:
         for tf in TF_ORDER:
             frame = frames.get(tf)
             if frame is None or len(frame) < 2 * SWING_N + 5:
+                continue
+            # Degenerate frame = no evidence this transaction: a
+            # NaN/inf/non-positive bar must never insert a zone,
+            # count a touch, or crash persist (SQLite stores NaN
+            # as NULL -> IntegrityError poisoned every refresh).
+            try:
+                ohlc = frame[["open", "high", "low", "close"]] \
+                    .to_numpy(dtype=float)
+            except (TypeError, ValueError, KeyError) as exc:
+                _log.warning(
+                    "zone store: %s frame unreadable (%s), skipped",
+                    tf, exc)
+                continue
+            if not (np.isfinite(ohlc).all() and (ohlc > 0).all()):
+                _log.warning(
+                    "zone store: %s frame degenerate, skipped", tf)
                 continue
             if not frame.index.is_monotonic_increasing:
                 frame = frame.sort_index()
@@ -1162,11 +1247,13 @@ class ZoneStore:
         bars after the swing (``q+1..p``) immediately.  A zone that
         goes terminal inside its own formation window is stored
         with that terminal status (never briefly active)."""
+        if not _finite(price) or float(price) <= 0:
+            return None
         try:
             atr = float(atr14(frame.iloc[:p + 1]))
         except Exception:
             return None
-        if atr <= 0:
+        if not _finite(atr) or atr <= 0:
             return None
         try:
             vol_col = "real_volume" if "real_volume" in frame \
@@ -1259,12 +1346,23 @@ class ZoneStore:
         if zone.status != "active":
             return None, ""
         c, h, l = bar["close"], bar["high"], bar["low"]
-        atr = zone.atr if zone.atr > 0 else 1.0
+        # A degenerate bar is no evidence: it must not count a
+        # touch (NaN close fell into the away branch), sweep, or
+        # move displacement.
+        if not (_finite(c) and _finite(h) and _finite(l)
+                and c > 0 and h > 0 and l > 0
+                and _finite(zone.level) and _finite(zone.top)
+                and _finite(zone.bottom)):
+            return None, ""
+        atr = zone.atr if _finite(zone.atr) and zone.atr > 0 else 1.0
         # Displacement: max excursion AWAY from the zone.
         if zone.side == "resistance":
             exc = (zone.level - l) / atr
         else:
             exc = (h - zone.level) / atr
+        # A near-zero formation ATR makes the ratio overflow to
+        # inf; clamp so departure/displacement stay finite facts.
+        exc = min(exc, 1000.0) if _finite(exc) else 0.0
         if exc > zone.displacement_atr:
             zone.displacement_atr = exc
         # A3: formation departure tracks the same excursion ONLY
@@ -1637,7 +1735,8 @@ class ZoneCache:
         mirror).  Infallible reference swap — the caller persists
         to SQLite BEFORE swapping, so a persist failure never
         leaves a swapped-but-unpersisted cache."""
-        actives = sorted((z for z in zones if z.status == "active"),
+        actives = sorted((z for z in zones if z.status == "active"
+                          and _finite(z.level)),
                          key=lambda z: z.level)
         majors = tuple(z for z in actives if z.tier == "MAJOR")
         with self._lock:
@@ -1662,9 +1761,11 @@ class ZoneCache:
         snap = self._current
         t0 = time.perf_counter()
         try:
-            if atr <= 0:
+            if not (_finite(price) and _finite(atr) and atr > 0
+                    and _finite(radius_atr) and radius_atr >= 0):
                 return snap.version, []
-            lo, hi = price - radius_atr * atr, price + radius_atr * atr
+            lo = price - radius_atr * atr
+            hi = price + radius_atr * atr
             i = bisect.bisect_left(snap.prices, lo)
             j = bisect.bisect_right(snap.prices, hi)
             return snap.version, list(snap.zones[i:j])
@@ -1681,9 +1782,11 @@ class ZoneCache:
         snap = self._current
         t0 = time.perf_counter()
         try:
-            if atr <= 0:
+            if not (_finite(price) and _finite(atr) and atr > 0
+                    and _finite(radius_atr) and radius_atr >= 0):
                 return snap.version, []
-            lo, hi = price - radius_atr * atr, price + radius_atr * atr
+            lo = price - radius_atr * atr
+            hi = price + radius_atr * atr
             i = bisect.bisect_left(snap.major_prices, lo)
             j = bisect.bisect_right(snap.major_prices, hi)
             return snap.version, list(snap.majors[i:j])
@@ -1759,7 +1862,8 @@ def fib_flip_zone_dict(frame, *, direction: int, tf: str,
     if flip_level is None:
         return None
     atr = atr14(frame)
-    if atr is None or atr <= 0:
+    if atr is None or not _finite(atr) or atr <= 0 \
+            or not _finite(flip_level):
         return None
     closes = frame["close"].to_numpy(dtype=float)
     # The flip, in order: a close on the far side, then a close

@@ -426,8 +426,15 @@ def liquidity_pools(df: pd.DataFrame, *, tol_atr: float = 0.5,
     """
     if df is None or len(df) < 10:
         return []
+    # Degenerate params are no evidence: tol=inf pooled every
+    # swing into one fake pool; lookback<=0 tail()s the wrong end.
+    if tol_atr is None or not np.isfinite(tol_atr) or tol_atr < 0:
+        return []
+    if lookback is None or lookback <= 0:
+        return []
+    min_points = max(3, int(min_points or 3))
     atr = _atr(df)
-    if atr <= 0:
+    if not np.isfinite(atr) or atr <= 0:
         return []
     sub = df.tail(lookback)
     highs, lows = find_swings(_arr(sub, "high"), _arr(sub, "low"),
