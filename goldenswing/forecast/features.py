@@ -21,6 +21,7 @@ import pandas as pd
 
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.state import MarketState
+from ._guard import fin as _fin
 
 #: The validated detector configuration (VALIDATION.md): Phase-2
 #: flags + combo A families {relstr, volume, phases}.
@@ -51,8 +52,10 @@ def detector_opinions(states: list[MarketState],
     for t, s in enumerate(states):
         sig = det.evaluate(s)
         if sig is not None:
-            score[t] = sig.score
-            direction[t] = sig.direction
+            sc = _fin(getattr(sig, "score", None))
+            score[t] = sc if sc is not None else 0.0
+            direction[t] = sig.direction \
+                if sig.direction in (1, -1) else 0
             is_sweep[t] = 1.0 if sig.kind == "sweep_reversal" else 0.0
     return pd.DataFrame({"det_score": score, "det_dir": direction,
                          "det_sweep": is_sweep})
@@ -60,9 +63,20 @@ def detector_opinions(states: list[MarketState],
 
 def _age(age: int | None, cap: float) -> float:
     """Normalised age in [0, 1]; unknown age saturates at 1."""
-    if age is None:
+    v = _fin(age)
+    if v is None or v < 0:
         return 1.0
-    return min(float(age), cap) / cap
+    return min(v, cap) / cap
+
+
+def _clip_fin(value, lo, hi):
+    v = _fin(value)
+    return float(np.clip(v, lo, hi)) if v is not None else np.nan
+
+
+def _dir(value) -> float:
+    return float(value) if value in (1, -1) \
+        and not isinstance(value, bool) else 0.0
 
 
 def _zone_dist(state: MarketState, bottom: float, top: float) -> float:
@@ -106,25 +120,31 @@ def build_feature_frame(states: list[MarketState],
         states_cutoff(states, as_of)
     if opinions is None:
         opinions = detector_opinions(states)
+    if len(opinions) != len(states) or not {
+            "det_score", "det_dir", "det_sweep"} <= set(
+                opinions.columns):
+        raise ValueError(
+            "detector opinions do not align with states")
     rows: list[dict] = []
     for t, s in enumerate(states):
         fs = s.features
-        atr = s.atr if s.atr > 0 else np.nan
+        atr_v = _fin(s.atr)
+        atr = atr_v if atr_v is not None and atr_v > 0 else np.nan
         r: dict[str, float] = {}
 
         # ---- reader: structure / trend
-        r["bias"] = float(s.bias)
+        r["bias"] = _fin(s.bias) if _fin(s.bias) is not None else np.nan
         r["trend_ord"] = {"up": 1.0, "down": -1.0}.get(s.trend, 0.0)
         r["struct_age"] = _age(s.structure_event_age, 150.0)
         ev = s.last_structure_event
-        r["last_event_dir"] = float(ev.direction) if ev else 0.0
+        r["last_event_dir"] = _dir(ev.direction) if ev else 0.0
         r["last_event_choch"] = 1.0 if ev and ev.kind == "CHOCH" else 0.0
         r["trend_age"] = _age(
             None if s.trend_since is None else t - s.trend_since, 300.0)
 
         # ---- reader: liquidity / sweeps
         r["sweep_age"] = _age(s.sweep_age, 50.0)
-        r["sweep_dir"] = float(s.last_sweep.direction) if s.last_sweep else 0.0
+        r["sweep_dir"] = _dir(s.last_sweep.direction) if s.last_sweep else 0.0
         r["pool_above_atr"] = (min((s.pools_above[0].price - s.close) / atr, 6.0)
                                if s.pools_above and atr == atr else 6.0)
         r["pool_below_atr"] = (min((s.close - s.pools_below[0].price) / atr, 6.0)
@@ -143,7 +163,7 @@ def build_feature_frame(states: list[MarketState],
         r["ob_dn_dist"] = _nearest_dist_atr(s, -1, "ob")
 
         # ---- reader: premium/discount + regime
-        r["eq_position"] = float(s.eq_position)
+        r["eq_position"] = _clip_fin(s.eq_position, -1.0, 2.0)
         r["zone_premium"] = 1.0 if s.zone == "premium" else 0.0
         r["zone_discount"] = 1.0 if s.zone == "discount" else 0.0
         rng = (s.range_high - s.range_low) / atr \
@@ -152,15 +172,15 @@ def build_feature_frame(states: list[MarketState],
         r["atr_pct"] = s.atr_percentile / 100.0
         r["vol_regime_ord"] = {"compressed": 0.0, "normal": 1.0,
                                "expanded": 2.0}.get(s.vol_regime, 1.0)
-        r["momentum"] = float(np.clip(s.momentum, -3.0, 3.0))
-        r["body_ratio"] = float(np.clip(s.body_ratio, -2.0, 2.0))
+        r["momentum"] = _clip_fin(s.momentum, -3.0, 3.0)
+        r["body_ratio"] = _clip_fin(s.body_ratio, -2.0, 2.0)
 
         # ---- reader: higher timeframe + sessions
-        r["daily_bias"] = float(s.daily_bias)
+        r["daily_bias"] = _fin(s.daily_bias) if _fin(s.daily_bias) is not None else np.nan
         r["daily_trend_ord"] = {"up": 1.0, "down": -1.0}.get(s.daily_trend, 0.0)
         for sess in _SESSIONS:
             r[f"sess_{sess}"] = 1.0 if s.session == sess else 0.0
-        r["killzone"] = 1.0 if s.killzone else 0.0
+        r["killzone"] = 1.0 if s.killzone is True else 0.0
         if np.isfinite(s.session_high) and np.isfinite(s.session_low) \
                 and s.session_high > s.session_low:
             r["session_pos"] = float(np.clip(
@@ -170,10 +190,10 @@ def build_feature_frame(states: list[MarketState],
             r["session_pos"] = 0.5
 
         # ---- detector opinion (Combo A)
-        r["det_score"] = float(opinions["det_score"].iloc[t])
-        r["det_dir"] = float(opinions["det_dir"].iloc[t])
+        r["det_score"] = _clip_fin(opinions["det_score"].iloc[t], 0.0, 100.0)
+        r["det_dir"] = _dir(opinions["det_dir"].iloc[t])
         r["det_signed"] = r["det_score"] * r["det_dir"]
-        r["det_sweep"] = float(opinions["det_sweep"].iloc[t])
+        r["det_sweep"] = 1.0 if opinions["det_sweep"].iloc[t] == 1 else 0.0
 
         if fs is not None:
             # ---- phases (AMD) — one-hot + age + event direction
@@ -183,11 +203,11 @@ def build_feature_frame(states: list[MarketState],
             if ph not in _PHASES:
                 r["phase_unknown"] = 1.0
             r["phase_age"] = _age(fs.phase.phase_age, 200.0)
-            r["phase_event_dir"] = float(fs.phase.event_direction)
+            r["phase_event_dir"] = _dir(fs.phase.event_direction)
 
             # ---- combo A: relative strength
             rs = fs.relstr
-            r["rs_available"] = 1.0 if rs.available else 0.0
+            r["rs_available"] = 1.0 if rs.available is True else 0.0
             r["rs_score"] = float(rs.score) if rs.available else np.nan
             r["rs_silver_pct"] = rs.silver.percentile / 100.0
             r["rs_silver_trend"] = float(rs.silver.trend)
@@ -196,7 +216,7 @@ def build_feature_frame(states: list[MarketState],
 
             # ---- combo A: volume
             v = fs.volume
-            r["vol_available"] = 1.0 if v.available else 0.0
+            r["vol_available"] = 1.0 if v.available is True else 0.0
             r["rvol"] = float(np.clip(v.rvol, 0.0, 5.0)) if v.available else np.nan
             r["climax"] = 1.0 if v.climax else 0.0
             r["climax_reversal"] = float(v.climax_reversal)
@@ -210,7 +230,7 @@ def build_feature_frame(states: list[MarketState],
             r["bb_pct_b"] = float(np.clip(b.pct_b, -0.5, 1.5)) \
                 if np.isfinite(b.pct_b) else np.nan
             r["bb_bw_pct"] = b.bw_percentile / 100.0
-            r["bb_squeeze"] = 1.0 if b.squeeze else 0.0
+            r["bb_squeeze"] = 1.0 if b.squeeze is True else 0.0
             r["bb_walk"] = float(b.walk)
             r["bb_rejection"] = float(b.rejection)
 
@@ -238,4 +258,6 @@ def build_feature_frame(states: list[MarketState],
 
     X = pd.DataFrame(rows)
     X.index = pd.RangeIndex(len(states))
-    return X
+    # Corrupt magnitudes are absent (imputer's job), never an
+    # infinite feature the scaler turns into NaN-everywhere.
+    return X.replace([np.inf, -np.inf], np.nan)

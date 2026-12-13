@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ._guard import fin as _fin, rank100
 from .calibration import magnitude_block
 from .mtf import (
     BUNDLE_VERSION,
@@ -62,7 +63,15 @@ class ForecastRanks:
     model_probs: dict = field(default_factory=dict)
 
     def rank(self, horizon: int, direction: str) -> float:
-        return float(self.ranks.get(horizon, {}).get(direction, float("nan")))
+        if direction not in ("up", "dn") \
+                or not isinstance(self.ranks, dict):
+            return float("nan")
+        pair = self.ranks.get(horizon) or self.ranks.get(
+            str(horizon))
+        if not isinstance(pair, dict):
+            return float("nan")
+        v = rank100(pair.get(direction))
+        return v if v is not None else float("nan")
 
 
 def notable(
@@ -74,6 +83,10 @@ def notable(
     alert; longer horizons are displayed by format_forecast_alert but
     never trigger one on their own.
     """
+    th = rank100(threshold)
+    if th is None:
+        return None
+    threshold = th
     best: tuple[str, int, float] | None = None
     for h in ALERT_HORIZONS:
         for direction in ("up", "dn"):
@@ -98,7 +111,9 @@ def format_forecast_alert(ranks: ForecastRanks,
     parts = []
     for h in ranks.horizons:
         up, dn = ranks.rank(h, "up"), ranks.rank(h, "dn")
-        parts.append(f"{_horizon_label(h)} up {up:.0f} / dn {dn:.0f}")
+        up_s = f"{up:.0f}" if np.isfinite(up) else "—"
+        dn_s = f"{dn:.0f}" if np.isfinite(dn) else "—"
+        parts.append(f"{_horizon_label(h)} up {up_s} / dn {dn_s}")
     top = headline if headline is not None else notable(ranks)
     headline_txt = (
         f"big-move rank {top[2]:.0f} {top[0].upper()} "
@@ -107,6 +122,8 @@ def format_forecast_alert(ranks: ForecastRanks,
     return (
         "🔮 FORECAST — not a trade signal, not an order\n"
         f"XAUUSD {ranks.close:,.1f} @ {ranks.bar_time} — {headline_txt}\n"
+        if _fin(ranks.close) is not None else
+        f"XAUUSD — @ {ranks.bar_time} — {headline_txt}\n"
         + " · ".join(parts)
         + "\nRanks, not probabilities: uncalibrated ensemble scores."
     )

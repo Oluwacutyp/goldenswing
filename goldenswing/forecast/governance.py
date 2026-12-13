@@ -26,10 +26,13 @@ fail-closed: live use needs all four gates PASS.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import numpy as np
+
+from ._guard import count as _count_exact
+from ._guard import fin as _fin
+from ._guard import pos_int as _pos_int
 
 GATE_SET_VERSION = "p5-gates-v1"
 
@@ -71,9 +74,22 @@ def chronological_split(n: int, holdout_frac: float = 0.20,
     is a leak, not training data. Returns (train_idx,
     holdout_idx) as sorted int arrays.
     """
-    if n <= 0:
+    h = _pos_int(horizon)
+    frac = _fin(holdout_frac)
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n <= 0:
         raise ValueError("cannot split: no rows")
-    cut = int(n * (1.0 - holdout_frac))
+    if h is None:
+        raise ValueError(
+            f"cannot split: horizon {horizon!r} is not a "
+            "positive bar count (a negative horizon inverts "
+            "the purge into a leak)")
+    horizon = h
+    if frac is None or not 0.0 < frac < 1.0:
+        raise ValueError(
+            f"cannot split: holdout_frac {holdout_frac!r} is "
+            "not inside (0, 1)")
+    cut = int(n * (1.0 - frac))
     if cut <= horizon:
         raise ValueError(
             f"cannot split {n} rows: too few for a "
@@ -106,9 +122,18 @@ def anchored_split(n: int, holdout_start: int, horizon: int = 24
     where the frame has not grown; it only stops the holdout from
     drifting once it has.
     """
-    if n <= 0:
+    h = _pos_int(horizon)
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n <= 0:
         raise ValueError("cannot split: no rows")
-    if not 0 < holdout_start < n:
+    if h is None:
+        raise ValueError(
+            f"cannot split: horizon {horizon!r} is not a "
+            "positive bar count")
+    horizon = h
+    if isinstance(holdout_start, bool) or not isinstance(
+            holdout_start, (int, np.integer)) \
+            or not 0 < holdout_start < n:
         raise ValueError(
             f"cannot split {n} rows: holdout start {holdout_start} "
             "is not inside the frame")
@@ -126,8 +151,21 @@ def validate_split(train_idx, holdout_idx, horizon: int = 24
     """Raise ValueError unless the split is chronological and
     horizon-purged. A shuffled split fails here — it is not a
     chronological holdout, however good its score looks."""
-    train = np.asarray(train_idx)
-    hold = np.asarray(holdout_idx)
+    if _pos_int(horizon) is None:
+        raise ValueError(
+            f"split horizon {horizon!r} is not a positive bar "
+            "count — a negative horizon inverts the purge")
+    try:
+        train = np.asarray(train_idx, dtype=float)
+        hold = np.asarray(holdout_idx, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("split indices are not numeric") from exc
+    for arr, name in ((train, "train"), (hold, "holdout")):
+        if arr.ndim != 1 or not np.isfinite(arr).all() \
+                or (arr < 0).any() \
+                or not (arr == np.floor(arr)).all():
+            raise ValueError(
+                f"split {name} indices must be non-negative ints")
     if len(train) == 0 or len(hold) == 0:
         raise ValueError("split is empty: no train or no holdout rows")
     if len(np.intersect1d(train, hold)):
@@ -151,15 +189,13 @@ def _unit(value) -> bool:
     """A measured rate/AUC/ECE: finite and inside [0, 1].
     NaN comparisons are all False, so an unguarded gate PASSes
     on NaN — measured 2026-12-12, all four gates live on NaN."""
-    return (isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value) and 0.0 <= value <= 1.0)
+    v = _fin(value)
+    return v is not None and 0.0 <= v <= 1.0
 
 
 def _count(value) -> bool:
-    return (isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value) and value >= 0)
+    # Exact counts only: 50.5 holdout rows is not a measurement.
+    return _count_exact(value) is not None
 
 
 def _gate(name: str, verdict: str, detail: str,
@@ -169,7 +205,7 @@ def _gate(name: str, verdict: str, detail: str,
 
 
 def _oos_gate(oos) -> dict:
-    if oos is None:
+    if oos is None or not isinstance(oos, dict):
         return _gate("out_of_sample", UNMEASURED,
                      "no out-of-sample measurement")
     n = oos.get("n_holdout")
@@ -178,7 +214,7 @@ def _oos_gate(oos) -> dict:
     horizon = oos.get("horizon")
     measured = {"n_holdout": n, "auc_up": auc_up, "auc_dn": auc_dn,
                 "horizon": horizon}
-    if horizon is not None and horizon != GATES.oos_horizon:
+    if _pos_int(horizon) != GATES.oos_horizon:
         return _gate("out_of_sample", FAIL,
                      f"measured at horizon {horizon}, "
                      f"gate is {GATES.oos_horizon}", measured)
@@ -200,7 +236,7 @@ def _oos_gate(oos) -> dict:
 
 
 def _calibration_gate(calibration) -> dict:
-    if calibration is None:
+    if calibration is None or not isinstance(calibration, dict):
         return _gate("calibration", UNMEASURED,
                      "no calibration measurement")
     n = calibration.get("n")
@@ -220,7 +256,7 @@ def _calibration_gate(calibration) -> dict:
 
 
 def _friction_gate(friction) -> dict:
-    if friction is None:
+    if friction is None or not isinstance(friction, dict):
         return _gate("friction", UNMEASURED,
                      "no friction measurement")
     n = friction.get("n_signals")
@@ -256,10 +292,12 @@ def _friction_gate(friction) -> dict:
 
 
 def _stability_gate(stability) -> dict:
-    if stability is None:
+    if stability is None or not isinstance(stability, dict):
         return _gate("stability", UNMEASURED,
                      "no stability measurement")
-    chunks = stability.get("chunks") or []
+    chunks = stability.get("chunks")
+    if not isinstance(chunks, (list, tuple)):
+        chunks = []
     measured = {"chunks": chunks,
                 "pooled_auc": stability.get("pooled_auc")}
     if len(chunks) < GATES.stability_chunks:
@@ -267,6 +305,10 @@ def _stability_gate(stability) -> dict:
                      f"{len(chunks)} chunks < {GATES.stability_chunks}",
                      measured)
     for i, chunk in enumerate(chunks):
+        if not isinstance(chunk, dict):
+            return _gate("stability", FAIL,
+                         f"chunk {i}: not a measurement",
+                         measured)
         n = chunk.get("n")
         auc = chunk.get("auc")
         if not _count(n) or n < GATES.stability_min_chunk_n:
@@ -324,6 +366,8 @@ def live_use_decision(verdict: dict) -> str:
     judgment. A failing verdict blocks live use until the
     forecast is fixed. There is no shadow outcome.
     """
-    if verdict.get("live_allowed") and verdict.get("status") == "live":
+    if isinstance(verdict, dict) \
+            and verdict.get("live_allowed") is True \
+            and verdict.get("status") == "live":
         return "live"
     return "blocked"

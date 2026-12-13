@@ -90,11 +90,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._guard import count as _count
+from ._guard import fin as _fin2
+from ._guard import pos_int
+from ._guard import unit as _unit
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
-from .mtf import (FEATURE_SET, _atr, build_mtf_frame,
-                  close_stamped_frames, last_mtf_row)
-from .outlook import (DEADBAND_SIGMA, INTERVAL_COVERAGE,
-                      TRAINED_METHOD)
+from .mtf import FEATURE_SET, _atr, build_mtf_frame, close_stamped_frames, last_mtf_row
+from .outlook import DEADBAND_SIGMA, INTERVAL_COVERAGE, TRAINED_METHOD
 
 #: Artifact format version (the per-horizon method stamp is
 #: outlook.TRAINED_METHOD, the same string).
@@ -149,13 +151,7 @@ _Q_HI = 1.0 - _Q_LO
 
 
 def _f(value: Any) -> float | None:
-    try:
-        if value is None:
-            return None
-        out = float(value)
-        return out if math.isfinite(out) else None
-    except (TypeError, ValueError):
-        return None
+    return _fin2(value)
 
 
 def _r(value: float | None, nd: int = 2) -> float | None:
@@ -209,16 +205,25 @@ def _forward_arrays(h1: pd.DataFrame, horizon: int):
     run_dn = np.full(n, np.nan)
     if n <= horizon or horizon <= 0:
         return ret, run_up, run_dn
-    close = h1["close"].to_numpy(dtype=float)
-    high = h1["high"].to_numpy(dtype=float)
-    low = h1["low"].to_numpy(dtype=float)
+    from ._guard import frame_arrays
+    arrays, sound = frame_arrays(h1)
+    if arrays is None:
+        return ret, run_up, run_dn
+    close, high, low = arrays["close"], arrays["high"], arrays["low"]
     rmax = pd.Series(high).rolling(horizon).max().to_numpy()
     rmin = pd.Series(low).rolling(horizon).min().to_numpy()
     base = close[:-horizon]
     ret[:-horizon] = (close[horizon:] / base - 1.0) * 100.0
     run_up[:-horizon] = rmax[horizon:] - base
     run_dn[:-horizon] = base - rmin[horizon:]
-    ok = np.isfinite(ret) & np.isfinite(run_up) & np.isfinite(run_dn)
+    # Corrupt bar anywhere in [t, t+horizon] voids the outcome.
+    corrupt = np.concatenate([[0], np.cumsum(~sound)])
+    window_sound = (corrupt[horizon + 1:n + 1]
+                    - corrupt[:n - horizon]) == 0 \
+        if n > horizon else np.zeros(0, dtype=bool)
+    ok = np.isfinite(ret) & np.isfinite(run_up) \
+        & np.isfinite(run_dn)
+    ok[:-horizon] &= window_sound[:len(ok) - horizon]
     ret[~ok] = np.nan
     run_up[~ok] = np.nan
     run_dn[~ok] = np.nan
@@ -231,7 +236,13 @@ def _slice_frames(frames: dict, through) -> dict:
     nothing downstream can read past it."""
     if through is None:
         return dict(frames)
-    ts = pd.Timestamp(through)
+    try:
+        ts = pd.Timestamp(through)
+    except Exception as exc:
+        raise ValueError(
+            f"training cutoff {through!r} unparseable") from exc
+    if pd.isna(ts):
+        raise ValueError("training cutoff is NaT — refused")
     out = {}
     for tf, frame in (frames or {}).items():
         if frame is None or len(frame) == 0:
@@ -320,6 +331,10 @@ def _horizon_entry(X: pd.DataFrame, Xv: np.ndarray,
     labeled rows fall below the floor (the artifact records the
     horizon as absent — F1 keeps answering it)."""
     pos = h1.index.get_indexer(X.index)
+    if (pos < 0).any():
+        # A feature row with no H1 bar read the LAST bar's
+        # outcome (pos=-1 wrap) — leakage by index arithmetic.
+        return None
     close = h1["close"].to_numpy(dtype=float)
     ret_all, run_up_all, run_dn_all = _forward_arrays(h1, horizon)
     ret = ret_all[pos]
@@ -530,20 +545,27 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
                        f"{artifact.get('feature_set')!r} != "
                        f"{FEATURE_SET!r}")
     feats = artifact.get("features")
-    if not isinstance(feats, list) or not feats:
-        return False, "artifact has no feature list"
+    if not isinstance(feats, list) or not feats \
+            or not all(isinstance(f, str) and f for f in feats) \
+            or len(set(feats)) != len(feats):
+        return False, "artifact has no clean feature list"
     horizons = artifact.get("horizons")
     if not isinstance(horizons, dict) or not horizons:
         return False, "artifact has no horizons"
     for h, entry in horizons.items():
+        if pos_int(h) is None and not (
+                isinstance(h, str) and h.isdigit()):
+            return False, f"artifact horizon key {h!r} is junk"
         if not isinstance(entry, dict) \
                 or entry.get("dir_model") is None:
             return False, f"artifact horizon {h} lacks a model"
-    try:
-        pd.Timestamp(artifact.get("trained_through"))
-        pd.Timestamp(artifact.get("trained_at"))
-    except Exception:  # noqa: BLE001 — unparseable stamp is invalid
-        return False, "artifact stamps unparseable"
+    for stamp_key in ("trained_through", "trained_at"):
+        try:
+            stamp = pd.Timestamp(artifact.get(stamp_key))
+        except Exception:  # noqa: BLE001
+            return False, "artifact stamps unparseable"
+        if pd.isna(stamp):
+            return False, f"artifact {stamp_key} is missing/NaT"
     return True, "artifact valid"
 
 
@@ -589,7 +611,13 @@ def retrain_accrual(artifact: dict | None, h1_index,
                    reason=f"artifact invalid ({reason}) — retraining")
         return acc
     through = pd.Timestamp(artifact["trained_through"])
-    idx = pd.DatetimeIndex(h1_index)
+    try:
+        idx = pd.DatetimeIndex(h1_index)
+    except Exception:  # noqa: BLE001
+        acc.update(cause="invalid",
+                   reason="h1 index unparseable — retraining")
+        return acc
+    idx = idx[~idx.isna()].unique()
     if idx.tz is not None and through.tzinfo is None:
         through = through.tz_localize("UTC")
     elif idx.tz is None and through.tzinfo is not None:
@@ -598,8 +626,23 @@ def retrain_accrual(artifact: dict | None, h1_index,
     # equals it and is genuinely new — count >=, not >.
     new_bars = int((idx >= through).sum())
     trained_at = pd.Timestamp(artifact["trained_at"])
-    age_days = (pd.Timestamp(now) - trained_at).total_seconds() \
-        / 86400.0
+    now_ts = pd.Timestamp(now)
+    if pd.isna(now_ts):
+        acc.update(cause="invalid",
+                   reason="now is NaT — retraining")
+        return acc
+    if (now_ts.tzinfo is None) != (trained_at.tzinfo is None):
+        # Engine convention is UTC; align, never crash /status.
+        if now_ts.tzinfo is None:
+            now_ts = now_ts.tz_localize("UTC")
+        else:
+            trained_at = trained_at.tz_localize("UTC")
+    age_days = (now_ts - trained_at).total_seconds() / 86400.0
+    if age_days < 0:
+        acc.update(cause="invalid",
+                   reason="artifact trained_at is in the future "
+                          "— retraining")
+        return acc
     acc.update(new_bars=new_bars, age_days=round(age_days, 1),
                trained_through=str(artifact["trained_through"]))
     # ── calibration evidence (reported always; verdict below) ──
@@ -611,8 +654,10 @@ def retrain_accrual(artifact: dict | None, h1_index,
             if any(cals.get(name) is None for name in CLASSES):
                 continue
             _ok, info = book.graduated(h)
-            n = int(info.get("n") or 0)
-            ece = info.get("ece")
+            if not isinstance(info, dict):
+                continue
+            n = _count(info.get("n")) or 0
+            ece = _unit(info.get("ece"))
             outside = (n >= GRAD_MIN_N and ece is not None
                        and ece > GRAD_MAX_ECE)
             cal["horizons"][h] = {"n": n, "ece": ece,
@@ -677,8 +722,13 @@ def direction_class(ret_pct: float | None,
     ret = _f(ret_pct)
     if ret is None:
         return None
-    db = abs(float(deadband_pct)) if deadband_pct is not None \
-        else 0.0
+    if deadband_pct is None:
+        db = 0.0
+    else:
+        db_v = _f(deadband_pct)
+        if db_v is None:
+            return None  # unknown deadband: unmeasurable
+        db = abs(db_v)
     if ret > db:
         return "up"
     if ret < -db:
@@ -704,70 +754,136 @@ class ProbabilityBook:
     book."""
 
     def __init__(self, data: dict | None = None) -> None:
-        self.data: dict[str, Any] = data or {"horizons": {}}
+        # Persisted book is untrusted: keep only consistent
+        # slots. A slot whose stated n disagrees with its cells
+        # (forged n=60 over one statement's 3 cells) must not
+        # graduate — n is RECOMPUTED from the cells, and cells
+        # with hits/sum outside their count are dropped.
+        clean: dict[str, Any] = {"horizons": {}}
+        horizons = data.get("horizons") if isinstance(data, dict) \
+            else None
+        if isinstance(horizons, dict):
+            for h, sources in horizons.items():
+                if not (isinstance(h, str) and h.isdigit()) \
+                        or not isinstance(sources, dict):
+                    continue
+                clean_h: dict[str, Any] = {}
+                for source, slot in sources.items():
+                    if source not in ("trained", "empirical") \
+                            or not isinstance(slot, dict):
+                        continue
+                    cells_in = slot.get("cells")
+                    if not isinstance(cells_in, dict):
+                        continue
+                    cells: dict[str, Any] = {}
+                    for key, cell in cells_in.items():
+                        if not isinstance(cell, dict):
+                            continue
+                        parts = str(key).split("|")
+                        if len(parts) != 2 or parts[0] not in CLASSES \
+                                or not parts[1].isdigit() \
+                                or not 0 <= int(parts[1]) < PROB_BINS:
+                            continue
+                        n_c = _count(cell.get("n"))
+                        hits = _count(cell.get("hits"))
+                        total = _f(cell.get("sum"))
+                        if n_c is None or hits is None \
+                                or total is None or hits > n_c \
+                                or not 0.0 <= total <= n_c:
+                            continue
+                        if n_c:
+                            cells[str(key)] = {
+                                "n": n_c, "hits": hits,
+                                "sum": round(total, 4)}
+                    # Statements = cell_n / 3 classes each; a
+                    # partial statement never folded (see add),
+                    # so inconsistent residue drops whole.
+                    cell_n = sum(c["n"] for c in cells.values())
+                    if cell_n and cell_n % len(CLASSES) == 0:
+                        clean_h[source] = {
+                            "n": cell_n // len(CLASSES),
+                            "cells": cells}
+                if clean_h:
+                    clean["horizons"][h] = clean_h
+        self.data = clean
 
     def add(self, horizon: int, source: str, probs: dict,
             realized: str | None) -> bool:
-        """Fold one resolved stated forecast.  Returns False
+        """Fold one resolved stated forecast. Returns False
         (folds nothing) when the source or outcome is unusable —
-        a statement without a measurable outcome is not data."""
-        if source not in ("trained", "empirical") \
-                or realized not in CLASSES:
+        a statement without a measurable outcome is not data.
+        All three class probabilities must be real probabilities
+        in [0, 1]: a partial statement (only "up" stated) or a
+        clamped 5.0 used to fold and count toward graduation."""
+        h = pos_int(horizon)
+        if h is None or source not in ("trained", "empirical") \
+                or realized not in CLASSES \
+                or not isinstance(probs, dict):
+            return False
+        vals = {cls: _unit(probs.get(cls)) for cls in CLASSES}
+        if any(v is None for v in vals.values()):
             return False
         slot = self.data["horizons"].setdefault(
-            str(int(horizon)), {}).setdefault(
+            str(h), {}).setdefault(
                 source, {"n": 0, "cells": {}})
-        folded = False
         for cls in CLASSES:
-            p = _f((probs or {}).get(cls))
-            if p is None:
-                continue
-            p = min(1.0, max(0.0, p))
+            p = float(vals[cls])
             b = min(PROB_BINS - 1, int(p * PROB_BINS))
             cell = slot["cells"].setdefault(
                 f"{cls}|{b}", {"n": 0, "hits": 0, "sum": 0.0})
             cell["n"] += 1
             cell["sum"] = round(cell["sum"] + p, 4)
             cell["hits"] += 1 if realized == cls else 0
-            folded = True
-        if folded:
-            slot["n"] += 1
-        return folded
+        slot["n"] += 1
+        return True
 
     def _source_view(self, slot: dict) -> dict:
         cells = (slot or {}).get("cells") or {}
         total_n = 0
         err = 0.0
         for cell in cells.values():
-            n = int(cell.get("n") or 0)
-            if not n:
+            if not isinstance(cell, dict):
                 continue
-            stated = float(cell.get("sum") or 0.0) / n
-            realized = float(cell.get("hits") or 0) / n
+            n = _count(cell.get("n")) or 0
+            hits = _count(cell.get("hits"))
+            total = _f(cell.get("sum"))
+            if not n or hits is None or total is None \
+                    or hits > n or not 0.0 <= total <= n:
+                continue
+            stated = total / n
+            realized = hits / n
             err += abs(stated - realized) * n
             total_n += n
+        # n recomputed from cells, never the stored claim.
+        n_stmt = total_n // len(CLASSES) \
+            if total_n % len(CLASSES) == 0 else 0
         return {
-            "n": int((slot or {}).get("n") or 0),
-            "ece": (round(err / total_n, 4) if total_n else None),
+            "n": n_stmt,
+            "ece": (round(err / total_n, 4)
+                    if total_n and n_stmt else None),
             "cell_n": total_n,
         }
 
     def view(self) -> dict[str, Any]:
         horizons: dict[str, Any] = {}
         for h, sources in (self.data.get("horizons") or {}).items():
+            if not isinstance(sources, dict):
+                continue
             horizons[str(h)] = {
                 source: self._source_view(slot)
-                for source, slot in (sources or {}).items()}
+                for source, slot in sources.items()
+                if isinstance(slot, dict)}
         return {"horizons": horizons}
 
     def graduated(self, horizon: int) -> tuple[bool, dict]:
         """The graduation gate for one horizon, trained source
         only: enough live resolutions AND a live calibration
-        error at or under the bound.  Returns (ok, {n, ece,
+        error at or under the bound. Returns (ok, {n, ece,
         gates}) — the numbers travel with the verdict so the
         record can say WHY a horizon did or did not switch."""
-        view = self.view()["horizons"].get(str(int(horizon))) \
-            or {}
+        h = pos_int(horizon)
+        view = self.view()["horizons"].get(str(h)) or {} \
+            if h is not None else {}
         trained = view.get("trained") or {}
         n = int(trained.get("n") or 0)
         ece = trained.get("ece")
@@ -789,10 +905,13 @@ def stated_probabilities(outlook: dict | None) -> dict:
     out: dict[str, Any] = {}
     if not isinstance(outlook, dict):
         return out
-    for key, ho in (outlook.get("horizons") or {}).items():
+    horizons = outlook.get("horizons")
+    for key, ho in (horizons if isinstance(horizons, dict)
+                    else {}).items():
         if not isinstance(ho, dict):
             continue
-        probs = ho.get("probabilities") or {}
+        probs = ho.get("probabilities")
+        probs = probs if isinstance(probs, dict) else {}
         shadow = ho.get("trained_shadow")
         entry = None
         if ho.get("method") == TRAINED_METHOD \
@@ -812,7 +931,8 @@ def stated_probabilities(outlook: dict | None) -> dict:
                      "up": probs.get("up"), "dn": probs.get("dn"),
                      "neutral": probs.get("neutral"),
                      "deadband_pct": ho.get("deadband_pct")}
-        if entry is not None and entry["up"] is not None:
+        if entry is not None and all(
+                _unit(entry[c]) is not None for c in CLASSES):
             out[str(key)] = entry
     return out
 
@@ -825,8 +945,9 @@ def render_prob_book_lines(book_view: dict,
     empirical source's standing beside it.  Numbers first, the
     gates stated once."""
     horizons = (book_view or {}).get("horizons") or {}
-    keys = sorted(set(horizons) | {str(h) for h in states},
-                  key=lambda k: int(k))
+    keys = sorted(
+        {k for k in set(horizons) | {str(h) for h in states}
+         if str(k).isdigit()}, key=lambda k: int(k))
     lines = ["  probability book (F2 — stated vs realized):"]
     any_line = False
     from .outlook import tag_for
@@ -899,7 +1020,7 @@ class TrainedOutlook:
             return self._artifact, "artifact cached"
         try:
             artifact = joblib.load(self.path)
-        except Exception as exc:  # noqa: BLE001 — loader honesty
+        except Exception as exc:  # noqa: BLE001
             self._artifact, self._mtime = None, None
             self._note = f"artifact unloadable: {exc}"
             return None, self._note
@@ -926,9 +1047,13 @@ class TrainedOutlook:
         calibrators = entry.get("dir_calibrators") or {}
         if any(calibrators.get(name) is None for name in CLASSES):
             return None, None, {}
+        if any(_unit(raw[name]) is None for name in CLASSES):
+            return None, None, {}
         mapped = {name: _apply_isotonic(calibrators[name],
                                         raw[name])
                   for name in CLASSES}
+        if any(_unit(mapped[name]) is None for name in CLASSES):
+            return None, None, {}
         total = sum(mapped.values())
         if total <= 0:
             return None, None, {}
@@ -947,7 +1072,10 @@ class TrainedOutlook:
             for j, cls in enumerate(bm.classes_):
                 if int(cls) == 1:
                     raw_b = float(bp[j])
-            large[side] = round(_apply_isotonic(cal, raw_b), 4)
+            mapped_b = _apply_isotonic(cal, raw_b) \
+                if _unit(raw_b) is not None else None
+            large[side] = round(mapped_b, 4) \
+                if _unit(mapped_b) is not None else None
         shadow = {
             "state": "shadow",
             "up": probs["up"], "dn": probs["dn"],
@@ -975,12 +1103,17 @@ class TrainedOutlook:
         scoring of the same frames costs ~10ms, not another
         ~300ms frame build — D7)."""
         artifact, _note = self.artifact()
-        if artifact is None or close is None:
+        close_v = _f(close)
+        if artifact is None or close_v is None or close_v <= 0:
             return {}
+        close = close_v
+        atr = _f(atr)
+        if atr is not None and atr <= 0:
+            atr = None
         try:
             row = X_row if X_row is not None \
                 else last_mtf_row(frames)
-        except Exception:  # noqa: BLE001 — F1 stands
+        except Exception:  # noqa: BLE001
             return {}
         if len(row) == 0:
             return {}
@@ -1007,9 +1140,20 @@ class TrainedOutlook:
             if shadow is not None:
                 shadow["trained_at"] = artifact.get("trained_at")
                 shadow["train_window"] = window
-            quantiles = entry["quantiles"]
-            qs = sorted(float(quantiles[a].predict(row)[0])
-                        for a in (_Q_LO, 0.5, _Q_HI))
+            try:
+                quantiles = entry["quantiles"]
+                qs_raw = [float(quantiles[a].predict(row)[0])
+                          for a in (_Q_LO, 0.5, _Q_HI)]
+                exc_raw = {side: float(
+                    entry["exc_models"][side].predict(row)[0])
+                    for side in ("up", "dn")}
+            except Exception:  # noqa: BLE001, S112 — horizon absent
+                continue
+            if not all(math.isfinite(q) for q in qs_raw) \
+                    or not all(math.isfinite(v)
+                               for v in exc_raw.values()):
+                continue
+            qs = sorted(qs_raw)
             q_lo, med, q_hi = qs
             deadband = float(entry.get("deadband_pct") or 0.0)
             if med > deadband:
@@ -1020,9 +1164,8 @@ class TrainedOutlook:
                 direction = "NEUTRAL"
             eff_dir = direction.lower() \
                 if direction in ("UP", "DOWN") else "up"
-            exc = {side: max(0.0, float(
-                entry["exc_models"][side].predict(row)[0]))
-                for side in ("up", "dn")}
+            exc = {side: max(0.0, exc_raw[side])
+                   for side in ("up", "dn")}
             fav_src = exc["up"] if eff_dir == "up" else exc["dn"]
             adv_src = exc["dn"] if eff_dir == "up" else exc["up"]
             point = close * (1.0 + med / 100.0)

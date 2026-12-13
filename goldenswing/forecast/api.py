@@ -27,6 +27,8 @@ import numpy as np
 import pandas as pd
 
 from ..backtest.data import REPO_ROOT
+from ._guard import fin as _fin
+from ._guard import pos_int, prob_array, rank100
 from .labels import spec_for
 
 DEFAULT_BUNDLE = REPO_ROOT / "data" / "forecast_models.joblib"
@@ -59,8 +61,15 @@ class HorizonScores:
     rank_dn: np.ndarray
 
     def rank(self, direction: int, t: int) -> float:
+        if direction not in (1, -1) or isinstance(direction, bool):
+            return float("nan")
+        if isinstance(t, bool) or not isinstance(t, (int, np.integer)):
+            return float("nan")
         series = self.rank_up if direction == 1 else self.rank_dn
-        return float(series[t]) if 0 <= t < len(series) else float("nan")
+        if not 0 <= t < len(series):
+            return float("nan")
+        v = rank100(series[t])
+        return v if v is not None else float("nan")
 
 
 @dataclass
@@ -85,8 +94,11 @@ class ForecastTable:
         at bar ``t`` sits in the top ``top_pct`` of their history,
         e.g. ``big-move rank high @1d (top 8%), @3d (top 4%)``.
         None when no horizon qualifies — silence over decoration."""
+        top = _fin(top_pct)
+        if top is None or not 0.0 < top <= 100.0:
+            return None
         hits = [(h, r) for h, r in self.ranks_at(direction, t)
-                if r >= 100.0 - top_pct]
+                if r >= 100.0 - top]
         if not hits:
             return None
         hits.sort()                      # cite short -> long horizon
@@ -105,6 +117,11 @@ class MultiHorizonScorer:
     def __init__(self, bundle: dict, states):
         from .features import build_feature_frame
         X = build_feature_frame(states)
+        if not isinstance(bundle, dict) \
+                or not isinstance(bundle.get("features"), list) \
+                or not all(isinstance(c, str)
+                           for c in bundle["features"]):
+            raise ValueError("bundle has no clean feature list")
         cols = list(bundle["features"])
         for c in cols:
             if c not in X.columns:
@@ -114,7 +131,12 @@ class MultiHorizonScorer:
         entries: dict[int, dict] = {}
         if isinstance(bundle.get("horizons"), dict):
             for key, entry in bundle["horizons"].items():
-                entries[int(key)] = entry
+                h = pos_int(key)
+                if h is None and isinstance(key, str) \
+                        and key.isdigit():
+                    h = int(key)
+                if h is not None and isinstance(entry, dict):
+                    entries[h] = entry
         if not entries and "models" in bundle:
             entries[72] = {"models": bundle["models"]}   # legacy bundle
 
@@ -122,10 +144,19 @@ class MultiHorizonScorer:
         for h, entry in sorted(entries.items()):
             probs: dict[str, np.ndarray] = {}
             for dname in ("up", "dn"):
-                models = entry["models"][dname]
-                ps = [np.asarray(m.predict_proba(Xv), dtype=float)[:, 1]
-                      for m in models.values()]
-                probs[dname] = np.mean(ps, axis=0) if ps else \
+                models = (entry.get("models") or {}).get(dname)
+                ps = []
+                if isinstance(models, dict):
+                    for m in models.values():
+                        proba = np.asarray(
+                            m.predict_proba(Xv), dtype=float)
+                        classes = list(getattr(
+                            m, "classes_", [0, 1]))
+                        if proba.ndim == 2 and 1 in classes \
+                                and len(proba) == len(Xv):
+                            ps.append(prob_array(
+                                proba[:, classes.index(1)]))
+                probs[dname] = np.nanmean(ps, axis=0) if ps else \
                     np.full(len(Xv), np.nan)
             try:
                 tag = spec_for(h).tag

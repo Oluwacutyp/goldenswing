@@ -104,8 +104,16 @@ import math
 from pathlib import Path
 from typing import Any
 
+from ._guard import fin as _fin2
+from ._guard import label01
+from ._guard import unit as _unit
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
 from .trained import direction_class
+
+
+def pd_isna(value) -> bool:
+    import pandas as _pd
+    return bool(_pd.isna(value))
 
 #: Method names as the report speaks of them.
 METHOD_F1 = "f1-empirical"
@@ -202,13 +210,7 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
 
 
 def _f(value: Any) -> float | None:
-    try:
-        if value is None:
-            return None
-        out = float(value)
-        return out if math.isfinite(out) else None
-    except (TypeError, ValueError):
-        return None
+    return _fin2(value)
 
 
 def _r(value: float | None, nd: int = 4) -> float | None:
@@ -234,7 +236,7 @@ def _session_of(bar_time: str) -> str | None:
         import pandas as pd
 
         hour = int(pd.Timestamp(bar_time).hour)
-    except Exception:  # noqa: BLE001 — unparseable stamp: no split
+    except Exception:  # noqa: BLE001
         return None
     for lo, hi, name in SESSIONS:
         if lo <= hour < hi:
@@ -273,8 +275,9 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
     order: list[str] = []
     n_forecast = 0
     n_with_outlook = 0
-    for row in records:
-        if row.get("type") != "forecast":
+    for row in records or []:
+        if not isinstance(row, dict) \
+                or row.get("type") != "forecast":
             continue
         n_forecast += 1
         bar = str(row.get("bar_time") or "")
@@ -285,14 +288,17 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         if isinstance(row.get("outlook"), dict):
             n_with_outlook += 1
     reconciled: dict[str, dict[str, Any]] = {}
-    for row in records:
-        if row.get("type") != "forecast_reconciliation":
+    for row in records or []:
+        if not isinstance(row, dict) \
+                or row.get("type") != "forecast_reconciliation":
             continue
         bar = str(row.get("bar_time") or "")
         if not bar:
             continue
         slot = reconciled.setdefault(bar, {})
-        for key, outcome in (row.get("horizons") or {}).items():
+        horizons_in = row.get("horizons")
+        for key, outcome in (horizons_in if isinstance(
+                horizons_in, dict) else {}).items():
             if isinstance(outcome, dict) \
                     and str(key) not in slot:
                 slot[str(key)] = outcome
@@ -305,26 +311,56 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             continue
         outcomes = reconciled.get(bar) or {}
         close = _f(record.get("close"))
-        ranks = record.get("horizons") or {}
-        for key, ho in (outlook.get("horizons") or {}).items():
+        ranks = record.get("horizons")
+        ranks = ranks if isinstance(ranks, dict) else {}
+        outlook_h = outlook.get("horizons")
+        for key, ho in (outlook_h if isinstance(outlook_h, dict)
+                        else {}).items():
             if not isinstance(ho, dict):
                 continue
             method = _method_of(ho)
             outcome = outcomes.get(str(key)) or {}
             ret = _f(outcome.get("ret_pct"))
             if method is None or ret is None or close is None \
-                    or close <= 0:
+                    or close <= 0 or ret <= -100.0:
+                if method is not None:
+                    n_unresolved += 1
+                continue
+            if not (isinstance(key, str) and key.isdigit()) \
+                    and not (isinstance(key, int)
+                             and not isinstance(key, bool)
+                             and key > 0):
                 if method is not None:
                     n_unresolved += 1
                 continue
             horizon = int(key)
+            # Backfill guard: a statement generated after its
+            # horizon outcome was knowable is not a forecast.
+            generated = record.get("generated_at")
+            if generated:
+                try:
+                    import pandas as _pd
+                    gen_ts = _pd.Timestamp(generated)
+                    bar_ts = _pd.Timestamp(bar)
+                    late = pd_isna(gen_ts) or pd_isna(bar_ts) or (
+                        (gen_ts.tzinfo is None)
+                        != (bar_ts.tzinfo is None)) or (
+                        gen_ts > bar_ts
+                        + _pd.Timedelta(hours=horizon))
+                except Exception:  # noqa: BLE001
+                    late = True
+                if late:
+                    n_unresolved += 1
+                    continue
             pair = ranks.get(str(key)) or ranks.get(horizon) \
                 or {}
+            pair = pair if isinstance(pair, dict) else {}
             up_r, dn_r = _f(pair.get("up")), _f(pair.get("dn"))
             dom = None
             if up_r is not None and dn_r is not None:
                 dom = "up" if up_r >= dn_r else "dn"
-            barriers = ho.get("barriers") or {}
+            barriers = ho.get("barriers")
+            barriers = barriers if isinstance(barriers, dict) else {}
             eff = None
             if ho.get("direction") in ("UP", "DOWN"):
                 eff = str(ho["direction"]).lower()
@@ -339,9 +375,13 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                     and eff is not None:
                 fav = run_up if eff == "up" else run_dn
                 adv = run_dn if eff == "up" else run_up
-            interval = ho.get("interval") or {}
-            probs = ho.get("probabilities") or {}
+            interval = ho.get("interval")
+            interval = interval if isinstance(interval, dict) else {}
+            probs = ho.get("probabilities")
+            probs = probs if isinstance(probs, dict) else {}
             shadow = ho.get("trained_shadow")
+            pp = _f(ho.get("point_price"))
+            point_price = pp if pp is not None and pp > 0 else None
             rows.append({
                 "bar_time": bar,
                 "generated_at": str(record.get("generated_at")
@@ -351,11 +391,11 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 "method": method,
                 "close": close,
                 "direction": ho.get("direction"),
-                "point_price": _f(ho.get("point_price")),
+                "point_price": point_price,
                 "interval_low": _f(interval.get("low")),
                 "interval_high": _f(interval.get("high")),
-                "interval_coverage": _f(interval.get("coverage"))
-                or INTERVAL_COVERAGE,
+                "interval_coverage": _unit(
+                    interval.get("coverage")) or INTERVAL_COVERAGE,
                 "fav_est": _f(ho.get("fav_excursion_usd")),
                 "adv_est": _f(ho.get("adv_excursion_usd")),
                 "disagreement": _f(ho.get("disagreement")),
@@ -374,7 +414,15 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 "y_up": outcome.get("y_up"),
                 "y_dn": outcome.get("y_dn"),
             })
-    rows.sort(key=lambda r: (r["bar_time"], r["horizon"]))
+    def _sort_key(r):
+        try:
+            import pandas as _pd
+            ts = _pd.Timestamp(r["bar_time"])
+            stamp = ts.timestamp() if not pd_isna(ts) else 0.0
+        except Exception:  # noqa: BLE001
+            stamp = 0.0
+        return (stamp, r["bar_time"], r["horizon"])
+    rows.sort(key=_sort_key)
     coverage = {
         "forecast_records": n_forecast,
         "forecast_bars": len(forecasts),
@@ -418,7 +466,8 @@ def _vol_edges(eval_rows: list[dict]) -> tuple[float,
         * 100.0
         for r in eval_rows
         if r["interval_low"] is not None
-        and r["interval_high"] is not None)
+        and r["interval_high"] is not None
+        and 0 < r["interval_low"] <= r["interval_high"])
     if len(widths) < SPLIT_MIN_CELL:
         return None
     lo = widths[int(len(widths) / 3.0)]
@@ -453,7 +502,8 @@ def _point_metrics(rows: list[dict]) -> dict[str, Any]:
 
 def _interval_metrics(rows: list[dict]) -> dict[str, Any]:
     iv = [r for r in rows if r["interval_low"] is not None
-          and r["interval_high"] is not None]
+          and r["interval_high"] is not None
+          and 0 < r["interval_low"] <= r["interval_high"]]
     if not iv:
         return {"n": 0, "coverage": None, "mean_width_pct": None,
                 "target": None}
@@ -503,10 +553,13 @@ def _prob_metrics(stated: list[tuple[dict, str | None,
     briers: list[float] = []
     n = 0
     for probs, realized, _db in stated:
-        vals = {cls: _f(probs.get(cls))
+        if not isinstance(probs, dict):
+            continue
+        vals = {cls: _unit(probs.get(cls))
                 for cls in ("up", "dn", "neutral")}
-        if realized is None or any(v is None
-                                   for v in vals.values()):
+        if realized not in ("up", "dn", "neutral") \
+                or any(v is None for v in vals.values()) \
+                or abs(sum(vals.values()) - 1.0) > 0.02:
             continue
         n += 1
         briers.append(sum(
@@ -554,12 +607,12 @@ def _large_metrics(rows: list[dict]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for side, pkey, ykey in (("up", "large_up", "y_up"),
                              ("dn", "large_dn", "y_dn")):
-        stated = [(float(r["probs"][pkey]),
-                   1 if r[ykey] else 0)
+        stated = [(_unit(r["probs"].get(pkey)),
+                   label01(r.get(ykey)))
                   for r in rows
-                  if r["probs"] is not None
-                  and r["probs"].get(pkey) is not None
-                  and r[ykey] is not None]
+                  if isinstance(r.get("probs"), dict)]
+        stated = [(p, y) for p, y in stated
+                  if p is not None and y is not None]
         if not stated:
             out[side] = {"n": 0, "mean_stated": None,
                          "realized_rate": None, "brier": None,
@@ -960,7 +1013,7 @@ def battery_summary(result: dict[str, Any], *,
             verdict = cell.get("verdict") or {}
             entry[label] = {
                 "state": verdict.get("state"),
-                "firm": bool(verdict.get("firm")),
+                "firm": verdict.get("firm") is True,
                 "segment": verdict.get("segment"),
                 "n": verdict.get("n"),
                 "fails": list(verdict.get("fails") or []),
@@ -1006,13 +1059,23 @@ def battery_block_for(summary: dict | None,
     in this system, and the battery is not exempt."""
     if not isinstance(summary, dict):
         return None
-    entry = (summary.get("horizons") or {}).get(str(int(horizon)))
+    horizons = summary.get("horizons")
+    if not isinstance(horizons, dict):
+        return None
+    try:
+        key = str(int(horizon))
+    except (TypeError, ValueError):
+        return None
+    if isinstance(horizon, bool):
+        return None
+    entry = horizons.get(key)
     if not isinstance(entry, dict):
         return None
     f2 = entry.get("f2")
     if not isinstance(f2, dict):
         return None
-    if f2.get("state") == "outside_band" and f2.get("firm"):
+    if f2.get("state") == "outside_band" \
+            and f2.get("firm") is True:
         return {"state": f2.get("state"), "firm": True,
                 "segment": f2.get("segment"), "n": f2.get("n"),
                 "fails": list(f2.get("fails") or []),

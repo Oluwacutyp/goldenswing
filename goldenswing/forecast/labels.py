@@ -43,6 +43,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from ._guard import fin, frame_arrays, pos_int
+
 HORIZON = 72          # bars (~3 trading days of H1) — Phase-6 default
 FAV_MULT = 2.0        # favourable excursion, in ATRs
 ADV_MULT = 1.0        # adverse excursion, in ATRs
@@ -75,53 +77,82 @@ HORIZONS: tuple[int, ...] = tuple(sorted(HORIZON_SPECS))
 def spec_for(horizon: int) -> HorizonSpec:
     """The registered spec for ``horizon`` bars (KeyError if the
     horizon was never registered — unregistered horizons have no
-    agreed barrier geometry and must not be labelled ad hoc)."""
-    return HORIZON_SPECS[horizon]
+    agreed barrier geometry and must not be labelled ad hoc).
+    A bool/float/str horizon is unregistered, not truncated."""
+    h = pos_int(horizon)
+    if h is None:
+        raise KeyError(horizon)
+    return HORIZON_SPECS[h]
 
 
 def build_labels(df: pd.DataFrame, atr: np.ndarray,
                  horizon: int = HORIZON, fav_mult: float = FAV_MULT,
                  adv_mult: float = ADV_MULT) -> pd.DataFrame:
     """Return a frame indexed like ``df`` with float columns
-    ``y_up`` / ``y_dn`` in {0.0, 1.0, NaN}."""
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-    n = len(df)
+    ``y_up`` / ``y_dn`` in {0.0, 1.0, NaN}.
+
+    Degenerate geometry (non-positive horizon/multiples, an ATR
+    array that does not align with the frame) labels NOTHING:
+    every row is NaN-unknown, never a fabricated 0. A corrupt
+    bar (non-finite / non-positive / inverted / body outside
+    range) inside the outcome window makes the label unknown —
+    an inf high must not mint a win and a NaN window must not
+    mint a loss. The reference bar itself must be sound."""
+    index = df.index if df is not None else pd.RangeIndex(0)
+    n = len(index)
     y_up = np.full(n, np.nan)
     y_dn = np.full(n, np.nan)
-
+    out = pd.DataFrame({"y_up": y_up, "y_dn": y_dn}, index=index)
+    h = pos_int(horizon)
+    fav, adv = fin(fav_mult), fin(adv_mult)
+    if h is None or fav is None or adv is None \
+            or fav <= 0 or adv <= 0:
+        return out
+    arrays, sound = frame_arrays(df)
+    if arrays is None:
+        return out
+    try:
+        atr_arr = np.asarray(atr, dtype=float)
+    except (TypeError, ValueError):
+        return out
+    if atr_arr.shape != (n,):
+        return out
+    high, low, close = arrays["high"], arrays["low"], arrays["close"]
+    # Prefix count of corrupt bars: window (t, t+h] sound iff 0.
+    corrupt = np.concatenate([[0], np.cumsum(~sound)])
     for t in range(n):
-        if t + horizon > n - 1:
+        if t + h > n - 1:
             break                      # no full window ahead: unknown
-        a = atr[t]
-        if not np.isfinite(a) or a <= 0:
+        a = atr_arr[t]
+        if not np.isfinite(a) or a <= 0 or not sound[t]:
             continue
+        if corrupt[t + h + 1] - corrupt[t + 1] > 0:
+            continue                   # corrupt bar in window: unknown
         ref = close[t]
-        up_fav = ref + fav_mult * a    # high reaching this = up wins
-        up_adv = ref - adv_mult * a    # low reaching this = up dead
-        dn_fav = ref - fav_mult * a    # low reaching this = down wins
-        dn_adv = ref + adv_mult * a    # high reaching this = down dead
+        up_fav = ref + fav * a
+        up_adv = ref - adv * a
+        dn_fav = ref - fav * a
+        dn_adv = ref + adv * a
         up: float | None = None
         dn: float | None = None
-        for k in range(t + 1, t + horizon + 1):
-            h, l = high[k], low[k]
+        for k in range(t + 1, t + h + 1):
+            hh, ll = high[k], low[k]
             if up is None:
-                if l <= up_adv:        # adverse first (or same bar)
+                if ll <= up_adv:
                     up = 0.0
-                elif h >= up_fav:
+                elif hh >= up_fav:
                     up = 1.0
             if dn is None:
-                if h >= dn_adv:        # adverse first (or same bar)
+                if hh >= dn_adv:
                     dn = 0.0
-                elif l <= dn_fav:
+                elif ll <= dn_fav:
                     dn = 1.0
             if up is not None and dn is not None:
                 break
         y_up[t] = 0.0 if up is None else up
         y_dn[t] = 0.0 if dn is None else dn
-
-    return pd.DataFrame({"y_up": y_up, "y_dn": y_dn}, index=df.index)
+    out["y_up"], out["y_dn"] = y_up, y_dn
+    return out
 
 
 def build_labels_for_horizon(df: pd.DataFrame, atr: np.ndarray,

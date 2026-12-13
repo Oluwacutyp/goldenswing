@@ -31,14 +31,38 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     in the error so a refusal says exactly what leaked.
     A timestamp equal to ``as_of`` is the decision instant
     itself and is allowed; anything after it is future data.
-    """
+
+    Fail-closed on degenerate clocks: an unparseable/NaT
+    ``as_of`` is not "no cutoff" (a NaN cutoff compared False
+    against every future bar and waved the leak through), and
+    a tz-naive stamp against a tz-aware cutoff (or the reverse)
+    is refused, never guessed into a timezone."""
     if as_of is None:
         return
-    cutoff = pd.Timestamp(as_of)
+    try:
+        cutoff = pd.Timestamp(as_of)
+    except Exception as exc:
+        raise ValueError(
+            f"look-ahead guard: unparseable as_of {as_of!r} "
+            f"for {what}") from exc
+    if pd.isna(cutoff):
+        raise ValueError(
+            f"look-ahead guard: as_of is NaT for {what} — "
+            "a missing decision instant admits nothing")
     for ts in timestamps:
-        stamp = pd.Timestamp(ts)
+        try:
+            stamp = pd.Timestamp(ts)
+        except Exception as exc:
+            raise ValueError(
+                f"look-ahead guard: unparseable timestamp "
+                f"{ts!r} in {what}") from exc
         if pd.isna(stamp):
             continue
+        if (stamp.tzinfo is None) != (cutoff.tzinfo is None):
+            raise ValueError(
+                f"look-ahead guard: {what} timestamp {stamp} and "
+                f"as_of {cutoff} disagree on timezone — refused, "
+                "never guessed")
         if stamp > cutoff:
             raise ValueError(
                 f"look-ahead: {what} contains a timestamp after "

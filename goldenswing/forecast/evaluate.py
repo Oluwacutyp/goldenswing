@@ -9,6 +9,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ._guard import label_array, pos_int, prob_array
+from ._guard import unit as _unit
+
 #: scikit-learn is an optional dependency of this evaluation-only
 #: module: it is imported inside the functions that need it, so
 #: importing ``evaluate`` (and ``horizons``, which imports it)
@@ -28,16 +31,23 @@ def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
     rows = []
     idx = probs.index
     for dname, ycol in (("up", "y_up"), ("dn", "y_dn")):
-        y = labels[ycol].loc[idx].to_numpy(dtype=float)
-        det_pred = det_signed.loc[idx].to_numpy(dtype=float)
+        if ycol not in labels.columns:
+            continue
+        y = label_array(labels[ycol].reindex(idx))
+        det_pred = pd.to_numeric(det_signed.reindex(idx),
+                                 errors="coerce") \
+            .to_numpy(dtype=float)
+        det_pred = np.where(np.isfinite(det_pred), det_pred, np.nan)
         det_pred = np.clip(det_pred, 0.0, None) if dname == "up" \
             else np.clip(-det_pred, 0.0, None)
-        preds = {m: probs[f"{m}_{dname}"].to_numpy(dtype=float)
-                 for m in ("gbm", "logreg", "extratrees")}
-        preds["ensemble"] = probs[f"ens_{dname}"].to_numpy(dtype=float)
+        preds = {m: prob_array(probs[f"{m}_{dname}"])
+                 for m in ("gbm", "logreg", "extratrees")
+                 if f"{m}_{dname}" in probs.columns}
+        if f"ens_{dname}" in probs.columns:
+            preds["ensemble"] = prob_array(probs[f"ens_{dname}"])
         preds["detector_score"] = det_pred
         for name, p in preds.items():
-            ok = ~np.isnan(p)
+            ok = np.isfinite(p) & np.isfinite(y)
             auc = roc_auc_score(y[ok], p[ok]) if len(np.unique(y[ok])) > 1 \
                 else float("nan")
             rows.append({"direction": dname, "model": name,
@@ -52,18 +62,28 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
     """Precision / recall / alert count at probability thresholds."""
     from sklearn.metrics import precision_score, recall_score
 
+    if column not in probs.columns or ycol not in labels.columns:
+        return pd.DataFrame()
     idx = probs.index
-    y = labels[ycol].loc[idx].to_numpy(dtype=float)
-    p = probs[column].to_numpy(dtype=float)
+    y = label_array(labels[ycol].reindex(idx))
+    p = prob_array(probs[column])
+    ok = np.isfinite(y) & np.isfinite(p)
+    y, p = y[ok], p[ok]
     rows = []
     for th in thresholds:
+        th_v = _unit(th)
+        if th_v is None:
+            continue
+        th = th_v
         fired = p >= th
         rows.append({
             "threshold": th, "alerts": int(fired.sum()),
-            "alert_rate_pct": float(100.0 * fired.mean()),
+            "alert_rate_pct": float(100.0 * fired.mean())
+            if len(fired) else float("nan"),
             "precision": float(precision_score(y, fired, zero_division=0)),
             "recall": float(recall_score(y, fired, zero_division=0)),
-            "base_rate": float(y.mean()),
+            "base_rate": float(y.mean()) if len(y)
+            else float("nan"),
         })
     return pd.DataFrame(rows)
 
@@ -72,9 +92,15 @@ def calibration(probs: pd.DataFrame, labels: pd.DataFrame,
                 column: str, ycol: str, bins: int = 10) -> pd.DataFrame:
     """Reliability by predicted-probability decile: mean predicted vs
     empirical event rate per bin."""
+    if pos_int(bins) is None or column not in probs.columns \
+            or ycol not in labels.columns:
+        return pd.DataFrame()
     idx = probs.index
-    d = pd.DataFrame({"p": probs[column].to_numpy(dtype=float),
-                      "y": labels[ycol].loc[idx].to_numpy(dtype=float)})
+    d = pd.DataFrame({"p": prob_array(probs[column]),
+                      "y": label_array(labels[ycol].reindex(idx))})
+    d = d.dropna()
+    if d.empty:
+        return pd.DataFrame()
     try:
         d["bin"] = pd.qcut(d["p"], bins, duplicates="drop")
     except ValueError:

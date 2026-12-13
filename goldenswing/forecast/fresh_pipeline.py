@@ -49,6 +49,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ._guard import count as _count
+from ._guard import label_array, pos_int, prob_array
 from .governance import evaluate_gates
 
 FRESH_START = pd.Timestamp("2026-12-12", tz="UTC")
@@ -72,12 +74,22 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
     above its trailing-500-bar median (expanding until 500).
     A future bar cannot move a past label — pinned by test."""
     close = pd.Series(close, dtype=float)
-    atr = pd.Series(atr, dtype=float)
-    ema = close.ewm(span=200, adjust=False).mean()
-    trend = np.where(close >= ema, 1, -1)
-    atr_pct = atr / close.replace(0, np.nan)
+    atr = pd.Series(atr, dtype=float).reindex(close.index)
+    # Corrupt bars are absent, never a fabricated downtrend /
+    # calm-vol read: non-finite or non-positive close/ATR rows
+    # carry the unknown label 0 in both regimes, and do not
+    # poison the EMA/median for later bars.
+    sound = np.isfinite(close) & (close > 0)
+    clean_close = close.where(sound)
+    ema = clean_close.ewm(span=200, adjust=False,
+                          ignore_na=True).mean()
+    trend = np.where(sound & np.isfinite(ema),
+                     np.where(close >= ema, 1, -1), 0)
+    atr_pct = (atr.where(np.isfinite(atr) & (atr > 0))
+               / clean_close)
     median = atr_pct.rolling(500, min_periods=50).median()
-    vol = np.where(atr_pct > median, 1, 0)
+    vol = np.where(np.isfinite(atr_pct) & np.isfinite(median),
+                   np.where(atr_pct > median, 1, 0), 0)
     return pd.DataFrame(
         {"trend": pd.Series(trend, index=close.index),
          "vol": pd.Series(vol, index=close.index)})
@@ -90,9 +102,31 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
     """Complete blocks of fresh labelled row positions, in
     time order. The partial tail is never graded — it waits
     for bars, it does not get a verdict early."""
+    bb = pos_int(block_bars)
+    if bb is None:
+        raise ValueError(
+            f"plan_blocks: block_bars {block_bars!r} is not a "
+            "positive bar count")
+    block_bars = bb
     times = pd.DatetimeIndex(times)
     known = np.asarray(known, dtype=bool)
-    fresh = np.flatnonzero(known & (times >= fresh_start))
+    if known.shape != (len(times),):
+        raise ValueError(
+            "plan_blocks: known does not align with times")
+    if len(times) > 1 and not times.is_monotonic_increasing:
+        raise ValueError(
+            "plan_blocks: times are not chronological — blocks "
+            "planned on shuffled time leak future rows into "
+            "training")
+    if times.has_duplicates:
+        raise ValueError(
+            "plan_blocks: duplicate decision instants")
+    start = pd.Timestamp(fresh_start)
+    if pd.isna(start) or (times.tz is None) != (start.tzinfo is None):
+        raise ValueError(
+            "plan_blocks: fresh_start timezone disagrees with "
+            "times — refused, never guessed")
+    fresh = np.flatnonzero(known & (times >= start))
     n_blocks = len(fresh) // block_bars
     return [fresh[i * block_bars:(i + 1) * block_bars]
             for i in range(n_blocks)]
@@ -101,23 +135,31 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
 def due_blocks(state: dict | None, n_blocks: int) -> bool:
     """True when a new complete block has accumulated since
     the last evaluation — the automatic trigger."""
-    state = state or {}
+    if not isinstance(state, dict):
+        state = {}
     # The trigger count the last evaluation was started for:
     # the MTF frame can grade fewer blocks than the H1 trigger
     # counted (dropped rows), and comparing against graded
     # blocks alone would re-run the evaluation every cycle.
-    done = int(state.get("trigger_blocks")
-               or state.get("blocks_evaluated") or 0)
-    return n_blocks > done
+    done = _count(state.get("trigger_blocks"))
+    if done is None:
+        done = _count(state.get("blocks_evaluated")) or 0
+    nb = _count(n_blocks)
+    return nb is not None and nb > done
 
 
 def select_live(variants: dict) -> str | None:
     """First variant in PREDECLARED order passing all gates.
     Never the best score — that is selection on the test."""
+    if not isinstance(variants, dict):
+        return None
     for spec in VARIANTS:
-        entry = variants.get(spec["name"]) or {}
+        entry = variants.get(spec["name"])
+        if not isinstance(entry, dict):
+            continue
         verdict = entry.get("verdict") or {}
-        if verdict.get("live_allowed") \
+        if isinstance(verdict, dict) \
+                and verdict.get("live_allowed") is True \
                 and verdict.get("status") == "live":
             return spec["name"]
     return None
@@ -126,7 +168,12 @@ def select_live(variants: dict) -> str | None:
 # ------------------------------------------------------------ scoring
 
 def _auc(y, p):
-    y = np.asarray(y, dtype=float)
+    y = label_array(y)
+    p = prob_array(p)
+    if len(y) != len(p):
+        return None
+    ok = np.isfinite(y) & np.isfinite(p)
+    y, p = y[ok], p[ok]
     if len(np.unique(y)) < 2:
         return None
     from sklearn.metrics import roc_auc_score
@@ -134,8 +181,18 @@ def _auc(y, p):
 
 
 def _ece(probs, labels, n_bins=10):
-    probs = np.asarray(probs, dtype=float)
-    labels = np.asarray(labels, dtype=float)
+    # Non-probabilities are absent, not silently outside every
+    # bin: probs of 2.0 / NaN used to read ECE 0.0 — perfect
+    # calibration fabricated from corrupt scores. No usable
+    # pairs = unmeasured (None), fail-closed at the gate.
+    probs = prob_array(probs)
+    labels = label_array(labels)
+    if len(probs) != len(labels) or pos_int(n_bins) is None:
+        return None
+    ok = np.isfinite(probs) & np.isfinite(labels)
+    probs, labels = probs[ok], labels[ok]
+    if not len(probs):
+        return None
     edges = np.linspace(0, 1, n_bins + 1)
     total = 0.0
     for b in range(n_bins):
@@ -178,8 +235,11 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
     returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
     times = pd.DatetimeIndex(X.index)
-    yu = np.asarray(y_up, dtype=float)
-    yd = np.asarray(y_dn, dtype=float)
+    yu = label_array(y_up)
+    yd = label_array(y_dn)
+    if len(yu) != len(X) or len(yd) != len(X):
+        raise ValueError(
+            "evaluate_fresh: labels do not align with X")
     known = np.isfinite(yu) & np.isfinite(yd)
     blocks = plan_blocks(times, known, fresh_start, block_bars)
     if regimes is None:
@@ -217,10 +277,23 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                     continue
                 up, dn, cal = fit_predict(
                     Xv, y_up, y_dn, train, rows)
+                # A scorer emitting inf / >1 / wrong-length
+                # probs states nothing on those rows.
+                up, dn, cal = (prob_array(up), prob_array(dn),
+                               prob_array(cal))
+                if not (len(up) == len(dn) == len(cal)
+                        == len(rows)):
+                    abstained += len(rows)
+                    continue
                 p_up[rows], p_dn[rows], p_cal[rows] = up, dn, cal
         graded = np.concatenate(blocks) if blocks else \
             np.array([], dtype=int)
-        scored = graded[np.isfinite(p_up[graded])] \
+        # Scored only where ALL THREE stated probs are real
+        # probabilities: a NaN dn/cal row used to enter AUC/ECE
+        # and read as measured.
+        scored = graded[np.isfinite(p_up[graded])
+                        & np.isfinite(p_dn[graded])
+                        & np.isfinite(p_cal[graded])] \
             if len(graded) else graded
         variants[spec["name"]] = _verdict(
             spec["name"], scored, yu, yd, p_up, p_dn, p_cal,
@@ -250,8 +323,13 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
     y_u, y_d = yu[scored], yd[scored]
     fired = np.maximum(up, dn) >= THRESHOLD
     hit = np.where(up >= dn, y_u, y_d)
-    refused = fired & (spread_row[scored]
-                       / np.maximum(atr_row[scored], 1e-9) > 0.10)
+    atr_s, spread_s = atr_row[scored], spread_row[scored]
+    measurable = (np.isfinite(atr_s) & (atr_s > 0)
+                  & np.isfinite(spread_s) & (spread_s >= 0))
+    # Unmeasurable friction refuses: NaN spread/ATR used to
+    # survive the gate as if friction were zero.
+    refused = fired & (~measurable | (
+        spread_s / np.where(measurable, atr_s, 1.0) > 0.10))
     surviving = fired & ~refused
     chunks = []
     for part in np.array_split(np.arange(len(scored)), 3):
@@ -309,9 +387,12 @@ def evaluate_frames(frames: dict) -> dict:
     y_up = labels["y_up"].reindex(X.index)
     y_dn = labels["y_dn"].reindex(X.index)
     atr_row = atr.reindex(X.index).to_numpy(dtype=float)
-    spread_row = (h1_close["spread"].reindex(X.index)
-                  .fillna(0).to_numpy(dtype=float) * 0.001) \
-        if "spread" in h1_close else np.zeros(len(X))
+    # Unknown spread stays NaN (refused at the friction gate),
+    # never 0 = fabricated zero friction.
+    spread_row = (pd.to_numeric(
+        h1_close["spread"].reindex(X.index), errors="coerce")
+        .to_numpy(dtype=float) * 0.001) \
+        if "spread" in h1_close else np.full(len(X), np.nan)
     regimes = regime_labels(
         h1_close["close"].reindex(X.index),
         atr.reindex(X.index))
@@ -327,6 +408,14 @@ def fresh_block_count(h1_index, now=None) -> int:
     times = pd.DatetimeIndex(h1_index)
     if times.tz is None:
         times = times.tz_localize("UTC")
+    times = times[~times.isna()].unique()
+    if now is not None:
+        cap = pd.Timestamp(now)
+        if pd.isna(cap):
+            return 0
+        if cap.tzinfo is None:
+            cap = cap.tz_localize("UTC")
+        times = times[times <= cap]
     fresh = int((times >= FRESH_START).sum())
     labelled = max(0, fresh - HORIZON)
     return labelled // BLOCK_BARS

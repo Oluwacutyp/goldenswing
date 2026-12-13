@@ -25,9 +25,17 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ..backtest.harness import (ExitConfig, book_metrics, build_book,
-                                simulate_signal_v2, slice_stats)
+from ..backtest.harness import (
+    ExitConfig,
+    book_metrics,
+    build_book,
+    simulate_signal_v2,
+    slice_stats,
+)
 from ..golden.detector import GoldenSignal
+from ._guard import count as _count
+from ._guard import fin as _fin
+from ._guard import unit as _unit
 from .labels import ADV_MULT, FAV_MULT
 
 GATE_THRESHOLDS = (0.5, 0.6)
@@ -57,8 +65,13 @@ def gate_test(df: pd.DataFrame, signals: list[GoldenSignal],
     for th in GATE_THRESHOLDS:
         kept, dropped = [], []
         for o in oof:
+            if o.signal.direction not in (1, -1):
+                dropped.append(o)
+                continue
             col = "ens_up" if o.signal.direction == 1 else "ens_dn"
-            (kept if probs.loc[o.signal.index, col] >= th
+            pv = _unit(probs.loc[o.signal.index, col]) \
+                if col in probs.columns else None
+            (kept if pv is not None and pv >= th
              else dropped).append(o)
         gated[th] = {
             "kept": len(kept),
@@ -82,19 +95,41 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
     barrier geometry defaults to the Phase-6 label geometry (stop
     ``adv_mult`` x ATR, target ``fav_mult`` x ATR); other horizons
     pass their own registered spec (see labels.HORIZON_SPECS)."""
-    close = df["close"].to_numpy(dtype=float)
+    th = _unit(threshold)
+    cd = _count(cooldown)
+    fav, adv = _fin(fav_mult), _fin(adv_mult)
+    if th is None or cd is None or fav is None or adv is None \
+            or fav <= 0 or adv <= 0 or df is None \
+            or "close" not in df.columns or probs is None \
+            or not {"ens_up", "ens_dn"} <= set(probs.columns):
+        return []
+    cooldown, fav_mult, adv_mult = cd, fav, adv
+    close = pd.to_numeric(df["close"], errors="coerce") \
+        .to_numpy(dtype=float)
+    atr_arr = np.asarray(atr, dtype=float) \
+        if atr is not None else np.array([])
+    if atr_arr.shape != (len(df),):
+        return []
     out: list[GoldenSignal] = []
     last = -10**9
+    seen: set[int] = set()
     for t in probs.index:
+        if isinstance(t, bool) or not isinstance(
+                t, (int, np.integer)) or not 0 <= int(t) < len(df) \
+                or int(t) in seen:
+            continue
+        t = int(t)
+        seen.add(t)
         if t - last < cooldown:
             continue
-        pu = probs.loc[t, "ens_up"]
-        pdn = probs.loc[t, "ens_dn"]
-        if max(pu, pdn) < threshold:
+        pu = _unit(probs.loc[t, "ens_up"])
+        pdn = _unit(probs.loc[t, "ens_dn"])
+        if pu is None or pdn is None or max(pu, pdn) < th:
             continue
         d = 1 if pu >= pdn else -1
-        a = atr[t]
-        if not np.isfinite(a) or a <= 0:
+        a = atr_arr[t]
+        if not np.isfinite(a) or a <= 0 \
+                or not np.isfinite(close[t]) or close[t] <= 0:
             continue
         out.append(GoldenSignal(
             index=int(t), timestamp=df.index[t], direction=d,

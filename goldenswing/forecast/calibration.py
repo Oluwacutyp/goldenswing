@@ -50,6 +50,7 @@ import numpy as np
 import pandas as pd
 
 from ..state_io import atomic_write_json, quarantine
+from ._guard import frame_arrays, label01, label_array, prob_array, rank100
 from .labels import build_labels_for_horizon, spec_for
 
 #: Percentile-rank bands for calibration.  Edges follow the
@@ -68,9 +69,9 @@ def band_for_rank(rank: float) -> str | None:
     """The calibration band a percentile rank falls in
     (None for non-finite ranks — an unscored direction is not
     evidence and is never bucketed)."""
-    if rank is None or not math.isfinite(float(rank)):
+    r = rank100(rank)
+    if r is None:
         return None
-    r = float(rank)
     for lo, hi, name in RANK_BANDS:
         if lo <= r < hi:
             return name
@@ -85,11 +86,14 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     horizon the ensemble could not score is reported unscored,
     never as quiet."""
     out: dict[str, dict[str, Any]] = {}
-    for key, pair in (horizons or {}).items():
-        up = (pair or {}).get("up")
-        dn = (pair or {}).get("dn")
-        up_f = float(up) if up is not None else float("nan")
-        dn_f = float(dn) if dn is not None else float("nan")
+    if not isinstance(horizons, dict):
+        return out
+    for key, pair in horizons.items():
+        if not isinstance(pair, dict):
+            pair = {}
+        up_v, dn_v = rank100(pair.get("up")), rank100(pair.get("dn"))
+        up_f = up_v if up_v is not None else float("nan")
+        dn_f = dn_v if dn_v is not None else float("nan")
         if math.isfinite(up_f) and math.isfinite(dn_f):
             lean = up_f - dn_f
             out[str(key)] = {
@@ -116,18 +120,35 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
 
 def _bar_position(record: dict, h1: pd.DataFrame) -> int | None:
     """The forecast bar's position in the frame (None when the
-    bar is not in the frame at all).  Shared by the label
+    bar is not in the frame at all). Shared by the label
     resolution and the F1 realized-outcome capture so both read
-    the same windows."""
+    the same windows. Duplicate stamps resolve to the FIRST
+    occurrence — the bar the forecast was made on; the last
+    duplicate's window is a later bar's outcome. An unparseable
+    or timezone-mismatched stamp is absent, never a crash."""
+    if not isinstance(record, dict) or h1 is None:
+        return None
     bar_time = record.get("bar_time")
     if bar_time is None:
         return None
-    ts = pd.Timestamp(bar_time)
-    index = h1.index
-    if ts not in index:
+    try:
+        ts = pd.Timestamp(bar_time)
+    except Exception:  # noqa: BLE001 — absent stamp
         return None
-    return int(len(index) - 1 - index[::-1].get_loc(ts)) \
-        if index.duplicated().any() else int(index.get_loc(ts))
+    index = h1.index
+    if pd.isna(ts) or not isinstance(index, pd.DatetimeIndex):
+        return None
+    if (index.tz is None) != (ts.tzinfo is None):
+        return None
+    loc = index.get_loc(ts) if ts in index else None
+    if loc is None:
+        return None
+    if isinstance(loc, (int, np.integer)):
+        return int(loc)
+    # Duplicated stamp: boolean mask / slice — first occurrence.
+    if isinstance(loc, slice):
+        return int(loc.start)
+    return int(np.flatnonzero(np.asarray(loc))[0])
 
 
 def resolve_record(record: dict, h1: pd.DataFrame,
@@ -152,10 +173,30 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     pos = _bar_position(record, h1)
     if pos is None:
         return None
-    skip_keys = {str(s) for s in skip}
+    skip_keys = {str(s) for s in skip} \
+        if isinstance(skip, (list, tuple, set, frozenset)) else set()
+    try:
+        atr_arr = np.asarray(atr_values, dtype=float)
+    except (TypeError, ValueError):
+        return {"void": sorted(
+            {int(k) for k in (record.get("horizons") or {})
+             if str(k).isdigit()})} if isinstance(
+                 record.get("horizons"), dict) else {}
+    if atr_arr.shape != (len(h1),):
+        # Misaligned ATR labels the wrong bars: void, never guess.
+        horizons = record.get("horizons")
+        void_all = []
+        if isinstance(horizons, dict):
+            for k in horizons:
+                try:
+                    void_all.append(int(k))
+                except (TypeError, ValueError):
+                    continue
+        return {"void": sorted(set(void_all))} if void_all else {}
     out: dict[str, Any] = {}
     void: list[int] = []
-    for key in (record.get("horizons") or {}):
+    horizons = record.get("horizons")
+    for key in horizons if isinstance(horizons, dict) else {}:
         if str(key) in skip_keys:
             continue  # already resolved: labels not rebuilt
         try:
@@ -168,7 +209,7 @@ def resolve_record(record: dict, h1: pd.DataFrame,
         start = max(0, pos - 2)
         end = pos + horizon + 1
         frame = h1.iloc[start:end]
-        atr_slice = atr_values[start:end]
+        atr_slice = atr_arr[start:end]
         labels = build_labels_for_horizon(frame, atr_slice, horizon)
         row = labels.iloc[pos - start]
         if not np.isfinite(row["y_up"]) \
@@ -209,8 +250,11 @@ def fit_platt_calibrator(probs, labels):
     from one outcome or from nothing."""
     from sklearn.linear_model import LogisticRegression
 
-    p = np.asarray(probs, dtype=float)
-    y = np.asarray(labels, dtype=float)
+    p = prob_array(probs)
+    y = label_array(labels)
+    if len(p) != len(y):
+        raise ValueError(
+            "cannot fit Platt calibrator: probs/labels misaligned")
     mask = np.isfinite(p) & np.isfinite(y)
     p, y = p[mask], y[mask]
     if len(np.unique(y)) < 2:
@@ -233,11 +277,14 @@ def apply_platt_calibrator(calibrator, probs):
 
     Output is clipped to [0.01, 0.99]: a calibrated probability
     is never stated as certain."""
-    p = np.asarray(probs, dtype=float)
+    p = prob_array(probs)
     clipped = np.clip(p, 1e-6, 1 - 1e-6)
     logit = np.log(clipped / (1 - clipped)).reshape(-1, 1)
-    out = np.asarray(
-        calibrator.predict_proba(logit), dtype=float)[:, 1]
+    proba = np.asarray(calibrator.predict_proba(logit), dtype=float)
+    classes = list(getattr(calibrator, "classes_", [0, 1]))
+    if proba.ndim != 2 or 1 not in classes:
+        return np.full(len(p), np.nan)
+    out = prob_array(proba[:, classes.index(1)])
     return np.clip(out, 0.01, 0.99)
 
 
@@ -259,28 +306,26 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
     pos = _bar_position(record, h1)
     if pos is None:
         return {}
-    close = h1["close"].to_numpy(dtype=float)
-    high = h1["high"].to_numpy(dtype=float)
-    low = h1["low"].to_numpy(dtype=float)
-    ref = close[pos]
-    if not np.isfinite(ref) or ref <= 0:
+    arrays, sound = frame_arrays(h1)
+    if arrays is None or not sound[pos]:
         return {}
+    close, high, low = arrays["close"], arrays["high"], arrays["low"]
+    ref = close[pos]
     out: dict[str, Any] = {}
-    for key in (record.get("horizons") or {}):
+    horizons = record.get("horizons")
+    for key in horizons if isinstance(horizons, dict) else {}:
         try:
             horizon = int(key)
             spec_for(horizon)
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             continue  # unregistered geometry: never measured ad hoc
         if pos + horizon >= len(h1):
             continue  # window still open
+        if not sound[pos + 1: pos + horizon + 1].all():
+            continue  # corrupt bar in window: outcome unknown
         window_hi = high[pos + 1: pos + horizon + 1]
         window_lo = low[pos + 1: pos + horizon + 1]
         end_close = close[pos + horizon]
-        if not (np.isfinite(end_close)
-                and np.isfinite(window_hi).all()
-                and np.isfinite(window_lo).all()):
-            continue
         out[str(horizon)] = {
             "ret_pct": round(
                 float((end_close / ref - 1.0) * 100.0), 4),
@@ -320,59 +365,94 @@ class CalibrationBook:
                             break
                         nums[str(f)] = v
                     if nums is not None:
-                        clean[store][str(key)] = nums
+                        # Consistent slots only: a forged/corrupt
+                        # slot (hits > n, negative n) would print
+                        # rates above 1 into the trust feed.
+                        n_v = nums.get("n")
+                        if n_v is None or n_v < 0 \
+                                or n_v != int(n_v):
+                            continue
+                        bad = False
+                        for f in ("hits", "moves"):
+                            if f in nums and not 0 <= nums[f] <= n_v:
+                                bad = True
+                        if "sum_rank" in nums and not (
+                                0 <= nums["sum_rank"] <= 100 * n_v):
+                            bad = True
+                        if not bad:
+                            clean[store][str(key)] = nums
         self.data = clean
 
     def add(self, record: dict, resolution: dict) -> int:
         """Fold one forecast's newly resolved horizons in.
-        Returns how many horizons were folded."""
+        Returns how many horizons were folded. A resolution
+        whose labels are not exactly 0/1 folds NOTHING for that
+        horizon — y=2 used to print a base rate of 2.0 into
+        the trust feed."""
         folded = 0
-        horizons = record.get("horizons") or {}
-        magnitude = record.get("magnitude") or {}
-        for key, outcome in (resolution or {}).items():
+        if not isinstance(record, dict) \
+                or not isinstance(resolution, dict):
+            return 0
+        horizons = record.get("horizons")
+        magnitude = record.get("magnitude")
+        horizons = horizons if isinstance(horizons, dict) else {}
+        magnitude = magnitude if isinstance(magnitude, dict) else {}
+        for key, outcome in resolution.items():
             if key == "void" or not isinstance(outcome, dict):
                 continue
-            pair = horizons.get(key) or horizons.get(int(key)) or {}
-            for direction, ykey in (("up", "y_up"), ("dn", "y_dn")):
-                rank = pair.get(direction)
-                band = band_for_rank(rank) \
-                    if rank is not None else None
-                y = int(outcome[ykey])
+            y_up, y_dn = label01(outcome.get("y_up")), \
+                label01(outcome.get("y_dn"))
+            if y_up is None or y_dn is None:
+                continue
+            pair = horizons.get(key)
+            if not isinstance(pair, dict):
+                try:
+                    pair = horizons.get(int(key))
+                except (TypeError, ValueError):
+                    pair = None
+            pair = pair if isinstance(pair, dict) else {}
+            for direction, y in (("up", y_up), ("dn", y_dn)):
+                rank = rank100(pair.get(direction))
+                band = band_for_rank(rank)
                 base = self.data["base_dir"].setdefault(
                     f"{key}|{direction}", {"n": 0, "hits": 0})
-                base["n"] += 1
-                base["hits"] += y
+                base["n"] = int(base.get("n") or 0) + 1
+                base["hits"] = int(base.get("hits") or 0) + y
                 if band is not None:
                     slot = self.data["dir"].setdefault(
                         f"{key}|{direction}|{band}",
                         {"n": 0, "sum_rank": 0.0, "hits": 0})
-                    slot["n"] += 1
+                    slot["n"] = int(slot.get("n") or 0) + 1
                     slot["sum_rank"] = round(
-                        slot["sum_rank"] + float(rank), 2)
-                    slot["hits"] += y
-            moved = 1 if (outcome["y_up"] or outcome["y_dn"]) else 0
-            mag = (magnitude.get(key)
-                   or magnitude.get(int(key)) or {})
-            pressure = mag.get("move_pressure")
+                        float(slot.get("sum_rank") or 0.0) + rank, 2)
+                    slot["hits"] = int(slot.get("hits") or 0) + y
+            moved = 1 if (y_up or y_dn) else 0
+            mag = magnitude.get(key)
+            if not isinstance(mag, dict):
+                try:
+                    mag = magnitude.get(int(key))
+                except (TypeError, ValueError):
+                    mag = None
+            mag = mag if isinstance(mag, dict) else {}
+            pressure = rank100(mag.get("move_pressure"))
             if pressure is None:
-                ranks = [pair.get("up"), pair.get("dn")]
-                ranks = [float(r) for r in ranks if r is not None
-                         and math.isfinite(float(r))]
+                ranks = [r for r in (rank100(pair.get("up")),
+                                     rank100(pair.get("dn")))
+                         if r is not None]
                 pressure = max(ranks) if ranks else None
             base_m = self.data["base_mag"].setdefault(
                 str(key), {"n": 0, "moves": 0})
-            base_m["n"] += 1
-            base_m["moves"] += moved
-            band = band_for_rank(pressure) \
-                if pressure is not None else None
+            base_m["n"] = int(base_m.get("n") or 0) + 1
+            base_m["moves"] = int(base_m.get("moves") or 0) + moved
+            band = band_for_rank(pressure)
             if band is not None:
                 slot = self.data["mag"].setdefault(
                     f"{key}|{band}",
                     {"n": 0, "sum_rank": 0.0, "moves": 0})
-                slot["n"] += 1
+                slot["n"] = int(slot.get("n") or 0) + 1
                 slot["sum_rank"] = round(
-                    slot["sum_rank"] + float(pressure), 2)
-                slot["moves"] += moved
+                    float(slot.get("sum_rank") or 0.0) + pressure, 2)
+                slot["moves"] = int(slot.get("moves") or 0) + moved
             folded += 1
         return folded
 
@@ -385,17 +465,19 @@ class CalibrationBook:
             rows = []
             base_rate = None
             if base and base.get("n"):
-                base_rate = base["hits" if hit_key == "hits"
-                                 else "moves"] / base["n"]
+                base_rate = float(base.get(
+                    "hits" if hit_key == "hits" else "moves")
+                    or 0) / base["n"]
             for _lo, _hi, name in RANK_BANDS:
                 slot = store.get(f"{prefix}|{name}")
                 if not slot or not slot.get("n"):
                     continue
-                rate = slot[hit_key] / slot["n"]
+                rate = float(slot.get(hit_key) or 0) / slot["n"]
                 rows.append({
                     "band": name, "n": slot["n"],
                     "mean_rank": round(
-                        slot["sum_rank"] / slot["n"], 1),
+                        float(slot.get("sum_rank") or 0.0)
+                        / slot["n"], 1),
                     "rate": round(rate, 4),
                     "lift": (round(rate / base_rate, 2)
                              if base_rate else None),
@@ -407,12 +489,14 @@ class CalibrationBook:
         for store in (self.data["dir"], self.data["mag"]):
             for k in store:
                 keys.add(k.split("|")[0])
-        for h in sorted(keys, key=lambda x: int(x)):
+        for h in sorted((k for k in keys if str(k).isdigit()),
+                        key=lambda x: int(x)):
             entry: dict[str, Any] = {}
             for direction in ("up", "dn"):
                 base = self.data["base_dir"].get(f"{h}|{direction}")
                 entry[direction] = {
-                    "base_rate": (round(base["hits"] / base["n"], 4)
+                    "base_rate": (round(float(base.get("hits") or 0)
+                                        / base["n"], 4)
                                   if base and base.get("n") else None),
                     "n": (base or {}).get("n", 0),
                     "bands": _bands(self.data["dir"],
@@ -420,7 +504,8 @@ class CalibrationBook:
                 }
             base_m = self.data["base_mag"].get(h)
             entry["magnitude"] = {
-                "base_rate": (round(base_m["moves"] / base_m["n"], 4)
+                "base_rate": (round(float(base_m.get("moves") or 0)
+                                    / base_m["n"], 4)
                               if base_m and base_m.get("n") else None),
                 "n": (base_m or {}).get("n", 0),
                 "bands": _bands(self.data["mag"], h, "moves", base_m),

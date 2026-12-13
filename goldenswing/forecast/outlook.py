@@ -60,12 +60,14 @@ no order path reads this block — forecasts stay research/shadow.
 """
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from ._guard import fin as _fin2
+from ._guard import frame_arrays, label01, pos_int, rank100
+from ._guard import unit as _unit
 from .calibration import band_for_rank
 from .labels import spec_for
 
@@ -103,13 +105,7 @@ HORIZON_TAGS: dict[int, str] = {12: "12h", 24: "1d", 72: "3d",
 
 
 def _f(value: Any) -> float | None:
-    try:
-        if value is None:
-            return None
-        out = float(value)
-        return out if math.isfinite(out) else None
-    except (TypeError, ValueError):
-        return None
+    return _fin2(value)
 
 
 def _r(value: float | None, nd: int = 2) -> float | None:
@@ -117,7 +113,10 @@ def _r(value: float | None, nd: int = 2) -> float | None:
 
 
 def tag_for(horizon: int) -> str:
-    return HORIZON_TAGS.get(int(horizon), f"{int(horizon)}b")
+    h = pos_int(horizon)
+    if h is None and isinstance(horizon, str) and horizon.isdigit():
+        h = int(horizon)
+    return HORIZON_TAGS.get(h, f"{h}b") if h else "?b"
 
 
 # ── realized forward outcomes over a frame ─────────────────────
@@ -135,18 +134,25 @@ def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
     """
     empty = {"ret_pct": np.zeros(0), "run_up": np.zeros(0),
              "run_dn": np.zeros(0)}
-    if h1 is None or horizon <= 0 or len(h1) <= horizon:
+    h = pos_int(horizon)
+    if h1 is None or h is None or len(h1) <= h:
         return empty
-    close = h1["close"].to_numpy(dtype=float)
-    high = h1["high"].to_numpy(dtype=float)
-    low = h1["low"].to_numpy(dtype=float)
+    horizon = h
+    arrays, sound = frame_arrays(h1)
+    if arrays is None:
+        return empty
+    close, high, low = arrays["close"], arrays["high"], arrays["low"]
     rmax = pd.Series(high).rolling(horizon).max().to_numpy()
     rmin = pd.Series(low).rolling(horizon).min().to_numpy()
     base = close[:-horizon]
     ret = (close[horizon:] / base - 1.0) * 100.0
     run_up = rmax[horizon:] - base
     run_dn = base - rmin[horizon:]
-    ok = np.isfinite(ret) & np.isfinite(run_up) & np.isfinite(run_dn)
+    corrupt = np.concatenate([[0], np.cumsum(~sound)])
+    window_sound = (corrupt[horizon + 1:len(h1) + 1]
+                    - corrupt[:len(h1) - horizon]) == 0
+    ok = np.isfinite(ret) & np.isfinite(run_up) \
+        & np.isfinite(run_dn) & window_sound
     return {"ret_pct": ret[ok], "run_up": run_up[ok],
             "run_dn": run_dn[ok]}
 
@@ -159,9 +165,10 @@ def _dominant(up: float | None, dn: float | None
     """The ensemble's dominant side at one horizon: the higher
     rank and its direction.  (None, None) when either side is
     unscored — a one-sided read has no state to condition on."""
-    if up is None or dn is None:
+    up_v, dn_v = rank100(up), rank100(dn)
+    if up_v is None or dn_v is None:
         return None, None
-    return ("up", up) if up >= dn else ("dn", dn)
+    return ("up", up_v) if up_v >= dn_v else ("dn", dn_v)
 
 
 def _horizon_pool(samples: list, horizon: int) -> list[dict]:
@@ -169,6 +176,8 @@ def _horizon_pool(samples: list, horizon: int) -> list[dict]:
     unconditional base rate the shrunk probabilities pull toward."""
     pool: list[dict] = []
     for s in samples or []:
+        if not isinstance(s, dict):
+            continue
         try:
             if int(s.get("horizon")) != int(horizon):
                 continue
@@ -186,12 +195,14 @@ def _band_pool(samples: list, horizon: int, dom_dir: str,
     journaled ranks, so the conditioning is exactly the state's."""
     pool: list[dict] = []
     for s in samples or []:
+        if not isinstance(s, dict):
+            continue
         try:
             if int(s.get("horizon")) != int(horizon):
                 continue
         except (TypeError, ValueError):
             continue
-        d, r = _dominant(_f(s.get("up")), _f(s.get("dn")))
+        d, r = _dominant(s.get("up"), s.get("dn"))
         if d == dom_dir and r is not None \
                 and band_for_rank(r) == dom_band:
             pool.append(s)
@@ -221,9 +232,13 @@ def _disagreement(model_probs: Any, horizon: int) -> float | None:
     ups, dns = entry.get("up"), entry.get("dn")
     if not ups or not dns or len(ups) != len(dns) or len(ups) < 2:
         return None
-    leans = [float(u) - float(d) for u, d in zip(ups, dns)]
-    if not all(math.isfinite(x) for x in leans):
+    if not isinstance(ups, (list, tuple)) \
+            or not isinstance(dns, (list, tuple)):
         return None
+    pairs = [(_unit(u), _unit(d)) for u, d in zip(ups, dns)]
+    if any(u is None or d is None for u, d in pairs):
+        return None
+    leans = [u - d for u, d in pairs]
     return round(float(np.std(leans)), 4)
 
 
@@ -252,7 +267,7 @@ def _apply_trained(out: dict, entry: dict | None) -> None:
         "version": meta.get("version"),
         "trained_at": meta.get("trained_at"),
         "trained_through": meta.get("trained_through"),
-        "graduated": bool(entry.get("graduated")),
+        "graduated": entry.get("graduated") is True,
         # Completion-04: the graduation EVIDENCE rides the record
         # — the live book's numbers behind the verdict (n / ECE /
         # gates, from ProbabilityBook.graduated) and the latest
@@ -264,7 +279,8 @@ def _apply_trained(out: dict, entry: dict | None) -> None:
         "battery": entry.get("battery"),
     }
     fields = entry.get("fields")
-    if entry.get("graduated") and isinstance(fields, dict):
+    if entry.get("graduated") is True \
+            and isinstance(fields, dict):
         disagreement = out.get("disagreement")
         for key, value in fields.items():
             out[key] = value
@@ -308,7 +324,12 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
         "barriers": None, "scenario": None, "invalidation": None,
         "unavailable_reason": None,
     }
-    if close is None:
+    close = _f(close)
+    atr = _f(atr)
+    if atr is not None and atr <= 0:
+        atr = None
+    out["disagreement"] = _f(disagreement)
+    if close is None or close <= 0:
         out["unavailable_reason"] = "no scored close"
         return out
     dom_dir, dom_rank = _dominant(up_rank, dn_rank)
@@ -335,7 +356,9 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
             if h1 is not None else {"ret_pct": np.zeros(0)}
         if len(uncond["ret_pct"]) >= MIN_UNCOND_N:
             est, method = uncond, "unconditional_h1"
-    if est is None or len(est["ret_pct"]) == 0:
+    if est is None or len(est["ret_pct"]) == 0 \
+            or len(est.get("run_up", [])) == 0 \
+            or len(est.get("run_dn", [])) == 0:
         out["unavailable_reason"] = (
             f"thin history: band sample {len(cond_pool)} "
             f"(< {MIN_BAND_N}) and unconditional sample below "
@@ -427,16 +450,19 @@ def _probabilities(cond_pool: list[dict],
     if len(ret) < MIN_PROB_N:
         return {"state": "uncalibrated",
                 "reason": "band sample lacks realized returns"}
-    db = deadband if deadband is not None else \
+    db_v = _f(deadband)
+    db = abs(db_v) if db_v is not None else \
         DEADBAND_SIGMA * float(np.std(ret))
     n = int(len(ret))
     up_c = int(np.sum(ret > db))
     dn_c = int(np.sum(ret < -db))
     neutral_c = n - up_c - dn_c
-    y_up = [v for v in (_f(s.get("y_up")) for s in cond_pool)
-            if v is not None]
-    y_dn = [v for v in (_f(s.get("y_dn")) for s in cond_pool)
-            if v is not None]
+    y_up = [v for v in (label01(s.get("y_up"))
+                        for s in cond_pool
+                        if isinstance(s, dict)) if v is not None]
+    y_dn = [v for v in (label01(s.get("y_dn"))
+                        for s in cond_pool
+                        if isinstance(s, dict)) if v is not None]
     lu_c = int(sum(y_up))
     ld_c = int(sum(y_dn))
 
@@ -454,11 +480,13 @@ def _probabilities(cond_pool: list[dict],
     else:
         base_up = base_dn = base_fl = None
     prior_y_up = [v for v in
-                  (_f(s.get("y_up")) for s in (prior_pool or []))
-                  if v is not None]
+                  (label01(s.get("y_up"))
+                   for s in (prior_pool or [])
+                   if isinstance(s, dict)) if v is not None]
     prior_y_dn = [v for v in
-                  (_f(s.get("y_dn")) for s in (prior_pool or []))
-                  if v is not None]
+                  (label01(s.get("y_dn"))
+                   for s in (prior_pool or [])
+                   if isinstance(s, dict)) if v is not None]
     base_lu = float(np.mean(prior_y_up)) if prior_y_up else None
     base_ld = float(np.mean(prior_y_dn)) if prior_y_dn else None
 
@@ -509,17 +537,25 @@ def build_outlook(*, ranks: dict, close: float | None,
     if data_cutoff:
         try:
             cutoff = pd.Timestamp(data_cutoff)
-        except Exception:  # noqa: BLE001 — expiry just omits
+        except Exception:  # noqa: BLE001
             cutoff = None
-    trained_horizons = (trained or {}).get("horizons") or {}
-    for key in sorted((ranks or {}).keys(), key=lambda k: int(k)):
+    trained_horizons = (trained or {}).get("horizons") \
+        if isinstance(trained, dict) else {}
+    trained_horizons = trained_horizons \
+        if isinstance(trained_horizons, dict) else {}
+    rank_keys = [k for k in (ranks if isinstance(ranks, dict)
+                             else {})
+                 if pos_int(k) is not None
+                 or (isinstance(k, str) and k.isdigit())]
+    for key in sorted(rank_keys, key=lambda k: int(k)):
         h = int(key)
-        pair = ranks.get(key) or {}
+        pair = ranks.get(key)
+        pair = pair if isinstance(pair, dict) else {}
         entry = trained_horizons.get(str(h)) \
             or trained_horizons.get(h)
         horizons[str(h)] = horizon_outlook(
-            horizon=h, up_rank=_f(pair.get("up")),
-            dn_rank=_f(pair.get("dn")), close=close, atr=atr,
+            horizon=h, up_rank=pair.get("up"),
+            dn_rank=pair.get("dn"), close=close, atr=atr,
             samples=samples, h1=h1,
             disagreement=_disagreement(model_probs, h),
             trained_entry=entry)

@@ -41,6 +41,7 @@ from ..features import FeatureEngine
 from ..golden.detector import GoldenSignal, GoldenSwingDetector
 from ..reader.reader import MarketReader
 from . import evaluate, trading
+from ._guard import count as _count, fin as _fin, pos_int, unit as _unit
 from .features import build_feature_frame, combo_a_config, detector_opinions
 from .labels import HORIZONS, HorizonSpec, build_labels_for_horizon, spec_for
 from .walkforward import run_walk_forward
@@ -68,7 +69,8 @@ def effective_samples(labelled_rows: int, horizon: int) -> int:
     windows fit in the labelled rows.  Deliberately conservative —
     adjacent labels overlap by construction, so this, not the raw
     row count, is the honest denominator for a horizon's claims."""
-    return int(labelled_rows // horizon)
+    rows, h = _count(labelled_rows), pos_int(horizon)
+    return rows // h if rows is not None and h else 0
 
 
 def cooldown_for(horizon: int) -> int:
@@ -76,17 +78,31 @@ def cooldown_for(horizon: int) -> int:
     bars at/below the 3-day horizon, a third of the window above it
     (a 2-week forecast that re-fires every day is one alert, not
     fourteen)."""
-    return max(trading.ALERT_COOLDOWN, horizon // 3)
+    h = pos_int(horizon)
+    return max(trading.ALERT_COOLDOWN, h // 3) if h else \
+        trading.ALERT_COOLDOWN
 
 
 def calibration_summary(calib: pd.DataFrame) -> dict:
     """Compact reliability readout from a decile table: what the
     bottom and top deciles actually did, and the mean absolute
     predicted-vs-empirical gap across deciles."""
-    if calib.empty:
+    if calib is None or calib.empty or not {
+            "n", "mean_pred", "empirical"} <= set(calib.columns):
         return {"bottom_emp": float("nan"), "top_emp": float("nan"),
                 "mae": float("nan"), "pred_spread": float("nan")}
-    w = calib["n"].to_numpy(dtype=float)
+    w = pd.to_numeric(calib["n"], errors="coerce").to_numpy(float)
+    pred = pd.to_numeric(calib["mean_pred"], errors="coerce") \
+        .to_numpy(float)
+    emp = pd.to_numeric(calib["empirical"], errors="coerce") \
+        .to_numpy(float)
+    ok = np.isfinite(w) & (w > 0) & np.isfinite(pred) \
+        & np.isfinite(emp)
+    if not ok.any():
+        return {"bottom_emp": float("nan"), "top_emp": float("nan"),
+                "mae": float("nan"), "pred_spread": float("nan")}
+    calib = calib[ok]
+    w = w[ok]
     mae = float(np.average(
         np.abs(calib["mean_pred"] - calib["empirical"]), weights=w))
     return {
@@ -107,7 +123,15 @@ def agreement_directions(
     If both directions qualify at a bar (possible — the per-direction
     models are not complements), the direction whose WEAKEST horizon
     score is higher wins; an exact tie is skipped, never guessed."""
+    th = _unit(threshold)
+    if th is None or not isinstance(probs_by_horizon, dict) \
+            or any(h not in probs_by_horizon for h in horizons):
+        return {}
+    threshold = th
     frames = [probs_by_horizon[h] for h in horizons]
+    if any(not {"ens_up", "ens_dn"} <= set(f.columns)
+           or f.index.has_duplicates for f in frames):
+        return {}
     common = frames[0].index
     for f in frames[1:]:
         common = common.intersection(f.index)
@@ -116,7 +140,9 @@ def agreement_directions(
         mins = {}
         for dname in ("up", "dn"):
             col = f"ens_{dname}"
-            mins[dname] = min(float(f.loc[t, col]) for f in frames)
+            vals = [_unit(f.loc[t, col]) for f in frames]
+            mins[dname] = min(vals) if all(
+                v is not None for v in vals) else -1.0
         up_ok = mins["up"] >= threshold
         dn_ok = mins["dn"] >= threshold
         if up_ok and dn_ok:
@@ -149,9 +175,14 @@ class HorizonResult:
     control: dict
 
     def ens_auc(self, direction: str) -> float:
+        if self.auc is None or not {
+                "direction", "model", "auc"} <= set(
+                    self.auc.columns):
+            return float("nan")
         row = self.auc[(self.auc["direction"] == direction)
                        & (self.auc["model"] == "ensemble")]
-        return float(row["auc"].iloc[0]) if len(row) else float("nan")
+        v = _unit(row["auc"].iloc[0]) if len(row) else None
+        return v if v is not None else float("nan")
 
 
 @dataclass
@@ -367,12 +398,21 @@ def verdict_for(r: HorizonResult) -> str:
     ensemble discrimination (worse direction governs), whether the
     standalone book beats its timing-destroyed null, and whether the
     effective sample can carry the claim at all."""
-    auc_min = min(r.ens_auc("up"), r.ens_auc("dn"))
+    auc_up, auc_dn = r.ens_auc("up"), r.ens_auc("dn")
+    if not (np.isfinite(auc_up) and np.isfinite(auc_dn)):
+        return ("UNMEASURED — ensemble discrimination could not "
+                "be measured in both directions; no verdict is "
+                "quoted from missing numbers.")
+    auc_min = min(auc_up, auc_dn)
     book = r.standalone[0.5]["book"]
     shadow = r.standalone[0.5]["shadow"]
     ctrl = r.control
-    beats_null = (book["return_pct"] > ctrl["book_return_mean"]
-                  and shadow["avg_r"] > ctrl["shadow_avg_r_mean"])
+    nums = [_fin(book.get("return_pct")),
+            _fin(ctrl.get("book_return_mean")),
+            _fin(shadow.get("avg_r")),
+            _fin(ctrl.get("shadow_avg_r_mean"))]
+    beats_null = all(v is not None for v in nums) and (
+        nums[0] > nums[1] and nums[2] > nums[3])
     if auc_min >= 0.53 and beats_null:
         v = ("REAL SIGNAL — ensemble discriminates in both directions "
              "and its alerts beat the shuffled null as a book.")

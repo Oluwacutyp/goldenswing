@@ -69,7 +69,13 @@ class StructureScore:
                 f"StructureScore direction must be 'up'/'dn', "
                 f"got {direction!r}")
         self.direction = direction
-        self.indices = list(indices)
+        idx = list(indices)
+        if not idx or any(isinstance(i, bool)
+                          or not isinstance(i, (int, np.integer))
+                          or i < 0 for i in idx):
+            raise ValueError("indices must be non-negative ints")
+        self.indices = [int(i) for i in idx]
+        self.classes_ = np.array([0, 1])
 
     def fit(self, X, y=None):  # sklearn interface; y unused by design
         return self
@@ -77,7 +83,13 @@ class StructureScore:
     def predict_proba(self, X):
         import warnings
 
-        Xv = np.asarray(X, dtype=float)[:, self.indices]
+        arr = np.asarray(X, dtype=float)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2 or max(self.indices) >= arr.shape[1]:
+            raise ValueError("feature matrix lacks structure cols")
+        Xv = arr[:, self.indices].astype(float)
+        Xv[(Xv < 0.0) | (Xv > 1.0)] = np.nan
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
             s = np.nanmean(Xv, axis=1)
@@ -126,17 +138,28 @@ class ChopScore:
         if direction not in ("up", "dn"):
             raise ValueError(f"unknown direction {direction!r}")
         self.direction = direction
-        self.indices = list(indices)
+        idx = list(indices)
+        if len(idx) != 2 or any(
+                isinstance(i, bool)
+                or not isinstance(i, (int, np.integer)) or i < 0
+                for i in idx):
+            raise ValueError("indices must be two non-negative ints")
+        self.indices = [int(i) for i in idx]
+        self.classes_ = np.array([0, 1])
 
-    def fit(self, X, y):  # fixed read, no fitting
+    def fit(self, X, y=None):  # fixed read, no fitting
         return self
 
     def predict_proba(self, X):
         arr = np.asarray(X, dtype=float)
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
-        short = arr[:, self.indices[0]]
-        long_ = arr[:, self.indices[1]]
+        if arr.ndim != 2 or max(self.indices) >= arr.shape[1]:
+            raise ValueError("feature matrix lacks chop cols")
+        short = arr[:, self.indices[0]].astype(float)
+        long_ = arr[:, self.indices[1]].astype(float)
+        for v in (short, long_):
+            v[(v < 0.0) | (v > 1.0)] = np.nan
         with np.errstate(invalid="ignore"):
             disag = short - long_
         prob = np.clip((disag + 1.0) / 2.0, 0.0, 1.0)
@@ -175,6 +198,16 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
     if as_of is not None:
         frame_cutoff(h1, as_of, what="H1 frame")
     h1 = h1.sort_index()
+    h1 = h1[~h1.index.duplicated(keep="last")]
+    from ._guard import frame_arrays
+    arrays, sound = frame_arrays(h1)
+    if arrays is None:
+        raise ValueError("H1 frame lacks numeric OHLC")
+    h1 = h1.copy()
+    for col in ("open", "high", "low", "close"):
+        vals = arrays[col].astype(float).copy()
+        vals[~sound] = np.nan
+        h1[col] = vals
     close, high, low = h1["close"], h1["high"], h1["low"]
     atr = _atr(h1).replace(0, np.nan)
     out = pd.DataFrame(index=h1.index)

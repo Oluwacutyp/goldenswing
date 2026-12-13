@@ -1,0 +1,138 @@
+"""Degenerate-input seam for the forecast pipeline.
+
+One rule everywhere: corrupt is ABSENT, never fabricated.
+A bool is not a number (``True`` is not rank 1 / probability 1 /
+label 1), a numeric string is not a measurement, a probability
+outside [0, 1] is not a probability, and a geometrically
+impossible bar (non-finite, non-positive, high < low, body
+outside the range) mints no label, feature, or outcome.
+Clean inputs pass through byte-identical.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+
+
+def fin(value: Any) -> float | None:
+    """Finite float or None. Bool/str/None/non-finite = absent."""
+    if isinstance(value, bool) or value is None \
+            or isinstance(value, str):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def unit(value: Any) -> float | None:
+    """A probability/rate in [0, 1], else absent."""
+    v = fin(value)
+    return v if v is not None and 0.0 <= v <= 1.0 else None
+
+
+def rank100(value: Any) -> float | None:
+    """A percentile rank in [0, 100], else absent."""
+    v = fin(value)
+    return v if v is not None and 0.0 <= v <= 100.0 else None
+
+
+def pos_int(value: Any) -> int | None:
+    """Exact positive int (bool/float/str refused), else None."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, np.integer)):
+        return None
+    v = int(value)
+    return v if v > 0 else None
+
+
+def count(value: Any) -> int | None:
+    """Exact non-negative count. A float count (50.5 rows) or a
+    bool is not a count; an integral float from JSON (50.0) is."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, np.integer)):
+        v = int(value)
+        return v if v >= 0 else None
+    v = fin(value)
+    if v is None or v < 0 or v != int(v):
+        return None
+    return int(v)
+
+
+def label01(value: Any) -> int | None:
+    """A binary label exactly 0/1 (bool refused), else absent."""
+    if isinstance(value, bool):
+        return None
+    v = fin(value)
+    if v is None or v not in (0.0, 1.0):
+        return None
+    return int(v)
+
+
+def prob_array(values) -> np.ndarray:
+    """Float array with non-probabilities (non-finite, outside
+    [0, 1]) mapped to NaN — absent, never clipped into a claim."""
+    try:
+        arr = np.asarray(values, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(0, np.nan)
+    bad = ~np.isfinite(arr) | (arr < 0.0) | (arr > 1.0)
+    if bad.any():
+        arr = arr.copy()
+        arr[bad] = np.nan
+    return arr
+
+
+def label_array(values) -> np.ndarray:
+    """Float array with non-{0,1} entries mapped to NaN."""
+    try:
+        arr = np.asarray(values, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(0, np.nan)
+    bad = ~np.isfinite(arr) | ((arr != 0.0) & (arr != 1.0))
+    if bad.any():
+        arr = arr.copy()
+        arr[bad] = np.nan
+    return arr
+
+
+def sound_bar_mask(open_, high, low, close) -> np.ndarray:
+    """Geometrically possible bars: finite, positive,
+    high >= low. Body-inside-range is NOT required: label and
+    outcome geometry reads high/low/close, and resampled bars
+    can carry an open outside the traded range after a gap."""
+    o = np.asarray(open_, dtype=float)
+    h = np.asarray(high, dtype=float)
+    lo = np.asarray(low, dtype=float)
+    c = np.asarray(close, dtype=float)
+    return (np.isfinite(o) & np.isfinite(h) & np.isfinite(lo)
+            & np.isfinite(c) & (o > 0) & (h > 0) & (lo > 0)
+            & (c > 0) & (h >= lo))
+
+
+def frame_arrays(df, cols=("open", "high", "low", "close")):
+    """(arrays dict, sound mask) or (None, None) when the frame
+    cannot carry OHLC at all. Missing/non-numeric columns are
+    absent data, not a crash in the order-adjacent path."""
+    if df is None:
+        return None, None
+    try:
+        arrays = {c: np.asarray(df[c].to_numpy(), dtype=float)
+                  for c in cols}
+    except Exception:  # noqa: BLE001 — absent, named by caller
+        return None, None
+    n = len(df)
+    if any(len(a) != n for a in arrays.values()):
+        return None, None
+    if all(c in arrays for c in ("open", "high", "low", "close")):
+        mask = sound_bar_mask(arrays["open"], arrays["high"],
+                              arrays["low"], arrays["close"])
+    else:
+        mask = np.ones(n, dtype=bool)
+        for a in arrays.values():
+            mask &= np.isfinite(a)
+    return arrays, mask

@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from ._guard import label_array, pos_int, prob_array
+
 INITIAL_TRAIN = 5000   # bars before the first test block
 STEP = 500             # test block size / retrain cadence
 
@@ -38,8 +40,7 @@ MODEL_NAMES = ("gbm", "logreg", "extratrees")
 
 def make_models(seed: int = 0) -> dict:
     """Fresh model instances (one set per direction per fold)."""
-    from sklearn.ensemble import (ExtraTreesClassifier,
-                                  HistGradientBoostingClassifier)
+    from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier
     from sklearn.impute import SimpleImputer
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import Pipeline
@@ -73,21 +74,44 @@ class Fold:
 def make_folds(n: int, label_known: np.ndarray, horizon: int,
                initial_train: int = INITIAL_TRAIN,
                step: int = STEP) -> list[Fold]:
-    """Expanding-window folds with the embargo purge applied."""
+    """Expanding-window folds with the embargo purge applied.
+
+    Degenerate geometry is refused loudly: a negative horizon
+    put TEST rows inside the training set (the purge inverted
+    into a leak), a non-positive step never terminated, and a
+    label mask that does not align with ``n`` purged the wrong
+    rows. None of those is a fold design."""
+    h, st = pos_int(horizon), pos_int(step)
+    if h is None or st is None:
+        raise ValueError(
+            f"make_folds: horizon/step must be positive ints, "
+            f"got horizon={horizon!r} step={step!r}")
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n < 0:
+        raise ValueError(f"make_folds: n must be a count, got {n!r}")
+    if isinstance(initial_train, bool) or not isinstance(
+            initial_train, (int, np.integer)) or initial_train < 0:
+        raise ValueError(
+            f"make_folds: initial_train must be a count, "
+            f"got {initial_train!r}")
+    known = np.asarray(label_known)
+    if known.shape != (int(n),):
+        raise ValueError(
+            f"make_folds: label_known shape {known.shape} does "
+            f"not align with n={n}")
+    known = known.astype(bool)
     folds: list[Fold] = []
-    start = initial_train
+    start = int(initial_train)
     k = 0
     while start < n:
-        test = np.arange(start, min(start + step, n))
-        test = test[label_known[test]]
-        # purge: training row t admitted iff t + horizon < start
-        # (its label is fully determined before the test block opens)
-        train = np.arange(0, start - horizon)
-        train = train[label_known[train]]
+        test = np.arange(start, min(start + st, n))
+        test = test[known[test]]
+        train = np.arange(0, max(0, start - h))
+        train = train[known[train]]
         if len(test) and len(train):
             folds.append(Fold(k=k, train_idx=train, test_idx=test))
             k += 1
-        start += step
+        start += st
     return folds
 
 
@@ -112,8 +136,14 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
     positionally with ``X``.
     """
     n = len(X)
-    y = {"up": labels["y_up"].to_numpy(dtype=float),
-         "dn": labels["y_dn"].to_numpy(dtype=float)}
+    if len(labels) != n:
+        raise ValueError(
+            f"run_walk_forward: labels ({len(labels)}) do not "
+            f"align with X ({n})")
+    # Non-{0,1} labels are unknown, never a third class the
+    # proba column then misreads.
+    y = {"up": label_array(labels["y_up"].to_numpy()),
+         "dn": label_array(labels["y_dn"].to_numpy())}
     label_known = ~np.isnan(y["up"]) & ~np.isnan(y["dn"])
     folds = make_folds(n, label_known, horizon, initial_train, step)
 
@@ -122,6 +152,9 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
     out = pd.DataFrame(np.nan, index=pd.RangeIndex(n), columns=cols)
 
     Xv = X.to_numpy(dtype=float)
+    # Inf features poison scaler/imputer statistics for the whole
+    # fold; corrupt = absent (NaN), which every model handles.
+    Xv = np.where(np.isfinite(Xv), Xv, np.nan)
     for fold in folds:
         tr, te = fold.train_idx, fold.test_idx
         for dname in ("up", "dn"):
@@ -131,7 +164,14 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
             preds = []
             for mname, model in make_models(seed).items():
                 model.fit(Xv[tr], ytr)
-                p = model.predict_proba(Xv[te])[:, 1]
+                proba = np.asarray(model.predict_proba(Xv[te]),
+                                   dtype=float)
+                classes = list(getattr(model, "classes_", [0, 1]))
+                if proba.ndim != 2 or 1 not in classes:
+                    continue
+                p = prob_array(proba[:, classes.index(1)])
+                if len(p) != len(te):
+                    continue
                 out.loc[te, f"{mname}_{dname}"] = p
                 preds.append(p)
             if preds:

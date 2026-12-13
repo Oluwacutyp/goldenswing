@@ -64,13 +64,21 @@ def horizon_for_tf(intended_tf: str | None) -> int:
 
 
 def _f(value: Any) -> float | None:
-    try:
-        if value is None:
-            return None
-        out = float(value)
-        return out if math.isfinite(out) else None
-    except (TypeError, ValueError):
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
         return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _rank(value: Any) -> float | None:
+    v = _f(value)
+    return v if v is not None and 0.0 <= v <= 100.0 else None
+
+
+def _unit(value: Any) -> float | None:
+    v = _f(value)
+    return v if v is not None and 0.0 <= v <= 1.0 else None
 
 
 def trust_state(book_view: dict | None, horizon: int,
@@ -83,25 +91,43 @@ def trust_state(book_view: dict | None, horizon: int,
     verdict and the status surface's standing answer to "why
     isn't the forecast weighing in"."""
     state: dict[str, Any] = {
-        "state": "unproven", "horizon": int(horizon),
+        "state": "unproven",
+        "horizon": horizon if isinstance(horizon, int)
+        and not isinstance(horizon, bool) else 0,
         "direction": direction_word, "base_rate": None,
         "n_pool": 0, "pool_rate": None, "lift": None,
         "bands": [], "min_n": TRUST_MIN_N,
         "trust_lift": TRUST_LIFT, "anti_lift": ANTI_LIFT}
-    if not book_view:
+    if not isinstance(book_view, dict) \
+            or direction_word not in ("up", "dn"):
         return state
-    entry = ((book_view.get("horizons") or {})
-             .get(str(horizon)) or {})
-    side = entry.get(direction_word) or {}
-    base_rate = side.get("base_rate")
+    horizons = book_view.get("horizons")
+    entry = horizons.get(str(horizon)) \
+        if isinstance(horizons, dict) else None
+    side = entry.get(direction_word) \
+        if isinstance(entry, dict) else None
+    side = side if isinstance(side, dict) else {}
+    base_rate = _unit(side.get("base_rate"))
     state["base_rate"] = base_rate
     n_pool = 0
     hits_pool = 0.0
-    for band in side.get("bands") or []:
-        if band.get("band") in TRUST_BANDS:
-            n = int(band.get("n") or 0)
+    seen_bands: set[str] = set()
+    bands_in = side.get("bands")
+    for band in bands_in if isinstance(bands_in, list) else []:
+        if not isinstance(band, dict) \
+                or band.get("band") not in TRUST_BANDS \
+                or band.get("band") in seen_bands:
+            continue
+        seen_bands.add(band["band"])
+        n_v, rate_v = band.get("n"), _unit(band.get("rate"))
+        if isinstance(n_v, bool) or not isinstance(
+                n_v, (int, float)) or not float(n_v).is_integer() \
+                or n_v < 0 or rate_v is None:
+            continue
+        if True:
+            n = int(n_v)
             n_pool += n
-            hits_pool += float(band.get("rate") or 0.0) * n
+            hits_pool += rate_v * n
             state["bands"].append({
                 "band": band.get("band"), "n": n,
                 "rate": band.get("rate"),
@@ -144,7 +170,10 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
         return []
     horizons = book_view.get("horizons") or {}
     lines: list[str] = []
-    for key in sorted(horizons, key=lambda k: int(k)):
+    if not isinstance(horizons, dict):
+        return []
+    for key in sorted((k for k in horizons if str(k).isdigit()),
+                      key=lambda k: int(k)):
         for word in ("up", "dn"):
             st = trust_state(book_view, int(key), word)
             side = (horizons.get(key) or {}).get(word) or {}
@@ -182,7 +211,7 @@ def forecast_block(*, ranks: Any, direction: int,
         "move_pressure": None, "lean": None,
         "stance": "absent", "trust": "unproven",
         "weighed": False, "text": None,
-        "fresh": bool(fresh),
+        "fresh": fresh is True,
         # Post-Dec-11 fresh gate (forecast/fresh_pipeline.py):
         # the vote is live only on an honest cumulative PASS.
         # No verdict yet = blocked, fail-closed — the Oct-Dec
@@ -191,21 +220,22 @@ def forecast_block(*, ranks: Any, direction: int,
         # live_allowed without status/variant is corrupt or
         # forged, never a PASS (forecast lane 2026-12-12).
         "fresh_gate": ("live" if (
-            (fresh_gate or {}).get("live_allowed")
-            and (fresh_gate or {}).get("status") == "live"
+            isinstance(fresh_gate, dict)
+            and fresh_gate.get("live_allowed") is True
+            and fresh_gate.get("status") == "live"
             and (fresh_gate or {}).get("live_variant") in (
                 "expanding_all", "trend_matched",
                 "vol_matched", "trend_vol_matched"))
             else "blocked"),
-        "fresh_gate_variant": (fresh_gate or {}).get(
-            "live_variant"),
+        "fresh_gate_variant": fresh_gate.get("live_variant")
+        if isinstance(fresh_gate, dict) else None,
     }
     if ranks is None or direction not in (1, -1):
         return block
     word = "up" if direction == 1 else "dn"
     opp = "dn" if direction == 1 else "up"
-    dir_rank = _f(ranks.rank(horizon, word))
-    opp_rank = _f(ranks.rank(horizon, opp))
+    dir_rank = _rank(ranks.rank(horizon, word))
+    opp_rank = _rank(ranks.rank(horizon, opp))
     block["bar_time"] = str(getattr(ranks, "bar_time", "") or "") \
         or None
     block["dir_rank"] = dir_rank
@@ -226,7 +256,8 @@ def forecast_block(*, ranks: Any, direction: int,
             stance = "contradictory"
     block["stance"] = stance
     block["trust"] = trust_for(book_view, horizon, word)
-    if stance in ("supporting", "contradictory") and fresh \
+    if stance in ("supporting", "contradictory") \
+            and fresh is True \
             and block["trust"] == "trusted" \
             and block["fresh_gate"] == "live":
         block["weighed"] = True
@@ -244,8 +275,13 @@ def merge_into_evidence(evidence: dict | None,
     when the block weighed.  Unweighed blocks (recorded-only,
     neutral, stale, absent) return the evidence unchanged — the
     funnel record's own evidence is never mutated either way."""
-    evidence = dict(evidence or {})
-    if not block.get("weighed") or not block.get("text"):
+    evidence = dict(evidence) if isinstance(evidence, dict) else {}
+    if not isinstance(block, dict) \
+            or block.get("weighed") is not True \
+            or not isinstance(block.get("text"), str) \
+            or not block["text"] \
+            or block.get("stance") not in (
+                "supporting", "contradictory"):
         return evidence
     text = block["text"]
     groups = dict(evidence.get("evidence_groups") or {})

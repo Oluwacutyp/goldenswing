@@ -42,6 +42,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._guard import frame_arrays, pos_int, prob_array
+from ._guard import unit as _unit
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 from .structure import chop_member, structure_member
 from .walkforward import make_models
@@ -82,7 +84,9 @@ def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
     out = {}
     for tf, frame in frames.items():
         minutes = TF_MINUTES.get(tf)
-        if frame is None or len(frame) == 0 or minutes is None:
+        if minutes is None:
+            continue  # unknown duration: never merge unshifted
+        if frame is None or len(frame) == 0:
             out[tf] = frame
             continue
         if not isinstance(frame.index, pd.DatetimeIndex):
@@ -149,6 +153,15 @@ def _tf_features(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
     change already-computed rows (proven by test, not asserted).
     """
     df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    arrays, sound = frame_arrays(df)
+    if arrays is None:
+        raise ValueError("TF frame lacks numeric OHLC")
+    df = df.copy()
+    for col in ("open", "high", "low", "close"):
+        vals = arrays[col].astype(float).copy()
+        vals[~sound] = np.nan
+        df[col] = vals
     close, open_ = df["close"], df["open"]
     atr = _atr(df)
     atr_n = atr / close.replace(0, np.nan)
@@ -230,7 +243,9 @@ def build_mtf_frame(frames: dict, *, as_of=None,
     # Cross-timeframe agreement: share of available TFs trending up.
     trend_cols = [c for c in X.columns if c.endswith("_trend")]
     if trend_cols:
-        X["x_trend_agree"] = (X[trend_cols] > 0).mean(axis=1)
+        valid = X[trend_cols].notna()
+        X["x_trend_agree"] = ((X[trend_cols] > 0) & valid).sum(
+            axis=1) / valid.sum(axis=1).replace(0, np.nan)
     # The structure block's 480-bar window is warmup, not
     # missing data.  Dropping on it shrank usable rows by ~412
     # (800 H1 bars -> 321 rows, under the 500-row training
@@ -263,8 +278,13 @@ def _purge_mask(n: int, cut: int, horizon: int) -> np.ndarray:
     reads holdout-period outcomes. Without this purge, training
     rows near the split leak the holdout into the reported metrics.
     """
+    h = pos_int(horizon)
+    if h is None or not isinstance(n, (int, np.integer)) \
+            or isinstance(n, bool) or n < 0:
+        return np.zeros(max(int(n), 0) if isinstance(
+            n, (int, np.integer)) else 0, dtype=bool)
     idx = np.arange(n)
-    return (idx < cut) & (idx + horizon < cut)
+    return (idx < cut) & (idx + h < cut)
 
 
 def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
@@ -280,7 +300,12 @@ def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
     from sklearn.metrics import roc_auc_score
 
     n = len(X)
-    cut = int(n * (1.0 - holdout_frac))
+    frac = _unit(holdout_frac)
+    if frac is None or not 0.0 < frac < 1.0:
+        return {h: {"n_train": 0, "n_holdout": 0,
+                    "auc_up": None, "auc_dn": None}
+                for h in HORIZONS}
+    cut = int(n * (1.0 - frac))
     Xv = X.to_numpy(dtype=float)
     out: dict[int, dict] = {}
     for h in HORIZONS:
@@ -304,14 +329,25 @@ def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
                     yy = y.to_numpy(dtype=float)[hold_mask]
                     if len(np.unique(yy)) < 2:
                         continue
-                    ps = [np.asarray(m.predict_proba(Xv[hold_mask]),
-                                     dtype=float)[:, 1]
-                          for m in val["models"][dname].values()]
-                    p = np.mean(ps, axis=0) if ps else np.full(
+                    ps = []
+                    for m in val["models"][dname].values():
+                        proba = np.asarray(
+                            m.predict_proba(Xv[hold_mask]),
+                            dtype=float)
+                        classes = list(getattr(
+                            m, "classes_", [0, 1]))
+                        if proba.ndim == 2 and 1 in classes:
+                            ps.append(prob_array(
+                                proba[:, classes.index(1)]))
+                    p = np.nanmean(ps, axis=0) if ps else np.full(
                         hold_mask.sum(), np.nan)
+                    ok = np.isfinite(p) & np.isfinite(yy)
+                    yy, p = yy[ok], p[ok]
+                    if len(np.unique(yy)) < 2:
+                        continue
                     entry[f"auc_{dname}"] = round(
                         float(roc_auc_score(yy, p)), 4)
-            except Exception:  # noqa: BLE001 — recorded as missing AUCs
+            except Exception:  # noqa: BLE001
                 pass
         out[h] = entry
     return out
@@ -436,9 +472,17 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     returned unchanged."""
     from .calibration import apply_platt_calibrator
 
-    ps = [np.asarray(m.predict_proba(Xrows), dtype=float)[:, 1]
-          for m in fitted["models"][dname].values()]
-    p = np.mean(ps, axis=0) if ps else np.full(len(Xrows), np.nan)
+    if dname not in ("up", "dn") or not isinstance(fitted, dict):
+        return np.full(len(Xrows), np.nan)
+    ps = []
+    models = (fitted.get("models") or {}).get(dname) or {}
+    for m in models.values() if isinstance(models, dict) else []:
+        proba = np.asarray(m.predict_proba(Xrows), dtype=float)
+        classes = list(getattr(m, "classes_", [0, 1]))
+        if proba.ndim == 2 and 1 in classes \
+                and len(proba) == len(Xrows):
+            ps.append(prob_array(proba[:, classes.index(1)]))
+    p = np.nanmean(ps, axis=0) if ps else np.full(len(Xrows), np.nan)
     cal = (fitted.get("calibrators") or {}).get(dname)
     if cal is not None:
         p = apply_platt_calibrator(cal, p)
@@ -458,8 +502,10 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     if bundle.get("symbol") != "XAUUSD":
         return False, "bundle symbol is not XAUUSD"
     feats = bundle.get("features")
-    if not isinstance(feats, list) or not feats:
-        return False, "bundle has no feature list"
+    if not isinstance(feats, list) or not feats \
+            or not all(isinstance(f, str) and f for f in feats) \
+            or len(set(feats)) != len(feats):
+        return False, "bundle has no clean feature list"
     if bundle.get("feature_set") != FEATURE_SET:
         return False, "bundle is not an MTF feature set"
     models = bundle.get("models")
@@ -476,20 +522,31 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         mh = entry.get("models")
         if not isinstance(mh, dict) or not mh.get("up") or not mh.get("dn"):
             return False, f"bundle horizon {h} lacks up/dn models"
-    try:
-        pd.Timestamp(bundle.get("trained_through"))
-    except Exception:  # noqa: BLE001 — unparseable stamp is invalid
-        return False, "bundle trained_through unparseable"
-    if not bundle.get("trained_at"):
-        return False, "bundle lacks trained_at"
+    for stamp_key in ("trained_through", "trained_at"):
+        try:
+            stamp = pd.Timestamp(bundle.get(stamp_key))
+        except Exception:  # noqa: BLE001
+            return False, f"bundle {stamp_key} unparseable"
+        if pd.isna(stamp):
+            return False, f"bundle {stamp_key} missing/NaT"
     quantiles = bundle.get("ref_quantiles")
     if not isinstance(quantiles, dict):
         return False, "bundle lacks reference quantiles"
     for h in HORIZONS:
         entry = quantiles.get(h) or quantiles.get(str(h))
-        if not isinstance(entry, dict) or not entry.get("up") \
-                or not entry.get("dn"):
+        if not isinstance(entry, dict):
             return False, f"bundle lacks reference quantiles for {h}"
+        for dname in ("up", "dn"):
+            try:
+                q = np.asarray(entry.get(dname), dtype=float)
+            except (TypeError, ValueError):
+                return False, f"bundle quantiles {h}/{dname} junk"
+            if q.ndim != 1 or len(q) < 2 \
+                    or not np.isfinite(q).all() \
+                    or (q < 0).any() or (q > 1).any() \
+                    or (np.diff(q) < -1e-9).any():
+                return False, \
+                    f"bundle quantiles {h}/{dname} invalid"
     return True, "bundle valid"
 
 
@@ -501,20 +558,34 @@ def _reference_quantiles(Xv, horizons: dict) -> dict:
     for h, entry in horizons.items():
         quantiles[h] = {}
         for dname in ("up", "dn"):
-            ps = [np.asarray(m.predict_proba(Xv), dtype=float)[:, 1]
-                  for m in entry["models"][dname].values()]
-            p = np.mean(ps, axis=0) if ps else np.full(len(Xv), np.nan)
-            quantiles[h][dname] = np.nanpercentile(
-                p, np.linspace(0, 100, 101)).tolist()
+            ps = []
+            for m in entry["models"][dname].values():
+                proba = np.asarray(m.predict_proba(Xv), dtype=float)
+                classes = list(getattr(m, "classes_", [0, 1]))
+                if proba.ndim == 2 and 1 in classes:
+                    ps.append(prob_array(proba[:, classes.index(1)]))
+            p = np.nanmean(ps, axis=0) if ps else np.full(
+                len(Xv), np.nan)
+            quantiles[h][dname] = (
+                np.nanpercentile(p, np.linspace(0, 100, 101))
+                .tolist() if np.isfinite(p).any()
+                else [float("nan")] * 101)
     return quantiles
 
 
 def _rank_from_quantiles(score: float, quantiles) -> float:
     """Percentile rank of one fresh score against 101 reference
     percentiles (0-100). NaN score -> NaN rank."""
-    if score != score:  # NaN
+    if _unit(score) is None:
         return float("nan")
-    q = np.asarray(quantiles, dtype=float)
+    try:
+        q = np.asarray(quantiles, dtype=float)
+    except (TypeError, ValueError):
+        return float("nan")
+    if q.ndim != 1 or len(q) < 2 or not np.isfinite(q).all() \
+            or (q < 0).any() or (q > 1).any() \
+            or (np.diff(q) < -1e-9).any():
+        return float("nan")
     return float(100.0 * (q <= score).mean())
 
 
@@ -575,7 +646,7 @@ def train_from_frames(frames: dict, out_path: str | Path, *,
             f"{spec_for(h).horizon} H1 bars")
     try:
         validation = _validate_chronological(X[keep], h1, atr)
-    except Exception as exc:  # noqa: BLE001 — recorded, not fatal
+    except Exception as exc:  # noqa: BLE001
         validation = {"error": f"validation failed: {exc}"}
     legacy = horizons[72]
     bundle = {
@@ -679,7 +750,7 @@ def _frames_fingerprint(frames: dict) -> str:
             h.update(np.asarray(
                 frame.to_numpy(dtype=float)).tobytes())
         return h.hexdigest()
-    except Exception:  # noqa: BLE001 — unhashable frames: no cache
+    except Exception:  # noqa: BLE001
         return ""
 
 
@@ -732,15 +803,40 @@ def score_last_row(frames: dict, bundle: dict,
     the result is the scored bar's CLOSE (the decision instant)."""
     from .mt5 import ForecastRanks  # local import: mt5 owns the rank type
 
+    # Structural guard only: full bundle validation is the
+    # loader's job (_validate_bundle at load); scoring must
+    # still answer (None, reason) on junk, never crash.
+    if not isinstance(bundle, dict) \
+            or not isinstance(bundle.get("features"), list) \
+            or not isinstance(bundle.get("horizons"), dict) \
+            or not isinstance(bundle.get("ref_quantiles"), dict):
+        return None, "bundle invalid: missing features/horizons"
     try:
         frames = close_stamped_frames(frames, stamp=stamp)
-        row = X_row if X_row is not None \
-            else last_mtf_row(frames, as_of=as_of, stamp="close")
-    except Exception as exc:  # noqa: BLE001 — scoring honesty
+        if X_row is not None:
+            # A supplied row must be THE decision row: one row,
+            # stamped at/before as_of and matching the H1 last
+            # close — a future row bypassed the lookahead guard.
+            if len(X_row) != 1:
+                return None, "supplied X_row is not one row"
+            if as_of is not None:
+                from .lookahead import check_cutoff
+                check_cutoff(list(X_row.index), as_of,
+                             what="supplied X_row")
+            row = X_row
+        else:
+            row = last_mtf_row(frames, as_of=as_of, stamp="close")
+    except Exception as exc:  # noqa: BLE001
         return None, f"cannot build MTF frame: {exc}"
     if len(row) == 0:
         return None, "no usable MTF rows"
-    h1 = frames["H1"].sort_index()
+    h1 = frames.get("H1")
+    if h1 is None or len(h1) == 0 or "close" not in h1.columns:
+        return None, "no H1 frame to score"
+    h1 = h1.sort_index()
+    close_v = pd.to_numeric(h1["close"], errors="coerce").iloc[-1]
+    if not np.isfinite(close_v) or close_v <= 0:
+        return None, "last H1 close is corrupt"
     keep = list(bundle["features"])
     Xrow = row.reindex(columns=keep)
     ranks: dict[int, dict[str, float]] = {}
@@ -756,13 +852,20 @@ def score_last_row(frames: dict, bundle: dict,
             # its [:, 1] column is a 1-element array; extract the
             # scalar through _scalar (float() on the array itself
             # is a hard TypeError on NumPy >= 2 — see _scalar).
-            ps = [_scalar(
-                      np.asarray(
-                          m.predict_proba(Xrow.to_numpy(dtype=float)),
-                          dtype=float)[:, 1],
-                      field=f"per-model probability "
-                            f"(horizon {h}, {dname})")
-                  for m in entry["models"][dname].values()]
+            ps = []
+            for m in entry["models"][dname].values():
+                proba = np.asarray(
+                    m.predict_proba(Xrow.to_numpy(dtype=float)),
+                    dtype=float)
+                classes = list(getattr(m, "classes_", [0, 1]))
+                if proba.ndim != 2 or 1 not in classes:
+                    continue
+                v = _unit(_scalar(
+                    proba[:, classes.index(1)],
+                    field=f"per-model probability "
+                          f"(horizon {h}, {dname})"))
+                if v is not None:
+                    ps.append(v)
             p = float(np.mean(ps)) if ps else float("nan")
             # F1: keep the per-model spread the mean hides — the
             # outlook's disagreement measure reads it.
@@ -773,7 +876,7 @@ def score_last_row(frames: dict, bundle: dict,
             ranks[h][dname] = _rank_from_quantiles(p, q)
     return ForecastRanks(
         bar_time=h1.index[-1],
-        close=float(h1["close"].iloc[-1]),
+        close=float(close_v),
         ranks=ranks,
         horizons=tuple(sorted(ranks)),
         model_probs=model_probs,
@@ -824,7 +927,7 @@ def bundle_accrual(bundle_path: str | Path, h1,
             return acc
         try:
             bundle = joblib.load(path)
-        except Exception as exc:  # noqa: BLE001 — bad bundle -> retrain
+        except Exception as exc:  # noqa: BLE001
             acc.update(cause="unloadable",
                        reason=f"bundle unloadable ({exc}) — retraining")
             return acc
