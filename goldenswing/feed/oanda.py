@@ -37,7 +37,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+import logging
+
 import pandas as pd
+
+_log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------- config
@@ -67,6 +71,57 @@ def to_oanda_granularity(tf: str) -> str:
     """
     return OANDA_GRANULARITY.get(tf, tf)
 
+
+
+def _clean_feed_num(cfg, attr, default, lo, hi, *,
+                    lo_exclusive=False):
+    val = getattr(cfg, attr)
+    ok = (isinstance(val, (int, float))
+          and not isinstance(val, bool)
+          and math.isfinite(float(val)) and float(val) <= hi
+          and (float(val) > lo if lo_exclusive
+               else float(val) >= lo))
+    if not ok:
+        _log.warning("feed config %s=%r invalid — default %r "
+                     "stands", attr, val, default)
+        setattr(cfg, attr, default)
+    else:
+        setattr(cfg, attr, float(val))
+
+
+def _clean_feed_int(cfg, attr, default, lo, hi):
+    val = getattr(cfg, attr)
+    if isinstance(val, bool) or not isinstance(val, int) \
+            or not lo <= val <= hi:
+        _log.warning("feed config %s=%r invalid — default %r "
+                     "stands", attr, val, default)
+        setattr(cfg, attr, default)
+
+
+def _clean_feed_bool(cfg, attr, default):
+    val = getattr(cfg, attr)
+    if isinstance(val, bool):
+        return
+    low = val.strip().lower() if isinstance(val, str) else ""
+    if low in ("1", "true", "yes", "on"):
+        setattr(cfg, attr, True)
+    elif low in ("0", "false", "no", "off"):
+        setattr(cfg, attr, False)
+    else:
+        _log.warning("feed config %s=%r invalid — default %r "
+                     "stands", attr, val, default)
+        setattr(cfg, attr, default)
+
+
+def _clean_instrument(cfg):
+    val = cfg.instrument.strip() \
+        if isinstance(cfg.instrument, str) else ""
+    if not val or any(c.isspace() or ord(c) < 32 for c in val):
+        _log.warning("feed config instrument=%r invalid — "
+                     "%r stands", cfg.instrument, INSTRUMENT)
+        cfg.instrument = INSTRUMENT
+    else:
+        cfg.instrument = val
 
 @dataclass
 class OandaFeedConfig:
@@ -101,6 +156,34 @@ class OandaFeedConfig:
     #: skip 5 redundant pricing calls per tick).
     cross_check: bool = True
 
+    def __post_init__(self) -> None:
+        # Fail-closed floors: a NaN sanity multiple disabled
+        # the gate (comparisons False), poll_seconds=0 was a
+        # busy loop, weekend_grace="false" was truthy.
+        _clean_instrument(self)
+        _gran = self.granularity.strip() \
+            if isinstance(self.granularity, str) else ""
+        self.granularity = _gran or "H1"
+        _clean_feed_int(self, "warm_bars", 2000, 1, 5000)
+        _clean_feed_num(self, "poll_seconds", 300.0, 0.0,
+                        86400.0, lo_exclusive=True)
+        _clean_feed_num(self, "stale_poll_minutes", 30.0, 0.0,
+                        10080.0, lo_exclusive=True)
+        _clean_feed_num(self, "stale_bar_hours", 8.0, 0.0,
+                        8760.0, lo_exclusive=True)
+        _clean_feed_bool(self, "weekend_grace", True)
+        _clean_feed_num(self, "max_backoff_seconds", 900.0,
+                        0.0, 86400.0)
+        _clean_feed_num(self, "max_range_atr_mult", 8.0, 0.0,
+                        1000.0, lo_exclusive=True)
+        _clean_feed_num(self, "max_gap_atr_mult", 8.0, 0.0,
+                        1000.0, lo_exclusive=True)
+        _clean_feed_num(self, "max_price_diverge_frac", 0.002,
+                        0.0, 1.0, lo_exclusive=True)
+        _clean_feed_int(self, "max_rejections_per_batch", 3,
+                        0, 100000)
+        _clean_feed_bool(self, "cross_check", True)
+
 
 # ------------------------------------------------------------------ auth
 _TOKEN_CACHE: str | None = None
@@ -110,8 +193,8 @@ def _token_path() -> Path:
     import os
 
     env = os.environ.get("OANDA_TOKEN_FILE")
-    if env:
-        return Path(env)
+    if env and env.strip():
+        return Path(env.strip())
     # repo root = three levels above this file (feed/oanda.py)
     return Path(__file__).resolve().parents[2] / ".oanda_token"
 
@@ -510,6 +593,34 @@ class MultiOandaFeedConfig:
     max_gap_atr_mult: float = 8.0
     max_price_diverge_frac: float = 0.002
     max_rejections_per_batch: int = 3
+
+    def __post_init__(self) -> None:
+        _clean_instrument(self)
+        _val = self.granularities
+        if isinstance(_val, str):
+            _val = (_val,) if _val.strip() else ()
+        try:
+            _items = tuple(dict.fromkeys(
+                t.strip() for t in _val
+                if isinstance(t, str) and t.strip()))
+        except TypeError:
+            _items = ()
+        # granularities="H1" used to build feeds 'H' and '1'.
+        self.granularities = _items or STACK_TFS
+        _clean_feed_num(self, "poll_seconds", 300.0, 0.0,
+                        86400.0, lo_exclusive=True)
+        _clean_feed_num(self, "stale_poll_minutes", 30.0, 0.0,
+                        10080.0, lo_exclusive=True)
+        _clean_feed_num(self, "max_backoff_seconds", 900.0,
+                        0.0, 86400.0)
+        _clean_feed_num(self, "max_range_atr_mult", 8.0, 0.0,
+                        1000.0, lo_exclusive=True)
+        _clean_feed_num(self, "max_gap_atr_mult", 8.0, 0.0,
+                        1000.0, lo_exclusive=True)
+        _clean_feed_num(self, "max_price_diverge_frac", 0.002,
+                        0.0, 1.0, lo_exclusive=True)
+        _clean_feed_int(self, "max_rejections_per_batch", 3,
+                        0, 100000)
 
 
 class MultiOandaFeed:

@@ -50,8 +50,8 @@ def default_m1_dir() -> Path:
     data — M1 is never manufactured from a higher timeframe.
     """
     env = os.environ.get("GS_M1_DATA_DIR")
-    if env:
-        return Path(env)
+    if env and env.strip():
+        return Path(env.strip())
     return Path(__file__).resolve().parents[2] / "data" / "m1"
 
 

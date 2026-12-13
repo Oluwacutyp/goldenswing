@@ -93,7 +93,7 @@ def _clean_monthly_target(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     val = float(value)
-    if not math.isfinite(val) or val <= 0:
+    if not math.isfinite(val) or not 0 < val <= 1e12:
         return None
     return val
 
@@ -221,7 +221,10 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
     ...}`` or ``{"field": "playbook", "name": ..., "value": bool}``).
     ``error`` never echoes the supplied value.
     """
-    key = (key or "").strip().lower()
+    key = key.strip().lower() if isinstance(key, str) else ""
+    if not isinstance(raw_value, str):
+        return None, "value must be text (on/off, a number)."
+    raw_value = raw_value.strip()
     if key in ("pause", "paused"):
         return None, ("pause is not a /set key — use the Pause / Resume "
                       "buttons (confirm required).")
@@ -274,7 +277,7 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
         except ValueError:
             return None, ("monthly_target takes a positive amount "
                           "(e.g. 500) or off.")
-        if not math.isfinite(val) or val <= 0:
+        if not math.isfinite(val) or not 0 < val <= 1e12:
             return None, ("monthly_target takes a positive amount "
                           "(e.g. 500) or off.")
         return {"field": "monthly_target", "value": val}, None
@@ -311,7 +314,20 @@ class LiveConfigStore:
         if not self.path.exists():
             return defaults()
         try:
-            values = json.loads(self.path.read_text(encoding="utf-8"))
+            raw_bytes = self.path.read_bytes()
+            # A PowerShell/Notepad-edited config is UTF-16 or
+            # UTF-8-BOM: a bare utf-8 read raised
+            # UnicodeDecodeError out of load() (startup crash)
+            # or JSONDecodeError on the BOM (config silently
+            # dropped to paused defaults).  Decode by BOM,
+            # the dotenv shape.
+            if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+                text = raw_bytes.decode("utf-16",
+                                        errors="replace")
+            else:
+                text = raw_bytes.decode("utf-8-sig",
+                                        errors="replace")
+            values = json.loads(text)
         except (OSError, json.JSONDecodeError) as exc:
             self.load_error = (
                 f"persisted config unreadable ({exc}) — engine "
@@ -344,7 +360,14 @@ class LiveConfigStore:
         Sizing truth (owner ruling 2026-10-23): dynamic risk
         sizing is the sole path — the snapshot reports the
         configured risk rule (``risk_pct``), never a lot count."""
-        disabled = set(getattr(cfg, "disabled_playbooks", ()) or ())
+        _raw_disabled = getattr(cfg, "disabled_playbooks", ()) or ()
+        if isinstance(_raw_disabled, str):
+            _raw_disabled = (_raw_disabled,)
+        try:
+            disabled = {n for n in _raw_disabled
+                        if isinstance(n, str)}
+        except TypeError:
+            disabled = set()
         return {
             "sizing_mode": "risk",
             "risk_pct": getattr(cfg, "risk_pct", None),

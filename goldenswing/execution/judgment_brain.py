@@ -54,10 +54,12 @@ only — they gate no trade decision.
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 # The marker: this drafting tool needs a brain (a model
 # to draft with).  It never decides a trade.
@@ -77,35 +79,69 @@ class BrainJudgmentProvider:
     model: str
     timeout_s: float = DEFAULT_TIMEOUT_S
 
+    def __post_init__(self) -> None:
+        for _attr in ("url", "api_key", "model"):
+            _val = getattr(self, _attr)
+            setattr(self, _attr, _val.strip()
+                    if isinstance(_val, str) else "")
+        _t = self.timeout_s
+        if isinstance(_t, bool) or not isinstance(
+                _t, (int, float)) or not math.isfinite(
+                float(_t)) or not 0 < float(_t) <= 600:
+            self.timeout_s = DEFAULT_TIMEOUT_S
+        else:
+            self.timeout_s = float(_t)
+
     @classmethod
     def from_env(cls, environ=None) -> BrainJudgmentProvider | None:
         env = os.environ if environ is None else environ
-        provider = (env.get("GS_JUDGMENT_BRAIN_PROVIDER")
-                    or "groq").strip().lower()
-        url = (env.get("GS_JUDGMENT_BRAIN_URL") or "").strip()
+        if not hasattr(env, "get"):
+            return None
+
+        def _env_str(name):
+            val = env.get(name)
+            return val.strip() if isinstance(val, str) else ""
+
+        provider = (_env_str("GS_JUDGMENT_BRAIN_PROVIDER")
+                    or "groq").lower()
+        # Documented providers only: a typo'd provider name
+        # with a URL used to draft anyway, silently.
+        if provider not in ("groq", "openai"):
+            return None
+        url = _env_str("GS_JUDGMENT_BRAIN_URL")
         if not url and provider == "groq":
             url = _GROQ_URL
-        api_key = (env.get("GS_JUDGMENT_BRAIN_API_KEY")
-                   or "").strip()
-        model = (env.get("GS_JUDGMENT_BRAIN_MODEL") or "").strip()
+        # The API key rides this URL as a Bearer header: an
+        # http(s) endpoint only, never file:// or a bare host
+        # urllib would misread.
+        _parsed = urlparse(url)
+        if _parsed.scheme not in ("http", "https") \
+                or not _parsed.netloc:
+            return None
+        api_key = _env_str("GS_JUDGMENT_BRAIN_API_KEY")
+        model = _env_str("GS_JUDGMENT_BRAIN_MODEL")
         if not url or not api_key or not model:
             return None
         timeout = env.get("GS_JUDGMENT_BRAIN_TIMEOUT_S")
         try:
-            timeout_s = float(timeout) if timeout else DEFAULT_TIMEOUT_S
-        except ValueError:
+            timeout_s = float(timeout) if timeout \
+                and not isinstance(timeout, bool) \
+                else DEFAULT_TIMEOUT_S
+        except (TypeError, ValueError):
             timeout_s = DEFAULT_TIMEOUT_S
         # NaN/inf/negative timeout = a hung or instant-fail
         # drafting call; the default stands.
-        import math as _math
-        if not _math.isfinite(timeout_s) \
+        if not math.isfinite(timeout_s) \
                 or not 0 < timeout_s <= 600:
             timeout_s = DEFAULT_TIMEOUT_S
         return cls(url=url, api_key=api_key, model=model,
                    timeout_s=timeout_s)
 
     def available(self) -> bool:
-        return bool(self.url and self.api_key and self.model)
+        _parsed = urlparse(self.url or "")
+        return bool(self.api_key and self.model
+                    and _parsed.scheme in ("http", "https")
+                    and _parsed.netloc)
 
 
 _PROMPT = (

@@ -17,10 +17,13 @@ DEFAULT_OUTBOX = Path(__file__).resolve().parents[2] / "data" / "alert_outbox"
 
 def resolve_outbox(explicit: str | Path | None = None) -> Path:
     import os
-    if explicit is not None:
+    if explicit is not None and str(explicit).strip():
         return Path(explicit)
     env = os.environ.get("GS_ALERT_OUTBOX")
-    return Path(env) if env else DEFAULT_OUTBOX
+    # A blank env var is not a path: Path("   ") wrote alerts
+    # into a directory literally named spaces.
+    return Path(env.strip()) if env and env.strip() \
+        else DEFAULT_OUTBOX
 
 
 def write_alert(outbox_dir: str | Path, alert: Alert, channel: str) -> list[Path]:

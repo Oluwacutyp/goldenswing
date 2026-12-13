@@ -112,7 +112,18 @@ class _WorkerClient:
         kw = worker_mt5_kwargs
         if kw is None:
             raw = os.environ.get("GS_MT5_WORKER_MT5_KWARGS")
-            kw = json.loads(raw) if raw else None
+            if raw and raw.strip():
+                try:
+                    kw = json.loads(raw)
+                except ValueError as exc:
+                    raise ValueError(
+                        "GS_MT5_WORKER_MT5_KWARGS is not valid "
+                        f"JSON: {exc}") from exc
+        if kw is not None and not isinstance(kw, dict):
+            raise ValueError(
+                "GS_MT5_WORKER_MT5_KWARGS / worker_mt5_kwargs "
+                f"must be a JSON object, got "
+                f"{type(kw).__name__}")
         self._mt5_kwargs = kw
         self._executor_kwargs = dict(executor_kwargs or {})
         self.on_native_kill = on_native_kill

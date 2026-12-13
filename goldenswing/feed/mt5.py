@@ -101,6 +101,31 @@ class MT5Unavailable(RuntimeError):
     """The MetaTrader5 library or terminal cannot be reached."""
 
 
+def mt5_login_from_env(environ=None) -> int | None:
+    """GS_MT5_LOGIN as a positive account login, else None.
+
+    One seam for every env-login reader: a non-numeric login
+    used to raise ValueError out of int() in the runner paths
+    (restart loop on a typo) while run_mt5.py alone handled
+    it.  Degenerate = attach to the terminal's logged-in
+    account (login=None), named in the log — never a crash,
+    never a guessed account."""
+    env = os.environ if environ is None else environ
+    raw = env.get("GS_MT5_LOGIN")
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        login = int(str(raw).strip(), 10)
+    except ValueError:
+        login = 0
+    if login <= 0:
+        _log.warning("GS_MT5_LOGIN=%r is not a valid account "
+                     "login — attaching to the terminal's "
+                     "logged-in account instead", raw)
+        return None
+    return login
+
+
 @dataclass
 class MT5FeedConfig:
     symbol: str = "XAUUSD"
@@ -149,6 +174,106 @@ class MT5FeedConfig:
     #: refetching the whole warmup. None = no cache (every warmup
     #: fetches everything, as before).
     warmup_cache_dir: str | None = None
+
+    def __post_init__(self) -> None:
+        """Fail-closed config floors (config lane): degenerate
+        values fall back to defaults, named — a NaN utc offset
+        stamped every bar NaT, granularities="H1" iterated
+        per-character TFs, max_connect_attempts=0 never even
+        tried to connect."""
+        def _warn(attr, val, default):
+            _log.warning("MT5FeedConfig %s=%r invalid — "
+                         "default %r stands", attr, val, default)
+
+        _sym = self.symbol.strip() \
+            if isinstance(self.symbol, str) else ""
+        if not _sym or any(c.isspace() or ord(c) < 32
+                           for c in _sym):
+            _warn("symbol", self.symbol, "XAUUSD")
+            self.symbol = "XAUUSD"
+        else:
+            self.symbol = _sym
+        if not isinstance(self.symbol_explicit, bool):
+            _low = self.symbol_explicit.strip().lower() \
+                if isinstance(self.symbol_explicit, str) else ""
+            self.symbol_explicit = _low in (
+                "1", "true", "yes", "on")
+        for _attr, _default in (
+                ("granularities", STACK_TFS),
+                ("auxiliary_tfs", ()), ("macro_tfs", ("W1", "MN1"))):
+            _val = getattr(self, _attr)
+            if isinstance(_val, str):
+                _val = (_val,) if _val.strip() else ()
+            try:
+                _items = tuple(dict.fromkeys(
+                    t.strip() for t in _val
+                    if isinstance(t, str) and t.strip()))
+            except TypeError:
+                _items = ()
+            if not _items and _default:
+                _warn(_attr, getattr(self, _attr), _default)
+                _items = tuple(_default)
+            setattr(self, _attr, _items)
+        if self.login is not None and (
+                isinstance(self.login, bool)
+                or not isinstance(self.login, int)
+                or self.login <= 0):
+            _warn("login", self.login, None)
+            self.login = None
+        for _attr in ("server", "terminal_path",
+                      "warmup_cache_dir"):
+            _val = getattr(self, _attr)
+            if _val is not None and not (
+                    isinstance(_val, str) and _val.strip()):
+                setattr(self, _attr, None)
+            elif isinstance(_val, str):
+                setattr(self, _attr, _val.strip())
+        if self.password is not None and not (
+                isinstance(self.password, str) and self.password):
+            self.password = None
+        if self.utc_offset_hours is not None:
+            _off = self.utc_offset_hours
+            if isinstance(_off, bool) or not isinstance(
+                    _off, (int, float)) \
+                    or not math.isfinite(float(_off)) \
+                    or not -12.0 <= float(_off) <= 14.0:
+                _warn("utc_offset_hours", _off, None)
+                self.utc_offset_hours = None
+            else:
+                self.utc_offset_hours = float(_off)
+        for _attr, _default, _lo, _hi in (
+                ("max_connect_attempts", 5, 1, 20),
+                ("max_fetch_retries", 3, 0, 20)):
+            _val = getattr(self, _attr)
+            if isinstance(_val, bool) \
+                    or not isinstance(_val, int) \
+                    or not _lo <= _val <= _hi:
+                _warn(_attr, _val, _default)
+                setattr(self, _attr, _default)
+        _tick = self.tick_interval
+        if isinstance(_tick, bool) or not isinstance(
+                _tick, (int, float)) \
+                or not math.isfinite(float(_tick)) \
+                or not 0 < float(_tick) <= 60.0:
+            _warn("tick_interval", _tick, 0.25)
+            self.tick_interval = 0.25
+        else:
+            self.tick_interval = float(_tick)
+        if not isinstance(self.warm_bars, dict):
+            _warn("warm_bars", self.warm_bars, "defaults")
+            self.warm_bars = dict(_WARM_BARS)
+        else:
+            _clean = {}
+            for _tf, _n in self.warm_bars.items():
+                if isinstance(_n, bool) \
+                        or not isinstance(_n, int) \
+                        or not 1 <= _n <= 100000:
+                    _warn(f"warm_bars[{_tf!r}]", _n,
+                          _WARM_BARS.get(_tf, 2000))
+                    _clean[_tf] = _WARM_BARS.get(_tf, 2000)
+                else:
+                    _clean[_tf] = _n
+            self.warm_bars = _clean
 
 
 class MT5Feed:

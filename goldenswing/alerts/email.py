@@ -13,6 +13,7 @@ Live only when host AND recipient are set; otherwise outbox mode.
 """
 from __future__ import annotations
 
+import math
 import os
 import smtplib
 from email.message import EmailMessage
@@ -28,22 +29,40 @@ class EmailSender:
                  recipient: str | None = None,
                  outbox_dir: str | Path | None = None,
                  timeout: float = 30.0):
-        self.host = host or os.environ.get("GS_SMTP_HOST") or None
+        def _text(val, env_name):
+            raw = val if val is not None else os.environ.get(
+                env_name)
+            # A blank host/recipient is unconfigured (outbox),
+            # never a live sender addressed at spaces.
+            return raw.strip() if isinstance(raw, str) \
+                and raw.strip() else None
+
+        self.host = _text(host, "GS_SMTP_HOST")
         # Config lane: a bad GS_SMTP_PORT falls back to 587,
-        # never crashes sender construction.
+        # never crashes sender construction.  Bool is not
+        # port 1 and 587.9 is not a port.
+        _raw_port = port if port is not None else os.environ.get(
+            "GS_SMTP_PORT", "587")
         try:
-            _port = int(port) if port else int(
-                os.environ.get("GS_SMTP_PORT", "587"))
-        except (TypeError, ValueError):
+            _port = int(str(_raw_port).strip(), 10) \
+                if isinstance(_raw_port, str) else (
+                    _raw_port if isinstance(_raw_port, int)
+                    and not isinstance(_raw_port, bool) else 0)
+        except ValueError:
             _port = 587
         self.port = _port if 1 <= _port <= 65535 else 587
-        self.user = user or os.environ.get("GS_SMTP_USER") or None
+        self.user = _text(user, "GS_SMTP_USER")
         self.password = password or os.environ.get(
             "GS_SMTP_PASSWORD") or None
-        self.recipient = recipient or os.environ.get(
-            "GS_ALERT_EMAIL_TO") or None
+        self.recipient = _text(recipient, "GS_ALERT_EMAIL_TO")
         self.outbox_dir = outbox.resolve_outbox(outbox_dir)
-        self.timeout = timeout
+        try:
+            _timeout = float(timeout)
+        except (TypeError, ValueError):
+            _timeout = 30.0
+        self.timeout = _timeout if not isinstance(
+            timeout, bool) and math.isfinite(_timeout) \
+            and 0 < _timeout <= 600 else 30.0
 
     @classmethod
     def from_env(cls, **kw) -> "EmailSender":

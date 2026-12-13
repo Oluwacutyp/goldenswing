@@ -56,10 +56,17 @@ ANCHOR_EPOCH_FRAMES = 128
 def load_or_create_secret(path: str | Path) -> bytes:
     path = Path(path)
     env = os.environ.get("GS_ENGINE_SECRET", "")
-    if env:
+    # A whitespace-only env secret is no secret: fencing with
+    # b"   " is fencing with a public value.
+    if env and env.strip():
         return env.encode()
     if path.exists():
-        return path.read_bytes()
+        existing = path.read_bytes()
+        if existing.strip():
+            return existing
+        # An empty/whitespace secret file (torn create, editor
+        # truncation) must not fence with b"" forever:
+        # regenerate below and overwrite it.
     secret = secrets.token_hex(32).encode()
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as fh:

@@ -183,11 +183,19 @@ def _load_dotenv() -> int:
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
+        if line.startswith(("export ", "export\t")):
+            line = line[len("export"):].strip()
         key, _, val = line.partition("=")
         key = key.strip()
-        if not key.startswith(("GS_", "MT5_")):
+        # A real env key shape only: GS_FOO-BAR / GS_ loaded
+        # junk keys nothing can read back, and a NUL anywhere
+        # in the value raised ValueError out of os.environ
+        # assignment — a startup crash on a corrupt .env.
+        if not re.fullmatch(r"(?:GS|MT5)_[A-Z0-9_]+", key):
+            continue
+        if "\x00" in val:
+            print(f"MT5 startup: .env {key} contains a NUL "
+                  "byte — line skipped", flush=True)
             continue
         # Explicit env wins — but an EMPTY export is not a value:
         # a stale $env:GS_X="" must not shadow the .env.  A key
@@ -200,6 +208,14 @@ def _load_dotenv() -> int:
             end = val.find(val[0], 1)
             if end > 0:
                 val = val[1:end]
+            else:
+                # Unterminated quote: the quote char itself
+                # used to ride into the value (a token with a
+                # leading ' silently never authenticates).
+                print(f"MT5 startup: .env {key} has an "
+                      "unterminated quote — line skipped",
+                      flush=True)
+                continue
         else:
             # Unquoted inline comment: "value # note".
             val = val.split(" #", 1)[0].strip()

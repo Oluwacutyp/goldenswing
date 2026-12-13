@@ -290,7 +290,8 @@ from ..playbooks.qm_m15_daily import d1_bias_from_frame
 from .risk import RiskConfig, RiskGuards
 from .tick_manager import (DEFAULT_TIME_EXIT_BARS, TickAction, TickConfig,
                           TickManager, sl_level_valid)
-from ..feed.mt5 import TRADE_MODE_DEMO, MT5Feed, TickPump
+from ..feed.mt5 import (TRADE_MODE_DEMO, MT5Feed, TickPump,
+                        mt5_login_from_env)
 
 DATA_DIR = REPO_ROOT / "data"
 
@@ -546,7 +547,11 @@ def _valid_ladder_split(split) -> bool:
     """Ladder rungs are fractions of one order: every rung a
     finite positive fraction, the whole never more than the
     order itself (sum > 1 would oversize)."""
+    if isinstance(split, (str, bytes)):
+        return False
     try:
+        if any(isinstance(x, bool) for x in split):
+            return False
         vals = [float(x) for x in split]
     except (TypeError, ValueError):  # non-numeric rung: invalid split
         return False
@@ -1292,7 +1297,6 @@ class MT5RunnerConfig:
         default_factory=lambda: dict(DEFAULT_TIME_EXIT_BARS))
 
     @classmethod
-    @classmethod
     def from_env(cls, **overrides) -> "MT5RunnerConfig":
         # Config lane: every value goes through the fail-closed
         # env parsers above — a typo falls back to the default
@@ -1362,6 +1366,12 @@ class MT5RunnerConfig:
             ladder_split=_ladder_split_from_env(),
         )
         for key, value in overrides.items():
+            if key not in cls.__dataclass_fields__:
+                # A typo'd override silently setattr-ing a new
+                # attribute means the intended config never lands
+                # (RunnerConfig shape).
+                raise TypeError(
+                    f"MT5RunnerConfig has no field {key!r}")
             setattr(cfg, key, value)
         cfg.validate()
         return cfg
@@ -1397,11 +1407,101 @@ class MT5RunnerConfig:
                              "stands", attr, val, default)
                 setattr(self, attr, default)
 
+        def _bool(attr, default):
+            # A string "false" is truthy in Python: direct
+            # construction / CLI assignment with a word must
+            # mean the word, never its truthiness (ladder_enabled
+            # ="false" used to turn the ladder ON).  Real bools
+            # pass; true/false words parse; anything else is
+            # the field default, named.
+            val = getattr(self, attr)
+            if isinstance(val, bool):
+                return
+            if isinstance(val, str):
+                low = val.strip().lower()
+                if low in _ENV_TRUE:
+                    setattr(self, attr, True)
+                    return
+                if low in _ENV_FALSE:
+                    setattr(self, attr, False)
+                    return
+            _log.warning("config %s=%r invalid — default %s "
+                         "stands", attr, val, default)
+            setattr(self, attr, default)
+
+        def _names(attr):
+            # A bare string is ONE name, never a substring
+            # container ("qm_m5" in "qm_m5" worked by accident;
+            # "qm" in it would too).  Junk entries drop.
+            val = getattr(self, attr)
+            if val is None:
+                return None
+            if isinstance(val, str):
+                val = (val,) if val.strip() else ()
+            try:
+                items = list(val)
+            except TypeError:
+                _log.warning("config %s=%r invalid — empty "
+                             "stands", attr, val)
+                return ()
+            return tuple(dict.fromkeys(
+                n.strip() for n in items
+                if isinstance(n, str) and n.strip()))
+
+        def _path(attr, default):
+            val = getattr(self, attr)
+            if val is None:
+                if default is not None:
+                    setattr(self, attr, default)
+                return
+            if isinstance(val, (str, os.PathLike)) \
+                    and str(val).strip():
+                setattr(self, attr, Path(val))
+                return
+            _log.warning("config %s=%r invalid — default %s "
+                         "stands", attr, val, default)
+            setattr(self, attr, default)
+
         self.allow_live = self.allow_live is True
-        if not str(self.symbol or "").strip():
+        # Symbol: a broker token, never whitespace/control junk
+        # (a NUL or space inside can only be a corrupt value).
+        _sym = self.symbol.strip() \
+            if isinstance(self.symbol, str) else ""
+        if not _sym or any(c.isspace() or ord(c) < 32
+                           for c in _sym):
+            if self.symbol != "XAUUSD":
+                _log.warning("config symbol=%r invalid — "
+                             "XAUUSD stands", self.symbol)
             self.symbol = "XAUUSD"
         else:
-            self.symbol = str(self.symbol).strip()
+            self.symbol = _sym
+        _dxy = self.dxy_symbol.strip() \
+            if isinstance(self.dxy_symbol, str) else ""
+        self.dxy_symbol = _dxy if _dxy and not any(
+            c.isspace() or ord(c) < 32 for c in _dxy) else "DXYm"
+        for _attr in (
+                "resting_limit_enabled", "use_deterministic_engine",
+                "funnel_enabled", "situation_enabled",
+                "reader_enabled", "scenario_book_enabled",
+                "judgment_book_enabled", "judgment_record_enabled",
+                "judgment_audit_enabled", "judgment_thesis_enabled",
+                "forecast_calibration_enabled",
+                "judgment_forecast_evidence_enabled",
+                "forecast_outlook_card_enabled",
+                "forecast_trained_enabled",
+                "forecast_battery_enabled",
+                "forecast_fresh_gate_enabled",
+                "judgment_thesis_active_enabled",
+                "hierarchy_required", "poll_commands", "tick_log",
+                "manipulation_filter", "news_pause_enabled",
+                "entry_gates_enabled", "startup_gate_enabled",
+                "hot_scalp_enabled", "hot_scalp_live_enabled",
+                "hot_scalp_multi_target_enabled",
+                "h1_trigger_handoff_enabled", "dxy_enabled",
+                "score_decay_enabled"):
+            _bool(_attr, True)
+        _bool("paused", False)
+        _bool("ladder_enabled", False)
         _num("risk_pct", 0.02, 0.0, 0.10)
         _num("min_score", 60.0, 0.0, 1000.0)
         _num("tick_interval", 0.25, 0.0, 60.0, lo_exclusive=True)
@@ -1416,14 +1516,110 @@ class MT5RunnerConfig:
              lo_exclusive=True)
         _num("layer_max_total_risk_mult", 2.0, 0.0, 10.0,
              lo_exclusive=True)
+        # NaN here compared False both ways: a NaN layer floor
+        # never blocked a layer, a NaN counter-journey room
+        # never refused, a negative backstop armed breakeven
+        # on an adverse tick.
+        _num("layer_min_profit_r", 0.5, 0.0, 100.0)
+        _num("breakeven_backstop_r", 2.0, 0.0, 100.0)
+        _num("counter_journey_min_room_r", 3.0, 0.0, 100.0)
+        _num("judgment_thesis_ttl_hours", 24.0, 0.0, 8760.0,
+             lo_exclusive=True)
+        _num("judgment_thesis_min_margin", 0.08, 0.0, 1.0)
+        _num("judgment_thesis_weaken_drop", 0.10, 0.0, 1.0)
         _int("terminal_port", 8899, 1, 65535)
         _int("friday_close_hour", 20, 0, 23)
         _int("max_daily_trades", 0, 0, 100000)
         _int("max_hourly_trades", 0, 0, 100000)
         _int("ladder_rungs", 3, 1, 10)
         _int("layer_max_layers", 3, 0, 3)
+        _int("magic", 260101, 1, 2147483647)
+        _int("max_positions", 3, 1, 3)
+        # 0 here was a ZeroDivisionError in the tick loop
+        # (tick_count % reconcile_every_ticks).
+        _int("reconcile_every_ticks", 20, 1, 100000)
+        _int("tick_csv_retain_days", 30, 0, 3650)
+        _int("max_daily_trades_per_style", 12, 0, 100000)
+        _int("pending_expiry_bars", 4, 1, 24)
+        _int("signal_gap_bars", 0, 0, 10000)
+        _int("pullback_watch_bars", 12, 0, 10000)
+        _int("score_decay_bars", 2, 0, 10000)
+        _int("armed_ttl_bars", 3, 0, 10000)
         if self.friday_close_action not in ("hold", "close"):
             self.friday_close_action = "hold"
+        if self.breakeven_mode not in ("earned", "touch"):
+            self.breakeven_mode = "earned"
+        if self.news_preprint_action not in (
+                "be", "trim", "be_trim"):
+            self.news_preprint_action = "be"
+        if self.conviction not in ("fixed", "calibrated"):
+            self.conviction = "fixed"
+        if self.chart_style not in ("classic", "blueprint"):
+            self.chart_style = "classic"
+        # judgment_mode / sizing_mode keep their junk visible:
+        # _judgment_mode already reads anything-but-shadow as
+        # ACTIVE and the order path refuses a non-"risk"
+        # sizing mode — normalizing either here would silently
+        # widen authority / enable orders a junk value refused.
+        _host = self.terminal_host.strip() \
+            if isinstance(self.terminal_host, str) else ""
+        self.terminal_host = _host or "127.0.0.1"
+        self.dashboard_token = (
+            self.dashboard_token.strip()
+            if isinstance(self.dashboard_token, str) else "")
+        if self.monthly_target is not None:
+            _mt = self.monthly_target
+            if isinstance(_mt, bool) or not isinstance(
+                    _mt, (int, float)) \
+                    or not math.isfinite(float(_mt)) \
+                    or not 0 < float(_mt) <= 1e12:
+                _log.warning("config monthly_target=%r invalid "
+                             "— unset stands", _mt)
+                self.monthly_target = None
+            else:
+                self.monthly_target = float(_mt)
+        # Direct-construction maps get the env maps' floors:
+        # a NaN session multiplier sized NaN, a negative
+        # time-exit timed out on the first close.
+        _sm = self.session_multipliers
+        if not isinstance(_sm, dict) or any(
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(float(v))
+                or not 0.0 <= float(v) <= 3.0
+                for v in _sm.values()):
+            _log.warning("config session_multipliers=%r "
+                         "invalid — defaults stand", _sm)
+            self.session_multipliers = dict(
+                DEFAULT_SESSION_MULTIPLIERS)
+        else:
+            self.session_multipliers = {
+                str(k): float(v) for k, v in _sm.items()}
+        _te = self.time_exit_bars
+        if _te is not None and (
+                not isinstance(_te, dict) or not _te or any(
+                    isinstance(v, bool)
+                    or not isinstance(v, int)
+                    or not 1 <= v <= 10000
+                    for v in _te.values())):
+            _log.warning("config time_exit_bars=%r invalid — "
+                         "defaults stand", _te)
+            self.time_exit_bars = dict(DEFAULT_TIME_EXIT_BARS)
+        self.scalp_playbooks = _names("scalp_playbooks") or ()
+        self.disabled_playbooks = \
+            _names("disabled_playbooks") or ()
+        self.execute_playbooks = _names("execute_playbooks")
+        _path("journal_path", DATA_DIR / "mt5_journal.jsonl")
+        _path("risk_state_path", DATA_DIR / "mt5_risk_state.json")
+        _path("kill_switch_path", DATA_DIR / "mt5_KILL")
+        _path("judgment_thesis_state_path", None)
+        _path("deterministic_dir", None)
+        _path("charts_dir", None)
+        _path("hot_scalp_db_path", None)
+        if self.terminal_path is not None and not (
+                isinstance(self.terminal_path, str)
+                and self.terminal_path.strip()):
+            self.terminal_path = None
         split = self.ladder_split
         if not _valid_ladder_split(split):
             _log.warning("config ladder_split=%r invalid — "
@@ -31593,10 +31789,9 @@ class MT5Runner:
         marker; this callback adds the journal leg."""
         from ..feed.mt5 import MT5FeedConfig
 
-        login = os.environ.get("GS_MT5_LOGIN")
         feed_cfg = MT5FeedConfig(
             symbol=self.cfg.symbol,
-            login=int(login) if login else None,
+            login=mt5_login_from_env(),
             password=os.environ.get("GS_MT5_PASSWORD"),
             server=os.environ.get("GS_MT5_SERVER"),
             terminal_path=self.cfg.terminal_path,

@@ -42,6 +42,7 @@ from ..alerts.positions import PositionNotifier
 from ..alerts.summary import build_daily_summary
 from ..alerts.telegram import ErrorDeduper
 from ..backtest.data import REPO_ROOT, load_gold_h1
+from ..feed.mt5 import mt5_login_from_env
 from ..backtest.harness import ExitConfig
 from ..charts import ForecastNote
 from ..features import FeatureEngine
@@ -204,15 +205,93 @@ class RunnerConfig:
             _num("fixed_lots", 0.01, 0.0, 100.0, lo_exclusive=True)
         if (not isinstance(self.min_gap_bars, int)
                 or isinstance(self.min_gap_bars, bool)
-                or self.min_gap_bars < 0):
+                or not 0 <= self.min_gap_bars <= 10000):
             print(f"RunnerConfig: min_gap_bars="
                   f"{self.min_gap_bars!r} invalid — default 0 stands",
                   flush=True)
             self.min_gap_bars = 0
+        # Booleans: a string "false" is truthy — the word must
+        # mean the word (auto_execute="false" used to execute).
+        for _attr, _default in (("auto_execute", False),
+                                ("use_confluence", True),
+                                ("hierarchy_required", False)):
+            _val = getattr(self, _attr)
+            if isinstance(_val, bool):
+                continue
+            _low = _val.strip().lower() \
+                if isinstance(_val, str) else ""
+            if _low in ("1", "true", "yes", "on"):
+                setattr(self, _attr, True)
+            elif _low in ("0", "false", "no", "off"):
+                setattr(self, _attr, False)
+            else:
+                print(f"RunnerConfig: {_attr}={_val!r} invalid "
+                      f"— default {_default} stands", flush=True)
+                setattr(self, _attr, _default)
+        _inst = self.instrument.strip() \
+            if isinstance(self.instrument, str) else ""
+        if not _inst or any(c.isspace() or ord(c) < 32
+                            for c in _inst):
+            print(f"RunnerConfig: instrument="
+                  f"{self.instrument!r} invalid — XAUUSD stands",
+                  flush=True)
+            self.instrument = "XAUUSD"
+        else:
+            self.instrument = _inst
+        if not isinstance(self.mode, str) \
+                or not self.mode.strip():
+            self.mode = "swing"
+        else:
+            self.mode = self.mode.strip()
+        if self.chart_style not in (
+                "classic", "heikin_ashi", "line", "blueprint",
+                "signal"):
+            print(f"RunnerConfig: chart_style="
+                  f"{self.chart_style!r} invalid — signal stands",
+                  flush=True)
+            self.chart_style = "signal"
+        for _attr, _default in (
+                ("journal_path", DATA_DIR / "trade_journal.jsonl"),
+                ("risk_state_path", DATA_DIR / "risk_state.json"),
+                ("kill_switch_path", DATA_DIR / "KILL"),
+                ("state_dir", DATA_DIR / "live_state")):
+            _val = getattr(self, _attr)
+            if isinstance(_val, (str, os.PathLike)) \
+                    and str(_val).strip():
+                setattr(self, _attr, Path(_val))
+            else:
+                print(f"RunnerConfig: {_attr}={_val!r} invalid "
+                      f"— default {_default} stands", flush=True)
+                setattr(self, _attr, _default)
+        _bundle = self.forecast_bundle_path
+        if _bundle is not None:
+            if isinstance(_bundle, (str, os.PathLike)) \
+                    and str(_bundle).strip():
+                self.forecast_bundle_path = Path(_bundle)
+            else:
+                self.forecast_bundle_path = None
         return self
 
     @classmethod
     def from_env(cls, **overrides) -> "RunnerConfig":
+        def _env_bool(name, default):
+            # True/false WORDS, not only "1": GS_USE_CONFLUENCE
+            # =true used to DISABLE confluence and
+            # GS_HIERARCHY_REQUIRED=true left the gate off,
+            # because only the exact "1" read as on.
+            raw = os.environ.get(name)
+            if raw is None or not raw.strip():
+                return default
+            low = raw.strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off"):
+                return False
+            print(f"RunnerConfig: {name}={raw!r} is not a "
+                  f"boolean — default {default} stands",
+                  flush=True)
+            return default
+
         def _env_float(name, default):
             raw = os.environ.get(name)
             if raw is None or not raw.strip():
@@ -226,17 +305,17 @@ class RunnerConfig:
         cfg = cls(
             instrument=os.environ.get("GS_SYMBOL", "XAUUSD"),
             mode=os.environ.get("GS_MODE", "swing"),
-            auto_execute=os.environ.get("GS_AUTO_EXECUTE", "0") == "1",
+            auto_execute=_env_bool("GS_AUTO_EXECUTE", False),
             risk_pct=_env_float("GS_RISK_PCT", 0.01),
             paper_balance=_env_float("GS_PAPER_BALANCE", 10000.0),
             forecast_bundle_path=Path(os.environ["GS_FORECAST_BUNDLE"])
             if os.environ.get("GS_FORECAST_BUNDLE")
             else DATA_DIR / "forecast_models.joblib",
-            use_confluence=os.environ.get("GS_USE_CONFLUENCE", "1") == "1",
+            use_confluence=_env_bool("GS_USE_CONFLUENCE", True),
             fixed_lots=_env_float("GS_FIXED_LOTS", float("nan"))
             if os.environ.get("GS_FIXED_LOTS") else None,
-            hierarchy_required=os.environ.get(
-                "GS_HIERARCHY_REQUIRED", "0") == "1",
+            hierarchy_required=_env_bool(
+                "GS_HIERARCHY_REQUIRED", False),
         )
         for key, value in overrides.items():
             if not hasattr(cfg, key):
@@ -1195,8 +1274,7 @@ class LiveRunner:
         mt5 = MT5Executor(mt5_module=self.cfg.mt5_module)
         ok, msg = mt5.connect(
             path=os.environ.get("GS_MT5_PATH"),
-            login=int(os.environ["GS_MT5_LOGIN"])
-            if os.environ.get("GS_MT5_LOGIN") else None,
+            login=mt5_login_from_env(),
             password=os.environ.get("GS_MT5_PASSWORD"),
             server=os.environ.get("GS_MT5_SERVER"))
         if not ok:
@@ -1415,8 +1493,7 @@ class LiveRunner:
         mt5 = MT5Executor(mt5_module=self.cfg.mt5_module)
         ok, msg = mt5.connect(
             path=os.environ.get("GS_MT5_PATH"),
-            login=int(os.environ["GS_MT5_LOGIN"])
-            if os.environ.get("GS_MT5_LOGIN") else None,
+            login=mt5_login_from_env(),
             password=os.environ.get("GS_MT5_PASSWORD"),
             server=os.environ.get("GS_MT5_SERVER"))
         if not ok:

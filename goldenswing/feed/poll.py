@@ -15,11 +15,15 @@ OHLCV columns, UTC DatetimeIndex, sorted, deduplicated.
 """
 from __future__ import annotations
 
+import logging
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import pandas as pd
+
+_log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------- config
@@ -39,6 +43,51 @@ class FeedConfig:
     weekend_grace: bool = True
     #: max backoff between retries after consecutive fetch failures
     max_backoff_seconds: float = 900.0
+
+    def __post_init__(self) -> None:
+        # Fail-closed floors: poll_seconds=0 busy-looped,
+        # a NaN staleness window never read stale,
+        # weekend_grace="false" was truthy.
+        def _num(attr, default, lo, hi, *, lo_exclusive=False):
+            val = getattr(self, attr)
+            ok = (isinstance(val, (int, float))
+                  and not isinstance(val, bool)
+                  and math.isfinite(float(val))
+                  and float(val) <= hi
+                  and (float(val) > lo if lo_exclusive
+                       else float(val) >= lo))
+            if not ok:
+                _log.warning("FeedConfig %s=%r invalid — "
+                             "default %r stands",
+                             attr, val, default)
+                setattr(self, attr, default)
+            else:
+                setattr(self, attr, float(val))
+
+        _sym = self.symbol.strip() \
+            if isinstance(self.symbol, str) else ""
+        self.symbol = _sym or "GC=F"
+        _int = self.interval.strip() \
+            if isinstance(self.interval, str) else ""
+        self.interval = _int or "1h"
+        _num("poll_seconds", 300.0, 0.0, 86400.0,
+             lo_exclusive=True)
+        if isinstance(self.recent_days, bool) \
+                or not isinstance(self.recent_days, int) \
+                or not 1 <= self.recent_days <= 3650:
+            _log.warning("FeedConfig recent_days=%r invalid "
+                         "— default 5 stands", self.recent_days)
+            self.recent_days = 5
+        _num("stale_poll_minutes", 30.0, 0.0, 10080.0,
+             lo_exclusive=True)
+        _num("stale_bar_hours", 8.0, 0.0, 8760.0,
+             lo_exclusive=True)
+        if not isinstance(self.weekend_grace, bool):
+            _low = self.weekend_grace.strip().lower() \
+                if isinstance(self.weekend_grace, str) else ""
+            self.weekend_grace = _low not in (
+                "0", "false", "no", "off")
+        _num("max_backoff_seconds", 900.0, 0.0, 86400.0)
 
 
 # ------------------------------------------------------------- fetching
