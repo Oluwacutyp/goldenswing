@@ -159,6 +159,12 @@ class MarketReader:
             return []
         if index_utc.isna().any():
             return []
+        # MT5 feed frames carry an index NAMED "_ts"; assigning a
+        # "_ts" column then sorting by it is ambiguous in pandas
+        # and killed engine startup (battery 2026-12-13).  Clear
+        # the index name and any stale "_ts" column first.
+        df = df.drop(columns=["_ts"], errors="ignore")
+        df.index = index_utc.rename(None)
         df = df.assign(_ts=index_utc).sort_values("_ts", kind="stable")
         # Duplicate timestamps: keep the last read of the bar
         # (feed convention); two states at one instant would let

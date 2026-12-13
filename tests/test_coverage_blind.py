@@ -72,11 +72,14 @@ def test_blind_spots_classified():
     assert a["candidates_elsewhere"] == 2
     # alpha in overlap: never evaluated there.
     assert blind[("alpha", "overlap")]["kind"] == "presence_blind"
-    # killzone_open in asia: structural, mechanism cited.
+    # killzone_open in asia: OPEN_SESSIONS includes asia, so a
+    # fire-blind there is statistical; off-hours is structural.
     k = blind[("killzone_open", "asia")]
     assert k["kind"] == "fire_blind"
-    assert k["class"] == "structural"
-    assert "OPEN_SESSIONS" in k["mechanism"]
+    assert k["class"] == "statistical"
+    off = blind[("killzone_open", "off")]
+    assert off["class"] == "structural"
+    assert "OPEN_SESSIONS" in off["mechanism"]
     # epsilon: no evaluations anywhere -> not a blind spot.
     assert not any(b["playbook"] == "epsilon"
                    for b in report["blind_spots"])
@@ -92,7 +95,7 @@ def test_structural_gate_table_covers_session_family():
         assert gate["allowed"] == ("london", "overlap", "newyork")
         assert "ENTRY_SESSIONS" in gate["mechanism"]
     assert STRUCTURAL_SESSION_GATES["killzone_open"]["allowed"] \
-        == ("london", "overlap")
+        == ("asia", "london", "overlap", "newyork")
     # qm_d1's asia label is a daily-clock artifact, named as such.
     assert "labelling artifact" in \
         STRUCTURAL_SESSION_GATES["qm_d1"]["mechanism"]
@@ -103,10 +106,10 @@ def test_render_blind_spot_line_collapsed():
     text = "\n".join(render_lines(report))
     assert "blind spots (evaluated, never fired there)" in text
     # alpha is the statistical london blind spot; killzone_open's
-    # asia absence is counted structural, not named as a gap.
+    # asia absence is statistical too (asia is an open session),
+    # so it is named as a gap.
     assert "London — alpha" in text
-    assert "Asia — (1 structural)" in text or \
-        "(1 structural)" in text
+    assert "Asia — killzone_open" in text
 
 
 def test_candidate_matrix_cells_and_blind():

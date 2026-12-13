@@ -168,7 +168,7 @@ def test_below_floor_emission_gets_signal_record(tmp_path):
     assert rec["score"] == pytest.approx(40.0)
     assert "min_score" not in rec["reason"]
     assert rec["score_breakdown"]["total"] < 50.0  # ZONE_PATH floor
-    assert rec["signal_id"] == "MT5-fvg_midline-29"
+    assert rec["signal_id"] == "MT5-fvg_midline-2026-01-02 05:00:00+00:00"
     notes = [r["text"] for r in runner.journal.records()
              if r.get("type") == "note"]
     assert any("below floor" in n

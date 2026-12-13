@@ -341,6 +341,17 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
             try:
                 clock_setup = _candidate_to_setup(
                     name, latest_cand, frame, as_of, role_map=clock_rm)
+            except ValueError as e:
+                # Degenerate geometry (wrong-side stop/target) is
+                # not a tradeable setup and not an engine error:
+                # the live geometry floor refuses it the same way.
+                clocks[clock] = {
+                    "role_map": clock_rm, "status": "no_signal",
+                    "n_candidates": len(cands), "setup": None,
+                    "phases": phases,
+                    "reason": (reason + f"; latest candidate geometry "
+                               f"refused: {e}")}
+                continue
             except Exception as e:  # noqa: BLE001 - reported
                 clocks[clock] = {
                     "role_map": clock_rm, "status": "error",
@@ -480,6 +491,17 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
     latest_ts, latest = at_or_before[-1]
     try:
         setup = _candidate_to_setup(name, latest, trig_frame, as_of)
+    except ValueError as e:
+        # Degenerate geometry (e.g. range_qm neckline break closing
+        # past mid, target behind entry — battery 2026-12-13) is
+        # not a tradeable setup and not an engine error: the live
+        # geometry floor refuses it the same way. Named no_signal.
+        return PlaybookResult(
+            name=name, status="no_signal", role_map=role_map,
+            n_candidates=0,
+            reason=(f"latest {name} candidate formed {latest_ts} "
+                    f"geometry refused: {e} "
+                    f"({len(cands)} in the frame)"))
     except Exception as e:  # noqa: BLE001 - reported, never swallowed
         return PlaybookResult(
             name=name, status="error", role_map=role_map,

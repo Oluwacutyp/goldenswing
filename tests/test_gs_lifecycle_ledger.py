@@ -85,7 +85,7 @@ def _eval_record(*, playbook, outcome="no_setup", source=None,
 def test_ledger_covers_all_35_routes_even_with_no_records():
     ledger = build_ledger([], registered_names=ALL_ROUTES)
     assert sorted(ledger["by_route"]) == sorted(ALL_ROUTES)
-    assert len(ALL_ROUTES) == 116  # 112 registry playbooks (qmlevels lane +3) + 4 extra routes (hot_scalp + 3 v0.3 desks); pin was stale at 109 since registry passed 105
+    assert len(ALL_ROUTES) == 129  # 125 registry playbooks (indicator-depth lane) + 4 extra routes (hot_scalp + 3 v0.3 desks); battery 2026-12-13
     assert set(PLAYBOOK_NAMES) <= set(ALL_ROUTES)
     for extra in ("hot_scalp", "desk_swing", "desk_intraday",
                   "desk_scalp"):

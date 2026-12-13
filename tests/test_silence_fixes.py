@@ -93,7 +93,8 @@ def test_fvg_limit_batch_path_unchanged():
     """Batch grading still walks forward and books the outcome — the
     refactor must not change batch results."""
     df = _fvg_bars(touch_low=100.5)
-    # Follow-through bar hits the 1.5R target (target ~= 102.93).
+    # Follow-through bar hits the 1.5R target (target ~= 102.93);
+    # r_net is net of spread cost (1.5 - 0.24/1.268 ~= 1.311).
     extra = pd.DataFrame(
         [(101.2, 103.5, 100.9, 102.0)],
         columns=["open", "high", "low", "close"],
@@ -104,7 +105,7 @@ def test_fvg_limit_batch_path_unchanged():
                          instrument="XAUUSD")
     cands = FVGLimitPlaybook().candidates(ctx)
     assert len(cands) == 1
-    assert cands[0].outcome.r_net == pytest.approx(1.5)
+    assert cands[0].outcome.r_net == pytest.approx(1.3108, abs=1e-3)
     assert cands[0].outcome.exit_reason == "target"
 
 

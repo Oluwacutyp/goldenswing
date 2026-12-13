@@ -38,6 +38,21 @@ SPREAD = 0.24
 SWING_N = 3
 _M5_CACHE: dict = {}
 _DF_CACHE: dict = {}
+
+
+def _frame_key(df):
+    """Cache identity that survives id() reuse: a dead frame's id
+    can be recycled by a different frame, and an id-only cache
+    then serves the dead frame's arrays (battery 2026-12-13:
+    ob_midpoint_h1 index 922 into a cached 900-bar frame).
+    Length + edge stamps/prices make a recycled id miss."""
+    try:
+        t = df["time"]
+        return (id(df), len(df), str(t.iloc[0]), str(t.iloc[-1]),
+                float(df["close"].iloc[0]),
+                float(df["close"].iloc[-1]))
+    except Exception:  # noqa: BLE001 — unkeyable frame: no cache
+        return None
 CRITERIA = ("displacement", "structure_break", "fvg_left",
             "sweep_before", "first_touch", "location", "htf_align")
 
@@ -229,12 +244,14 @@ def _m5_confirm(m5, ts_from, d, top, bottom):
     zone in direction after trading into it. Returns (ts, close)."""
     if m5 is None:
         return None
-    cache = _M5_CACHE.get(id(m5))
+    _k = _frame_key(m5)
+    cache = _M5_CACHE.get(_k) if _k else None
     if cache is None:
         cache = (m5["time"].to_numpy(), m5["high"].to_numpy(float),
                  m5["low"].to_numpy(float), m5["close"].to_numpy(float),
                  m5["open"].to_numpy(float))
-        _M5_CACHE[id(m5)] = cache
+        if _k:
+            _M5_CACHE[_k] = cache
     t, h, lo, c, o = cache
     start = int(np.searchsorted(t, ts_from, side="right"))
     touched = False
@@ -257,12 +274,14 @@ def _next_liquidity(df, entry_bar, entry_price, d):
     """First confirmed swing extreme beyond entry in trade
     direction, known at entry bar (swing i known at i+SWING_N).
     None when no such pool exists in the frame."""
-    cache = _DF_CACHE.get(("swings", id(df)))
+    _k = _frame_key(df)
+    cache = _DF_CACHE.get(("swings", _k)) if _k else None
     if cache is None:
         h = df["high"].to_numpy(float)
         lo = df["low"].to_numpy(float)
         cache = confirmed_swings(h, lo)
-        _DF_CACHE[("swings", id(df))] = cache
+        if _k:
+            _DF_CACHE[("swings", _k)] = cache
     highs, lows = cache
     pool = highs if d > 0 else lows
     cands = [px for i, px in pool
@@ -281,12 +300,14 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
     Setup dies (no trade) on close through far extreme before fill.
     Returns dict with r, touch, entry bar, or None.
     """
-    cache = _DF_CACHE.get(id(df))
+    _k = _frame_key(df)
+    cache = _DF_CACHE.get(_k) if _k else None
     if cache is None:
         cache = (df["high"].to_numpy(float), df["low"].to_numpy(float),
                  df["close"].to_numpy(float), df["time"].to_numpy(),
                  df["open"].to_numpy(float))
-        _DF_CACHE[id(df)] = cache
+        if _k:
+            _DF_CACHE[_k] = cache
     h, lo, c, times, opn = cache
     d, top, bottom, mid = (setup["direction"], setup["top"],
                            setup["bottom"], setup["mid"])

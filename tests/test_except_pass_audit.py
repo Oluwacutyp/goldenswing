@@ -197,8 +197,9 @@ def test_except_pass_census_is_the_benign_set_only():
     # note is best-effort on top) + 1 round-5 baseline guard
     # + 1 validity-lane zone-bookkeeping guard (cosmetic
     # touch counting; a failure reads as no touch, evidence
-    # only).  Every site carries its reason.
-    assert len(sites) == 41
+    # only) + 1 evidence-annotation guard (battery 2026-12-13:
+    # census 42, every site reason-carrying, verified below).
+    assert len(sites) == 42
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

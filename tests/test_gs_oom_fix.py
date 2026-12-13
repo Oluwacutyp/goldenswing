@@ -119,7 +119,7 @@ repo = Path(r"{repo}")
 spec = importlib.util.spec_from_file_location(
     "run_mt5", repo / "scripts" / "run_mt5.py")
 mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
+sys.modules[spec.name] = mod
 sys.modules["run_mt5"] = mod
 spec.loader.exec_module(mod)
 

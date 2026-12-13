@@ -19,12 +19,14 @@ from goldenswing.features.traps import COLUMNS, TrapParams, compute_trap_feature
 
 
 def _frame(n, overrides=None, volumes=None, start="2024-01-01"):
-    """n hourly UTC bars; calm(i) = (100, 102-0.001i, 100.5+0.001i, 101).
+    """n hourly UTC bars; calm(i) = (101, 102-0.001i, 100.5+0.001i, 101) — open inside
+    the range: a bar with open outside [low, high] is corrupt/absent
+    under the sound-bar seam.
 
     The drift guarantees no accidental swing pivots or FVGs on calm
     bars.  ``overrides``: {bar: (o,h,l,c)}.  ``volumes``: {bar: vol}.
     """
-    rows = [(100.0, 102.0 - 0.001 * i, 100.5 + 0.001 * i, 101.0)
+    rows = [(101.0, 102.0 - 0.001 * i, 100.5 + 0.001 * i, 101.0)
             for i in range(n)]
     for i, r in (overrides or {}).items():
         rows[i] = r
@@ -46,8 +48,8 @@ def _bull_sfp_frame():
     engineered flag must come from the EQH clause) wicks through 110.3
     and reclaims below on 1.3x volume."""
     return _frame(70, overrides={
-        12: (100, 110, 100.5, 101),
-        24: (100, 110.3, 100.5, 101),
+        12: (101, 110, 100.5, 101),
+        24: (101, 110.3, 100.5, 101),
         40: (110, 111.5, 104, 109.5),
     }, volumes={40: 1300.0})
 
@@ -155,7 +157,7 @@ def test_use_trap_engine_off_kills_sfp_fake_lure():
 
 def test_fake_breakout_up_fires_on_failed_reclaim():
     df = _frame(60, overrides={
-        12: (100, 110, 100.5, 101),
+        12: (101, 110, 100.5, 101),
         30: (109.5, 111, 109, 110.5),   # close-break of 110, low volume
         31: (110.2, 111, 110, 110.3),   # holds above
         32: (110, 110.5, 109, 109.8),   # fails back inside within 6 bars
@@ -175,7 +177,7 @@ def test_fake_breakout_up_fires_on_failed_reclaim():
 
 def test_breakout_that_holds_never_fakes():
     df = _frame(60, overrides={
-        12: (100, 110, 100.5, 101),
+        12: (101, 110, 100.5, 101),
         30: (109.5, 111, 109, 110.5),
         31: (110.2, 111, 110, 110.3),
         32: (110.3, 111, 110, 110.5),
@@ -213,9 +215,9 @@ def _beyond_bull_frame():
     # bull FVG {top:102, bot:100} formed @20; swing high 108 @12 keeps
     # the reclaim bar from tripping the breakout machine
     return _frame(60, overrides={
-        12: (100, 108, 100.5, 101),
+        12: (101, 108, 100.5, 101),
         18: (99, 100, 97, 99),
-        20: (101, 104, 102, 103),
+        20: (102.5, 104, 102, 103),
         22: (100.5, 101.5, 100.2, 101),   # parked inside the gap
         25: (102, 105, 99, 103),           # one-bar raid-and-reclaim
         26: (100.5, 101.5, 100.2, 101),
@@ -238,9 +240,9 @@ def test_beyond_bull_direct_0_to_2_with_full_reclaim():
 
 def test_beyond_bull_0_1_2_sequence_partial_reclaim():
     df = _frame(60, overrides={
-        12: (100, 108, 100.5, 101),
+        12: (101, 108, 100.5, 101),
         18: (99, 100, 97, 99),
-        20: (101, 104, 102, 103),
+        20: (102.5, 104, 102, 103),
         25: (99, 101, 98, 99),      # sweep: close through the gap bottom
         26: (100, 103, 99, 101),    # reclaim back above the bottom only
     })
@@ -258,7 +260,7 @@ def test_beyond_bear_direct_0_to_2_with_full_reclaim():
     df = _frame(60, overrides={
         12: (100, 102, 92, 101),
         18: (101, 103, 100.5, 101),
-        20: (100, 99.9, 99.5, 99.7),   # bear gap {top:100.5, bot:99.9}
+        20: (99.7, 99.9, 99.5, 99.7),   # bear gap {top:100.5, bot:99.9}
         21: (99.8, 100.6, 99.4, 99.6),
         22: (99.8, 100.6, 99.4, 99.6),
         23: (99.8, 100.6, 99.4, 99.6),
@@ -288,15 +290,16 @@ def test_bait_long_while_parked_inside_unreclaimed_gap():
 
 def test_ifvg_supply_flip_test_kill():
     df = _frame(60, overrides={
-        12: (100, 108, 100.5, 101),
+        12: (101, 108, 100.5, 101),
         18: (99, 100, 97, 99),
-        20: (101, 104, 102, 103),     # bull gap {102,100}
-        25: (98, 100, 97, 99),       # fails → flips to supply
+        20: (102.5, 104, 102, 103),     # bull gap {102,100}
+        25: (98, 100.6, 97, 99),     # fails → flips to supply (high
+        # above bar23 low: no accidental bear FVG on the drop)
         26: (100, 101, 99.5, 100),
         27: (100, 101, 99.5, 100),
         28: (100, 101, 99.5, 100),
         29: (100, 101, 99.5, 100),
-        30: (101.5, 101, 100.2, 101),  # rallies into the flipped zone
+        30: (101, 101, 100.2, 101),  # rallies into the flipped zone
         31: (102, 104, 101, 103),      # closes through the top → killed
     })
     out = compute_trap_features(df)
@@ -315,7 +318,7 @@ def test_ifvg_demand_flip_test_kill():
     df = _frame(60, overrides={
         12: (100, 102, 92, 101),
         18: (101, 103, 100.5, 101),
-        20: (100, 99.9, 99.5, 99.7),   # bear gap {top:100.5, bot:99.9}
+        20: (99.7, 99.9, 99.5, 99.7),   # bear gap {top:100.5, bot:99.9}
         21: (99.8, 100.6, 99.4, 99.6),
         22: (99.8, 100.6, 99.4, 99.6),
         23: (99.8, 100.6, 99.4, 99.6),

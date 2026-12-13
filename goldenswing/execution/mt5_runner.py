@@ -24112,7 +24112,7 @@ class MT5Runner:
             proposal = DeskProposal(
                 playbook=str(getattr(pb, "name", "unknown")),
                 direction=direction, entry=entry, stop=stop,
-                tp1=float(targets[0]) if targets else entry,
+                tp1=float(targets[0]) if targets else None,
                 tp2=float(targets[1]) if len(targets) > 1 else None,
                 tp3=float(targets[2]) if len(targets) > 2 else None,
                 score=conf, asym_score=(
@@ -25848,8 +25848,8 @@ class MT5Runner:
                     _psig = getattr(state, "sig", None)
                     self._layer_trigger_ids.setdefault(
                         self.tick_manager.tickets()[0], set()).add(
-                        f"MT5-{state.playbook or 'pending'}-"
-                        f"{getattr(_psig, 'index', '?')}")
+                        _sig_alert_id(
+                            state.playbook or "pending", _psig))
                     self._pool_book_layer(
                         self.tick_manager.tickets()[0],
                         lots=float(filled_vol),
@@ -27210,7 +27210,7 @@ class MT5Runner:
         entry = float(sig.entry_ref)
         stop = float(sig.invalidation)
         atr_m5 = float(sig.atr or atr14(m5_df))
-        alert_id = f"MT5-qm_m5-{sig.index}"
+        alert_id = _sig_alert_id("qm_m5", sig)
         lc = dict(getattr(sig, "live_context", None) or {})
         # Phase 2: stamp the lifecycle verdict HONESTLY on the
         # signal — eligible candidates carry True; a stamped
@@ -28182,7 +28182,7 @@ class MT5Runner:
         entry = float(sig.entry_ref)
         stop = float(sig.invalidation)
         atr_d1 = float(sig.atr or atr14(d1_df))
-        alert_id = f"MT5-qm_d1-{sig.index}"
+        alert_id = _sig_alert_id("qm_d1", sig)
         # The verdict's HTF fields come from the desk's live setup
         # — the same read qm_m5 uses — never from the candidate
         # itself.  The old line stamped "bias_d1": direction, the
@@ -29539,7 +29539,7 @@ class MT5Runner:
         targets = [float(t) for t in (getattr(sig, "targets", None)
                                       or [])]
         atr_v = float(sig.atr or 0.0)
-        alert_id = f"MT5-{name}-{sig.index}"
+        alert_id = _sig_alert_id(name, sig)
         lc = dict(getattr(sig, "live_context", None) or {})
         _prov_eligible = bool((provenance or {}).get(
             "execution_eligible", True))

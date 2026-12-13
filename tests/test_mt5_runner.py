@@ -97,7 +97,7 @@ def test_demo_guard_refuses_real_account(tmp_path):
     feed = MT5Feed(MT5FeedConfig(),
                    mt5_module=FakeMT5(trade_mode=2))
     runner = _runner(tmp_path, feed=feed, executor=FakeExecutor())
-    with pytest.raises(RuntimeError, match="refusing to trade a REAL"):
+    with pytest.raises(RuntimeError, match="refusing to trade a non-demo"):
         runner.run(max_ticks=1)
 
 

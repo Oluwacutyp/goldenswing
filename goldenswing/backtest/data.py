@@ -193,7 +193,10 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(cache_path)
         return df
-    except (ValueError, TypeError, OverflowError):
+    except (ValueError, TypeError, OverflowError, ImportError,
+            OSError):
+        # yfinance absent is a missing peer, not an error
+        # (battery 2026-12-13: confluence path crashed on it).
         return None
 
 

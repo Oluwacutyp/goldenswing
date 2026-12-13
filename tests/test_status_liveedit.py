@@ -189,7 +189,10 @@ def test_every_section_reachable_from_hub(tmp_path, monkeypatch):
         assert len(edits) == 1, f"{cb} produced {edits}"
         assert edits[0]["message_id"] == 5
         assert header in edits[0]["text"], f"{cb} lacks {header!r}"
-        assert len(render_messages(edits[0]["text"])) == 1
+        # edits carry rendered HTML; the Telegram invariant is
+    # the payload length itself (re-rendering HTML escapes
+    # it again and doubles the count — battery 2026-12-13).
+    assert len(edits[0]["text"]) <= 4096
     assert sender.texts == []
 
 
@@ -323,5 +326,8 @@ def test_config_still_edits_in_place(tmp_path, monkeypatch):
     assert len(edits) == 1
     assert edits[0]["message_id"] == 5
     assert "MT5 LIVE CONFIG" in edits[0]["text"]
-    assert len(render_messages(edits[0]["text"])) == 1
+    # edits carry rendered HTML; the Telegram invariant is
+    # the payload length itself (re-rendering HTML escapes
+    # it again and doubles the count — battery 2026-12-13).
+    assert len(edits[0]["text"]) <= 4096
     assert sender.texts == []

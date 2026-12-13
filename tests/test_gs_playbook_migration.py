@@ -131,11 +131,11 @@ def test_migrated_playbooks_evaluate_through_intelligence():
     frames = _frames()
     states = _states(frames)
     results = evaluate_all(frames, states, AS_OF)
-    assert len(results) == 105  # deadcensus merge +3, indicators +10 = 87
+    assert len(results) == 125  # registry 125 (indicator-depth lane); battery 2026-12-13
     migrated = [n for n, r in results.items() if r.status != "blocked"]
     blocked = [n for n, r in results.items() if r.status == "blocked"]
     assert blocked == []
-    assert len(migrated) == 105  # deadcensus merge +3, indicators +10 = 87
+    assert len(migrated) == 125  # registry 125; battery 2026-12-13
     for name, r in results.items():
         assert r.status in ("evaluated", "no_signal"), name
         assert r.role_map is not None, name
@@ -234,7 +234,7 @@ def test_evaluation_never_crashes():
     frames = _frames()
     states = _states(frames)
     results = evaluate_all(frames, states, AS_OF)
-    assert len(results) == 105  # deadcensus merge +3, indicators +10 = 87
+    assert len(results) == 125  # registry 125 (indicator-depth lane); battery 2026-12-13
     for name, r in results.items():
         assert r.status in ("evaluated", "no_signal", "blocked", "error"), name
         if r.status == "error":

@@ -171,7 +171,7 @@ def test_m5_positive_through_runner_on_m5_clock(tmp_path):
     assert len(out) == 1 and out[0]["direction"] == -1
     # Traversed the shared order path: a real (fake-broker) order.
     assert len(runner.executor.orders) == 1
-    assert runner.executor.orders[0]["alert_id"] == "MT5-qm_m5-31"
+    assert runner.executor.orders[0]["alert_id"] == "MT5-qm_m5-2026-01-01 02:35:00+00:00"
     # The signal record: accepted, sourced from the M5 route.
     sigs = [r for r in _signal_records(runner)
             if r.get("playbook") == "qm_m5"]

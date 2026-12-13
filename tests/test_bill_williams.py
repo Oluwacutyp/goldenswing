@@ -549,7 +549,10 @@ class TestIsolation:
     """§6.6's posture, pinned: no authority path exists
     because no path exists at all."""
 
-    BW_WORDS = ("bill_williams", "williams", "alligator",
+    # "williams" alone is Larry Williams %R (williams_hier_m1 is a
+    # registered earner) — Bill Williams isolation is the package
+    # name and his indicator names.
+    BW_WORDS = ("bill_williams", "alligator",
                 "gator", "bw_mfi", "bw-mfi")
 
     def _registry_names(self):

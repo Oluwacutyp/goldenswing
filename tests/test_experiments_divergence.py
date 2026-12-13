@@ -21,8 +21,12 @@ def _df(n: int = 300, seed: int = 3) -> pd.DataFrame:
     h = np.maximum(o, close) + spread / 2
     l = np.minimum(o, close) - spread / 2
     v = rng.integers(100, 1000, n).astype(float)
+    # Reader contract: a frame without a clock is absent data,
+    # so the fixture carries an hourly UTC index.
     return pd.DataFrame({"open": o, "high": h, "low": l, "close": close,
-                         "volume": v})
+                         "volume": v},
+                        index=pd.date_range("2026-01-01", periods=n,
+                                            freq="h", tz="UTC"))
 
 
 def _divergence_df() -> tuple[pd.DataFrame, np.ndarray]:

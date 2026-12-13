@@ -166,7 +166,7 @@ class DeskProposal:
     direction: int  # +1 long, -1 short
     entry: float
     stop: float
-    tp1: float
+    tp1: float | None  # None = targetless ladder (absent, not degenerate)
     tp2: float | None = None
     tp3: float | None = None
     score: float = 0.0  # playbook confidence — NEVER a risk input
@@ -205,10 +205,14 @@ class DeskProposal:
         """The trade's R unit: |entry - stop|."""
         return abs(self.entry - self.stop)
 
-    def tp1_r(self) -> float:
-        """TP1 expressed in R (0.0 when degenerate: non-finite
-        geometry, direction not +/-1, stop/TP1 on the wrong side
-        — a corrupt read must never price as a clean trade)."""
+    def tp1_r(self) -> float | None:
+        """TP1 expressed in R (None when targetless — absent
+        payoff is never invented and never a gate; 0.0 when
+        degenerate: non-finite geometry, direction not +/-1,
+        stop/TP1 on the wrong side — a corrupt read must never
+        price as a clean trade)."""
+        if self.tp1 is None:
+            return None
         if self.direction not in (1, -1) or not all(
                 math.isfinite(v)
                 for v in (self.entry, self.stop, self.tp1)):
@@ -232,7 +236,8 @@ class DeskProposal:
                 return f"{name} is not finite"
         if (self.entry - self.stop) * self.direction <= 0:
             return "stop is not on the loss side of entry"
-        if (self.tp1 - self.entry) * self.direction <= 0:
+        if self.tp1 is not None and \
+                (self.tp1 - self.entry) * self.direction <= 0:
             return "tp1 is not ahead of entry"
         for name in ("open_positions", "consecutive_losses"):
             v = getattr(self, name)
@@ -273,7 +278,8 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
         high.append("fill_below_floor")
     if proposal.degenerate_reason():
         high.append("degenerate_geometry")
-    if proposal.tp1_r() < R_FLOOR:
+    _tp1_r = proposal.tp1_r()
+    if _tp1_r is not None and _tp1_r < R_FLOOR:
         high.append("tp1_below_floor")
     # MEDIUM factors (each grounded — see module docstring).
     if not proposal.in_killzone:
@@ -487,12 +493,14 @@ class OpportunityLedger:
                 playbook=str(rec["playbook"]),
                 direction=int(rec["direction"]),
                 entry=float(rec["entry"]), stop=float(rec["stop"]),
-                tp1=float(rec["tp1"]),
+                tp1=(None if rec.get("tp1") is None
+                     else float(rec["tp1"])),
                 session=str(rec.get("session", "unknown")))
             if proposal.direction not in (1, -1) or not all(
                     math.isfinite(v) for v in (
-                        proposal.entry, proposal.stop,
-                        proposal.tp1)):
+                        proposal.entry, proposal.stop)) or (
+                    proposal.tp1 is not None
+                    and not math.isfinite(proposal.tp1)):
                 raise ValueError("degenerate restored proposal")
             ts = float(rec.get("ts", 0.0))
             entry = LedgerEntry(
@@ -696,8 +704,8 @@ class OpportunityLedger:
                     "REJECT", "ABSORBED", "HOLD", "CONFLICT_LOST"):
                 continue
             p = entry.proposal
-            if p.degenerate_reason():
-                continue
+            if p.degenerate_reason() or p.tp1 is None:
+                continue  # targetless: no TP1 to reach, no verdict
             finite = [(hi, lo) for hi, lo in zip(highs, lows)
                       if math.isfinite(hi) and math.isfinite(lo)]
             if not finite:
@@ -753,8 +761,8 @@ class OpportunityLedger:
                     "REJECT", "ABSORBED", "HOLD", "CONFLICT_LOST"):
                 continue
             p = entry.proposal
-            if p.degenerate_reason():
-                continue
+            if p.degenerate_reason() or p.tp1 is None:
+                continue  # targetless: no TP1 to reach, no verdict
             for ts, hi, lo in bars:
                 if not (math.isfinite(ts) and math.isfinite(hi)
                         and math.isfinite(lo)):
@@ -876,9 +884,9 @@ class ConsolidatedDesk:
                 entry=proposal.entry,
                 invalidation=proposal.invalidation_level,
                 broker_stop=proposal.stop,
-                targets=[proposal.tp1] + [
-                    t for t in (proposal.tp2, proposal.tp3)
-                    if t is not None],
+                targets=[t for t in (proposal.tp1, proposal.tp2,
+                                     proposal.tp3)
+                         if t is not None],
                 session=proposal.session, regime=proposal.regime,
                 confluence_pieces=proposal.confluence_pieces,
                 first_touch_declared=proposal.first_touch_declared,
