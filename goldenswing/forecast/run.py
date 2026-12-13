@@ -232,7 +232,7 @@ def main() -> None:
     r = run()
     report = build_report(r)
     out = REPO_ROOT / "FORECAST.md"
-    out.write_text(report)
+    out.write_text(report, encoding="utf-8")
     print(report)
     print(f"[written to {out}]")
 

@@ -308,7 +308,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             gaps_path = gate_dir / "data_gaps.jsonl"
             ended = []
             if gaps_path.exists():
-                for line in gaps_path.read_text().splitlines():
+                for line in gaps_path.read_text(encoding="utf-8").splitlines():
                     line = line.strip()
                     if not line:
                         continue

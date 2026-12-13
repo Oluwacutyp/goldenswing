@@ -206,7 +206,7 @@ def main_aoc(argv: list[str] | None = None) -> None:
     bundle = run_aoc(df, peers)
     report = build_aoc_report(bundle, df)
     out = REPO_ROOT / "AOC.md"
-    out.write_text(report)
+    out.write_text(report, encoding="utf-8")
     print(report)
     print(f"\n[written to {out}]")
 

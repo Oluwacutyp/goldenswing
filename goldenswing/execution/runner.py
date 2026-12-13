@@ -1650,7 +1650,8 @@ class LiveRunner:
                 proc = _sp.run(
                     [tg_call, "--method", method,
                      "--data", _json.dumps(payload)],
-                    capture_output=True, text=True, timeout=40)
+                    capture_output=True, text=True, timeout=40,
+                encoding="utf-8", errors="replace")
                 return _json.loads(proc.stdout or "{}")
             except Exception:
                 return {}

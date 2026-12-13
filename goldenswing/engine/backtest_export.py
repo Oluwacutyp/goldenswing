@@ -102,7 +102,7 @@ def write_report(trades: list[dict], path: str | Path, *,
     lines += ["", "## Raw", "", "```json",
               json.dumps({"summary": summary, "trades": trades},
                          indent=2, default=str), "```", ""]
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
     return path, summary
 
 

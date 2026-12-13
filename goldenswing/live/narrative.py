@@ -91,6 +91,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..state_io import replace_with_retry
 from ..finite import finite_or, sanitize_finite
 from .atr_regime import (atr_regime, baseline_atr,
                           scaled_thresholds, scaled_time_stop)
@@ -376,7 +377,7 @@ def save_narrative_state(path: str | Path,
         json.dump(payload, fh, default=str, allow_nan=False)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, p)
+    replace_with_retry(tmp, p)
     try:
         dfd = os.open(str(p.parent), os.O_RDONLY)
         try:

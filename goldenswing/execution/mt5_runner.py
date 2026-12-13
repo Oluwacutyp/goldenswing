@@ -84,6 +84,7 @@ from ..charts.signal_model import (ROLE_TRADE, chart_clocks_for,
                                    lifecycle_from_events, score_text)
 from ..charts.signal_view import build_signal_view_html
 from ..charts.terminal_server import TerminalServer
+from ..state_io import replace_with_retry
 from ..confluence import ConfluenceConfig, ConfluenceEngine, cost_gate_ok
 from ..features.engine import read_and_featurize
 from ..feed.tick_log import TickLogger
@@ -1995,7 +1996,8 @@ def _code_version() -> str:
         root = Path(__file__).resolve().parent.parent.parent
         res = _sp.run(["git", "rev-parse", "--short", "HEAD"],
                       cwd=root, capture_output=True, text=True,
-                      timeout=5, check=False)
+                      timeout=5, check=False, encoding="utf-8",
+                      errors="replace")
         if res.returncode == 0 and res.stdout.strip():
             head = res.stdout.strip()
     except Exception:  # noqa: BLE001 - best-effort marker
@@ -2554,7 +2556,7 @@ class MT5Runner:
             if self._validity_weights_path.exists():
                 self._validity_weights = (
                     _validity.EvidenceWeights.from_dict(json.loads(
-                        self._validity_weights_path.read_text())))
+                        self._validity_weights_path.read_text(encoding="utf-8"))))
         except Exception as _vw_exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
             # Quarantine the torn file: the next save must not
             # silently overwrite the evidence of what was lost.
@@ -3261,7 +3263,7 @@ class MT5Runner:
             # unkillable range playbooks).  Journal what was lost.
             try:
                 _raw_cfg = json.loads(
-                    self._config_store.path.read_text())
+                    self._config_store.path.read_text(encoding="utf-8"))
                 _dropped = unknown_disabled_names(_raw_cfg)
                 if _dropped:
                     self.journal.log_note(
@@ -4180,7 +4182,8 @@ class MT5Runner:
                 out = subprocess.run(
                     ["git", "-C", str(REPO_ROOT), "rev-parse",
                      "--short", "HEAD"], capture_output=True,
-                    text=True, timeout=3)
+                    text=True, timeout=3, encoding="utf-8",
+                    errors="replace")
                 if out.returncode == 0:
                     commit = out.stdout.strip()
             except Exception:
@@ -6707,7 +6710,7 @@ class MT5Runner:
         path = self._audit_state_path()
         try:
             if path.exists():
-                loaded = json.loads(path.read_text())
+                loaded = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     for key, value in loaded.items():
                         st[key] = value
@@ -6734,8 +6737,8 @@ class MT5Runner:
             path = self._audit_state_path()
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(
-                self._audit_state(), separators=(",", ":")))
-            tmp.replace(path)
+                self._audit_state(), separators=(",", ":")), encoding="utf-8")
+            replace_with_retry(tmp, path)
         except Exception as exc:  # noqa: BLE001 - audit must not die
             _log.error("judgment audit state save failed: %s", exc)
 
@@ -11299,7 +11302,7 @@ class MT5Runner:
                                 f"position-{ticket}-artifact.json"
                             _sidecar.write_text(
                                 json.dumps(_record, indent=2,
-                                           default=str))
+                                           default=str), encoding="utf-8")
                             self.journal.log_note(
                                 f"mt5: close chart {ticket} review "
                                 f"PASS record "
@@ -31189,7 +31192,7 @@ class MT5Runner:
             _sidecar = self._charts_dir / \
                 f"{alert_id}{suffix}-artifact.json"
             _sidecar.write_text(
-                json.dumps(_record, indent=2, default=str))
+                json.dumps(_record, indent=2, default=str), encoding="utf-8")
             # Pass 10 provenance: the resolver output rides the
             # deterministic journal in the chart record's shape —
             # which clocks the chart drew, which studies on which
@@ -31658,7 +31661,7 @@ class MT5Runner:
             tmp = str(path) + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(data))
-            os.replace(tmp, path)
+            replace_with_retry(tmp, path)
         except Exception:  # noqa: BLE001 - heartbeat never breaks run
             _log.debug("process heartbeat write failed", exc_info=True)
 
@@ -31709,7 +31712,7 @@ class MT5Runner:
             last_line = ""
             if auto_log.exists():
                 lines = auto_log.read_text(
-                    errors="ignore").strip().splitlines()
+                    errors="ignore", encoding="utf-8").strip().splitlines()
                 last_line = lines[-1][:120] if lines else ""
             fx: dict = {"registered": False}
             try:
@@ -32551,7 +32554,8 @@ class MT5Runner:
             proc = _sp.run(
                 [tg_call, "--method", method,
                  "--data", _json.dumps(payload)],
-                capture_output=True, text=True, timeout=40)
+                capture_output=True, text=True, timeout=40,
+                encoding="utf-8", errors="replace")
             return _json.loads(proc.stdout or "{}")
         except Exception as exc:  # noqa: BLE001 — transport failure surfaced as error dict
             # Transport failure, surfaced as an error dict — never

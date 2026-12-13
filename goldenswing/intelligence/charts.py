@@ -481,7 +481,7 @@ window.addEventListener('resize', function () {{
 </body>
 </html>
 """
-    Path(path).write_text(html)
+    Path(path).write_text(html, encoding="utf-8")
     spec.image_path = path
     return path
 
@@ -590,7 +590,7 @@ window.addEventListener('resize', function () {{
 </body>
 </html>
 """
-    Path(path).write_text(html)
+    Path(path).write_text(html, encoding="utf-8")
     return path
 
 

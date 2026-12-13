@@ -65,11 +65,42 @@ CRASH_WINDOW_S = 30 * 60
 CRASH_FREE_STARTS = 2
 
 
-def pid_alive(pid: int, *, killer=os.kill) -> bool:
-    if pid <= 0:
-        return False
+def _pid_alive_windows(pid: int) -> bool:
+    """OpenProcess + GetExitCodeProcess liveness (Windows).
+
+    os.kill(pid, 0) is NOT a probe on Windows: the CRT has no
+    signal-0, and CPython's Windows kill path terminates the
+    target for non-console signals — a liveness check that
+    kills the supervisor it checks.  STILL_ACTIVE (259) is
+    the only alive verdict; an unopenable pid is dead/unknown
+    and reads False (the scan, not this, is the authority).
+    """
     try:
-        killer(pid, 0)
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(
+                    handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - probe never raises
+        return False
+
+
+def pid_alive(pid: int, *, killer=None) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) \
+            or pid <= 0:
+        return False
+    if killer is None and os.name == "nt":
+        return _pid_alive_windows(pid)
+    try:
+        (killer or os.kill)(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -366,7 +397,10 @@ def _save_starts(state: Path, starts: list[float]) -> None:
 
 def spawn_detached(argv: list[str], cwd: Path,
                    log_path: Path) -> int:
-    kwargs: dict = {"cwd": str(cwd)}
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:replace"
+    kwargs: dict = {"cwd": str(cwd), "env": env}
     if os.name == "nt":
         kwargs["creationflags"] = (
             subprocess.DETACHED_PROCESS

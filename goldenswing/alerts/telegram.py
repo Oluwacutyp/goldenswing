@@ -345,7 +345,8 @@ class TelegramSender:
                 tmp_paths.append(tmp.name)
                 cmd += ["--file", f"{field}:{tmp.name}"]
             proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=self.timeout + 30)
+                                  timeout=self.timeout + 30, encoding="utf-8",
+                                  errors="replace")
         except Exception as exc:
             return False, f"{type(exc).__name__}: {exc}"
         finally:

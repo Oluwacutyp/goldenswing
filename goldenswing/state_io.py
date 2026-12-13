@@ -32,6 +32,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from .finite import sanitize_finite
@@ -66,6 +67,32 @@ def fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def replace_with_retry(src: str | Path, dst: str | Path, *,
+                       attempts: int = 12,
+                       _sleep=time.sleep) -> None:
+    """os.replace that survives a transiently-open destination.
+
+    POSIX replace onto an open file is atomic and instant.
+    Windows refuses (WinError 5/32, PermissionError) while any
+    process holds the destination open — a reader mid-load, an
+    antivirus scan, a backup agent — so a plain os.replace in
+    the live state seam failed spuriously on the MT5 box and
+    the write (risk state, desk ledger) was lost.  Bounded
+    retry with backoff (~2.5s total) rides out the transient;
+    a genuinely locked destination still raises, loudly.
+    """
+    delay = 0.02
+    for attempt in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            _sleep(delay)
+            delay = min(delay * 1.6, 0.4)
+
+
 def atomic_write_text(path: str | Path, text: str) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -73,11 +100,12 @@ def atomic_write_text(path: str | Path, text: str) -> None:
                                suffix=".tmp",
                                dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8",
+                       newline="") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        replace_with_retry(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -125,10 +153,17 @@ def quarantine(path: str | Path) -> Path | None:
             except OSError:
                 return None
             break
-        try:
-            path.unlink()
-        except OSError:
-            return None
+        for attempt in range(12):
+            try:
+                path.unlink()
+                break
+            except PermissionError:
+                # Windows: original held open transiently.
+                if attempt == 11:
+                    return None
+                time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
+            except OSError:
+                return None
         break
     fsync_dir(path.parent)
     return dest

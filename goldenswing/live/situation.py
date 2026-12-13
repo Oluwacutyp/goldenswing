@@ -153,6 +153,7 @@ import pandas as pd
 from ..features.config import FeatureConfig as _FeatureConfig
 from ..features.divergence import detect_divergences as _detect_divergences
 from ..features.divergence import rsi_wilder as _rsi_wilder
+from ..state_io import replace_with_retry
 from . import multitf
 from . import relationships as _relationships
 from .atr_regime import atr_regime as _atr_regime
@@ -1386,7 +1387,7 @@ class SituationKeeper:
             fh.write(json.dumps(payload, default=str))
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, self.latest_path)
+        replace_with_retry(tmp, self.latest_path)
         try:
             dir_fd = os.open(self.dir, os.O_RDONLY)
             try:

@@ -187,7 +187,7 @@ def main4(argv: list[str] | None = None) -> None:
                    for k, v in (peers or {}).items()}
     report = build_context_report(results, df, peers_avail)
     out = REPO_ROOT / "CONTEXT.md"
-    out.write_text(report)
+    out.write_text(report, encoding="utf-8")
     print(report)
     print(f"\n[written to {out}]")
 

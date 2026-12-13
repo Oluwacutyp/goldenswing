@@ -46,10 +46,10 @@ except ImportError:  # Windows (the live MT5 box): msvcrt byte-range locks
 log = logging.getLogger(__name__)
 
 
-def _lock_exclusive(f, blocking: bool) -> bool:
+def _lock_exclusive(f, blocking: bool, _msvcrt=None) -> bool:
     """Take the exclusive lock on open file ``f``. False = contested
     (non-blocking only); raises on a real locking failure."""
-    if fcntl is not None:
+    if fcntl is not None and _msvcrt is None:
         flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
         try:
             fcntl.flock(f.fileno(), flags)
@@ -58,18 +58,22 @@ def _lock_exclusive(f, blocking: bool) -> bool:
         return True
     # msvcrt.locking locks a byte range from the current position and
     # raises OSError when another process holds it. LK_LOCK retries
-    # for ~10s then raises; LK_NBLCK raises at once. The startup gate
-    # polls acquisition against its own deadline, so a bounded retry
-    # here only smooths brief contention.
-    f.seek(0)
-    mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-    try:
-        msvcrt.locking(f.fileno(), mode, 1)
-    except OSError:
-        if blocking:
-            raise
-        return False
-    return True
+    # internally for only ~10s then raises — but flock(LOCK_EX)
+    # semantics (what every blocking caller here expects) wait as
+    # long as the holder holds. A recovery holding the journal
+    # past 10s made every blocking acquirer on Windows raise
+    # instead of queue, so blocking acquisition polls LK_NBLCK
+    # until it lands, matching flock.
+    while True:
+        f.seek(0)
+        try:
+            (_msvcrt or msvcrt).locking(
+                f.fileno(), (_msvcrt or msvcrt).LK_NBLCK, 1)
+            return True
+        except OSError:
+            if not blocking:
+                return False
+            time.sleep(0.05)
 
 
 def _unlock(f) -> None:
@@ -149,7 +153,10 @@ def journal_transaction(journal_path: str, blocking: bool = True):
                     h[1] -= 1
         return
 
-    f = open(lock_path, "w", encoding="utf-8", errors="replace")
+    # a+ never truncates: truncating a byte-locked file
+    # is refused on Windows (contested would raise, not
+    # report False), and the lock file carries no content.
+    f = open(lock_path, "a+", encoding="utf-8", errors="replace")
     try:
         if not _lock_exclusive(f, blocking):
             f.close()
@@ -260,7 +267,8 @@ def _journal_length(journal_path: str) -> int:
     """
     if not os.path.exists(journal_path):
         return 0
-    with open(journal_path) as f:
+    with open(journal_path, encoding="utf-8",
+              errors="replace") as f:
         return sum(1 for line in f if line.strip())
 
 
@@ -314,7 +322,8 @@ def _skip_state_path(journal_path: str) -> str:
 
 def _load_skip_state(path: str) -> dict:
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8",
+                  errors="replace") as f:
             d = json.load(f)
             return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
@@ -325,7 +334,16 @@ def _save_skip_state(path: str, state: dict) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", errors="replace") as f:
         json.dump(state, f)
-    os.replace(tmp, path)
+    # Windows refuses replace onto a held-open destination;
+    # ride out the transient instead of losing the skip count.
+    for attempt in range(12):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if attempt == 11:
+                raise
+            time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
 
 
 def _reset_contention_streak(journal_path: str) -> None:

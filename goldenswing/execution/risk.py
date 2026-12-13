@@ -313,7 +313,7 @@ class RiskGuards:
         if not self.state_path.exists():
             return self._fresh_state()
         try:
-            raw = json.loads(self.state_path.read_text())
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise TypeError(
                     f"state is not an object "

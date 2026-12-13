@@ -180,7 +180,7 @@ def _read_journal_records(journal_path: str) -> list[dict]:
     if not os.path.exists(journal_path):
         return []
     out = []
-    with open(journal_path) as f:
+    with open(journal_path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -300,7 +300,7 @@ class _Claim:
     def _is_mine(self) -> bool:
         """Verify the claim file still belongs to us before deleting it."""
         try:
-            with open(self.claim_path) as f:
+            with open(self.claim_path, encoding="utf-8") as f:
                 return json.load(f).get("owner_token") == self.owner_token
         except (OSError, ValueError):
             return False

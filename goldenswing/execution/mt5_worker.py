@@ -49,7 +49,6 @@ import importlib
 import json
 import math
 import os
-import signal
 import sys
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
@@ -188,8 +187,12 @@ class _Worker:
         if method == "die":
             sys.stdout.flush()
             sys.stderr.flush()
-            os.kill(os.getpid(), signal.SIGKILL)
-            os._exit(137)  # pragma: no cover - SIGKILL lands first
+            # The POSIX kill signal does not exist on Windows —
+            # the AttributeError landed BEFORE os._exit, so the
+            # injected hard-kill never killed the worker on
+            # the box it exists to test.  os._exit is the
+            # hard kill on every platform.
+            os._exit(137)
         if method == "die_next":
             self._die_next = True
             return {"armed": True}
@@ -198,8 +201,12 @@ class _Worker:
             self._die_next = False
             sys.stdout.flush()
             sys.stderr.flush()
-            os.kill(os.getpid(), signal.SIGKILL)
-            os._exit(137)  # pragma: no cover - SIGKILL lands first
+            # The POSIX kill signal does not exist on Windows —
+            # the AttributeError landed BEFORE os._exit, so the
+            # injected hard-kill never killed the worker on
+            # the box it exists to test.  os._exit is the
+            # hard kill on every platform.
+            os._exit(137)
         args = self._coerce_args(method, dict(args or {}))
         if method.startswith("feed."):
             if self.feed is None:

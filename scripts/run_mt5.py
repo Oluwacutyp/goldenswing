@@ -136,6 +136,7 @@ def _engine_code_version() -> str:
         root = Path(__file__).resolve().parent.parent
         res = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
                              cwd=root, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace",
                              timeout=5, check=False)
         if res.returncode == 0 and res.stdout.strip():
             head = res.stdout.strip()
@@ -517,7 +518,16 @@ def _write_supervisor_pid_file(pid_file: Path, run_id: str,
                               "started_at": started_iso})
         tmp = pid_file.with_suffix(".tmp")
         tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, pid_file)
+        for attempt in range(12):
+            try:
+                os.replace(tmp, pid_file)
+                break
+            except PermissionError:
+                # Windows: destination held open transiently
+                # (watchdog reading it, AV scan).
+                if attempt == 11:
+                    raise
+                time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
     except OSError as exc:
         print(f"MT5 supervisor: WARNING: could not write "
               f"{pid_file}: {exc}", flush=True)
@@ -555,12 +565,16 @@ def _describe_returncode(rc) -> str:
         return "still running (no exit code)"
     if rc == 0:
         return "exit 0 (clean — but no deliberate-stop marker)"
-    if rc in (-1073741819, -1073740791, -1073741571):
-        names = {-1073741819: "segfault (STATUS_ACCESS_VIOLATION)",
-                 -1073740791: "stack buffer overrun "
-                             "(STATUS_STACK_BUFFER_OVERRUN)",
-                 -1073741571: "stack overflow (STATUS_STACK_OVERFLOW)"}
-        return f"exit {rc} {names[rc]}"
+    # Windows Popen reports NTSTATUS exit codes UNSIGNED
+    # (0xC0000005 = 3221225477); the signed spellings never
+    # arrive from a real child on the box, so normalize first.
+    unsigned = rc & 0xFFFFFFFF if isinstance(rc, int) else rc
+    ntstatus = {0xC0000005: "segfault (STATUS_ACCESS_VIOLATION)",
+                0xC0000409: "stack buffer overrun "
+                            "(STATUS_STACK_BUFFER_OVERRUN)",
+                0xC00000FD: "stack overflow (STATUS_STACK_OVERFLOW)"}
+    if unsigned in ntstatus:
+        return f"exit {rc} {ntstatus[unsigned]}"
     if rc < 0:
         try:
             return f"signal {-rc} ({signal.Signals(-rc).name})"
@@ -1078,8 +1092,12 @@ def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
     import io as _io
 
     out: list[_ProcRow] = []
+    # wmic redirected output is UTF-16LE; a caller that decoded
+    # it as ANSI hands us NUL-interleaved text whose header
+    # matches nothing (the fallback silently read empty).
+    text = (text or "").lstrip("\ufeff").replace("\x00", "")
     try:
-        rows = list(_csv.reader(_io.StringIO(text or "")))
+        rows = list(_csv.reader(_io.StringIO(text)))
     except Exception:  # noqa: BLE001 - unparseable table = no rows
         return []
     if not rows:
@@ -1109,9 +1127,41 @@ def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
     return out
 
 
+def _decode_proc_output(raw: bytes) -> str:
+    """Decode a Windows tool's captured output honestly.
+
+    wmic redirected output is UTF-16LE (BOM or NUL-interleaved);
+    PowerShell 5.1 writes the OEM console codepage; taskkill
+    writes the ANSI codepage.  text=True decoded all of it as
+    the locale (cp1252 on the box): wmic CSV arrived
+    NUL-interleaved, its header matched nothing, and the wmic
+    fallback table silently read EMPTY on every enumeration —
+    the cross-check that exists because CIM once missed a live
+    supervisor never actually saw a row.  BOM/NUL shape picks
+    UTF-16, else UTF-8, else the ANSI codepage.
+    """
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    sample = raw[:512]
+    if sample.count(b"\x00") > len(sample) // 8:
+        return raw.decode("utf-16-le", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
 def _default_proc_run(argv: list[str]):
-    return subprocess.run(argv, capture_output=True, text=True,
-                          timeout=30, check=False)
+    res = subprocess.run(argv, capture_output=True,
+                         timeout=30, check=False)
+    return subprocess.CompletedProcess(
+        argv, res.returncode,
+        stdout=_decode_proc_output(res.stdout or b""),
+        stderr=_decode_proc_output(res.stderr or b""))
 
 
 def _merge_proc_rows(primary, secondary):

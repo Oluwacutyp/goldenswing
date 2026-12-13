@@ -616,7 +616,7 @@ def _fetch_with_module(mt5, symbol: str, start: pd.Timestamp,
         manifest["datetime_modes"] = datetime_modes
         try:
             (cache_dir / "manifest.json").write_text(
-                json.dumps(manifest, indent=2, default=str))
+                json.dumps(manifest, indent=2, default=str), encoding="utf-8")
         except OSError:
             pass  # manifest is a debugging aid; cache files matter
         return manifest

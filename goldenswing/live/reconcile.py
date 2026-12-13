@@ -32,6 +32,7 @@ from goldenswing.live.monitor import (
     append_trade_to_journal,
 )
 from goldenswing.live.journal_lock import journal_transaction, append_journal_record
+from ..state_io import replace_with_retry
 
 # Reconciliation event types.
 STOP_EXECUTED = "broker_stop_executed"
@@ -112,7 +113,7 @@ def _open_trade_ids(journal_path: str) -> dict:
     closed: set = set()
     if not os.path.exists(journal_path):
         return opens
-    with open(journal_path) as f:
+    with open(journal_path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -279,7 +280,7 @@ def _has_reconciliation_event(journal_path: str, trade_id: str,
     from goldenswing.live.monitor import upcast_trade_record
     if not os.path.exists(journal_path):
         return False
-    with open(journal_path) as f:
+    with open(journal_path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -303,7 +304,7 @@ def _has_reconnection_marker(journal_path: str, gap_start: str) -> bool:
     from goldenswing.live.monitor import upcast_trade_record
     if not os.path.exists(journal_path):
         return False
-    with open(journal_path) as f:
+    with open(journal_path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -379,7 +380,7 @@ def _unresolved_divergences(journal_path: str) -> dict:
     pending: dict[str, dict] = {}
     if not os.path.exists(journal_path):
         return {}
-    with open(journal_path) as f:
+    with open(journal_path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -402,7 +403,7 @@ def _closed_trade_ids(journal_path: str) -> set:
     closed = set()
     if not os.path.exists(journal_path):
         return closed
-    with open(journal_path) as f:
+    with open(journal_path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -526,7 +527,7 @@ def run_reconnection_sequence(journal_path: str,
                 json.dump(tracker.to_dict(), f)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, tracker_state_path)
+            replace_with_retry(tmp, tracker_state_path)
 
         # 5. Commit point. After this, a restart skips the sequence.
         append_reconnection_complete(journal_path, gap_start, gap_end,
@@ -560,7 +561,7 @@ def recover_if_needed(journal_path: str, tracker, monitor, gap_state_dir: str,
     gaps_path = os.path.join(gap_state_dir, "data_gaps.jsonl")
     ended = []
     if os.path.exists(gaps_path):
-        with open(gaps_path) as f:
+        with open(gaps_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:

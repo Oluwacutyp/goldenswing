@@ -173,7 +173,7 @@ class TickLogger:
         try:
             if path.exists() and path.stat().st_size > 0:
                 rows = [r for r in csv.reader(io.StringIO(
-                    path.read_text())) if r]
+                    path.read_text(encoding="utf-8"))) if r]
                 if rows:
                     header = tuple(rows[0])
                     if header in (TICK_CSV_COLUMNS,

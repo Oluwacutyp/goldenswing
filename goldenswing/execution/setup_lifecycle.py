@@ -235,7 +235,7 @@ class SetupLifecycleStore:
         self.path = Path(path)
         self._setups: dict[str, TrackedSetup] = {}
         if self.path.exists():
-            raw = json.loads(self.path.read_text())
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(
                     raw.get("setups", []), list):
                 raise TypeError(

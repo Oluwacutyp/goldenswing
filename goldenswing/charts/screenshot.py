@@ -72,8 +72,11 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
         insert_at = 8 + 12 + ihdr_len
         chunks = b""
         for key, value in fields.items():
-            data = (str(key).encode("latin-1") + b"\x00"
-                    + str(value).encode("latin-1"))
+            # tEXt is latin-1; a non-latin-1 value (emoji in a
+            # rung label) must degrade, not drop provenance.
+            data = (str(key).encode("latin-1", "replace")
+                    + b"\x00"
+                    + str(value).encode("latin-1", "replace"))
             chunks += (struct.pack(">I", len(data)) + b"tEXt" + data
                        + struct.pack(
                            ">I",
@@ -108,9 +111,16 @@ def read_png_text(png: bytes) -> dict:
 # ---------------------------------------------------------------- the ladder
 def _provisioned_candidates() -> list:
     out: list = []
-    cache = Path.home() / ".cache" / "ms-playwright"
-    for pattern in _PLAYWRIGHT_PATTERNS:
-        out.extend(sorted(glob.glob(str(cache / pattern))))
+    # Playwright's cache: ~/.cache on POSIX,
+    # %LOCALAPPDATA%\ms-playwright on Windows — the POSIX-only
+    # path made the provisioned rung dead on the MT5 box.
+    caches = [Path.home() / ".cache" / "ms-playwright"]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        caches.append(Path(local) / "ms-playwright")
+    for cache in caches:
+        for pattern in _PLAYWRIGHT_PATTERNS:
+            out.extend(sorted(glob.glob(str(cache / pattern))))
     for root in (Path.home() / "workspace" / "tools",
                  Path.home() / "tools"):
         if root.is_dir():
@@ -166,7 +176,12 @@ def screenshot_html(html: str, *, width: int, height: int,
     if found is None:
         return None
     exe, kind = found
-    with tempfile.TemporaryDirectory(prefix="gs-tv-shot-") as td:
+    # ignore_cleanup_errors: a lingering browser child
+    # holding shot.png must not raise out of the screenshot
+    # on Windows (open files refuse deletion there).
+    with tempfile.TemporaryDirectory(
+            prefix="gs-tv-shot-",
+            ignore_cleanup_errors=True) as td:
         page = Path(td) / "page.html"
         out = Path(td) / "shot.png"
         page.write_text(html, encoding="utf-8")

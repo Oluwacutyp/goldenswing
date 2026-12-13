@@ -278,7 +278,7 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
     if not p.exists():
         return []
     try:
-        rows = json.loads(p.read_text()).get("rows", [])
+        rows = json.loads(p.read_text(encoding="utf-8")).get("rows", [])
     except (json.JSONDecodeError, AttributeError, OSError):
         return []
     if not isinstance(rows, list):

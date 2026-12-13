@@ -45,6 +45,7 @@ import pandas as pd
 _log = logging.getLogger(__name__)
 
 from ..live.hierarchy import STACK_TFS, TF_MINUTES
+from ..state_io import replace_with_retry
 
 #: MT5 account trade modes (ACCOUNT_TRADE_MODE_*).
 TRADE_MODE_DEMO = 0
@@ -447,7 +448,7 @@ class MT5Feed:
                     "saved_at": time.time()}, f)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, path)
+            replace_with_retry(tmp, path)
         except Exception:  # noqa: BLE001 — best-effort
             _log.debug("utc offset persist failed", exc_info=True)
 
@@ -818,7 +819,7 @@ class MT5Feed:
             frame.to_csv(tmp_csv)
             with open(tmp_csv, "r+b") as f:
                 os.fsync(f.fileno())
-            os.replace(tmp_csv, csv_path)
+            replace_with_retry(tmp_csv, csv_path)
             meta = {"symbol": self.cfg.symbol, "tf": tf,
                     "warm_bars": self.cfg.warm_bars.get(tf, 2000),
                     "server": self.cfg.server,
@@ -830,7 +831,7 @@ class MT5Feed:
                 json.dump(meta, f)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_json, sidecar)
+            replace_with_retry(tmp_json, sidecar)
         except Exception:  # noqa: BLE001 - cache is best-effort
             _log.debug("warmup cache save failed for %s", tf,
                        exc_info=True)

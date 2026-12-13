@@ -54,6 +54,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..state_io import replace_with_retry
 from .judgment_thesis import (
     DEFAULT_RECOVER_BAND,
     DEFAULT_WEAKEN_DROP,
@@ -176,7 +177,7 @@ class ScenarioBookStore:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
+            replace_with_retry(tmp, self.path)
             try:  # the rename itself durable, where supported
                 dfd = os.open(str(self.path.parent), os.O_RDONLY)
                 try:

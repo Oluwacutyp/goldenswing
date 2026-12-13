@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from goldenswing.live.journal_lock import (
     journal_transaction, _journal_length, append_journal_record)
 from enum import Enum
+from ..state_io import replace_with_retry
 
 
 class Status(Enum):
@@ -188,7 +189,7 @@ class LiveStats:
         start_seq = 0
         if snapshot_path and os.path.exists(snapshot_path):
             try:
-                with open(snapshot_path) as f:
+                with open(snapshot_path, encoding="utf-8") as f:
                     snap = json.load(f)
                 if _snapshot_usable(snap, total):
                     stats.trades = int(snap["trades"])
@@ -208,7 +209,7 @@ class LiveStats:
 
         if total == 0:
             return stats
-        with open(journal_path) as f:
+        with open(journal_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -480,7 +481,7 @@ def write_snapshot(snapshot_path: str, live: "LiveStats", journal_seq: int) -> N
         }, f)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, snapshot_path)  # atomic on POSIX
+    replace_with_retry(tmp, snapshot_path)  # atomic on POSIX
 
 
 
@@ -634,7 +635,7 @@ class DivergenceMonitor:
         if not os.path.exists(p):
             return {}
         try:
-            with open(p) as f:
+            with open(p, encoding="utf-8") as f:
                 return json.load(f)
         except (json.JSONDecodeError, ValueError):
             return {}
@@ -643,7 +644,7 @@ class DivergenceMonitor:
         tmp = self._segment_streak_path() + ".tmp"
         with open(tmp, "w", encoding="utf-8", errors="replace") as f:
             json.dump(streaks, f)
-        os.replace(tmp, self._segment_streak_path())
+        replace_with_retry(tmp, self._segment_streak_path())
 
     def _update_segment_streak(self, streaks: dict, c: Check) -> dict:
         """Graduation hysteresis bookkeeping. Streak = consecutive OK-and-
@@ -727,7 +728,7 @@ class DivergenceMonitor:
         """HALT only if the last 3 checks were all DEGRADED-or-worse."""
         if not os.path.exists(self.history_path):
             return False
-        with open(self.history_path) as f:
+        with open(self.history_path, encoding="utf-8") as f:
             lines = f.readlines()[-3:]
         if len(lines) < 3:
             return False
@@ -843,7 +844,7 @@ class RecoveryController:
 
     def _load(self) -> RecoveryState:
         if os.path.exists(self.state_path):
-            with open(self.state_path) as f:
+            with open(self.state_path, encoding="utf-8") as f:
                 return RecoveryState.from_dict(json.load(f))
         return RecoveryState()
 

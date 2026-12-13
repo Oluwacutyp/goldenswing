@@ -408,7 +408,7 @@ the same simulated execution. Times in UTC.</p>
 </html>
 """
     path = out_dir / "index.html"
-    path.write_text(html)
+    path.write_text(html, encoding="utf-8")
     return str(path)
 
 
@@ -513,7 +513,7 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     # Persist the run record + the bundle manifest.
     record = bundle.run_record()
     (out_dir / "run_record.json").write_text(
-        dumps_strict(record, indent=2, sort_keys=True))
+        dumps_strict(record, indent=2, sort_keys=True), encoding="utf-8")
     (out_dir / "bundle.json").write_text(
         dumps_strict({
             "symbol": symbol, "as_of": pd.Timestamp(as_of).isoformat(),
@@ -523,7 +523,7 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
             "role_map": setup.role_map.as_dict(),
             "charts": {tf: spec.as_dict()
                        for tf, spec in charts.items()},
-        }, indent=2, sort_keys=True))
+        }, indent=2, sort_keys=True), encoding="utf-8")
     # Self-contained HTML bundle: the vendored Lightweight Charts
     # library beside the pages (offline, no CDN, no build step),
     # one page with all nine charts, plus one page per chart.

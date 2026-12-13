@@ -1428,7 +1428,7 @@ def build_harvest_bundle(ctx: CommandContext, scope: str = "all") -> tuple[Path,
     paper_path = data_dir / "paper_state" / "paper.json"
     if paper_path.is_file():
         try:
-            paper_state = json.loads(paper_path.read_text())
+            paper_state = json.loads(paper_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             paper_state = None
 
@@ -2118,7 +2118,8 @@ def _run_backtest_subprocess(job: BacktestJob) -> dict:
     if job.playbook:
         cmd += ["--only-playbook", job.playbook]
     proc = subprocess.run(cmd, capture_output=True, text=True,
-                          timeout=BACKTEST_TIMEOUT_S)
+                          timeout=BACKTEST_TIMEOUT_S, encoding="utf-8",
+                          errors="replace")
     results_path = job.out_dir / "results.json"
     if proc.returncode != 0:
         combined = proc.stderr or proc.stdout or ""
@@ -2136,7 +2137,7 @@ def _run_backtest_subprocess(job: BacktestJob) -> dict:
     if not results_path.exists():
         raise RuntimeError("backtest subprocess finished but no "
                            "results.json was written")
-    return json.loads(results_path.read_text())
+    return json.loads(results_path.read_text(encoding="utf-8"))
 
 
 def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
@@ -2154,7 +2155,7 @@ def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         pb_tag = job.playbook or "all"
         path = job.out_dir / f"backtest-{job.days}d-{pb_tag}-{stamp}.md"
-        path.write_text(md)
+        path.write_text(md, encoding="utf-8")
         job.report = report
         job.report_path = path
         job.status = "done"
@@ -2309,7 +2310,7 @@ def _snapshot(ctx: CommandContext, args: list[str]) -> CommandResult:
                  "the engine has not written a snapshot manifest. "
                  "Paper journal snapshots are separate (see /db).")
     try:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
         return CommandResult(
             text=f"snapshot manifest unreadable: {exc}")

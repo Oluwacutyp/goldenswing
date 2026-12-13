@@ -39,7 +39,7 @@ _EXAMPLES = 8
 def load_bars(path: str) -> dict:
     """Load an MT5 export CSV (time,open,high,low,close,...)."""
     ts, o, h, lo, c = [], [], [], [], []
-    with open(path, newline="") as fh:
+    with open(path, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             ts.append(row["time"])
             o.append(float(row["open"])); h.append(float(row["high"]))

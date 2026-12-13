@@ -36,7 +36,8 @@ def _git_out(argv: list[str], repo_root: Path,
         res = subprocess.run(
             ["git", "-C", str(repo_root), *argv],
             capture_output=True, text=True, timeout=timeout,
-            check=False)
+            check=False, encoding="utf-8",
+            errors="replace")
     except Exception:  # noqa: BLE001 - best-effort marker
         return None
     if res.returncode != 0:

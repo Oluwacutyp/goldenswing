@@ -38,6 +38,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..state_io import replace_with_retry
+
 STATE_VERSION = 1
 
 
@@ -163,7 +165,7 @@ def save_regime_state(path: str | Path, state: RegimeState,
         fh.write(json.dumps(payload, sort_keys=True))
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    replace_with_retry(tmp, path)
     # fsync the directory so the rename itself is durable.
     try:
         dir_fd = os.open(str(path.parent), os.O_RDONLY)

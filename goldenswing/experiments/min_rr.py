@@ -304,7 +304,7 @@ def main_min_rr(argv: list[str] | None = None) -> None:
     bundle = run_min_rr(df, peers)
     report = build_min_rr_report(bundle)
     out = REPO_ROOT / "experiments" / "MIN_RR.md"
-    out.write_text(report)
+    out.write_text(report, encoding="utf-8")
     print(report)
     print(f"\n[written to {out}]")
 

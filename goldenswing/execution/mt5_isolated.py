@@ -42,6 +42,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ..console import child_env
 from ..feed.mt5 import MT5FeedConfig
 from .executor import AccountState, OrderRequest, OrderResult, PendingOrder, Position
 from .risk import SymbolSpec
@@ -118,7 +119,7 @@ class _WorkerClient:
 
     # ------------------------------------------------------------- spawn
     def _spawn(self) -> None:
-        env = dict(os.environ)
+        env = child_env()  # PYTHONUTF8: worker stdout is a pipe
         py_path = os.pathsep.join(
             [str(REPO_ROOT), str(REPO_ROOT / "tests"),
              env.get("PYTHONPATH", "")])

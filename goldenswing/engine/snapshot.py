@@ -22,7 +22,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
+
+from ..state_io import fsync_dir as _fsync_dir
+from ..state_io import replace_with_retry
 
 PAGE_SIZE = 4096
 
@@ -53,25 +57,35 @@ def snapshot_root(merkle: bytes, watermark: int, chain_n: bytes) -> bytes:
         merkle + int(watermark).to_bytes(8, "big") + bytes(chain_n)).digest()
 
 
-def _fsync_dir(path: str) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def atomic_write(path: str | Path, data: bytes) -> None:
-    """temp + fsync + atomic rename + directory fsync."""
+    """temp + fsync + atomic rename + directory fsync.
+
+    Windows-shaped: the directory fsync is best-effort (os.open
+    on a directory raises PermissionError there — the old
+    unguarded version raised AFTER the replace landed, so the
+    caller read a successful snapshot write as a failure), the
+    tmp name is unique (a fixed name collides between writers
+    and a held-open tmp refuses truncation on Windows), and
+    the replace retries a transiently-open destination.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    _fsync_dir(str(path.parent))
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".",
+                               suffix=".tmp",
+                               dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        replace_with_retry(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(path.parent)
 
 
 def build_snapshot(pages: list[bytes], watermark: int,
@@ -121,7 +135,7 @@ class SnapshotStore:
     def read_manifest(self) -> dict:
         if not self.manifest_path.exists():
             return {"snapshots": [], "cold_ranges": []}
-        return json.loads(self.manifest_path.read_text())
+        return json.loads(self.manifest_path.read_text(encoding="utf-8"))
 
     def write_manifest(self, manifest: dict) -> None:
         atomic_write(self.manifest_path,
@@ -156,7 +170,7 @@ class SnapshotStore:
         manifest = self.read_manifest()
         for snap in manifest.get("snapshots", []):
             if snap["watermark"] == watermark:
-                return json.loads(Path(snap["path"]).read_text())
+                return json.loads(Path(snap["path"]).read_text(encoding="utf-8"))
         return None
 
     # ---------------------------------------------------------- pruning / orphans

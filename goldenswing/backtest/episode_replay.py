@@ -118,7 +118,7 @@ class Tape:
 
 def load_episode(name: str) -> dict:
     path = EPISODES_DIR / _FILES[name]
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _row(episode: str, subject: str, stage: str, ts: str,
@@ -1104,11 +1104,11 @@ def main(argv: list[str] | None = None) -> int:
     repo = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory(prefix="episode-replay-") as td:
         results = run_all(Path(td))
-    (repo / "EPISODE_REPLAY.md").write_text(render_markdown(results))
+    (repo / "EPISODE_REPLAY.md").write_text(render_markdown(results), encoding="utf-8")
     payload = {"program": "missed-move WS4 episode replay",
                "episodes": results}
     (repo / "data" / "episode_replay_results.json").write_text(
-        json.dumps(payload, indent=1, default=str))
+        json.dumps(payload, indent=1, default=str), encoding="utf-8")
     for res in results:
         for name, v in res["verdicts"].items():
             print(f"{res['name']} · {name}: {v['verdict']}")

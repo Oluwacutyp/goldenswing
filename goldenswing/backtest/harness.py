@@ -774,7 +774,7 @@ def main(argv: list[str] | None = None) -> None:
     result = run_backtest(df, primary_threshold=args.threshold)
     report = build_report(result)
     out = REPO_ROOT / "BACKTEST.md"
-    out.write_text(report)
+    out.write_text(report, encoding="utf-8")
     print(report)
     print(f"\n[written to {out}]")
 
@@ -1092,7 +1092,7 @@ def main2(argv: list[str] | None = None) -> None:
                            confirm_window=args.confirm_window)
     report = build_report2(result)
     out = REPO_ROOT / "BACKTEST2.md"
-    out.write_text(report)
+    out.write_text(report, encoding="utf-8")
     print(report)
     print(f"\n[written to {out}]")
 

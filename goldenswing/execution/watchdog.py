@@ -97,7 +97,7 @@ class FeedWatchdog:
             return
         p = Path(self.cfg.heartbeat_path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(datetime.now(timezone.utc).isoformat())
+        p.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
 
     @staticmethod
     def heartbeat_age_s(path: Path) -> float | None:
@@ -106,7 +106,7 @@ class FeedWatchdog:
         if not p.exists():
             return None
         try:
-            ts = datetime.fromisoformat(p.read_text().strip())
+            ts = datetime.fromisoformat(p.read_text(encoding="utf-8").strip())
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
             return (datetime.now(timezone.utc) - ts).total_seconds()
@@ -122,7 +122,7 @@ class FeedWatchdog:
             return
         marker = Path(str(self.cfg.deadman_outbox) + ".armed")
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(datetime.now(timezone.utc).isoformat())
+        marker.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
 
     def disarm_deadman(self, reason: str = "clean shutdown") -> None:
         if self.cfg.deadman_outbox is None:
@@ -142,7 +142,7 @@ class FeedWatchdog:
         marker = Path(str(self.cfg.deadman_outbox) + ".armed")
         if marker.exists():
             try:
-                ts = marker.read_text().strip()
+                ts = marker.read_text(encoding="utf-8").strip()
             except Exception:
                 ts = "unknown"
             self._alert(f"DEAD-MAN: previous loop died uncleanly "

@@ -262,13 +262,13 @@ def main5(argv: list[str] | None = None) -> None:
     results.parent.mkdir(parents=True, exist_ok=True)
     tmp = results.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(_strict(payload), indent=2,
-                              default=str, allow_nan=False))
+                              default=str, allow_nan=False), encoding="utf-8")
     os.replace(tmp, results)
 
     report = build_modes_report(swing, scalp, fast, routing)
     out = REPO_ROOT / "MODES.md"
     tmp = out.with_suffix(".md.tmp")
-    tmp.write_text(report)
+    tmp.write_text(report, encoding="utf-8")
     os.replace(tmp, out)
     print(report)
     print(f"\n[written to {out}]")

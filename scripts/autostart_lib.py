@@ -193,11 +193,27 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
     a watchdog tick forever.  Timeout reads as a failed call
     (rc 124), which callers already handle as unknown/failed."""
     try:
-        return subprocess.run(
+        # PowerShell 5.1 redirected output defaults to the OEM
+        # console codepage, not UTF-8 and not the ANSI locale
+        # text=True would decode with: a non-ASCII path/user in
+        # the task query or process scan arrived mangled and
+        # drift/liveness comparisons silently mismatched.  Pin
+        # the console to UTF-8 and decode bytes explicitly.
+        script = ("[Console]::OutputEncoding="
+                  "[Text.Encoding]::UTF8; "
+                  "$OutputEncoding=[Text.Encoding]::UTF8; "
+                  + script)
+        res = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive",
              "-Command", script],
-            capture_output=True, text=True, check=False,
+            capture_output=True, check=False,
             timeout=PS_TIMEOUT_S)
+        return subprocess.CompletedProcess(
+            res.args, res.returncode,
+            stdout=(res.stdout or b"").decode(
+                "utf-8", errors="replace"),
+            stderr=(res.stderr or b"").decode(
+                "utf-8", errors="replace"))
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
             ["powershell"], 124, stdout="",

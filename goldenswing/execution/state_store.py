@@ -30,7 +30,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..state_io import atomic_write_json, fsync_dir
+from ..state_io import (atomic_write_json, fsync_dir,
+                        replace_with_retry)
 
 
 #: Bars kept in the rolling buffer.  Must exceed the reader's deepest
@@ -87,7 +88,7 @@ class StateStore:
                             protocol=pickle.HIGHEST_PROTOCOL)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, dest)
+            replace_with_retry(tmp, dest)
         except BaseException:
             try:
                 os.unlink(tmp)

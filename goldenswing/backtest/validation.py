@@ -241,7 +241,7 @@ def main35(argv: list[str] | None = None) -> None:
     payload = {"winner": winner_name,
                "suites": [suite_to_json(s) for s in suites]}
     (REPO_ROOT / "data" / "validation_results.json").write_text(
-        json.dumps(payload, indent=2, default=str))
+        json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
     lines = [
         "# GoldenSwing — Validation (Phase 3.5)",
@@ -280,7 +280,7 @@ def main35(argv: list[str] | None = None) -> None:
         "",
     ]
     out = REPO_ROOT / "VALIDATION.md"
-    out.write_text("\n".join(lines))
+    out.write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
     print(f"\n[written to {out}]")
 

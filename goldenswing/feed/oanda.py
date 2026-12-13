@@ -120,7 +120,7 @@ def _token() -> str:
     global _TOKEN_CACHE
     if _TOKEN_CACHE is None:
         p = _token_path()
-        _TOKEN_CACHE = p.read_text().strip()
+        _TOKEN_CACHE = p.read_text(encoding="utf-8").strip()
         if not _TOKEN_CACHE:
             raise RuntimeError(f"OANDA token file is empty: {p}")
     return _TOKEN_CACHE

@@ -382,7 +382,7 @@ class NewsCalendar:
         if self.cache_path is None or not self.cache_path.exists():
             return None
         try:
-            data = json.loads(self.cache_path.read_text())
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return None
             ts = data.get("ts")

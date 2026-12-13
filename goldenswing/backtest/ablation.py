@@ -215,7 +215,7 @@ def main3(argv: list[str] | None = None) -> None:
     result = run_ablation(df, peers)
     report = build_features_report(result)
     out = REPO_ROOT / "FEATURES.md"
-    out.write_text(report)
+    out.write_text(report, encoding="utf-8")
     print(report)
     print(f"\n[written to {out}]")
 

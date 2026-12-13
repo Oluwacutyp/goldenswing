@@ -311,7 +311,7 @@ class LiveConfigStore:
         if not self.path.exists():
             return defaults()
         try:
-            values = json.loads(self.path.read_text())
+            values = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             self.load_error = (
                 f"persisted config unreadable ({exc}) — engine "
