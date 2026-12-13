@@ -738,13 +738,27 @@ class TickManager:
 
     def adopt(self, *, ticket: int, symbol: str, direction: int,
               volume: float, entry_price: float, sl: float | None,
-              entry_bar: int = 0, alert_id: str = "") -> TrackedPosition:
+              entry_bar: int | None = None, alert_id: str = "",
+              tp: float | None = None,
+              playbook: str = "") -> TrackedPosition:
         """Track a position the broker already holds (restart sync).
 
-        No targets are known for an adopted position, so it gets
-        breakeven + trailing + stop — but NO partial (there is no
-        target book to bank against).  Its live SL is taken as both
-        invalidation and stop0 (buffer 0).
+        It gets breakeven + trailing + stop — but NO partial
+        (there is no target book to bank against; the broker TP,
+        when it sits ahead of entry, rides as the single target
+        so the close classifier and drift check read broker
+        truth).  Its live SL is taken as both invalidation and
+        stop0 (buffer 0).  ``playbook`` is the identity recovered
+        from the alert_id — management rules keyed on it
+        (fixed-bracket, earned profit-lock) must survive restart.
+
+        Age is UNKNOWN at adoption: ``entry_bar=None`` records
+        the -1 sentinel and the time stop counts closes from
+        adoption (``bars_held``) — never index difference
+        against a fabricated bar 0, which timed every adopted
+        position out on the first H1 close (adoption lane).
+        A caller that knows the current frame index passes it
+        and the horizon runs from adoption either way.
 
         Degenerate broker rows never become tracked geometry
         (resume lane): non-finite / non-positive volume or entry
@@ -765,20 +779,28 @@ class TickManager:
         if sl is not None and (not math.isfinite(float(sl))
                                or float(sl) <= 0):
             sl = None
+        targets: tuple[float, ...] = ()
+        if tp is not None and math.isfinite(float(tp)) \
+                and float(tp) > 0 \
+                and direction * (float(tp) - float(entry_price)) > 0:
+            targets = (float(tp),)
+        bar = int(entry_bar) if entry_bar is not None else -1
         pos = TrackedPosition(
             ticket=ticket, symbol=symbol, direction=direction,
             volume=volume, orig_volume=volume, entry_price=entry_price,
-            signal_bar=entry_bar, entry_bar=entry_bar,
+            signal_bar=bar, entry_bar=bar,
             invalidation=float(sl) if sl is not None else entry_price,
             stop0=float(sl) if sl is not None else entry_price,
             risk_price=abs(entry_price - sl) if sl is not None else 0.0,
-            alert_id=alert_id, partial_price=None, partial_done=True,
-            no_partial=True)
+            alert_id=alert_id, targets=targets, partial_price=None,
+            partial_done=True, no_partial=True)
         self._states[ticket] = _TickState(
             pos=pos, broker_sl=float(sl) if sl is not None else None,
+            playbook=str(playbook or ""),
             layers=[Layer(entry=float(entry_price), volume=float(volume),
                           sl=float(sl) if sl is not None else entry_price,
-                          alert_id=alert_id)])
+                          alert_id=alert_id,
+                          playbook=str(playbook or ""))])
         return pos
 
     def remove(self, ticket: int) -> None:
@@ -1339,8 +1361,12 @@ class TickManager:
             if time_map and regime_structure is not None:
                 horizon = int(time_map.get(regime_structure, horizon))
         pos.bars_held += 1
-        if max(bar_index - pos.signal_bar,
-               pos.bars_held) >= horizon:
+        # signal_bar -1 = age unknown (adopted at restart): the
+        # horizon counts closes since adoption, never an index
+        # difference against a fabricated origin.
+        age = pos.bars_held if pos.signal_bar < 0 else max(
+            bar_index - pos.signal_bar, pos.bars_held)
+        if age >= horizon:
             return [TickAction("timeout", level=None, volume=pos.volume,
                                reason="timeout")]
         return []

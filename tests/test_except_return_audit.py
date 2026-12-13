@@ -195,6 +195,9 @@ def test_except_return_census():
     # 157 after the entry lane (0f8aab3): trigger binding's
     # zone-parse guard ends in continue — a corrupt entry_zone
     # is skipped, never crashes the bind (reasoned).
+    # Base 289dcba carried 158 (pin stale by one, census red on
+    # pristine); adoption lane dedupes the two adopt handlers
+    # into one seam: net -1, back to 157.
     assert len(ending) == 157
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
@@ -214,8 +217,9 @@ def test_except_return_census():
     # _valid_ladder_split's reasoned return-False.
     # 57 after the entry lane (0f8aab3): the same zone-parse
     # continue counted above is single-statement, reasoned
-    # in place.
-    assert len(single) == 57
+    # in place.  Base 289dcba carried 58 (pin stale by one);
+    # adoption lane adds no single handler.
+    assert len(single) == 58
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -227,8 +231,9 @@ def test_except_return_census():
     # 85 at census/main + heal_pool's surfacing continue
     # - 1 validity lane (expiry-loop handler removed).
     # 87 on d654427 (pin stale by two, census red on pristine);
-    # config lane adds no multi handler.
-    assert len(multi) == 87
+    # config lane adds no multi handler.  86 after the adoption
+    # lane: two adopt handlers deduped into one seam.
+    assert len(multi) == 86
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     tokens = ("log_note", "_log.", "_swallow_note", "append(",

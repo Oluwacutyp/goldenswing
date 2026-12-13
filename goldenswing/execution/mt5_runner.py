@@ -10528,7 +10528,12 @@ class MT5Runner:
         # here: _reconcile_pending below handles them as FILLS (full
         # open record + fill chart), not as bare adoptions — adopting
         # first would double-handle them and lose the signal context.
-        pending_alerts = {s.alert_id for s in self._pending_orders.values()}
+        # An EMPTY alert_id is unknown identity, never a match:
+        # it must not block adoption as a "remainder" or a
+        # "pending fill" (adoption lane).
+        pending_alerts = {s.alert_id
+                          for s in self._pending_orders.values()
+                          if s.alert_id}
         # A broker position sharing an alert_id with a HELD position
         # is the remainder of a partial fill (hedging: a second
         # ticket for the same order) — never adopt it as a second
@@ -10537,35 +10542,13 @@ class MT5Runner:
         held_alerts = set()
         for _t in self.tick_manager.tickets():
             _p = self.tick_manager.position(_t)
-            if _p is not None and not _p.closed:
+            if _p is not None and not _p.closed and _p.alert_id:
                 held_alerts.add(_p.alert_id)
         for ticket, pos in live.items():
             if ticket not in self.tick_manager.tickets() \
-                    and pos.magic == self.cfg.magic \
                     and pos.alert_id not in pending_alerts \
                     and pos.alert_id not in held_alerts:
-                try:
-                    self.tick_manager.adopt(
-                        ticket=ticket, symbol=pos.symbol,
-                        direction=pos.direction, volume=pos.volume,
-                        entry_price=pos.entry_price, sl=pos.sl,
-                        alert_id=pos.alert_id)
-                except ValueError as exc:
-                    self.journal.log_note(
-                        f"mt5 reconcile: adoption REFUSED: {exc}")
-                    continue
-                self.journal.log_note(
-                    f"mt5 reconcile: adopted ticket {ticket} "
-                    f"({'+' if pos.direction > 0 else '-'}1 "
-                    f"@{pos.entry_price:.2f})")
-                # Adopted positions never passed _pool_for_open:
-                # heal the ledger now (layering also heals, and
-                # refuses if it cannot — pool gate).
-                _apos = self.tick_manager.position(ticket)
-                if _apos is not None:
-                    self._heal_pool(
-                        ticket, _apos,
-                        self.tick_manager.layers(ticket))
+                self._adopt_broker_position(pos, "reconcile")
         self._reconcile_drift(live, stats)
         self._reconcile_pending(live, stats)
 
@@ -10724,8 +10707,12 @@ class MT5Runner:
                             " (external modify at the broker; "
                             "placed state kept, fill books the "
                             "broker's own price)")
+            # Empty alert_id = unknown identity: it matches
+            # nothing (the filled position is adopted bare by
+            # _reconcile instead of booked as this fill).
             mine = [p for p in live_positions.values()
-                    if p.alert_id == state.alert_id
+                    if state.alert_id
+                    and p.alert_id == state.alert_id
                     and p.magic == self.cfg.magic]
             if not mine:
                 if not still_resting:
@@ -20558,7 +20545,8 @@ class MT5Runner:
 
     def _register_position_ctx(self, ticket: int, *,
                                alert_id: str, entry: float,
-                               stop: float, direction: int) -> dict:
+                               stop: float, direction: int,
+                               count_open: bool = True) -> dict:
         """P3: build the per-position management context at fill.
 
         Consumes the decision context parked at placement (the
@@ -20685,13 +20673,16 @@ class MT5Runner:
                 planned_targets=[])).get("management_plan")
         self._position_ctx[int(ticket)] = ctx
         # S11 churn bookkeeping: opens count against the style's
-        # daily ceiling (reset on the NY trading day).
-        day_key = self._day_ctx.day_key if self._day_ctx else ""
-        if day_key and day_key != self._style_day:
-            self._style_day = day_key
-            self._style_opens_today = {}
-        self._style_opens_today[bucket] = \
-            self._style_opens_today.get(bucket, 0) + 1
+        # daily ceiling (reset on the NY trading day).  Adoption
+        # passes count_open=False — the open predates this
+        # process and must not eat today's ceiling twice.
+        if count_open:
+            day_key = self._day_ctx.day_key if self._day_ctx else ""
+            if day_key and day_key != self._style_day:
+                self._style_day = day_key
+                self._style_opens_today = {}
+            self._style_opens_today[bucket] = \
+                self._style_opens_today.get(bucket, 0) + 1
         return ctx
 
     def _pool_for_open(self, ticket: int, *, lots: float,
@@ -26185,6 +26176,105 @@ class MT5Runner:
                 f"{order.ticket} (@{order.price:.2f} "
                 f"SL {order.sl}) playbook={playbook or 'unknown'}")
 
+    def _adopt_broker_position(self, pos, source: str) -> bool:
+        """Adopt one broker position (startup + reconcile share
+        this seam — adoption lane).
+
+        Guards, in order: our magic only; OUR SYMBOL only (the
+        reconcile read is account-wide — a same-magic position
+        on another symbol was adopted and managed against gold
+        prices); never overwrite a tracked position (in-process
+        restart re-runs startup over live management state).
+        Identity is recovered, not invented: playbook from the
+        alert_id, broker TP as the target, management context
+        registered on the playbook's own clock, pool healed.
+        Age stays unknown — the time stop counts closes from
+        adoption.  A naked adoption (no broker SL) is journaled
+        loud and alerted: tick rules cannot manage it.
+        """
+        if pos.magic != self.cfg.magic:
+            return False
+        if pos.symbol != self.cfg.symbol:
+            noted = getattr(self, "_foreign_magic_noted", None)
+            if noted is None:
+                noted = self._foreign_magic_noted = set()
+            if pos.ticket not in noted:
+                noted.add(pos.ticket)
+                self.journal.log_note(
+                    f"mt5 {source}: same-magic position ticket "
+                    f"{pos.ticket} on {pos.symbol} NOT adopted "
+                    f"(engine symbol {self.cfg.symbol}) — left "
+                    "to its owner, exposure guards still see it")
+            return False
+        if self.tick_manager.position(pos.ticket) is not None:
+            return False
+        playbook = self._registered_playbook_of(pos.alert_id or "")
+        h1 = (self._stack.frames.get("H1")
+              if self._stack is not None else None)
+        entry_bar = len(h1) - 1 if h1 is not None and len(h1) else None
+        try:
+            self.tick_manager.adopt(
+                ticket=pos.ticket, symbol=pos.symbol,
+                direction=pos.direction, volume=pos.volume,
+                entry_price=pos.entry_price, sl=pos.sl,
+                entry_bar=entry_bar, alert_id=pos.alert_id,
+                tp=getattr(pos, "tp", None), playbook=playbook)
+        except ValueError as exc:
+            self.journal.log_note(
+                f"mt5 {source}: adoption REFUSED: {exc}")
+            return False
+        naked = not (pos.sl and math.isfinite(float(pos.sl))
+                     and float(pos.sl) > 0)
+        self.journal.log_note(
+            f"mt5 {source}: adopted ticket {pos.ticket} "
+            f"({'+' if pos.direction > 0 else '-'}1 "
+            f"@{pos.entry_price:.2f} SL {pos.sl} TP "
+            f"{getattr(pos, 'tp', None)}) playbook="
+            f"{playbook or 'unknown'}"
+            + (" — NAKED: no broker SL, tick rules cannot "
+               "manage it until a stop exists" if naked else ""))
+        if naked:
+            self._send_alert(
+                f"⚠️ MT5 adopted NAKED position ticket "
+                f"{pos.ticket} {pos.symbol} "
+                f"{'+' if pos.direction > 0 else '-'}1 "
+                f"{pos.volume} lots @{pos.entry_price:.2f} — "
+                "no broker SL; set one or close it")
+        # Management context: bar-close management and the
+        # time-stop cadence read it; without it an adopted
+        # D1/H4 position was managed on the H1 clock.  The
+        # open does not count against today's style ceiling —
+        # it was opened before this process.
+        if int(pos.ticket) not in self._position_ctx:
+            try:
+                ctx = self._register_position_ctx(
+                    int(pos.ticket), alert_id=pos.alert_id or "",
+                    entry=float(pos.entry_price),
+                    stop=float(pos.sl) if not naked
+                    else float(pos.entry_price),
+                    direction=int(pos.direction),
+                    count_open=False)
+                clock = _trigger_tf_of(playbook) or "H1"
+                ctx["clock_tf"] = clock
+                ctx["management_clock"] = clock
+                ctx["entry_mgmt_bar"] = \
+                    self._mgmt_bar_now(clock) + 1
+                ctx["last_mgmt_bar"] = self._mgmt_bar_now(clock)
+            except Exception as exc:  # noqa: BLE001 — adoption
+                # stands; management degrades to defaults, named
+                self._swallow_note(
+                    "adopt_ctx",
+                    f"management context for adopted ticket "
+                    f"{pos.ticket}", exc)
+        # Pool gate: adoption bypasses _pool_for_open, so heal
+        # the ledger from the tracked layer now.
+        _apos = self.tick_manager.position(pos.ticket)
+        if _apos is not None:
+            self._heal_pool(
+                pos.ticket, _apos,
+                self.tick_manager.layers(pos.ticket))
+        return True
+
     def _adopt_existing(self, executor: MT5Executor) -> None:
         """Adopt our-magic positions already open at startup."""
         try:
@@ -26193,34 +26283,7 @@ class MT5Runner:
             self.journal.log_note(f"mt5: startup positions failed: {exc}")
             return
         for pos in live:
-            if pos.magic != self.cfg.magic:
-                continue
-            # In-process restart re-runs startup over positions
-            # already under management: adoption must never
-            # overwrite their state (partial book, layers,
-            # breakeven) with a bare re-adoption (resume lane).
-            if self.tick_manager.position(pos.ticket) is not None:
-                continue
-            try:
-                self.tick_manager.adopt(
-                    ticket=pos.ticket, symbol=pos.symbol,
-                    direction=pos.direction, volume=pos.volume,
-                    entry_price=pos.entry_price, sl=pos.sl,
-                    alert_id=pos.alert_id)
-            except ValueError as exc:
-                self.journal.log_note(
-                    f"mt5: adopted open REFUSED: {exc}")
-                continue
-            self.journal.log_note(
-                f"mt5: adopted open ticket {pos.ticket} "
-                f"(@{pos.entry_price:.2f} SL {pos.sl})")
-            # Pool gate: adoption bypasses _pool_for_open, so
-            # heal the ledger from the tracked layer now.
-            _apos = self.tick_manager.position(pos.ticket)
-            if _apos is not None:
-                self._heal_pool(
-                    pos.ticket, _apos,
-                    self.tick_manager.layers(pos.ticket))
+            self._adopt_broker_position(pos, "startup")
 
     # ------------------------------------------------------------ helpers
     def _verdict_for_bar(self, h1: pd.DataFrame, t: int,
