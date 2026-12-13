@@ -1,0 +1,153 @@
+"""Owner pairs method, measured-ready on FX exports.
+
+The pipeline the owner unblocks by sending /export_fx ZIPs:
+ZIP/dir -> fx_ingest canonical frames -> per-symbol validation ->
+owner-method triggers (200/50 SMA direction H4/H1/M15, fade-H4
+unless key level, SMC break-retest/FVG/iFVG/breaker, fib 61.8
+continuation, entry after M5 structure + confirmation candle) ->
+framework tables charged the pair's OWN measured median spread.
+
+Spread discipline: a symbol whose spread_price is unknown is
+REFUSED by name — never charged gold's $0.24, never assumed free.
+A symbol missing any method TF is refused by name with the TFs it
+has.  Nothing here registers a playbook; measurement first.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from goldenswing.backtest.fx_ingest import (
+    load_export_fx,
+    to_replay_frame,
+    validate_frame,
+)
+from goldenswing.playbooks.owner_method import (
+    asof_dir,
+    confirmation_candle,
+    direction_series,
+    gen_triggers,
+    key_level,
+    session,
+    simulate,
+    stats,
+)
+
+METHOD_TFS = ("M5", "M15", "H1", "H4")
+KINDS = ["fib", "break_retest", "fvg", "ifvg", "breaker"]
+FRAMEWORKS = ["none", "h1_m15", "follow_h4", "fade_h4",
+              "fade_h4_key", "all_align"]
+
+
+def _framework_ok(row: dict, name: str) -> bool:
+    d = row["dir"]
+    if name == "none":
+        return True
+    if name == "h1_m15":
+        return row["h1"] == d and row["m15d"] == d
+    if name == "follow_h4":
+        return row["h4"] == d and row["h1"] == d
+    if name == "fade_h4":
+        return row["h4"] == -d and row["h1"] == d and row["m15d"] == d
+    if name == "fade_h4_key":
+        if row["key"]:
+            return row["h4"] == d and row["h1"] == d
+        return row["h4"] == -d and row["h1"] == d and row["m15d"] == d
+    if name == "all_align":
+        return row["h4"] == d and row["h1"] == d and row["m15d"] == d
+    raise ValueError(name)
+
+
+def measure_symbol(symbol: str, per_tf: dict) -> dict:
+    """One pair's method tables from canonical frames, or a named
+    refusal.  Pure measurement; no registration, no live wire."""
+    missing = [tf for tf in METHOD_TFS if tf not in per_tf]
+    if missing:
+        return {"symbol": symbol, "refused":
+                f"missing method TFs {missing}; has {sorted(per_tf)}"}
+    validation = {tf: validate_frame(per_tf[tf], tf)
+                  for tf in METHOD_TFS}
+    bad = [tf for tf, v in validation.items() if not v["ok"]]
+    if bad:
+        return {"symbol": symbol, "refused":
+                f"frame validation failed {bad}",
+                "validation": validation}
+    spread = validation["M15"]["median_spread_price"]
+    if spread is None or not np.isfinite(spread) or spread <= 0:
+        return {"symbol": symbol, "refused":
+                "spread unknown (no measured spread_price); "
+                "never assumed", "validation": validation}
+
+    frames = {tf: to_replay_frame(per_tf[tf]) for tf in METHOD_TFS}
+    m15, m5, h1, h4 = (frames[tf] for tf in ("M15", "M5", "H1", "H4"))
+    trig, bos_by_m15 = gen_triggers(m15, m5)
+    d_h4 = asof_dir(h4, direction_series(h4), "H4", m15["time"])
+    d_h1 = asof_dir(h1, direction_series(h1), "H1", m15["time"])
+    d_m15 = direction_series(m15)
+    at_key = key_level(h4, m15["time"], m15["close"].to_numpy(float))
+
+    rows = []
+    for t in trig:
+        sim = simulate(m15, t, spread=float(spread))
+        if sim is None:
+            continue
+        i = t.index
+        struct = False
+        for k in range(i, max(-1, i - 4), -1):
+            ev = bos_by_m15.get(k, [])
+            if t.direction in ev:
+                struct = True
+                break
+            if -t.direction in ev:
+                break
+        rows.append({
+            **sim, "kind": t.kind, "dir": t.direction, "idx": i,
+            "time": str(m15["time"].iloc[i]),
+            "session": session(m15["time"].iloc[i].hour),
+            "confirm": confirmation_candle(m15, i, t.direction),
+            "struct": struct, "h4": int(d_h4[i]), "h1": int(d_h1[i]),
+            "m15d": int(d_m15[i]), "key": bool(at_key[i]),
+        })
+    rows.sort(key=lambda x: x["idx"])
+
+    def nonoverlap(rs):
+        taken, until = [], -1
+        for r in rs:
+            if r["idx"] > until:
+                taken.append(r)
+                until = r["exit"]
+        return stats(taken)
+
+    return {
+        "symbol": symbol,
+        "spread_price": float(spread),
+        "validation": validation,
+        "triggers": len(rows),
+        "span": [rows[0]["time"], rows[-1]["time"]] if rows else [],
+        "by_kind_raw": {k: stats([r for r in rows
+                                  if r["kind"] == k]) for k in KINDS},
+        "framework": {f: stats([r for r in rows
+                                if _framework_ok(r, f)])
+                      for f in FRAMEWORKS},
+        "framework_confirm_struct": {
+            f: stats([r for r in rows if _framework_ok(r, f)
+                      and r["confirm"] and r["struct"]])
+            for f in FRAMEWORKS},
+        "nonoverlap": {f: nonoverlap([r for r in rows
+                                      if _framework_ok(r, f)])
+                       for f in FRAMEWORKS},
+    }
+
+
+def measure_export(path) -> dict:
+    """An /export_fx ZIP (or extracted dir) -> per-symbol tables.
+    Symbols in the manifest with no frames are named, not dropped."""
+    frames, manifest = load_export_fx(path)
+    out = {}
+    for symbol in manifest["symbols"]:
+        if symbol not in frames:
+            out[symbol] = {"symbol": symbol, "refused":
+                           "no bars in export (manifest count 0)"}
+        else:
+            out[symbol] = measure_symbol(symbol, frames[symbol])
+    return {"manifest_kind": manifest.get("kind"),
+            "symbols": out}

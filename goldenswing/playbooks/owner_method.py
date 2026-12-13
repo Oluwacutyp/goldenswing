@@ -42,6 +42,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from goldenswing.live.atr import atr_series
+
 SPREAD_GOLD = 0.24
 
 
@@ -202,3 +204,221 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
                         "exit": j, "why": "target"}
     r = (c[end - 1] - t.entry) * t.direction / risk - cost_r
     return {"r": float(r), "exit": end - 1, "why": "timeout"}
+
+
+DUR = {"M5": 5, "M15": 15, "H1": 60, "H4": 240}
+
+
+def asof_dir(htf: pd.DataFrame, dirs: np.ndarray, tf: str,
+             times: pd.Series) -> np.ndarray:
+    """Direction of last HTF bar CLOSED by each M15 bar end."""
+    end = (htf["time"] + pd.Timedelta(minutes=DUR[tf])).to_numpy()
+    q = (times + pd.Timedelta(minutes=15)).to_numpy()
+    idx = np.searchsorted(end, q, side="right") - 1
+    out = np.zeros(len(times), dtype=int)
+    ok = idx >= 0
+    out[ok] = dirs[idx[ok]]
+    return out
+
+
+def key_level(h4: pd.DataFrame, times: pd.Series,
+              price: np.ndarray) -> np.ndarray:
+    """Price within 0.25xH4-ATR of a recent H4 swing or unfilled FVG."""
+    h = h4["high"].to_numpy(float); lo = h4["low"].to_numpy(float)
+    c = h4["close"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    sw = swings(h, lo)
+    fvgs = fvg_zones(h4)
+    end = (h4["time"] + pd.Timedelta(minutes=240)).to_numpy()
+    q = (times + pd.Timedelta(minutes=15)).to_numpy()
+    out = np.zeros(len(times), dtype=bool)
+    for n in range(len(times)):
+        k = np.searchsorted(end, q[n], side="right") - 1
+        if k < 0 or not np.isfinite(atr[k]) or atr[k] <= 0:
+            continue
+        tol = 0.25 * atr[k]
+        levels = [p for (i, p, _) in sw if k - 60 <= i and i + 2 <= k]
+        if any(abs(price[n] - p) <= tol for p in levels):
+            out[n] = True
+            continue
+        for (i, d, zlo, zhi) in fvgs:
+            if i > k or i < k - 60:
+                continue
+            seg = slice(i + 1, k + 1)
+            filled = (lo[seg] <= zlo).any() if d > 0 else \
+                (h[seg] >= zhi).any()
+            if not filled and zlo - tol <= price[n] <= zhi + tol:
+                out[n] = True
+                break
+    return out
+
+
+def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
+    atr = atr_series(h, lo, c)
+    trig: list[Trigger] = []
+
+    def add(kind, i, d, stop, target, zone=(0.0, 0.0)):
+        if i < 210 or not np.isfinite(atr[i]) or atr[i] <= 0:
+            return
+        if abs(c[i] - stop) < 0.2 * atr[i]:
+            return
+        trig.append(Trigger(kind, i, d, float(c[i]), float(stop),
+                            float(target), zone))
+
+    # --- break and retest (20-bar swing level) ---
+    sw = swings(h, lo)
+    for (si, lvl, kind) in sw:
+        d = kind  # break of swing high = long
+        for j in range(si + 3, min(len(c), si + 40)):
+            broke = c[j] > lvl if d > 0 else c[j] < lvl
+            if not broke:
+                continue
+            for k in range(j + 1, min(len(c), j + 11)):
+                touched = lo[k] <= lvl + 0.05 * atr[k] if d > 0 else \
+                    h[k] >= lvl - 0.05 * atr[k]
+                back = c[k] > lvl if d > 0 else c[k] < lvl
+                if touched and back:
+                    stop = (min(lo[j:k + 1]) - 0.1 * atr[k]) if d > 0 \
+                        else (max(h[j:k + 1]) + 0.1 * atr[k])
+                    risk = abs(c[k] - stop)
+                    add("break_retest", k, d, stop,
+                        c[k] + d * 1.5 * risk, (lvl, lvl))
+                    break
+            break
+
+    # --- FVG return / iFVG ---
+    for (i, d, zlo, zhi) in fvg_zones(m15):
+        state = "open"
+        for k in range(i + 1, min(len(c), i + 41)):
+            if state == "open":
+                inside = lo[k] <= zhi and h[k] >= zlo
+                violated = c[k] < zlo if d > 0 else c[k] > zhi
+                if violated:
+                    state = "inverse"
+                    continue
+                if inside and ((c[k] > zlo) if d > 0 else (c[k] < zhi)):
+                    stop = (zlo - 0.1 * atr[k]) if d > 0 else \
+                        (zhi + 0.1 * atr[k])
+                    risk = abs(c[k] - stop)
+                    add("fvg", k, d, stop, c[k] + d * 1.5 * risk,
+                        (zlo, zhi))
+                    break
+            else:  # inverse FVG: retest flipped zone, trade violation dir
+                nd = -d
+                inside = lo[k] <= zhi and h[k] >= zlo
+                back = c[k] < zhi if nd < 0 else c[k] > zlo
+                if inside and back:
+                    stop = (zhi + 0.1 * atr[k]) if nd < 0 else \
+                        (zlo - 0.1 * atr[k])
+                    risk = abs(c[k] - stop)
+                    add("ifvg", k, nd, stop, c[k] + nd * 1.5 * risk,
+                        (zlo, zhi))
+                    break
+
+    # --- breaker block: OB failed, retest flipped ---
+    for i in range(210, len(c) - 45):
+        disp = abs(c[i] - o[i]) >= 1.5 * atr[i] if np.isfinite(atr[i]) \
+            else False
+        if not disp:
+            continue
+        d = 1 if c[i] > o[i] else -1
+        # OB = last opposite candle within prior 3 bars
+        ob = None
+        for j in range(i - 1, i - 4, -1):
+            if (c[j] < o[j]) == (d > 0):
+                ob = j
+                break
+        if ob is None:
+            continue
+        zlo, zhi = float(lo[ob]), float(h[ob])
+        failed = None
+        for k in range(i + 1, min(len(c), i + 41)):
+            if (c[k] < zlo) if d > 0 else (c[k] > zhi):
+                failed = k
+                break
+        if failed is None:
+            continue
+        nd = -d
+        for k in range(failed + 1, min(len(c), failed + 21)):
+            inside = lo[k] <= zhi and h[k] >= zlo
+            back = c[k] < zhi if nd < 0 else c[k] > zlo
+            if inside and back:
+                stop = (zhi + 0.1 * atr[k]) if nd < 0 else \
+                    (zlo - 0.1 * atr[k])
+                risk = abs(c[k] - stop)
+                add("breaker", k, nd, stop, c[k] + nd * 1.5 * risk,
+                    (zlo, zhi))
+                break
+
+    # --- fib continuation (M5 BOS = continuation structure) ---
+    m5_bos = bos_events(m5)
+    m5_end = (m5["time"] + pd.Timedelta(minutes=5)).to_numpy()
+    bos_by_m15: dict[int, list[int]] = {}
+    m15_end = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
+    for (bi, bd) in m5_bos:
+        k = int(np.searchsorted(m15_end, m5_end[bi], side="left"))
+        if k < len(c):
+            bos_by_m15.setdefault(k, []).append(bd)
+    sw_sorted = sorted(sw)
+    for a in range(len(sw_sorted)):
+        for b in range(a + 1, min(len(sw_sorted), a + 4)):
+            ia, pa, ka = sw_sorted[a]
+            ib, pb, kb = sw_sorted[b]
+            if ka == kb or ib - ia > 24 or ib < 210:
+                continue
+            d = 1 if kb > 0 else -1
+            move = abs(pb - pa)
+            if not np.isfinite(atr[ib]) or move < 3 * atr[ib]:
+                continue
+            lvl618 = pb - d * 0.618 * move
+            lvl236 = pb - d * 0.236 * move
+            retraced = False
+            extreme = pb
+            for k in range(ib + 3, min(len(c), ib + 49)):
+                if (c[k] < lvl618) if d > 0 else (c[k] > lvl618):
+                    break  # 61.8 broken: setup dead
+                extreme = min(extreme, lo[k]) if d > 0 else \
+                    max(extreme, h[k])
+                if (lo[k] <= lvl236) if d > 0 else (h[k] >= lvl236):
+                    retraced = True
+                if retraced and d in bos_by_m15.get(k, []):
+                    stop = (min(extreme, lvl618) - 0.1 * atr[k]) \
+                        if d > 0 else \
+                        (max(extreme, lvl618) + 0.1 * atr[k])
+                    add("fib", k, d, stop, float(pb), (lvl618, lvl236))
+                    break
+    # dedupe same kind/bar/dir
+    seen, out = set(), []
+    for t in sorted(trig, key=lambda x: x.index):
+        key = (t.kind, t.index, t.direction)
+        if key not in seen:
+            seen.add(key)
+            out.append(t)
+    return out, bos_by_m15
+
+
+def stats(rows: list[dict]) -> dict:
+    if not rows:
+        return {"n": 0}
+    r = np.array([x["r"] for x in rows])
+    wins, losses = r[r > 0], r[r < 0]
+    half = len(rows) // 2
+    return {
+        "n": len(rows), "win": round(float((r > 0).mean()), 3),
+        "exp": round(float(r.mean()), 3),
+        "pf": round(float(wins.sum() / abs(losses.sum())), 2)
+        if len(losses) else None,
+        "total_r": round(float(r.sum()), 1),
+        "h1_exp": round(float(np.mean([x["r"] for x in rows[:half]])), 3)
+        if half else None,
+        "h2_exp": round(float(np.mean([x["r"] for x in rows[half:]])), 3),
+    }
+
+
+def session(hour: int) -> str:
+    return ("asia" if hour < 7 else "london" if hour < 12 else
+            "overlap" if hour < 16 else "newyork" if hour < 21 else "off")
+
+
