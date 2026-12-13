@@ -71,9 +71,37 @@ _CODE_RE = re.compile(r"`([^`\n]+)`")
 _BOLD_RE = re.compile(r"\*\*([^*`\n]+)\*\*")
 
 
+def _clean_text(text) -> str:
+    """Coerce to sendable text: non-str is absent (never a crash
+    at the Telegram boundary), and characters Telegram/JSON
+    cannot carry (NUL and other C0 controls except tab/newline,
+    lone surrogates) are dropped instead of poisoning the whole
+    message into a transport failure."""
+    if not isinstance(text, str):
+        return ""
+    return "".join(
+        ch for ch in text
+        if ch in "\t\n" or (ord(ch) >= 0x20 and ord(ch) != 0x7F
+                             and not 0xD800 <= ord(ch) <= 0xDFFF))
+
+
+def _sane_limit(limit, default: int = MESSAGE_LIMIT) -> int:
+    """A usable message limit: degenerate limits (0/negative/NaN/
+    junk) once hung the splitter forever; they read as the
+    default.  Tiny-but-positive limits are honoured down to a
+    floor that still leaves room for tags."""
+    try:
+        value = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if isinstance(limit, bool) or value < 128:
+        return default if value < 128 else value
+    return value
+
+
 def escape_html(text: str) -> str:
     """Escape the three characters Telegram HTML cares about."""
-    return html.escape(text, quote=False)
+    return html.escape(_clean_text(text), quote=False)
 
 
 def _indent_of(line: str) -> int:
@@ -157,20 +185,37 @@ def _render_line(line: str, *, header: bool) -> str:
     return out
 
 
+def _escaped_len(text: str) -> int:
+    """Rendered length of plain text: escaping expands & < >
+    (``&`` -> ``&amp;`` is 5x), so wrapping must measure the
+    ESCAPED form — a 4,000-ampersand line once rendered to a
+    single 20,000-char part Telegram refuses whole."""
+    return len(escape_html(text))
+
+
 def _wrap_long_line(line: str, limit: int) -> list[str]:
     """Split one over-long PLAIN line at spaces (hard-splitting a
     monster word) so a rendered line can never exceed the limit on
-    its own.  Presentation-only: the words survive whole."""
-    if len(line) <= limit:
+    its own.  Presentation-only: the words survive whole.
+    Lengths are ESCAPED lengths (see :func:`_escaped_len`)."""
+    limit = max(16, int(limit))
+    if _escaped_len(line) <= limit:
         return [line]
     out: list[str] = []
     rest = line
-    while len(rest) > limit:
-        cut = rest.rfind(" ", 0, limit + 1)
+    while _escaped_len(rest) > limit:
+        # Largest prefix whose escaped form fits.
+        lo, hi = 1, len(rest)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _escaped_len(rest[:mid]) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        cut = rest.rfind(" ", 0, lo + 1)
         if cut <= 0:
-            cut = limit
-            out.append(rest[:cut])
-            rest = rest[cut:]
+            out.append(rest[:lo])
+            rest = rest[lo:]
         else:
             out.append(rest[:cut])
             rest = rest[cut + 1:]
@@ -198,8 +243,9 @@ def render_messages(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     than the limit in itself splits at line boundaries, and an open
     blockquote is closed/reopened across such a seam.
     """
+    limit = _sane_limit(limit)
     raw_lines: list[str] = []
-    for line in (text or "").split("\n"):
+    for line in _clean_text(text).split("\n"):
         raw_lines.extend(_wrap_long_line(line, limit - 64))
     detail = _detail_child_flags(raw_lines)
     headers = [_is_header(line) for line in raw_lines]
@@ -306,6 +352,8 @@ def split_text(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     limit-sized pieces — otherwise one long line would produce one
     over-limit chunk.
     """
+    text = _clean_text(text)
+    limit = _sane_limit(limit)
     if len(text) <= limit:
         return [text]
     chunks: list[str] = []
@@ -358,6 +406,7 @@ def caption_parts(text: str) -> tuple[str, str | None]:
     the ORIGINAL plain text, to be delivered as follow-up text
     messages — captions are never sliced anymore.
     """
+    text = _clean_text(text)
     if not text:
         return "", None
     rendered = render_messages(text, limit=_CAPTION_LIMIT)

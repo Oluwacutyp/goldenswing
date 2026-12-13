@@ -859,10 +859,13 @@ def test_effective_owner_gate():
         "-1004381594376", None, "group")
     # Nothing configured: unset, never a guess.
     assert effective_owner_gate(None, None) == (None, None, "unset")
-    assert effective_owner_gate("", None) == ("", None, "unset")
-    # Unparseable chat id: unset, never a guess.
-    assert effective_owner_gate("abc", None) == ("abc", None, "unset")
-    assert effective_owner_gate("0", None) == ("0", None, "unset")
+    # Junk/empty ids canonicalize to None (tgsurface lane): echoing
+    # the junk back is what let owner id "None" match a missing
+    # sender.  Unset, never a guess, never a walk-through gate.
+    assert effective_owner_gate("", None) == (None, None, "unset")
+    assert effective_owner_gate("abc", None) == (None, None, "unset")
+    assert effective_owner_gate("0", None) == (None, None, "unset")
+    assert effective_owner_gate("None", "None") == (None, None, "unset")
 
 
 def test_owner_tap_in_group_answers_with_derived_user_id(tmp_path):

@@ -45,6 +45,10 @@ class AlertAction(str, Enum):
 
 
 def make_callback_data(action: AlertAction, alert_id: str) -> str:
+    # An empty/None/junk id once minted ``gs:skip:`` / ``gs:skip:None``
+    # buttons that parse back as unknown alerts — refuse at build.
+    if not isinstance(alert_id, str) or not alert_id.strip():
+        raise ValueError(f"callback needs a real alert_id: {alert_id!r}")
     data = f"{CALLBACK_PREFIX}:{AlertAction(action).value}:{alert_id}"
     if len(data.encode("utf-8")) > 64:
         raise ValueError(f"callback_data too long for Telegram: {data!r}")
@@ -52,6 +56,10 @@ def make_callback_data(action: AlertAction, alert_id: str) -> str:
 
 
 def parse_callback_data(data: str) -> tuple[AlertAction, str]:
+    if not isinstance(data, str):
+        # ValueError is the parse contract dispatch catches.
+        raise ValueError(  # noqa: TRY004
+            f"not a GoldenSwing callback: {data!r}")
     parts = data.split(":", 2)
     if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
         raise ValueError(f"not a GoldenSwing callback: {data!r}")
@@ -107,7 +115,10 @@ class CallbackRegistry:
             action, alert_id = parse_callback_data(data)
         except ValueError as exc:
             return CallbackResult(False, message=str(exc))
-        alert = alerts.get(alert_id)
+        try:
+            alert = alerts.get(alert_id) if hasattr(alerts, "get") else None
+        except Exception:  # noqa: BLE001 — a junk mapping is unknown-alert
+            alert = None
         if alert is None:
             return CallbackResult(
                 False, action, alert_id,
@@ -117,5 +128,12 @@ class CallbackRegistry:
                 False, action, alert_id,
                 "no callback handler registered — the execution phase "
                 "is not wired yet; nothing was executed")
-        reply = self._handler.handle(action, alert)
-        return CallbackResult(True, action, alert_id, reply)
+        try:
+            reply = self._handler.handle(action, alert)
+        except Exception as exc:  # noqa: BLE001 — a tap never breaks
+            # the poll loop; the failure is the reply, named.
+            return CallbackResult(
+                False, action, alert_id,
+                f"{action.value} failed: {type(exc).__name__}: {exc}")
+        return CallbackResult(True, action, alert_id,
+                              reply if isinstance(reply, str) else "")

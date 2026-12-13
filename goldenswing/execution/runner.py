@@ -1657,20 +1657,56 @@ class LiveRunner:
 
         if not token and not use_skill:
             return
-        updates = _api("getUpdates", {"offset": self._tg_offset,
-                                      "timeout": 0}).get("result", [])
+        _res = _api("getUpdates", {"offset": self._tg_offset,
+                                   "timeout": 0})
+        updates = _res.get("result", []) if isinstance(_res, dict) \
+            else []
+        if not isinstance(updates, list):
+            updates = []
         for upd in updates:
+            if not isinstance(upd, dict) \
+                    or not isinstance(upd.get("update_id"), int) \
+                    or isinstance(upd.get("update_id"), bool):
+                continue
             self._tg_offset = int(upd["update_id"]) + 1
             query = upd.get("callback_query")
-            if query:
+            if isinstance(query, dict) and query:
+                # OWNER GATE (telegram-surface lane): Execute /
+                # Paper / Skip taps act on the account — the MT5
+                # path was owner-gated, this one dispatched ANY
+                # tapper straight into the execution handler.
+                from ..alerts.commands import is_owner_callback
+                router = self._get_command_router()
+                if not is_owner_callback(
+                        upd, router.owner_chat_id,
+                        router.owner_user_id):
+                    try:
+                        self.journal.log_note(
+                            "oanda: callback tap refused (not owner)")
+                    except Exception:  # noqa: BLE001
+                        _log.debug("callback refusal note failed",
+                                   exc_info=True)
+                    _api("answerCallbackQuery",
+                         {"callback_query_id": query.get("id", ""),
+                          "text": "not authorized"})
+                    continue
                 result = self.registry.dispatch(query.get("data", ""),
                                                 self._alerts)
                 _api("answerCallbackQuery",
-                     {"callback_query_id": query["id"],
-                      "text": result.message[:200]})
+                     {"callback_query_id": query.get("id", ""),
+                      "text": (result.message or "")[:200]})
                 continue
             # Owner commands share this poller (one consumer, never two).
-            self._dispatch_command(upd)
+            try:
+                self._dispatch_command(upd)
+            except Exception as exc:  # noqa: BLE001 — one junk
+                # update never kills the poll loop
+                try:
+                    self.journal.log_note(
+                        f"oanda: command dispatch failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    _log.debug("dispatch failure note failed",
+                               exc_info=True)
         if updates:
             # Confirm the drained offset server-side.  Without this,
             # Telegram keeps every update unconfirmed and the next

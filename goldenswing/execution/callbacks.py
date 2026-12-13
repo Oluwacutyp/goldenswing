@@ -22,6 +22,8 @@ for every alert it sends.
 """
 from __future__ import annotations
 
+import math
+
 from ..alerts.callbacks import AlertAction
 from .executor import Executor, OrderRequest
 from .learning import TradeJournal
@@ -48,15 +50,44 @@ class ExecutionCallbackHandler:
         self.guards = guards
         self.spec = spec
         self.journal = journal
-        self.risk_pct = float(risk_pct)
-        self.magic = int(magic)
+        # Degenerate config refuses at construction, loudly —
+        # NaN risk_pct / junk magic once reached sizing/order.
+        try:
+            self.risk_pct = float(risk_pct)
+        except (TypeError, ValueError):
+            raise ValueError(f"risk_pct not a number: {risk_pct!r}") \
+                from None
+        if not math.isfinite(self.risk_pct) \
+                or not 0 < self.risk_pct <= 0.10:
+            raise ValueError(
+                f"risk_pct out of sane range: {risk_pct!r}")
+        if isinstance(magic, bool):
+            raise ValueError(  # noqa: TRY004 — config refusal, one type
+                f"magic not an int: {magic!r}")
+        try:
+            self.magic = int(magic)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"magic not an int: {magic!r}") from None
+        if float(magic) != self.magic or self.magic < 0:
+            raise ValueError(f"magic not a non-negative int: {magic!r}")
         # Fixed-size mode (Exness $12 paper loop): every paper trade
         # at exactly ``fixed_lots`` (0.01), ignoring risk_pct.
         # PAPER SIMULATION ONLY: _place ignores fixed lots for live
         # (execute) orders (journal-noted) and sizes them with the
         # dynamic rule. The executor underneath still enforces margin
         # (Exness) / its own rules.
-        self.fixed_lots = None if fixed_lots is None else float(fixed_lots)
+        if fixed_lots is None:
+            self.fixed_lots = None
+        else:
+            try:
+                self.fixed_lots = float(fixed_lots)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"fixed_lots not a number: {fixed_lots!r}") from None
+            if not math.isfinite(self.fixed_lots) \
+                    or self.fixed_lots <= 0:
+                raise ValueError(
+                    f"fixed_lots must be positive finite: {fixed_lots!r}")
         self._context: dict[str, dict] = {}
 
     # ------------------------------------------------------------- context
@@ -64,11 +95,22 @@ class ExecutionCallbackHandler:
                          playbook: str | None = None,
                          forecaster_prob: float | None = None,
                          forecaster_rank: float | None = None) -> None:
+        def _fin(v):
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return f if math.isfinite(f) else None
+
         self._context[alert_id] = {
-            "phase": phase, "playbook": playbook,
-            "forecaster_prob": forecaster_prob,
-            "forecaster_rank": forecaster_rank,
+            "phase": phase if isinstance(phase, str) else None,
+            "playbook": playbook if isinstance(playbook, str) else None,
+            "forecaster_prob": _fin(forecaster_prob),
+            "forecaster_rank": _fin(forecaster_rank),
         }
+        # Bounded: contexts for alerts never tapped evict oldest.
+        while len(self._context) > 256:
+            self._context.pop(next(iter(self._context)))
 
     def _context_for(self, alert) -> dict:
         ctx = self._context.get(alert.alert_id, {})
@@ -82,7 +124,12 @@ class ExecutionCallbackHandler:
 
     # ------------------------------------------------------ CallbackHandler
     def handle(self, action: AlertAction, alert) -> str:
-        action = AlertAction(action)
+        try:
+            action = AlertAction(action)
+        except (TypeError, ValueError):
+            return f"unknown action {action!r} — nothing acted"
+        if alert is None or not hasattr(alert, "alert_id"):
+            return "unknown alert — nothing acted"
         if action is AlertAction.SKIP:
             ctx = self._context_for(alert)
             self.journal.log_skip(
@@ -90,8 +137,14 @@ class ExecutionCallbackHandler:
                 mode=alert.mode, direction=alert.direction,
                 score=alert.score, phase=ctx["phase"],
                 playbook=ctx["playbook"])
+            _score = alert.score
+            _score_txt = (f"{float(_score):.0f}"
+                          if isinstance(_score, (int, float))
+                          and not isinstance(_score, bool)
+                          and math.isfinite(float(_score))
+                          else "unknown")
             return (f"⏭ Skipped {alert.direction_label} {alert.instrument} "
-                    f"(score {alert.score:.0f}) — logged for learning.")
+                    f"(score {_score_txt}) — logged for learning.")
         if action is AlertAction.EXECUTE:
             return self._place(self.executor, alert, source="execute",
                                check_guards=True)
@@ -104,11 +157,55 @@ class ExecutionCallbackHandler:
     def _place(self, executor: Executor, alert, *, source: str,
                check_guards: bool) -> str:
         label = "EXECUTE" if source == "execute" else "PAPER"
-        risk_distance = alert.risk_distance()
-        if risk_distance <= 0:
+        # Geometry/direction validation BEFORE any sizing: a
+        # direction-0 alert once placed as SHORT, an inf stop
+        # placed at minimum lots with "risk inf", a wrong-side
+        # stop/target rode straight to the executor.
+        def _fin(v):
+            if isinstance(v, bool):
+                return None
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return f if math.isfinite(f) else None
+
+        direction = alert.direction
+        entry, stop = _fin(alert.entry_ref), _fin(alert.invalidation)
+        if direction not in (1, -1) or isinstance(direction, bool):
             return self._refuse(alert, label,
-                                "alert carries no valid stop distance")
+                                "alert direction is not exactly +/-1")
+        if not isinstance(alert.instrument, str) \
+                or not alert.instrument.strip():
+            return self._refuse(alert, label,
+                                "alert carries no instrument")
+        if entry is None or stop is None or entry <= 0 or stop <= 0:
+            return self._refuse(alert, label,
+                                "alert entry/stop not finite positive")
+        if (direction == 1 and stop >= entry) or \
+                (direction == -1 and stop <= entry):
+            return self._refuse(alert, label,
+                                "alert stop is on the wrong side "
+                                "(no valid stop distance)")
+        targets = alert.targets
+        if not isinstance(targets, (list, tuple)):
+            return self._refuse(alert, label,
+                                "alert targets are not a list")
+        clean_targets = []
+        for t in targets:
+            ft = _fin(t)
+            if ft is None or ft <= 0 or (direction == 1 and ft <= entry) \
+                    or (direction == -1 and ft >= entry):
+                return self._refuse(
+                    alert, label,
+                    "alert target corrupt or on the wrong side")
+            clean_targets.append(ft)
+        risk_distance = abs(entry - stop)
         acct = executor.account_state()
+        balance = _fin(getattr(acct, "balance", None))
+        if balance is None or balance <= 0:
+            return self._refuse(alert, label,
+                                "account balance not finite positive")
         ctx = self._context_for(alert)
         if source == "execute":
             # ENFORCEMENT (owner rulings): a live order NEVER uses
@@ -128,7 +225,7 @@ class ExecutionCallbackHandler:
                     alert_id=alert.alert_id, instrument=alert.instrument,
                     action="execute")
             result = size_for_risk(
-                float(acct.balance) * float(self.risk_pct),
+                balance * float(self.risk_pct),
                 float(risk_distance), self.spec)
             if not result.ok:
                 return self._refuse(alert, label, result.verdict)
@@ -151,7 +248,7 @@ class ExecutionCallbackHandler:
         else:
             # Sizing is the risk rule alone (survey 1.7-remainder):
             # horizon agreement is evidence, never a multiplier.
-            sizing = size_position(balance=acct.balance,
+            sizing = size_position(balance=balance,
                                    risk_pct=self.risk_pct,
                                    entry=alert.entry_ref, stop=alert.invalidation,
                                    spec=self.spec)
@@ -160,7 +257,7 @@ class ExecutionCallbackHandler:
         if check_guards:
             open_risk, unstopped = executor.open_risk(self.spec)
             decision = self.guards.check_new_trade(
-                balance=acct.balance, open_risk_money=open_risk,
+                balance=balance, open_risk_money=open_risk,
                 new_risk_money=sizing.risk_money,
                 open_count=len(executor.positions()),
                 unstopped_positions=unstopped)
@@ -168,9 +265,9 @@ class ExecutionCallbackHandler:
                 return self._refuse(alert, label, decision.reason)
         request = OrderRequest(
             symbol=alert.instrument, direction=alert.direction,
-            volume=sizing.lots, stop_loss=alert.invalidation,
-            entry_ref=alert.entry_ref, targets=list(alert.targets),
-            atr=alert.atr, risk_money=sizing.risk_money,
+            volume=sizing.lots, stop_loss=stop,
+            entry_ref=entry, targets=clean_targets,
+            atr=alert.atr if _fin(alert.atr) is not None else 0.0, risk_money=sizing.risk_money,
             alert_id=alert.alert_id, bar_index=alert.bar_index,
             magic=self.magic,
             comment=f"GS {alert.alert_id} ({source})")
@@ -182,16 +279,17 @@ class ExecutionCallbackHandler:
             alert_id=alert.alert_id, instrument=alert.instrument,
             mode=alert.mode, playbook=ctx["playbook"], phase=ctx["phase"],
             direction=alert.direction, score=alert.score, source=source,
-            ticket=result.ticket, entry=alert.entry_ref,
-            stop=alert.invalidation, volume=sizing.lots,
+            ticket=result.ticket, entry=entry,
+            stop=stop, volume=sizing.lots,
             risk_money=sizing.risk_money, factors=alert.factors,
             forecaster_prob=ctx["forecaster_prob"],
             forecaster_rank=ctx["forecaster_rank"],
-            risk_atr=(risk_distance / alert.atr) if alert.atr > 0 else None)
+            risk_atr=(risk_distance / _fin(alert.atr))
+            if _fin(alert.atr) else None)
         icon = "✅" if source == "execute" else "📄"
         return (f"{icon} {label} {alert.direction_label} {alert.instrument}: "
-                f"{sizing.lots:.2f} lots @ ~{alert.entry_ref:,.1f}, "
-                f"stop {alert.invalidation:,.1f}, "
+                f"{sizing.lots:.2f} lots @ ~{entry:,.1f}, "
+                f"stop {stop:,.1f}, "
                 f"risk {sizing.risk_money:,.0f} {acct.currency} "
                 f"(ticket {result.ticket}).")
 

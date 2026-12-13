@@ -33166,8 +33166,13 @@ class MT5Runner:
         resolves it (reply-keyboard alias -> slash command, ``@bot``
         stripped, name lowercased) — the command a live-page tap
         re-renders.  None when the update is not a command."""
+        if not isinstance(upd, dict):
+            return None
         msg = upd.get("message") or upd.get("edited_message") or {}
-        text = (msg.get("text") or "").strip()
+        if not isinstance(msg, dict):
+            return None
+        _raw = msg.get("text")
+        text = _raw.strip() if isinstance(_raw, str) else ""
         if not text.startswith("/"):
             alias = router.aliases.get(text.lower())
             if alias is None:
@@ -33408,13 +33413,20 @@ class MT5Runner:
         # staleness by it drains a fresh tap on an old status
         # message unanswered (restart window).  Taps are
         # owner-gated downstream; treat them as fresh.
+        if not isinstance(upd, dict):
+            return True
         if upd.get("callback_query") is not None:
             return False
         msg = upd.get("message") or upd.get("edited_message") or {}
+        if not isinstance(msg, dict):
+            return True
         date = msg.get("edit_date") or msg.get("date")
         try:
-            ts = float(date) if date is not None else None
+            ts = float(date) if date is not None \
+                and not isinstance(date, bool) else None
         except (TypeError, ValueError):
+            ts = None
+        if ts is not None and not math.isfinite(ts):
             ts = None
         if ts is None:
             return True
@@ -33486,6 +33498,11 @@ class MT5Runner:
             return
         self._record_poll_success()
         updates = res.get("result", []) or []
+        if not isinstance(updates, list):
+            updates = []
+        updates = [u for u in updates if isinstance(u, dict)
+                   and isinstance(u.get("update_id"), int)
+                   and not isinstance(u.get("update_id"), bool)]
         self._count_poll(len(updates))
         self._report_first_poll(len(updates))
         if not self._tg_synced:
@@ -33527,7 +33544,16 @@ class MT5Runner:
             if upd.get("callback_query") is not None:
                 # Button taps share THIS poller (one getUpdates
                 # consumer only — never a second poller).
-                self._handle_callback_query(upd, stats)
+                try:
+                    self._handle_callback_query(upd, stats)
+                except Exception as exc:  # noqa: BLE001 — one junk
+                    # tap never kills the poll loop / later updates
+                    try:
+                        self.journal.log_note(
+                            f"mt5: callback tap failed: {exc}")
+                    except Exception:  # noqa: BLE001
+                        _log.debug("callback failure note failed",
+                                   exc_info=True)
                 continue
             try:
                 self._dispatch_command_with_ack(upd, ctx, router)
@@ -33542,8 +33568,10 @@ class MT5Runner:
     # -------------------------------------------------- callback_query
     def _handle_callback_query(self, upd: dict,
                                stats: dict | None = None):
-        _data = str((upd.get("callback_query") or {})
-                    .get("data") or "")
+        _query = upd.get("callback_query") \
+            if isinstance(upd, dict) else None
+        _data = str(_query.get("data") or "") \
+            if isinstance(_query, dict) else ""
         _parts = _data.split(":", 2)
         _action = _parts[1] if len(_parts) > 1 else ""
         _writer = _action in (
@@ -33569,7 +33597,10 @@ class MT5Runner:
         """
         import json as _json
 
-        query = upd.get("callback_query") or {}
+        query = upd.get("callback_query") \
+            if isinstance(upd, dict) else None
+        if not isinstance(query, dict):
+            return
         query_id = query.get("id", "")
         router = self._get_command_router()
 
@@ -33587,8 +33618,9 @@ class MT5Runner:
             # arrived and was not answered — the owner check is the
             # only gate on this path, so a wrong id reads as a
             # journal line, never as "no new commands".
-            _q = upd.get("callback_query") or {}
-            _from = (_q.get("from") or {}).get("id")
+            _q = query
+            _from = (_q.get("from") or {}).get("id") \
+                if isinstance(_q.get("from"), dict) else None
             _data = str(_q.get("data") or "")[:40]
             self.journal.log_note(
                 "mt5: callback tap refused (not owner): sender "
@@ -33601,8 +33633,14 @@ class MT5Runner:
             return
         action, arg = parsed
         msg = query.get("message") or {}
+        if not isinstance(msg, dict):
+            msg = {}
         chat = msg.get("chat") or {}
-        chat_id = chat.get("id") or query.get("from", {}).get("id")
+        if not isinstance(chat, dict):
+            chat = {}
+        _from = query.get("from")
+        chat_id = chat.get("id") or (
+            _from.get("id") if isinstance(_from, dict) else None)
         message_id = msg.get("message_id")
         try:
             if action in ("pause", "resume", "trim", "cancel_pending"):

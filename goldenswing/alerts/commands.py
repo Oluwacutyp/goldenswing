@@ -169,6 +169,11 @@ def fmt_progress(frac: float, width: int = 10) -> str:
     if not math.isfinite(frac):
         frac = 0.0
     frac = max(0.0, min(1.0, frac))
+    try:
+        width = int(width)
+    except (TypeError, ValueError, OverflowError):
+        width = 10
+    width = max(1, min(100, width))
     filled = round(frac * width)
     return f"{'▓' * filled}{'░' * (width - filled)} {frac * 100:.0f}%"
 
@@ -207,7 +212,13 @@ def next_button_rows(*commands: str, back: bool = True) -> list:
     """
     mapped: list[str] = []
     for cmd in commands:
+        if not isinstance(cmd, str) or not cmd.strip():
+            continue
         nxt = _next_command(cmd)
+        # Telegram caps callback_data at 64 bytes; an over-long
+        # button makes the API refuse the WHOLE message.
+        if len(f"mt5:cmd:{nxt}".encode("utf-8")) > 64:
+            continue
         if nxt not in mapped:
             mapped.append(nxt)
     _styles = {"/pause": "danger", "/cancel_pending": "danger",
@@ -256,7 +267,12 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
         line = (f"{label}: OK ✅ (MT5 terminal connected) · market "
                 f"CLOSED — quotes paused, expected")
     elif tick_state in ("stale", "no_ticks") and fs.get("ok"):
-        age = (f"{tick_age_s:.0f}s ago" if tick_age_s is not None
+        try:
+            _age = float(tick_age_s)
+        except (TypeError, ValueError):
+            _age = None
+        age = (f"{_age:.0f}s ago"
+               if _age is not None and math.isfinite(_age)
                else "never")
         why = ("market open" if market_open
                else "market state unverified")
@@ -270,9 +286,44 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
                 f"{fs.get('reason', 'no status yet')}")
     if last_bar_time:
         line += f" · last bar {fmt_code(last_bar_time)}"
-    if last_price:
-        line += f" · last price {fmt_code(f'{last_price:,.1f}')}"
+    try:
+        _price = float(last_price) if last_price is not None else None
+    except (TypeError, ValueError):
+        _price = None
+    if _price is not None and math.isfinite(_price) and _price:
+        line += f" · last price {fmt_code(f'{_price:,.1f}')}"
     return line
+
+
+
+def _valid_tg_id(value) -> str | None:
+    """A real Telegram id as a canonical string, else None.
+
+    Ids are integers (user ids positive, group chat ids
+    negative).  Anything else — ``"None"``, ``True``, ``111.0``,
+    junk text — is UNCONFIGURED, never an id: the old
+    ``str(sender) == str(owner)`` compare made a missing sender
+    (``str(None) == "None"``) match an owner id of ``"None"``,
+    opening the gate to anyone whose update carried no ``from``.
+    Whitespace-padded and ``+``/zero-padded spellings canonicalize
+    to the integer they name."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return str(value) if value != 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = int(text, 10)
+        except ValueError:
+            return None
+        # int() accepts underscores ("1_1") — not an id spelling.
+        if "_" in text:
+            return None
+        return str(parsed) if parsed != 0 else None
+    return None
 
 
 def effective_owner_gate(owner_chat_id: str | int | None = None,
@@ -289,22 +340,19 @@ def effective_owner_gate(owner_chat_id: str | int | None = None,
     A negative chat id is a group and must NOT derive (source
     ``"group"``, user id None) — the gate stays chat-only there.
     Anything else unconfigured or unparseable is ``"unset"`` (user
-    id None); nothing is ever guessed.
+    id None); nothing is ever guessed.  Ids canonicalize through
+    :func:`_valid_tg_id` — a junk explicit user id (``"None"``,
+    ``True``) is unset, never a gate anyone can walk through.
     """
-    if owner_user_id not in (None, ""):
-        return owner_chat_id, str(owner_user_id), "explicit"
-    if owner_chat_id in (None, ""):
-        return owner_chat_id, None, "unset"
-    chat = str(owner_chat_id)
-    try:
-        value = int(chat.strip())
-    except (TypeError, ValueError):
-        return chat, None, "unset"
-    if value > 0:
-        return chat, str(value), "derived"
-    if value < 0:
-        return chat, None, "group"
-    return chat, None, "unset"
+    chat = _valid_tg_id(owner_chat_id)
+    user = _valid_tg_id(owner_user_id)
+    if user is not None and int(user) > 0:
+        return chat, user, "explicit"
+    if chat is None:
+        return None, None, "unset"
+    if int(chat) > 0:
+        return chat, chat, "derived"
+    return chat, None, "group"
 
 
 def _alert_recipient_ids() -> set[str]:
@@ -312,7 +360,27 @@ def _alert_recipient_ids() -> set[str]:
     sender: GS_TELEGRAM_ALERT_CHAT_IDS, default 8858363750)."""
     import os
     raw = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS", "8858363750")
-    return {c.strip() for c in str(raw).split(",") if c.strip()}
+    return {v for c in str(raw).split(",")
+            if (v := _valid_tg_id(c)) is not None}
+
+
+def _msg_of(update) -> dict:
+    """The message dict of an update, {} for any junk shape —
+    a malformed update is ignored, never a poll-loop crash."""
+    if not isinstance(update, dict):
+        return {}
+    for key in ("message", "edited_message"):
+        msg = update.get(key)
+        if isinstance(msg, dict):
+            return msg
+    return {}
+
+
+def _sub_id(container, key: str) -> str | None:
+    sub = container.get(key) if isinstance(container, dict) else None
+    if not isinstance(sub, dict):
+        return None
+    return _valid_tg_id(sub.get("id"))
 
 
 def _is_owner(update: dict, owner_chat_id: str | int | None,
@@ -324,16 +392,16 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
     not his DM — a chat-only check drops every tap he makes there,
     silently).  When no owner user id is configured, fall back to
     the legacy chat-id check.  Fail closed either way: unconfigured
-    (no user id AND no chat id) = nobody.
+    or junk ids (see :func:`_valid_tg_id`) = nobody.
     """
-    msg = update.get("message") or update.get("edited_message") or {}
-    sender = (msg.get("from") or {}).get("id")
-    if owner_user_id not in (None, ""):
-        return str(sender) == str(owner_user_id)
-    if owner_chat_id in (None, ""):
+    msg = _msg_of(update)
+    user = _valid_tg_id(owner_user_id)
+    if user is not None and int(user) > 0:
+        return _sub_id(msg, "from") == user
+    chat = _valid_tg_id(owner_chat_id)
+    if chat is None:
         return False                     # fail closed: unconfigured = nobody
-    chat = msg.get("chat") or {}
-    return str(chat.get("id")) == str(owner_chat_id)
+    return _sub_id(msg, "chat") == chat
 
 
 def is_owner_callback(update: dict, owner_chat_id: str | int | None,
@@ -350,18 +418,19 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     does the old shape apply: the tapper must be the chat id (a DM)
     and the message must sit in the owner chat.
     """
-    query = update.get("callback_query") or {}
-    from_id = (query.get("from") or {}).get("id")
-    if owner_user_id not in (None, ""):
-        return str(from_id) == str(owner_user_id)
-    if owner_chat_id in (None, ""):
+    query = update.get("callback_query") if isinstance(update, dict) else None
+    if not isinstance(query, dict):
         return False
-    if str(from_id) != str(owner_chat_id):
+    from_id = _sub_id(query, "from")
+    user = _valid_tg_id(owner_user_id)
+    if user is not None and int(user) > 0:
+        return from_id == user
+    chat = _valid_tg_id(owner_chat_id)
+    if chat is None or from_id != chat:
         return False
-    msg = query.get("message") or {}
-    chat = msg.get("chat") or {}
-    if chat and str(chat.get("id")) != str(owner_chat_id):
-        return False
+    msg = query.get("message")
+    if isinstance(msg, dict) and msg.get("chat") is not None:
+        return _sub_id(msg, "chat") == chat
     return True
 
 
@@ -397,19 +466,23 @@ class CommandRouter:
     def dispatch(self, update: dict, ctx: CommandContext
                  ) -> tuple[CommandResult | None, str | None]:
         """Return (result, reply_chat_id).  ``(None, None)`` = ignore
-        silently (not a command, not the owner, nothing to say)."""
+        silently (not a command, not the owner, nothing to say).
+        Total on junk shapes: a malformed update (non-dict message,
+        non-text text, junk chat/from) is ignored, never raised
+        into the poll loop."""
         # Edited commands count: the owner fixing a typo in a
         # command he just sent is a command, not silence.
-        msg = update.get("message") or \
-            update.get("edited_message") or {}
-        text = (msg.get("text") or "").strip()
+        msg = _msg_of(update)
+        raw_text = msg.get("text")
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
         if not text.startswith("/"):
             alias = self.aliases.get(text.lower())
-            if alias is None:
+            if not isinstance(alias, str) or not alias:
                 return None, None
             text = alias
         if not text.startswith("/"):
             return None, None
+        chat_id = _sub_id(msg, "chat")
         if not _is_owner(update, self.owner_chat_id,
                          self.owner_user_id):
             # Alert recipient /start (owner order 2026-12-12):
@@ -417,9 +490,10 @@ class CommandRouter:
             # know delivery is armed; every other command stays
             # silent and owner-gated.
             _cmd = text.split()[0].split("@")[0].lower()
-            _sender = str((msg.get("from") or {}).get("id"))
-            if _cmd == "/start" and _sender in _alert_recipient_ids():
-                chat_id = str((msg.get("chat") or {}).get("id"))
+            _sender = _sub_id(msg, "from")
+            if (_cmd == "/start" and _sender is not None
+                    and _sender in _alert_recipient_ids()
+                    and chat_id is not None):
                 return CommandResult(text=(
                     "👋 You're connected to GoldenSwing alerts.\n"
                     "You'll receive trade alerts and signals here "
@@ -431,28 +505,38 @@ class CommandRouter:
             # owner chat/user id can never again read as silence.
             if self.on_denied is not None:
                 try:
-                    chat_id = str((msg.get("chat") or {}).get("id"))
-                    sender_id = str(
-                        (msg.get("from") or {}).get("id"))
-                    self.on_denied(chat_id, sender_id, text)
+                    self.on_denied(chat_id, _sender, text)
                 except Exception:  # noqa: BLE001 — denial hook never
                     _log.debug("denied-command hook failed",
                                exc_info=True)
             return None, None            # silent: never confirm we exist
-        chat_id = str((msg.get("chat") or {}).get("id"))
         parts = text.split()
         name, args = parts[0].split("@")[0].lower(), parts[1:]
-        entry = self.registry.get(name)
+        entry = self.registry.get(name) \
+            if isinstance(self.registry, dict) else None
         if entry is None:
             return CommandResult(
                 text=f"unknown command {name} — /help lists the commands."), \
                 chat_id
-        _, handler = entry
         try:
-            return handler(ctx, args), chat_id
+            _desc, handler = entry
+        except (TypeError, ValueError):
+            return CommandResult(
+                text=f"{name} failed: registry entry is malformed"), \
+                chat_id
+        try:
+            result = handler(ctx, args)
         except Exception as exc:         # a command never breaks the loop
             return CommandResult(
                 text=f"{name} failed: {type(exc).__name__}: {exc}"), chat_id
+        if not isinstance(result, CommandResult):
+            # A handler returning junk once crashed the reply path
+            # (result.text on a str) — name it, never silence.
+            return CommandResult(
+                text=f"{name} failed: handler returned "
+                     f"{type(result).__name__}, not a CommandResult"), \
+                chat_id
+        return result, chat_id
 
 
 # ------------------------------------------------------------------ helpers

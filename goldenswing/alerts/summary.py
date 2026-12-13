@@ -8,12 +8,23 @@ numbers are the audited ones, not a side counter's.
 """
 from __future__ import annotations
 
+import math
 from datetime import date
 
 
 def _day_of(rec: dict) -> str | None:
+    if not isinstance(rec, dict):
+        return None
     ts = rec.get("ts") or rec.get("timestamp") or ""
     return str(ts)[:10] or None
+
+
+def _fin(x):
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and not isinstance(x, bool) else None
 
 
 def build_daily_summary(*, day: str | None = None,
@@ -28,19 +39,22 @@ def build_daily_summary(*, day: str | None = None,
     ``day`` defaults to today (UTC).  ``records`` are journal records;
     only those stamped with ``day`` are counted.
     """
-    day = day or date.today().isoformat()
-    records = records or []
+    day = day if isinstance(day, str) and day else \
+        date.today().isoformat()
+    records = records if isinstance(records, (list, tuple)) else []
     todays = [r for r in records if _day_of(r) == day]
     opens = [r for r in todays if r.get("type") == "open"]
     closes = [r for r in todays if r.get("type") == "close"]
     skips = [r for r in todays if r.get("type") == "skip"]
     # Unknown PnL (None) is excluded from the net and counted —
     # never treated as $0, and neither a win nor a loss.
-    known = [c for c in closes if c.get("pnl_money") is not None]
+    # Corrupt PnL (NaN/inf/junk) is unknown PnL — excluded and
+    # counted, never summed into a fabricated net.
+    known = [c for c in closes if _fin(c.get("pnl_money")) is not None]
     pnl_unknown = len(closes) - len(known)
-    wins = [c for c in known if c["pnl_money"] >= 0]
-    pnl = sum(c["pnl_money"] for c in known)
-    r_net = sum(c.get("r_net") or 0 for c in closes)
+    wins = [c for c in known if _fin(c["pnl_money"]) >= 0]
+    pnl = sum(_fin(c["pnl_money"]) for c in known)
+    r_net = sum(_fin(c.get("r_net")) or 0.0 for c in closes)
 
     icon = "🟢" if pnl >= 0 else "🔴"
     lines = [
@@ -56,11 +70,11 @@ def build_daily_summary(*, day: str | None = None,
     ]
     if open_positions:
         lines.append(f"Open positions: {open_positions}")
-    if balance is not None:
-        lines.append(f"Balance: {balance:,.2f}")
-    if drawdown_pct is not None:
-        lines.append(f"Drawdown today: {drawdown_pct:.1%}")
-    if halted:
+    if _fin(balance) is not None:
+        lines.append(f"Balance: {_fin(balance):,.2f}")
+    if _fin(drawdown_pct) is not None:
+        lines.append(f"Drawdown today: {_fin(drawdown_pct):.1%}")
+    if halted is True:
         lines.append("")
         lines.append(f"⛔ RISK HALT ACTIVE — {halt_reason or 'no reason given'}")
         lines.append("new risk denied until a human resets the halt")
