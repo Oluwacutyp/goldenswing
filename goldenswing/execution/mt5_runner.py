@@ -23034,6 +23034,14 @@ class MT5Runner:
         return True, f"applied: {label}"
 
     def pause_engine(self) -> str:
+        # Pause-window lane: serialize against the gated broker
+        # send — the ack must not return while a send the pause
+        # would have blocked is still in flight.  RLock: the
+        # Confirm path already holds it.
+        with _runner_lock(self, "_mutation_lock"):
+            return self._pause_engine_locked()
+
+    def _pause_engine_locked(self) -> str:
         if self.cfg.paused:
             return "engine already paused"
         self.cfg.paused = True
@@ -23052,6 +23060,10 @@ class MT5Runner:
         first — if still untrusted it stays paused — then audits
         and drops to the 2-bar observation window.
         """
+        with _runner_lock(self, "_mutation_lock"):
+            return self._resume_engine_locked()
+
+    def _resume_engine_locked(self) -> str:
         msgs: list[str] = []
         if self.cfg.paused:
             self.cfg.paused = False
@@ -23840,6 +23852,40 @@ class MT5Runner:
                     'desk_eval_note',
                     'desk-evaluation failure note (journal write itself failed)', exc)
             return None
+
+    def _place_order_gated(self, executor, request):
+        """Broker send under the pause gate (pause-window lane).
+
+        The scan checks cfg.paused early; evaluation then runs
+        outside _mutation_lock so commands stay live.  Without
+        a seam re-check, a Confirm-pause landing between the
+        scan check and the broker send still placed that one
+        order after the pause ack.  Here the mutation lock is
+        held ONLY across the send and paused/regime re-checked
+        inside it: pause either lands first (refused here,
+        reason_code path.paused) or waits out this one send
+        (the order legitimately preceded the pause).  Pause
+        latency is one broker send, never one scan.
+        Returns the OrderResult (refusal included)."""
+        with _runner_lock(self, "_mutation_lock"):
+            if self.cfg.paused or \
+                    getattr(self, "_regime_pause", None) is not None:
+                return OrderResult(
+                    False,
+                    message="runner paused at broker send",
+                    reason_code="path.paused")
+            try:
+                return executor.place_order(request)
+            except NativeCallKilled as exc:
+                # Afresh: a hard death inside place_order is a
+                # NAMED funnel refusal (reason_code
+                # native.killed), not a raise — the worker is
+                # already respawned lazily, the kill is named
+                # by the proxy, and the engine continues.
+                return OrderResult(
+                    False,
+                    message=f"native call killed the worker: {exc}",
+                    reason_code="native.killed")
 
     def _place_live_order(self, pb, sig, stats: dict, **kwargs) -> None:
         """Order placement + desk-active hygiene (funnel seam lane).
@@ -24819,20 +24865,20 @@ class MT5Runner:
                 self._record_open_identity(track_request, sig)
             return
         _t0 = time.monotonic()
-        try:
-            res = executor.place_order(request)
-        except NativeCallKilled as exc:
-            # Afresh: a hard death inside place_order is a NAMED
-            # funnel refusal (reason_code native.killed), not a
-            # raise — the worker is already respawned lazily, the
-            # kill is named by the proxy, and the engine continues.
-            res = OrderResult(
-                False,
-                message=f"native call killed the worker: {exc}",
-                reason_code="native.killed")
+        res = self._place_order_gated(executor, request)
         self._health.note_order(time.monotonic() - _t0)
         self._journal_new_breaches()
         if not res.ok:
+            if res.reason_code == "path.paused":
+                stats["paused_at_send"] = stats.get(
+                    "paused_at_send", 0) + 1
+                self._record_blocked(
+                    "paused: pause landed before broker send",
+                    pb.name)
+                self.journal.log_note(
+                    f"mt5: order refused {pb.name}: runner "
+                    f"paused at broker send — no order placed")
+                return
             # Lane 29: the broker's reason (retcode + message)
             # was dropped here — the outcome classified as an
             # unclassified order-path refusal.  Recorded now.
@@ -25169,18 +25215,21 @@ class MT5Runner:
                     pb, sig, _geo, entry=float(level))
                 return False
         _t0 = time.monotonic()
-        try:
-            res = self.executor.place_order(request)
-        except NativeCallKilled as exc:
-            # Afresh: same named refusal as the market-order site
-            # above (reason_code native.killed).
-            res = OrderResult(
-                False,
-                message=f"native call killed the worker: {exc}",
-                reason_code="native.killed")
+        res = self._place_order_gated(self.executor, request)
         self._health.note_order(time.monotonic() - _t0)
         self._journal_new_breaches()
         if not res.ok:
+            if res.reason_code == "path.paused":
+                stats["paused_at_send"] = stats.get(
+                    "paused_at_send", 0) + 1
+                self._record_blocked(
+                    "paused: pause landed before broker send",
+                    pb.name)
+                self.journal.log_note(
+                    f"mt5: pending {kind} refused {pb.name}: "
+                    f"runner paused at broker send — no order "
+                    f"placed")
+                return False
             # Lane 29: same drop as the market-order site above —
             # the broker's reason is recorded, not dropped.
             # Owner correction 2026-12-11: a wrong-sided refusal
