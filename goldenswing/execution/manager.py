@@ -22,10 +22,28 @@ defence between steps.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from ..backtest.harness import ExitConfig
 from .executor import OrderRequest
+
+
+def _fin(value) -> float | None:
+    """Finite float or None — bool/str/None/NaN/inf are absent,
+    never coerced into geometry."""
+    if isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _pos_fin(value) -> float | None:
+    out = _fin(value)
+    return out if out is not None and out > 0 else None
 
 
 @dataclass
@@ -126,14 +144,17 @@ class ExitStepper:
              fill_price: float, entry_bar: int) -> TrackedPosition:
         ex = self.exits
         d = request.direction
-        buffer = ex.stop_buffer_atr * request.atr if request.atr > 0 else 0.0
+        atr = _pos_fin(request.atr) or 0.0
+        buf_atr = _pos_fin(ex.stop_buffer_atr) or 0.0
+        buffer = buf_atr * atr
         stop0 = request.stop_loss - d * buffer
         risk = (fill_price - stop0) * d
         partial_price: float | None = None
         if risk > 0 and ex.partial_frac > 0:
             ahead = sorted(
-                (p for p in request.targets
-                 if (p - fill_price) * d >= ex.partial_min_r * risk),
+                (p for p in (_pos_fin(t) for t in (request.targets or ()))
+                 if p is not None
+                 and (p - fill_price) * d >= ex.partial_min_r * risk),
                 key=lambda p: abs(p - fill_price))
             if ahead:
                 partial_price = float(ahead[0])
@@ -144,8 +165,10 @@ class ExitStepper:
             entry_price=fill_price, signal_bar=request.bar_index,
             entry_bar=entry_bar, invalidation=request.stop_loss,
             stop0=stop0, risk_price=risk,
-            targets=tuple(request.targets or ()),
-            partial_price=partial_price, atr=float(request.atr))
+            targets=tuple(t for t in
+                          (_pos_fin(x) for x in (request.targets or ()))
+                          if t is not None),
+            partial_price=partial_price, atr=atr)
 
     def step(self, pos: TrackedPosition, bar: dict,
              bar_index: int) -> list[ExitEvent]:
@@ -153,11 +176,25 @@ class ExitStepper:
         open/high/low/close.  Mutates ``pos`` (trail, partial flag,
         remaining volume on emitted events is the caller's to apply
         via :meth:`apply`)."""
-        if pos.closed or pos.risk_price <= 0:
+        if pos.closed or pos.direction not in (1, -1) \
+                or _pos_fin(pos.risk_price) is None \
+                or _pos_fin(pos.entry_price) is None \
+                or _pos_fin(pos.volume) is None \
+                or _fin(pos.invalidation) is None \
+                or _fin(pos.stop0) is None:
             return []
         ex = self.exits
         d = pos.direction
-        o, h, l, c = bar["open"], bar["high"], bar["low"], bar["close"]
+        if not isinstance(bar, dict):
+            return []
+        o = _pos_fin(bar.get("open"))
+        h = _pos_fin(bar.get("high"))
+        l = _pos_fin(bar.get("low"))
+        c = _pos_fin(bar.get("close"))
+        if None in (o, h, l, c) or h < l:
+            # Corrupt bar = absent: no stop/partial/trail read and
+            # it does not count toward the horizon.
+            return []
 
         if (d == 1 and l < pos.invalidation) or (d == -1 and h > pos.invalidation):
             pos.wicked_inv = True
@@ -177,7 +214,9 @@ class ExitStepper:
         if not pos.partial_done and pos.partial_price is not None:
             crossed = h >= pos.partial_price if d == 1 else l <= pos.partial_price
             if crossed:
-                vol = ex.partial_frac * pos.orig_volume
+                frac = _fin(ex.partial_frac)
+                vol = (min(max(frac, 0.0), 1.0)
+                       if frac is not None else 0.0) * pos.orig_volume
                 vol = min(vol, pos.volume)
                 pos.partial_done = True
                 events.append(ExitEvent("partial", "partial", vol,
@@ -193,8 +232,13 @@ class ExitStepper:
                 pos.trail_level = lvl
         # 4. time stop: horizon bars after the SIGNAL bar (backtest parity)
         pos.bars_held += 1
-        if max(bar_index - pos.signal_bar,
-               pos.bars_held) >= ex.horizon:
+        horizon = ex.horizon if isinstance(ex.horizon, int) \
+            and not isinstance(ex.horizon, bool) and ex.horizon >= 1 \
+            else 72
+        idx = bar_index if isinstance(bar_index, int) \
+            and not isinstance(bar_index, bool) else pos.signal_bar
+        if max(idx - pos.signal_bar,
+               pos.bars_held) >= horizon:
             pos.closed = True
             events.append(ExitEvent("close", "timeout", pos.volume, None,
                                     pos.wicked_inv))
@@ -204,6 +248,9 @@ class ExitStepper:
     def apply(pos: TrackedPosition, event: ExitEvent) -> None:
         """Reduce the tracked volume after an event was executed."""
         if event.kind == "partial":
-            pos.volume = max(0.0, pos.volume - event.volume)
+            vol = _pos_fin(event.volume)
+            if vol is None:
+                return
+            pos.volume = max(0.0, pos.volume - min(vol, pos.volume))
         elif event.kind == "close":
             pos.volume = 0.0
