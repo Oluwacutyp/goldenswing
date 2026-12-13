@@ -274,7 +274,12 @@ def dealing_range(m15, ctx: Context):
     c = m15["close"].to_numpy(float)
     atr = atr_series(m15["high"].to_numpy(float),
                      m15["low"].to_numpy(float), c)
-    return (c - ctx.dealing_mid) / atr  # signed ATRs from midline
+    # ATR warmup bars are 0.0: location there is absent
+    # (NaN, which the consumer's isfinite gate skips), not
+    # +/-inf premium/discount (startup-sim console warning).
+    return np.divide(c - ctx.dealing_mid, atr,
+                     out=np.full(len(c), np.nan),
+                     where=np.isfinite(atr) & (atr > 0))
 
 
 

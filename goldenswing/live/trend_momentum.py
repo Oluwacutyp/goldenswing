@@ -280,6 +280,18 @@ class PreparedFrame:
                               -1: np.zeros(0, dtype=bool)}
         self._vel_cache: dict[tuple[int, int], float | None] = {}
         self._vpct_cache: dict[tuple[int, int], float | None] = {}
+        # Startup-sim 2026-12-13: _latest_impulse re-derived
+        # every swing break + extreme + momentum read for
+        # EVERY scan bar (86s warm on realistic H1/H4, 74s
+        # family H4/D1 — tick pump blind for minutes).
+        # Break bars/origins are fixed per swing; candidates
+        # are precomputed once, newest break first, and the
+        # per-j read + momentum read are cached.  Selection
+        # is identical: max break_bar, ties to direction +1
+        # then swing order (the old walk's strict-> rule).
+        self._mom_cache: dict[tuple[int, int], dict] = {}
+        self._impulse_cache: dict[int, dict | None] = {}
+        self._impulse_cands: list | None = None
 
     # -- per-bar reads --------------------------------------
 
@@ -400,6 +412,21 @@ class PreparedFrame:
                 or not isinstance(j, (int, np.integer)) \
                 or not 0 <= j < self.n:
             return out
+        # Pure read of this prepared frame: cached (the
+        # impulse walk re-asks the same extreme bar for
+        # every later scan bar).  Copies in/out so a caller
+        # mutating its dict cannot poison the cache.
+        key = (int(j), int(direction))
+        hit = self._mom_cache.get(key)
+        if hit is not None:
+            return dict(hit)
+        result = self._momentum_at_compute(int(j), int(direction),
+                                           out)
+        self._mom_cache[key] = dict(result)
+        return result
+
+    def _momentum_at_compute(self, j: int, direction: int,
+                             out: dict) -> dict:
         w = min(MOMENTUM_WINDOW, j)
         atr = self.atr(j)
         out["window"] = int(w)
@@ -645,6 +672,66 @@ def first_bar_after(f_frame: pd.DataFrame, f_idx: int,
 # the trend sequence: impulse -> pullback -> turn / death / expiry
 # ------------------------------------------------------------------
 
+def _impulse_candidates(prep: PreparedFrame) -> list:
+    """Every swing-break candidate of this frame, newest
+    break first: (break_bar, direction, break_level,
+    origin_pos, origin_price).  A swing's first break close
+    and its origin (last opposite swing confirmed by the
+    break) are fixed facts of the frame — the old walk
+    re-derived them, plus the leg extreme and momentum
+    read, for EVERY scan bar and EVERY known swing
+    (86s warmup on realistic H1/H4, 2026-12-13 sim).
+    Tie order matches the old selection exactly: break_bar
+    descending, direction +1 before -1, swing order."""
+    if prep._impulse_cands is not None:
+        return prep._impulse_cands
+    cands = []
+    for d_order, d in enumerate((1, -1)):
+        swing_src = prep.swing_highs if d > 0 else prep.swing_lows
+        origin_src = prep.swing_lows if d > 0 else prep.swing_highs
+        swing_pos = prep._swing_pos[d > 0]
+        origin_pos = prep._swing_pos[d < 0]
+        for idx, (p, level) in enumerate(swing_src):
+            # First close beyond this swing after it was
+            # confirmed and before the next swing on the
+            # same side was confirmed (that swing replaces
+            # it as the level to break).
+            start = p + prep.swing_n
+            if swing_pos is not None:
+                nxt = bisect.bisect_right(swing_pos, p)
+                stop = swing_pos[nxt] + prep.swing_n \
+                    if nxt < len(swing_pos) else prep.n
+            else:
+                later = [q for (q, _v) in swing_src if q > p]
+                stop = min(later) + prep.swing_n if later else prep.n
+            stop = min(stop, prep.n)
+            if start >= stop:
+                continue
+            hits = (prep.c[start:stop] - level) * d > 0
+            if not bool(hits.any()):
+                continue
+            b = start + int(np.argmax(hits))
+            if origin_pos is not None:
+                cut = bisect.bisect_right(
+                    origin_pos, b - prep.swing_n)
+                if cut == 0:
+                    continue
+                o_pos, o_price = origin_src[cut - 1]
+            else:
+                origins = [(q, v) for (q, v) in origin_src
+                           if q + prep.swing_n <= b]
+                if not origins:
+                    continue
+                o_pos, o_price = origins[-1]
+            cands.append((b, d_order, idx, d, level,
+                          o_pos, o_price))
+    cands.sort(key=lambda c: (-c[0], c[1], c[2]))
+    prep._impulse_cands = [
+        (b, d, level, o_pos, o_price)
+        for (b, _o, _i, d, level, o_pos, o_price) in cands]
+    return prep._impulse_cands
+
+
 def _latest_impulse(prep: PreparedFrame, j: int) -> dict | None:
     """The most recent impulse leg readable at bar ``j``:
     a formation close beyond the then-last confirmed swing
@@ -654,85 +741,70 @@ def _latest_impulse(prep: PreparedFrame, j: int) -> dict | None:
     sustained follow-through is drift, not an impulse —
     the sequence never starts).  A later opposing break
     supersedes: the walk keeps only the newest leg whose
-    direction still owns the structure at ``j``."""
+    direction still owns the structure at ``j``.
+
+    Candidates arrive newest-break-first, so the FIRST
+    sustained candidate at ``j`` is exactly the old walk's
+    max-break_bar winner; the rest are never evaluated."""
+    if j in prep._impulse_cache:
+        hit = prep._impulse_cache[j]
+        return None if hit is None else {
+            **hit, "momentum_at_extreme":
+            dict(hit["momentum_at_extreme"])}
     best: dict | None = None
-    for d in (1, -1):
-        highs = prep.swings_known(j, highs=True)
-        lows = prep.swings_known(j, highs=False)
-        # Break candidates: bars b whose close cleared the
-        # last swing (in direction d) confirmed BEFORE b.
-        swing_src = highs if d > 0 else lows
-        origin_src = lows if d > 0 else highs
-        for (p, level) in swing_src:
-            # First close beyond this swing after it was
-            # confirmed and before the next swing on the
-            # same side was confirmed (that swing replaces
-            # it as the level to break).
-            start = p + prep.swing_n
-            later = [q for (q, _v) in swing_src if q > p]
-            stop = min(later) + prep.swing_n if later else j + 1
-            stop = min(stop, j + 1)
-            b = None
-            for k in range(start, stop):
-                if (prep.c[k] - level) * d > 0:
-                    b = k
-                    break
-            if b is None:
-                continue
-            origins = [(q, v) for (q, v) in origin_src
-                       if q + prep.swing_n <= b]
-            if not origins:
-                continue
-            o_pos, o_price = origins[-1]
-            # The extreme of the leg through j.
-            seg = prep.h[b:j + 1] if d > 0 else prep.l[b:j + 1]
-            fin = prep._finite_h if d > 0 else prep._finite_l
-            n_fin = fin[j + 1] - fin[b]
-            if n_fin == 0:
-                continue
-            if n_fin == len(seg):
-                e = b + int(np.argmax(seg)) if d > 0 \
-                    else b + int(np.argmin(seg))
-            else:
-                e = b + int(np.nanargmax(seg)) if d > 0 \
-                    else b + int(np.nanargmin(seg))
-            extreme = float(prep.h[e]) if d > 0 \
-                else float(prep.l[e])
-            if (extreme - o_price) * d <= 0:
-                continue
-            # Momentum is read at the leg's extreme CLOSE,
-            # not at the price-extreme bar: the bar after a
-            # top opens at the top, so its high can edge out
-            # the true extreme while its close already
-            # belongs to the pullback — reading momentum
-            # there would judge the leg by its first
-            # counter bar.  Geometry keeps the price
-            # extreme; the momentum bar rides alongside.
-            cseg = prep.c[b:j + 1]
-            n_fin_c = prep._finite_c[j + 1] - prep._finite_c[b]
-            if n_fin_c == 0:
-                continue
-            if n_fin_c == len(cseg):
-                e_c = b + int(np.argmax(cseg)) if d > 0 \
-                    else b + int(np.argmin(cseg))
-            else:
-                e_c = b + int(np.nanargmax(cseg)) if d > 0 \
-                    else b + int(np.nanargmin(cseg))
-            mom = prep.momentum_at(e_c, d)
-            if mom["state"] != MOMENTUM_SUSTAINED:
-                continue
-            cand = {"direction": d, "break_bar": int(b),
-                    "break_level": float(level),
-                    "origin_pos": int(o_pos),
-                    "origin_price": float(o_price),
-                    "extreme_bar": int(e),
-                    "extreme_price": extreme,
-                    "momentum_bar": int(e_c),
-                    "leg": float(abs(extreme - o_price)),
-                    "momentum_at_extreme": mom}
-            if best is None or cand["break_bar"] \
-                    > best["break_bar"]:
-                best = cand
+    for (b, d, level, o_pos, o_price) in _impulse_candidates(prep):
+        if b > j:
+            continue
+        # The extreme of the leg through j.
+        seg = prep.h[b:j + 1] if d > 0 else prep.l[b:j + 1]
+        fin = prep._finite_h if d > 0 else prep._finite_l
+        n_fin = fin[j + 1] - fin[b]
+        if n_fin == 0:
+            continue
+        if n_fin == len(seg):
+            e = b + int(np.argmax(seg)) if d > 0 \
+                else b + int(np.argmin(seg))
+        else:
+            e = b + int(np.nanargmax(seg)) if d > 0 \
+                else b + int(np.nanargmin(seg))
+        extreme = float(prep.h[e]) if d > 0 \
+            else float(prep.l[e])
+        if (extreme - o_price) * d <= 0:
+            continue
+        # Momentum is read at the leg's extreme CLOSE,
+        # not at the price-extreme bar: the bar after a
+        # top opens at the top, so its high can edge out
+        # the true extreme while its close already
+        # belongs to the pullback — reading momentum
+        # there would judge the leg by its first
+        # counter bar.  Geometry keeps the price
+        # extreme; the momentum bar rides alongside.
+        cseg = prep.c[b:j + 1]
+        n_fin_c = prep._finite_c[j + 1] - prep._finite_c[b]
+        if n_fin_c == 0:
+            continue
+        if n_fin_c == len(cseg):
+            e_c = b + int(np.argmax(cseg)) if d > 0 \
+                else b + int(np.argmin(cseg))
+        else:
+            e_c = b + int(np.nanargmax(cseg)) if d > 0 \
+                else b + int(np.nanargmin(cseg))
+        mom = prep.momentum_at(e_c, d)
+        if mom["state"] != MOMENTUM_SUSTAINED:
+            continue
+        best = {"direction": d, "break_bar": int(b),
+                "break_level": float(level),
+                "origin_pos": int(o_pos),
+                "origin_price": float(o_price),
+                "extreme_bar": int(e),
+                "extreme_price": extreme,
+                "momentum_bar": int(e_c),
+                "leg": float(abs(extreme - o_price)),
+                "momentum_at_extreme": mom}
+        break
+    prep._impulse_cache[j] = None if best is None else {
+        **best, "momentum_at_extreme":
+        dict(best["momentum_at_extreme"])}
     return best
 
 

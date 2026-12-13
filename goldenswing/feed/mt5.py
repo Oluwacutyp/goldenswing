@@ -164,6 +164,16 @@ class MT5Feed:
         self._injected = mt5_module
         self._mt5 = None
         self._utc_offset_seconds: float = 0.0
+        #: False until the offset is PROVEN (configured, fresh-tick
+        #: snap, or D1-midnight fallback).  An unproven 0.0 on a
+        #: +3h broker stamps every bar +3h and makes fresh ticks
+        #: read 3h in the future (weekend-restart death,
+        #: 2026-12-13 startup sim).
+        self._offset_calibrated = False
+        #: config | tick | persisted | None.  Only config/tick
+        #: are proven; persisted is provisional until the
+        #: first fresh tick confirms or overrides it (DST).
+        self._offset_source: str | None = None
         self.connected = False
 
     # ------------------------------------------------------------- library
@@ -361,7 +371,11 @@ class MT5Feed:
         """
         if self.cfg.utc_offset_hours is not None:
             self._utc_offset_seconds = float(self.cfg.utc_offset_hours) * 3600.0
+            self._offset_calibrated = True
+            self._offset_source = "config"
             return
+        self._offset_calibrated = False
+        self._offset_source = None
         try:
             mt5 = self._lib()
             tick = mt5.symbol_info_tick(self.cfg.symbol)
@@ -372,21 +386,107 @@ class MT5Feed:
                 # EVERY bar by the tick's age (days).  Broker
                 # offsets sit on whole/half hours in [-12h, +14h];
                 # a fresh tick lands within latency seconds of one.
-                # Anything else is rejected loudly, offset 0 —
-                # never a silently day-shifted frame.
+                # Anything else is rejected loudly — never a
+                # silently day-shifted frame.
                 snapped = round(raw / 1800.0) * 1800.0
                 if -12 * 3600 <= snapped <= 14 * 3600 \
                         and abs(raw - snapped) <= 180.0:
                     self._utc_offset_seconds = snapped
-                else:
-                    _log.warning(
-                        "MT5 UTC-offset calibration rejected: raw "
-                        "offset %.0fs is not a broker offset — tick "
-                        "is stale; bars stamped unshifted until a "
-                        "fresh tick calibrates", raw)
-                    self._utc_offset_seconds = 0.0
-        except Exception:
-            self._utc_offset_seconds = 0.0
+                    self._offset_calibrated = True
+                    self._offset_source = "tick"
+                    return
+                _log.warning(
+                    "MT5 UTC-offset tick calibration rejected: raw "
+                    "offset %.0fs is not a broker offset — tick "
+                    "is stale; trying persisted offset", raw)
+        except Exception:  # noqa: BLE001 — persisted path below
+            _log.debug("tick offset calibration failed",
+                       exc_info=True)
+        # Weekend restart (2026-12-13 startup sim): the last
+        # tick is Friday's, so tick calibration MUST reject —
+        # and the old offset-0 fallback then stamped every
+        # warm bar +3h (server-naive stamps read as UTC) and
+        # rejected Monday's fresh ticks as 3h-future for 3
+        # hours, tick pump blind.  Bar stamps cannot reveal
+        # the offset (server-naive boundaries); the offset
+        # the last live run proved, persisted beside the
+        # warmup cache, is the honest source.  Provisional:
+        # the first fresh tick confirms or overrides (DST).
+        if self._load_persisted_offset():
+            return
+        _log.warning(
+            "MT5 UTC offset UNCALIBRATED (stale tick, no "
+            "persisted offset) — bars stamped unshifted; the "
+            "first fresh tick recalibrates")
+        self._utc_offset_seconds = 0.0
+
+    def _offset_state_path(self):
+        cache_dir = getattr(self.cfg, "warmup_cache_dir", None)
+        if not cache_dir:
+            return None
+        return os.path.join(str(cache_dir), "mt5_utc_offset.json")
+
+    def _persist_offset(self) -> None:
+        """Save a tick-proven offset beside the warmup cache
+        so a weekend restart can stamp bars correctly before
+        any fresh tick exists.  Best-effort, atomic."""
+        if self._offset_source != "tick":
+            return
+        path = self._offset_state_path()
+        if path is None:
+            return
+        try:
+            import json
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({
+                    "symbol": self.cfg.symbol,
+                    "server": self.cfg.server,
+                    "offset_seconds": self._utc_offset_seconds,
+                    "saved_at": time.time()}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 — best-effort
+            _log.debug("utc offset persist failed", exc_info=True)
+
+    def _load_persisted_offset(self) -> bool:
+        """Provisional offset from the last tick-proven run.
+        Provenance-checked (symbol, server when configured,
+        half-hour offset in broker range, saved within 14
+        days); anything else is refused.  Never raises."""
+        path = self._offset_state_path()
+        if path is None or not os.path.exists(path):
+            return False
+        try:
+            import json
+            with open(path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            if meta.get("symbol") != self.cfg.symbol:
+                return False
+            if self.cfg.server \
+                    and meta.get("server") != self.cfg.server:
+                return False
+            offset = float(meta["offset_seconds"])
+            saved_at = float(meta["saved_at"])
+            snapped = round(offset / 1800.0) * 1800.0
+            if not math.isfinite(offset) \
+                    or not -12 * 3600 <= snapped <= 14 * 3600 \
+                    or abs(offset - snapped) > 1.0 \
+                    or not 0 <= time.time() - saved_at \
+                    <= 14 * 86400:
+                return False
+            self._utc_offset_seconds = snapped
+            self._offset_calibrated = True
+            self._offset_source = "persisted"
+            _log.warning(
+                "MT5 UTC offset from persisted state: %+.1fh "
+                "(provisional until first fresh tick)",
+                snapped / 3600.0)
+            return True
+        except Exception:  # noqa: BLE001 — refused, not fatal
+            return False
 
     def shutdown(self) -> None:
         if self._mt5 is not None and self._injected is None:
@@ -747,6 +847,10 @@ class MT5Feed:
         """
         now = datetime.now(timezone.utc)
         want = self.cfg.warm_bars.get(tf, 2000)
+        if self._offset_source == "tick":
+            self._persist_offset()
+        elif not self._offset_calibrated:
+            self._load_persisted_offset()
         cached = self._load_warmup_cache(tf)
         if cached is not None:
             try:
@@ -779,7 +883,37 @@ class MT5Feed:
             except Exception:  # noqa: BLE001 - fall back to full fetch
                 _log.debug("warmup cache delta failed for %s", tf,
                            exc_info=True)
-        frame = self._closed_only(self.bars(tf, want), tf, now)
+        try:
+            frame = self._closed_only(self.bars(tf, want), tf, now)
+        except Exception as exc:  # noqa: BLE001 - one TF, not startup
+            # A single TF the terminal cannot serve yet (history
+            # still syncing after a cold terminal start:
+            # copy_rates returns None/empty, or the call raises)
+            # must not kill the whole engine start.  The runner
+            # already owns the empty-TF shape — TF absent from
+            # the stack, routes on that clock down, recovered on
+            # its first close — but bars() raising made that
+            # recovery unreachable (2026-12-13 startup sim).
+            # H1 empty still refuses startup in the runner.
+            # A usable cache beats an empty frame.
+            stale_after = max(
+                timedelta(days=4),
+                timedelta(minutes=3.0 * float(
+                    TF_MINUTES.get(tf, 60.0))))
+            fresh_cache = cached is not None and (
+                now - cached.index[-1].to_pydatetime()
+                <= stale_after)
+            _log.warning(
+                "MT5 warmup %s fetch failed (%s: %s) — %s",
+                tf, type(exc).__name__, exc,
+                "serving warmup cache" if fresh_cache
+                else "TF absent until first close recovers it")
+            if fresh_cache:
+                return cached.tail(want)
+            return pd.DataFrame(
+                columns=["open", "high", "low", "close", "volume",
+                         "real_volume", "spread"],
+                index=pd.DatetimeIndex([], tz="UTC", name="_ts"))
         self._save_warmup_cache(tf, frame)
         return frame
 
@@ -943,6 +1077,26 @@ class MT5Feed:
         if not math.isfinite(raw_time) or raw_time <= 0:
             _log.warning("MT5 tick with no time ignored: %s", raw_time)
             return None
+        if self._offset_source not in ("config", "tick") \
+                and self.cfg.utc_offset_hours is None:
+            # First fresh tick after an uncalibrated start
+            # (weekend restart where even the D1 read failed):
+            # snap the offset NOW, before the future-tick gate
+            # below rejects every live tick as hours-future.
+            # Warm frames stay as stamped; new bars/ticks are
+            # correct from here and cursors still advance
+            # (shifted Friday stamps precede Monday's).
+            raw = raw_time - time.time()
+            snapped = round(raw / 1800.0) * 1800.0
+            if -12 * 3600 <= snapped <= 14 * 3600 \
+                    and abs(raw - snapped) <= 180.0:
+                self._utc_offset_seconds = snapped
+                self._offset_calibrated = True
+                self._offset_source = "tick"
+                self._persist_offset()
+                _log.warning(
+                    "MT5 UTC offset recalibrated on fresh tick: "
+                    "%+.1fh", snapped / 3600.0)
         ts = datetime.fromtimestamp(raw_time, tz=timezone.utc)
         if self._utc_offset_seconds:
             ts = ts - timedelta(seconds=self._utc_offset_seconds)
