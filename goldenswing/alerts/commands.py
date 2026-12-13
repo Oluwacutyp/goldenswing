@@ -2080,7 +2080,10 @@ def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
                      f"not the engine. Re-run with /backtest.")
     finally:
         with _BACKTEST_LOCK:
-            _BACKTEST_JOBS.pop("global", None)
+            # Pop only OUR job: a reset/new job must not be
+            # evicted by a finishing predecessor (races lane).
+            if _BACKTEST_JOBS.get("global") is job:
+                _BACKTEST_JOBS.pop("global", None)
     deliver = getattr(ctx, "deliver", None)
     if callable(deliver):
         try:
@@ -2107,7 +2110,15 @@ def start_backtest_job(ctx: CommandContext, *, days: int,
                               args=(job, ctx, d1_stale),
                               daemon=True, name="goldenswing-backtest")
     job.thread = thread
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        # A thread that never starts must not wedge /backtest
+        # as "already running" for the process life.
+        with _BACKTEST_LOCK:
+            if _BACKTEST_JOBS.get("global") is job:
+                _BACKTEST_JOBS.pop("global", None)
+        raise
     return job, None
 
 

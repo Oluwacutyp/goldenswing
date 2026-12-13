@@ -304,6 +304,136 @@ _PRICE_EPS = 1e-6
 
 _log = logging.getLogger(__name__)
 
+# Races lane: two runner locks with a fixed acquisition order
+# (command -> mutation, never the reverse while held).
+# _command_lock serialises command dispatch: typed commands run
+# on worker threads (one per slow command) and taps on the
+# poller, all sharing one CommandContext per poll batch — two
+# handlers mutating runner state concurrently was GIL luck.
+# _mutation_lock serialises broker/state mutations: confirm
+# actions (pause/trim/cancel/set) against the engine's tick
+# management and pending cancels, so a trim cannot double-close
+# a layer the tick manager is banking and a pending cannot be
+# cancelled twice (second del raised KeyError).
+_LOCK_CREATE_GUARD = threading.Lock()
+
+
+class _CommandRWLock:
+    """Readers concurrent, writers exclusive (races lane).
+
+    Read-only commands (/status behind a slow /assess) must
+    never stall — the command-latency contract.  Mutating
+    commands and Confirm taps are writers: exclusive against
+    readers and each other, so two handlers never mutate
+    runner state concurrently.  Writer-preference: a queued
+    writer blocks new readers, so a read flood cannot starve
+    a Confirm tap.  Re-entrant for the holding writer thread.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer: int | None = None
+        self._writer_depth = 0
+        self._writers_waiting = 0
+
+    def read(self):
+        lock = self
+
+        class _Ctx:
+            def __enter__(self):
+                ident = threading.get_ident()
+                with lock._cond:
+                    while (lock._writer is not None
+                           and lock._writer != ident) or (
+                               lock._writers_waiting
+                               and lock._writer != ident):
+                        lock._cond.wait()
+                    lock._readers += 1
+                return self
+
+            def __exit__(self, *exc):
+                with lock._cond:
+                    lock._readers -= 1
+                    if lock._readers == 0:
+                        lock._cond.notify_all()
+                return False
+
+        return _Ctx()
+
+    def write(self):
+        lock = self
+
+        class _Ctx:
+            def __enter__(self):
+                ident = threading.get_ident()
+                with lock._cond:
+                    if lock._writer == ident:
+                        lock._writer_depth += 1
+                        return self
+                    lock._writers_waiting += 1
+                    try:
+                        while (lock._writer is not None
+                               or lock._readers):
+                            lock._cond.wait()
+                    finally:
+                        lock._writers_waiting -= 1
+                    lock._writer = ident
+                    lock._writer_depth = 1
+                return self
+
+            def __exit__(self, *exc):
+                with lock._cond:
+                    lock._writer_depth -= 1
+                    if lock._writer_depth == 0:
+                        lock._writer = None
+                        lock._cond.notify_all()
+                return False
+
+        return _Ctx()
+
+
+#: Commands whose handlers mutate runner/broker/config state or
+#: write files — dispatched as writers.  Every registered
+#: command is classified read or write (pinned by
+#: tests/test_races_lane.py); an unregistered name has no
+#: handler and dispatches as a reader (error reply only).
+_WRITE_COMMANDS = frozenset({
+    "/pause", "/resume", "/trim", "/cancel_pending", "/set",
+    "/backtest", "/backtest_send", "/backtest_export",
+    "/export_all", "/export_fx", "/harvest", "/statebundle",
+    "/forecast_train", "/terminal", "/db", "/journal_export",
+})
+_READ_COMMANDS = frozenset({
+    "/assess", "/config", "/d1", "/desk", "/deskdraft",
+    "/health", "/help", "/journal", "/marketread", "/menu",
+    "/pending", "/playbooks", "/position", "/recap",
+    "/reconcile", "/report", "/snapshot", "/start", "/status",
+    "/ticks", "/trades",
+})
+
+
+def _command_rw(runner) -> _CommandRWLock:
+    lock = getattr(runner, "_command_rw_lock", None)
+    if lock is None:
+        with _LOCK_CREATE_GUARD:
+            lock = getattr(runner, "_command_rw_lock", None)
+            if lock is None:
+                lock = _CommandRWLock()
+                runner._command_rw_lock = lock
+    return lock
+
+
+def _runner_lock(runner, attr: str) -> threading.RLock:
+    lock = getattr(runner, attr, None)
+    if lock is None:
+        with _LOCK_CREATE_GUARD:
+            lock = getattr(runner, attr, None)
+            if lock is None:
+                lock = threading.RLock()
+                setattr(runner, attr, lock)
+    return lock
+
 
 def _session_multipliers_from_env() -> dict:
     """GS_SESSION_MULTIPLIERS is a JSON object {session: mult}; bad
@@ -2708,6 +2838,8 @@ class MT5Runner:
         # second is pre-ownership backlog.
         self._tg_process_started_ts = int(time.time())
         self._tg_poll_lock = threading.Lock()
+        self._command_rw_lock = _CommandRWLock()
+        self._mutation_lock = threading.RLock()
         self._tg_poller_thread = None
         self._tg_watchdog_thread = None
         # Warmup watchdog: the main thread records a heartbeat
@@ -9685,6 +9817,12 @@ class MT5Runner:
         return 0.0
 
     def _manage_tick(self, price: float, stats: dict,
+                     bid: float | None = None,
+                     ask: float | None = None):
+        with _runner_lock(self, "_mutation_lock"):
+            return self.__manage_tick_locked(price, stats, bid, ask)
+
+    def __manage_tick_locked(self, price: float, stats: dict,
                      bid: float | None = None,
                      ask: float | None = None) -> None:
         """TickManager actions for every tracked position, executed now.
@@ -22793,7 +22931,11 @@ class MT5Runner:
             + (f" — broker SL -> {roll_note} {level:.2f}"
                if moved else ""))
 
-    def trim_top_layer(self) -> str:
+    def trim_top_layer(self):
+        with _runner_lock(self, "_mutation_lock"):
+            return self._trim_top_layer_locked()
+
+    def _trim_top_layer_locked(self) -> str:
         """Manual trim (/trim): close the top (most recent) added
         layer early while the base rides.  The first mutating
         Telegram command — it executes one broker partial close,
@@ -22945,7 +23087,11 @@ class MT5Runner:
             return "engine already running"
         return "; ".join(msgs)
 
-    def cancel_all_pending(self) -> str:
+    def cancel_all_pending(self):
+        with _runner_lock(self, "_mutation_lock"):
+            return self._cancel_all_pending_locked()
+
+    def _cancel_all_pending_locked(self) -> str:
         tickets = list(self._pending_orders)
         if not tickets:
             return "no pending orders — nothing to cancel"
@@ -22966,7 +23112,7 @@ class MT5Runner:
         weakest evidence arguing against it — what would kill
         it is the live weakest read, never a bar countdown."""
         out = []
-        for state in self._pending_orders.values():
+        for state in list(self._pending_orders.values()):
             verdict = state.last_verdict or {}
             conviction = verdict.get("conviction")
             if conviction is None and state.validity is not None:
@@ -23007,6 +23153,11 @@ class MT5Runner:
         return token
 
     def confirm_pending(self, token: str,
+                        stats: dict | None = None):
+        with _runner_lock(self, "_mutation_lock"):
+            return self._confirm_pending_locked(token, stats)
+
+    def _confirm_pending_locked(self, token: str,
                         stats: dict | None = None) -> tuple[bool, str]:
         """Execute a staged action (Confirm tap).  The token is
         single-use: consumed whether the action succeeds or not."""
@@ -25109,6 +25260,11 @@ class MT5Runner:
         return True
 
     def _cancel_pending(self, ticket: int, reason: str,
+                        stats: dict):
+        with _runner_lock(self, "_mutation_lock"):
+            return self.__cancel_pending_locked(ticket, reason, stats)
+
+    def __cancel_pending_locked(self, ticket: int, reason: str,
                         stats: dict) -> bool:
         """Cancel one tracked pending order.  A failed cancel is
         retried on the next tick (same philosophy as failed SL
@@ -32503,7 +32659,8 @@ class MT5Runner:
             # (the owner check runs only for commands), so keep
             # the old direct path exactly.
             try:
-                router.dispatch(upd, ctx)
+                with _command_rw(self).read():
+                    router.dispatch(upd, ctx)
             except Exception as exc:  # noqa: BLE001 - poller never breaks
                 try:
                     self.journal.log_note(
@@ -32527,8 +32684,14 @@ class MT5Runner:
             # send is an independent Bot API call.
             try:
                 try:
-                    holder["result"], holder["chat_id"] = \
-                        router.dispatch(upd, ctx)
+                    _rw = _command_rw(self)
+                    _ctx_lock = (_rw.write()
+                                 if command.split()[0]
+                                 in _WRITE_COMMANDS
+                                 else _rw.read())
+                    with _ctx_lock:
+                        holder["result"], holder["chat_id"] = \
+                            router.dispatch(upd, ctx)
                 except Exception as exc:  # noqa: BLE001 - delivered below
                     holder["error"] = exc
                 latency = time.monotonic() - t0
@@ -32798,6 +32961,23 @@ class MT5Runner:
 
     # -------------------------------------------------- callback_query
     def _handle_callback_query(self, upd: dict,
+                               stats: dict | None = None):
+        _data = str((upd.get("callback_query") or {})
+                    .get("data") or "")
+        _parts = _data.split(":", 2)
+        _action = _parts[1] if len(_parts) > 1 else ""
+        _writer = _action in (
+            "pause", "resume", "trim", "cancel_pending",
+            "confirm", "cancel")
+        if _action == "cmd" and len(_parts) > 2:
+            _inner = _parts[2].strip().split()
+            _writer = bool(_inner) and \
+                _inner[0] in _WRITE_COMMANDS
+        _rw = _command_rw(self)
+        with (_rw.write() if _writer else _rw.read()):
+            return self.__handle_callback_query_locked(upd, stats)
+
+    def __handle_callback_query_locked(self, upd: dict,
                                stats: dict | None = None) -> None:
         """One button tap: owner-gated, answered, acted on.
 

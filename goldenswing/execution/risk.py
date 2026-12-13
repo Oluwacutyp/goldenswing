@@ -40,13 +40,30 @@ reason, until a human clears it via :meth:`RiskGuards.reset_halt`
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from ..state_io import atomic_write_json, quarantine
+
+
+def _locked(fn):
+    """Serialise one RiskGuards method on the instance RLock.
+
+    Races lane: outcomes book on the engine thread while
+    command workers read state / reset the halt; a save whose
+    serialization predates a concurrent booking must never
+    replace the newer state file (lost outcome, stale halt).
+    """
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
 
 
 # ------------------------------------------------------------ symbol spec
@@ -241,6 +258,7 @@ class RiskGuards:
         self._today_fn = today_fn or (lambda: datetime.now(timezone.utc).date())
         self.load_error: str | None = None
         self.legacy_halt_voided: str | None = None
+        self._lock = threading.RLock()
         self._state = self._load()
         self._roll_periods()
         self._void_legacy_halt()
@@ -455,17 +473,20 @@ class RiskGuards:
     # ------------------------------------------------------------- views
     @property
     def state(self) -> dict:
-        return dict(self._state)
+        with self._lock:
+            return dict(self._state)
 
     @property
     def halted(self) -> bool:
-        return bool(self._state["halted"])
+        with self._lock:
+            return bool(self._state["halted"])
 
     def kill_switch_active(self) -> bool:
         return self.kill_switch_path is not None \
             and self.kill_switch_path.exists()
 
     # ------------------------------------------------------------ checks
+    @_locked
     def note_balance(self, balance: float) -> None:
         """Feed the current balance: anchors the day/week starts
         (the day start is the drawdown basis) and keeps tracking
@@ -489,6 +510,7 @@ class RiskGuards:
         if changed:
             self._save()
 
+    @_locked
     def check_new_trade(self, *, balance: float, open_risk_money: float,
                         new_risk_money: float, open_count: int,
                         unstopped_positions: int = 0,
@@ -589,6 +611,7 @@ class RiskGuards:
                         f"{start:.2f} >= {self.cfg.max_drawdown_pct:.0%})")
         return ""
 
+    @_locked
     def record_partial(self, pnl_money: float | None,
                        balance: float) -> None:
         """Book one partial leg's realised P&L into day/week
@@ -619,6 +642,7 @@ class RiskGuards:
             st["halt_causes"] = ["drawdown"]
         self._save()
 
+    @_locked
     def record_outcome(self, pnl_money: float | None,
                        balance: float) -> None:
         """Book one closed trade's realised P/L.  Trips (and latches)
@@ -673,6 +697,7 @@ class RiskGuards:
             st["halt_causes"] = causes
         self._save()
 
+    @_locked
     def reset_halt(self) -> None:
         """Human action: clear a latched halt (state stays on disk)."""
         self._state["halted"] = False

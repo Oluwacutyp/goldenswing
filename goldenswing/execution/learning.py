@@ -117,7 +117,11 @@ class TradeJournal:
         #: final line after a crash mid-append, corrupt bytes) —
         #: set by every records()/records_with_health() call so
         #: surfaces can report damage instead of hiding it.
-        self.last_read_bad_lines = 0
+        # Per-reader (races lane): command workers and the
+        # engine read concurrently; one reader's bad-line count
+        # must not clobber another's between exhaust and read.
+        self._read_local = threading.local()
+        self._read_local.bad_lines = 0
         #: Append failures this process has seen, with the last
         #: error named — a journal write failure is counted and
         #: surface-readable, never silent (the write itself
@@ -155,6 +159,14 @@ class TradeJournal:
         #: A subscriber offers ``index_record(rec)`` and
         #: ``index_reset()``.
         self._index_subscribers: list = []
+
+    @property
+    def last_read_bad_lines(self) -> int:
+        return getattr(self._read_local, "bad_lines", 0)
+
+    @last_read_bad_lines.setter
+    def last_read_bad_lines(self, value: int) -> None:
+        self._read_local.bad_lines = int(value)
 
     def set_provenance(self, provenance: dict | None = None,
                        **fields) -> None:

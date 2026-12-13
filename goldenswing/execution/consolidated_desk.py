@@ -44,14 +44,32 @@ not enforce it.  See LANE_RECORD.md for what is NOT known.
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..state_io import append_jsonl
+
+
+def _locked(fn):
+    """Serialise one desk/ledger method on the instance RLock.
+
+    Races lane: evaluate runs on the engine thread while
+    /desk//status reads and outcome booking can arrive from
+    command workers; the conflict check-then-act and the
+    ledger aggregates must be one atomic step, not GIL luck
+    (ledger appends do file IO, which releases the GIL).
+    """
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
 
 # ---------------------------------------------------------------- risk classes
 
@@ -390,6 +408,7 @@ class OpportunityLedger:
         self._unknown_outcomes = 0
         self._dropped_unreviewed = 0
         self._seen_outcome_ids: set[str] = set()
+        self._lock = threading.RLock()
         #: Append-only desk journal (JSONL beside the trade journal).
         #: Every entry/outcome/verdict is appended as it happens and
         #: folded back on construction — coverage survives restart
@@ -559,6 +578,7 @@ class OpportunityLedger:
         if len(self._outcomes) > self.RETAIN_CAP:
             self._outcomes = self._outcomes[-self.RETAIN_CAP:]
 
+    @_locked
     def record(self, proposal: DeskProposal, decision: str,
                reason: str, risk_class: str) -> LedgerEntry:
         entry = LedgerEntry(
@@ -578,6 +598,7 @@ class OpportunityLedger:
             self._trim()
         return entry
 
+    @_locked
     def record_outcome(self, playbook: str, risk_class: str,
                        r: float,
                        session: str = "unknown") -> TradeOutcome:
@@ -603,22 +624,28 @@ class OpportunityLedger:
         return outcome
 
     # -- views ------------------------------------------------------
+    @_locked
     def entries(self) -> list[LedgerEntry]:
         return list(self._entries)
 
+    @_locked
     def absorbed(self) -> list[LedgerEntry]:
         return [e for e in self._entries if e.decision == "ABSORBED"]
 
+    @_locked
     def held(self) -> list[LedgerEntry]:
         return [e for e in self._entries if e.decision == "HOLD"]
 
+    @_locked
     def rejected(self) -> list[LedgerEntry]:
         return [e for e in self._entries if e.decision == "REJECT"]
 
+    @_locked
     def outcomes(self) -> list[TradeOutcome]:
         return list(self._outcomes)
 
     # -- measurement -------------------------------------------------
+    @_locked
     def stats(self) -> dict:
         """Coverage, participation and expectancy — measured from
         recorded opportunities, not from win rate alone."""
@@ -648,6 +675,7 @@ class OpportunityLedger:
             "justified": self._verdict_counts["JUSTIFIED"],
         }
 
+    @_locked
     def review_missed(self, highs: list[float],
                       lows: list[float]) -> list[MissedReview]:
         """Retrospective review of rejected/unexecuted opportunities
@@ -708,6 +736,7 @@ class OpportunityLedger:
                       "entry_id": entry.entry_id,
                       "verdict": verdict})
 
+    @_locked
     def review_missed_bars(
             self, bars: list[tuple[float, float, float]]
     ) -> list[MissedReview]:
@@ -803,6 +832,7 @@ class ConsolidatedDesk:
         # Active (proposed, not yet closed) proposals, for conflict
         # resolution.  Keyed by playbook name.
         self._active: dict[str, DeskProposal] = {}
+        self._lock = threading.RLock()
 
     def _overlaps(self, a: DeskProposal, b: DeskProposal) -> bool:
         """Two proposals overlap when their entries sit within one
@@ -810,6 +840,7 @@ class ConsolidatedDesk:
         band = max(a.risk_distance, b.risk_distance)
         return abs(a.entry - b.entry) <= band
 
+    @_locked
     def evaluate(self, proposal: DeskProposal,
                  conviction_mode: str = "fixed") -> DeskDecision:
         """Evaluate one proposal.  Returns PROPOSE, REJECT,
@@ -981,6 +1012,7 @@ class ConsolidatedDesk:
                            risk.risk_class)
         return decision
 
+    @_locked
     def close_active(self, playbook: str) -> None:
         """A proposed trade closed (or was cancelled): it leaves
         the active set so later proposals are not conflicted

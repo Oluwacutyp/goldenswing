@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -146,7 +147,12 @@ class TelegramSender:
         self.extra_chat_ids = [
             c.strip() for c in str(_extra).split(",")
             if c.strip() and c.strip() != str(self.chat_id)]
-        self._fanning_out = False
+        # Recursion guard is THREAD-local (races lane): sends run
+        # on the engine, poller and command-worker threads; a
+        # shared bool made a concurrent mirrored send read the
+        # first send's fan-out as its own recursion and silently
+        # drop the recipient copy.
+        self._fan_local = threading.local()
         self.outbox_dir = outbox.resolve_outbox(outbox_dir)
         self._session = session        # injectable for tests
         self.timeout = timeout
@@ -312,11 +318,11 @@ class TelegramSender:
         returned result.  Guard flag stops fallback recursion
         (photo -> text) from double-sending to extras.
         """
-        if self._fanning_out or not self.extra_chat_ids:
+        if getattr(self._fan_local, 'active', False) or not self.extra_chat_ids:
             return primary_result
         if self.mode == "outbox":
             return primary_result
-        self._fanning_out = True
+        self._fan_local.active = True
         try:
             for extra in self.extra_chat_ids:
                 kw = dict(kwargs)
@@ -328,7 +334,7 @@ class TelegramSender:
                 except Exception:  # noqa: BLE001 - extra copy is
                     pass           # best-effort, never sinks owner
         finally:
-            self._fanning_out = False
+            self._fan_local.active = False
         return primary_result
 
     def send_text(self, text: str, *, silent: bool = False,
@@ -379,11 +385,11 @@ class TelegramSender:
         # Alert keyboard (Execute/Paper/Skip) is owner-only: extra
         # recipients get the chart + thesis as a photo, no buttons.
         result = self._primary_send(alert)
-        if self._fanning_out or not self.extra_chat_ids:
+        if getattr(self._fan_local, 'active', False) or not self.extra_chat_ids:
             return result
         if self.mode == "outbox":
             return result
-        self._fanning_out = True
+        self._fan_local.active = True
         try:
             for extra in self.extra_chat_ids:
                 try:
@@ -394,7 +400,7 @@ class TelegramSender:
                 except Exception:  # noqa: BLE001 - best-effort copy
                     pass
         finally:
-            self._fanning_out = False
+            self._fan_local.active = False
         return result
 
     def _primary_send_text(self, text: str, *, silent: bool = False,
