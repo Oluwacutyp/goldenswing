@@ -64,6 +64,8 @@ All helpers here are pure functions of closed bars only. No lookahead.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -75,6 +77,26 @@ from ..experiments.candles import engulfing as _engulfing
 OTE_NEAR, OTE_FAR, OTE_MID = 0.62, 0.79, 0.70
 
 
+def _dir_ok(direction) -> bool:
+    return direction in (1, -1) and not isinstance(direction, bool)
+
+
+def _pos(x) -> bool:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
+
+
+def _atr_ok(atr) -> bool:
+    try:
+        v = float(atr)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v >= 0
+
+
 def ote_zone(sweep_extreme: float, disp_extreme: float,
              direction: int) -> tuple[float, float, float]:
     """OTE 62-79% retracement zone of the sweep->displacement leg.
@@ -83,11 +105,17 @@ def ote_zone(sweep_extreme: float, disp_extreme: float,
     into 62-79% of the leg is the OTE zone. Short: mirrored.
     Returns (zone_lo, zone_hi, limit_70pct). Pure, closed bars only.
     """
+    if not _dir_ok(direction) or not _pos(sweep_extreme) \
+            or not _pos(disp_extreme):
+        raise ValueError("OTE leg needs direction +/-1 and finite "
+                         "positive extremes")
+    if (direction == 1 and disp_extreme <= sweep_extreme) or \
+            (direction == -1 and disp_extreme >= sweep_extreme):
+        raise ValueError("OTE displacement extreme must lie in the "
+                         "trade direction from the sweep extreme")
     lo = min(sweep_extreme, disp_extreme)
     hi = max(sweep_extreme, disp_extreme)
     span = hi - lo
-    if span <= 0:
-        raise ValueError("OTE leg must have positive span")
     if direction == 1:
         # retracement from the high back toward the low
         zone_hi = hi - OTE_NEAR * span
@@ -108,6 +136,8 @@ def has_engulfing(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     Uses the original ``experiments/candles.py::engulfing`` (body of bar
     engulfs prior body, opposite colours). Causal: bars <= t only.
     """
+    if not _dir_ok(direction):
+        return False
     for k in (t, t - 1):
         if k < 1 or k >= len(c):
             continue
@@ -126,6 +156,9 @@ def retest_edge_limit(poi_top: float, poi_bottom: float,
     caller (0.1 ATR in the Exness loop) so this stays a pure level fn.
     Returns (limit_price, far_edge).
     """
+    if not _dir_ok(direction) or not _pos(poi_top) \
+            or not _pos(poi_bottom) or poi_top <= poi_bottom:
+        return float("nan"), float("nan")
     if direction == 1:
         return float(poi_top), float(poi_bottom)
     return float(poi_bottom), float(poi_top)
@@ -146,23 +179,28 @@ def find_breaker(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     end <= current bar. The violation bar itself is the entry bar, so
     the exit scan must start at violation_idx + 1 (the caller does).
     """
+    if not _dir_ok(thesis_direction) or not _pos(poi_top) \
+            or not _pos(poi_bottom) or poi_top <= poi_bottom:
+        return None
     n = len(c)
+    if start < 0 or end < 0:
+        return None
     end = min(end, n - 1)
     touch = None
     for j in range(start + 1, end + 1):
-        if thesis_direction == 1 and l[j] <= poi_top:
+        if thesis_direction == 1 and _pos(l[j]) and l[j] <= poi_top:
             touch = j
             break
-        if thesis_direction == -1 and h[j] >= poi_bottom:
+        if thesis_direction == -1 and _pos(h[j]) and h[j] >= poi_bottom:
             touch = j
             break
     if touch is None:
         return None
     for j in range(touch + 1, end + 1):
-        if thesis_direction == 1 and c[j] < poi_bottom:
+        if thesis_direction == 1 and _pos(c[j]) and c[j] < poi_bottom:
             return {"violation_idx": int(j), "direction": -1,
                     "entry": float(c[j])}
-        if thesis_direction == -1 and c[j] > poi_top:
+        if thesis_direction == -1 and _pos(c[j]) and c[j] > poi_top:
             return {"violation_idx": int(j), "direction": 1,
                     "entry": float(c[j])}
     return None
@@ -177,8 +215,13 @@ def marco_entry(open_next: float, sweep_extreme: float, direction: int,
     Returns (entry, stop). The caller still applies margin, target,
     and exit-scan rules; only the confirmation wait is skipped.
     """
+    if not _dir_ok(direction) or not _pos(open_next) \
+            or not _pos(sweep_extreme) or not _atr_ok(atr):
+        return float("nan"), float("nan")
     stop = (sweep_extreme - 0.25 * atr if direction == 1
             else sweep_extreme + 0.25 * atr)
+    if not _pos(stop):
+        return float("nan"), float("nan")
     return float(open_next), float(stop)
 
 
@@ -191,9 +234,13 @@ def body_stop_level(o: np.ndarray, c: np.ndarray, sweep_bar_idx: int,
     ``sweep_bar_idx`` is the ABSOLUTE trigger-frame index of the sweep
     bar. Long: body bottom - 0.15 ATR. Short: body top + 0.15 ATR.
     """
+    if not _dir_ok(direction) or not _atr_ok(atr):
+        return float("nan")
     anchor = _body_anchor(o, c, int(sweep_bar_idx), int(direction))
-    return float(anchor - 0.15 * atr if direction == 1
-                 else anchor + 0.15 * atr)
+    if not _pos(anchor):
+        return float("nan")
+    stop = anchor - 0.15 * atr if direction == 1 else anchor + 0.15 * atr
+    return float(stop) if _pos(stop) else float("nan")
 
 
 def has_bodybreak(o: np.ndarray, c: np.ndarray, sweep_bar_idx: int,
@@ -203,9 +250,9 @@ def has_bodybreak(o: np.ndarray, c: np.ndarray, sweep_bar_idx: int,
     Reuses ``experiments/bodybreak_confirm.py::body_break_trigger``.
     Scan bars (start, end] — the caller bounds end <= current bar.
     """
-    for k in range(start + 1, end + 1):
-        if k >= len(c):
-            break
+    if not _dir_ok(direction) or start < 0 or end < 0:
+        return False
+    for k in range(start + 1, min(end, len(c) - 1) + 1):
         if _body_break(o, c, int(sweep_bar_idx), int(k), int(direction)):
             return True
     return False
@@ -231,9 +278,24 @@ def godce_allow(direction: int, bias_bars: pd.DataFrame) -> tuple[bool, str]:
         from ..live.multitf import evaluate_bias
     except Exception as exc:  # pragma: no cover - fail-open, never block
         return True, f"godce_unavailable:{exc}"
-    if bias_bars is None or len(bias_bars) < 10:
+    if not _dir_ok(direction):
+        return False, "invalid_direction"
+    if bias_bars is None or not hasattr(bias_bars, "columns") \
+            or len(bias_bars) < 10:
         return True, "godce_no_data"
-    bias = evaluate_bias(bias_bars, swing_n=3)
+    if not {"open", "high", "low", "close"} <= set(bias_bars.columns):
+        return True, "godce_no_data"
+    try:
+        _vals = bias_bars[["open", "high", "low", "close"]].to_numpy(
+            dtype=float)
+    except (TypeError, ValueError):
+        return True, "godce_no_data"
+    if not np.isfinite(_vals).all() or (_vals <= 0).any():
+        return True, "godce_no_data"
+    try:
+        bias = evaluate_bias(bias_bars, swing_n=3)
+    except Exception as exc:  # noqa: BLE001 - fail-open filter
+        return True, f"godce_unavailable:{exc}"
     regime = (REGIME_TREND_BULL if bias == 1 else
               REGIME_TREND_BEAR if bias == -1 else 0)
     n = len(bias_bars)

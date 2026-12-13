@@ -378,9 +378,11 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
             gap_skip = False
             last_pat = filled_idx
         elif variant == "bodybreak":
+            # Absolute indices throughout: opens/closes are the full
+            # frame, so the scan window is (sweep_abs, i], never the
+            # window-relative bar_pos (that read bars far in the past).
             if not has_bodybreak(opens, closes, sweep_abs,
-                                 int(sweep["bar_pos"]),
-                                 len(trig_win) - 1, direction):
+                                 sweep_abs, i, direction):
                 rejects["no_bodybreak"] += 1
                 i += 1
                 continue
