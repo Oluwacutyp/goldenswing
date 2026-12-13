@@ -113,7 +113,23 @@ def reader_surface_model(reader_data, *, direction: int = 0,
     missing = list(agreement.get("missing") or [])
     if direction in (1, -1):
         side = "long" if direction > 0 else "short"
-        if majority == direction:
+        # Structure clocks (D1/H4/H1) outrank an LTF majority in
+        # the headline: four fast clocks agreeing while structure
+        # fights is a split read, never "timeframes back it"
+        # (real export 2026-12-11: H4/H2 short, M15-M1 long).
+        structure = [int(_read_field(reads.get(tf), "bias", 0) or 0)
+                     for tf in ("D1", "H4", "H1")
+                     if reads.get(tf) is not None]
+        struct_for = sum(1 for b in structure if b == direction)
+        struct_against = sum(1 for b in structure
+                             if b == -direction)
+        if struct_against > struct_for and majority == direction:
+            head = (f"Lower timeframes back the {side}, "
+                    f"structure fights it")
+        elif struct_for > struct_against and majority == -direction:
+            head = (f"Structure backs the {side}, "
+                    f"lower timeframes fight it")
+        elif majority == direction:
             head = f"Timeframes back the {side}"
         elif majority == -direction:
             head = f"Timeframes fight the {side}"

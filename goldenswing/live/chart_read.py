@@ -29,10 +29,25 @@ from .multitf import (
 )
 from .volume_profile import volume_profile
 
-#: Timeframes the reader analyzes, slowest -> fastest.  M1 stays
-#: context only (urgency/velocity), never a chart read.
+#: Timeframes the reader analyzes, slowest -> fastest.  M1 is
+#: read and votes like every other clock (the surface shows it);
+#: urgency/velocity context is measured elsewhere.
 READER_TFS: tuple[str, ...] = (
     "D1", "H4", "H2", "H1", "M30", "M15", "M5", "M3", "M1")
+
+#: POC profile span: ~10 trading days on every clock.  A fixed
+#: 200-bar window profiled ~10 months on D1 (a stale level the
+#: confluence POC piece could never meet) and 200 minutes on M1
+#: (POC trivially at price, the piece firing on noise).  Bounded
+#: [20, 3000] bars for profile cost on the fastest clocks.
+_TF_MINUTES = {"D1": 1440, "H4": 240, "H2": 120, "H1": 60,
+               "M30": 30, "M15": 15, "M5": 5, "M3": 3, "M1": 1}
+
+
+def poc_window_bars(tf: str) -> int:
+    """Bars spanning ~10 trading days on ``tf`` (bounded)."""
+    minutes = _TF_MINUTES.get(str(tf).upper(), 60)
+    return max(20, min(3000, int(10 * 1440 / minutes)))
 
 #: Minimum closed bars for a chart read: swings need two confirmed
 #: pairs per side (swing_n=3) and the reaction needs 2 bars.
@@ -174,7 +189,7 @@ def read_chart(frame, *, tf: str, direction: int = 0,
             ote_band = (by_frac[OTE_BAND[0]], by_frac[OTE_BAND[1]])
     # POC / value area on this TF.
     try:
-        prof = volume_profile(frame, window=200)
+        prof = volume_profile(frame, window=poc_window_bars(tf))
     except Exception:  # noqa: BLE001 — no volume profile
         # means no POC, never an invented one
         prof = {"poc": None, "vah": None, "val": None}
