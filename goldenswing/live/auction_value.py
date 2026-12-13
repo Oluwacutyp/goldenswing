@@ -233,6 +233,7 @@ class PreparedAuction:
         self._atr = wilder
         # Perf3: timestamp strings + bar geometry once.
         self._ts_strs = [str(ts) for ts in self.frame.index]
+        self._seq_cache: dict = {}
         self._bar_ok = (np.isfinite(self.h)
                         & np.isfinite(self.l)
                         & np.isfinite(self.c)
@@ -272,6 +273,25 @@ def auction_sequence_at(prep: PreparedAuction,
     if prep is None or not isinstance(j, (int, np.integer)) \
             or isinstance(j, bool) or j < 0 or j >= prep.n:
         return None
+    # Memoised per prep (perf4): every trigger bar of the
+    # same formation bar re-walked the whole day.  The
+    # sequence at j is a fixed fact of the prep; callers
+    # get a copy (ref copied too, value is DevelopingSeries'
+    # own shared state dict, as before).
+    cache = getattr(prep, "_seq_cache", None)
+    if cache is not None and int(j) in cache:
+        hit = cache[int(j)]
+        return None if hit is None else {
+            **hit, "ref": dict(hit["ref"])}
+    result = _auction_sequence_at(prep, int(j))
+    if cache is not None:
+        cache[int(j)] = result
+    return None if result is None else {
+        **result, "ref": dict(result["ref"])}
+
+
+def _auction_sequence_at(prep: PreparedAuction,
+                         j: int) -> dict | None:
     ts_strs = prep._ts_strs
     bar_ok_all = prep._bar_ok
     pos = prep.values.day_positions(j)

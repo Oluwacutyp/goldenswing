@@ -257,6 +257,7 @@ class PreparedSession:
             days.setdefault(ks, []).append(i)
         self._days = days
         self._prior_cache: dict[str, dict | None] = {}
+        self._day_cache: dict = {}
         # Perf3 precomputes: timestamp strings (str(index[k])
         # per read dominated the scan), each bar's rank in its
         # day, OHLC python lists, and — when day keys are
@@ -378,6 +379,27 @@ def session_day_at(prep: PreparedSession,
     in practice: ``j`` is in its own day)."""
     if prep is None or j < 0 or j >= prep.n:
         return None
+    # Memoised per prep (perf4): every trigger bar of the
+    # same formation bar re-walked the day's machines.
+    # The read at j is a fixed fact of the prep; callers
+    # get a copy with nested blocks copied too.
+    cache = getattr(prep, "_day_cache", None)
+    if cache is not None and j in cache:
+        hit = cache[j]
+        return None if hit is None else _copy_day(hit)
+    result = _session_day_at(prep, j)
+    if cache is not None:
+        cache[j] = result
+    return None if result is None else _copy_day(result)
+
+
+def _copy_day(out: dict) -> dict:
+    return {k: (dict(v) if isinstance(v, dict) else v)
+            for k, v in out.items()}
+
+
+def _session_day_at(prep: PreparedSession,
+                    j: int) -> dict | None:
     # Rank slice (perf3): day positions are ascending and j
     # sits at its rank, so pos is the same list the filter
     # built.  Locals for the precomputed series below.

@@ -12,7 +12,7 @@ from .divergence import Divergence, DivergenceState
 
 
 # --------------------------------------------------------------- Bollinger
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BollingerState:
     mid: float = float("nan")
     upper: float = float("nan")
@@ -27,7 +27,7 @@ class BollingerState:
 
 
 # -------------------------------------------------------------------- Fib
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FibState:
     range_high: float = float("nan")
     range_low: float = float("nan")
@@ -44,7 +44,7 @@ class FibState:
 
 
 # --------------------------------------------------------------- Ichimoku
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class IchimokuState:
     tenkan: float = float("nan")
     kijun: float = float("nan")
@@ -62,7 +62,7 @@ class IchimokuState:
 
 
 # --------------------------------------------------------- relative strength
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PeerRS:
     available: bool = False
     ratio: float = float("nan")
@@ -70,7 +70,7 @@ class PeerRS:
     percentile: float = 50.0           # trailing percentile of the ratio
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RSState:
     silver: PeerRS = field(default_factory=PeerRS)
     dollar: PeerRS = field(default_factory=PeerRS)
@@ -83,7 +83,7 @@ class RSState:
 
 
 # -------------------------------------------------------- classical patterns
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PatternInstance:
     kind: str          # head_shoulders | inv_head_shoulders |
                        # double_top | double_bottom
@@ -96,14 +96,14 @@ class PatternInstance:
     target: float      # measured-move target
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PatternsState:
     active: tuple = ()                 # tuple[PatternInstance, ...]
     event: PatternInstance | None = None   # formed or broke on THIS bar
 
 
 # ---------------------------------------------------------- supply / demand
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SDZone:
     top: float
     bottom: float
@@ -118,7 +118,7 @@ class SDZone:
         return "fresh" if self.touches == 0 else "tested"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ZonesState:
     nearest_supply: SDZone | None = None
     nearest_demand: SDZone | None = None
@@ -133,7 +133,7 @@ class ZonesState:
 
 
 # ------------------------------------------------------------------- phases
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PhaseState:
     phase: str = "unknown"   # accumulation | distribution | consolidation
                              # | manipulation | expansion_up |
@@ -156,7 +156,7 @@ class PhaseState:
 
 
 # ------------------------------------------------------------------- volume
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VolumeState:
     available: bool = False
     rvol: float = float("nan")         # volume / trailing-20 mean volume
@@ -168,7 +168,7 @@ class VolumeState:
 
 
 # --------------------------------------------------------------- footprints
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FootprintsState:
     tags: tuple = ()                   # tags firing on THIS bar
     evidence: tuple = ()               # human-readable evidence strings
@@ -180,7 +180,7 @@ class FootprintsState:
 
 
 # ---------------------------------------------------------------------- MTF
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MTFState:
     h4_trend: str = "range"
     h4_bias: int = 0
@@ -205,7 +205,7 @@ class MTFState:
 
 
 # -------------------------------------------------------------- trendlines
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Trendline:
     """One swing trendline and its lifecycle state at this bar.
 
@@ -233,7 +233,7 @@ class Trendline:
         return self.anchor1_price + self.slope * (t - self.anchor1_index)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TrendlineEvent:
     kind: str                  # "touch" | "bounce" | "break"
     direction: int             # the line's direction (+1 support)
@@ -241,7 +241,7 @@ class TrendlineEvent:
     touches: int               # touch count after this event
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TrendlinesState:
     active: tuple = ()                    # tuple[Trendline, ...] live
     events: tuple = ()                    # tuple[TrendlineEvent, ...]
@@ -249,7 +249,7 @@ class TrendlinesState:
 
 
 # ---------------------------------------------------- area of concentration
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AOCMember:
     """One level inside an area of concentration."""
     family: str                # pool | sd_zone | ob | fvg | trendline |
@@ -259,7 +259,7 @@ class AOCMember:
     recency: float             # 0.5..1.0 age decay (see features/aoc.py)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AOCZone:
     """A cluster of levels from >= 2 independent families sitting
     within ~0.35 ATR of each other — the comment-section "area of
@@ -277,7 +277,7 @@ class AOCZone:
     members: tuple              # tuple[AOCMember, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AOCState:
     zones: tuple = ()           # tuple[AOCZone, ...] top-8 by score
     above: AOCZone | None = None   # nearest AOC with center > close
@@ -305,7 +305,7 @@ class AOCState:
 
 
 # ------------------------------------------------------------------- bundle
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FeatureSet:
     """All feature families for one bar."""
 

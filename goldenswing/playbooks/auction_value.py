@@ -109,11 +109,19 @@ def _fin(v) -> float | None:
 
 
 def _bar_ok(o, h, l, c) -> bool:
-    vals = [_fin(v) for v in (o, h, l, c)]
-    if any(v is None or v <= 0 for v in vals):
+    # _fin per value, inlined (perf4): identical verdicts
+    # — bool/non-numeric/non-finite/non-positive absent.
+    if isinstance(o, bool) or isinstance(h, bool) \
+            or isinstance(l, bool) or isinstance(c, bool):
         return False
-    o, h, l, c = vals
-    return l <= min(o, c) and max(o, c) <= h
+    try:
+        o, h, l, c = float(o), float(h), float(l), float(c)
+    except (TypeError, ValueError):
+        return False
+    return (math.isfinite(o) and math.isfinite(h)
+            and math.isfinite(l) and math.isfinite(c)
+            and o > 0 and h > 0 and l > 0 and c > 0
+            and l <= min(o, c) and max(o, c) <= h)
 
 
 def _trigger_arrays(df):
@@ -376,7 +384,7 @@ class _AuctionValueBase(Playbook):
     # -- detection -------------------------------------------
 
     def _detect_at(self, prep, df, m: int,
-                   f_idx: int) -> GoldenSignal | None:
+                   f_idx: int, arrays=None) -> GoldenSignal | None:
         raise NotImplementedError
 
     def _scan(self, df, start: int, end: int):
@@ -385,8 +393,11 @@ class _AuctionValueBase(Playbook):
         candidates: each trigger bar's read sees
         formation bars closed by that trigger bar's
         close, and trigger bars <= itself."""
-        if self._formation_frame is None \
-                or _trigger_arrays(df) is None:
+        # Trigger arrays extracted once per scan (perf4):
+        # each _detect_at used to re-extract the whole
+        # trigger frame's columns through pandas per bar.
+        arrays = _trigger_arrays(df)
+        if self._formation_frame is None or arrays is None:
             return
         prep = _av.PreparedAuction(self._formation_frame)
         for m in range(start, end + 1):
@@ -396,7 +407,7 @@ class _AuctionValueBase(Playbook):
                 trigger_tf=self._trigger_tf)
             if f_idx < 0:
                 continue
-            sig = self._detect_at(prep, df, m, f_idx)
+            sig = self._detect_at(prep, df, m, f_idx, arrays)
             if sig is not None:
                 yield m, sig
 
@@ -608,7 +619,7 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
         "invalidates the sequence."
     )
 
-    def _detect_at(self, prep, df, m, f_idx):
+    def _detect_at(self, prep, df, m, f_idx, arrays=None):
         seq = _av.auction_sequence_at(prep, f_idx)
         if seq is None or seq["phase"] != _av.PHASE_ACCEPTED:
             return None
@@ -629,7 +640,8 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
         if not atr_f:
             return None
         tol = _av.RETEST_TOL_ATR * atr_f
-        arrays = _trigger_arrays(df)
+        if arrays is None:
+            arrays = _trigger_arrays(df)
         if arrays is None:
             return None
         opens, highs, lows, closes = arrays
@@ -832,7 +844,7 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
         "never an assumption in the detector."
     )
 
-    def _detect_at(self, prep, df, m, f_idx):
+    def _detect_at(self, prep, df, m, f_idx, arrays=None):
         seq = _av.auction_sequence_at(prep, f_idx)
         if seq is None or seq["phase"] != _av.PHASE_REJECTED:
             return None
@@ -857,7 +869,8 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
         state = prep.value_at(rej_bar)
         if state.get("status") != "ok":
             return None
-        arrays = _trigger_arrays(df)
+        if arrays is None:
+            arrays = _trigger_arrays(df)
         if arrays is None or not _bar_ok(
                 arrays[0][m], arrays[1][m], arrays[2][m],
                 arrays[3][m]):
@@ -1022,10 +1035,11 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
         "done and is never chased."
     )
 
-    def _detect_at(self, prep, df, m, f_idx):
+    def _detect_at(self, prep, df, m, f_idx, arrays=None):
         if m < 1:
             return None
-        arrays = _trigger_arrays(df)
+        if arrays is None:
+            arrays = _trigger_arrays(df)
         if arrays is None or not _bar_ok(
                 arrays[0][m - 1], arrays[1][m - 1],
                 arrays[2][m - 1], arrays[3][m - 1]) \

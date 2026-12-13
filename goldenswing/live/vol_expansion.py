@@ -99,6 +99,9 @@ TRIGGER_PENETRATION_ATR = 0.25
 STOP_BUFFER_ATR = 0.25
 
 
+_MISS = object()
+
+
 def _idx_ok(j, n) -> bool:
     return (isinstance(j, (int, np.integer))
             and not isinstance(j, bool) and 0 <= int(j) < n)
@@ -226,6 +229,8 @@ class PreparedFrame:
                           if len(series) == self.n
                           else np.full(self.n, np.nan))
         self._ratio_cache: dict[int, float | None] = {}
+        self._squeeze_cache: dict[int, bool] = {}
+        self._coil_cache: dict[int, dict | None] = {}
 
     # -- per-bar reads --------------------------------------
 
@@ -251,11 +256,22 @@ class PreparedFrame:
     def squeeze(self, j: int) -> bool:
         """The features organ's squeeze state at bar ``j``
         (bandwidth percentile below the squeeze floor)."""
-        if not _idx_ok(j, self.n) or not self.valid[j]:
+        if not _idx_ok(j, self.n):
             return False
-        pct = self.bw_percentile(j)
-        return bool(np.isfinite(pct)
-                    and pct < self._squeeze_pct)
+        # Memoised (perf4): the coil walk re-reads the same
+        # bars for every sequence scan; valid/clock/percentile
+        # are fixed facts of this prep.
+        cached = self._squeeze_cache.get(int(j))
+        if cached is not None:
+            return cached
+        if not self.valid[j]:
+            result = False
+        else:
+            pct = self.bw_percentile(j)
+            result = bool(np.isfinite(pct)
+                          and pct < self._squeeze_pct)
+        self._squeeze_cache[int(j)] = result
+        return result
 
     def atr(self, j: int) -> float | None:
         if not self.clock_ok or not _idx_ok(j, self.n) \
@@ -330,9 +346,25 @@ def coil_ending_at(prep: PreparedFrame, end: int) -> dict | None:
     the body).  Geometry is the run's own high/low envelope
     — measured from the volatility state, never from a
     range object."""
-    if not _idx_ok(end, prep.n) or not prep.squeeze(end):
+    if not _idx_ok(end, prep.n):
         return None
-    end = int(end)
+    # Memoised per prep (perf4): _latest_coil re-asks the
+    # same ends for every sequence scan bar.  Callers get
+    # a copy — the cached dict is never handed out.
+    cache = getattr(prep, "_coil_cache", None)
+    if cache is None:
+        return _coil_ending_at(prep, int(end))
+    cached = cache.get(int(end), _MISS)
+    if cached is not _MISS:
+        return None if cached is None else dict(cached)
+    result = _coil_ending_at(prep, int(end))
+    cache[int(end)] = result
+    return None if result is None else dict(result)
+
+
+def _coil_ending_at(prep: PreparedFrame, end: int) -> dict | None:
+    if not prep.squeeze(end):
+        return None
     start = end
     floor = max(0, end - MAX_COIL_BARS + 1)
     while start - 1 >= floor and prep.squeeze(start - 1):

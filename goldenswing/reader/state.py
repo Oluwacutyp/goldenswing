@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SwingPoint:
     """A confirmed fractal swing."""
 
@@ -20,7 +20,7 @@ class SwingPoint:
     kind: str           # "high" | "low"
 
 
-@dataclass
+@dataclass(slots=True)
 class FlipLevel:
     """A broken S/R level — support that broke (now resistance, direction=-1)
     or resistance that broke (now support, direction=+1). The polarity flip
@@ -34,7 +34,7 @@ class FlipLevel:
     active: bool = True
 
 
-@dataclass
+@dataclass(slots=True)
 class LiquidityPool:
     """Resting stops around an obvious level (buy-side above highs,
     sell-side below lows)."""
@@ -51,7 +51,7 @@ class LiquidityPool:
         return self.swept_at is None and self.cleared_at is None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SweepEvent:
     """A liquidity sweep: wick beyond a level, close back on the other side.
 
@@ -66,7 +66,7 @@ class SweepEvent:
     direction: int      # +1 bullish (swept lows) | -1 bearish (swept highs)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StructureEvent:
     """BOS (break of structure, trend continuation) or CHoCH (change of
     character, trend flip)."""
@@ -77,7 +77,7 @@ class StructureEvent:
     level: float        # the swing price that was broken
 
 
-@dataclass
+@dataclass(slots=True)
 class FairValueGap:
     """3-candle imbalance.  Bullish: low[t] > high[t-2], gap is
     (high[t-2], low[t]).  Known at the close of candle t."""
@@ -97,7 +97,7 @@ class FairValueGap:
         return 0.5 * (self.top + self.bottom)
 
 
-@dataclass
+@dataclass(slots=True)
 class OrderBlock:
     """The last opposite candle before a displacement leg that broke
     structure.  Zone is the candle's [low, high]."""
@@ -114,7 +114,7 @@ class OrderBlock:
         return self.mitigated_at is None
 
 
-@dataclass
+@dataclass(slots=True)
 class MarketState:
     """Everything the system knows about the market at one bar.
 

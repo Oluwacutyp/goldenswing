@@ -76,7 +76,36 @@ def profile_histogram(frame, *, bins: int = PROFILE_BINS):
         high, low, volume = cols[:, 0], cols[:, 1], cols[:, 2]
     except (TypeError, ValueError):
         return None, "corrupt bars"
-    if high.ndim != 1 or low.ndim != 1 or volume.ndim != 1:
+    return profile_histogram_arrays(high, low, volume,
+                                    bins=bins)
+
+
+def profile_histogram_arrays(high, low, volume, *,
+                             bins: int = PROFILE_BINS):
+    """``profile_histogram``'s construction over already-
+    extracted float arrays (perf4): the developing-value
+    series extracts a frame's columns ONCE and profiles
+    day slices as array views, instead of a pandas slice +
+    column extraction per bar.  Identical checks in
+    identical order and identical arithmetic — the frame
+    entry point delegates here, so the two can never
+    disagree on identical bars."""
+    if not _valid_bins(bins):
+        return None, "invalid bins"
+    # Degenerate arrays are absent, never a crash (the
+    # frame entry point only ever passes clean columns;
+    # direct callers get the same total contract).
+    try:
+        n = len(high)
+        if len(low) != n or len(volume) != n:
+            return None, "corrupt bars"
+    except TypeError:
+        return None, "corrupt bars"
+    if n < MIN_BARS:
+        return None, "insufficient bars"
+    if getattr(high, "ndim", None) != 1 \
+            or getattr(low, "ndim", None) != 1 \
+            or getattr(volume, "ndim", None) != 1:
         return None, "corrupt bars"
     finite_prices = bool(np.isfinite(high).all()
                          and np.isfinite(low).all())
@@ -107,7 +136,7 @@ def profile_histogram(frame, *, bins: int = PROFILE_BINS):
     high_list = high.tolist()
     centers_list = centers.tolist()
     bin_vol_list = [0.0] * bins
-    for i in range(len(frame)):
+    for i in range(len(high)):
         a, b = first[i], last[i]
         if a <= b:
             share = vol_list[i] / (b - a + 1)

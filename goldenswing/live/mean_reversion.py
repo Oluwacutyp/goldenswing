@@ -303,6 +303,7 @@ class PreparedReversion:
         self._prior_cache: dict = {}
         # Perf3: timestamp strings once, not per read.
         self._ts_strs = [str(ts) for ts in self.frame.index]
+        self._ep_cache: dict = {}
 
     def atr(self, j: int) -> float | None:
         return self.f.atr(j)
@@ -439,6 +440,23 @@ def reversion_episode_at(prep: PreparedReversion,
             or not isinstance(j, int) \
             or j < 0 or j >= prep.n:
         return None
+    # Memoised per prep (perf4), as auction_sequence_at:
+    # the episode at j is a fixed fact of the prep;
+    # callers get a copy (ref copied too).
+    cache = getattr(prep, "_ep_cache", None)
+    if cache is not None and j in cache:
+        hit = cache[j]
+        return None if hit is None else {
+            **hit, "ref": dict(hit["ref"])}
+    result = _reversion_episode_at(prep, j)
+    if cache is not None:
+        cache[j] = result
+    return None if result is None else {
+        **result, "ref": dict(result["ref"])}
+
+
+def _reversion_episode_at(prep: PreparedReversion,
+                          j: int) -> dict | None:
     ts_strs = prep._ts_strs
     pos = prep.values.day_positions(j)
     prior_ref = None

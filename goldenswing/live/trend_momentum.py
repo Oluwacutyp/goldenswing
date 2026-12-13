@@ -493,40 +493,51 @@ def _index_ns(index):
     integer searchsorted, not a Timestamp construction
     plus a pandas search per bar.  None when the index
     is not a usable clock."""
+    return _index_clock(index)[0]
+
+
+def _index_clock(index):
+    """(ns array, tz-aware?) memoised per index object
+    (perf4: one dict probe for both facts the visibility
+    helpers need, instead of _clock_ok + _index_ns +
+    index.tz per call).  (None, False) when the index is
+    not a usable clock — _clock_ok's exact gate."""
     key = id(index)
     hit = _INDEX_NS.get(key)
     if hit is not None and hit[0] is index:
         return hit[1]
     ns = None
-    if _clock_ok(index):
+    tz_aware = False
+    if isinstance(index, pd.DatetimeIndex) \
+            and not index.hasnans \
+            and index.is_monotonic_increasing:
         try:
             ns = index.asi8
             # The cached array is shared: a caller writing into
             # it would poison every later visibility read.
             ns.setflags(write=False)
+            tz_aware = index.tz is not None
         except Exception:  # noqa: BLE001 — not a clock
             ns = None
+            tz_aware = False
     if len(_INDEX_NS) > 64:
         _INDEX_NS.clear()
-    _INDEX_NS[key] = (index, ns)
-    return ns
+    clock = (ns, tz_aware)
+    _INDEX_NS[key] = (index, clock)
+    return clock
 
 
 def _visible_ns(frame, idx):
     """(ns array, tz-aware?) for a usable frame/index, or
     None — _visible_index's exact gate, integer form."""
     try:
-        if frame is None or len(frame) == 0:
-            return None
         if isinstance(idx, bool) \
-                or not isinstance(idx, (int, np.integer)) \
-                or not 0 <= idx < len(frame):
+                or not isinstance(idx, (int, np.integer)):
             return None
-        index = frame.index
-        ns = _index_ns(index)
-        if ns is None:
+        ns, tz_aware = _index_clock(frame.index)
+        if ns is None or not 0 <= idx < len(ns):
             return None
-        return ns, index.tz is not None
+        return ns, tz_aware
     except Exception:  # noqa: BLE001 — degenerate = absent
         return None
 

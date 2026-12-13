@@ -47,9 +47,11 @@ def _latest_active(items, n):
     (stable sort keeps append order among equal created_at; the
     reverse scan reverses those ties — created_at ties cannot
     occur: at most one FVG and one OB are created per bar)."""
+    # it.active inlined (perf4): FVG/OB active is exactly
+    # mitigated_at is None.
     out = []
     for it in reversed(items):
-        if it.active:
+        if it.mitigated_at is None:
             out.append(it)
             if len(out) == n:
                 break
@@ -315,7 +317,7 @@ class MarketReader:
 
             # -- 1. mitigation of levels created before t -------------------
             for g in fvgs:
-                if g.active and g.created_at < t:
+                if g.mitigated_at is None and g.created_at < t:
                     if t - g.created_at > cfg.max_level_age:
                         g.mitigated_at = t
                     elif g.direction == 1 and low_t <= g.bottom:
@@ -323,7 +325,7 @@ class MarketReader:
                     elif g.direction == -1 and high_t >= g.top:
                         g.mitigated_at = t
             for ob in obs:
-                if ob.active and ob.created_at < t:
+                if ob.mitigated_at is None and ob.created_at < t:
                     if t - ob.created_at > cfg.max_level_age:
                         ob.mitigated_at = t
                     elif ob.direction == 1 and close_t < ob.bottom:
@@ -333,7 +335,8 @@ class MarketReader:
 
             # -- 2. liquidity pool interaction (sweep / clear) --------------
             for p in pools:
-                if not p.active or p.created_at >= t:
+                if p.swept_at is not None or p.cleared_at is not None \
+                        or p.created_at >= t:
                     continue
                 if t - p.created_at > cfg.max_pool_age:
                     p.cleared_at = t
@@ -462,9 +465,11 @@ class MarketReader:
             # Without this every bar rescans every structure ever
             # created — quadratic on a 10k-bar M5 frame.
             if t % 128 == 127:
-                pools[:] = [p for p in pools if p.active]
-                fvgs[:] = [g for g in fvgs if g.active]
-                obs[:] = [o for o in obs if o.active]
+                pools[:] = [p for p in pools
+                            if p.swept_at is None
+                            and p.cleared_at is None]
+                fvgs[:] = [g for g in fvgs if g.mitigated_at is None]
+                obs[:] = [o for o in obs if o.mitigated_at is None]
                 flips[:] = [f for f in flips if f.active]
                 for _sw in (swing_highs, swing_lows):
                     _keep_from = 0
@@ -586,7 +591,8 @@ class MarketReader:
                   t: int, atr_t: float, cfg: ReaderConfig) -> None:
         tol = cfg.pool_merge_tol_atr * atr_t
         for p in pools:
-            if p.active and p.side == side and abs(p.price - price) <= tol:
+            if p.swept_at is None and p.cleared_at is None \
+                    and p.side == side and abs(p.price - price) <= tol:
                 p.strength += 1
                 p.price = max(p.price, price) if side == "bsl" else min(p.price, price)
                 return
@@ -631,10 +637,12 @@ class MarketReader:
         # heapq nsmallest/nlargest are documented equivalent
         # to sorted(...)[:6] including tie order (perf3).
         above = _nsmallest(
-            6, (p for p in pools if p.active and p.price > close),
+            6, (p for p in pools if p.swept_at is None
+                and p.cleared_at is None and p.price > close),
             key=_POOL_PRICE)
         below = _nlargest(
-            6, (p for p in pools if p.active and p.price < close),
+            6, (p for p in pools if p.swept_at is None
+                and p.cleared_at is None and p.price < close),
             key=_POOL_PRICE)
 
         # dealing range from confirmed swings inside the lookback

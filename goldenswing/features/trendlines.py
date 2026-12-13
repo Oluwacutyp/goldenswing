@@ -44,7 +44,7 @@ from .config import FeatureConfig
 from .state import Trendline, TrendlineEvent, TrendlinesState
 
 
-@dataclass
+@dataclass(slots=True)
 class _Line:
     direction: int
     i1: int
@@ -63,12 +63,10 @@ class _Line:
 
     def snapshot(self, state: str | None = None) -> Trendline:
         return Trendline(
-            direction=self.direction, anchor1_index=self.i1,
-            anchor1_price=self.p1, anchor2_index=self.i2,
-            anchor2_price=self.p2, slope=self.slope,
-            created_at=self.created_at, touches=self.touches,
-            last_touch_at=self.last_touch_at,
-            state=state or self.state)
+            self.direction, self.i1, self.p1, self.i2,
+            self.p2, self.slope, self.created_at,
+            self.touches, self.last_touch_at,
+            state or self.state)
 
 
 class _Builder:
@@ -239,17 +237,21 @@ class _Builder:
         events: list[TrendlineEvent] = []
         snapshot: list[Trendline] = []
         survivors: list[_Line] = []
+        close_t, low_t, high_t = \
+            self.close[t], self.low[t], self.high[t]
+        max_age = self.cfg.tl_max_age
+        max_drift = self.cfg.tl_max_drift_atr * atr
         for ln in self.lines:
-            lp = ln.price_at(t)
-            if t - ln.created_at > self.cfg.tl_max_age \
-                    or abs(self.close[t] - lp) > self.cfg.tl_max_drift_atr * atr:
+            lp = ln.p1 + ln.slope * (t - ln.i1)
+            if t - ln.created_at > max_age \
+                    or abs(close_t - lp) > max_drift:
                 continue                    # EXPIRED, silently
             if ln.direction == 1:
-                broken = self.close[t] < lp - tol
-                near = self.low[t] <= lp + tol and not broken
+                broken = close_t < lp - tol
+                near = low_t <= lp + tol and not broken
             else:
-                broken = self.close[t] > lp + tol
-                near = self.high[t] >= lp - tol and not broken
+                broken = close_t > lp + tol
+                near = high_t >= lp - tol and not broken
             if broken:
                 events.append(TrendlineEvent(
                     kind="break", direction=ln.direction, line_price=lp,
@@ -262,7 +264,7 @@ class _Builder:
                     ln.touches += 1
                     ln.last_touch_at = t
                     ln.state = "ACTIVE"
-                    rejection = (self.close[t] - lp) * ln.direction
+                    rejection = (close_t - lp) * ln.direction
                     kind = "bounce" if rejection >= 0.25 * atr else "touch"
                     events.append(TrendlineEvent(
                         kind=kind, direction=ln.direction,

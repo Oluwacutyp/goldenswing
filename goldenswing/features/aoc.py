@@ -59,6 +59,7 @@ from operator import attrgetter
 from .config import FeatureConfig
 
 _PRICE_OF = attrgetter("price")
+_SCORE_OF = attrgetter("score")
 from .state import AOCMember, AOCState, AOCZone
 
 #: family -> base weight (see module docstring for the rationale)
@@ -77,6 +78,18 @@ _EQ_W = 0.5
 #: a cluster may never span more than this (ATR) — the anti-fusion cap
 _MAX_SPAN_ATR = 1.0
 
+#: Family bitmask (perf4): harvest mints only these eight
+#: families, so a cluster's distinct-family set is a mask;
+#: the sorted tuple per mask is precomputed once instead
+#: of a set + sort per cluster per bar.
+_FAMILY_BIT = {name: 1 << i for i, name in enumerate(
+    ("daily", "eq", "fib", "fvg", "ob", "pool",
+     "sd_zone", "trendline"))}
+_FAMILY_TUPLES = tuple(
+    tuple(name for name, bit in _FAMILY_BIT.items()
+          if mask & bit)
+    for mask in range(256))
+
 
 def _recency(age: int, half_life: float) -> float:
     # half_life 0 crashed, negative made recency explode past 1
@@ -91,7 +104,8 @@ def _recency(age: int, half_life: float) -> float:
     return 0.5 + 0.5 * (2.0 ** (-age / half_life))
 
 
-def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
+def harvest(s, fs, cfg: FeatureConfig, t: int,
+            _rec_cache: dict | None = None) -> list[AOCMember]:
     """Every live level at bar ``t`` as (family, price, weight,
     recency).
 
@@ -111,7 +125,27 @@ def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
     # Inlined add() (perf3): identical guards/arithmetic, no
     # per-level closure call.  inf/negative levels and inf
     # weights minted inf-score zones — refused as before.
+    cache_get = _rec_cache.get if _rec_cache is not None \
+        else None
+
     def _rec(created_at) -> float | None:
+        # Recency is a pure function of age (perf4): the
+        # compute loop shares one cache across bars, so
+        # the pow runs once per distinct age, not once
+        # per member per bar.  Identical float result.
+        # Int created_at (every real structure) skips the
+        # float()/isfinite guards — age is a finite int.
+        if type(created_at) is int:
+            if not hl_ok:
+                return 0.5
+            age = max(t - created_at, 0)
+            if cache_get is not None:
+                rec = cache_get(age)
+                if rec is None:
+                    rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                    _rec_cache[age] = rec
+                return rec
+            return 0.5 + 0.5 * (2.0 ** (-age / hl))
         try:
             age = t - float(created_at)
         except (TypeError, ValueError):
@@ -120,6 +154,12 @@ def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
             return 0.5
         if age < 0:
             age = 0.0
+        if cache_get is not None:
+            rec = cache_get(age)
+            if rec is None:
+                rec = 0.5 + 0.5 * (2.0 ** (-age / hl))
+                _rec_cache[age] = rec
+            return rec
         return 0.5 + 0.5 * (2.0 ** (-age / hl))
 
     # liquidity pools (the list holds only pools live at this bar)
@@ -134,8 +174,8 @@ def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
                 continue
             rec = _rec(pool.created_at)
             if rec is not None:
-                append(AOCMember(family="pool", price=float(price),
-                                 weight=weight, recency=rec))
+                append(AOCMember("pool", float(price),
+                                 weight, rec))
 
     # supply / demand zones (the full live list, not just the nearest)
     for z in fs.zones.active:
@@ -145,9 +185,9 @@ def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
         rec = _rec(z.created_at)
         if rec is not None:
             append(AOCMember(
-                family="sd_zone", price=float(price),
-                weight=_ZONE_FRESH_W if z.freshness == "fresh"
-                else _ZONE_TESTED_W, recency=rec))
+                "sd_zone", float(price),
+                _ZONE_FRESH_W if z.freshness == "fresh"
+                else _ZONE_TESTED_W, rec))
 
     # order blocks and fair value gaps (the lists hold only the
     # structures live at this bar — see the contract above)
@@ -157,47 +197,47 @@ def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
             continue
         rec = _rec(ob.created_at)
         if rec is not None:
-            append(AOCMember(family="ob", price=float(price),
-                             weight=_OB_W, recency=rec))
+            append(AOCMember("ob", float(price),
+                             _OB_W, rec))
     for g in s.active_fvgs:
         price = g.midpoint
         if not (isfinite(price) and price > 0):
             continue
         rec = _rec(g.created_at)
         if rec is not None:
-            append(AOCMember(family="fvg", price=float(price),
-                             weight=_FVG_W, recency=rec))
+            append(AOCMember("fvg", float(price),
+                             _FVG_W, rec))
 
     # trendlines — the line's value AT this bar, live lines only
     for ln in fs.trendlines.active:
         if ln.state not in ("FORMING", "ACTIVE"):
             continue
-        price = ln.price_at(t)
+        price = ln.anchor1_price + ln.slope * (t - ln.anchor1_index)
         if not (isfinite(price) and price > 0):
             continue
         rec = _rec(ln.created_at)
         if rec is not None:
             append(AOCMember(
-                family="trendline", price=float(price),
-                weight=_TL_ACTIVE_W if ln.state == "ACTIVE"
-                else _TL_FORMING_W, recency=rec))
+                "trendline", float(price),
+                _TL_ACTIVE_W if ln.state == "ACTIVE"
+                else _TL_FORMING_W, rec))
 
     # Fib levels of the current leg (timeless while the leg is current)
     for _frac, price in fs.fib.levels:
         if isfinite(price) and price > 0:
-            append(AOCMember(family="fib", price=float(price),
-                             weight=_FIB_W, recency=1.0))
+            append(AOCMember("fib", float(price),
+                             _FIB_W, 1.0))
 
     # daily swings (today's agreed pivots) and the dealing-range EQ
     for price in (s.daily_swing_high, s.daily_swing_low):
         if price is not None and isfinite(price) and price > 0:
-            append(AOCMember(family="daily", price=float(price),
-                             weight=_DAILY_W, recency=1.0))
+            append(AOCMember("daily", float(price),
+                             _DAILY_W, 1.0))
     if isfinite(s.range_high) and isfinite(s.range_low):
         price = 0.5 * (s.range_high + s.range_low)
         if isfinite(price) and price > 0:
-            append(AOCMember(family="eq", price=float(price),
-                             weight=_EQ_W, recency=1.0))
+            append(AOCMember("eq", float(price),
+                             _EQ_W, 1.0))
 
     return out
 
@@ -207,13 +247,21 @@ def cluster(levels: list[AOCMember], tol: float,
     """Greedy price-ordered clustering: a level joins the open cluster
     when it sits within ``tol`` of the last member, unless that would
     push the cluster wider than ``max_span``."""
-    if not (math.isfinite(tol) and tol >= 0
-            and math.isfinite(max_span) and max_span >= 0):
-        return []
     isfinite = math.isfinite
     levels = [m for m in levels
               if isfinite(m.price) and m.price > 0
               and isfinite(m.weight) and isfinite(m.recency)]
+    return _cluster_valid(levels, tol, max_span)
+
+
+def _cluster_valid(levels, tol, max_span):
+    # The greedy sweep itself (perf4 split): harvest's
+    # members are already finite/positive by construction,
+    # so the compute loop skips cluster()'s re-validation
+    # filter; tol/max_span are still checked here.
+    if not (math.isfinite(tol) and tol >= 0
+            and math.isfinite(max_span) and max_span >= 0):
+        return []
     clusters: list[list[AOCMember]] = []
     for m in sorted(levels, key=_PRICE_OF):
         if clusters and m.price - clusters[-1][-1].price <= tol \
@@ -225,25 +273,30 @@ def cluster(levels: list[AOCMember], tol: float,
 
 
 def _zone_of(members: list[AOCMember],
-             fams: tuple | None = None) -> AOCZone:
+             fams: tuple | None = None,
+             _sorted: bool = False) -> AOCZone:
     # sum() over list comps (perf3): CPython's float sum is
     # Neumaier-compensated — a hand += loop rounds
     # differently in the last ulp, so the sums stay sum().
     sw = sum([m.weight * m.recency for m in members])
     cw = sum([m.weight * m.recency * m.price
               for m in members])
-    top = bottom = members[0].price
-    for m in members:
-        if m.price > top:
-            top = m.price
-        elif m.price < bottom:
-            bottom = m.price
+    if _sorted:
+        # Cluster members are price-ordered: the ends ARE
+        # the extremes (identical values to the scan).
+        bottom, top = members[0].price, members[-1].price
+    else:
+        top = bottom = members[0].price
+        for m in members:
+            if m.price > top:
+                top = m.price
+            elif m.price < bottom:
+                bottom = m.price
     center = cw / sw if sw > 0 else members[0].price
     if fams is None:
         fams = tuple(sorted({m.family for m in members}))
-    return AOCZone(center=center, top=top, bottom=bottom,
-                   width=top - bottom, families=fams, score=sw,
-                   members=tuple(members))
+    return AOCZone(center, top, bottom, top - bottom,
+                   fams, sw, tuple(members))
 
 
 def compute(df, states, cfg: FeatureConfig,
@@ -253,6 +306,10 @@ def compute(df, states, cfg: FeatureConfig,
     filled); the engine attaches the result afterwards."""
     n = len(states)
     out: list[AOCState] = []
+    rec_cache: dict = {}
+    family_bit = _FAMILY_BIT
+    family_tuples = _FAMILY_TUPLES
+    min_families = cfg.aoc_min_families
     for t in range(n):
         s = states[t]
         if not (math.isfinite(s.atr) and s.atr > 0):
@@ -262,19 +319,31 @@ def compute(df, states, cfg: FeatureConfig,
         tol = cfg.aoc_tol_atr * atr_t
         max_span = _MAX_SPAN_ATR * atr_t
         zones: list[AOCZone] = []
-        for members in cluster(harvest(s, feature_sets[t], cfg, t),
-                               tol, max_span):
-            fams = {m.family for m in members}
-            if len(fams) >= cfg.aoc_min_families:
-                zones.append(_zone_of(members,
-                                      tuple(sorted(fams))))
-        zones.sort(key=lambda z: z.score, reverse=True)
+        for members in _cluster_valid(
+                harvest(s, feature_sets[t], cfg, t, rec_cache),
+                tol, max_span):
+            mask = 0
+            for m in members:
+                mask |= family_bit[m.family]
+            if mask.bit_count() >= min_families:
+                zones.append(_zone_of(
+                    members, family_tuples[mask], True))
+        zones.sort(key=_SCORE_OF, reverse=True)
         zones = zones[:cfg.aoc_max_zones] if cfg.aoc_max_zones > 0 else []
         close = s.close if math.isfinite(s.close) else float("nan")
-        above = min((z for z in zones if z.center > close),
-                    key=lambda z: z.center, default=None)
-        below = max((z for z in zones if z.center < close),
-                    key=lambda z: z.center, default=None)
+        # Nearest above/below in one pass (perf4): strict
+        # comparisons keep the first zone on a center tie,
+        # exactly min()/max() over the score-ordered list.
+        above = below = None
+        for z in zones:
+            if z.center > close and (above is None
+                                     or z.center
+                                     < above.center):
+                above = z
+            elif z.center < close and (below is None
+                                       or z.center
+                                       > below.center):
+                below = z
         out.append(AOCState(
             zones=tuple(zones),
             above=above, below=below,

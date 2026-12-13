@@ -44,6 +44,7 @@ levels — never a synthesized POC.
 """
 from __future__ import annotations
 
+import bisect
 import math
 
 import numpy as np
@@ -52,6 +53,7 @@ import pandas as pd
 from . import day_context
 from .volume_profile import MIN_BARS, PROFILE_BINS, VALUE_AREA_PCT
 from .volume_profile import profile_histogram as _shared_histogram
+from .volume_profile import profile_histogram_arrays as _shared_histogram_arrays
 
 #: The volume basis of every profile in this engine:
 #: MT5's volume column is tick volume.  Named on every
@@ -131,6 +133,15 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
     total = float(bin_vol.sum())
     if not math.isfinite(total) or total <= 0:
         return absent
+    return _value_area_core(centers, bin_vol, total, va_pct)
+
+
+def _value_area_core(centers, bin_vol, total, va_pct):
+    # The accumulation itself (perf4 split): callers that
+    # already hold a validated histogram (the developing
+    # series) skip re-validating 24 bins per bar; the
+    # arithmetic — numpy total/argmax/argsort, list
+    # accumulation in argsort order — is verbatim.
     poc = float(centers[int(np.argmax(bin_vol))])
     order = np.argsort(bin_vol)[::-1]
     # List reads (perf3): identical accumulation order and
@@ -180,6 +191,13 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
             or (np.diff(edges) <= 0).any() \
             or float(bin_vol.max()) <= 0:
         return {"hvns": [], "lvns": []}
+    return _nodes_core(centers, bin_vol, edges)
+
+
+def _nodes_core(centers, bin_vol, edges):
+    # The extrema read itself (perf4 split, as
+    # _value_area_core): validated-histogram callers skip
+    # the numpy validation reduces per bar.
     n = len(bin_vol)
     # List reads (perf3): identical values/comparisons.
     vol_list = bin_vol.tolist()
@@ -191,34 +209,31 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
         if i == n or vol_list[i] != vol_list[start]:
             runs.append((start, i - 1, vol_list[start]))
             start = i
-    poc_vol = float(bin_vol.max()) if n else 0.0
+    poc_vol = max(vol_list) if n else 0.0
 
-    def _is_max(k: int) -> bool:
+    # Extrema inlined (perf4): identical comparisons,
+    # no per-run closure calls.
+    nruns = len(runs)
+    hvn_runs = []
+    for k in range(nruns):
         v = runs[k][2]
-        left = runs[k - 1][2] if k > 0 else None
-        right = runs[k + 1][2] if k + 1 < len(runs) else None
-        return (left is None or v > left) \
-            and (right is None or v > right)
-
-    def _is_min(k: int) -> bool:
-        v = runs[k][2]
-        left = runs[k - 1][2] if k > 0 else None
-        right = runs[k + 1][2] if k + 1 < len(runs) else None
-        return (left is None or v < left) \
-            and (right is None or v < right)
+        if v >= HVN_MIN_SHARE * poc_vol \
+                and (k == 0 or v > runs[k - 1][2]) \
+                and (k + 1 == nruns or v > runs[k + 1][2]):
+            hvn_runs.append(k)
 
     def _price(k: int) -> float:
         s, e, _v = runs[k]
         return centers_list[(s + e) // 2]
 
-    hvn_runs = [k for k in range(len(runs))
-                if _is_max(k)
-                and runs[k][2] >= HVN_MIN_SHARE * poc_vol]
     hvns = [_price(k) for k in hvn_runs]
     lvns: list[dict] = []
-    for k in range(len(runs)):
-        if not _is_min(k) \
-                or runs[k][2] > LVN_MAX_SHARE * poc_vol:
+    for k in range(nruns):
+        v = runs[k][2]
+        if v > LVN_MAX_SHARE * poc_vol \
+                or not ((k == 0 or v < runs[k - 1][2])
+                        and (k + 1 == nruns
+                             or v < runs[k + 1][2])):
             continue
         below = [r for r in hvn_runs if r < k]
         above = [r for r in hvn_runs if r > k]
@@ -331,6 +346,32 @@ class DevelopingSeries:
             self._day_rank[i] = len(bucket)
             bucket.append(i)
         self._cache: dict[int, dict] = {}
+        self._hist: dict[int, tuple] = {}
+        # Perf4: day_key strings + the high/low/volume
+        # columns extracted ONCE.  _compute used to slice
+        # the day frame (iloc) and re-extract its columns
+        # through pandas on every bar read — the auction /
+        # reversion scans' top cost.  The extraction is the
+        # histogram's own conversion; any shape it refuses
+        # (missing/duplicate columns, non-numeric values)
+        # leaves _cols None and _compute takes the original
+        # frame path verbatim, statuses included.
+        self._day_key_strs = [
+            key.date().isoformat()
+            if hasattr(key, "date") else None
+            for key in self._keys]
+        self._cols = None
+        if frame is not None and {"high", "low", "volume"} \
+                .issubset(frame.columns) \
+                and not frame.columns.duplicated().any():
+            try:
+                cols = frame[["high", "low", "volume"]] \
+                    .to_numpy(dtype=float)
+                if cols.ndim == 2 and cols.shape[1] == 3:
+                    self._cols = (cols[:, 0], cols[:, 1],
+                                  cols[:, 2])
+            except (TypeError, ValueError):
+                self._cols = None
 
     def day_positions(self, j: int) -> list[int]:
         """Frame positions of bar ``j``'s trading day, up
@@ -367,8 +408,7 @@ class DevelopingSeries:
                     "hvns": [], "lvns": [], "migration": None,
                     "prev": None, "status": "no frame"}
         key = self._keys[j]
-        day_key = (key.date().isoformat()
-                   if hasattr(key, "date") else None)
+        day_key = self._day_key_strs[j]
         base = {"day_key": day_key, "bars": 0, "poc": None,
                 "vah": None, "val": None, "bin_width": None,
                 "volume_basis": VOLUME_BASIS,
@@ -376,25 +416,119 @@ class DevelopingSeries:
                 "prev": None}
         if frame is None or j < 0 or j >= self.n:
             return {**base, "status": "no frame"}
-        pos = self.day_positions(j)
-        # A contiguous day slice is the same rows in the
-        # same order without the fancy-index copy.
-        day = frame.iloc[pos[0]:j + 1] \
-            if pos and pos[-1] == j \
-            and pos[-1] - pos[0] == len(pos) - 1 \
-            else frame.iloc[pos]
-        base["bars"] = len(day)
-        if len(day) < MIN_BARS:
+        # Day membership without copying the position list
+        # (perf4): bucket + rank are day_positions' own
+        # contents; the undated frame is one day 0..j and a
+        # NaT bar belongs to no day (empty, as before).
+        if key is None:
+            pos = list(range(j + 1)) if self._undated else []
+            first = 0
+            count = len(pos)
+            contiguous = bool(pos)
+        else:
+            bucket = self._day_pos[key]
+            count = self._day_rank[j] + 1
+            first = bucket[0]
+            pos = bucket[:count]
+            contiguous = pos[-1] - first == count - 1
+        base["bars"] = count
+        if count < MIN_BARS:
             return {**base, "status": "insufficient bars"}
         if not {"high", "low", "volume"}.issubset(
                 frame.columns):
             return {**base, "status": "missing columns"}
-        hist, status = _shared_histogram(day)
+        if self._cols is not None:
+            high, low, volume = self._cols
+            hist = status = None
+            # Incremental histogram (perf4): when the
+            # previous bar's day histogram is already
+            # computed and this bar does not extend the
+            # day's range, the edges/centers are unchanged
+            # and the bin volumes are the previous list
+            # plus this bar's share appended LAST — the
+            # identical per-bin addition sequence the full
+            # construction performs in bar order, so the
+            # floats are bit-identical.  A range-extending
+            # or corrupt bar, or a previous bar not yet
+            # computed (out-of-order reads), takes the full
+            # construction below.
+            prev_hist = self._hist.get(j - 1) \
+                if contiguous and first < j else None
+            if prev_hist is not None:
+                lo, hi, centers, centers_list, \
+                    prev_vol, edges = prev_hist
+                hj, lj, vj = (float(high[j]), float(low[j]),
+                              float(volume[j]))
+                if math.isfinite(hj) and math.isfinite(lj) \
+                        and math.isfinite(vj) and vj >= 0 \
+                        and lj > 0 and hj >= lj \
+                        and lj >= lo and hj <= hi:
+                    bin_vol_list = list(prev_vol)
+                    a = bisect.bisect_left(centers_list, lj)
+                    b = bisect.bisect_right(
+                        centers_list, hj) - 1
+                    if a <= b:
+                        share = vj / (b - a + 1)
+                        for k in range(a, b + 1):
+                            bin_vol_list[k] += share
+                    else:
+                        mid = (lj + hj) / 2.0
+                        k = bisect.bisect_left(
+                            centers_list, mid)
+                        if k <= 0:
+                            idx = 0
+                        elif k >= len(centers_list):
+                            idx = len(centers_list) - 1
+                        else:
+                            idx = k - 1 \
+                                if abs(centers_list[k - 1]
+                                       - mid) \
+                                <= abs(centers_list[k] - mid) \
+                                else k
+                        bin_vol_list[idx] += vj
+                    hist = (centers,
+                            np.asarray(bin_vol_list,
+                                       dtype=float),
+                            edges)
+                    status = "ok"
+                    self._hist[j] = (lo, hi, centers,
+                                     centers_list,
+                                     bin_vol_list, edges)
+            if hist is None:
+                if contiguous:
+                    hist, status = \
+                        _shared_histogram_arrays(
+                            high[first:j + 1],
+                            low[first:j + 1],
+                            volume[first:j + 1])
+                else:
+                    hist, status = \
+                        _shared_histogram_arrays(
+                            high[pos], low[pos], volume[pos])
+                if hist is not None:
+                    centers, bin_vol, edges = hist
+                    self._hist[j] = (
+                        float(edges[0]), float(edges[-1]),
+                        centers, centers.tolist(),
+                        bin_vol.tolist(), edges)
+        else:
+            # A contiguous day slice is the same rows in
+            # the same order without the fancy-index copy.
+            day = frame.iloc[first:j + 1] \
+                if pos and contiguous \
+                else frame.iloc[pos]
+            hist, status = _shared_histogram(day)
         if hist is None:
             return {**base, "status": status}
         centers, bin_vol, edges = hist
-        va = value_area(centers, bin_vol)
-        nd = nodes(centers, bin_vol, edges)
+        # The shared construction already validated this
+        # histogram (finite, non-negative, positive total,
+        # strictly increasing edges) — the cores skip
+        # re-validating it per bar (perf4).
+        va = _value_area_core(centers, bin_vol,
+                              float(bin_vol.sum()),
+                              VALUE_AREA_PCT)
+        nd = _nodes_core(centers, bin_vol, edges)
         bin_width = float(edges[1] - edges[0])
         state = {**base, "status": "ok",
                  "poc": va["poc"], "vah": va["vah"],
