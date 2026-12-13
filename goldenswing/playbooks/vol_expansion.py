@@ -82,6 +82,7 @@ class _VolExpansionBase(Playbook):
 
     def __init__(self) -> None:
         self._processed = -1  # last bar run through live_signal
+        self._processed_ts = None  # its timestamp (sliding frames)
         # Threaded by the runner per scan (see the module
         # docstring).  Defaults are the bare/research path:
         # formation on the family's home clock, no snapshot.
@@ -91,15 +92,42 @@ class _VolExpansionBase(Playbook):
     def set_formation_tf(self, tf) -> None:
         """The formation clock of the scan about to run:
         the frame handed to live_signal is this TF's."""
-        if tf:
-            self._tf = str(tf)
+        # Only the family's formation clocks: a junk clock
+        # would silently re-label the scan's geometry.
+        if isinstance(tf, str) and tf in _vol.FORMATION_TFS:
+            self._tf = tf
 
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot (a
         dict in live/situation.py's schema, or None)."""
-        self._situation = snapshot
+        self._situation = snapshot if isinstance(snapshot, dict) \
+            else None
 
     # -- corroboration ---------------------------------------
+
+    @staticmethod
+    def _snapshot_applies(snap, df, j) -> bool:
+        created = snap.get("created_at")
+        if created is None:
+            return True
+        try:
+            import pandas as pd
+            created_ts = pd.Timestamp(created)
+            bar_ts = pd.Timestamp(df.index[j])
+            if created_ts.tzinfo is None:
+                created_ts = created_ts.tz_localize("UTC")
+            if bar_ts.tzinfo is None:
+                bar_ts = bar_ts.tz_localize("UTC")
+            if len(df) >= 2:
+                diffs = df.index.to_series().diff().dropna()
+                diffs = diffs[diffs > pd.Timedelta(0)]
+                duration = diffs.median() if len(diffs) \
+                    else pd.Timedelta(hours=1)
+            else:
+                duration = pd.Timedelta(hours=1)
+        except Exception:  # noqa: BLE001 — unparseable stamp
+            return False
+        return bool(bar_ts >= created_ts - 2 * duration)
 
     def _corroboration(self, df, j: int) -> dict | None:
         """The multi-timeframe corroboration read (see the
@@ -109,21 +137,34 @@ class _VolExpansionBase(Playbook):
         signal, and the scan's no_setup record is the
         abstention."""
         snap = self._situation
-        if isinstance(snap, dict):
-            per_tf = snap.get("per_tf") or {}
-            # SPEC §6.2 names the formation TF's phase among
-            # the family's situation inputs: it rides on the
-            # corroboration record as context (the bedrock
-            # structure vocabulary — on the no-snapshot path
-            # below, the phase read IS the corroboration).
-            own = per_tf.get(self._tf) or {}
-            phase = own.get("structure_phase")
-            for tf in sorted(per_tf):
+        # Causality (vol lane audit): a timestamped snapshot
+        # is the market state AS OF its creation — applying
+        # it to bars long before that is lookahead (a future
+        # contracting read minting a past hypothesis).
+        # Bars older than two formation bars before the
+        # snapshot take the causal frame-structure read
+        # below; a snapshot inside its window that does not
+        # corroborate still blocks (no fallback shopping).
+        # An untimestamped snapshot is the caller's assertion
+        # that it applies to the scan (research fixtures).
+        if isinstance(snap, dict) and df is not None \
+                and self._snapshot_applies(snap, df, j):
+            per_tf = snap.get("per_tf")
+            if not isinstance(per_tf, dict):
+                return None
+            own = per_tf.get(self._tf)
+            phase = own.get("structure_phase") \
+                if isinstance(own, dict) else None
+            for tf in sorted(k for k in per_tf
+                             if isinstance(k, str)):
                 if tf == self._tf:
                     continue
-                state = per_tf.get(tf) or {}
-                vol = state.get("volatility") or {}
-                if vol.get("atr_state") == "contracting":
+                state = per_tf.get(tf)
+                if not isinstance(state, dict):
+                    continue
+                vol = state.get("volatility")
+                if isinstance(vol, dict) \
+                        and vol.get("atr_state") == "contracting":
                     return {"source": "situation",
                             "by_tf": tf,
                             "formation_phase": phase,
@@ -152,10 +193,15 @@ class _VolExpansionBase(Playbook):
         says which).  None when no sequence is live.  The
         runner journals arm transitions from this read; the
         read itself is pure."""
-        if df is None or len(df) < 2:
+        try:
+            if df is None or len(df) < 2:
+                return None
+        except TypeError:
             return None
         j = len(df) - 1
         prep = _vol.PreparedFrame(df)
+        if not prep.clock_ok:
+            return None
         seq = _vol.sequence_at(prep, j)
         if seq is None or seq["phase"] not in (
                 "coil", "triggered"):
@@ -205,11 +251,28 @@ class _VolExpansionBase(Playbook):
                 yield j, sig
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, (int,)) \
+                or t < 0 or t >= len(df):
             return []
-        out = [sig for _j, sig in
-               self._scan(df, self._processed + 1, t)]
+        # Timestamp cursor: an index cursor dies on a
+        # sliding capped frame (t pins at cap-1 and every
+        # later bar compares <= processed).  Scan bars
+        # after the last processed TIMESTAMP; legacy
+        # index-only state falls back to the index.
+        start = self._processed + 1
+        if self._processed_ts is not None:
+            start = t + 1
+            for k in range(t + 1):
+                if str(df.index[k]) > self._processed_ts:
+                    start = k
+                    break
+        elif t <= self._processed:
+            start = 0  # frame replaced/slid under the cursor
+        out = [sig for _j, sig in self._scan(df, start, t)] \
+            if start <= t else []
         self._processed = t
+        self._processed_ts = str(df.index[t])
         return out
 
     def candidates(self, ctx: EngineContext,
@@ -233,8 +296,13 @@ class _VolExpansionBase(Playbook):
         ones; it never invents a trade).
         """
         mode = exit_mode or self.default_exit_mode
-        df = ctx.df
-        if df is None or len(df) < 60:
+        if mode not in ("control", "ladder"):
+            return []
+        df = getattr(ctx, "df", None)
+        try:
+            if df is None or len(df) < 60:
+                return []
+        except TypeError:
             return []
         out: list[Candidate] = []
         exits = (ExitConfig(nina_ladder=True)
@@ -255,10 +323,21 @@ class _VolExpansionBase(Playbook):
         return out
 
     def export_state(self) -> dict:
-        return {"processed": self._processed}
+        return {"processed": self._processed,
+                "processed_ts": self._processed_ts}
 
     def import_state(self, state: dict) -> None:
-        self._processed = int((state or {}).get("processed", -1))
+        # Total: corrupt persisted state resets the cursor
+        # (re-scan is safe; a crash loop is not).
+        if not isinstance(state, dict):
+            self._processed, self._processed_ts = -1, None
+            return
+        raw = state.get("processed", -1)
+        self._processed = raw if isinstance(raw, int) \
+            and not isinstance(raw, bool) and raw >= -1 else -1
+        ts = state.get("processed_ts")
+        self._processed_ts = ts if isinstance(ts, str) and ts \
+            else None
 
     # -- shared signal construction ---------------------------
 
@@ -384,6 +463,8 @@ class VolExpansionEscapePlaybook(_VolExpansionBase):
         if corr is None:
             return None
         geo = _vol.escape_geometry(prep, seq)
+        if geo is None:
+            return None
         d = int(seq["direction"])
         a = int(seq["event_bar"])
         score = 64.0 + (4.0 if prep.body_dominated(a, d)
@@ -449,6 +530,8 @@ class VolFailedExpansionPlaybook(_VolExpansionBase):
         if corr is None:
             return None
         geo = _vol.failed_geometry(prep, seq)
+        if geo is None:
+            return None
         d = int(seq["direction"])      # the escape's direction
         r = int(seq["event_bar"])
         score = 62.0 + (4.0 if prep.body_dominated(r, -d)

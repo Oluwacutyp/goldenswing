@@ -66,4 +66,5 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
                            "atr_state": atr_state},
             "structure_phase": phase,
         }
-    return {"situation_id": feed_snapshot_id(as_of), "per_tf": per_tf}
+    return {"situation_id": feed_snapshot_id(as_of),
+            "created_at": as_of.isoformat(), "per_tf": per_tf}

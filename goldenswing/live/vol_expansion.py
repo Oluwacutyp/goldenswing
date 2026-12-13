@@ -53,7 +53,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ..features.common import rolling_mean, rolling_std
+from ..features.common import ohlcv_arrays, rolling_mean, rolling_std
 from ..features.config import FeatureConfig
 from .atr_regime import wilder_atr_series as _atr_series
 from .displacement import DISP_BODY_WICK_MIN
@@ -99,6 +99,25 @@ TRIGGER_PENETRATION_ATR = 0.25
 STOP_BUFFER_ATR = 0.25
 
 
+def _idx_ok(j, n) -> bool:
+    return (isinstance(j, (int, np.integer))
+            and not isinstance(j, bool) and 0 <= int(j) < n)
+
+
+def _dir_ok(direction) -> bool:
+    return (isinstance(direction, (int, np.integer))
+            and not isinstance(direction, bool)
+            and int(direction) in (1, -1))
+
+
+def _fin_pos(x) -> bool:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return False
+    return bool(np.isfinite(v) and v > 0)
+
+
 # ------------------------------------------------------------------
 # series preparation (the organs' own formulas, per bar)
 # ------------------------------------------------------------------
@@ -117,13 +136,40 @@ class PreparedFrame:
 
     def __init__(self, frame: pd.DataFrame, *,
                  cfg: FeatureConfig | None = None):
-        cfg = cfg or FeatureConfig()
+        cfg = cfg if isinstance(cfg, FeatureConfig) \
+            else FeatureConfig()
+        # Degenerate-input contract (vol lane audit): a
+        # corrupt bar (non-finite, non-positive, or
+        # geometrically impossible OHLC) is ABSENT data,
+        # never evidence — the features seam maps it to
+        # all-NaN and the valid mask gates every read that
+        # would otherwise mint a coil/trigger/geometry from
+        # it.  A missing/non-numeric column, a non-frame,
+        # or a non-datetime / unsorted / duplicate clock is
+        # absent too: position-order reads on a broken clock
+        # are lookahead by another name.  Clean frames pass
+        # through byte-identical (situation parity pinned).
+        if not isinstance(frame, pd.DataFrame):
+            frame = pd.DataFrame(
+                columns=["open", "high", "low", "close"])
         self.frame = frame
         self.n = len(frame)
-        self.o = frame["open"].to_numpy(dtype=float)
-        self.h = frame["high"].to_numpy(dtype=float)
-        self.l = frame["low"].to_numpy(dtype=float)
-        self.c = frame["close"].to_numpy(dtype=float)
+        idx = frame.index
+        self.clock_ok = bool(
+            isinstance(idx, pd.DatetimeIndex)
+            and idx.is_monotonic_increasing
+            and idx.is_unique)
+        try:
+            arrays = ohlcv_arrays(frame)
+        except Exception:  # noqa: BLE001 — corrupt frame is absent
+            arrays = {k: np.full(self.n, np.nan) for k in
+                      ("open", "high", "low", "close")}
+            arrays["valid"] = np.zeros(self.n, dtype=bool)
+        self.valid = np.asarray(arrays["valid"], dtype=bool)
+        self.o = arrays["open"]
+        self.h = arrays["high"]
+        self.l = arrays["low"]
+        self.c = arrays["close"]
         # Bollinger bandwidth (features/bollinger.compute's
         # own expressions): width / mid over (period, mult).
         mid = rolling_mean(self.c, cfg.bb_period)
@@ -133,8 +179,13 @@ class PreparedFrame:
         with np.errstate(invalid="ignore", divide="ignore"):
             bandwidth = (upper - lower) / mid
         # rolling_percentile's input: NaN bandwidth counts
-        # as 0.0 there (np.nan_to_num in bollinger.compute).
-        self._bw_input = np.nan_to_num(bandwidth, nan=0.0)
+        # as 0.0 there (np.nan_to_num in bollinger.compute)
+        # for the WINDOW's ranks; the bar's own bandwidth
+        # must be finite for a squeeze read (a corrupt bar
+        # has no bandwidth, it is not maximally squeezed).
+        self._bw = bandwidth
+        self._bw_input = np.nan_to_num(bandwidth, nan=0.0,
+                                       posinf=0.0, neginf=0.0)
         self._bb_window = int(cfg.bb_pct_window)
         self._squeeze_pct = float(cfg.bb_squeeze_pct)
         self._pct_cache: dict[int, float] = {}
@@ -167,7 +218,10 @@ class PreparedFrame:
                 wilder[j] = float(np.mean(tr[:j + 1])) \
                     if j >= 0 else np.nan
         self._atr = wilder
-        series = _atr_series(frame)  # Wilder baseline (one ruler)
+        clean = pd.DataFrame(
+            {"high": self.h, "low": self.l, "close": self.c},
+            index=frame.index)
+        series = _atr_series(clean)  # Wilder baseline (one ruler)
         self._atr_base = (series.to_numpy(dtype=float)
                           if len(series) == self.n
                           else np.full(self.n, np.nan))
@@ -179,6 +233,10 @@ class PreparedFrame:
         """Bandwidth percentile at bar ``j`` — reader/
         indicators.rolling_percentile's formula over the
         trailing window, NaN-bandwidth-as-zero input."""
+        if not self.clock_ok or not _idx_ok(j, self.n) \
+                or not np.isfinite(self._bw[j]):
+            return float("nan")
+        j = int(j)
         cached = self._pct_cache.get(j)
         if cached is not None:
             return cached
@@ -193,13 +251,18 @@ class PreparedFrame:
     def squeeze(self, j: int) -> bool:
         """The features organ's squeeze state at bar ``j``
         (bandwidth percentile below the squeeze floor)."""
-        if j < 0 or j >= self.n:
+        if not _idx_ok(j, self.n) or not self.valid[j]:
             return False
-        return bool(self.bw_percentile(j) < self._squeeze_pct)
+        pct = self.bw_percentile(j)
+        return bool(np.isfinite(pct)
+                    and pct < self._squeeze_pct)
 
     def atr(self, j: int) -> float | None:
-        value = self._atr[j] if 0 <= j < self.n else np.nan
-        return float(value) if np.isfinite(value) else None
+        if not self.clock_ok or not _idx_ok(j, self.n) \
+                or not self.valid[j]:
+            return None
+        value = self._atr[j]
+        return float(value) if _fin_pos(value) else None
 
     def atr_ratio(self, j: int) -> float | None:
         """ATR vs its trailing-100 median baseline at bar
@@ -207,6 +270,9 @@ class PreparedFrame:
         ``j``: this bar's Wilder ATR over the median of the
         last 100 finite atr_series values up to and
         including ``j``."""
+        if not _idx_ok(j, self.n):
+            return None
+        j = int(j)
         if j in self._ratio_cache:
             return self._ratio_cache[j]
         ratio: float | None = None
@@ -216,7 +282,7 @@ class PreparedFrame:
             window = window[np.isfinite(window)][-100:]
             if len(window):
                 baseline = float(np.median(window))
-                if baseline > 0:
+                if _fin_pos(baseline):
                     ratio = atr / baseline
         self._ratio_cache[j] = ratio
         return ratio
@@ -236,8 +302,11 @@ class PreparedFrame:
         """The displacement doctrine's candle read
         (DISP_BODY_WICK_MIN): the bar's body in
         ``direction`` is at least 1.5x its total wick."""
+        if not self.clock_ok or not _idx_ok(j, self.n) \
+                or not self.valid[j] or not _dir_ok(direction):
+            return False
         o, h, l, c = self.o[j], self.h[j], self.l[j], self.c[j]
-        body = (c - o) * direction
+        body = (c - o) * int(direction)
         if body <= 0:
             return False
         wick = (h - max(o, c)) + (min(o, c) - l)
@@ -261,8 +330,9 @@ def coil_ending_at(prep: PreparedFrame, end: int) -> dict | None:
     the body).  Geometry is the run's own high/low envelope
     — measured from the volatility state, never from a
     range object."""
-    if end < 0 or end >= prep.n or not prep.squeeze(end):
+    if not _idx_ok(end, prep.n) or not prep.squeeze(end):
         return None
+    end = int(end)
     start = end
     floor = max(0, end - MAX_COIL_BARS + 1)
     while start - 1 >= floor and prep.squeeze(start - 1):
@@ -290,7 +360,10 @@ def coil_ending_at(prep: PreparedFrame, end: int) -> dict | None:
         env_low = min(env_low, float(prep.l[k]))
     end = true_end
     run = end - start + 1
-    if run < MIN_COIL_BARS:
+    if run < MIN_COIL_BARS \
+            or not bool(prep.valid[start:end + 1].all()):
+        # A corrupt bar inside the coil voids the coil:
+        # its envelope/ATR read would be fabricated.
         return None
     if prep.atr_state(end) != "contracting":
         return None
@@ -299,7 +372,7 @@ def coil_ending_at(prep: PreparedFrame, end: int) -> dict | None:
         return None
     high = float(np.max(prep.h[start:end + 1]))
     low = float(np.min(prep.l[start:end + 1]))
-    if not high > low:
+    if not (_fin_pos(high) and _fin_pos(low) and high > low):
         return None
     return {
         "start": int(start), "end": int(end), "bars": int(run),
@@ -320,7 +393,12 @@ def _is_trigger(prep: PreparedFrame, g: int, coil: dict,
     """A displacement close beyond the coil: the close
     clears the edge by the penetration buffer (of the
     coil's own ATR) on a body-dominated bar."""
+    if not _dir_ok(direction) or not _idx_ok(g, prep.n) \
+            or not prep.valid[g] or not _fin_pos(coil.get("atr")):
+        return False
     edge = coil["high"] if direction > 0 else coil["low"]
+    if not _fin_pos(edge):
+        return False
     close = prep.c[g]
     if direction > 0:
         if not close > edge + TRIGGER_PENETRATION_ATR \
@@ -340,7 +418,12 @@ def _is_acceptance(prep: PreparedFrame, a: int, coil: dict,
     trade back inside the coil at all on the acceptance
     bar (the reaction doctrine: closes accepting beyond
     the range, not a poke through it)."""
+    if not _dir_ok(direction) or not _idx_ok(a, prep.n) \
+            or not prep.valid[a]:
+        return False
     edge = coil["high"] if direction > 0 else coil["low"]
+    if not _fin_pos(edge):
+        return False
     if direction > 0:
         return bool(prep.c[a] > edge and prep.l[a] >= edge)
     return bool(prep.c[a] < edge and prep.h[a] <= edge)
@@ -356,6 +439,10 @@ def _is_rejection(prep: PreparedFrame, a: int, coil: dict,
     it does not resolve the sequence — the window simply
     runs, and expiry without acceptance or rejection is
     drift, no hypothesis."""
+    if not _idx_ok(a, prep.n) or not prep.valid[a] \
+            or not (_fin_pos(coil.get("low"))
+                    and _fin_pos(coil.get("high"))):
+        return False
     return bool(coil["low"] < prep.c[a] < coil["high"])
 
 
@@ -383,8 +470,9 @@ def sequence_at(prep: PreparedFrame, j: int) -> dict | None:
     The most recent coil owns the read: an older coil is
     never resurrected once a newer one has formed.
     """
-    if j < 1 or j >= prep.n:
+    if not prep.clock_ok or not _idx_ok(j, prep.n) or j < 1:
         return None
+    j = int(j)
     coil = _latest_coil(prep, j)
     if coil is None:
         return None
@@ -394,6 +482,10 @@ def sequence_at(prep: PreparedFrame, j: int) -> dict | None:
         return {"phase": "coil", "coil": coil,
                 "direction": 0, "trigger_bar": None,
                 "event_bar": None, "extreme": None}
+    if not bool(prep.valid[e + 1:j + 1].all()):
+        # A corrupt bar after the coil could have been the
+        # trigger/resolution — unknown is not a sequence.
+        return None
     # Trigger scan: the first displacement close beyond
     # either edge inside the window after the coil.
     trigger_bar = None
@@ -424,6 +516,8 @@ def sequence_at(prep: PreparedFrame, j: int) -> dict | None:
         seg_h = float(np.max(prep.h[trigger_bar:a + 1]))
         seg_l = float(np.min(prep.l[trigger_bar:a + 1]))
         extreme = seg_h if direction > 0 else seg_l
+        if not _fin_pos(extreme):
+            return None
         if a == trigger_bar:
             continue
         if _is_acceptance(prep, a, coil, direction):
@@ -475,16 +569,34 @@ def escape_geometry(prep: PreparedFrame, seq: dict) -> dict:
     classic edge-projected objective can already be behind
     a late acceptance entry after a violent displacement;
     a target behind the entry is not an objective)."""
+    if not isinstance(seq, dict) \
+            or not isinstance(seq.get("coil"), dict) \
+            or not _dir_ok(seq.get("direction")) \
+            or not _idx_ok(seq.get("event_bar"), prep.n) \
+            or not prep.valid[seq["event_bar"]]:
+        return None
     coil = seq["coil"]
     d = int(seq["direction"])
     a = int(seq["event_bar"])
     edge = coil["high"] if d > 0 else coil["low"]
     entry = float(prep.c[a])
+    if not all(_fin_pos(coil.get(k)) for k in
+               ("high", "low", "width", "atr")) \
+            or not _fin_pos(edge) or not _fin_pos(entry):
+        return None
+    stop = float(edge - d * STOP_BUFFER_ATR * coil["atr"])
+    target = float(entry + d * coil["width"])
+    atr = prep.atr(a) or coil["atr"]
+    if not (_fin_pos(stop) and _fin_pos(target)
+            and _fin_pos(atr)
+            and (entry - stop) * d > 0
+            and (target - entry) * d > 0):
+        return None
     return {
         "entry": entry,
-        "stop": float(edge - d * STOP_BUFFER_ATR * coil["atr"]),
-        "targets": [float(entry + d * coil["width"])],
-        "atr": prep.atr(a) or coil["atr"],
+        "stop": stop,
+        "targets": [target],
+        "atr": atr,
         "edge": float(edge),
     }
 
@@ -502,21 +614,39 @@ def failed_geometry(prep: PreparedFrame, seq: dict) -> dict:
     objective).  The opposite edge is ahead by construction
     (the rejection close is inside the coil), so the list
     is never empty."""
+    if not isinstance(seq, dict) \
+            or not isinstance(seq.get("coil"), dict) \
+            or not _dir_ok(seq.get("direction")) \
+            or not _idx_ok(seq.get("event_bar"), prep.n) \
+            or not prep.valid[seq["event_bar"]] \
+            or not _fin_pos(seq.get("extreme")):
+        return None
     coil = seq["coil"]
+    if not all(_fin_pos(coil.get(k)) for k in
+               ("high", "low", "mid", "atr")):
+        return None
     d = int(seq["direction"])          # the escape's direction
     r = int(seq["event_bar"])
     extreme = float(seq["extreme"])
     entry = float(prep.c[r])
+    if not _fin_pos(entry):
+        return None
     fade = -d                          # the trade's direction
     raw = [float(coil["mid"]),
            float(coil["low"] if d > 0 else coil["high"])]
-    targets = [t for t in raw if (t - entry) * fade > 0]
+    targets = [t for t in raw
+               if _fin_pos(t) and (t - entry) * fade > 0]
+    stop = float(extreme + d * STOP_BUFFER_ATR * coil["atr"])
+    atr = prep.atr(r) or coil["atr"]
+    if not targets or not _fin_pos(stop) \
+            or not _fin_pos(atr) \
+            or (entry - stop) * fade <= 0:
+        return None
     return {
         "entry": entry,
-        "stop": float(extreme + d * STOP_BUFFER_ATR
-                      * coil["atr"]),
+        "stop": stop,
         "targets": targets,
-        "atr": prep.atr(r) or coil["atr"],
+        "atr": atr,
         "edge": float(coil["high"] if d > 0 else coil["low"]),
         "extreme": extreme,
     }
