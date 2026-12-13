@@ -12,7 +12,9 @@ import pytest
 
 from goldenswing.live.health import HealthMonitor
 
-NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+# Jan 2, not Jan 1: New Year's Day is a market holiday
+# (closed until 18 ET), so no-ticks there is closed_expected.
+NOW = datetime(2026, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
 
 
 def test_no_ticks_is_a_stale_breach():

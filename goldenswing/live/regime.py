@@ -113,20 +113,20 @@ class Regime:
 # ---------------------------------------------------------------------------
 
 def session_of(ts) -> str:
-    """Session from a UTC timestamp.  Unknown when no timestamp."""
+    """Session from a timestamp, DST-aware via the engine's
+    session authority (reader.session_timeframes), in this
+    module's vocabulary (ny/offhours).  The old fixed-UTC
+    buckets were an hour wrong all summer (11:30Z July read
+    "london" an hour into the NY overlap).  Unknown when no
+    timestamp."""
+    if ts is None:
+        return "unknown"
     try:
-        hour = pd.Timestamp(ts).tz_convert("UTC").hour if pd.Timestamp(ts).tzinfo is not None else pd.Timestamp(ts).hour
+        from ..reader.session_timeframes import session_of as _dst
+        name, _kz = _dst(ts)
     except Exception:
         return "unknown"
-    if 0 <= hour < 7:
-        return "asia"
-    if 7 <= hour < 12:
-        return "london"
-    if 12 <= hour < 16:
-        return "overlap"
-    if 16 <= hour < 21:
-        return "ny"
-    return "offhours"
+    return {"newyork": "ny", "off": "offhours"}.get(name, name)
 
 
 def _candle_stats(bars: pd.DataFrame) -> dict:

@@ -66,6 +66,12 @@ def check_data_health(latest_h4_close: datetime | None,
                            microsecond=0)
         if ny < close:
             close -= timedelta(days=1)
+        # Weekend: the last close is FRIDAY 17:00 ET, never
+        # Saturday/Sunday 17:00 — judging as of a phantom
+        # Saturday close invented a multi-bar gap every
+        # weekend from Saturday evening on.
+        while close.weekday() >= 5:
+            close -= timedelta(days=1)
         now = close.astimezone(timezone.utc)
 
     # --- H4: every completed 4h window must have its bar ---
