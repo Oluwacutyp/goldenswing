@@ -190,7 +190,12 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "displacement + CHoCH/BOS confirmation",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "UNCERTAIN (flagged, not resolved): the "
+        "notes": "Re-measured 2026-12-13 post day-boundary fix "
+                 "(NY trading day): score>=60 +0.353R PF 1.73 "
+                 "n=197 halves +0.422/+0.241 on MT5 export "
+                 "(was +0.254R PF 1.50 n=201 under UTC "
+                 "definitions) — earns better correct. "
+                 "UNCERTAIN (flagged, not resolved): the "
                  "detector's docstring still describes a "
                  "daily-bias veto (Phase-2 wording).  The "
                  "shared trigger path weighs D1 as evidence, "
@@ -205,7 +210,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "away, first return touch within 12 bars",
         "authority": "h1_trigger streaming evaluation only; "
                      "scheduled scans observe, never route",
-        "notes": "Measured 2026-12-12 roster lane base +0.132R n=38 halves +0.204/+0.060.",
+        "notes": "Measured 2026-12-12 roster lane base +0.132R n=38 halves +0.204/+0.060. Re-measured 2026-12-13 post day-boundary fix: +0.240R PF 1.42 n=23 halves +0.083/+0.534 on MT5 export (was +0.298R n=22 under UTC daily bias) — still earns both halves.",
     },
     "turtle_soup": {
         "route": "h1_roster",
