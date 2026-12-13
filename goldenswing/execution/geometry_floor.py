@@ -32,14 +32,17 @@ playbook used to build the setup, never an absolute price
 distance, so the floor scales with the market's own
 volatility):
 
-- invalidation distance >= 0.50x ATR: the thesis must survive
-  half a normal bar's range.  A stop inside half a bar is
-  noise — a single ordinary bar can close through it by doing
-  nothing unusual.  Measured on the real MT5 M15 export
-  (2,670 inversion setups, 2025-12-01 -> 2026-12-10):
-  invalidation/ATR p10 0.052, median 0.312, p90 0.922.  The
-  live signal was 0.071 — bottom decile.  The floor keeps the
-  setups whose thesis survives half a bar.
+- invalidation distance >= 0.30x ATR: declared measurement
+  2026-12-12 (scripts/invfloor_variants.py, real export,
+  context+score population, target floor fixed 1.00): floors
+  0.40/0.35/0.30 all beat 0.50 on expectancy and total R with
+  both halves positive and the admitted population positive in
+  both halves; loosest passing floor 0.30 wired (exp +0.234
+  vs +0.219, total 837.7R vs 749.3R, admitted n=166 +0.533R).
+  Below 0.30 stays refused: that bucket measured catastrophic
+  (-0.872R).  Producer-side floor-aware selection
+  (playbooks/common.py) keeps its 0.50 selection — loosening
+  generation was not measured, only admission was.
 - target distance >= 1.00x ATR: the target must be at least
   one full normal bar's range away.  A target inside one bar
   is noise — the trade must need real movement, not one bar's
@@ -48,10 +51,8 @@ volatility):
   Together the two floors keep 831/2670 (31.1%) of inversion
   setups on the real export — the ones with real geometry.
 - stop-to-target range: implied, not a third check.  Range =
-  invalidation distance + target distance >= 0.50 + 1.00 =
-  1.50x ATR by construction, so a refused-or-passed setup's
-  whole trade always spans at least one and a half normal
-  bars.  R-multiples are deliberately NOT the floor: R is
+  invalidation distance + target distance >= 0.30 + 1.00 =
+  1.30x ATR by construction.  R-multiples are deliberately NOT the floor: R is
   meaningless when the stop itself is tiny (the live signal's
   6.80R was exactly that artifact).
 
@@ -73,8 +74,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-# The thesis must survive half a normal bar's range.
-MIN_INVALIDATION_ATR = 0.50
+# Declared-measurement floor 2026-12-12 (see module docstring).
+MIN_INVALIDATION_ATR = 0.30
 # The target must be at least one full normal bar's range away.
 MIN_TARGET_ATR = 1.00
 

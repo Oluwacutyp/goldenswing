@@ -38,11 +38,11 @@ def test_verdict_block_carries_code_line_and_both_numbers():
     # Both legs measured even though invalidation tripped first.
     assert block["invalidation_atr"] == pytest.approx(0.91 / 12.89)
     assert block["target_atr"] == pytest.approx(6.20 / 12.89)
-    assert block["floors"] == {"invalidation_atr": 0.50,
+    assert block["floors"] == {"invalidation_atr": 0.30,
                                 "target_atr": 1.00}
     line = block["line"]
     assert line.startswith("Refused — geometry floor:")
-    assert "invalidation 0.07x ATR (floor 0.50x ATR)" in line
+    assert "invalidation 0.07x ATR (floor 0.30x ATR)" in line
     assert "target 0.48x ATR (floor 1.00x ATR)" in line
     assert "(risk.geometry)" in line
     assert floor_verdict_line(geo) == line
@@ -100,7 +100,7 @@ def test_trigger_geometry_refusal_writes_signal_and_eval(tmp_path):
     fv = rec["floor_verdict"]
     assert fv["invalidation_atr"] == pytest.approx(0.01)
     assert fv["target_atr"] == pytest.approx(0.10)
-    assert fv["floors"]["invalidation_atr"] == 0.50
+    assert fv["floors"]["invalidation_atr"] == 0.30
     assert runner.executor.orders == []
     # Evaluation + candidate records carry the same verdict,
     # and the rendered assessment shows it with its numbers.
@@ -117,7 +117,7 @@ def test_trigger_geometry_refusal_writes_signal_and_eval(tmp_path):
         "risk.geometry"
     assert "Refused — geometry floor" in ev["reason"]
     assert "Floor verdict:" in ev["assessment_text"]
-    assert "0.01x ATR (floor 0.50x)" in ev["assessment_text"]
+    assert "0.01x ATR (floor 0.30x)" in ev["assessment_text"]
     assert "0.10x ATR (floor 1.00x)" in ev["assessment_text"]
     # /status leg: its own name, not "other".
     assert runner._blocked_leg_counts.get("geometry_floor") == 1
