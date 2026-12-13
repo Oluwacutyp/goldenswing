@@ -33,6 +33,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import math
+
+import numpy as np
 import pandas as pd
 
 from .multitf import atr14
@@ -79,8 +82,32 @@ def trading_day_key(ts) -> "pd.Timestamp":
     return (ny + pd.Timedelta(hours=6)).normalize()
 
 
+def _clock_ok(frame) -> bool:
+    idx = getattr(frame, "index", None)
+    return isinstance(idx, pd.DatetimeIndex) and not idx.hasnans \
+        and idx.is_monotonic_increasing
+
+
+def _sound(frame):
+    """Frame with corrupt bars absent (non-finite / non-positive /
+    inverted OHLC dropped); clean frames unchanged.  None when
+    the clock is not a clock or columns are unreadable."""
+    if frame is None or not _clock_ok(frame):
+        return None
+    try:
+        o, h, l, c = (frame[k].to_numpy(dtype=float)
+                      for k in ("open", "high", "low", "close"))
+    except Exception:  # noqa: BLE001 — unreadable frame is absent
+        return None
+    sound = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
+             & np.isfinite(c) & (o > 0) & (h > 0) & (l > 0)
+             & (c > 0) & (h >= l))
+    return frame[sound] if not sound.all() else frame
+
+
 def group_days(h1: pd.DataFrame) -> dict:
     """Group an H1 frame into {trading-day-key: sub-frame}."""
+    h1 = _sound(h1)
     if h1 is None or not len(h1):
         return {}
     keys = [trading_day_key(ts) for ts in h1.index]
@@ -92,40 +119,54 @@ def group_days(h1: pd.DataFrame) -> dict:
 
 def _day_levels(day: pd.DataFrame) -> dict:
     """OHLC + value area for one day's H1 bars."""
+    day = _sound(day)
+    if day is None or not len(day):
+        return {"high": 0.0, "low": 0.0, "open": 0.0, "close": 0.0,
+                "vah": 0.0, "val": 0.0, "poc": 0.0, "range": 0.0,
+                "bars": 0}
     vp = volume_profile(day, bins=24)
+    def _pos(x):
+        v = float(x) if x is not None else 0.0
+        return v if math.isfinite(v) and v > 0 else 0.0
     return {
         "high": float(day["high"].max()),
         "low": float(day["low"].min()),
         "open": float(day["open"].iloc[0]),
         "close": float(day["close"].iloc[-1]),
-        "vah": float(vp["vah"] or 0.0), "val": float(vp["val"] or 0.0),
-        "poc": float(vp["poc"] or 0.0),
+        "vah": _pos(vp.get("vah")), "val": _pos(vp.get("val")),
+        "poc": _pos(vp.get("poc")),
         "range": float(day["high"].max() - day["low"].min()),
         "bars": int(len(day)),
     }
 
 
+def _range_mean(frame, n) -> float:
+    frame = _sound(frame)
+    if frame is None or len(frame) < 2 or isinstance(n, bool) \
+            or not isinstance(n, (int, np.integer)) or n < 1:
+        return 0.0
+    ranges = (frame["high"] - frame["low"]).iloc[-(n + 1):-1]
+    if not len(ranges):
+        ranges = (frame["high"] - frame["low"]).iloc[-n:]
+    ranges = ranges[np.isfinite(ranges) & (ranges >= 0)]
+    return float(ranges.mean()) if len(ranges) else 0.0
+
+
 def adr_of(d1: pd.DataFrame, *, n: int = 14) -> float:
     """Average daily range over the last ``n`` completed D1 bars."""
-    if d1 is None or len(d1) < 2:
-        return 0.0
-    ranges = (d1["high"] - d1["low"]).iloc[-(n + 1):-1]
-    if not len(ranges):
-        ranges = (d1["high"] - d1["low"]).iloc[-n:]
-    return float(ranges.mean()) if len(ranges) else 0.0
+    return _range_mean(d1, n)
 
 
 def awr_of(w1: pd.DataFrame, *, n: int = 14) -> float:
     """Average weekly range over the last ``n`` completed weeks."""
-    if w1 is None or len(w1) < 2:
-        return 0.0
-    ranges = (w1["high"] - w1["low"]).iloc[-(n + 1):-1]
-    if not len(ranges):
-        ranges = (w1["high"] - w1["low"]).iloc[-n:]
-    return float(ranges.mean()) if len(ranges) else 0.0
+    return _range_mean(w1, n)
 
 
 def adr_state(consumed_pct: float) -> str:
+    if not isinstance(consumed_pct, (int, float, np.floating)) \
+            or isinstance(consumed_pct, bool) \
+            or not math.isfinite(float(consumed_pct)):
+        return ADR_EXHAUSTED  # unmeasured fuel de-rates, never fresh
     if consumed_pct < 50.0:
         return ADR_FRESH
     if consumed_pct < 85.0:
@@ -147,7 +188,13 @@ def classify_open(*, open_price: float, first_closes: list[float],
     print).  Thresholds are in IB-width units — a parameter, the
     classification structure is the invariant.
     """
-    if not first_closes or ib_width <= 0:
+    vals = [open_price, period_high, period_low, prior_vah,
+            prior_val, ib_width, *(first_closes or [])]
+    if not first_closes or any(
+            not isinstance(v, (int, float, np.floating))
+            or isinstance(v, bool) or not math.isfinite(float(v))
+            or float(v) <= 0 for v in vals) \
+            or period_high < period_low or prior_vah < prior_val:
         return OPEN_UNKNOWN
     last = float(first_closes[-1])
     opened_above = open_price > prior_vah
@@ -200,7 +247,11 @@ def classify_day_type(*, ib_width: float, day_high: float,
     that breaks late into a second distribution is a
     double-distribution trend day.
     """
-    if ib_width <= 0:
+    vals = [ib_width, day_high, day_low, ib_high, ib_low, adr, poc]
+    if any(not isinstance(v, (int, float, np.floating))
+           or isinstance(v, bool) or not math.isfinite(float(v))
+           for v in vals) or ib_width <= 0 or day_high < day_low \
+            or ib_high < ib_low:
         return DAY_DEVELOPING
     up_ext = (day_high - ib_high) / ib_width
     dn_ext = (ib_low - day_low) / ib_width
@@ -275,7 +326,10 @@ def _session_extremes(day_h1: pd.DataFrame) -> dict:
     """Asia / London ranges within the day (unswept extremes are
     liquidity objects the Location block can draw to)."""
     from ..reader.session_timeframes import session_of
+    day_h1 = _sound(day_h1)
     out: dict = {}
+    if day_h1 is None:
+        return out
     for sess in ("asia", "london", "newyork"):
         rows = [r for ts, r in day_h1.iterrows()
                 if session_of(ts)[0] == sess]
@@ -288,9 +342,11 @@ def _session_extremes(day_h1: pd.DataFrame) -> dict:
 def _gap_state(h1: pd.DataFrame, atr_h1: float) -> tuple:
     """Sunday/weekend gap: Friday close vs this week's first
     open.  Returns (size_atr, direction, state)."""
-    if h1 is None or len(h1) < 10 or atr_h1 <= 0:
+    h1 = _sound(h1)
+    if h1 is None or len(h1) < 10 \
+            or not isinstance(atr_h1, (int, float, np.floating)) \
+            or not math.isfinite(float(atr_h1)) or atr_h1 <= 0:
         return 0.0, 0, "none"
-    ny_idx = [pd.Timestamp(ts).tz_convert(NY_TZ) for ts in h1.index]
     # The current week starts at the most recent Sunday 18:00 ET
     # reopen: find the largest index gap > 24h in the last 200
     # bars (the weekend hole).
@@ -334,8 +390,10 @@ def compute_day_context(frames: dict, now=None,
     re-typing accumulates across refreshes of the same day.
     """
     ctx = DayContext()
-    h1 = frames.get("H1")
-    d1 = frames.get("D1")
+    if not isinstance(frames, dict):
+        return ctx
+    h1 = _sound(frames.get("H1"))
+    d1 = _sound(frames.get("D1"))
     if h1 is None or not len(h1):
         return ctx
     days = group_days(h1)
@@ -394,7 +452,7 @@ def compute_day_context(frames: dict, now=None,
     ctx.adr_consumed_pct = (100.0 * day_range / ctx.adr) \
         if ctx.adr > 0 else 0.0
     ctx.adr_state = adr_state(ctx.adr_consumed_pct)
-    w1 = frames.get("W1")
+    w1 = _sound(frames.get("W1"))
     ctx.awr = awr_of(w1) if w1 is not None else 0.0
     if w1 is not None and len(w1):
         week_range = float(w1["high"].iloc[-1] - w1["low"].iloc[-1])
@@ -423,7 +481,7 @@ def compute_day_context(frames: dict, now=None,
                     d2["high"].max()):
                 traded = True
                 break
-        if not traded:
+        if not traded and poc > 0:
             naked.append(round(poc, 2))
     ctx.naked_pocs = naked
     # Day type (with late-break detection for double

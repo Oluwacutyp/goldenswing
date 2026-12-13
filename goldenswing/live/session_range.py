@@ -228,17 +228,28 @@ class PreparedSession:
 
     def __init__(self, frame: pd.DataFrame):
         self.frame = frame
-        self.n = len(frame)
+        # A non-datetime / NaT / unsorted clock is not a clock:
+        # day partition by position would read future bars as the
+        # day's opening range (lookahead).  Absent, never guessed.
+        idx = getattr(frame, "index", None)
+        self.clock_ok = isinstance(idx, pd.DatetimeIndex) \
+            and not idx.hasnans and idx.is_monotonic_increasing
+        self.n = len(frame) if self.clock_ok else 0
         self.f = _tm.PreparedFrame(frame)
         self.o = self.f.o
         self.h = self.f.h
         self.l = self.f.l
         self.c = self.f.c
-        self._keys = [_dc.trading_day_key(ts)
-                      for ts in frame.index]
-        self._key_strs = [str(k.date()) for k in self._keys]
-        self._sessions = [session_of(ts)[0]
+        if self.clock_ok:
+            self._keys = [_dc.trading_day_key(ts)
                           for ts in frame.index]
+            self._key_strs = [str(k.date()) for k in self._keys]
+            self._sessions = [session_of(ts)[0]
+                              for ts in frame.index]
+        else:
+            self._keys = []
+            self._key_strs = []
+            self._sessions = []
         days: dict[str, list[int]] = {}
         for i, ks in enumerate(self._key_strs):
             days.setdefault(ks, []).append(i)
@@ -282,9 +293,10 @@ class PreparedSession:
                     vp = volume_profile(sub, bins=24)
                 except Exception:  # noqa: BLE001 — unmeasurable
                     vp = {}
-                if vp.get("poc") is not None \
-                        and vp.get("vah") is not None \
-                        and vp.get("val") is not None:
+                if _finite(vp.get("poc"), vp.get("vah"),
+                           vp.get("val")) \
+                        and vp["val"] > 0 \
+                        and vp["vah"] >= vp["val"]:
                     out = {"poc": float(vp["poc"]),
                            "vah": float(vp["vah"]),
                            "val": float(vp["val"]),
@@ -329,7 +341,7 @@ def session_day_at(prep: PreparedSession,
     day_open = float(prep.o[first])
     prior = prep.prior_value(first)
     opened_outside: int | None = None
-    if prior is not None:
+    if prior is not None and _finite(day_open) and day_open > 0:
         if day_open > prior["vah"]:
             opened_outside = 1
         elif day_open < prior["val"]:
@@ -383,6 +395,8 @@ def session_day_at(prep: PreparedSession,
                     "low": min(asia["low"], ll),
                     "bars": asia["bars"] + 1,
                     "last_bar": i}
+    if asia is not None and asia["high"] - asia["low"] <= 0:
+        asia = None  # a flat Asia block forms no range
     if asia is not None:
         asia = {**asia, "mid": (asia["high"] + asia["low"])
                 / 2.0,
@@ -417,6 +431,12 @@ def session_day_at(prep: PreparedSession,
     london_count = 0
     for i in pos[1:]:
         c = float(prep.c[i])
+        if not _finite(c, float(prep.h[i]), float(prep.l[i])):
+            # A corrupt bar is absent: it is not an outside
+            # close (acceptance), not a rejection, not a sweep,
+            # and it does not count toward the London-open
+            # window.  Unknown is not evidence either way.
+            continue
         sess = prep.session_at(i)
         if sess == "london":
             london_count += 1

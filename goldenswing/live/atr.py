@@ -66,7 +66,15 @@ def true_range(high, low, close) -> np.ndarray:
     prev = np.empty_like(c)
     prev[0] = c[0]
     prev[1:] = c[:-1]
-    return np.maximum(h - l, np.maximum(np.abs(h - prev), np.abs(l - prev)))
+    tr = np.maximum(h - l, np.maximum(np.abs(h - prev), np.abs(l - prev)))
+    # A corrupt bar (non-finite / non-positive / inverted) has no
+    # true range — NaN, so the Wilder recursion can skip it instead
+    # of poisoning every later ATR.  Clean frames are identical.
+    sound = (np.isfinite(h) & np.isfinite(l) & np.isfinite(c)
+             & (h > 0) & (l > 0) & (c > 0) & (h >= l)
+             & np.isfinite(prev) & (prev > 0))
+    tr = np.where(sound, tr, np.nan)
+    return tr
 
 
 def _wilder_from_tr(tr: np.ndarray, n: int = ATR_N) -> np.ndarray:
@@ -82,10 +90,21 @@ def _wilder_from_tr(tr: np.ndarray, n: int = ATR_N) -> np.ndarray:
     if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
             or n < 1 or len(tr) < n:
         return out
-    seed = float(tr[:n].mean())
-    s = pd.Series(np.concatenate([[seed], tr[n:]]))
-    vals = s.ewm(alpha=1.0 / n, adjust=False).mean().to_numpy(dtype=float)
-    out[n - 1:] = vals
+    # Textbook Wilder on clean data (identical values); a corrupt
+    # bar (NaN TR) is absent — it neither seeds nor updates the
+    # recursion, the last honest ATR carries.  Seeding waits for
+    # the first ``n`` finite true ranges.
+    finite = np.isfinite(tr)
+    if finite.sum() < n:
+        return out
+    seed_idx = int(np.flatnonzero(finite)[n - 1])
+    seed = float(tr[finite][:n].mean())
+    out[seed_idx] = seed
+    prev = seed
+    for i in range(seed_idx + 1, len(tr)):
+        if finite[i]:
+            prev = (prev * (n - 1) + float(tr[i])) / n
+        out[i] = prev
     return out
 
 
@@ -100,9 +119,11 @@ def atr_at(high, low, close, i: int, n: int = ATR_N) -> float:
     Convenience only — O(i) per call.  Per-bar loops must use
     :class:`FrameAtr` instead.
     """
-    if i < n - 1:
+    if isinstance(i, bool) or not isinstance(i, (int, np.integer)) \
+            or i < n - 1:
         return 0.0
-    return float(_wilder_from_tr(true_range(high, low, close)[: i + 1], n)[i])
+    series = _wilder_from_tr(true_range(high, low, close)[: i + 1], n)
+    return float(series[i]) if i < len(series) else 0.0
 
 
 # ------------------------------------------------------------------
@@ -157,13 +178,18 @@ class FrameAtr:
         c = np.asarray(close, dtype=float)
         h = np.asarray(high, dtype=float)
         l = np.asarray(low, dtype=float)
+        if not len(c) or not len(h) or not len(l):
+            return (0, 0.0, 0.0, 0.0, 0.0)
         return (len(c), float(c[0]), float(c[-1]),
                 float(h[-1]), float(l[0]))
 
     def at(self, high, low, close, t: int, n: int | None = None) -> float:
         """Wilder ATR at closed bar ``t`` (0.0 when ``t`` is too early)."""
         nn = self.n if n is None else n
-        if t < nn - 1:
+        if isinstance(t, bool) or not isinstance(t, (int, np.integer)) \
+                or isinstance(nn, bool) \
+                or not isinstance(nn, (int, np.integer)) or nn < 1 \
+                or t < nn - 1:
             return 0.0
         key = self._fingerprint(high, low, close)
         if self._series is None or self._key != key or nn != self.n:

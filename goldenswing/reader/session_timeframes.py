@@ -140,13 +140,25 @@ SESSIONS = ("asia", "london", "overlap", "newyork", "off")
 KILLZONES = ("london_kz", "ny_kz")
 
 
-def _as_utc(ts) -> datetime:
-    """Coerce a timestamp to an aware UTC datetime (naive == UTC)."""
-    if isinstance(ts, pd.Timestamp):
-        ts = ts.to_pydatetime()
-    if ts.tzinfo is None:
-        return ts.replace(tzinfo=UTC)
-    return ts.astimezone(UTC)
+def _as_utc(ts) -> datetime | None:
+    """Coerce a timestamp to an aware UTC datetime (naive == UTC).
+
+    Degenerate input (None / NaT / non-datetime) is absent — None,
+    never a crash and never a guessed clock."""
+    try:
+        if ts is None or ts is pd.NaT:
+            return None
+        if isinstance(ts, pd.Timestamp):
+            if pd.isna(ts):
+                return None
+            ts = ts.to_pydatetime()
+        if not isinstance(ts, datetime):
+            return None
+        if ts.tzinfo is None:
+            return ts.replace(tzinfo=UTC)
+        return ts.astimezone(UTC)
+    except Exception:  # noqa: BLE001 — degenerate clock is absent
+        return None
 
 
 def _latest_daily_boundary(now_utc: datetime, zone: ZoneInfo,
@@ -174,6 +186,10 @@ def session_of(ts) -> tuple[str, str | None]:
     ``None``.  Pure function — no state.
     """
     now = _as_utc(ts)
+    if now is None:
+        # No clock, no session: "off" is the fail-closed bucket
+        # (no entry session, no killzone) — absent, never guessed.
+        return "off", None
     # --- session bucket: latest boundary wins.  Boundaries occur in
     # a fixed order through the day (Asia open ~00Z, London open
     # ~06-07Z, NY open ~11-12Z, London close ~15-16Z, NY close

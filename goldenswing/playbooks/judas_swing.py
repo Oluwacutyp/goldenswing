@@ -96,18 +96,29 @@ only; calibration out of scope).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 
+import numpy as np
+
+from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
-from ..backtest.harness import Outcome
+from ..live.atr import FrameAtr
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, simulate_exit)
-from ..live.atr import FrameAtr
+from .common import STOP_BUFFER_ATR, TARGET_R, simulate_exit
 from .killzone_open import (
-    LadderDeclaration, absorption_read, declare_nina_ladder,
-    simulate_ladder_exit, structural_levels_ahead)
+    LadderDeclaration,
+    _bar_sound,
+    _clock_ok,
+    _fin,
+    _int_or,
+    absorption_read,
+    declare_nina_ladder,
+    simulate_ladder_exit,
+    structural_levels_ahead,
+)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -165,8 +176,37 @@ class SweepRecord:
 
     @classmethod
     def from_dict(cls, d: dict) -> "SweepRecord":
-        return cls(**{k: v for k, v in d.items()
-                      if k in cls.__dataclass_fields__})
+        if not isinstance(d, dict):
+            raise TypeError("sweep record is not a dict")
+        rec = cls(**{k: v for k, v in d.items()
+                     if k in cls.__dataclass_fields__})
+        if rec.direction not in (1, -1) \
+                or rec.phase not in ("swept", "triggered", "armed") \
+                or rec.sweep_session != "london" \
+                or isinstance(rec.sweep_idx, bool) \
+                or not isinstance(rec.sweep_idx, int) \
+                or rec.sweep_idx < 0:
+            raise ValueError("degenerate sweep record")
+        for f in ("sweep_level", "sweep_high", "sweep_low",
+                  "sweep_close", "sweep_open", "sweep_extreme",
+                  "opp_extreme", "trigger_level"):
+            v = _fin(getattr(rec, f))
+            if v is None or v <= 0:
+                raise ValueError("degenerate sweep record")
+            setattr(rec, f, v)
+        for f in ("entry", "stop", "invalidation", "target", "atr"):
+            v = getattr(rec, f)
+            if v is not None:
+                v = _fin(v)
+                if v is None or v <= 0:
+                    raise ValueError("degenerate sweep record")
+                setattr(rec, f, v)
+        if rec.phase == "armed" and (
+                rec.entry is None or rec.stop is None
+                or rec.invalidation is None or rec.target is None
+                or rec.atr is None or rec.confirm_idx is None):
+            raise ValueError("armed record without frozen levels")
+        return rec
 
 
 class _Engine:
@@ -187,26 +227,38 @@ class _Engine:
         if ts is None:
             return out
         sess = session_of(ts[t])[0]
+        sound = _bar_sound(o, h, l, c, t)
         # --- Asia-range bookkeeping (runs on EVERY bar, ATR or not —
         # killzone_open rule: the session block must not depend on
-        # whether ATR is warm yet).
+        # whether ATR is warm yet).  A corrupt bar contributes no
+        # extreme — an inf Asia high must not freeze as the level.
         if sess == "asia":
             if self.asia_session != "asia":
-                self.asia_high = float(h[t])
-                self.asia_low = float(l[t])
+                self.asia_high = float(h[t]) if sound else None
+                self.asia_low = float(l[t]) if sound else None
                 self.asia_session = "asia"
-            else:
-                self.asia_high = max(self.asia_high, float(h[t]))
-                self.asia_low = min(self.asia_low, float(l[t]))
+            elif sound:
+                self.asia_high = float(h[t]) if self.asia_high is None \
+                    else max(self.asia_high, float(h[t]))
+                self.asia_low = float(l[t]) if self.asia_low is None \
+                    else min(self.asia_low, float(l[t]))
         elif sess == "london" and self.asia_session == "asia":
-            # First London bar: freeze the Asia range.
-            self.frozen_asia = (self.asia_high, self.asia_low)
+            # First London bar: freeze the Asia range (only a
+            # measured, positive-width range freezes).
+            if self.asia_high is not None and self.asia_low is not None \
+                    and self.asia_high > self.asia_low > 0:
+                self.frozen_asia = (self.asia_high, self.asia_low)
+            else:
+                self.frozen_asia = None
             self.asia_session = "london"
         elif sess not in ("asia", "london") \
                 and self.asia_session == "london":
             self.asia_session = sess  # London over; frozen range kept
         a = self._frame_atr.at(h, l, c, t)
-        if a <= 0:
+        if not sound or not math.isfinite(a) or a <= 0:
+            # Corrupt bar: pending sweeps neither trigger, confirm,
+            # void nor retest on unknown data (expiry still runs
+            # on the next sound bar's bar-count check).
             return out
         # --- advance pending sweeps (one phase step per bar each).
         for key in list(self.pending):
@@ -296,6 +348,10 @@ class _Engine:
         rec.invalidation = float(rec.sweep_extreme)
         risk = (rec.entry - rec.stop) * d
         rec.target = float(rec.entry + TARGET_R * risk * d)
+        if not math.isfinite(risk) or risk <= 0 \
+                or not math.isfinite(a) or a <= 0:
+            rec.phase = "triggered"
+            return
         rec.atr = float(a)
         rec.phase = "armed"
         rec.confirm_idx = t
@@ -349,14 +405,26 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        state = state or {}
-        eng.pending = {int(k): SweepRecord.from_dict(v)
-                       for k, v in state.get("pending", {}).items()}
-        eng.asia_high = state.get("asia_high")
-        eng.asia_low = state.get("asia_low")
-        eng.asia_session = state.get("asia_session")
+        if not isinstance(state, dict):
+            return eng
+        pending = state.get("pending")
+        if isinstance(pending, dict):
+            for k, v in pending.items():
+                try:
+                    eng.pending[int(k)] = SweepRecord.from_dict(v)
+                except (TypeError, ValueError, OverflowError):
+                    continue  # degenerate record is absent
+        for attr in ("asia_high", "asia_low"):
+            v = _fin(state.get(attr))
+            setattr(eng, attr, v if v is not None and v > 0 else None)
+        sess = state.get("asia_session")
+        eng.asia_session = sess if sess in (
+            "asia", "london", "overlap", "newyork", "off") else None
         frozen = state.get("frozen_asia")
-        eng.frozen_asia = tuple(frozen) if frozen is not None else None
+        if isinstance(frozen, (list, tuple)) and len(frozen) == 2:
+            fh, fl = _fin(frozen[0]), _fin(frozen[1])
+            eng.frozen_asia = (fh, fl) if fh is not None \
+                and fl is not None and fh > fl > 0 else None
         return eng
 
 
@@ -381,20 +449,26 @@ def _to_signal(setup: dict, timestamp, exit_mode: str = "control"
 
 
 def _arrays(df):
-    return (
-        df["open"].to_numpy(dtype=float),
-        df["high"].to_numpy(dtype=float),
-        df["low"].to_numpy(dtype=float),
-        df["close"].to_numpy(dtype=float),
-    )
+    try:
+        cols = [df[k].to_numpy(dtype=float)
+                for k in ("open", "high", "low", "close")]
+        if len({len(a) for a in cols}) != 1:
+            raise ValueError("ragged frame")
+        return tuple(cols)
+    except Exception:  # noqa: BLE001 — degenerate frame is absent
+        empty = np.zeros(0)
+        return empty, empty, empty, empty
 
 
 def _volumes(df):
     """Volume column as a float array, or None when the frame has
     none (the absorption read then reports "unavailable")."""
-    if df is None or "volume" not in df.columns:
+    try:
+        if df is None or "volume" not in df.columns:
+            return None
+        return df["volume"].to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001 — unreadable volume is absent
         return None
-    return df["volume"].to_numpy(dtype=float)
 
 
 class JudasSwingPlaybook(Playbook):
@@ -438,6 +512,12 @@ class JudasSwingPlaybook(Playbook):
         chain (sweep -> trigger -> displacement -> holding retest)
         is identical in both arms — only the exit differs."""
         mode = exit_mode or DEFAULT_EXIT_MODE
+        if mode not in ("control", "ladder"):
+            raise ValueError(
+                f"judas_swing: exit_mode must be 'control' or "
+                f"'ladder', got {mode!r}")
+        if not _clock_ok(ctx.df):
+            return []
         o, h, l, c = _arrays(ctx.df)
         v = _volumes(ctx.df)
         eng = _Engine()
@@ -515,6 +595,14 @@ class JudasSwingPlaybook(Playbook):
             return False, (
                 f"judas_swing sweeps in the London session only, got "
                 f"{c['sweep_session']!r}")
+        if c["direction"] not in (1, -1) or any(
+                isinstance(c[k], bool) or not isinstance(c[k], int)
+                for k in ("sweep_idx", "trigger_idx", "confirm_idx",
+                          "retest_idx")) or any(
+                _fin(c[k]) is None or c[k] <= 0
+                for k in ("sweep_level", "sweep_extreme", "entry",
+                          "stop", "invalidation")):
+            return False, "degenerate setup facts"
         if not (c["sweep_idx"] < c["trigger_idx"] < c["confirm_idx"]
                 < c["retest_idx"]):
             return False, "sweep < trigger < confirm < retest ordering"
@@ -530,7 +618,9 @@ class JudasSwingPlaybook(Playbook):
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0:
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, (int, np.integer)) or t < 0 \
+                or not _clock_ok(df):
             return []
         o, h, l, c = _arrays(df)
         v = _volumes(df)
@@ -553,6 +643,6 @@ class JudasSwingPlaybook(Playbook):
                 "engine": self._engine.to_dict()}
 
     def import_state(self, state: dict) -> None:
-        state = state or {}
-        self._processed = int(state.get("processed", -1))
+        state = state if isinstance(state, dict) else {}
+        self._processed = _int_or(state.get("processed", -1), -1)
         self._engine = _Engine.from_dict(state.get("engine"))

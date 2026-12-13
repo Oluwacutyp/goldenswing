@@ -87,6 +87,8 @@ order).
 """
 from __future__ import annotations
 
+import math
+
 from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
@@ -221,8 +223,9 @@ class _SessionRangeBase(Playbook):
         snap = self._situation
         if not isinstance(snap, dict):
             return None
-        day = (snap.get("regime") or {}).get("day") or {}
-        return day.get("opening_type")
+        regime = snap.get("regime")
+        day = regime.get("day") if isinstance(regime, dict) else None
+        return day.get("opening_type") if isinstance(day, dict) else None
 
     def _zone_beyond(self, entry: float,
                      direction: int) -> float | None:
@@ -232,22 +235,31 @@ class _SessionRangeBase(Playbook):
         snapshot's location block.  None when no
         snapshot / no such zone: absent stays absent,
         the measured projection stands alone."""
+        if direction not in (1, -1) or not math.isfinite(entry):
+            return None
         snap = self._situation
         if not isinstance(snap, dict):
             return None
-        location = snap.get("location") or {}
+        location = snap.get("location")
+        if not isinstance(location, dict):
+            return None
         zones = location.get(
             "zones_above" if direction > 0
-            else "zones_below") or []
+            else "zones_below")
+        if not isinstance(zones, (list, tuple)):
+            return None
         best: float | None = None
         for z in zones:
             if not isinstance(z, dict):
                 continue
             level = z.get("bottom" if direction > 0
                           else "top")
-            if level is None:
+            try:
+                level = float(level)
+            except (TypeError, ValueError, OverflowError):
                 continue
-            level = float(level)
+            if not math.isfinite(level) or level <= 0:
+                continue
             if (level - entry) * direction <= 0:
                 continue
             if best is None or (level - best) * direction < 0:
@@ -368,16 +380,25 @@ class _SessionRangeBase(Playbook):
             corroborated = True
             snap = self._situation
             if isinstance(snap, dict):
-                levels = (snap.get("location") or {}).get(
-                    "day_levels") or {}
-                snap_high = levels.get("ib_high")
-                snap_low = levels.get("ib_low")
-                if snap_high is None or snap_low is None \
-                        or abs(float(snap_high)
-                               - day["ib"]["high"]) > 1e-6 \
-                        or abs(float(snap_low)
-                               - day["ib"]["low"]) > 1e-6:
+                location = snap.get("location")
+                levels = location.get("day_levels") \
+                    if isinstance(location, dict) else None
+                if not isinstance(levels, dict):
                     corroborated = False
+                else:
+                    try:
+                        snap_high = float(levels.get("ib_high"))
+                        snap_low = float(levels.get("ib_low"))
+                    except (TypeError, ValueError, OverflowError):
+                        corroborated = False
+                    else:
+                        if not (math.isfinite(snap_high)
+                                and math.isfinite(snap_low)) \
+                                or abs(snap_high
+                                       - day["ib"]["high"]) > 1e-6 \
+                                or abs(snap_low
+                                       - day["ib"]["low"]) > 1e-6:
+                            corroborated = False
         identity_seq = (seq or {}).get("identity") or "|".join(
             ["H1", day["day_key"], "day"])
         return {
@@ -432,7 +453,8 @@ class _SessionRangeBase(Playbook):
                 yield m, sig
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, int) or t < 0 or t >= len(df):
             return []
         out = [sig for _m, sig in
                self._scan(df, self._processed + 1, t)]
@@ -469,9 +491,18 @@ class _SessionRangeBase(Playbook):
             raise ValueError(
                 f"{self.name}: exit_mode must be 'control' or "
                 f"'ladder', got {mode!r}")
+        if cost is not None and (isinstance(cost, bool)
+                                 or not isinstance(cost, (int, float))
+                                 or not math.isfinite(float(cost))
+                                 or float(cost) < 0):
+            raise ValueError(
+                f"{self.name}: cost must be finite and >= 0, "
+                f"got {cost!r}")
         df = ctx.df
         if df is None or len(df) < 30 \
-                or self._formation_frame is None:
+                or self._formation_frame is None \
+                or not {"open", "high", "low", "close"} <= set(
+                    getattr(df, "columns", [])):
             return []
         exits = ExitConfig(
             horizon=SESSION_HORIZON_M15_BARS,
@@ -499,7 +530,9 @@ class _SessionRangeBase(Playbook):
         return {"processed": self._processed}
 
     def import_state(self, state: dict) -> None:
-        self._processed = int((state or {}).get("processed", -1))
+        v = state.get("processed", -1) if isinstance(state, dict) else -1
+        self._processed = v if isinstance(v, int) \
+            and not isinstance(v, bool) else -1
 
     # -- shared signal construction ---------------------------
 
@@ -596,6 +629,12 @@ class _SessionRangeBase(Playbook):
     def _signal(self, *, index, timestamp, direction, score,
                 factors, entry_ref, entry_zone, invalidation,
                 targets, atr, context) -> GoldenSignal:
+        if direction not in (1, -1) or not all(
+                math.isfinite(float(x)) and float(x) > 0 for x in
+                (entry_ref, entry_zone[0], entry_zone[1],
+                 invalidation, atr, *targets)) \
+                or not math.isfinite(float(score)):
+            raise ValueError("degenerate session signal geometry")
         sig = GoldenSignal(
             index=index, timestamp=timestamp,
             direction=direction, score=float(score),
@@ -670,7 +709,8 @@ class SessionOpeningBreakoutPlaybook(_SessionRangeBase):
         ib = day["ib"]
         edge = ib["high"] if d > 0 else ib["low"]
         entry = float(df["close"].iloc[m])
-        if (entry - edge) * d <= 0:
+        if not math.isfinite(entry) or entry <= 0 \
+                or (entry - edge) * d <= 0:
             return None
         atr_f = prep_f.atr(accept_bar)
         if not atr_f:
@@ -787,7 +827,8 @@ class SessionOpeningFailurePlaybook(_SessionRangeBase):
         fade_d = -d
         ib = day["ib"]
         entry = float(df["close"].iloc[m])
-        if not (ib["low"] <= entry <= ib["high"]):
+        if not math.isfinite(entry) \
+                or not (ib["low"] <= entry <= ib["high"]):
             return None
         targets = [t for t in (ib["mid"],
                                ib["low"] if d > 0
@@ -901,7 +942,8 @@ class SessionDriveReversalPlaybook(_SessionRangeBase):
         asia = day["asia"]
         ib = day["ib"]
         entry = float(df["close"].iloc[m])
-        if not (asia["low"] <= entry <= asia["high"]):
+        if not math.isfinite(entry) \
+                or not (asia["low"] <= entry <= asia["high"]):
             return None
         prior_edge = (day["prior_value"]["vah"] if d > 0
                       else day["prior_value"]["val"])
@@ -1020,7 +1062,9 @@ class SessionAsiaSweepPlaybook(_SessionRangeBase):
             return None
         d0 = int(seq["direction"])       # the raid's side
         edge = float(seq["edge"])
-        if (float(prep_f.c[confirm_bar]) - edge) * d0 > 0:
+        confirm_close = float(prep_f.c[confirm_bar])
+        if not math.isfinite(confirm_close) \
+                or (confirm_close - edge) * d0 > 0:
             return None
         if m != self._first_trigger_after(df, confirm_bar):
             return None
@@ -1030,7 +1074,8 @@ class SessionAsiaSweepPlaybook(_SessionRangeBase):
         fade_d = -d
         asia = day["asia"]
         entry = float(df["close"].iloc[m])
-        if not (asia["low"] <= entry <= asia["high"]):
+        if not math.isfinite(entry) \
+                or not (asia["low"] <= entry <= asia["high"]):
             return None
         far_edge = asia["low"] if d > 0 else asia["high"]
         targets = [t for t in (asia["mid"], far_edge)

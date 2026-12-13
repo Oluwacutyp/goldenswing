@@ -112,6 +112,43 @@ from .common import (FLOOR_MIN_INVALIDATION_ATR, MAX_HOLD_BARS,
                      SPREAD, floor_aware_invalidation, simulate_exit)
 from ..live.atr import FrameAtr
 
+import math
+
+import pandas as _pd
+
+
+def _fin(x) -> float | None:
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _bar_sound(o, h, l, c, t) -> bool:
+    try:
+        vals = [float(o[t]), float(h[t]), float(l[t]), float(c[t])]
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return False
+    return all(math.isfinite(v) and v > 0 for v in vals) \
+        and vals[1] >= vals[2]
+
+
+def _clock_ok(df) -> bool:
+    idx = getattr(df, "index", None)
+    return isinstance(idx, _pd.DatetimeIndex) and not idx.hasnans \
+        and idx.is_monotonic_increasing
+
+
+def _int_or(x, default):
+    if isinstance(x, bool):
+        return default
+    try:
+        return int(x)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
 #: Base score is a documented placeholder, NOT a measured score — the
@@ -153,11 +190,15 @@ def structural_levels_ahead(high, low, entry: float, direction: int,
     entry (opposing pools / resistance); shorts read swing lows
     below it.  Pure function of closed bars — no repainting.
     """
+    if direction not in (1, -1) or _fin(entry) is None:
+        return []
     highs, lows = confirmed_swings(high, low, up_to, n=3,
                                    lookback=lookback)
     if direction == 1:
-        return sorted(p for (_i, p) in highs if p > entry)
-    return sorted((p for (_i, p) in lows if p < entry), reverse=True)
+        return sorted(p for (_i, p) in highs
+                      if _fin(p) is not None and p > entry)
+    return sorted((p for (_i, p) in lows
+                   if _fin(p) is not None and p < entry), reverse=True)
 
 
 def declare_nina_ladder(*, entry: float, stop: float, direction: int,
@@ -176,12 +217,16 @@ def declare_nina_ladder(*, entry: float, stop: float, direction: int,
     NOT a Paul/Nina number — no record settles one
     (``shared_mechanisms.R_FLOOR_NOTE``).
     """
+    if direction not in (1, -1) or _fin(entry) is None \
+            or _fin(stop) is None:
+        return LadderDeclaration(None, None, None, [])
     risk = (entry - stop) * direction
     if risk <= 0:
         return LadderDeclaration(None, None, None, [])
     floor_price = entry + direction * R_FLOOR * risk
     structural = [lv for lv in (levels_ahead or [])
-                  if (lv - entry) * direction >= R_FLOOR * risk]
+                  if _fin(lv) is not None
+                  and (lv - entry) * direction >= R_FLOOR * risk]
     if structural:
         return declare_ladder(entry=entry, stop=stop,
                               direction=direction,
@@ -222,14 +267,29 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     there, so the 1.5R is given up.  The A/B measures exactly that
     trade-off.
     """
+    if direction not in (1, -1) or _fin(entry) is None \
+            or _fin(stop) is None or _fin(invalidation) is None \
+            or isinstance(start_idx, bool) \
+            or not isinstance(start_idx, (int, np.integer)) \
+            or isinstance(max_hold, bool) \
+            or not isinstance(max_hold, (int, np.integer)) \
+            or max_hold < 1 or start_idx < 0:
+        return None
     risk = (entry - stop) * direction
     if risk <= 0:
         return None
     legs = []
     if ladder is not None:
-        legs = [leg for leg in (getattr(ladder, "legs", None) or [])
-                if leg.get("role") in ("tp1", "tp2")]
-    if not legs:
+        for leg in (getattr(ladder, "legs", None) or []):
+            if not isinstance(leg, dict) \
+                    or leg.get("role") not in ("tp1", "tp2") \
+                    or _fin(leg.get("price")) is None \
+                    or _fin(leg.get("fraction")) is None \
+                    or not 0 < float(leg["fraction"]) <= 1 \
+                    or _fin(leg.get("r_multiple")) is None:
+                continue
+            legs.append(leg)
+    if not legs or sum(float(x["fraction"]) for x in legs) > 1.0:
         return None
     banked_r = 0.0
     banked_frac = 0.0
@@ -238,6 +298,8 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     last_bar = start_idx + max_hold
     cost_r = SPREAD / risk
     for k in range(start_idx + 1, min(last_bar + 1, n)):
+        if not _bar_sound(o, h, l, c, k):
+            continue  # corrupt bar: unknown, not a fill
         # intrabar stop first (gap fills at open); invalidation
         # close is bar-end knowledge, checked after legs below.
         if direction == 1 and l[k] <= stop:
@@ -299,7 +361,14 @@ def absorption_read(o, h, l, c, v, t: int, level: float,
     this read rides the thesis and the context so the next
     calibration can weigh it.
     """
-    a = float(atr_value or 0.0)
+    unavailable = {"volume_ratio": None, "rejection_atr": 0.0,
+                   "body_atr": 0.0, "score": None,
+                   "read": "unavailable"}
+    if direction not in (1, -1) or isinstance(t, bool) \
+            or not isinstance(t, (int, np.integer)) \
+            or t < 0 or t >= len(c) or not _bar_sound(o, h, l, c, t):
+        return unavailable
+    a = _fin(atr_value) or 0.0
     if a > 0:
         if direction == 1:
             rejection = (float(c[t]) - float(l[t])) / a
@@ -310,13 +379,15 @@ def absorption_read(o, h, l, c, v, t: int, level: float,
         rejection = 0.0
         body = 0.0
     volume_ratio = None
-    if v is not None:
-        vols = [float(x) for x in
-                v[max(0, t - ABSORPTION_VOLUME_LOOKBACK):t]]
-        if len(vols) >= 5:
+    if v is not None and t < len(v):
+        vols = [x for x in (_fin(x) for x in
+                v[max(0, t - ABSORPTION_VOLUME_LOOKBACK):t])
+                if x is not None and x >= 0]
+        vt = _fin(v[t])
+        if len(vols) >= 5 and vt is not None and vt >= 0:
             med = float(np.median(vols))
             if med > 0:
-                volume_ratio = float(v[t]) / med
+                volume_ratio = vt / med
     if volume_ratio is None:
         return {"volume_ratio": None, "rejection_atr": rejection,
                 "body_atr": body, "score": None,
@@ -349,11 +420,16 @@ class _Engine:
         if ts is None:
             return out
         sess = session_of(ts[t])[0]
-        # --- session-block bookkeeping (runs on EVERY bar, ATR or not).
+        sound = _bar_sound(o, h, l, c, t)
+        # --- session-block bookkeeping (runs on EVERY bar, ATR or
+        # not).  A corrupt bar still marks the session boundary
+        # (a time fact) but contributes no extreme: unknown is not
+        # a range edge, and an inf high must not poison the block.
         if sess != self.block_session:
-            # Boundary: the just-ended block is the pre-range for an
-            # open in the new session (London <- Asia, NY <- London).
-            if sess in OPEN_SESSIONS and self.block_session is not None:
+            if sess in OPEN_SESSIONS and self.block_session is not None \
+                    and math.isfinite(self.block_high) \
+                    and math.isfinite(self.block_low) \
+                    and self.block_high > self.block_low > 0:
                 self.armed = {
                     "session": sess,
                     "pre_low": self.block_low, "pre_high": self.block_high,
@@ -362,13 +438,15 @@ class _Engine:
             else:
                 self.armed = None
             self.block_session = sess
-            self.block_high = float(h[t])
-            self.block_low = float(l[t])
-        else:
+            self.block_high = float(h[t]) if sound else float("-inf")
+            self.block_low = float(l[t]) if sound else float("inf")
+        elif sound:
             self.block_high = max(self.block_high, float(h[t]))
             self.block_low = min(self.block_low, float(l[t]))
+        if not sound:
+            return out
         a = self._frame_atr.at(h, l, c, t)
-        if a <= 0 or self.armed is None:
+        if not math.isfinite(a) or a <= 0 or self.armed is None:
             return out
         if sess != self.armed["session"]:
             return out  # setup belongs to its opening session only
@@ -463,6 +541,10 @@ class _Engine:
             invalidation = structural
         stop = invalidation - d * STOP_BUFFER_ATR * a
         risk = (entry - stop) * d
+        if d not in (1, -1) or not all(
+                math.isfinite(x) for x in
+                (entry, stop, invalidation, risk, a)) or risk <= 0:
+            return None
         # Nina ladder, declared at the entry bar from swings
         # confirmed by then (first opposing pool/structure >= the
         # 1.50R floor, next structure, open runner).  The entry,
@@ -496,11 +578,35 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        state = state or {}
-        eng.block_session = state.get("block_session")
-        eng.block_high = float(state.get("block_high", float("-inf")))
-        eng.block_low = float(state.get("block_low", float("inf")))
-        eng.armed = state.get("armed")
+        if not isinstance(state, dict):
+            return eng
+        sess = state.get("block_session")
+        eng.block_session = sess if sess in (
+            "asia", "london", "overlap", "newyork", "off") else None
+        bh, bl = _fin(state.get("block_high")), _fin(state.get("block_low"))
+        eng.block_high = bh if bh is not None and bh > 0 else float("-inf")
+        eng.block_low = bl if bl is not None and bl > 0 else float("inf")
+        arm = state.get("armed")
+        if isinstance(arm, dict) and arm.get("session") in OPEN_SESSIONS \
+                and _fin(arm.get("pre_high")) is not None \
+                and _fin(arm.get("pre_low")) is not None \
+                and arm["pre_high"] > arm["pre_low"] > 0 \
+                and isinstance(arm.get("armed_idx"), int) \
+                and not isinstance(arm.get("armed_idx"), bool):
+            br = arm.get("breakout")
+            if br is not None and not (
+                    isinstance(br, dict)
+                    and br.get("direction") in (1, -1)
+                    and _fin(br.get("edge")) is not None
+                    and isinstance(br.get("idx"), int)):
+                arm = None
+            else:
+                pb = arm.get("pullback")
+                arm = {**arm, "pullback": pb if _fin(pb) is not None
+                       else None}
+        else:
+            arm = None
+        eng.armed = arm
         return eng
 
 
@@ -525,20 +631,26 @@ def _to_signal(setup: dict, timestamp, exit_mode: str = "control"
 
 
 def _arrays(df):
-    return (
-        df["open"].to_numpy(dtype=float),
-        df["high"].to_numpy(dtype=float),
-        df["low"].to_numpy(dtype=float),
-        df["close"].to_numpy(dtype=float),
-    )
+    try:
+        cols = [df[k].to_numpy(dtype=float)
+                for k in ("open", "high", "low", "close")]
+        if len({len(a) for a in cols}) != 1:
+            raise ValueError("ragged frame")
+        return tuple(cols)
+    except Exception:  # noqa: BLE001 — degenerate frame is absent
+        empty = np.zeros(0)
+        return empty, empty, empty, empty
 
 
 def _volumes(df):
     """Volume column as a float array, or None when the frame has
     none (the absorption read then reports "unavailable")."""
-    if df is None or "volume" not in df.columns:
+    try:
+        if df is None or "volume" not in df.columns:
+            return None
+        return df["volume"].to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001 — unreadable volume is absent
         return None
-    return df["volume"].to_numpy(dtype=float)
 
 
 class KillzoneOpenPlaybook(Playbook):
@@ -582,6 +694,12 @@ class KillzoneOpenPlaybook(Playbook):
         the same window and the default follows its rule.  The entry
         set is identical in both arms — only the exit differs."""
         mode = exit_mode or DEFAULT_EXIT_MODE
+        if mode not in ("control", "ladder"):
+            raise ValueError(
+                f"killzone_open: exit_mode must be 'control' or "
+                f"'ladder', got {mode!r}")
+        if not _clock_ok(ctx.df):
+            return []
         o, h, l, c = _arrays(ctx.df)
         v = _volumes(ctx.df)
         eng = _Engine()
@@ -656,13 +774,24 @@ class KillzoneOpenPlaybook(Playbook):
             return False, (
                 f"killzone_open fires on london/overlap opens only, "
                 f"got {c['session']!r}")
+        if c["direction"] not in (1, -1) \
+                or not isinstance(c["breakout_idx"], int) \
+                or isinstance(c["breakout_idx"], bool) \
+                or not isinstance(c["retest_idx"], int) \
+                or isinstance(c["retest_idx"], bool) \
+                or _fin(c["pre_low"]) is None \
+                or _fin(c["pre_high"]) is None \
+                or not c["pre_high"] > c["pre_low"] > 0:
+            return False, "degenerate setup facts"
         if c["retest_idx"] <= c["breakout_idx"]:
             return False, "retest must come strictly after breakout"
         return True, ""
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0:
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, (int, np.integer)) or t < 0 \
+                or not _clock_ok(df):
             return []
         o, h, l, c = _arrays(df)
         v = _volumes(df)
@@ -685,6 +814,6 @@ class KillzoneOpenPlaybook(Playbook):
                 "engine": self._engine.to_dict()}
 
     def import_state(self, state: dict) -> None:
-        state = state or {}
-        self._processed = int(state.get("processed", -1))
+        state = state if isinstance(state, dict) else {}
+        self._processed = _int_or(state.get("processed", -1), -1)
         self._engine = _Engine.from_dict(state.get("engine"))
