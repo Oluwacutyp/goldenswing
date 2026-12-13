@@ -20,7 +20,33 @@ A zone needs at least 2 independent factors to be high-quality.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
+
+_CATEGORIES = ("structure", "fib", "vp", "fvg")
+
+
+def _finite(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _sound_factor(f) -> bool:
+    """A factor is evidence only with a known pillar, a
+    finite positive level, a real anchor (-1 = multi-bar)
+    and a string label.  Junk categories minted score."""
+    return (isinstance(f, Factor)
+            and f.category in _CATEGORIES
+            and (_finite(f.price) or 0) > 0
+            and isinstance(f.anchor_idx, int)
+            and not isinstance(f.anchor_idx, bool)
+            and f.anchor_idx >= -1
+            and isinstance(f.label, str) and bool(f.label))
 
 
 @dataclass
@@ -53,9 +79,13 @@ def cluster_threshold(atr: float, atr_ratio: float) -> float:
     Tight ATR (compression) → tighter clusters (0.3 ATR).
     Normal → 0.5 ATR.
     """
-    if atr_ratio > 1.5:
+    atr = _finite(atr)
+    if atr is None or atr <= 0:
+        return 0.0
+    ratio = _finite(atr_ratio)
+    if ratio is not None and ratio > 1.5:
         return 0.8 * atr
-    if atr_ratio < 0.7:
+    if ratio is not None and ratio < 0.7:
         return 0.3 * atr
     return 0.5 * atr
 
@@ -66,6 +96,8 @@ def dedupe_within_category(factors: list[Factor], atr: float,
 
     Two FVGs at the same price = one story. Two VP levels far apart = two stories.
     """
+    factors = [f for f in factors if _sound_factor(f)] \
+        if isinstance(factors, (list, tuple)) else []
     if not factors:
         return []
     thresh = cluster_threshold(atr, atr_ratio)
@@ -85,19 +117,24 @@ def dedupe_cross_category(factors: list[Factor]) -> tuple[list[Factor], list[str
 
     Same bar = same market event = one factor, not two.
     Factors with anchor_idx == -1 (multi-bar, e.g. VP) never merge.
-    Returns (surviving factors, merge notes).
+    Returns (surviving factors, merge notes).  Inputs are never
+    mutated — a merged keeper is a copy.
     """
+    factors = [f for f in factors if _sound_factor(f)] \
+        if isinstance(factors, (list, tuple)) else []
     by_bar: dict[int, list[Factor]] = {}
     for f in factors:
         if f.anchor_idx >= 0:
             by_bar.setdefault(f.anchor_idx, []).append(f)
     merged_notes = []
     drop = set()
+    swaps: dict[int, Factor] = {}
     # Priority when merging: fvg > structure > fib (most specific mechanism first)
     priority = {"fvg": 0, "structure": 1, "fib": 2, "vp": 3}
     for bar, group in by_bar.items():
         if len(group) > 1:
-            group_sorted = sorted(group, key=lambda f: priority.get(f.category, 9))
+            group_sorted = sorted(
+                group, key=lambda f: priority.get(f.category, 9))
             keeper = group_sorted[0]
             for other in group_sorted[1:]:
                 drop.add(id(other))
@@ -105,8 +142,11 @@ def dedupe_cross_category(factors: list[Factor]) -> tuple[list[Factor], list[str
                     f"{other.category}:{other.label} merged into "
                     f"{keeper.category}:{keeper.label} (same bar {bar})"
                 )
-                keeper.label = f"{keeper.label}+{other.label}"
-    survivors = [f for f in factors if id(f) not in drop]
+                keeper = replace(
+                    keeper, label=f"{keeper.label}+{other.label}")
+            swaps[id(group_sorted[0])] = keeper
+    survivors = [swaps.get(id(f), f) for f in factors
+                 if id(f) not in drop]
     return survivors, merged_notes
 
 
@@ -129,12 +169,21 @@ def score_confluence(
     Each category's factors are deduplicated within-category first.
     Cross-category factors survive unless they share a source bar.
     """
-    tol = tol_atr * atr if atr > 0 else 0
+    price = _finite(price)
+    if price is None or price <= 0:
+        return ConfluenceZone(top=0.0, bottom=0.0, mid=0.0,
+                              score=0)
+    atr = _finite(atr)
+    tol_atr = _finite(tol_atr)
+    tol = (tol_atr * atr if atr is not None and atr > 0
+           and tol_atr is not None and tol_atr >= 0 else 0.0)
     all_factors: list[Factor] = []
     for cat_factors in (structure, fib, vp, fvg):
-        if cat_factors:
+        if isinstance(cat_factors, (list, tuple)) and cat_factors:
             # Proximity gate FIRST: only factors near the evaluation price
-            near = [f for f in cat_factors if abs(f.price - price) <= tol]
+            near = [f for f in cat_factors
+                    if _sound_factor(f)
+                    and abs(f.price - price) <= tol]
             all_factors.extend(
                 dedupe_within_category(near, atr, atr_ratio)
             )
@@ -163,7 +212,9 @@ def score_confluence(
         top=mid + tol,
         bottom=mid - tol,
         mid=mid,
-        score=len(survivors),
+        # Score is independent PILLARS (0-4), not raw factor
+        # count: two clusters of one category are one pillar.
+        score=len({f.category for f in survivors}),
         factors=[f"{f.category}:{f.label}" for f in survivors],
         merged=merged_notes,
         direction=direction,
@@ -171,8 +222,18 @@ def score_confluence(
 
 
 def is_high_quality(zone: ConfluenceZone, min_factors: int = 2) -> bool:
-    """Check if a zone meets the minimum confluence threshold."""
-    return zone.score >= min_factors
+    """Check if a zone meets the minimum confluence threshold.
+    A degenerate minimum never makes an empty zone quality."""
+    if not isinstance(zone, ConfluenceZone):
+        return False
+    if isinstance(min_factors, bool) \
+            or not isinstance(min_factors, int) \
+            or min_factors < 1:
+        return False
+    score = zone.score
+    return (isinstance(score, int)
+            and not isinstance(score, bool)
+            and score >= min_factors)
 
 
 # ---------------------------------------------------------------------------
@@ -189,25 +250,45 @@ def score_zone(price: float, atr: float,
     NOTE: without anchor indices, cross-category same-bar merging cannot
     apply. Prefer score_confluence with Factor objects for live use.
     """
+    price = _finite(price)
+    if price is None or price <= 0:
+        return ConfluenceZone(top=0.0, bottom=0.0, mid=0.0,
+                              score=0)
+    atr = _finite(atr)
+    tol_atr = _finite(tol_atr)
+    tol = (tol_atr * atr if atr is not None and atr > 0
+           and tol_atr is not None and tol_atr >= 0 else 0.0)
     factors = []
-    tol = tol_atr * atr if atr > 0 else 0
 
-    if structure_levels:
-        for lp, label in structure_levels:
-            if abs(lp - price) <= tol:
+    if isinstance(structure_levels, (list, tuple)):
+        for item in structure_levels:
+            if not (isinstance(item, (list, tuple))
+                    and len(item) == 2):
+                continue
+            lp, label = item
+            if (_finite(lp) or 0) > 0 \
+                    and isinstance(label, str) \
+                    and abs(lp - price) <= tol:
                 factors.append(f"structure:{label}")
                 break
 
-    if fib_levels:
-        for lp, ratio in fib_levels:
-            if abs(lp - price) <= tol:
+    if isinstance(fib_levels, (list, tuple)):
+        for item in fib_levels:
+            if not (isinstance(item, (list, tuple))
+                    and len(item) == 2):
+                continue
+            lp, ratio = item
+            if (_finite(lp) or 0) > 0 \
+                    and _finite(ratio) is not None \
+                    and abs(lp - price) <= tol:
                 factors.append(f"fib:{ratio}")
                 break
 
-    if vp_levels:
+    if isinstance(vp_levels, (list, tuple)):
         for vpl in vp_levels:
-            factors.append(f"vp:{vpl}")
-            break
+            if isinstance(vpl, str) and vpl:
+                factors.append(f"vp:{vpl}")
+                break
 
     return ConfluenceZone(
         top=price + tol,

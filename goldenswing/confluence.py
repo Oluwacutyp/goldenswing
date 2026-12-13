@@ -33,6 +33,31 @@ from .features import gating
 from .playbooks.base import Candidate, EngineContext, Playbook
 
 
+def _finite(value, default=None):
+    if isinstance(value, bool):
+        return default
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _dir(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int) and value in (1, -1):
+        return value
+    if isinstance(value, float) and value in (1.0, -1.0):
+        return int(value)
+    return 0
+
+
+def _index_ok(index, length) -> bool:
+    return (isinstance(index, int) and not isinstance(index, bool)
+            and 0 <= index < length)
+
+
 @dataclass
 class ConfluenceConfig:
     """Context bonus sizes.  AOC / divergence / imbalance-magnet /
@@ -74,6 +99,30 @@ class ConfluenceConfig:
                                     # net of the cost term must clear this
                                     # (pine GOD-CE minNetRR default)
 
+    def __post_init__(self):
+        # Degenerate config falls back to the measured defaults:
+        # a NaN bonus poisoned every score, a NaN/negative
+        # cost_bps silently disabled the cost gate, a
+        # forecast_top_pct over 100 made every rank agree.
+        defaults = ConfluenceConfig.__dataclass_fields__
+        for name in ("bonus_aoc", "bonus_divergence",
+                     "bonus_magnet", "bonus_forecast_agree",
+                     "bonus_trap_boost", "bonus_forecast_single",
+                     "magnet_tol_atr", "cost_bps"):
+            v = _finite(getattr(self, name))
+            if v is None or v < 0:
+                setattr(self, name, defaults[name].default)
+            else:
+                setattr(self, name, v)
+        v = _finite(self.forecast_top_pct)
+        self.forecast_top_pct = (v if v is not None
+                                 and 0 < v <= 100
+                                 else defaults[
+                                     "forecast_top_pct"].default)
+        v = _finite(self.min_net_tp1_r)
+        self.min_net_tp1_r = (v if v is not None
+                              else defaults["min_net_tp1_r"].default)
+
 
 @dataclass
 class ScoredCandidate:
@@ -88,20 +137,29 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
     """Feature bonuses for one signal, from confirmed state at its bar.
     The shared core behind :func:`context_bonuses` (batch) and live
     scoring — one implementation, no divergence."""
-    if signal_index >= len(ctx.states):
-        return 0.0, []  # no chart state available: no bonuses, no crash
-    s = ctx.states[signal_index]
+    states = getattr(ctx, "states", None)
+    if not isinstance(states, (list, tuple)) \
+            or not _index_ok(signal_index, len(states)):
+        # Negative index wrapped to the LAST state (future
+        # bonuses); no state = no bonuses, no crash.
+        return 0.0, []
+    d = _dir(direction)
+    if not d:
+        return 0.0, []
+    s = states[signal_index]
     fs = s.features
-    d = direction
     total = 0.0
     notes: list[str] = []
 
     if fs is not None:
-        for delta, factor in gating.aoc_gate(s, fs, d, signal.kind):
-            if delta <= 0:
+        for delta, factor in gating.aoc_gate(
+                s, fs, d, getattr(signal, "kind", None)):
+            if _finite(delta) is None or delta <= 0:
                 continue
-            already = any("concentration" in f
-                          for f in signal.factors)
+            _factors = getattr(signal, "factors", None)
+            already = isinstance(_factors, (list, tuple)) and any(
+                isinstance(f, str) and "concentration" in f
+                for f in _factors)
             if already:
                 notes.append("AOC backing already in playbook score "
                              f"({factor})")
@@ -109,21 +167,30 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
                 total += cfg.bonus_aoc
                 notes.append(f"+{cfg.bonus_aoc:g} AOC backing: {factor}")
         dv = fs.divergence
-        if dv is not None and dv.divergences:
-            kinds = ",".join(sorted({x.kind for x in dv.divergences}))
+        _divs = getattr(dv, "divergences", None)
+        if isinstance(_divs, (list, tuple)) and _divs:
+            kinds = ",".join(sorted(
+                {str(getattr(x, "kind", "?")) for x in _divs}))
             total += cfg.bonus_divergence
             notes.append(f"+{cfg.bonus_divergence:g} divergence present "
                          f"({kinds}) — energy marker, direction ignored")
 
-    atr = s.atr
-    if atr and atr > 0:
-        entry_ref = signal.entry_ref or s.close
-        for g in s.active_fvgs:
-            if abs(g.midpoint - entry_ref) <= cfg.magnet_tol_atr * atr:
+    atr = _finite(getattr(s, "atr", None))
+    if atr is not None and atr > 0:
+        entry_ref = _finite(getattr(signal, "entry_ref", None))
+        if entry_ref is None or entry_ref <= 0:
+            entry_ref = _finite(getattr(s, "close", None))
+        _fvgs = getattr(s, "active_fvgs", None)
+        for g in _fvgs if isinstance(_fvgs, (list, tuple)) else []:
+            _mid = _finite(getattr(g, "midpoint", None))
+            if entry_ref is not None and entry_ref > 0 \
+                    and _mid is not None \
+                    and abs(_mid - entry_ref) \
+                    <= cfg.magnet_tol_atr * atr:
                 total += cfg.bonus_magnet
                 notes.append(
                     f"+{cfg.bonus_magnet:g} imbalance magnet: unfilled FVG "
-                    f"midline {g.midpoint:.1f} within "
+                    f"midline {_mid:.1f} within "
                     f"{cfg.magnet_tol_atr:g} ATR")
                 break
 
@@ -159,13 +226,25 @@ def map_bonuses(cand: Candidate, pb: Playbook,
     earns the map-derived bonus.  This is where session / regime / HTF /
     phase bonuses come from — data, not priors.
     """
-    hg = pb.hunting_ground
-    if not hg.bonuses:
+    hg = getattr(pb, "hunting_ground", None)
+    bonuses = getattr(hg, "bonuses", None)
+    if not isinstance(bonuses, dict) or not bonuses:
         return 0.0, []
-    levels = context_levels(ctx.states, cand.signal_index, cand.direction)
+    if not _index_ok(cand.signal_index,
+                     len(getattr(ctx, "states", []) or [])) \
+            or not _dir(cand.direction):
+        return 0.0, []
+    levels = context_levels(ctx.states, cand.signal_index,
+                            _dir(cand.direction))
     total = 0.0
     notes: list[str] = []
-    for (dim, level), bonus in hg.bonuses.items():
+    for key, bonus in bonuses.items():
+        if not (isinstance(key, tuple) and len(key) == 2):
+            continue
+        dim, level = key
+        bonus = _finite(bonus)
+        if bonus is None:
+            continue
         if levels.get(dim) == level:
             total += bonus
             notes.append(f"+{bonus:g} proven {dim}={level} (context map)")
@@ -213,11 +292,16 @@ def trap_bonuses(signal_index: int, direction: int, pb_name: str,
         tf = ensure_trap_features(ctx)
     except Exception:
         return 0.0, notes  # trap frame unavailable: no bonus, no crash
-    if signal_index < 0 or signal_index >= len(tf):
+    if not _index_ok(signal_index, len(tf)) or not _dir(direction):
         return 0.0, notes
     row = tf.iloc[signal_index]
-    col = "trap_boost_long" if direction > 0 else "trap_boost_short"
-    if bool(row[col]):
+    col = ("trap_boost_long" if _dir(direction) > 0
+           else "trap_boost_short")
+    try:
+        _val = row[col]
+    except Exception:  # noqa: BLE001 - missing trap column = no bonus
+        return 0.0, notes
+    if _val is True or (_finite(_val) == 1.0):
         return cfg.bonus_trap_boost, [
             f"+{cfg.bonus_trap_boost:g} trap-boost alignment "
             f"({col} active at signal bar — GODCE_SALVAGE measured)"]
@@ -238,9 +322,11 @@ def forecast_agreement(signal_index: int, direction: int, table,
     dial, not a gate: disagreement changes nothing.
     """
     notes: list[str] = []
-    try:
-        scores = table.scores
-    except AttributeError:
+    scores = getattr(table, "scores", None)
+    if not isinstance(scores, dict) or not _dir(direction):
+        return 0, []
+    top_pct = _finite(top_pct)
+    if top_pct is None or not 0 < top_pct <= 100:
         return 0, []
     n = 0
     for h in _FORECAST_HORIZONS:
@@ -248,12 +334,14 @@ def forecast_agreement(signal_index: int, direction: int, table,
         if hs is None:
             continue
         try:
-            rank = hs.rank(direction, signal_index)
-        except (IndexError, TypeError, ValueError):
+            rank = hs.rank(_dir(direction), signal_index)
+        except Exception:  # noqa: BLE001,S112 - unmeasured horizon
             continue
-        if math.isfinite(rank) and rank >= 100.0 - top_pct:
+        rank = _finite(rank)
+        if rank is not None and 0.0 <= rank <= 100.0 \
+                and rank >= 100.0 - top_pct:
             n += 1
-            notes.append(f"forecaster {hs.tag} rank top "
+            notes.append(f"forecaster {getattr(hs, 'tag', h)} rank top "
                          f"{max(1.0, 100.0 - rank):.0f}%")
     return n, notes
 
@@ -321,38 +409,41 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     price, missing invalidation, or ``risk <= 0`` all fail closed with
     a named reason.
     """
-    try:
-        entry = float(entry_price)
-    except (TypeError, ValueError):
-        return False, "no-entry-price: entry price missing or not a number"
-    if not math.isfinite(entry) or entry <= 0:
+    entry = _finite(entry_price)
+    if entry is None or entry <= 0:
         return False, "no-entry-price: entry price not a positive number"
 
-    inv = getattr(signal, "invalidation", None)
-    try:
-        inv = float(inv)
-    except (TypeError, ValueError):
-        inv = float("nan")
-    if not math.isfinite(inv):
+    inv = _finite(getattr(signal, "invalidation", None))
+    if inv is None or inv <= 0:
         return False, "no-invalidation: signal.invalidation missing"
 
-    d = getattr(signal, "direction", 0)
-    if d not in (1, -1):
-        return False, f"no-direction: direction={d!r} is not +1/-1"
+    d = _dir(getattr(signal, "direction", 0))
+    if not d:
+        return False, ("no-direction: direction="
+                       f"{getattr(signal, 'direction', 0)!r} "
+                       "is not +1/-1")
 
-    cost_px = entry * cfg.cost_bps / 10000.0
-    cost_src = f"cost_bps={cfg.cost_bps:g}"
+    # Re-sanitize at use: a mutated cfg must not disable the
+    # gate (NaN cost made every comparison False = pass).
+    cost_bps = _finite(getattr(cfg, "cost_bps", None))
+    if cost_bps is None or cost_bps < 0:
+        cost_bps = ConfluenceConfig.cost_bps
+    min_net = _finite(getattr(cfg, "min_net_tp1_r", None))
+    if min_net is None:
+        min_net = ConfluenceConfig.min_net_tp1_r
+    cost_px = entry * cost_bps / 10000.0
+    cost_src = f"cost_bps={cost_bps:g}"
     if spread_px is not None:
-        try:
-            spread_px = float(spread_px)
-        except (TypeError, ValueError):
-            spread_px = float("nan")
-        if math.isfinite(spread_px) and spread_px > 0:
+        spread_px = _finite(spread_px)
+        if spread_px is not None and spread_px > 0:
             cost_px = spread_px
             cost_src = f"live-spread={spread_px:.2f}"
     risk = abs(entry - inv)
     if risk <= 0:
         return False, "risk<=0: entry sits exactly on the invalidation"
+    if (entry - inv) * d < 0:
+        return False, ("invalidation-wrong-side: stop is not on "
+                       "the loss side of entry")
 
     # Leg 1 — the stop must be wide enough that round-trip cost does
     # not dominate the trade (pine: p_risk >= 2 * cost_px).
@@ -362,16 +453,20 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
             f"{2.0 * cost_px:.2f} ({cost_src})")
 
     # Planned TP1 in R, from the signal's own liquidity pools ahead.
-    targets = getattr(signal, "targets", None) or []
+    targets = getattr(signal, "targets", None)
+    if not isinstance(targets, (list, tuple)):
+        targets = []
     ahead = [t for t in targets
-             if isinstance(t, (int, float)) and math.isfinite(t)
+             if _finite(t) is not None and t > 0
              and (t - entry) * d > 0]
     if ahead:
         tp1 = min(ahead, key=lambda t: abs(t - entry))
         tp1_r = (tp1 - entry) * d / risk
         tp1_src = "nearest-target"
     else:
-        kind = getattr(signal, "kind", "") or ""
+        kind = getattr(signal, "kind", "")
+        if not isinstance(kind, str):
+            kind = ""
         is_fvg = (playbook == "fvg_midline") or ("choch_fvg" in kind)
         tp1_r = 2.0 if is_fvg else 1.5
         tp1_src = ("fvg-fixed-2R-fallback" if is_fvg
@@ -381,11 +476,11 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     # tp1RR - cost_px / risk >= minNetRR).
     cost_r = cost_px / risk
     net_tp1_r = tp1_r - cost_r
-    if net_tp1_r < cfg.min_net_tp1_r:
+    if net_tp1_r < min_net:
         return False, (
             f"net-tp1-r-too-low: tp1_r {tp1_r:.2f} ({tp1_src}) - "
             f"cost/risk {cost_r:.2f} = {net_tp1_r:.2f} < "
-            f"{cfg.min_net_tp1_r:g}")
+            f"{min_net:g}")
     return True, ""
 
 
@@ -430,8 +525,9 @@ class ConfluenceEngine:
         fb, fnotes = forecast_bonuses(
             cand.signal_index, cand.direction,
             getattr(ctx, "forecast_table", None), self.cfg)
+        base = _finite(cand.base_score) or 0.0
         return ScoredCandidate(candidate=cand,
-                               confluence=cand.base_score + bonus + mb + tb + fb,
+                               confluence=base + bonus + mb + tb + fb,
                                bonuses=notes + mnotes + tnotes + fnotes)
 
     # ------------------------------------------------- paper signals
@@ -491,6 +587,8 @@ class ConfluenceEngine:
            estimate is used (paper loop).
         """
         if hierarchy_verdict is not None:
+            if not isinstance(hierarchy_verdict, dict):
+                return False, "hierarchy verdict unmeasured (junk)"
             from .live.hierarchy import paper_verdict_permits
             ok, reason = paper_verdict_permits(hierarchy_verdict,
                                          signal.direction)
@@ -510,10 +608,15 @@ class ConfluenceEngine:
                     f"regime: {pb.name} is {scope}-scoped, verdict "
                     f"is {regime} regime — no mixing")
             # Sweep confirmation: wick alone never fires.
-            if getattr(pb, "requires_sweep_confirmation", False):
-                side = "high" if int(signal.direction) < 0 else "low"
+            if getattr(pb, "requires_sweep_confirmation",
+                       False) is True:
+                if not _dir(signal.direction):
+                    return False, "sweep_unconfirmed: no direction"
+                side = "high" if _dir(signal.direction) < 0 else "low"
                 confirmed = hierarchy_verdict.get(
-                    "sweep_confirmed_edges") or []
+                    "sweep_confirmed_edges")
+                if not isinstance(confirmed, (list, tuple, set)):
+                    confirmed = []
                 if side not in confirmed:
                     return False, (
                         "sweep_unconfirmed: wick alone — awaiting "
@@ -521,9 +624,11 @@ class ConfluenceEngine:
                         f"{side} edge")
             # Edge cooldown: after a false breakout / Close-Rule
             # invalidation, no range trade on that edge for 2 H1.
-            if scope == "range":
-                side = "high" if int(signal.direction) < 0 else "low"
-                cooling = hierarchy_verdict.get("cooldown_edges") or []
+            if scope == "range" and _dir(signal.direction):
+                side = "high" if _dir(signal.direction) < 0 else "low"
+                cooling = hierarchy_verdict.get("cooldown_edges")
+                if not isinstance(cooling, (list, tuple, set)):
+                    cooling = []
                 if side in cooling:
                     return False, (
                         f"cooldown: {side} edge cooling after false "
@@ -538,8 +643,9 @@ class ConfluenceEngine:
             # (live/funding.py) and no longer permit anything.
             # The default stays True so the paper runner's
             # behaviour is bit-identical until its own migration.
-            if chain_required and \
-                    getattr(pb, "requires_narrative_chain", False):
+            if chain_required is not False and \
+                    getattr(pb, "requires_narrative_chain",
+                            False) is True:
                 from .live.narrative import chain_check
                 narr = hierarchy_verdict.get("narrative")
                 if narr is None:
@@ -658,7 +764,7 @@ class ConfluenceEngine:
         fb, fnotes = forecast_bonuses(
             signal.index, signal.direction,
             getattr(ctx, "forecast_table", None), self.cfg)
-        if hierarchy_verdict is not None:
+        if isinstance(hierarchy_verdict, dict):
             from .live.volume import volume_bonus
             vb, vnote = volume_bonus(hierarchy_verdict.get("volume"))
             if vb != 0.0:
@@ -671,7 +777,9 @@ class ConfluenceEngine:
             if db != 0.0:
                 bonus += db
                 notes.append(f"{db:+g} DXY correlation ({dnote})")
-        return signal.score + bonus + mb + tb + fb, notes + mnotes + tnotes + fnotes
+        return ((_finite(signal.score) or 0.0)
+                + bonus + mb + tb + fb,
+                notes + mnotes + tnotes + fnotes)
 
     @staticmethod
     def _session_allowed(pb: Playbook, signal_index: int,
@@ -680,9 +788,11 @@ class ConfluenceEngine:
         fires outside its session.  \"any\" fires everywhere."""
         if pb.session_scope == "any":
             return True, ""
-        if signal_index >= len(ctx.states):
+        states = getattr(ctx, "states", None)
+        if not isinstance(states, (list, tuple)) \
+                or not _index_ok(signal_index, len(states)):
             return False, "no chart state for session-scope check"
-        sess = ctx.states[signal_index].session
+        sess = states[signal_index].session
         if sess != pb.session_scope:
             return False, (
                 f"session_scope={pb.session_scope}: signal fired in "
@@ -695,12 +805,21 @@ class ConfluenceEngine:
 
     def _check_hunting_ground_signal(self, pb: Playbook, signal,
                                      ctx: EngineContext) -> tuple[bool, str]:
-        hg = pb.hunting_ground
-        if not hg.excluded:
+        hg = getattr(pb, "hunting_ground", None)
+        excluded = getattr(hg, "excluded", None)
+        if not isinstance(excluded, (list, tuple, set)) \
+                or not excluded:
             return True, ""
+        if not _index_ok(signal.index,
+                         len(getattr(ctx, "states", []) or [])) \
+                or not _dir(signal.direction):
+            return False, "no chart state for hunting-ground check"
         levels = context_levels(ctx.states, signal.index,
-                                signal.direction)
-        for dim, level in hg.excluded:
+                                _dir(signal.direction))
+        for _cell in excluded:
+            if not (isinstance(_cell, tuple) and len(_cell) == 2):
+                continue
+            dim, level = _cell
             if levels.get(dim) == level:
                 return False, (
                     f"outside hunting ground: {dim}={level} is excluded "
@@ -709,17 +828,29 @@ class ConfluenceEngine:
 
     def _map_bonuses_signal(self, pb: Playbook, signal,
                             ctx: EngineContext) -> tuple[float, list[str]]:
-        hg = pb.hunting_ground
-        if not hg.bonuses:
+        hg = getattr(pb, "hunting_ground", None)
+        bonuses = getattr(hg, "bonuses", None)
+        if not isinstance(bonuses, dict) or not bonuses:
+            return 0.0, []
+        if not _index_ok(signal.index,
+                         len(getattr(ctx, "states", []) or [])) \
+                or not _dir(signal.direction):
             return 0.0, []
         levels = context_levels(ctx.states, signal.index,
-                                signal.direction)
+                                _dir(signal.direction))
         total = 0.0
         notes: list[str] = []
-        for (dim, level), bonus in hg.bonuses.items():
+        for key, bonus in bonuses.items():
+            if not (isinstance(key, tuple) and len(key) == 2):
+                continue
+            dim, level = key
+            bonus = _finite(bonus)
+            if bonus is None:
+                continue
             if levels.get(dim) == level:
                 total += bonus
-                notes.append(f"+{bonus:g} proven {dim}={level} (context map)")
+                notes.append(
+                    f"+{bonus:g} proven {dim}={level} (context map)")
         return total, notes
 
     # -------------------------------------------------- context gates
@@ -731,9 +862,11 @@ class ConfluenceEngine:
         if pb.session_scope == "any":
             return True, ""
         t = cand.signal_index
-        if t >= len(ctx.states):
+        states = getattr(ctx, "states", None)
+        if not isinstance(states, (list, tuple)) \
+                or not _index_ok(t, len(states)):
             return False, "no chart state for session-scope check"
-        sess = ctx.states[t].session
+        sess = states[t].session
         if sess != pb.session_scope:
             return False, (
                 f"session_scope={pb.session_scope}: signal fired in "
@@ -744,12 +877,21 @@ class ConfluenceEngine:
     def _check_hunting_ground(pb: Playbook, cand: Candidate,
                               ctx: EngineContext) -> tuple[bool, str]:
         """The measured hunting ground: excluded cells never fire."""
-        hg = pb.hunting_ground
-        if not hg.excluded:
+        hg = getattr(pb, "hunting_ground", None)
+        excluded = getattr(hg, "excluded", None)
+        if not isinstance(excluded, (list, tuple, set)) \
+                or not excluded:
             return True, ""
+        if not _index_ok(cand.signal_index,
+                         len(getattr(ctx, "states", []) or [])) \
+                or not _dir(cand.direction):
+            return False, "no chart state for hunting-ground check"
         levels = context_levels(ctx.states, cand.signal_index,
-                                cand.direction)
-        for dim, level in hg.excluded:
+                                _dir(cand.direction))
+        for _cell in excluded:
+            if not (isinstance(_cell, tuple) and len(_cell) == 2):
+                continue
+            dim, level = _cell
             if levels.get(dim) == level:
                 return False, (
                     f"outside hunting ground: {dim}={level} is excluded "
@@ -835,10 +977,13 @@ class ConfluenceEngine:
         """One position at a time, chronological.  Identical to the
         harness's build_book for a single playbook (the anchor canary
         depends on it)."""
+        if _finite(threshold) is None:
+            threshold = float("inf")
         book: list[Outcome] = []
         free_from = -1
         for o in sorted(outcomes, key=lambda x: x.signal.index):
-            if o.signal.score < threshold:
+            if (_finite(o.signal.score) is None
+                    or o.signal.score < threshold):
                 continue
             if o.signal.index < free_from:
                 continue

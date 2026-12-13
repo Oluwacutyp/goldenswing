@@ -117,6 +117,26 @@ _SNAPSHOT_KEYS: tuple[str, ...] = (
 )
 
 
+def _dir(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int) and value in (1, -1):
+        return value
+    if isinstance(value, float) and value in (1.0, -1.0):
+        return int(value)
+    return 0
+
+
+def _conf(value):
+    """Regime confidence is a share in [0, 1]; inf/5/-3/True
+    is unmeasured, never a strength."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) and 0.0 <= v <= 1.0 else None
+
+
 def compute_anchor(*, bias_d1, bias_h4, regime_conf_d1=None,
                    regime_conf_h4=None, direction=None,
                    anchor_independent=False) -> dict:
@@ -147,17 +167,18 @@ def compute_anchor(*, bias_d1, bias_h4, regime_conf_d1=None,
     (float | None), ``d1_bias`` / ``h4_bias`` (the inputs, ±1 | None),
     ``action`` and ``reason`` (the reading, in words).
     """
-    d1 = int(bias_d1) if bias_d1 in (1, -1) else None
-    h4 = int(bias_h4) if bias_h4 in (1, -1) else None
+    d1 = _dir(bias_d1) or None
+    h4 = _dir(bias_h4) or None
+    direction = _dir(direction) or None
     if d1 is not None and d1 == h4:
         side = d1
     else:
         side = 0
-    confs = [c for c in (regime_conf_d1, regime_conf_h4)
-             if isinstance(c, (int, float)) and not math.isnan(c)]
+    confs = [c for c in (_conf(regime_conf_d1),
+                         _conf(regime_conf_h4)) if c is not None]
     strength = (round(sum(confs) / len(confs), 4)
                 if side != 0 and confs else None)
-    if anchor_independent:
+    if anchor_independent is True:
         action = "independent"
     elif direction not in (1, -1):
         action = "no_direction"
@@ -285,8 +306,7 @@ def _iso_ts(value):
 def _bias_of(digest) -> int | None:
     if not isinstance(digest, dict):
         return None
-    bias = digest.get("bias")
-    return int(bias) if bias in (1, -1) else None
+    return _dir(digest.get("bias")) or None
 
 
 def _tf_digest(state) -> dict | None:
@@ -307,12 +327,14 @@ def _tf_digest(state) -> dict | None:
     return {
         "bar_timestamp": state.get("last_close"),
         "freshness_s": state.get("freshness_s"),
-        "bias": state.get("bias")
-                if state.get("bias") in (-1, 0, 1) else None,
+        "bias": (_dir(state.get("bias")) or
+                 (0 if state.get("bias") == 0
+                  and not isinstance(state.get("bias"), bool)
+                  else None)),
         "direction_word": state.get("direction_word"),
         "structure_phase": state.get("structure_phase"),
         "regime_label": state.get("regime_label"),
-        "regime_confidence": state.get("regime_confidence"),
+        "regime_confidence": _conf(state.get("regime_confidence")),
         "volatility_state": vol.get("atr_state"),
         "volatility_atr_ratio": vol.get("atr_ratio"),
         "momentum_band": mom.get("band"),
@@ -334,6 +356,9 @@ def _snapshot_tf_agreement(per_tf: dict,
     absent: list[str] = []
     neutral: list[str] = []
     missing: list[str] = []
+    if not isinstance(per_tf, dict):
+        per_tf = {}
+    direction = _dir(direction)
     votes = {1: 0, -1: 0}
     for tf in SITUATION_TFS:
         digest = per_tf.get(tf)
@@ -351,14 +376,14 @@ def _snapshot_tf_agreement(per_tf: dict,
             absent.append(tf)
             continue
         votes[bias] += 1
-        if direction in (1, -1):
+        if direction:
             (agree if bias == direction else conflict).append(tf)
     majority = 0
     if votes[1] > votes[-1]:
         majority = 1
     elif votes[-1] > votes[1]:
         majority = -1
-    if direction in (1, -1):
+    if direction:
         note = (f"{len(agree)} TFs agree "
                 f"({','.join(agree) or 'none'}), "
                 f"{len(conflict)} conflict "
@@ -396,16 +421,13 @@ def _relationship_bearing(rel: dict, direction) -> int | None:
     bias_h = ev.get("bias_h")
     bias_l = ev.get("bias_l")
     if kind == "aligned":
-        if bias_h in (1, -1) and bias_h == bias_l:
-            return int(bias_h)
-        return None
+        bh, bl = _dir(bias_h), _dir(bias_l)
+        return bh if bh and bh == bl else None
     if kind == "correcting":
         # The slower trend stands; the faster move is a
         # counter-move inside it — the bearing is the slower
         # bias.
-        if bias_h in (1, -1):
-            return int(bias_h)
-        return None
+        return _dir(bias_h) or None
     # conflicting / reversal_attempt: the pair is split or the
     # slower bias is being tested — contested, named, not a
     # vote.
@@ -429,10 +451,13 @@ def _snapshot_confluence(relationships: list, *,
     playbook's role
     timeframes when a role map is given; unscoped when not."""
     tfs = role_tfs(role_map) if role_map else None
+    direction = _dir(direction)
     pieces: list[str] = []
     against: list[str] = []
     contested: list[str] = []
-    for rel in relationships or []:
+    if not isinstance(relationships, (list, tuple)):
+        relationships = []
+    for rel in relationships:
         if not isinstance(rel, dict):
             continue
         if tfs is not None and rel.get("htf") not in tfs \
@@ -445,9 +470,9 @@ def _snapshot_confluence(relationships: list, *,
                 f"{rel.get('kind')}")
         if bearing == 0:
             contested.append(name)
-        elif direction in (1, -1) and bearing == direction:
+        elif direction and bearing == direction:
             pieces.append(name)
-        elif direction in (1, -1) and bearing == -direction:
+        elif direction and bearing == -direction:
             against.append(name)
     score = len(pieces)
     # Majority rule (judgment lane 2026-12-12): the side with
@@ -456,10 +481,10 @@ def _snapshot_confluence(relationships: list, *,
     # score >= minimum even with more pieces against (2 for /
     # 4 against voted for) — asymmetric, contradicting the
     # symmetric contract above.
-    if direction in (1, -1) and score >= CONFLUENCE_MIN_PIECES \
+    if direction and score >= CONFLUENCE_MIN_PIECES \
             and score > len(against):
         direction_out = direction
-    elif direction in (1, -1) \
+    elif direction \
             and len(against) >= CONFLUENCE_MIN_PIECES \
             and len(against) > score:
         direction_out = -direction
@@ -521,9 +546,15 @@ def build_market_context_snapshot(situation, *, as_of,
     max_bar_ts = None
     for tf in SITUATION_TFS:
         digest = _tf_digest(per_tf_in.get(tf))
+        if digest is not None and as_of_dt is None:
+            # Unparseable as_of proves nothing closed by then:
+            # every TF is excluded, never future bars served.
+            excluded.append(tf)
+            per_tf[tf] = None
+            continue
         if digest is not None and as_of_dt is not None:
             bar_dt = _parse_ts(digest.get("bar_timestamp"))
-            if bar_dt is not None and bar_dt > as_of_dt:
+            if bar_dt is None or bar_dt > as_of_dt:
                 excluded.append(tf)
                 per_tf[tf] = None
                 continue
@@ -532,9 +563,21 @@ def build_market_context_snapshot(situation, *, as_of,
                 max_bar_dt = bar_dt
                 max_bar_ts = digest.get("bar_timestamp")
         per_tf[tf] = digest
-    relationships = [r for r in
-                     (situation.get("relationships") or [])
-                     if isinstance(r, dict)]
+    _rels = situation.get("relationships")
+    relationships = []
+    if isinstance(_rels, (list, tuple)):
+        _seen_pairs = set()
+        for r in _rels:
+            if not isinstance(r, dict):
+                continue
+            # Correlated evidence counts once: the same pair
+            # printed twice is one relationship, not two
+            # confluence pieces.
+            _pair = (r.get("htf"), r.get("ltf"), r.get("kind"))
+            if _pair in _seen_pairs:
+                continue
+            _seen_pairs.add(_pair)
+            relationships.append(r)
     fields = {
         "version": MARKET_CONTEXT_VERSION,
         "situation_id": situation.get("situation_id"),
@@ -581,7 +624,10 @@ def classify_context_use(snapshot, *, role_map, direction,
     """
     if not isinstance(snapshot, dict):
         return []
-    rels = snapshot.get("relationships") or []
+    rels = snapshot.get("relationships")
+    if not isinstance(rels, (list, tuple)):
+        rels = []
+    direction = _dir(direction)
     tfs = role_tfs(role_map) if role_map else set()
     out: list[dict] = []
     for rel in rels:
@@ -644,7 +690,7 @@ def classify_context_use(snapshot, *, role_map, direction,
                       "contested, named in the record, not a vote "
                       "(disagreement is evidence, never a veto)")
         else:
-            if direction in (1, -1):
+            if direction:
                 side = ("with" if bearing == direction
                         else "against")
             else:

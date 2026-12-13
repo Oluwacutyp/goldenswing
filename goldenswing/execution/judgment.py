@@ -120,15 +120,60 @@ CONFIDENCE_UNCALIBRATED_CAP = 0.75
 
 
 def _f(value, default=None):
+    if isinstance(value, bool):
+        return default
     try:
         if value is None:
             return default
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     # NaN/inf is absent, never a measurement: a NaN entry
     # passed trade-existence (``not nan`` is False) and took.
     return out if math.isfinite(out) else default
+
+
+def _direction(value) -> int:
+    """Exactly +1/-1 (integral float ok); 1.9, True, "1", NaN
+    are no direction — int() truncation fabricated a side."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int) and value in (1, -1):
+        return value
+    if isinstance(value, float) and value in (1.0, -1.0):
+        return int(value)
+    return 0
+
+
+def _bias(value):
+    d = _direction(value)
+    return d if d else None
+
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _clean_reads(reads) -> list:
+    """Well-formed (name, ±1, note) reads only, first per name:
+    a malformed/bool-direction/duplicate read is no evidence,
+    never a crash and never a second vote."""
+    if not isinstance(reads, (list, tuple)):
+        return []
+    out, seen = [], set()
+    for r in reads:
+        if not isinstance(r, (list, tuple)) or len(r) != 3:
+            continue
+        name, d, note = r
+        if not isinstance(name, str) or not name or name in seen:
+            continue
+        d = _direction(d)
+        if not d:
+            continue
+        seen.add(name)
+        out.append((name, d, note if isinstance(note, str)
+                    else str(note)))
+    return out
 
 
 def _parse_regime_label(label) -> dict:
@@ -163,9 +208,9 @@ def _bias_alignment(observed: dict, direction: int) -> tuple[int, bool]:
     align = 0
     d1_opposed = False
     for key, is_d1 in (("bias_d1", True), ("bias_h4", False)):
-        bias = (observed or {}).get(key)
-        if bias in (1, -1):
-            if int(bias) == direction:
+        bias = _bias(_dict(observed).get(key))
+        if bias is not None:
+            if bias == direction:
                 align += 1
             else:
                 align -= 1
@@ -195,8 +240,11 @@ def _tf_agreement_votes(tf_agreement) -> bool:
     says so instead of claiming a structure direction."""
     if not isinstance(tf_agreement, dict):
         return False
-    voted = set(tf_agreement.get("agree") or []) \
-        | set(tf_agreement.get("conflict") or [])
+    voted = set()
+    for key in ("agree", "conflict"):
+        vals = tf_agreement.get(key)
+        if isinstance(vals, (list, tuple, set)):
+            voted |= {v for v in vals if isinstance(v, str)}
     return any(tf in voted for tf in _STRUCTURE_TFS)
 
 
@@ -324,10 +372,12 @@ class DecisionStructure:
     reads: list = field(default_factory=list)
 
     def reads_for(self, direction: int) -> list:
-        return [r for r in self.reads if r[1] == direction]
+        return [r for r in _clean_reads(self.reads)
+                if r[1] == direction]
 
     def reads_against(self, direction: int) -> list:
-        return [r for r in self.reads if r[1] == -direction]
+        return [r for r in _clean_reads(self.reads)
+                if r[1] == -direction]
 
     def to_dict(self) -> dict:
         """The chart read, plain data — the record's
@@ -357,13 +407,14 @@ class DecisionStructure:
             "target_level": self.target_level,
             "chart": {"tf": self.chart_tf, "bars": self.bars},
             "reads": [{"name": r[0], "direction": r[1],
-                       "note": r[2]} for r in self.reads],
+                       "note": r[2]}
+                      for r in _clean_reads(self.reads)],
             "chart_reads": {
                 tf: (read.to_dict() if hasattr(read, "to_dict")
                      else read)
-                for tf, read in (self.chart_reads or {}).items()},
-            "tf_agreement": self.tf_agreement or {},
-            "confluence": self.confluence or {},
+                for tf, read in _dict(self.chart_reads).items()},
+            "tf_agreement": _dict(self.tf_agreement),
+            "confluence": _dict(self.confluence),
             "anchor": self.anchor,
         }
         if self.situation:
@@ -416,12 +467,12 @@ def measure_decision_structure(*, candidate: dict,
     veto.  The per-TF reads ride the structure for the
     journal; the verdict's reaction stays the entry-TF one.
     """
-    candidate = candidate or {}
-    evidence = evidence or {}
-    context = context or {}
-    observed = evidence.get("observed") or {}
-    inferred = evidence.get("inferred") or {}
-    direction = int(candidate.get("direction") or 0)
+    candidate = _dict(candidate)
+    evidence = _dict(evidence)
+    context = _dict(context)
+    observed = _dict(evidence.get("observed"))
+    inferred = _dict(evidence.get("inferred"))
+    direction = _direction(candidate.get("direction"))
     entry = _f(candidate.get("entry"))
     stop = _f(candidate.get("stop"))
 
@@ -430,7 +481,7 @@ def measure_decision_structure(*, candidate: dict,
     situation = evidence.get("situation") or {}
     if not isinstance(situation, dict):
         situation = {}
-    sit_phase = (situation.get("intended") or {}).get(
+    sit_phase = _dict(situation.get("intended")).get(
         "structure_phase")
     if phase == "unknown" and isinstance(sit_phase, str) \
             and sit_phase:
@@ -442,25 +493,29 @@ def measure_decision_structure(*, candidate: dict,
         stop_dist = abs(entry - stop)
     else:
         stop_dist = _f(observed.get("stop_dist"))
-    targets = candidate.get("targets") or []
+    targets = candidate.get("targets")
+    if not isinstance(targets, (list, tuple)):
+        targets = []
     target_level = None
     for raw in targets:
         t = _f(raw)
-        if t is not None and stop_dist:
+        # First target AHEAD of entry: a behind-entry level is
+        # not the payoff, and must not mask a real target.
+        if t is not None and t > 0 and stop_dist and entry \
+                and direction and (t - entry) * direction > 0:
             target_level = t
             break
     if target_level is None:
         target_level = _f(inferred.get("room_r"))
 
-    score_total = _f((evidence.get("inferred") or {}).get(
-        "score_total"))
+    score_total = _f(inferred.get("score_total"))
     if score_total is None:
         score_total = _f(candidate.get("asymmetry_score"))
-    floor = _f((evidence.get("inferred") or {}).get("floor"))
+    floor = _f(inferred.get("floor"))
     if floor is None:
         # The funnel's floor lives on the gate stack's floor
         # result — the floor the funnel itself set.
-        floor_result = (decision or {}).get("floor_result") or {}
+        floor_result = _dict(_dict(decision).get("floor_result"))
         floor = _f(floor_result.get("floor"))
         if score_total is None:
             score_total = _f(floor_result.get("total"))
@@ -478,20 +533,18 @@ def measure_decision_structure(*, candidate: dict,
     # the situation knows the bias); observed when the snapshot
     # has none; absent when neither has one.  Absent stays
     # absent, never an assumed bias.
-    bias_d1 = observed.get("bias_d1")
-    bias_d1 = int(bias_d1) if bias_d1 in (1, -1) else None
-    bias_h4 = observed.get("bias_h4")
-    bias_h4 = int(bias_h4) if bias_h4 in (1, -1) else None
+    bias_d1 = _bias(observed.get("bias_d1"))
+    bias_h4 = _bias(observed.get("bias_h4"))
     bias_d1_source = "observed" if bias_d1 is not None else "absent"
     bias_h4_source = "observed" if bias_h4 is not None else "absent"
     if market_context is not None:
-        mc_d1 = market_context.get("bias_d1")
-        if mc_d1 in (1, -1):
-            bias_d1 = int(mc_d1)
+        mc_d1 = _bias(market_context.get("bias_d1"))
+        if mc_d1 is not None:
+            bias_d1 = mc_d1
             bias_d1_source = "snapshot"
-        mc_h4 = market_context.get("bias_h4")
-        if mc_h4 in (1, -1):
-            bias_h4 = int(mc_h4)
+        mc_h4 = _bias(market_context.get("bias_h4"))
+        if mc_h4 is not None:
+            bias_h4 = mc_h4
             bias_h4_source = "snapshot"
 
     # The D1+H4 anchor (gs-core v0.3 port): the one cross-timeframe
@@ -503,26 +556,24 @@ def measure_decision_structure(*, candidate: dict,
     from .market_context import compute_anchor
 
     def _regime_conf(tf: str):
-        per_tf = (market_context or {}).get("per_tf") or {}
-        digest = per_tf.get(tf) or {}
-        if not isinstance(digest, dict):
-            return None
-        conf = digest.get("regime_confidence")
-        return conf if isinstance(conf, (int, float)) else None
+        per_tf = _dict(_dict(market_context).get("per_tf"))
+        digest = _dict(per_tf.get(tf))
+        return _f(digest.get("regime_confidence"))
 
     anchor = compute_anchor(
         bias_d1=bias_d1, bias_h4=bias_h4,
         regime_conf_d1=_regime_conf("D1"),
         regime_conf_h4=_regime_conf("H4"),
         direction=direction,
-        anchor_independent=bool(
-            (market_context or {}).get("anchor_independent", False)))
+        anchor_independent=(
+            _dict(market_context).get("anchor_independent")
+            is True))
 
     structure = DecisionStructure(
         phase=phase, bias_d1=bias_d1, bias_h4=bias_h4,
         anchor=anchor,
         asymmetry_total=score_total, asymmetry_floor=floor,
-        asymmetry_flipped=bool(inferred.get("score_flipped")),
+        asymmetry_flipped=inferred.get("score_flipped") is True,
         room_r=_f(inferred.get("room_r")),
         session=observed.get("session_bucket")
         or context.get("session"),
@@ -543,9 +594,9 @@ def measure_decision_structure(*, candidate: dict,
     # the old `or "H1"` default is gone with the fallback.
     entry_frame = None
     chart_tf = None
-    if frames:
+    if isinstance(frames, dict):
         tf = entry_tf or candidate.get("intended_tf")
-        if tf:
+        if isinstance(tf, str) and tf:
             entry_frame = frames.get(tf)
             if entry_frame is not None:
                 chart_tf = tf
@@ -655,18 +706,14 @@ def measure_decision_structure(*, candidate: dict,
     # the reader's measurement, and the reader never masks the
     # snapshot's.  The source is recorded on the market-context
     # block, so the record says which one the verdict read.
-    reader = reader or {}
-    reader_tf = reader.get("tf_agreement") or {}
-    reader_cf = reader.get("confluence") or {}
-    if not isinstance(reader_tf, dict):
-        reader_tf = {}
-    if not isinstance(reader_cf, dict):
-        reader_cf = {}
+    reader = _dict(reader)
+    reader_tf = _dict(reader.get("tf_agreement"))
+    reader_cf = _dict(reader.get("confluence"))
     if reader_tf:
         tf_agreement = reader_tf
         tf_agreement_source = "reader"
     elif market_context is not None:
-        tf_agreement = market_context.get("tf_agreement") or {}
+        tf_agreement = _dict(market_context.get("tf_agreement"))
         tf_agreement_source = "snapshot"
     else:
         tf_agreement = {}
@@ -675,20 +722,20 @@ def measure_decision_structure(*, candidate: dict,
         confluence = reader_cf
         confluence_source = "reader"
     elif market_context is not None:
-        confluence = market_context.get("confluence") or {}
+        confluence = _dict(market_context.get("confluence"))
         confluence_source = "snapshot"
     else:
         confluence = {}
         confluence_source = "absent"
-    chart_reads = reader.get("chart_reads") or {}
+    chart_reads = _dict(reader.get("chart_reads"))
     structure.chart_reads = {
         tf: (read.to_dict() if hasattr(read, "to_dict") else read)
         for tf, read in chart_reads.items()}
     structure.tf_agreement = dict(tf_agreement)
     structure.confluence = dict(confluence)
-    majority = tf_agreement.get("majority")
-    if majority in (1, -1) and _tf_agreement_votes(tf_agreement):
-        reads.append(("tf_agreement", int(majority),
+    majority = _direction(tf_agreement.get("majority"))
+    if majority and _tf_agreement_votes(tf_agreement):
+        reads.append(("tf_agreement", majority,
                       str(tf_agreement.get("note") or
                           "TF majority agrees")))
     # A majority with the HTFs all absent does not vote (see
@@ -696,9 +743,9 @@ def measure_decision_structure(*, candidate: dict,
     # structure for the journal, but no read joins `reads` —
     # the verdict cannot claim a structure direction from
     # lower TFs alone.
-    conf_dir = confluence.get("direction")
-    if conf_dir in (1, -1):
-        reads.append(("confluence", int(conf_dir),
+    conf_dir = _direction(confluence.get("direction"))
+    if conf_dir:
+        reads.append(("confluence", conf_dir,
                       str(confluence.get("note") or
                           "confluence votes")))
     # Census evidence: the wired census snapshot netted by
@@ -794,13 +841,13 @@ def verdict_from_structure(structure: DecisionStructure,
     supported scenario — a report for the audit's
     calibration, never a verdict input.  It decides nothing.
     """
-    candidate = candidate or {}
-    direction = int(candidate.get("direction") or 0)
+    candidate = _dict(candidate)
+    direction = _direction(candidate.get("direction"))
     # A reversal candidate (PlaybookSpec.reversal, carried on the
     # candidate by the runner): the trade is entered BECAUSE price
     # turned at the zone/level, so disagreement with recent
     # structure is the premise, not evidence against it.
-    reversal = bool(candidate.get("reversal"))
+    reversal = candidate.get("reversal") is True
     entry = _f(candidate.get("entry"))
     stop = _f(candidate.get("stop"))
     if entry is not None and stop is not None:
@@ -846,15 +893,13 @@ def verdict_from_structure(structure: DecisionStructure,
             "confluence_source": mc.get("confluence_source"),
             "bias_d1_source": mc.get("bias_d1_source"),
             "bias_h4_source": mc.get("bias_h4_source"),
-            "used": [f"{u['htf']}->{u['ltf']}"
-                     for u in mc.get("use", [])
-                     if u.get("status") == "used"],
-            "ignored": [f"{u['htf']}->{u['ltf']}"
-                        for u in mc.get("use", [])
-                        if u.get("status") == "ignored"],
-            "irrelevant": [f"{u['htf']}->{u['ltf']}"
-                           for u in mc.get("use", [])
-                           if u.get("status") == "irrelevant"],
+            **{status: [f"{u.get('htf')}->{u.get('ltf')}"
+                         for u in (mc.get("use")
+                                   if isinstance(mc.get("use"),
+                                                 list) else [])
+                         if isinstance(u, dict)
+                         and u.get("status") == status]
+               for status in ("used", "ignored", "irrelevant")},
         }
     # The D1+H4 anchor (gs-core v0.3 port): always on the
     # market-state picture.  A hand-built structure (tests) carries
@@ -864,28 +909,26 @@ def verdict_from_structure(structure: DecisionStructure,
     anchor = structure.anchor
     if anchor is None:
         from .market_context import compute_anchor as _compute_anchor
-        mc = structure.market_context or {}
-        per_tf = mc.get("per_tf") or {}
+        mc = _dict(structure.market_context)
+        per_tf = _dict(mc.get("per_tf"))
 
         def _conf(tf: str):
-            digest = per_tf.get(tf) or {}
-            if not isinstance(digest, dict):
-                return None
-            conf = digest.get("regime_confidence")
-            return conf if isinstance(conf, (int, float)) else None
+            return _f(_dict(per_tf.get(tf)).get(
+                "regime_confidence"))
 
         anchor = _compute_anchor(
             bias_d1=structure.bias_d1, bias_h4=structure.bias_h4,
             regime_conf_d1=_conf("D1"), regime_conf_h4=_conf("H4"),
             direction=direction,
-            anchor_independent=bool(
-                mc.get("anchor_independent", False)))
+            anchor_independent=mc.get(
+                "anchor_independent") is True)
     market_state["anchor"] = anchor
 
     # 1. Trade-existence: no direction, no entry, no stop,
     # or a zero stop distance — there is no trade to judge.
     if direction not in (1, -1) or entry is None \
-            or stop is None or not stop_dist \
+            or stop is None or entry <= 0 or stop <= 0 \
+            or not stop_dist or not math.isfinite(stop_dist) \
             or (entry - stop) * direction <= 0:
         return {
             "mode": "live", "rung": "code",
@@ -924,13 +967,7 @@ def verdict_from_structure(structure: DecisionStructure,
     # Correlated evidence counts once: a duplicated read name
     # is one vote, and a zero-direction read is no evidence —
     # neither inflates support nor the count floor.
-    _seen = set()
-    counted_reads = []
-    for _r in structure.reads:
-        if _r[1] not in (1, -1) or _r[0] in _seen:
-            continue
-        _seen.add(_r[0])
-        counted_reads.append(_r)
+    counted_reads = _clean_reads(structure.reads)
     voting_reads = [r for r in counted_reads if _voting(r)]
     long_support = len([r for r in voting_reads if r[1] == 1])
     short_support = len([r for r in voting_reads if r[1] == -1])
@@ -945,10 +982,10 @@ def verdict_from_structure(structure: DecisionStructure,
     # vote because the HTFs are all absent (see
     # _tf_agreement_votes): the verdict names the missing
     # structure read instead of claiming a direction from it.
-    _tf_ag = structure.tf_agreement or {}
-    _tf_majority = _tf_ag.get("majority")
+    _tf_ag = _dict(structure.tf_agreement)
+    _tf_majority = _direction(_tf_ag.get("majority"))
     _tf_no_vote_htf = (
-        _tf_majority in (1, -1)
+        bool(_tf_majority)
         and not _tf_agreement_votes(_tf_ag))
     _tf_htf_note = (
         " — TF agreement did not vote: D1/H4/H1 all absent "
@@ -1005,23 +1042,25 @@ def verdict_from_structure(structure: DecisionStructure,
     expected_r = None
     expected_r_basis = ("absent — no target or room measured; "
                         "not a calibrated expectation")
-    if structure.target_level is not None and stop_dist \
-            and (structure.target_level - entry) * direction > 0:
+    _target = _f(structure.target_level)
+    _room = _f(structure.room_r)
+    if _target is not None and _target > 0 and stop_dist \
+            and (_target - entry) * direction > 0:
         expected_r = round(
-            abs(structure.target_level - entry) / stop_dist, 4)
+            abs(_target - entry) / stop_dist, 4)
         expected_r_basis = ("geometric — first structural target "
                             "over stop; not a calibrated "
                             "expectation of realized R (no "
                             "out-of-sample realized-R calibration "
                             "exists yet)")
-    elif structure.room_r is not None:
-        expected_r = round(structure.room_r, 4)
+    elif _room is not None and _room > 0:
+        expected_r = round(_room, 4)
         expected_r_basis = ("geometric — journey room; not a "
                             "calibrated expectation of realized R "
                             "(no out-of-sample realized-R "
                             "calibration exists yet)")
 
-    reaction_for = [r for r in structure.reads
+    reaction_for = [r for r in counted_reads
                     if r[0] in ("displacement", "acceptance",
                                 "follow_through")
                     and r[1] == direction]
@@ -1030,7 +1069,7 @@ def verdict_from_structure(structure: DecisionStructure,
                       "SHORT" if supported == -1 else "none")
     reads_text = "; ".join(
         f"{name} {('LONG' if d == 1 else 'SHORT' if d == -1 else '—')} "
-        f"({note})" for name, d, note in structure.reads) \
+        f"({note})" for name, d, note in counted_reads) \
         or "no reads measured"
 
     def _block(decision, category, reason):
@@ -1170,8 +1209,7 @@ def evaluate_judgment(*, candidate: dict, decision: dict | None,
     # The gate stack's floor result rides the record as
     # evidence (the Asymmetry score it measured, the floor
     # it set) — never a verdict input.
-    decision = decision or {}
-    floor_result = decision.get("floor_result") or {}
+    floor_result = _dict(_dict(decision).get("floor_result"))
     if floor_result:
         verdict["floor_result"] = {
             "floor": _f(floor_result.get("floor")),
