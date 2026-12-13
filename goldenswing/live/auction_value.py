@@ -63,6 +63,8 @@ the time, never hindsight.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -152,7 +154,19 @@ def body_dominated(o: float, h: float, l: float, c: float,
                    direction: int) -> bool:
     """The displacement doctrine's candle read
     (DISP_BODY_WICK_MIN): the bar's body in ``direction``
-    is at least 1.5x its total wick."""
+    is at least 1.5x its total wick.  A corrupt bar
+    (non-finite, inverted, body outside its range) or a
+    degenerate direction reads False — never dominated."""
+    if direction not in (1, -1) or isinstance(direction, bool):
+        return False
+    try:
+        o, h, l, c = float(o), float(h), float(l), float(c)
+    except (TypeError, ValueError):
+        return False
+    if not all(math.isfinite(v) for v in (o, h, l, c)):
+        return False
+    if h < max(o, c) or l > min(o, c) or h < l:
+        return False
     body = (c - o) * direction
     if body <= 0:
         return False
@@ -171,12 +185,28 @@ class PreparedAuction:
     ``j``)."""
 
     def __init__(self, frame: pd.DataFrame):
+        # A corrupt/missing-column formation frame is an
+        # empty detector, never a crash in the scan: no
+        # bars, no ATR, no sequence.
+        if not isinstance(frame, pd.DataFrame) \
+                or not {"open", "high", "low", "close",
+                        "volume"}.issubset(frame.columns) \
+                or frame.columns.duplicated().any():
+            frame = pd.DataFrame(
+                columns=["open", "high", "low", "close",
+                         "volume"])
         self.frame = frame
         self.n = len(frame)
-        self.o = frame["open"].to_numpy(dtype=float)
-        self.h = frame["high"].to_numpy(dtype=float)
-        self.l = frame["low"].to_numpy(dtype=float)
-        self.c = frame["close"].to_numpy(dtype=float)
+        try:
+            self.o = frame["open"].to_numpy(dtype=float)
+            self.h = frame["high"].to_numpy(dtype=float)
+            self.l = frame["low"].to_numpy(dtype=float)
+            self.c = frame["close"].to_numpy(dtype=float)
+        except (TypeError, ValueError):
+            self.n = 0
+            self.o = self.h = self.l = self.c = np.zeros(0)
+            frame = frame.iloc[0:0]
+            self.frame = frame
         self.values = _dv.DevelopingSeries(frame)
         prev_c = np.concatenate(([self.c[0]], self.c[:-1])) \
             if self.n else np.zeros(0)
@@ -185,18 +215,30 @@ class PreparedAuction:
             np.maximum(np.abs(self.h - prev_c),
                        np.abs(self.l - prev_c))) \
             if self.n else np.zeros(0)
+        # Corrupt bars carry no range information: their
+        # TR is absent, not NaN-poisoning the Wilder mean
+        # for every later bar.
+        tr = np.where(np.isfinite(tr) & (tr >= 0), tr, np.nan)
         wilder = pd.Series(tr).ewm(
-            alpha=1.0 / 14, adjust=False, min_periods=14
+            alpha=1.0 / 14, adjust=False, min_periods=14,
+            ignore_na=True,
         ).mean().to_numpy(dtype=float, copy=True) if self.n \
             else np.zeros(0)
         for j in range(min(13, self.n)):
             if not np.isfinite(wilder[j]):
-                wilder[j] = float(np.mean(tr[:j + 1]))
+                head = tr[:j + 1]
+                head = head[np.isfinite(head)]
+                wilder[j] = float(np.mean(head)) \
+                    if len(head) else np.nan
         self._atr = wilder
 
     def atr(self, j: int) -> float | None:
+        if not isinstance(j, (int, np.integer)) \
+                or isinstance(j, bool):
+            return None
         value = self._atr[j] if 0 <= j < self.n else np.nan
-        return float(value) if np.isfinite(value) else None
+        return float(value) if np.isfinite(value) \
+            and value > 0 else None
 
     def value_at(self, j: int) -> dict:
         return self.values.at(j)
@@ -230,7 +272,14 @@ def auction_sequence_at(prep: PreparedAuction,
     prev_state: dict | None = None
     for i in pos:
         st = prep.value_at(i)
-        if st.get("status") != "ok":
+        # Finite close inside a non-inverted range: the
+        # sequence reads closes/extremes only, so that is
+        # the geometry it may trust (a NaN close must not
+        # count as an outside close).
+        bar_ok = all(math.isfinite(float(v)) for v in (
+            prep.h[i], prep.l[i], prep.c[i])) \
+            and prep.l[i] <= prep.c[i] <= prep.h[i]
+        if st.get("status") != "ok" or not bar_ok:
             # Value unmeasurable at this bar: the chain of
             # reads breaks honestly — no probe can form
             # across an unmeasured bar, and a live probe's
@@ -376,15 +425,30 @@ def lvn_crossing_at(prep: PreparedAuction, j: int,
     shelf = -1).  A close that jumps the whole span is
     not an entry (the traversal already happened — the
     read never chases it), and a close that was already
-    inside the span is not a crossing."""
+    inside the span is not a crossing.  Degenerate
+    closes or node spans read no crossing."""
+    try:
+        prev_close = float(prev_close)
+        close = float(close)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(prev_close)
+            and math.isfinite(close)) or prep is None:
+        return None
     st = prep.value_at(j)
     if st.get("status") != "ok":
         return None
     for lvn in st.get("lvns") or []:
-        if prev_close < lvn["low"] \
-                and lvn["low"] <= close <= lvn["high"]:
+        try:
+            low = float(lvn["low"])
+            high = float(lvn["high"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not (math.isfinite(low) and math.isfinite(high)) \
+                or high < low:
+            continue
+        if prev_close < low <= close <= high:
             return {"direction": 1, "lvn": lvn, "value": st}
-        if prev_close > lvn["high"] \
-                and lvn["low"] <= close <= lvn["high"]:
+        if prev_close > high and low <= close <= high:
             return {"direction": -1, "lvn": lvn, "value": st}
     return None

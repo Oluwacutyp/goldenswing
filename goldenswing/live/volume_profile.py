@@ -10,9 +10,14 @@ frames (MT5 ``volume`` = tick volume).
 The profile is DISPATCH CONTEXT, never a gate: the order-selection
 layer uses it to prefer LIMIT at thick levels (high-volume node /
 near POC) and MARKET in thin air.  A missing/degenerate frame returns
-``poc=None`` — never a fabricated level.
+``poc=None`` — never a fabricated level.  Corrupt bars (non-finite
+or negative volume, inverted or non-positive prices) are absent
+data, not a profile: one corrupt bar poisons the whole read,
+because a POC computed around it is a level nobody traded.
 """
 from __future__ import annotations
+
+import math
 
 import numpy as np
 import pandas as pd
@@ -27,6 +32,86 @@ NODES = 3
 MIN_BARS = 10
 
 
+def _valid_bins(bins) -> bool:
+    return isinstance(bins, (int, np.integer)) \
+        and not isinstance(bins, bool) \
+        and NODES <= int(bins) <= 10000
+
+
+def _valid_va_pct(va_pct) -> bool:
+    try:
+        v = float(va_pct)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and 0.0 < v <= 1.0 \
+        and not isinstance(va_pct, bool)
+
+
+def profile_histogram(frame, *, bins: int = PROFILE_BINS):
+    """(centers, bin_vol, edges) for ``frame``, or
+    ``(None, status)`` when no honest profile exists.
+
+    THE shared histogram construction: ``volume_profile``
+    and the developing-value extension both read it, so
+    the two can never disagree on identical bars (the
+    §6.3 parity contract).  Each bar's volume spreads
+    uniformly across the bins its range touches; a bar
+    narrower than the bin spacing (regime jump in the
+    window) puts its volume in the nearest bin, never
+    dropped.  Any corrupt bar — non-finite/negative
+    volume, inverted or non-positive prices — voids the
+    whole histogram."""
+    if not _valid_bins(bins):
+        return None, "invalid bins"
+    if not isinstance(frame, pd.DataFrame):
+        return None, "no frame"
+    if len(frame) < MIN_BARS:
+        return None, "insufficient bars"
+    if not {"high", "low", "volume"}.issubset(frame.columns) \
+            or frame.columns.duplicated().any():
+        return None, "missing columns"
+    try:
+        high = frame["high"].to_numpy(dtype=float)
+        low = frame["low"].to_numpy(dtype=float)
+        volume = frame["volume"].to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        return None, "corrupt bars"
+    if high.ndim != 1 or low.ndim != 1 or volume.ndim != 1:
+        return None, "corrupt bars"
+    if not (np.isfinite(high).all()
+            and np.isfinite(low).all()
+            and np.isfinite(volume).all()):
+        return None, "non-finite prices" \
+            if not (np.isfinite(high).all()
+                    and np.isfinite(low).all()) \
+            else "corrupt volume"
+    if (volume < 0).any():
+        return None, "corrupt volume"
+    if (low <= 0).any() or (high < low).any():
+        return None, "corrupt bars"
+    lo, hi = float(low.min()), float(high.max())
+    if hi <= lo:
+        return None, "flat range"
+    bins = int(bins)
+    edges = np.linspace(lo, hi, bins + 1)
+    centers = (edges[:-1] + edges[1:]) / 2
+    bin_vol = np.zeros(bins)
+    for i in range(len(frame)):
+        touched = np.where((centers >= low[i])
+                           & (centers <= high[i]))[0]
+        if len(touched):
+            bin_vol[touched] += volume[i] / len(touched)
+        else:
+            mid = (low[i] + high[i]) / 2.0
+            bin_vol[int(np.argmin(
+                np.abs(centers - mid)))] += volume[i]
+    total = float(bin_vol.sum())
+    if not math.isfinite(total) or total <= 0 \
+            or not np.isfinite(bin_vol).all():
+        return None, "no volume"
+    return (centers, bin_vol, edges), "ok"
+
+
 def volume_profile(frame: pd.DataFrame | None, *,
                    bins: int = PROFILE_BINS,
                    va_pct: float = VALUE_AREA_PCT,
@@ -35,74 +120,82 @@ def volume_profile(frame: pd.DataFrame | None, *,
 
     Returns a dict with ``poc``, ``vah``, ``val`` (None when
     unmeasurable), ``high_vol_nodes`` / ``low_vol_nodes`` (lists of
-    prices), and ``status``.  Never raises on a degenerate frame.
-    """
+    prices), and ``status``.  Never raises on a degenerate frame
+    or degenerate parameters."""
     empty = {"poc": None, "vah": None, "val": None,
              "high_vol_nodes": [], "low_vol_nodes": [],
              "status": "no_data"}
-    if frame is None or len(frame) < MIN_BARS:
+    if not _valid_bins(bins):
+        return {**empty, "status": "invalid bins"}
+    if not _valid_va_pct(va_pct):
+        return {**empty, "status": "invalid va_pct"}
+    if window is not None and not (
+            isinstance(window, (int, np.integer))
+            and not isinstance(window, bool)
+            and int(window) > 0):
+        return {**empty, "status": "invalid window"}
+    if not isinstance(frame, pd.DataFrame):
+        return {**empty, "status": "no frame"}
+    if len(frame) < MIN_BARS:
         return {**empty, "status": "insufficient bars"}
-    if window is not None and window > 0 and len(frame) > window:
+    if window is not None and len(frame) > int(window):
         # A current read profiles recent bars only; the full
         # history's POC is a year-old level, identical across TFs.
-        frame = frame.iloc[-window:]
-    try:
-        if not {"high", "low", "volume"}.issubset(frame.columns):
-            return {**empty, "status": "missing columns"}
-        high = frame["high"].to_numpy(dtype=float)
-        low = frame["low"].to_numpy(dtype=float)
-        volume = frame["volume"].to_numpy(dtype=float)
-        if not np.isfinite(high).all() or not np.isfinite(low).all():
-            return {**empty, "status": "non-finite prices"}
-        lo, hi = float(low.min()), float(high.max())
-        if hi <= lo:
-            return {**empty, "status": "flat range"}
-        edges = np.linspace(lo, hi, bins + 1)
-        centers = (edges[:-1] + edges[1:]) / 2
-        bin_vol = np.zeros(bins)
-        for i in range(len(frame)):
-            touched = np.where((centers >= low[i])
-                               & (centers <= high[i]))[0]
-            if len(touched):
-                bin_vol[touched] += volume[i] / len(touched)
-            else:
-                # Bar narrower than bin spacing (regime jump
-                # in window): volume belongs to nearest bin,
-                # never dropped to "no volume".
-                mid = (low[i] + high[i]) / 2.0
-                bin_vol[int(np.argmin(
-                    np.abs(centers - mid)))] += volume[i]
-        total = float(bin_vol.sum())
-        if total <= 0:
-            return {**empty, "status": "no volume"}
-        poc = float(centers[int(np.argmax(bin_vol))])
-        order = np.argsort(bin_vol)[::-1]
-        va_bins, acc = [], 0.0
-        for idx in order:
-            if acc >= total * va_pct:
-                break
-            va_bins.append(idx)
-            acc += bin_vol[idx]
-        va_prices = centers[va_bins]
-        return {
-            "poc": poc,
-            "vah": float(va_prices.max()) if len(va_prices) else poc,
-            "val": float(va_prices.min()) if len(va_prices) else poc,
-            "high_vol_nodes": [float(centers[i])
-                               for i in order[:NODES]],
-            "low_vol_nodes": [float(centers[i])
-                              for i in order[-NODES:]],
-            "status": "ok",
-        }
-    except Exception as exc:
-        return {**empty, "status": f"failed: {exc}"}
+        frame = frame.iloc[-int(window):]
+        if len(frame) < MIN_BARS:
+            return {**empty, "status": "insufficient bars"}
+    hist, status = profile_histogram(frame, bins=bins)
+    if hist is None:
+        return {**empty, "status": status}
+    centers, bin_vol, _edges = hist
+    total = float(bin_vol.sum())
+    poc = float(centers[int(np.argmax(bin_vol))])
+    order = np.argsort(bin_vol)[::-1]
+    va_bins, acc = [], 0.0
+    for idx in order:
+        if acc >= total * float(va_pct):
+            break
+        va_bins.append(idx)
+        acc += bin_vol[idx]
+    va_prices = centers[va_bins]
+    return {
+        "poc": poc,
+        "vah": float(va_prices.max()) if len(va_prices) else poc,
+        "val": float(va_prices.min()) if len(va_prices) else poc,
+        "high_vol_nodes": [float(centers[i])
+                           for i in order[:NODES]],
+        "low_vol_nodes": [float(centers[i])
+                          for i in order[-NODES:]],
+        "status": "ok",
+    }
 
 
 def near_level(price: float, levels, *, tolerance: float) -> bool:
     """True if ``price`` is within ``tolerance`` (price units) of any
     level in ``levels``.  Tolerance is the caller's ATR fraction —
-    never pips (the old bot's pip tolerance is wrong for gold)."""
-    if price is None or tolerance is None or tolerance <= 0:
+    never pips (the old bot's pip tolerance is wrong for gold).
+    Degenerate price/tolerance/levels read False, never raise,
+    and an infinite tolerance is not a match-everything pass."""
+    try:
+        price = float(price)
+        tolerance = float(tolerance)
+    except (TypeError, ValueError):
         return False
-    return any(abs(float(price) - float(lvl)) <= tolerance
-               for lvl in (levels or []))
+    if not math.isfinite(price) \
+            or not math.isfinite(tolerance) or tolerance <= 0:
+        return False
+    if levels is None or isinstance(levels, (str, bytes)):
+        return False
+    try:
+        iterator = iter(levels)
+    except TypeError:
+        return False
+    for lvl in iterator:
+        try:
+            lvl = float(lvl)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(lvl) \
+                and abs(price - lvl) <= tolerance:
+            return True
+    return False

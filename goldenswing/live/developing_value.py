@@ -44,11 +44,14 @@ levels — never a synthesized POC.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
 from . import day_context
 from .volume_profile import MIN_BARS, PROFILE_BINS, VALUE_AREA_PCT
+from .volume_profile import profile_histogram as _shared_histogram
 
 #: The volume basis of every profile in this engine:
 #: MT5's volume column is tick volume.  Named on every
@@ -90,34 +93,16 @@ MIGRATION_DEADBAND_BINS = 0.25
 def profile_histogram(frame: pd.DataFrame, *,
                       bins: int = PROFILE_BINS):
     """(centers, bin_vol, edges) for ``frame`` — the exact
-    binning ``volume_profile`` computes (24 bins over the
-    frame's range; each bar's volume spread uniformly
-    across the bins its range touches).  None when the
-    frame cannot carry a profile (the caller names the
-    status)."""
-    if frame is None or len(frame) < MIN_BARS:
-        return None
-    if not {"high", "low", "volume"}.issubset(frame.columns):
-        return None
-    high = frame["high"].to_numpy(dtype=float)
-    low = frame["low"].to_numpy(dtype=float)
-    volume = frame["volume"].to_numpy(dtype=float)
-    if not np.isfinite(high).all() or not np.isfinite(low).all():
-        return None
-    lo, hi = float(low.min()), float(high.max())
-    if hi <= lo:
-        return None
-    edges = np.linspace(lo, hi, bins + 1)
-    centers = (edges[:-1] + edges[1:]) / 2
-    bin_vol = np.zeros(bins)
-    for i in range(len(frame)):
-        touched = np.where((centers >= low[i])
-                           & (centers <= high[i]))[0]
-        if len(touched):
-            bin_vol[touched] += volume[i] / len(touched)
-    if float(bin_vol.sum()) <= 0:
-        return None
-    return centers, bin_vol, edges
+    binning ``volume_profile`` computes, by delegation to
+    its shared core (24 bins over the frame's range; each
+    bar's volume spread uniformly across the bins its
+    range touches, nearest bin when narrower than the bin
+    spacing).  None when the frame cannot carry a profile
+    (the caller names the status).  One construction, so
+    the developing state at a day's last bar EQUALS
+    ``volume_profile(day)`` — including narrow bars."""
+    hist, _status = _shared_histogram(frame, bins=bins)
+    return hist
 
 
 def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
@@ -125,8 +110,27 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
     """POC / VAH / VAL from a histogram — ``volume_profile``'s
     accumulation (top bins by volume until the value-area
     share is held), so the two modules can never disagree
-    on the same histogram."""
+    on the same histogram.  A degenerate histogram reads
+    absent (None levels), never an arbitrary bin."""
+    absent = {"poc": None, "vah": None, "val": None}
+    try:
+        centers = np.asarray(centers, dtype=float)
+        bin_vol = np.asarray(bin_vol, dtype=float)
+        va_pct = float(va_pct)
+    except (TypeError, ValueError):
+        return absent
+    if centers.ndim != 1 or bin_vol.ndim != 1 \
+            or len(centers) == 0 \
+            or len(centers) != len(bin_vol) \
+            or not np.isfinite(centers).all() \
+            or not np.isfinite(bin_vol).all() \
+            or (bin_vol < 0).any() \
+            or not math.isfinite(va_pct) \
+            or not 0.0 < va_pct <= 1.0:
+        return absent
     total = float(bin_vol.sum())
+    if not math.isfinite(total) or total <= 0:
+        return absent
     poc = float(centers[int(np.argmax(bin_vol))])
     order = np.argsort(bin_vol)[::-1]
     va_bins, acc = [], 0.0
@@ -155,6 +159,23 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
     with an HVN run on both sides — its ``below_hvn`` /
     ``above_hvn`` are those shelves' prices (the
     traversal's near and far nodes)."""
+    try:
+        centers = np.asarray(centers, dtype=float)
+        bin_vol = np.asarray(bin_vol, dtype=float)
+        edges = np.asarray(edges, dtype=float)
+    except (TypeError, ValueError):
+        return {"hvns": [], "lvns": []}
+    if centers.ndim != 1 or bin_vol.ndim != 1 \
+            or edges.ndim != 1 or len(bin_vol) == 0 \
+            or len(centers) != len(bin_vol) \
+            or len(edges) != len(bin_vol) + 1 \
+            or not np.isfinite(centers).all() \
+            or not np.isfinite(bin_vol).all() \
+            or not np.isfinite(edges).all() \
+            or (bin_vol < 0).any() \
+            or (np.diff(edges) <= 0).any() \
+            or float(bin_vol.max()) <= 0:
+        return {"hvns": [], "lvns": []}
     n = len(bin_vol)
     runs: list[tuple[int, int, float]] = []
     start = 0
@@ -221,7 +242,13 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
 
 def _migration_word(delta: float | None,
                     bin_width: float | None) -> str | None:
-    if delta is None or not bin_width:
+    try:
+        delta = float(delta)
+        bin_width = float(bin_width)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(delta) \
+            or not math.isfinite(bin_width) or bin_width <= 0:
         return None
     band = MIGRATION_DEADBAND_BINS * bin_width
     if delta > band:
@@ -247,12 +274,21 @@ class DevelopingSeries:
     SPEC §10.2 risk 3)."""
 
     def __init__(self, frame: pd.DataFrame | None):
+        if not isinstance(frame, pd.DataFrame):
+            frame = None
         self.frame = frame
         self.n = len(frame) if frame is not None else 0
+        self._undated = not (
+            frame is not None and isinstance(
+                frame.index, pd.DatetimeIndex))
         if frame is not None and isinstance(
                 frame.index, pd.DatetimeIndex):
-            self._keys = [day_context.trading_day_key(ts)
-                          for ts in frame.index]
+            # NaT bars belong to no trading day: key None,
+            # never a crash and never grouped with a day.
+            self._keys = [
+                None if pd.isna(ts)
+                else day_context.trading_day_key(ts)
+                for ts in frame.index]
         else:
             # A non-datetime frame is one undated day —
             # the read still works, the day_key says so.
@@ -262,11 +298,21 @@ class DevelopingSeries:
     def day_positions(self, j: int) -> list[int]:
         """Frame positions of bar ``j``'s trading day, up
         to and including ``j``."""
+        if not isinstance(j, (int, np.integer)) \
+                or isinstance(j, bool) or j < 0 or j >= self.n:
+            return []
         key = self._keys[j]
+        if key is None:
+            # Undated frame = one day; a NaT bar = no day.
+            return list(range(j + 1)) if self._undated else []
         return [i for i in range(j + 1) if self._keys[i] == key]
 
     def at(self, j: int) -> dict:
         """The developing value state as of bar ``j``."""
+        if not isinstance(j, (int, np.integer)) \
+                or isinstance(j, bool):
+            return self._compute(-1)
+        j = int(j)
         if j in self._cache:
             return self._cache[j]
         state = self._compute(j)
@@ -275,6 +321,14 @@ class DevelopingSeries:
 
     def _compute(self, j: int) -> dict:
         frame = self.frame
+        if not isinstance(j, (int, np.integer)) \
+                or isinstance(j, bool) or j < 0 or j >= self.n:
+            return {"day_key": None, "bars": 0, "poc": None,
+                    "vah": None, "val": None,
+                    "bin_width": None,
+                    "volume_basis": VOLUME_BASIS,
+                    "hvns": [], "lvns": [], "migration": None,
+                    "prev": None, "status": "no frame"}
         key = self._keys[j]
         day_key = (key.date().isoformat()
                    if hasattr(key, "date") else None)
@@ -293,17 +347,8 @@ class DevelopingSeries:
         if not {"high", "low", "volume"}.issubset(
                 frame.columns):
             return {**base, "status": "missing columns"}
-        hist = profile_histogram(day)
+        hist, status = _shared_histogram(day)
         if hist is None:
-            high = day["high"].to_numpy(dtype=float)
-            low = day["low"].to_numpy(dtype=float)
-            if not (np.isfinite(high).all()
-                    and np.isfinite(low).all()):
-                status = "non-finite prices"
-            elif float(low.min()) >= float(high.max()):
-                status = "flat range"
-            else:
-                status = "no volume"
             return {**base, "status": status}
         centers, bin_vol, edges = hist
         va = value_area(centers, bin_vol)
@@ -362,17 +407,30 @@ def migrated_toward(state: dict, ref: dict | None,
     more than the migration dead-band.  The acceptance
     read's migration leg (SPEC §6.3: closes beyond value
     + value migrating toward price = the auction
-    re-pricing)."""
-    if not ref or state.get("status") != "ok" \
+    re-pricing).  Degenerate direction/levels/bin width
+    read no migration — corrupt data never re-prices."""
+    if direction not in (1, -1) or isinstance(direction, bool):
+        return False
+    if not isinstance(state, dict) or not isinstance(ref, dict) \
+            or not ref or state.get("status") != "ok" \
             or ref.get("status") not in ("ok", None):
         return False
-    band = MIGRATION_DEADBAND_BINS * float(
-        state.get("bin_width") or 0.0)
+    try:
+        bin_width = float(state.get("bin_width"))
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(bin_width) or bin_width <= 0:
+        return False
+    band = MIGRATION_DEADBAND_BINS * bin_width
     edge = "vah" if direction > 0 else "val"
     for key in ("poc", edge):
-        now, was = state.get(key), ref.get(key)
-        if now is None or was is None:
+        try:
+            now = float(state.get(key))
+            was = float(ref.get(key))
+        except (TypeError, ValueError):
             continue
-        if (float(now) - float(was)) * direction > band:
+        if not (math.isfinite(now) and math.isfinite(was)):
+            continue
+        if (now - was) * direction > band:
             return True
     return False

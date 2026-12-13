@@ -513,9 +513,21 @@ def indicator_setups(m15: _F, shape: str):
     if shape == "poc_reclaim":
         for i in range(200, len(c)):
             seg_c, seg_v = c[i - 200:i], vol[i - 200:i]
+            # A corrupt segment (non-finite close/volume,
+            # negative volume, flat range, no volume) has
+            # no POC — argmax over NaN/negative weights
+            # would fabricate one.
+            if not (np.isfinite(seg_c).all()
+                    and np.isfinite(seg_v).all()) \
+                    or (seg_v < 0).any() \
+                    or float(seg_v.sum()) <= 0 \
+                    or float(seg_c.max()) <= float(seg_c.min()):
+                continue
             bins = np.linspace(seg_c.min(), seg_c.max(), 51)
             idx = np.clip(np.digitize(seg_c, bins) - 1, 0, 49)
             w = np.bincount(idx, weights=seg_v, minlength=50)
+            if not np.isfinite(w).all():
+                continue
             poc[i] = (bins[w.argmax()]
                       + bins[w.argmax() + 1]) / 2
     for i in range(210, len(c)):
@@ -536,7 +548,9 @@ def indicator_setups(m15: _F, shape: str):
                 add(i, 1, vwap[i] - 0.5 * atr[i])
             if c[i - 1] >= vwap[i - 1] and c[i] < vwap[i]:
                 add(i, -1, vwap[i] + 0.5 * atr[i])
-        elif shape == "poc_reclaim" and not np.isnan(poc[i]):
+        elif shape == "poc_reclaim" and np.isfinite(poc[i]) \
+                and np.isfinite(poc[i - 1]) \
+                and np.isfinite(atr[i]):
             if c[i - 1] <= poc[i - 1] and c[i] > poc[i]:
                 add(i, 1, poc[i] - 0.5 * atr[i])
             if c[i - 1] >= poc[i - 1] and c[i] < poc[i]:

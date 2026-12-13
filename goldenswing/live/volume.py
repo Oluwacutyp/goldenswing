@@ -27,6 +27,8 @@ caller mistake tick volume for real volume.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -44,8 +46,11 @@ def volume_features(frame: pd.DataFrame, *,
     ``frame`` needs a ``volume`` column (MT5 ``tick_volume``) and may
     carry ``real_volume``.  Returns a JSON-safe dict; when the frame
     is too short or has no usable volume, ``volume_ratio`` is None
-    and ``status`` says why — never a fabricated number.
-    """
+    and ``status`` says why — never a fabricated number.  A corrupt
+    last bar (non-finite/negative volume) reads no volume, never
+    the previous bar dressed as the last; corrupt bars inside the
+    window void the read rather than silently dropping out of the
+    mean (which would re-date every feature)."""
     out: dict = {
         "volume": None, "real_volume": None,
         "real_volume_available": False,
@@ -54,37 +59,69 @@ def volume_features(frame: pd.DataFrame, *,
         "volume_confirms": False, "volume_surge": False,
         "status": "no_volume",
     }
-    if frame is None or len(frame) == 0 or "volume" not in frame.columns:
+    if not isinstance(window, (int, np.integer)) \
+            or isinstance(window, bool) or int(window) <= 0:
         return out
-    sub = frame.tail(window)
-    volumes = sub["volume"].to_numpy(dtype=float)
-    volumes = volumes[np.isfinite(volumes)]
-    if len(volumes) == 0 or float(volumes[-1]) <= 0:
+    if not isinstance(frame, pd.DataFrame) or len(frame) == 0 \
+            or "volume" not in frame.columns \
+            or frame.columns.duplicated().any():
+        return out
+    sub = frame.tail(int(window))
+    try:
+        volumes = sub["volume"].to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        return out
+    if volumes.ndim != 1 or len(volumes) == 0 \
+            or not np.isfinite(volumes).all() \
+            or (volumes < 0).any() \
+            or float(volumes[-1]) <= 0:
         return out
     last = float(volumes[-1])
     mean = float(np.mean(volumes))
     std = float(np.std(volumes)) if len(volumes) > 1 else 0.0
+    if not (math.isfinite(mean) and math.isfinite(std)) \
+            or mean <= 0:
+        return out
     out["volume"] = last
     out["volume_mean20"] = mean
-    out["volume_ratio"] = last / mean if mean > 0 else None
+    out["volume_ratio"] = last / mean
     out["vol_z"] = (last - mean) / std if std > 0 else 0.0
-    closes = sub["close"].to_numpy(dtype=float)
-    if len(closes) == len(volumes) and float(np.sum(volumes)) > 0:
-        out["vwap"] = float(
-            np.sum(closes * volumes) / np.sum(volumes))
-        diffs = np.diff(closes, prepend=closes[0])
-        out["obv"] = float(np.sum(np.sign(diffs) * volumes))
+    if "close" in sub.columns:
+        try:
+            closes = sub["close"].to_numpy(dtype=float)
+        except (TypeError, ValueError):
+            closes = np.zeros(0)
+        if closes.ndim == 1 and len(closes) == len(volumes) \
+                and np.isfinite(closes).all() \
+                and (closes > 0).all() \
+                and float(np.sum(volumes)) > 0:
+            vwap = float(np.sum(closes * volumes)
+                         / np.sum(volumes))
+            diffs = np.diff(closes, prepend=closes[0])
+            obv = float(np.sum(np.sign(diffs) * volumes))
+            out["vwap"] = vwap if math.isfinite(vwap) else None
+            out["obv"] = obv if math.isfinite(obv) else None
     if "real_volume" in sub.columns:
-        real = sub["real_volume"].to_numpy(dtype=float)
-        real = real[np.isfinite(real)]
-        if len(real) and float(np.max(real)) > 0:
+        try:
+            real = sub["real_volume"].to_numpy(dtype=float)
+        except (TypeError, ValueError):
+            real = np.zeros(0)
+        if real.ndim == 1 and len(real) == len(volumes) \
+                and np.isfinite(real).all() \
+                and (real >= 0).all() \
+                and float(np.max(real)) > 0 \
+                and float(real[-1]) >= 0:
+            # The LAST bar's real volume, honestly: a corrupt
+            # or absent last read is unavailable, not stale.
             out["real_volume_available"] = True
             out["real_volume"] = float(real[-1])
     ratio = out["volume_ratio"]
-    if ratio is not None:
+    if ratio is not None and math.isfinite(ratio):
         out["volume_confirms"] = ratio >= 1.0
         out["volume_surge"] = ratio >= VOLUME_SURGE_RATIO
         out["status"] = "ok"
+    else:
+        out["volume_ratio"] = None
     return out
 
 
@@ -94,12 +131,18 @@ def volume_bonus(volume: dict | None) -> tuple[float, str]:
     ``clip((volume_ratio - 1) / 2, -0.5, 0.5)`` — at-average volume
     contributes 0, double-average volume contributes +0.5, zero
     volume contributes -0.5.  Returns ``(bonus, note)``; missing
-    volume returns ``(0.0, "")`` — no information, no penalty.
-    """
-    if not volume:
+    or corrupt volume returns ``(0.0, "")`` — no information, no
+    penalty, and never a NaN bonus into the confluence score."""
+    if not isinstance(volume, dict) or not volume:
         return 0.0, ""
     ratio = volume.get("volume_ratio")
-    if ratio is None:
+    if ratio is None or isinstance(ratio, (bool, str, bytes)):
         return 0.0, ""
-    bonus = float(np.clip((float(ratio) - 1.0) / 2.0, -0.5, 0.5))
+    try:
+        ratio = float(ratio)
+    except (TypeError, ValueError):
+        return 0.0, ""
+    if not math.isfinite(ratio) or ratio < 0:
+        return 0.0, ""
+    bonus = float(np.clip((ratio - 1.0) / 2.0, -0.5, 0.5))
     return bonus, f"volume_ratio={ratio:.2f}"
