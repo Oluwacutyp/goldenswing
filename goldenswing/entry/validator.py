@@ -278,13 +278,19 @@ def _confirmed_swings(high, low, up_to: int, n: int = SWING_N,
     l = np.asarray(low, dtype=float)
     highs: list[tuple[int, float]] = []
     lows: list[tuple[int, float]] = []
+    if len(h) != len(l) or n < 1 or lookback < 0:
+        return highs, lows
     lo = max(n, up_to - lookback)
     hi = min(up_to, len(h) - n - 1)
     for i in range(lo, hi + 1):
-        if float(h[i]) > float(np.max(h[i - n:i])) \
+        hw = h[i - n:i + n + 1]
+        if np.all(np.isfinite(hw)) and np.all(hw > 0) \
+                and float(h[i]) > float(np.max(h[i - n:i])) \
                 and float(h[i]) > float(np.max(h[i + 1:i + n + 1])):
             highs.append((i, float(h[i])))
-        if float(l[i]) < float(np.min(l[i - n:i])) \
+        lw = l[i - n:i + n + 1]
+        if np.all(np.isfinite(lw)) and np.all(lw > 0) \
+                and float(l[i]) < float(np.min(l[i - n:i])) \
                 and float(l[i]) < float(np.min(l[i + 1:i + n + 1])):
             lows.append((i, float(l[i])))
     return highs, lows

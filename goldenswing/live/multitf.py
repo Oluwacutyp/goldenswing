@@ -227,7 +227,7 @@ def find_swings(high, low, n: int) -> tuple[list[tuple[int, float]],
     h = pd.Series(np.asarray(high, dtype=float))
     lo = pd.Series(np.asarray(low, dtype=float))
     m = len(h)
-    if m < 2 * n + 1:
+    if m != len(lo) or m < 2 * n + 1:
         return [], []
 
     def _levels(s: pd.Series, want_high: bool) -> list[tuple[int, float]]:
@@ -240,6 +240,18 @@ def find_swings(high, low, n: int) -> tuple[list[tuple[int, float]],
             mask = (s > left) & (s > right)
         else:
             mask = (s < left) & (s < right)
+        # Degenerate bars mint nothing: the centre must be a real
+        # positive price and every bar in the confirmation window
+        # finite (rolling agg skips NaN/inf neighbours, which would
+        # otherwise confirm a swing on corrupt evidence).
+        finite = np.isfinite(s.to_numpy()) & (s.to_numpy() > 0)
+        fin = pd.Series(finite.astype(float))
+        left_ok = fin.shift(1).rolling(n, min_periods=n).sum() == n
+        rev_fin = fin.iloc[::-1]
+        right_ok = (rev_fin.shift(1).rolling(n, min_periods=n).sum()
+                    .iloc[::-1] == n)
+        right_ok.index = s.index
+        mask = mask & pd.Series(finite, index=s.index) & left_ok & right_ok
         return [(int(i), float(s.iloc[i]))
                 for i in np.where(mask.to_numpy())[0]]
 
@@ -256,6 +268,12 @@ def _last_bar_shape(bars: pd.DataFrame, atr_v: float) -> dict:
     this bar has a body, 0.0 when neither has one.
     """
     last = bars.iloc[-1]
+    ohlc = [float(last[k]) for k in ("open", "high", "low", "close")]
+    if not all(np.isfinite(v) and v > 0 for v in ohlc):
+        # Corrupt bar: no shape, never body-dominated.
+        return {"body": 0.0, "range": 0.0, "wick": 0.0,
+                "body_wick": 0.0, "avg_body": 0.0, "body_mult": 0.0,
+                "body_atr": 0.0, "body_range": 0.0}
     body = abs(float(last["close"]) - float(last["open"]))
     rng = float(last["high"]) - float(last["low"])
     wick = max(rng - body, 0.0)
@@ -311,6 +329,8 @@ def fib_levels_from_range(high: float, low: float) -> list:
     order.  A flat range yields [] (no levels to draw).
     """
     if high is None or low is None:
+        return []
+    if not (np.isfinite(high) and np.isfinite(low)) or low <= 0:
         return []
     rng = float(high) - float(low)
     if rng <= 0:
@@ -386,9 +406,14 @@ def _level(value) -> float | None:
             return None
         last = value[-1]
         if isinstance(last, (list, tuple)):
-            return float(last[-1])
-        return float(last)
-    return float(value)
+            value = float(last[-1])
+        else:
+            value = float(last)
+    else:
+        value = float(value)
+    # A corrupt level is no level: inf/NaN/non-positive never
+    # anchors a break (or an invalidation downstream).
+    return value if np.isfinite(value) and value > 0 else None
 
 
 def detect_bos_msch_choch(bars: pd.DataFrame, swing_high, swing_low, atr,
@@ -437,7 +462,7 @@ def detect_bos_msch_choch(bars: pd.DataFrame, swing_high, swing_low, atr,
     if rng <= 0:
         return None
     atr_v = _as_float(atr, bars)
-    if atr_v <= 0:
+    if not np.isfinite(atr_v) or atr_v <= 0:
         return None
     shape = _last_bar_shape(bars, atr_v)
     # Break-bar shape (confirmation.py): body-dominated, closing in
@@ -455,7 +480,7 @@ def detect_bos_msch_choch(bars: pd.DataFrame, swing_high, swing_low, atr,
     ref_low = _level(swing_low)
     min_high = _level(minor_high)
     min_low = _level(minor_low)
-    if ref_high is None or ref_low is None:
+    if ref_high is None or ref_low is None or ref_high <= ref_low:
         return None
     buf = cfg.breakout_atr * atr_v
 

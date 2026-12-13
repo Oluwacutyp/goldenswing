@@ -199,6 +199,8 @@ def _prior_trend(frame, pos: int) -> int:
 def _body_wick(row) -> float:
     o, h, l, c = (float(row["open"]), float(row["high"]),
                   float(row["low"]), float(row["close"]))
+    if not all(np.isfinite(v) and v > 0 for v in (o, h, l, c)):
+        return 0.0  # corrupt bar is never body-dominated
     body = abs(c - o)
     wick = (h - max(o, c)) + (min(o, c) - l)
     return body / wick if wick > 0 else float("inf")
@@ -260,8 +262,11 @@ def _find_breaks(frame, direction: int, atr: float, *,
             continue
         row = frame.iloc[pos]
         close = float(row["close"])
+        if not np.isfinite(close) or close <= 0 \
+                or not np.isfinite(swing) or swing <= 0:
+            continue
         beyond = (close - swing) * direction / atr
-        if beyond < BREAK_MIN_ATR:
+        if not np.isfinite(beyond) or beyond < BREAK_MIN_ATR:
             continue
         if _body_wick(row) < BREAK_BODY_WICK_MIN:
             continue
@@ -277,7 +282,8 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
                           atr: float) -> ConfirmVerdict:
     """STATE 4: CHoCH/BOS + FVG price + time overlap."""
     base = ConfirmVerdict()
-    if frame is None or len(frame) < 2 or atr <= 0:
+    if frame is None or len(frame) < 2 \
+            or not np.isfinite(atr) or atr <= 0:
         base.decision = "invalid"
         base.log = "no bars for STATE 4 confirmation"
         return base

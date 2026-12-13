@@ -172,22 +172,34 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     """
     h = np.asarray(high, dtype=float)
     l = np.asarray(low, dtype=float)
+    if len(h) != len(l) or n < 1 or lookback < 0:
+        return [], []
     lo = max(n, up_to - lookback)
     hi = min(up_to, len(h) - n - 1)
-    if hi < lo or n < 1:
+    if hi < lo:
         return [], []
     # Vectorized (perf lane 2026-12-12): the same strict
     # comparisons against each of the n bars either side, as
     # shifted-array masks — exact float compares, identical set.
+    # Degenerate bars mint nothing: centre finite positive, every
+    # confirmation-window bar finite positive.
     core_h = h[lo:hi + 1]
     core_l = l[lo:hi + 1]
-    hi_ok = np.ones(len(core_h), dtype=bool)
-    lo_ok = np.ones(len(core_l), dtype=bool)
+    hi_ok = np.isfinite(core_h) & (core_h > 0)
+    lo_ok = np.isfinite(core_l) & (core_l > 0)
     for k in range(1, n + 1):
         hi_ok &= core_h > h[lo - k:hi + 1 - k]
         hi_ok &= core_h > h[lo + k:hi + 1 + k]
+        hi_ok &= np.isfinite(h[lo - k:hi + 1 - k]) \
+            & (h[lo - k:hi + 1 - k] > 0)
+        hi_ok &= np.isfinite(h[lo + k:hi + 1 + k]) \
+            & (h[lo + k:hi + 1 + k] > 0)
         lo_ok &= core_l < l[lo - k:hi + 1 - k]
         lo_ok &= core_l < l[lo + k:hi + 1 + k]
+        lo_ok &= np.isfinite(l[lo - k:hi + 1 - k]) \
+            & (l[lo - k:hi + 1 - k] > 0)
+        lo_ok &= np.isfinite(l[lo + k:hi + 1 + k]) \
+            & (l[lo + k:hi + 1 + k] > 0)
     highs = [(int(i + lo), float(h[i + lo]))
              for i in np.flatnonzero(hi_ok)]
     lows = [(int(i + lo), float(l[i + lo]))

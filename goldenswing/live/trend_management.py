@@ -72,7 +72,11 @@ def evaluate(frame, *, direction: int, current_stop: float,
     Fail-closed to hold: unknown mode, thin frame or unmeasurable
     swing/ATR never moves a stop and never exits.
     """
-    d = int(direction)
+    try:
+        d = int(direction)
+        bars_held = int(bars_since_entry)
+    except (TypeError, ValueError, OverflowError):
+        d, bars_held = 0, 0
     out = {"action": "hold", "mode": str(mode), "new_stop": None,
            "swing": None, "close": None, "atr": None,
            "reason": ""}
@@ -90,13 +94,17 @@ def evaluate(frame, *, direction: int, current_stop: float,
     swing = float(last_lo[-1] if d > 0 else last_hi[-1])
     close = float(c[-1])
     a = float(atr[-1])
-    out.update(close=close, atr=a if math.isfinite(a) else None,
+    out.update(close=close if math.isfinite(close) else None,
+               atr=a if math.isfinite(a) else None,
                swing=swing if math.isfinite(swing) else None)
-    if not math.isfinite(swing):
+    if not math.isfinite(swing) or swing <= 0:
         out["reason"] = "no confirmed swing against the position yet"
         return out
+    if not math.isfinite(close) or close <= 0:
+        out["reason"] = "corrupt close: structure unmeasurable"
+        return out
     if mode in ("choch", "trail_choch") \
-            and int(bars_since_entry) >= CHOCH_MIN_BARS \
+            and bars_held >= CHOCH_MIN_BARS \
             and ((d > 0 and close < swing)
                  or (d < 0 and close > swing)):
         out["action"] = "exit"

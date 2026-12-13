@@ -89,17 +89,27 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
     high = np.asarray(high, dtype=float)
     low = np.asarray(low, dtype=float)
     n = len(high)
-    if n <= 2 * w or w < 1:
+    if n != len(low) or n <= 2 * w or w < 1:
         return []
     core_h = high[w:n - w]
     core_l = low[w:n - w]
-    hi_ok = np.ones(len(core_h), dtype=bool)
-    lo_ok = np.ones(len(core_l), dtype=bool)
+    # Degenerate bars mint nothing (centre + confirmation window
+    # finite positive), same seam as every swing detector.
+    hi_ok = np.isfinite(core_h) & (core_h > 0)
+    lo_ok = np.isfinite(core_l) & (core_l > 0)
     for k in range(1, w + 1):
         hi_ok &= core_h > high[w - k:n - w - k]
         hi_ok &= core_h >= high[w + k:n - w + k]
+        hi_ok &= np.isfinite(high[w - k:n - w - k]) \
+            & (high[w - k:n - w - k] > 0)
+        hi_ok &= np.isfinite(high[w + k:n - w + k]) \
+            & (high[w + k:n - w + k] > 0)
         lo_ok &= core_l < low[w - k:n - w - k]
         lo_ok &= core_l <= low[w + k:n - w + k]
+        lo_ok &= np.isfinite(low[w - k:n - w - k]) \
+            & (low[w - k:n - w - k] > 0)
+        lo_ok &= np.isfinite(low[w + k:n - w + k]) \
+            & (low[w + k:n - w + k] > 0)
     out = []
     hi_idx = np.flatnonzero(hi_ok) + w
     lo_idx = np.flatnonzero(lo_ok) + w
@@ -158,6 +168,8 @@ def bos_events(df: pd.DataFrame):
             else:
                 last_lo = price
             si += 1
+        if not np.isfinite(c[i]) or c[i] <= 0:
+            continue  # corrupt close breaks nothing
         if last_hi is not None and c[i] > last_hi:
             events.append((i, 1)); last_hi = None
         if last_lo is not None and c[i] < last_lo:

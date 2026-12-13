@@ -61,14 +61,24 @@ def wilder_atr(df: pd.DataFrame, period: int = 14) -> np.ndarray:
 
 
 def confirmed_swings(h, lo, n=SWING_N):
-    """Fractal swings; swing at i is known at bar i+n (causal)."""
+    """Fractal swings; swing at i is known at bar i+n (causal).
+
+    Degenerate bars mint nothing: centre and every confirmation-
+    window bar finite positive (builtin max/min silently skip a
+    NaN neighbour, which would confirm on corrupt evidence)."""
     highs, lows = [], []
+    if n < 1 or len(h) != len(lo):
+        return highs, lows
+
+    def _clean(window) -> bool:
+        return all(np.isfinite(v) and v > 0 for v in window)
+
     for i in range(n, len(h) - n):
-        if h[i] == max(h[i - n:i + n + 1]) and \
-                list(h[i - n:i + n + 1]).count(h[i]) == 1:
+        hw = h[i - n:i + n + 1]
+        if _clean(hw) and h[i] == max(hw) and list(hw).count(h[i]) == 1:
             highs.append((i, h[i]))
-        if lo[i] == min(lo[i - n:i + n + 1]) and \
-                list(lo[i - n:i + n + 1]).count(lo[i]) == 1:
+        lw = lo[i - n:i + n + 1]
+        if _clean(lw) and lo[i] == min(lw) and list(lw).count(lo[i]) == 1:
             lows.append((i, lo[i]))
     return highs, lows
 
