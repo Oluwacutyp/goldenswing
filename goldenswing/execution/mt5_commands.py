@@ -26,6 +26,7 @@ ride the Telegram alerts, and they would blow the ZIP cap).
 """
 from __future__ import annotations
 
+import math
 import shutil
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -357,6 +358,15 @@ def _status_trade_scan(ctx: CommandContext, today: str):
             f"{_journal_size_text(ctx.journal)})")
 
 
+
+def _fin(value, default=0.0) -> float:
+    """Finite float or default — status never prints nan/inf."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
 def _position_lines(ctx: CommandContext,
                     opens: list | None = None) -> list[str]:
     """Open positions with layers (live terminal truth wins).
@@ -369,15 +379,16 @@ def _position_lines(ctx: CommandContext,
     lines: list[str] = []
     if live:
         for p in live:
-            side = ("LONG 🟢" if (p.get("direction") or 0) > 0
-                    else "SHORT 🔴")
-            entry = float(p.get("entry_price") or p.get("entry") or 0)
-            stop = float(p.get("sl") or p.get("stop") or 0)
+            _d = _fin(p.get("direction"))
+            side = ("LONG 🟢" if _d > 0 else
+                    "SHORT 🔴" if _d < 0 else "FLAT? ⚪")
+            entry = _fin(p.get("entry_price") or p.get("entry"))
+            stop = _fin(p.get("sl") or p.get("stop"))
             risk = abs(entry - stop)
             r_now = "?"
-            if ctx.last_price and risk > 0:
+            if _fin(ctx.last_price) and risk > 0:
                 r_now = fmt_r((p.get('direction') or 0)
-                              * (ctx.last_price - entry) / risk)
+                              * (_fin(ctx.last_price) - entry) / risk)
             lines.append(f"#{p.get('ticket', '?')} {p.get('playbook', '?')} "
                          f"{side} @ {fmt_code(f'{entry:,.1f}')} "
                          f"sl {fmt_code(f'{stop:,.1f}')} now ≈{r_now}")
@@ -385,8 +396,8 @@ def _position_lines(ctx: CommandContext,
             if len(layers) > 1:
                 legs = " + ".join(
                     f"{ly.get('playbook', '?')} @ "
-                    f"{float(ly.get('entry') or 0):,.1f} "
-                    f"({float(ly.get('volume') or 0)} lots)"
+                    f"{_fin(ly.get('entry')):,.1f} "
+                    f"({_fin(ly.get('volume'))} lots)"
                     for ly in layers)
                 lines.append(f"   🧱 layers ({len(layers)}): {legs}")
         return lines
@@ -402,15 +413,16 @@ def _position_lines(ctx: CommandContext,
                 "filled; resting orders live under ⏳ Pending "
                 "Orders."]
     for o in journal_opens:
-        side = ("LONG 🟢" if (o.get("direction") or 0) > 0
-                else "SHORT 🔴")
-        entry = float(o.get("entry") or 0)
-        stop = float(o.get("stop") or 0)
+        _d = _fin(o.get("direction"))
+        side = ("LONG 🟢" if _d > 0 else
+                "SHORT 🔴" if _d < 0 else "FLAT? ⚪")
+        entry = _fin(o.get("entry"))
+        stop = _fin(o.get("stop"))
         risk = abs(entry - stop)
         r_now = "?"
-        if ctx.last_price and risk > 0:
+        if _fin(ctx.last_price) and risk > 0:
             r_now = fmt_r((o.get('direction') or 0)
-                          * (ctx.last_price - entry) / risk)
+                          * (_fin(ctx.last_price) - entry) / risk)
         lines.append(f"#{o.get('ticket', '?')} {o.get('playbook', '?')} {side} "
                      f"@ {fmt_code(f'{entry:,.1f}')} "
                      f"sl {fmt_code(f'{stop:,.1f}')} now ≈{r_now}")
@@ -428,15 +440,16 @@ def _pending_lines(ctx: CommandContext) -> list[str]:
                 "validity conviction."]
     lines = []
     for p in pendings:
-        side = ("LONG 🟢" if (p.get("direction") or 0) > 0
-                else "SHORT 🔴")
-        level = float(p.get("level") or 0)
-        sl = float(p.get("sl") or 0)
+        _d = _fin(p.get("direction"))
+        side = ("LONG 🟢" if _d > 0 else
+                "SHORT 🔴" if _d < 0 else "FLAT? ⚪")
+        level = _fin(p.get("level"))
+        sl = _fin(p.get("sl"))
         lines.append(f"#{p.get('ticket', '?')} "
                      f"{p.get('kind', '?').upper()} "
                      f"{p.get('playbook', '?')} {side} "
                      f"@ {fmt_code(f'{level:,.1f}')} "
-                     f"({float(p.get('volume') or 0)} lots) "
+                     f"({_fin(p.get('volume'))} lots) "
                      f"SL {fmt_code(f'{sl:,.1f}')} "
                      f"validity conviction "
                      f"{fmt_code(p.get('conviction', '?'))}"
@@ -690,9 +703,10 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
             lines.append("today (UTC): unknown — trade journal unreadable")
         else:
             from .clarity import kv_lines
-            day_r = sum(t["r_net"] for t in todays)
-            _known = [t["pnl_money"] for t in todays
-                      if t.get("pnl_money") is not None]
+            day_r = sum(_fin(t.get("r_net")) for t in todays)
+            _known = [_fin(t.get("pnl_money"), float("nan"))
+                      for t in todays]
+            _known = [v for v in _known if math.isfinite(v)]
             day_pnl = sum(_known)
             day_pnl_unknown = len(todays) - len(_known)
             pairs = [("closed trades", str(len(todays))),

@@ -124,7 +124,13 @@ def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
     signature for callers, deliberately unused.
     """
     del has_chart
-    return (text or "").startswith(MIRROR_PREFIXES)
+    t = text or ""
+    for prefix in MIRROR_PREFIXES:
+        if t == prefix:
+            return True
+        if t.startswith(prefix) and not t[len(prefix)].isalnum():
+            return True
+    return False
 
 
 class TelegramSender:

@@ -9,6 +9,7 @@ only as fresh as the journal it was generated from.
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +18,22 @@ from .learning import TradeJournal, _join_open_close, known_pnl
 
 #: Where /report writes its document (overwritten each run).
 REPORTS_DIRNAME = "reports"
+
+
+def _finite(value) -> float | None:
+    """Finite float or None — a corrupt read is absent data,
+    never a number that poisons an aggregate or renders +nanR."""
+    if isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _r_of(row) -> float | None:
+    return _finite(row.get("r_net")) if isinstance(row, dict) else None
 
 
 def _use_index(journal) -> bool:
@@ -128,19 +145,20 @@ def _stats(rows: list[dict]) -> dict:
     n = len(rows)
     if n == 0:
         return {"trades": 0}
-    rs = [r["r_net"] for r in rows]
+    rs = [r for r in (_r_of(row) for row in rows) if r is not None]
     wins = [r for r in rs if r > 0]
     gross_win = sum(wins)
     gross_loss = abs(sum(r for r in rs if r <= 0))
     total_pnl, pnl_unknown = known_pnl(rows)
     return {
         "trades": n,
-        "win_rate": 100.0 * len(wins) / n,
+        "win_rate": 100.0 * len(wins) / len(rs) if rs else 0.0,
         "total_r": sum(rs),
-        "avg_r": sum(rs) / n,
+        "avg_r": sum(rs) / len(rs) if rs else 0.0,
         "pf": gross_win / gross_loss if gross_loss > 0 else float("inf"),
         "total_pnl": total_pnl,
         "pnl_unknown": pnl_unknown,
+        "r_unknown": n - len(rs),
     }
 
 
@@ -151,30 +169,39 @@ class _Agg:
         self.n = 0; self.wins = 0; self.total_r = 0.0
         self.gross_win = 0.0; self.gross_loss = 0.0
         self.total_pnl = 0.0; self.pnl_unknown = 0
+        self.r_unknown = 0; self.r_n = 0
 
     def add(self, t: dict) -> None:
-        r = t["r_net"]; self.n += 1; self.total_r += r
-        if r > 0:
-            self.wins += 1; self.gross_win += r
+        self.n += 1
+        r = _r_of(t)
+        if r is None:
+            self.r_unknown += 1
         else:
-            self.gross_loss += abs(r)
-        if t.get("pnl_money") is None:
+            self.r_n += 1; self.total_r += r
+            if r > 0:
+                self.wins += 1; self.gross_win += r
+            else:
+                self.gross_loss += abs(r)
+        pnl = _finite(t.get("pnl_money")) if isinstance(t, dict) else None
+        if pnl is None:
             self.pnl_unknown += 1
         else:
-            self.total_pnl += t["pnl_money"]
+            self.total_pnl += pnl
 
     def stats(self) -> dict:
         if self.n == 0:
             return {"trades": 0}
         return {
             "trades": self.n,
-            "win_rate": 100.0 * self.wins / self.n,
+            "win_rate": (100.0 * self.wins / self.r_n
+                         if self.r_n else 0.0),
             "total_r": self.total_r,
-            "avg_r": self.total_r / self.n,
+            "avg_r": self.total_r / self.r_n if self.r_n else 0.0,
             "pf": self.gross_win / self.gross_loss
                   if self.gross_loss > 0 else float("inf"),
             "total_pnl": self.total_pnl,
             "pnl_unknown": self.pnl_unknown,
+            "r_unknown": self.r_unknown,
         }
 
 
@@ -215,6 +242,12 @@ def _scan(journal, *, today: str | None = None,
 def recent_trades(journal: TradeJournal, n: int) -> list[dict]:
     """Last n closed trades, bounded memory (index window or
     streaming deque — never the whole book)."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return []
+    if n <= 0:
+        return []
     if _use_index(journal):
         trades = journal.index_closed_trades()
         trades.sort(key=lambda t: t["closed_ts"] or "")
@@ -245,13 +278,17 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
     if not p.exists():
         return []
     try:
-        return json.loads(p.read_text()).get("rows", [])
-    except (json.JSONDecodeError, AttributeError):
+        rows = json.loads(p.read_text()).get("rows", [])
+    except (json.JSONDecodeError, AttributeError, OSError):
         return []
+    if not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict)]
 
 
 def _fmt(value, fmt="{:+.2f}") -> str:
-    return "n/a" if value is None else fmt.format(value)
+    v = _finite(value)
+    return "n/a" if v is None else fmt.format(v)
 
 
 def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
@@ -274,15 +311,19 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         lines.append(
             f"| {pb} | {s['trades']} | {s['win_rate']:.0f} | "
             f"{s['total_r']:+.2f} | {s['avg_r']:+.2f} | "
-            f"{s['pf']:.2f} | {s['total_pnl']:+.2f} |")
+            f"{_pf_fmt(s['pf'])} | {s['total_pnl']:+.2f} |")
     b = stats["book"]
     if b["trades"]:
         lines.append(
             f"| **book** | **{b['trades']}** | **{b['win_rate']:.0f}** | "
             f"**{b['total_r']:+.2f}** | **{b['avg_r']:+.2f}** | "
-            f"**{b['pf']:.2f}** | **{b['total_pnl']:+.2f}** |")
+            f"**{_pf_fmt(b['pf'])}** | **{b['total_pnl']:+.2f}** |")
     else:
         lines.append("| (no closed paper trades yet) | | | | | | |")
+    if b.get("r_unknown"):
+        lines.append(
+            f"R unknown for {b['r_unknown']} closed trade(s) — "
+            "excluded from every R total above, never booked 0R.")
     if b.get("pnl_unknown"):
         lines.append(
             f"PnL unknown for {b['pnl_unknown']} closed trade(s) — "
@@ -297,11 +338,13 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         "",
     ]
     for row in measured_oos or []:
-        ret = row.get("oos_return_pct")
+        if not isinstance(row, dict):
+            continue
+        ret = _finite(row.get("oos_return_pct"))
         ret_txt = f"{ret:+.2f}%" if ret is not None else \
-            f"{row.get('oos_total_r', 0):+.1f}R"
+            f"{(_finite(row.get('oos_total_r')) or 0.0):+.1f}R"
         lines.append(
-            f"- **{row['playbook']}** ({row.get('variant', '?')}): "
+            f"- **{row.get('playbook', '?')}** ({row.get('variant', '?')}): "
             f"{row.get('oos_trades', '?')} OOS trades, {ret_txt}, "
             f"PF {_fmt(row.get('oos_pf'))} — {row.get('status', '?')} "
             f"[{row.get('source', '?')}]")
@@ -310,10 +353,15 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
     if trades:
         lines += ["", "## Last closed trades", ""]
         for t in trades[-10:]:
-            side = "LONG" if t["direction"] > 0 else "SHORT"
+            if not isinstance(t, dict):
+                continue
+            d = _finite(t.get("direction")) or 0
+            side = "LONG" if d > 0 else "SHORT" if d < 0 else "FLAT?"
+            r = _r_of(t)
+            r_s = f"{r:+.2f}R" if r is not None else "R unknown"
             lines.append(
-                f"- {t['closed_ts'] or '?'} {t['playbook']} {side} "
-                f"{t['r_net']:+.2f}R ({t['reason']})")
+                f"- {t.get('closed_ts') or '?'} {t.get('playbook', '?')} "
+                f"{side} {r_s} ({t.get('reason', '?')})")
     lines += [
         "",
         "---",
@@ -358,7 +406,8 @@ def recap_trades(journal: TradeJournal, *, since: datetime,
 def _pf_fmt(pf: float) -> str:
     if pf == float("inf"):
         return "∞"
-    return f"{pf:.2f}"
+    v = _finite(pf)
+    return "n/a" if v is None else f"{v:.2f}"
 
 
 def render_recap_markdown(trades: list[dict], *, title: str,
@@ -379,8 +428,8 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         lines.append("(no closed trades in this window)")
         lines.append("")
         return "\n".join(lines)
-    wins = sum(1 for t in trades if t["r_net"] > 0)
-    losses = stats["trades"] - wins
+    wins = sum(1 for t in trades if (_r_of(t) or 0) > 0)
+    losses = sum(1 for t in trades if (_r_of(t) or 0) < 0)
     lines += [
         f"Trades: {stats['trades']} · Wins: {wins} · "
         f"Losses: {losses} · Win%: {stats['win_rate']:.0f} · "
@@ -396,7 +445,7 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     ]
     by_pb: dict[str, list[dict]] = defaultdict(list)
     for t in trades:
-        by_pb[t["playbook"]].append(t)
+        by_pb[str(t.get("playbook", "?")) if isinstance(t, dict) else "?"].append(t)
     for pb, rows in sorted(by_pb.items()):
         s = _stats(rows)
         lines.append(
@@ -409,13 +458,19 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         "",
     ]
     for t in trades:
-        side = "LONG" if t["direction"] > 0 else "SHORT"
-        mark = "✅" if t["r_net"] > 0 else "❌"
-        pnl_s = ("pnl unknown" if t.get("pnl_money") is None
-                 else f"pnl {t['pnl_money']:+.2f}")
+        if not isinstance(t, dict):
+            continue
+        d = _finite(t.get("direction")) or 0
+        side = "LONG" if d > 0 else "SHORT" if d < 0 else "FLAT?"
+        r = _r_of(t)
+        mark = "✅" if (r or 0) > 0 else "❌" if (r or 0) < 0 else "➖"
+        pnl = _finite(t.get("pnl_money"))
+        pnl_s = "pnl unknown" if pnl is None else f"pnl {pnl:+.2f}"
+        r_s = f"{r:+.2f}R" if r is not None else "R unknown"
         lines.append(
-            f"- {mark} {t['closed_ts'] or '?'} {t['playbook']} {side} "
-            f"{t['r_net']:+.2f}R ({t['reason']}) {pnl_s}")
+            f"- {mark} {t.get('closed_ts') or '?'} "
+            f"{t.get('playbook', '?')} {side} "
+            f"{r_s} ({t.get('reason', '?')}) {pnl_s}")
     lines.append("")
     return "\n".join(lines)
 
@@ -448,8 +503,8 @@ def monthly_target_progress(journal: TradeJournal, day, *,
                    tzinfo=timezone.utc) + timedelta(days=1)
     trades = recap_trades(journal, since=start, until=end)
     stats = _stats(trades)
-    pnl = float(stats.get("total_pnl") or 0.0)
-    tgt = float(target)
+    pnl = _finite(stats.get("total_pnl")) or 0.0
+    tgt = _finite(target) or 0.0
     return {
         "monthly_target": tgt,
         "month_pnl": pnl,
@@ -522,17 +577,19 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
     trades = recap_trades(journal, since=start, until=end)
     stats = _stats(trades)
     n = int(stats.get("trades", 0))
-    wins = sum(1 for t in trades if t["r_net"] > 0)
+    wins = sum(1 for t in trades if (_r_of(t) or 0) > 0)
     out: dict = {
         "day": day.isoformat(),
         "trades": n,
         "wins": wins,
         "losses": n - wins,
-        "pnl": float(stats.get("total_pnl") or 0.0),
+        "pnl": _finite(stats.get("total_pnl")) or 0.0,
         "pnl_unknown": int(stats.get("pnl_unknown", 0)),
-        "r_net": float(stats.get("total_r") or 0.0),
-        "win_rate": (float(stats["win_rate"]) if n else None),
-        "open_positions": open_count,
+        "r_net": _finite(stats.get("total_r")) or 0.0,
+        "win_rate": (_finite(stats.get("win_rate")) if n else None),
+        "open_positions": (max(0, int(open_count))
+                           if _finite(open_count) is not None
+                           else None),
         "equity": None,
         "balance": None,
         "currency": "",
@@ -541,13 +598,14 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
         "halted": False,
         "halt_reason": "",
     }
-    if vitals and vitals.get("ok"):
-        out["equity"] = vitals.get("equity")
-        out["balance"] = vitals.get("balance")
+    if isinstance(vitals, dict) and vitals.get("ok"):
+        out["equity"] = _finite(vitals.get("equity"))
+        out["balance"] = _finite(vitals.get("balance"))
         out["currency"] = str(vitals.get("currency") or "")
-        out["drawdown_pct"] = vitals.get("drawdown_pct")
-        if vitals.get("limit_pct"):
-            out["drawdown_limit"] = float(vitals["limit_pct"])
+        out["drawdown_pct"] = _finite(vitals.get("drawdown_pct"))
+        _lim = _finite(vitals.get("limit_pct"))
+        if _lim is not None and _lim > 0:
+            out["drawdown_limit"] = _lim
         out["halted"] = bool(vitals.get("halted"))
         out["halt_reason"] = str(vitals.get("halt_reason") or "")
     return out

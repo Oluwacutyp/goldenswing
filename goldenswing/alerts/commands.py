@@ -34,6 +34,8 @@ elsewhere.  ``/help`` picks it up automatically.
 """
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -121,6 +123,12 @@ def fmt_none() -> str:
 
 def fmt_r(r: float) -> str:
     """An R multiple with a sign-coloured marker."""
+    try:
+        r = float(r)
+    except (TypeError, ValueError):
+        return "⚪ R unknown"
+    if not math.isfinite(r):
+        return "⚪ R unknown"
     if r > 0:
         return f"🟢 {r:+.2f}R"
     if r < 0:
@@ -132,7 +140,11 @@ def fmt_pnl(pnl: float | None, unknown: int = 0) -> str:
     """A money P&L with a sign-coloured marker.  ``unknown`` is
     the count of trades whose PnL is unknown and excluded from
     the sum — named, never silently zeroed."""
-    if pnl is None:
+    try:
+        pnl = float(pnl) if pnl is not None else None
+    except (TypeError, ValueError):
+        pnl = None
+    if pnl is None or not math.isfinite(pnl):
         return "⚪ PnL unknown"
     suffix = (f" (+{unknown} PnL unknown, excluded)"
               if unknown else "")
@@ -150,7 +162,13 @@ def fmt_code(value) -> str:
 
 def fmt_progress(frac: float, width: int = 10) -> str:
     """A text progress bar: ``▓▓▓▓▓░░░░░ 50%``."""
-    frac = max(0.0, min(1.0, float(frac)))
+    try:
+        frac = float(frac)
+    except (TypeError, ValueError):
+        frac = 0.0
+    if not math.isfinite(frac):
+        frac = 0.0
+    frac = max(0.0, min(1.0, frac))
     filled = round(frac * width)
     return f"{'▓' * filled}{'░' * (width - filled)} {frac * 100:.0f}%"
 
