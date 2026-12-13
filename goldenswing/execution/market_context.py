@@ -450,10 +450,18 @@ def _snapshot_confluence(relationships: list, *,
         elif direction in (1, -1) and bearing == -direction:
             against.append(name)
     score = len(pieces)
-    if direction in (1, -1) and score >= CONFLUENCE_MIN_PIECES:
+    # Majority rule (judgment lane 2026-12-12): the side with
+    # more pieces votes when it clears the minimum; a tie is
+    # contested, no vote.  The old order voted FOR whenever
+    # score >= minimum even with more pieces against (2 for /
+    # 4 against voted for) — asymmetric, contradicting the
+    # symmetric contract above.
+    if direction in (1, -1) and score >= CONFLUENCE_MIN_PIECES \
+            and score > len(against):
         direction_out = direction
     elif direction in (1, -1) \
-            and len(against) >= CONFLUENCE_MIN_PIECES:
+            and len(against) >= CONFLUENCE_MIN_PIECES \
+            and len(against) > score:
         direction_out = -direction
     else:
         direction_out = 0

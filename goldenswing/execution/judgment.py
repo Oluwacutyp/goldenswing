@@ -75,6 +75,7 @@ doctrine):
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from .census_reads import (
@@ -122,9 +123,12 @@ def _f(value, default=None):
     try:
         if value is None:
             return default
-        return float(value)
+        out = float(value)
     except (TypeError, ValueError):
         return default
+    # NaN/inf is absent, never a measurement: a NaN entry
+    # passed trade-existence (``not nan`` is False) and took.
+    return out if math.isfinite(out) else default
 
 
 def _parse_regime_label(label) -> dict:
@@ -881,7 +885,8 @@ def verdict_from_structure(structure: DecisionStructure,
     # 1. Trade-existence: no direction, no entry, no stop,
     # or a zero stop distance — there is no trade to judge.
     if direction not in (1, -1) or entry is None \
-            or stop is None or not stop_dist:
+            or stop is None or not stop_dist \
+            or (entry - stop) * direction <= 0:
         return {
             "mode": "live", "rung": "code",
             "decision": "abstain", "direction": 0,
@@ -916,10 +921,20 @@ def verdict_from_structure(structure: DecisionStructure,
         return not (reversal and name in _CONTEXT_READ_NAMES
                     and d == -direction)
 
-    voting_reads = [r for r in structure.reads if _voting(r)]
+    # Correlated evidence counts once: a duplicated read name
+    # is one vote, and a zero-direction read is no evidence —
+    # neither inflates support nor the count floor.
+    _seen = set()
+    counted_reads = []
+    for _r in structure.reads:
+        if _r[1] not in (1, -1) or _r[0] in _seen:
+            continue
+        _seen.add(_r[0])
+        counted_reads.append(_r)
+    voting_reads = [r for r in counted_reads if _voting(r)]
     long_support = len([r for r in voting_reads if r[1] == 1])
     short_support = len([r for r in voting_reads if r[1] == -1])
-    present = len(structure.reads)
+    present = len(counted_reads)
     if long_support > short_support:
         supported = 1
     elif short_support > long_support:
@@ -990,7 +1005,8 @@ def verdict_from_structure(structure: DecisionStructure,
     expected_r = None
     expected_r_basis = ("absent — no target or room measured; "
                         "not a calibrated expectation")
-    if structure.target_level is not None and stop_dist:
+    if structure.target_level is not None and stop_dist \
+            and (structure.target_level - entry) * direction > 0:
         expected_r = round(
             abs(structure.target_level - entry) / stop_dist, 4)
         expected_r_basis = ("geometric — first structural target "

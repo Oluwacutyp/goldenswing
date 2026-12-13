@@ -105,8 +105,7 @@ import math
 from datetime import timedelta
 from typing import Any
 
-from .judgment_validation import (
-    BAR_MIN_HOLDOUT, build_pairs, gate_class)
+from .judgment_validation import BAR_MIN_HOLDOUT, build_pairs, gate_class
 
 #: Record types this module journals.
 CALIBRATION_RECORD = "judgment_priors"
@@ -194,6 +193,8 @@ def classify_outcome(realized_r) -> str | None:
     try:
         r = float(realized_r)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(r):
         return None
     if r >= OUTCOME_BAND_R:
         return "continuation"
