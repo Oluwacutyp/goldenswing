@@ -66,6 +66,24 @@ def _locked(fn):
     return wrapper
 
 
+def _finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and math.isfinite(v)
+
+
+def _count_value(v):
+    """Exact non-negative count or None: bool/str/NaN/fractional
+    counts are unreadable book state, never truncated into one."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v >= 0 else None
+    if isinstance(v, float) and math.isfinite(v) and v >= 0 \
+            and v == int(v):
+        return int(v)
+    return None
+
+
 # ------------------------------------------------------------ symbol spec
 @dataclass(frozen=True)
 class SymbolSpec:
@@ -221,6 +239,39 @@ class RiskConfig:
     max_total_risk_pct: float = 0.03   # money-at-stops cap, of balance
     require_stops: bool = True         # an unstopped position blocks new risk
 
+    def __post_init__(self):
+        # Degenerate config must never silently disable a guard
+        # (risk2 lane): a NaN drawdown limit made every breach
+        # comparison False (halt never fires), a negative limit
+        # halted on any outcome, 15 (percent, not fraction) never
+        # fired, a NaN exposure cap compared False (cap off), a
+        # NaN position cap compared False, "false" require_stops
+        # read truthy.  0 still disables each leg (documented
+        # semantics); anything unreadable falls back to the
+        # calibrated default, never to "off".
+        if not _finite_num(self.max_drawdown_pct) \
+                or not 0 <= self.max_drawdown_pct <= 1:
+            self.max_drawdown_pct = 0.15
+        streak = _count_value(self.max_consecutive_losses)
+        self.max_consecutive_losses = 6 if streak is None else streak
+        positions = _count_value(self.max_positions)
+        self.max_positions = 3 if positions is None else positions
+        if not _finite_num(self.max_total_risk_pct) \
+                or not 0 <= self.max_total_risk_pct <= 1:
+            self.max_total_risk_pct = 0.03
+        if not isinstance(self.require_stops, bool):
+            self.require_stops = True
+
+    def sanitized(self) -> RiskConfig:
+        """A re-validated copy — config mutated after construction
+        (cfg.max_drawdown_pct = nan) is re-sanitized at use."""
+        return RiskConfig(
+            max_drawdown_pct=self.max_drawdown_pct,
+            max_consecutive_losses=self.max_consecutive_losses,
+            max_positions=self.max_positions,
+            max_total_risk_pct=self.max_total_risk_pct,
+            require_stops=self.require_stops)
+
 
 @dataclass
 class GuardDecision:
@@ -251,9 +302,12 @@ def drawdown_snapshot(*, day_start_balance: float | None, balance: float,
     rather than as 0.00).  The all-time peak never enters this
     arithmetic; it is display information only.
     """
-    if not day_start_balance or not limit or not all(
-            math.isfinite(v) for v in (day_start_balance, balance,
-                                        limit)):
+    if not _finite_num(day_start_balance) \
+            or day_start_balance <= 0 \
+            or not _finite_num(balance) \
+            or not _finite_num(limit) or not 0 < limit <= 1:
+        # Degenerate display inputs are absent, never a fabricated
+        # breach (negative limit) or a crash (string balance).
         return {"drawdown_pct": None, "distance_pct": None,
                 "breached": False}
     dd = (day_start_balance - balance) / day_start_balance
@@ -275,6 +329,7 @@ class RiskGuards:
         self.kill_switch_path = (Path(kill_switch_path)
                                  if kill_switch_path else None)
         self._today_fn = today_fn or (lambda: datetime.now(timezone.utc).date())
+        self.clock_error: str | None = None
         self.load_error: str | None = None
         self.legacy_halt_voided: str | None = None
         self._lock = threading.RLock()
@@ -282,9 +337,56 @@ class RiskGuards:
         self._roll_periods()
         self._void_legacy_halt()
 
+    def _today(self) -> date:
+        """Coerce the injectable clock: a datetime-returning clock
+        made _day_key carry the time, so every call "rolled" the
+        day — resetting the anchor and clearing a drawdown halt
+        a second after it latched.  Garbage falls back to the
+        real UTC date, named on clock_error, never a crash in
+        the order path."""
+        try:
+            today = self._today_fn()
+        except Exception as exc:  # noqa: BLE001 - broken clock seam
+            today = None
+            self.clock_error = f"today_fn raised ({exc}); wall clock used"
+        if isinstance(today, datetime):
+            return today.date()
+        if isinstance(today, date):
+            return today
+        if self.clock_error is None:
+            self.clock_error = (f"today_fn returned "
+                                f"{type(today).__name__}; wall clock used")
+        return datetime.now(timezone.utc).date()
+
+    def _cfg(self) -> RiskConfig:
+        return self.cfg.sanitized()
+
+    def _latch(self, reasons: list, causes: list) -> None:
+        """Latch a halt, MERGING causes into an existing halt.
+        The old `if reasons and not halted` discarded a streak
+        limit reached while a drawdown halt was latched — the
+        day roll then cleared the halt although the streak fact
+        (not day-bound) still stood."""
+        st = self._state
+        if not st["halted"]:
+            st["halted"] = True
+            st["halt_reason"] = "; ".join(reasons)
+            st["halt_causes"] = list(dict.fromkeys(causes))
+        else:
+            merged = list(dict.fromkeys(
+                list(st.get("halt_causes") or []) + list(causes)))
+            if merged != list(st.get("halt_causes") or []):
+                st["halt_causes"] = merged
+                extra = [r for r in reasons
+                         if r not in (st.get("halt_reason") or "")]
+                if extra:
+                    st["halt_reason"] = "; ".join(
+                        [st["halt_reason"]] + extra
+                        if st.get("halt_reason") else extra)
+
     # ---------------------------------------------------------- state io
     def _fresh_state(self) -> dict:
-        today = self._today_fn()
+        today = self._today()
         return {
             "day": _day_key(today), "day_start_balance": None,
             "day_realized": 0.0,
@@ -370,9 +472,10 @@ class RiskGuards:
         def _count(key):
             if key not in raw:
                 return
-            v = raw[key]
-            if isinstance(v, bool) or not isinstance(v, int) \
-                    or v < 0:
+            # An integral float (6.0) is the same count, not a
+            # reason to reset a loss streak to zero at load.
+            v = _count_value(raw[key])
+            if v is None:
                 invalid.append(key)
                 return
             state[key] = v
@@ -416,7 +519,8 @@ class RiskGuards:
             if isinstance(causes, list) and all(
                     c in known for c in causes):
                 if causes or not state["halt_causes"]:
-                    state["halt_causes"] = list(causes)
+                    state["halt_causes"] = list(
+                        dict.fromkeys(causes))
             else:
                 invalid.append("halt_causes")
                 if state["halted"]:
@@ -428,6 +532,12 @@ class RiskGuards:
                         state["halt_reason"] = (
                             "halt causes unreadable at load — "
                             "fail closed")
+        if not state["halted"] and state["halt_causes"] \
+                and state["halt_causes"] != ["state_corrupt"]:
+            # Causes/reason without a halt are stale display
+            # facts from an inconsistent file, not a latch.
+            state["halt_causes"] = []
+            state["halt_reason"] = ""
         if invalid:
             self.load_error = (
                 "risk state fields invalid at load (reset to "
@@ -438,9 +548,19 @@ class RiskGuards:
         atomic_write_json(self.state_path, self._state, indent=1)
 
     def _roll_periods(self) -> None:
-        today = self._today_fn()
+        today = self._today()
         changed = False
-        if self._state["day"] != _day_key(today):
+        stored_day = self._state["day"]
+        try:
+            stored_date = date.fromisoformat(stored_day)
+        except (TypeError, ValueError):
+            stored_date = None
+        # Roll FORWARD only: a future-dated state file (clock
+        # skew, restored backup) previously "rolled back" to
+        # today, clearing a latched drawdown halt and resetting
+        # the day anchor.  An unparseable stored day resets the
+        # day facts but never clears a halt on its own.
+        if stored_date is None or stored_date < today:
             self._state.update(day=_day_key(today), day_start_balance=None,
                                day_realized=0.0, day_pnl_unknown=0,
                                trades_today=0)
@@ -453,12 +573,16 @@ class RiskGuards:
             # "consecutive_losses" is NOT day-bound and keeps
             # latching until a human resets it.
             causes = self._state.get("halt_causes") or []
-            if self._state["halted"] and causes and all(
-                    c == "drawdown" for c in causes):
+            if stored_date is not None and self._state["halted"] \
+                    and causes and all(
+                        c == "drawdown" for c in causes):
                 self._state.update(halted=False, halt_reason="",
                                    halt_causes=[])
             changed = True
-        if self._state["week"] != _week_key(today):
+        stored_week = self._state["week"]
+        week_ok = len(stored_week) == 8 and stored_week[4:6] == "-W" \
+            and stored_week[:4].isdigit() and stored_week[6:].isdigit()
+        if not week_ok or stored_week < _week_key(today):
             self._state.update(week=_week_key(today),
                                week_start_balance=None, week_realized=0.0,
                                week_pnl_unknown=0)
@@ -513,8 +637,9 @@ class RiskGuards:
         only since the owner's 2026-11-09 correction; no guard
         decision reads it.  Called on every check and outcome."""
         self._roll_periods()
-        if not math.isfinite(balance):
-            return
+        if not _finite_num(balance):
+            return  # degenerate read is absent, never a crash
+                    # and never a bool anchoring the day at 1.0
         changed = False
         if self._state["day_start_balance"] is None and balance > 0:
             self._state["day_start_balance"] = balance
@@ -553,15 +678,28 @@ class RiskGuards:
         # (sizing lane 2026-12-12).  equity=None stays the honest
         # "unknown" (no floating check); equity=NaN is a broken
         # read and refuses.
-        if not all(math.isfinite(v) for v in
+        if not all(_finite_num(v) for v in
                    (balance, open_risk_money, new_risk_money)) or \
-                (equity is not None and not math.isfinite(equity)):
+                (equity is not None and not _finite_num(equity)):
             return GuardDecision(
                 False, "non-finite account/risk read — new risk refused")
-        if open_count < 0:
+        if open_risk_money < 0 or new_risk_money < 0:
+            # Negative risk money minted exposure-cap headroom:
+            # open 99999 + new -99999 read as zero exposure.
             return GuardDecision(
-                False, f"open_count negative ({open_count}) — book "
-                       "state unreadable, new risk refused")
+                False, "negative risk money — book state unreadable, "
+                       "new risk refused")
+        open_count = _count_value(open_count)
+        unstopped_positions = _count_value(unstopped_positions)
+        if open_count is None or unstopped_positions is None:
+            # NaN counts compared False against every cap and
+            # bypassed max_positions / require_stops entirely.
+            return GuardDecision(
+                False, "position counts unreadable — book state "
+                       "unknown, new risk refused")
+        if not isinstance(new_position, bool):
+            return GuardDecision(
+                False, "new_position flag unreadable — new risk refused")
         if balance <= 0:
             return GuardDecision(False, f"balance must be positive (got {balance})")
         self.note_balance(balance)
@@ -571,38 +709,41 @@ class RiskGuards:
         # breach the daily 15% intraday on open positions while
         # new trades kept opening.  When the caller supplies live
         # equity, a breach latches here, before any new risk.
-        if equity is not None and not st["halted"]:
-            reason = self._drawdown_reason(equity)
-            if reason:
-                st["halted"] = True
-                st["halt_reason"] = reason
-                st["halt_causes"] = ["drawdown"]
-                self._save()
+        # The balance leg too: a realised breach from outside
+        # record_outcome (fees, swap, another magic's close, a
+        # human reset while still breached) previously allowed
+        # new risk whenever the caller supplied no equity.
+        worst = balance if equity is None else min(balance, equity)
+        reason = self._drawdown_reason(worst)
+        if reason:
+            self._latch([reason], ["drawdown"])
+            self._save()
         if st["halted"]:
             return GuardDecision(False, f"risk halt latched: {st['halt_reason']}")
-        if unstopped_positions > 0 and self.cfg.require_stops:
+        cfg = self._cfg()
+        if unstopped_positions > 0 and cfg.require_stops:
             return GuardDecision(
                 False, f"{unstopped_positions} open position(s) have NO stop — "
                        "exposure is unknowable, new risk refused")
         # max_positions == 0 disables the cap, matching the other
         # 0-disables in this file (drawdown / consecutive-loss /
         # exposure); it previously blocked every trade (0 >= 0).
-        if new_position and self.cfg.max_positions and \
-                open_count >= self.cfg.max_positions:
+        if new_position and cfg.max_positions and \
+                open_count >= cfg.max_positions:
             return GuardDecision(
-                False, f"max positions reached ({open_count}/{self.cfg.max_positions})")
+                False, f"max positions reached ({open_count}/{cfg.max_positions})")
         # max_total_risk_pct == 0 disables the exposure cap, matching
         # the other 0-disables in this file (drawdown /
         # consecutive-loss). The Exness $12 loop sets it to 0 because
         # margin + equity stop-out are its real constraint, not R.
-        if self.cfg.max_total_risk_pct and \
+        if cfg.max_total_risk_pct and \
                 open_risk_money + new_risk_money > \
-                self.cfg.max_total_risk_pct * balance:
-            cap = self.cfg.max_total_risk_pct * balance
+                cfg.max_total_risk_pct * balance:
+            cap = cfg.max_total_risk_pct * balance
             return GuardDecision(
                 False, f"exposure cap: open risk {open_risk_money:.2f} + new "
                        f"{new_risk_money:.2f} > {cap:.2f} "
-                       f"({self.cfg.max_total_risk_pct:.0%} of balance)")
+                       f"({cfg.max_total_risk_pct:.0%} of balance)")
         # Owner ruling 2026-10-23: NO daily/weekly loss-room check
         # exists here anymore — max drawdown (latched in
         # record_outcome) is the sole account-level hard halt, and
@@ -622,12 +763,13 @@ class RiskGuards:
         still open."""
         st = self._state
         start = st["day_start_balance"]
-        if start and self.cfg.max_drawdown_pct and \
-                math.isfinite(balance) and math.isfinite(start):
+        limit = self._cfg().max_drawdown_pct
+        if _finite_num(start) and start > 0 and limit and \
+                _finite_num(balance):
             dd = (start - balance) / start
-            if dd >= self.cfg.max_drawdown_pct:
+            if dd >= limit:
                 return (f"daily drawdown hit ({dd:.1%} from day start "
-                        f"{start:.2f} >= {self.cfg.max_drawdown_pct:.0%})")
+                        f"{start:.2f} >= {limit:.0%})")
         return ""
 
     @_locked
@@ -644,8 +786,10 @@ class RiskGuards:
         zero — the unknown counters record the leg instead."""
         self.note_balance(balance)
         st = self._state
-        if pnl_money is not None and not math.isfinite(pnl_money):
-            pnl_money = None  # non-finite money is UNKNOWN money
+        if pnl_money is not None and not _finite_num(pnl_money):
+            pnl_money = None  # degenerate money is UNKNOWN money
+                              # (bool True booked +1 and reset a
+                              # loss streak; a string crashed)
         if pnl_money is None:
             st["day_pnl_unknown"] = int(
                 st.get("day_pnl_unknown", 0)) + 1
@@ -655,10 +799,8 @@ class RiskGuards:
             st["day_realized"] += pnl_money
             st["week_realized"] += pnl_money
         reason = self._drawdown_reason(balance)
-        if reason and not st["halted"]:
-            st["halted"] = True
-            st["halt_reason"] = reason
-            st["halt_causes"] = ["drawdown"]
+        if reason:
+            self._latch([reason], ["drawdown"])
         self._save()
 
     @_locked
@@ -673,10 +815,11 @@ class RiskGuards:
         balance-based drawdown check still runs."""
         self.note_balance(balance)
         st = self._state
-        if pnl_money is not None and not math.isfinite(pnl_money):
+        if pnl_money is not None and not _finite_num(pnl_money):
             # NaN/Inf P&L booked as-is poisoned day/week realized
-            # forever and wrote non-strict-JSON state; it is
-            # UNKNOWN money, same as None.
+            # forever and wrote non-strict-JSON state; bool True
+            # booked +1 and reset a loss streak; a string crashed.
+            # Degenerate money is UNKNOWN money, same as None.
             pnl_money = None
         if pnl_money is None:
             st["day_pnl_unknown"] = int(
@@ -705,21 +848,25 @@ class RiskGuards:
         if reason:
             reasons.append(reason)
             causes.append("drawdown")
-        if self.cfg.max_consecutive_losses and \
-                st["consecutive_losses"] >= self.cfg.max_consecutive_losses:
+        limit = self._cfg().max_consecutive_losses
+        if limit and st["consecutive_losses"] >= limit:
             reasons.append(f"{st['consecutive_losses']} consecutive losses "
-                           f"(limit {self.cfg.max_consecutive_losses})")
+                           f"(limit {limit})")
             causes.append("consecutive_losses")
-        if reasons and not st["halted"]:
-            st["halted"] = True
-            st["halt_reason"] = "; ".join(reasons)
-            st["halt_causes"] = causes
+        if reasons:
+            self._latch(reasons, causes)
         self._save()
 
     @_locked
     def reset_halt(self) -> None:
-        """Human action: clear a latched halt (state stays on disk)."""
+        """Human action: clear a latched halt (state stays on disk).
+        The loss streak restarts from zero — otherwise a breakeven
+        or unknown-money outcome after the reset re-latched the
+        streak halt the human just cleared.  A still-breached
+        daily drawdown re-latches at the next check/outcome: that
+        is an account fact, not a streak count."""
         self._state["halted"] = False
         self._state["halt_reason"] = ""
         self._state["halt_causes"] = []
+        self._state["consecutive_losses"] = 0
         self._save()
