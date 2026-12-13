@@ -41,6 +41,7 @@ judgment out-decides the gate stack; it promotes nothing.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +104,11 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
 
 
 def _category_of(shadow: dict) -> int | None:
+    if not isinstance(shadow, dict):
+        return None
     code = shadow.get("gate_reason_code")
+    if isinstance(code, bool):
+        return None
     if isinstance(code, int):
         return code
     if isinstance(code, str) and code:
@@ -113,6 +118,8 @@ def _category_of(shadow: dict) -> int | None:
 
 def gate_class(shadow: dict) -> str:
     """What the gate stack actually did with this candidate."""
+    if not isinstance(shadow, dict):
+        return GATE_UNCLASSIFIED
     order = str(shadow.get("gate_order_result") or "")
     if order in ORDERED_RESULTS:
         return GATE_EXECUTED
@@ -156,11 +163,18 @@ def build_pairs(records: list[dict],
     excluded count beside them.  The +226R record in the
     2026-11-05 evidence pack (a ~$0.135 stop) is the shape this
     exists for."""
+    if isinstance(horizon_h, bool) or not isinstance(
+            horizon_h, (int, float)) or not math.isfinite(horizon_h) or horizon_h <= 0 \
+            or int(horizon_h) != horizon_h:
+        return []
+    records = [r for r in (records or [])
+               if isinstance(r, dict)]
     outcomes: dict[tuple[str, str], dict] = {}
     for row in records:
         if row.get("type") != "judgment_reconciliation":
             continue
-        if int(row.get("horizon_h") or 0) != int(horizon_h):
+        hz = row.get("horizon_h")
+        if isinstance(hz, bool) or hz != horizon_h:
             continue
         key = (str(row.get("judged_ts") or ""),
                str(row.get("playbook") or ""))
@@ -169,12 +183,24 @@ def build_pairs(records: list[dict],
     for row in records:
         if row.get("type") not in ("judgment", "judgment_shadow"):
             continue
-        judgment = row.get("judgment") or {}
+        judgment = row.get("judgment")
+        if not isinstance(judgment, dict):
+            judgment = {}
         key = (str(row.get("ts") or ""),
                str(row.get("playbook") or ""))
         outcome = outcomes.get(key)
         realized_r = outcome.get("realized_r") if outcome \
             else None
+        if isinstance(realized_r, bool):
+            realized_r = None
+        elif realized_r is not None:
+            try:
+                realized_r = float(realized_r)
+            except (TypeError, ValueError):
+                realized_r = None
+            else:
+                if not math.isfinite(realized_r):
+                    realized_r = None
         r_excluded = None
         implied_stop = None
         if outcome is not None and realized_r not in (None, 0):
@@ -202,7 +228,8 @@ def build_pairs(records: list[dict],
             "gate": gate_class(row),
             "gate_reason_code": row.get("gate_reason_code"),
             "realized_r": realized_r,
-            "hit": (outcome.get("hit") if outcome else None),
+            "hit": (outcome.get("hit") is True
+                    if outcome else None),
             "r_excluded": r_excluded,
             "implied_stop_distance": (
                 round(implied_stop, 4)
@@ -219,33 +246,40 @@ def _mean(values: list[float]) -> float | None:
 
 
 def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
-    done = [p for p in pairs if p["realized_r"] is not None]
+    pairs = [p for p in (pairs or []) if isinstance(p, dict)]
+    done = [p for p in pairs
+            if isinstance(p.get("realized_r"), (int, float))
+            and not isinstance(p.get("realized_r"), bool)
+            and math.isfinite(float(p["realized_r"]))]
     excluded = [p for p in pairs if p.get("r_excluded")]
-    takes = [p for p in done if p["judgment_decision"] == "take"]
+    takes = [p for p in done if p.get("judgment_decision") == "take"]
     abstains = [p for p in done
-                if p["judgment_decision"] == "abstain"]
-    executed = [p for p in done if p["gate"] == GATE_EXECUTED]
+                if p.get("judgment_decision") == "abstain"]
+    executed = [p for p in done if p.get("gate") == GATE_EXECUTED]
     refused_w = [p for p in done
-                 if p["gate"] == GATE_REFUSED_WEIGHED]
+                 if p.get("gate") == GATE_REFUSED_WEIGHED]
 
     def cell(j_decision: str, gate: str) -> dict[str, Any]:
         rows = [p for p in done
-                if p["judgment_decision"] == j_decision
-                and p["gate"] == gate]
+                if p.get("judgment_decision") == j_decision
+                and p.get("gate") == gate]
         return {"n": len(rows),
                 "mean_r": _mean([float(p["realized_r"])
                                  for p in rows]),
                 "hit_rate": (round(
-                    sum(1 for p in rows if p["hit"]) / len(rows), 3)
+                    sum(1 for p in rows if p.get("hit") is True) / len(rows), 3)
                     if rows else None)}
 
     buckets: dict[str, Any] = {}
     for p in done:
+        conf = p.get("confidence")
         calibration_add(
-            buckets, confidence=float(p.get("confidence") or 0.0),
+            buckets, confidence=(float(conf) if isinstance(
+                conf, (int, float)) and not isinstance(conf, bool)
+                and math.isfinite(float(conf)) else 0.0),
             expected_r=p.get("expected_r"),
             realized_r=float(p["realized_r"]))
-    hard = [p for p in done if p["gate"] == GATE_REFUSED_HARD]
+    hard = [p for p in done if p.get("gate") == GATE_REFUSED_HARD]
     return {
         "pairs": len(pairs),
         "with_outcome": len(done),
@@ -256,7 +290,7 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             "take_mean_r": _mean([float(p["realized_r"])
                                   for p in takes]),
             "take_hit_rate": (round(
-                sum(1 for p in takes if p["hit"]) / len(takes), 3)
+                sum(1 for p in takes if p.get("hit") is True) / len(takes), 3)
                 if takes else None),
             "abstain_n": len(abstains),
             "abstain_mean_r": _mean([float(p["realized_r"])
@@ -282,13 +316,13 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             "n": len(hard),
             "judgment_take_n": sum(
                 1 for p in hard
-                if p["judgment_decision"] == "take"),
+                if p.get("judgment_decision") == "take"),
             "mean_r": _mean([float(p["realized_r"]) for p in hard]),
         },
         "execution_failed_n": sum(
-            1 for p in done if p["gate"] == GATE_EXECUTION_FAILED),
+            1 for p in done if p.get("gate") == GATE_EXECUTION_FAILED),
         "not_a_decision_n": sum(
-            1 for p in pairs if p["gate"] == GATE_NOT_A_DECISION),
+            1 for p in pairs if p.get("gate") == GATE_NOT_A_DECISION),
         "calibration": calibration_view(buckets),
     }
 

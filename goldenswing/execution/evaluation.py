@@ -29,6 +29,7 @@ to recommend.
 """
 from __future__ import annotations
 
+import math
 import statistics
 from typing import Any
 
@@ -107,6 +108,8 @@ def new_state() -> dict:
 
 
 def _route_slot(state: dict, playbook: str) -> dict:
+    if not isinstance(state["routes"].get(playbook), dict):
+        state["routes"].pop(playbook, None)
     slot = state["routes"].setdefault(playbook, {
         "evaluated": 0,
         "take_r": [], "take_hits": 0,
@@ -116,6 +119,9 @@ def _route_slot(state: dict, playbook: str) -> dict:
         "unmeasurable_expired": 0,
         "dropped_pending": 0,
     })
+    for key in ("take_r", "abstain_r"):
+        if not isinstance(slot.get(key), list):
+            slot[key] = []
     return slot
 
 
@@ -140,13 +146,44 @@ def _key(ts: str, playbook: str) -> str:
 
 # ------------------------------------------------------------ verdict
 
+def _count(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if isinstance(value, float) and not value.is_integer():
+        return 0
+    return max(0, n)
+
+
+def _finite_rs(r_values) -> list[float]:
+    """Only finite numeric R grades; corrupt values are
+    absent, never a NaN median that reads ready."""
+    out = []
+    if isinstance(r_values, (list, tuple)):
+        for v in r_values:
+            if isinstance(v, bool):
+                continue
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(f):
+                out.append(f)
+    return out
+
+
 def _arm(r_values: list, hits: int) -> dict:
-    n = len(r_values)
+    values = _finite_rs(r_values)
+    n = len(values)
+    hits = min(n, _count(hits))
     return {
         "paired": n,
-        "hits": int(hits),
-        "hit_rate": (round(int(hits) / n, 4) if n else None),
-        "median_r": (round(float(statistics.median(r_values)), 4)
+        "hits": hits,
+        "hit_rate": (round(hits / n, 4) if n else None),
+        "median_r": (round(float(statistics.median(values)), 4)
                      if n else None),
     }
 
@@ -169,7 +206,9 @@ def verdict_for(slot: dict, *, family: str = "§G"
     measurement only: it grants, promotes, demotes and
     changes nothing — the record, /status and the manifest
     are the whole surface."""
-    evaluated = int(slot.get("evaluated") or 0)
+    if not isinstance(slot, dict):
+        slot = {}
+    evaluated = _count(slot.get("evaluated"))
     if evaluated == 0:
         return VERDICT_INSUFFICIENT, (
             f"no candidates observed — the {family} route has "
@@ -231,6 +270,8 @@ def snapshot(state: dict, *, routes_map: dict | None = None,
     routes: dict[str, Any] = {}
     pending_counts: dict[str, int] = {}
     for entry in state.get("pending") or []:
+        if not isinstance(entry, dict):
+            continue
         pb = str(entry.get("playbook") or "")
         pending_counts[pb] = pending_counts.get(pb, 0) + 1
     for playbook in playbooks:
@@ -240,18 +281,18 @@ def snapshot(state: dict, *, routes_map: dict | None = None,
             "route": routes_map[playbook],
             "playbook": playbook,
             "authority": "live",
-            "evaluated": int(slot.get("evaluated") or 0),
+            "evaluated": _count(slot.get("evaluated")),
             "pending_outcomes": pending_counts.get(playbook, 0),
             "take": _arm(slot.get("take_r") or [],
                          slot.get("take_hits") or 0),
             "abstain": _arm(slot.get("abstain_r") or [],
                             slot.get("abstain_hits") or 0),
-            "excluded_degenerate_r": int(
-                slot.get("excluded_degenerate_r") or 0),
-            "duplicate_key_records": int(
-                slot.get("duplicate_key_records") or 0),
-            "unmeasurable_expired": int(
-                slot.get("unmeasurable_expired") or 0),
+            "excluded_degenerate_r": _count(
+                slot.get("excluded_degenerate_r")),
+            "duplicate_key_records": _count(
+                slot.get("duplicate_key_records")),
+            "unmeasurable_expired": _count(
+                slot.get("unmeasurable_expired")),
             "verdict": verdict,
             "verdict_reason": reason,
         }
@@ -275,13 +316,17 @@ def _stamped_judgment(row: dict, routes_map: dict | None = None
     is the range family's map.  The pre-rework record type
     "judgment_shadow" is accepted for old journals."""
     routes_map = routes_map or RANGE_JUDGMENT_ROUTES
+    if not isinstance(row, dict):
+        return None
     if row.get("type") not in JUDGMENT_RECORD_TYPES:
         return None
     playbook = str(row.get("playbook") or "")
     route = routes_map.get(playbook)
     if route is None:
         return None
-    judgment = row.get("judgment") or {}
+    judgment = row.get("judgment")
+    if not isinstance(judgment, dict):
+        return None
     if str(judgment.get("authority_route") or "") != route:
         return None
     return playbook
@@ -290,7 +335,9 @@ def _stamped_judgment(row: dict, routes_map: dict | None = None
 def _judgment_row(row: dict) -> dict:
     """The minimal judgment row build_pairs needs, kept in the
     standing state across windows (JSON-shaped)."""
-    judgment = row.get("judgment") or {}
+    judgment = row.get("judgment")
+    if not isinstance(judgment, dict):
+        judgment = {}
     return {
         "type": "judgment",
         "ts": str(row.get("ts") or ""),
@@ -327,7 +374,10 @@ def accumulate(state: dict, records: list[dict], *,
         state.setdefault(key, value)
     now_ts = _ts(now) if now is not None else None
 
-    pending = list(state.get("pending") or [])
+    if not isinstance(state.get("routes"), dict):
+        state["routes"] = {}
+    pending = [e for e in (state.get("pending") or [])
+               if isinstance(e, dict)]
     pending_keys = {_key(str(e.get("ts") or ""),
                          str(e.get("playbook") or ""))
                     for e in pending}
@@ -339,11 +389,15 @@ def accumulate(state: dict, records: list[dict], *,
             str(e.get("ts") or ""), str(e.get("playbook") or ""),
             str((e.get("judgment") or {}).get("decision")),
             str((e.get("judgment") or {}).get("expected_r"))))
+    records = [r for r in (records or [])
+               if isinstance(r, dict)]
     for row in records:
         playbook = _stamped_judgment(row, routes_map)
         if playbook is None:
             continue
-        judgment = row.get("judgment") or {}
+        judgment = row.get("judgment")
+        if not isinstance(judgment, dict):
+            judgment = {}
         exact = (str(row.get("ts") or ""), playbook,
                  str(judgment.get("decision")),
                  str(judgment.get("expected_r")))
@@ -364,7 +418,7 @@ def accumulate(state: dict, records: list[dict], *,
             continue
         fresh.append(_judgment_row(row))
         pending_keys.add(key)
-        slot["evaluated"] = int(slot.get("evaluated") or 0) + 1
+        slot["evaluated"] = _count(slot.get("evaluated")) + 1
         ts = str(row.get("ts") or "")
         if ts and (state.get("window_start") is None
                    or ts < str(state["window_start"])):
@@ -394,7 +448,7 @@ def accumulate(state: dict, records: list[dict], *,
     for row in records:
         if row.get("type") != "judgment_reconciliation":
             continue
-        if int(row.get("horizon_h") or 0) != HORIZON_H:
+        if _count(row.get("horizon_h")) != HORIZON_H:
             continue
         if not row.get("r_excluded"):
             continue
@@ -435,19 +489,32 @@ def accumulate(state: dict, records: list[dict], *,
                 slot.get("excluded_degenerate_r") or 0) + 1
             continue
         decision = pair.get("judgment_decision")
-        realized = float(pair["realized_r"])
+        if isinstance(pair.get("realized_r"), bool):
+            slot["excluded_degenerate_r"] = _count(
+                slot.get("excluded_degenerate_r")) + 1
+            continue
+        try:
+            realized = float(pair["realized_r"])
+        except (TypeError, ValueError):
+            slot["excluded_degenerate_r"] = _count(
+                slot.get("excluded_degenerate_r")) + 1
+            continue
+        if not math.isfinite(realized):
+            slot["excluded_degenerate_r"] = _count(
+                slot.get("excluded_degenerate_r")) + 1
+            continue
         if decision == "take":
             values = slot["take_r"]
             values.append(realized)
             del values[:-_R_CAP]
-            if pair.get("hit"):
+            if pair.get("hit") is True:
                 slot["take_hits"] = int(
                     slot.get("take_hits") or 0) + 1
         elif decision == "abstain":
             values = slot["abstain_r"]
             values.append(realized)
             del values[:-_R_CAP]
-            if pair.get("hit"):
+            if pair.get("hit") is True:
                 slot["abstain_hits"] = int(
                     slot.get("abstain_hits") or 0) + 1
     overflow = len(still_pending) - _PENDING_CAP
@@ -477,6 +544,8 @@ def evaluate_records(records: list[dict], *, now=None,
     exported journal): the same accumulate + snapshot the live
     cycle runs, over a fresh state."""
     state = new_state()
+    records = [r for r in (records or [])
+               if isinstance(r, dict)]
     if now is None:
         stamps = [str(r.get("ts") or "") for r in records
                   if r.get("type") in JUDGMENT_RECORD_TYPES]

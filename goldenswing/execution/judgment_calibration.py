@@ -171,10 +171,9 @@ def rel_direction(regime_direction, direction) -> str:
     candidate's signed direction."""
     word = {"up": 1, "down": -1}.get(
         str(regime_direction or "").lower())
-    try:
-        sign = int(direction or 0)
-    except (TypeError, ValueError):
-        sign = 0
+    sign = direction if (isinstance(direction, (int, float))
+                         and not isinstance(direction, bool)
+                         and direction in (1, -1)) else 0
     if word is None or sign not in (1, -1):
         return "no_bias"
     return "with_bias" if sign == word else "against_bias"
@@ -188,7 +187,7 @@ def classify_outcome(realized_r) -> str | None:
     """The forward outcome's scenario class, or None when the
     pair carries no classable R (pending / direction-only /
     degenerate-excluded)."""
-    if realized_r is None:
+    if realized_r is None or isinstance(realized_r, bool):
         return None
     try:
         r = float(realized_r)
@@ -226,6 +225,8 @@ def build_calibration_pairs(records: list[dict],
     candidate direction onto each pair by the same
     (ts, playbook) key, and derives the cell + outcome class.
     """
+    records = [r for r in (records or [])
+               if isinstance(r, dict)]
     base = build_pairs(records, horizon_h=horizon_h)
     shadows: dict[tuple[str, str], dict] = {}
     directions: dict[tuple[str, str], Any] = {}
@@ -235,20 +236,27 @@ def build_calibration_pairs(records: list[dict],
         if row.get("type") in ("judgment", "judgment_shadow"):
             shadows.setdefault(key, row)
         elif row.get("type") == "judgment_reconciliation" \
-                and int(row.get("horizon_h") or 0) == int(horizon_h):
+                and row.get("horizon_h") == horizon_h \
+                and not isinstance(row.get("horizon_h"), bool):
             directions[key] = row.get("direction")
     out: list[dict] = []
     for pair in base:
         key = (pair["ts"], pair["playbook"])
         shadow = shadows.get(key) or {}
-        judgment = shadow.get("judgment") or {}
-        market = judgment.get("market_state") or {}
+        judgment = shadow.get("judgment")
+        if not isinstance(judgment, dict):
+            judgment = {}
+        market = judgment.get("market_state")
+        if not isinstance(market, dict):
+            market = {}
         direction = directions.get(key)
         structure = str(market.get("structure") or "unknown")
         rel = rel_direction(market.get("regime_direction"),
                             direction)
         scenarios = {}
-        for scen in judgment.get("scenarios") or []:
+        raw_scen = judgment.get("scenarios")
+        for scen in raw_scen if isinstance(
+                raw_scen, (list, tuple)) else []:
             if isinstance(scen, dict) and scen.get("name"):
                 scenarios[str(scen["name"])] = scen.get("p")
         out.append({
@@ -299,7 +307,9 @@ def _cell_stats(pairs: list[dict]) -> dict[str, Any]:
 def calibrate(pairs: list[dict]) -> dict[str, Any]:
     """The calibration body over a pair set (the caller adds
     type/bar/run_id).  Pure: same pairs in, same body out."""
-    classed = [p for p in pairs if p.get("outcome")]
+    pairs = [p for p in (pairs or []) if isinstance(p, dict)]
+    classed = [p for p in pairs
+               if p.get("outcome") in OUTCOMES and p.get("cell")]
     cells: dict[str, Any] = {}
     by_cell: dict[str, list[dict]] = {}
     for pair in classed:
@@ -407,8 +417,11 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
     from is built ONLY from pairs at or before the boundary.
     """
     classed = sorted(
-        (p for p in pairs
-         if p.get("outcome") and p.get("scenarios")),
+        (p for p in (pairs or [])
+         if isinstance(p, dict)
+         and p.get("outcome") in OUTCOMES
+         and isinstance(p.get("scenarios"), dict)
+         and p.get("scenarios")),
         key=lambda p: str(p.get("ts") or ""))
     split = int(len(classed) * (1.0 - 0.30))
     if split:
@@ -494,8 +507,9 @@ class PriorsProvider:
                  verdict: dict | None = None,
                  mode: str = "stated",
                  version: Any = None):
-        self._calibration = calibration or {}
-        self._verdict = verdict or {}
+        self._calibration = calibration if isinstance(
+            calibration, dict) else {}
+        self._verdict = verdict if isinstance(verdict, dict) else {}
         self._mode = str(mode or "stated")
         self._version = version
 
@@ -555,8 +569,14 @@ def new_state() -> dict:
 
 
 def _compact_pair(shadow: dict, recon: dict) -> dict | None:
-    judgment = shadow.get("judgment") or {}
-    market = judgment.get("market_state") or {}
+    if not isinstance(shadow, dict) or not isinstance(recon, dict):
+        return None
+    judgment = shadow.get("judgment")
+    if not isinstance(judgment, dict):
+        judgment = {}
+    market = judgment.get("market_state")
+    if not isinstance(market, dict):
+        market = {}
     realized = recon.get("realized_r")
     if recon.get("r_excluded"):
         realized = None
@@ -564,7 +584,9 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
     structure = str(market.get("structure") or "unknown")
     rel = rel_direction(market.get("regime_direction"), direction)
     scenarios = {}
-    for scen in judgment.get("scenarios") or []:
+    raw_scen = judgment.get("scenarios")
+    for scen in raw_scen if isinstance(
+            raw_scen, (list, tuple)) else []:
         if isinstance(scen, dict) and scen.get("name"):
             scenarios[str(scen["name"])] = scen.get("p")
     return {
@@ -597,6 +619,14 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
 
 
 def _fold(state: dict, records: list[dict]) -> None:
+    records = [r for r in (records or [])
+               if isinstance(r, dict)]
+    if not isinstance(state.get("shadows"), dict):
+        state["shadows"] = {}
+    if not isinstance(state.get("pairs"), list):
+        state["pairs"] = []
+    state["pairs"] = [p for p in state["pairs"]
+                      if isinstance(p, dict)]
     shadows = state["shadows"]
     for row in records:
         if row.get("type") not in ("judgment", "judgment_shadow"):
@@ -605,11 +635,13 @@ def _fold(state: dict, records: list[dict]) -> None:
         if key not in shadows:
             shadows[key] = row
     done_keys = []
-    known = {f"{p['ts']}|{p['playbook']}" for p in state["pairs"]}
+    known = {f"{p.get('ts') or ''}|{p.get('playbook') or ''}"
+             for p in state["pairs"]}
     for row in records:
         if row.get("type") != "judgment_reconciliation":
             continue
-        if int(row.get("horizon_h") or 0) != HORIZON_H:
+        if row.get("horizon_h") != HORIZON_H or isinstance(
+                row.get("horizon_h"), bool):
             continue
         key = f"{row.get('judged_ts') or ''}|{row.get('playbook') or ''}"
         if key in known:
@@ -664,9 +696,12 @@ def cycle(state: dict, records: list[dict], *, now=None,
     window degrades the cycle (counted, nothing folded)."""
     for key, value in new_state().items():
         state.setdefault(key, value)
-    if damaged_lines:
-        state["damaged_cycles"] = int(
-            state.get("damaged_cycles") or 0) + 1
+    if isinstance(damaged_lines, int) and not isinstance(
+            damaged_lines, bool) and damaged_lines > 0:
+        dc = state.get("damaged_cycles")
+        state["damaged_cycles"] = (dc if isinstance(dc, int)
+                                   and not isinstance(dc, bool)
+                                   and dc > 0 else 0) + 1
         return []
     _fold(state, records)
     if now is not None:
@@ -675,7 +710,10 @@ def cycle(state: dict, records: list[dict], *, now=None,
     out: list[dict] = []
     body = calibrate(state["pairs"])
     if body != state.get("last_journaled_calibration"):
-        state["version"] = int(state.get("version") or 0) + 1
+        state["version"] = (state["version"] if isinstance(
+            state.get("version"), int) and not isinstance(
+            state.get("version"), bool) and state["version"] > 0
+            else 0) + 1
         record = {"type": CALIBRATION_RECORD,
                   "version": state["version"], "bar": bar,
                   "run_id": run_id, "window_meta": window, **body}
@@ -685,7 +723,8 @@ def cycle(state: dict, records: list[dict], *, now=None,
     elif state.get("last_calibration") is None:
         state["last_calibration"] = {
             "type": CALIBRATION_RECORD,
-            "version": int(state.get("version") or 0), **body}
+            "version": state["version"] if isinstance(
+                state.get("version"), int) else 0, **body}
     verdict_body = compare_prior_sets(state["pairs"])
     if verdict_body != state.get("last_journaled_verdict"):
         record = {"type": VERDICT_RECORD, "bar": bar,
@@ -700,7 +739,10 @@ def cycle(state: dict, records: list[dict], *, now=None,
             "type": VERDICT_RECORD,
             "calibration_version": state["version"],
             **verdict_body}
-    state["cycles"] = int(state.get("cycles") or 0) + 1
+    cyc = state.get("cycles")
+    state["cycles"] = (cyc if isinstance(cyc, int)
+                       and not isinstance(cyc, bool)
+                       and cyc > 0 else 0) + 1
     return out
 
 

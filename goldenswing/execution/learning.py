@@ -36,6 +36,8 @@ def _now_iso() -> str:
 
 
 def _to_float(value, default=0.0) -> float:
+    if isinstance(value, bool):
+        return default
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -139,6 +141,8 @@ def pnl_or_none(value) -> float | None:
     """A journal pnl_money as money-or-unknown: None (or an
     unreadable value) stays None — unknown PnL is NEVER coerced
     to a lying $0.  Aggregates exclude it and count it."""
+    if isinstance(value, bool):
+        return None
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -827,7 +831,8 @@ def _stats(rows: list[dict]) -> dict:
     if n == 0:
         return {"trades": 0, "win_rate": 0.0, "total_r": 0.0, "avg_r": 0.0,
                 "pf": 0.0, "total_pnl": 0.0, "pnl_unknown": 0}
-    rs = [r["r_net"] for r in rows]
+    rs = [_to_float(r.get("r_net")) if isinstance(r, dict)
+          else 0.0 for r in rows]
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r <= 0]
     gross_win = sum(wins)
@@ -873,12 +878,16 @@ class PerformanceBook:
                 "playbook": o.get("playbook", "unknown"),
                 "mode": o.get("mode", "unknown"),
                 "source": o.get("source", "unknown"),
-                "direction": o.get("direction", 0),
-                "score": o.get("score", 0.0),
+                "direction": (o.get("direction")
+                              if o.get("direction") in (1, -1)
+                              and not isinstance(
+                                  o.get("direction"), bool)
+                              else 0),
+                "score": _to_float(o.get("score")),
                 "r_net": _to_float(r.get("r_net")),
                 "pnl_money": pnl_or_none(r.get("pnl_money")),
                 "reason": r.get("reason", ""),
-                "hold_bars": r.get("hold_bars", 0),
+                "hold_bars": _to_int(r.get("hold_bars")),
             })
         self.duplicate_opens = fold.duplicate_opens
         self.duplicate_closes = fold.duplicate_closes
