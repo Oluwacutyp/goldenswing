@@ -140,13 +140,12 @@ class TradeBookFold:
 def pnl_or_none(value) -> float | None:
     """A journal pnl_money as money-or-unknown: None (or an
     unreadable value) stays None — unknown PnL is NEVER coerced
-    to a lying $0.  Aggregates exclude it and count it."""
-    if isinstance(value, bool):
+    to a lying $0.  Aggregates exclude it and count it.
+    Exact numerics only: bool is not $1 and a string is not
+    money a journal ever wrote."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        return None
+    v = float(value)
     return v if math.isfinite(v) else None
 
 

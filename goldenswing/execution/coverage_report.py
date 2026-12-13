@@ -58,10 +58,11 @@ cadence, same state file, own key).
 from __future__ import annotations
 
 import copy
+import math
 
+from . import evaluation as _eval
 from . import gap_response as _response
 from . import judgment_book as _jb
-from . import evaluation as _eval
 
 #: Journal record type for one standing coverage report.
 RECORD_TYPE = "coverage_report"
@@ -102,11 +103,74 @@ def new_state() -> dict:
 
 # ------------------------------------------------------------ classification
 
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _exact_int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) \
+            and value.is_integer():
+        return int(value)
+    return None
+
+
+def _count(value) -> int:
+    n = _exact_int(value)
+    return max(0, n) if n is not None else 0
+
+
+def _clean_situation(situation) -> dict | None:
+    """Situation shape the book seams can read: junk sections
+    are absent sections, never a crash mid-cycle."""
+    if not isinstance(situation, dict):
+        return None
+    out = dict(situation)
+    per_tf = situation.get("per_tf")
+    out["per_tf"] = {tf: state for tf, state in per_tf.items()
+                     if isinstance(tf, str)
+                     and isinstance(state, dict)} \
+        if isinstance(per_tf, dict) else {}
+    rels = situation.get("relationships")
+    out["relationships"] = [r for r in rels if isinstance(r, dict)] \
+        if isinstance(rels, (list, tuple)) else []
+    return out
+
+
+def _clean_live(live) -> list[dict]:
+    if not isinstance(live, (list, tuple)):
+        return []
+    return [sc for sc in live if isinstance(sc, dict)]
+
+
+def _configurations(situation) -> list[dict]:
+    try:
+        configs = _jb.configurations_of(situation)
+    except Exception:  # noqa: BLE001 - unreadable situation is absent
+        # A situation the book cannot read presents no
+        # configurations this cycle — absent, never a crash.
+        return []
+    return [c for c in configs if isinstance(c, dict)
+            and isinstance(c.get("key"), str)]
+
+
+def _covered(config, live) -> bool:
+    try:
+        return _jb.configuration_covered(config, live) is True
+    except Exception:  # noqa: BLE001 - unreadable config is uncovered
+        return False
+
 def _config_tfs(config: dict) -> list[str]:
+    config = _dict(config)
     if config.get("kind") == "relationship":
         return [tf for tf in (config.get("htf"),
-                              config.get("ltf")) if tf]
-    return [config["tf"]] if config.get("tf") else []
+                              config.get("ltf"))
+                if isinstance(tf, str) and tf]
+    tf = config.get("tf")
+    return [tf] if isinstance(tf, str) and tf else []
 
 
 def classify_gap(config: dict, situation: dict | None
@@ -116,17 +180,20 @@ def classify_gap(config: dict, situation: dict | None
     named.  Absent situation: the gap stands as first
     classified (the caller keeps the stored class); this
     function is only called with a situation in hand."""
-    situation = situation or {}
-    dq = situation.get("data_quality") or {}
+    situation = _dict(situation)
+    dq = _dict(situation.get("data_quality"))
     if dq.get("health") == "halt":
         return CLASS_DELIBERATE_DATA, (
             "data_quality.health is 'halt' — the data "
             "gate has halted market reads (fail-closed); "
             "no family proposes into a halted read")
-    per_tf = situation.get("per_tf") or {}
-    missing = [str(m) for m in dq.get("missing") or []]
+    per_tf = _dict(situation.get("per_tf"))
+    _missing = dq.get("missing")
+    missing = [m for m in _missing if isinstance(m, str)] \
+        if isinstance(_missing, (list, tuple)) else \
+        [_missing] if isinstance(_missing, str) else []
     for tf in _config_tfs(config):
-        state = per_tf.get(tf) or {}
+        state = _dict(per_tf.get(tf))
         readiness = state.get("readiness")
         if readiness is not None and readiness != "ready":
             return CLASS_DELIBERATE_DATA, (
@@ -140,7 +207,7 @@ def classify_gap(config: dict, situation: dict | None
                 f"data_quality.missing names {tf} in the "
                 "latest situation — the input is absent, "
                 "and absent stays absent")
-    activity = situation.get("activity") or {}
+    activity = _dict(situation.get("activity"))
     if activity.get("news_blackout") is True:
         return CLASS_DELIBERATE_NEWS, (
             "activity.news_blackout is true in the latest "
@@ -158,24 +225,34 @@ def _age_hours(first_seen_ts, now_ts) -> float | None:
     first = _eval._ts(first_seen_ts)
     if first is None or now_ts is None:
         return None
-    return round(
-        (now_ts - first).total_seconds() / 3600.0, 2)
+    try:
+        hours = (now_ts - first).total_seconds() / 3600.0
+    except Exception:  # noqa: BLE001 - corrupt clock is unmeasured
+        return None
+    # A first-seen stamp in the future is a corrupt clock:
+    # age unmeasured, never negative.
+    if not math.isfinite(hours) or hours < 0:
+        return None
+    return round(hours, 2)
 
 
 # ------------------------------------------------------------ snapshot
 
 def _snapshot(state: dict, *, situation: dict | None,
               live: list[dict] | None, now_ts) -> dict:
-    episodes = state.get("episodes") or {}
+    state = _dict(state)
+    episodes = _dict(state.get("episodes"))
     open_rows: list[dict] = []
     counts = {CLASS_DELIBERATE_DATA: 0,
               CLASS_DELIBERATE_NEWS: 0, CLASS_UNWATCHED: 0}
-    for key in sorted(episodes):
-        ep = episodes[key]
+    for key in sorted(episodes, key=str):
+        ep = _dict(episodes[key])
         if ep.get("status") != "open":
             continue
-        counts[ep["classification"]] = \
-            counts.get(ep["classification"], 0) + 1
+        cls = ep.get("classification")
+        if cls not in counts:
+            cls = CLASS_UNWATCHED
+        counts[cls] += 1
         open_rows.append({
             "config_key": key,
             "label": ep.get("label"),
@@ -185,27 +262,29 @@ def _snapshot(state: dict, *, situation: dict | None,
             "age_hours": _age_hours(
                 ep.get("first_seen_ts"), now_ts),
             "cycles_at_fire": ep.get("cycles_at_fire"),
-            "classification": ep.get("classification"),
+            "classification": cls,
             "classification_basis": ep.get(
                 "classification_basis"),
         })
     open_rows.sort(key=lambda row: (
         -(row["age_hours"] or 0.0), row["config_key"]))
     coverage = None
+    situation = _clean_situation(situation)
     if situation is not None:
-        configs = _jb.configurations_of(situation)
-        live = live or []
+        configs = _configurations(situation)
+        live = _clean_live(live)
         rows = []
         covered_n = 0
         for config in configs:
             covering = sorted({
                 str(sc.get("family") or "?")
                 for sc in live
-                if _jb.configuration_covered(config, [sc])})
+                if _covered(config, [sc])})
             covered = bool(covering)
             covered_n += 1 if covered else 0
             rows.append({
-                "key": config["key"], "label": config["label"],
+                "key": config["key"],
+                "label": config.get("label"),
                 "covered": covered, "covered_by": covering})
         coverage = {
             "situation_id": situation.get("situation_id"),
@@ -221,11 +300,11 @@ def _snapshot(state: dict, *, situation: dict | None,
         "coverage": coverage,
         "open_gaps": open_rows,
         "open_by_class": counts,
-        "episodes_total": int(state.get("episodes_total")
-                              or 0),
-        "closed_total": int(state.get("closed_total") or 0),
-        "closed_by_class": dict(state.get("closed_by_class")
-                                or {}),
+        "episodes_total": _count(state.get("episodes_total")),
+        "closed_total": _count(state.get("closed_total")),
+        "closed_by_class": {
+            str(k): _count(v) for k, v in
+            _dict(state.get("closed_by_class")).items()},
     }
 
 
@@ -252,28 +331,39 @@ def cycle(*, state: dict, records: list[dict], now=None,
     the cycle (counted, nothing folded).  Without a situation
     stream the answers are proposals only (the evaluation
     rides in when the stream is supplied)."""
+    if not isinstance(state, dict):
+        raise TypeError(
+            f"coverage state must be a dict, "
+            f"got {type(state).__name__}")
     for key, value in new_state().items():
         state.setdefault(key, value)
-    if damaged_lines:
-        state["damaged_cycles"] = int(
-            state.get("damaged_cycles") or 0) + 1
+    if not isinstance(state.get("episodes"), dict):
+        state["episodes"] = {}
+    if not isinstance(state.get("responses"), dict):
+        state["responses"] = {}
+    situation = _clean_situation(situation)
+    live = _clean_live(live)
+    if _count(damaged_lines):
+        state["damaged_cycles"] = _count(
+            state.get("damaged_cycles")) + 1
         return None
     now_ts = _eval._ts(now) if now is not None else None
     episodes: dict = state["episodes"]
 
     # --- fold new gap episodes.
-    for row in records or []:
-        if row.get("type") != "coverage_gap":
+    for row in records if isinstance(records, (list, tuple)) else []:
+        if not isinstance(row, dict) \
+                or row.get("type") != "coverage_gap":
             continue
-        key = str(row.get("config_key") or "")
+        key = row.get("config_key")
+        key = key if isinstance(key, str) else "" 
         if not key:
             continue
         existing = episodes.get(key)
         if existing is not None \
                 and existing.get("status") == "open":
             continue  # one open episode per configuration
-        config = copy.deepcopy(row.get("configuration")
-                               or {})
+        config = copy.deepcopy(_dict(row.get("configuration")))
         classification, basis = (
             classify_gap(config, situation)
             if situation is not None
@@ -293,21 +383,18 @@ def cycle(*, state: dict, records: list[dict], now=None,
             "classification": classification,
             "classification_basis": basis,
         }
-        state["episodes_total"] = int(
-            state.get("episodes_total") or 0) + 1
+        state["episodes_total"] = _count(
+            state.get("episodes_total")) + 1
 
     # --- adjudicate open episodes against the latest read.
     if situation is not None:
         present = {config["key"]: config
-                   for config in _jb.configurations_of(
-                       situation)}
-        live = live or []
+                   for config in _configurations(situation)}
         for key, ep in list(episodes.items()):
             if ep.get("status") != "open":
                 continue
             config = present.get(key)
-            if config is None or _jb.configuration_covered(
-                    config, live):
+            if config is None or _covered(config, live):
                 ep["status"] = "closed"
                 ep["closed_ts"] = str(now) \
                     if now is not None else None
@@ -315,16 +402,21 @@ def cycle(*, state: dict, records: list[dict], now=None,
                     "configuration covered by a live "
                     "scenario" if config is not None else
                     "configuration left the situation")
-                state["closed_total"] = int(
-                    state.get("closed_total") or 0) + 1
-                by_class = state.setdefault(
-                    "closed_by_class", {})
-                cls = ep.get("classification") \
-                    or CLASS_UNWATCHED
-                by_class[cls] = int(by_class.get(cls) or 0) + 1
+                state["closed_total"] = _count(
+                    state.get("closed_total")) + 1
+                if not isinstance(state.get("closed_by_class"),
+                                  dict):
+                    state["closed_by_class"] = {}
+                by_class = state["closed_by_class"]
+                cls = ep.get("classification")
+                if cls not in (CLASS_DELIBERATE_DATA,
+                               CLASS_DELIBERATE_NEWS,
+                               CLASS_UNWATCHED):
+                    cls = CLASS_UNWATCHED
+                by_class[cls] = _count(by_class.get(cls)) + 1
                 continue
             classification, basis = classify_gap(
-                ep.get("configuration") or {}, situation)
+                _dict(ep.get("configuration")), situation)
             ep["classification"] = classification
             ep["classification_basis"] = basis
 
@@ -337,7 +429,7 @@ def cycle(*, state: dict, records: list[dict], now=None,
     state["last_cycle_bar"] = bar
     if snap == state.get("last_journaled"):
         return None
-    state["cycles"] = int(state.get("cycles") or 0) + 1
+    state["cycles"] = _count(state.get("cycles")) + 1
     state["last_journaled"] = snap
     return {
         "type": RECORD_TYPE, "bar": bar, "run_id": run_id,
@@ -371,9 +463,12 @@ def evaluate_records(records: list[dict], *,
     journal's situation stream) the open gaps are answered
     with evaluated detectors, not proposals alone."""
     state = new_state()
+    records = [r for r in records if isinstance(r, dict)] \
+        if isinstance(records, (list, tuple)) else []
     if now is None:
-        stamps = [str(r.get("ts") or "") for r in records
-                  if r.get("type") == "coverage_gap"]
+        stamps = [r["ts"] for r in records
+                  if r.get("type") == "coverage_gap"
+                  and isinstance(r.get("ts"), str) and r["ts"]]
         now = max(stamps) if stamps else None
     cycle(state=state, records=records, now=now,
           situation=situation, live=live,
@@ -393,14 +488,15 @@ _CLASS_PLAIN = {
 def render_lines(state: dict) -> list[str]:
     """The /status block, plain words first: the coverage
     count, then every open gap with its age and class."""
-    snap = state.get("last_snapshot")
+    state = _dict(state)
+    snap = _dict(state.get("last_snapshot"))
     if not snap:
         return [("coverage (Pass 9): no coverage cycle has "
                  "run yet — the standing account of covered "
                  "configurations and open gaps lands here "
                  "once the self-audit cycle journals it")]
     lines = []
-    coverage = snap.get("coverage")
+    coverage = _dict(snap.get("coverage"))
     if coverage:
         lines.append(
             f"coverage (Pass 9): {coverage.get('covered')} "
@@ -412,23 +508,29 @@ def render_lines(state: dict) -> list[str]:
             "coverage (Pass 9): no situation read on the "
             "last cycle — coverage of configurations "
             "unmeasured this cycle, gap episodes carried")
-    damaged = int(state.get("damaged_cycles") or 0)
+    damaged = _count(state.get("damaged_cycles"))
     if damaged:
         lines.append(
             f"  journal damage degraded {damaged} cycle(s) "
             "— those windows were not read, never guessed")
-    counts = snap.get("open_by_class") or {}
+    counts = _dict(snap.get("open_by_class"))
+    _gaps = snap.get("open_gaps")
+    gaps = [g for g in _gaps if isinstance(g, dict)] \
+        if isinstance(_gaps, (list, tuple)) else []
     lines.append(
-        f"  open gaps: {len(snap.get('open_gaps') or [])} "
-        f"({counts.get(CLASS_UNWATCHED, 0)} unwatched, "
-        f"{counts.get(CLASS_DELIBERATE_DATA, 0)} deliberate "
-        f"data, {counts.get(CLASS_DELIBERATE_NEWS, 0)} "
+        f"  open gaps: {len(gaps)} "
+        f"({_count(counts.get(CLASS_UNWATCHED))} unwatched, "
+        f"{_count(counts.get(CLASS_DELIBERATE_DATA))} deliberate "
+        f"data, {_count(counts.get(CLASS_DELIBERATE_NEWS))} "
         f"deliberate news) · episodes closed so far: "
-        f"{snap.get('closed_total', 0)} of "
-        f"{snap.get('episodes_total', 0)}")
-    for gap in snap.get("open_gaps") or []:
+        f"{_count(snap.get('closed_total'))} of "
+        f"{_count(snap.get('episodes_total'))}")
+    for gap in gaps:
         age = gap.get("age_hours")
-        age_txt = f"{age:.1f}h old" if age is not None \
+        age_ok = isinstance(age, (int, float)) \
+            and not isinstance(age, bool) \
+            and math.isfinite(age) and age >= 0
+        age_txt = f"{age:.1f}h old" if age_ok \
             else "age unmeasured"
         lines.append(
             f"  {gap.get('label')}: "
@@ -436,9 +538,10 @@ def render_lines(state: dict) -> list[str]:
             f" · {age_txt}")
         lines.append(
             f"    {gap.get('classification_basis') or ''}")
-        response = (snap.get("gap_responses") or {}).get(
-            str(gap.get("config_key") or ""))
-        if response is not None:
+        response = _dict(snap.get("gap_responses")).get(
+            gap.get("config_key")
+            if isinstance(gap.get("config_key"), str) else "")
+        if isinstance(response, dict):
             lines.append(
                 f"    response: {_response_line(response)}")
     return lines
@@ -446,31 +549,40 @@ def render_lines(state: dict) -> list[str]:
 
 def _response_line(response: dict) -> str:
     """One gap's response in plain words."""
+    response = _dict(response)
     status = response.get("status")
     if status == _response.STATUS_STANDING_ASIDE:
         return response.get("reason") or "standing aside"
     if status == _response.STATUS_UNTEMPLATED:
         return response.get("reason") or "no detector yet"
-    detector = response.get("detector") or {}
+    detector = _dict(response.get("detector"))
     key = detector.get("detector_key") or "detector"
     if status == _response.STATUS_PROPOSED:
         return (f"detector {key} proposed — evaluation "
                 "pending (no situation stream supplied)")
-    evaluation = response.get("evaluation") or {}
-    evaluated = int(evaluation.get("evaluated") or 0)
+    evaluation = _dict(response.get("evaluation"))
+    evaluated = _count(evaluation.get("evaluated"))
     if not evaluated:
         return (f"detector {key} — evaluated over "
-                f"{int(evaluation.get('episodes') or 0)} "
+                f"{_count(evaluation.get('episodes'))} "
                 "episodes, none evaluable "
-                f"({int(evaluation.get('excluded_incomplete') or 0)} "
+                f"({_count(evaluation.get('excluded_incomplete'))} "
                 "incomplete, "
-                f"{int(evaluation.get('excluded_no_reference') or 0)} "
+                f"{_count(evaluation.get('excluded_no_reference'))} "
                 "no reference)")
     hit_rate = evaluation.get("hit_rate")
+    rate_txt = f"{hit_rate:.2f}" \
+        if isinstance(hit_rate, (int, float)) \
+        and not isinstance(hit_rate, bool) \
+        and math.isfinite(hit_rate) else "n/a"
+    def _atr(v):
+        return f"{v:.2f}" if isinstance(v, (int, float)) \
+            and not isinstance(v, bool) \
+            and math.isfinite(v) else "n/a"
     return (f"detector {key}: "
-            f"{int(evaluation.get('hits') or 0)}/{evaluated} "
-            f"hit (rate {hit_rate:.2f}) · mean "
-            f"{evaluation.get('mean_favourable_atr')} ATR "
+            f"{_count(evaluation.get('hits'))}/{evaluated} "
+            f"hit (rate {rate_txt}) · mean "
+            f"{_atr(evaluation.get('mean_favourable_atr'))} ATR "
             "favourable, "
-            f"{evaluation.get('mean_adverse_atr')} ATR adverse "
+            f"{_atr(evaluation.get('mean_adverse_atr'))} ATR adverse "
             f"over {evaluated} episodes")
