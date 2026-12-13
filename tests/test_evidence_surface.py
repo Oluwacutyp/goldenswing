@@ -19,7 +19,7 @@ def test_model_covers_every_playbook_exactly_once():
     m = evidence_surface_model()
     names = [p["name"] for g in m["groups"] for p in g["playbooks"]]
     assert sorted(names) == sorted(PLAYBOOK_EVIDENCE)
-    assert m["total"] == len(PLAYBOOK_EVIDENCE) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 +4, deadcensus merge +3 = 77
+    assert m["total"] == len(PLAYBOOK_EVIDENCE) == 125  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 +4, deadcensus merge +3 = 77
     for g in m["groups"]:
         assert g["code"] in STATES
         assert g["count"] == len(g["playbooks"]) > 0
@@ -61,7 +61,7 @@ def test_section_renders_verdict_first_with_reasons():
     m = evidence_surface_model()
     page = render_evidence_section(m)
     assert page.startswith('<p class="reader-verdict">')
-    assert "112 playbooks" in page  # qmlevels lane +3
+    assert "125 playbooks" in page  # qmlevels lane +3
     assert "recorded only" in page
     for fam in CENSUS_EVIDENCE_ONLY:
         assert html.escape(RECORDED_ONLY_REASONS[fam]) in page, fam
@@ -78,7 +78,7 @@ def test_signal_web_page_carries_the_section():
         build_signal_web_page,
     )
     model = build_signal_web_model(frames={}, candidates=[])
-    assert model["evidence"]["total"] == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 = 109;  # SMC-depth +1 bpr; hierarchy2 +4, deadcensus merge +3 = 77
+    assert model["evidence"]["total"] == 125  # qmlevels lane +3 qm hier earners = 112; families lane +1 = 109;  # SMC-depth +1 bpr; hierarchy2 +4, deadcensus merge +3 = 77
     page = build_signal_web_page(model)
     assert "What carries weight" in page
     assert "%%EVIDENCE_SECTION%%" not in page

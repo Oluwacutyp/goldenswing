@@ -27,7 +27,7 @@ it runs there.
   stops are trade-existence facts only (location, friction,
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
-- **Registry: 112 playbooks, all live on demo, no shadow tier.**
+- **Registry: 125 playbooks, all live on demo, no shadow tier.**
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
   killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
@@ -55,14 +55,17 @@ it runs there.
   bpr_hier_m1, rsi_div_counter_m1, stochrsi_hier_m1, rsi_cross_hier_m1,
   rsi_50_hier_m1, stoch_hier_m1, cci_hier_m1, vwap_hier_m1,
   poc_hier_m1, keltner_hier_m1, bb_squeeze_hier_m1, donchian_hier_m1,
-  adx_ha_hier, bearish_engulfing_h1_hier_m1, tweezer_top_h1_hier,
-  bearish_engulfing_m15_hier_m1, bearish_harami_m15_hier_m1,
-  bullish_engulfing_m15_ha_hier, dark_cloud_m15_hier_m1,
-  hanging_man_m15_hier_m1, marubozu_bearish_m15_hier_m1,
-  shooting_star_m15_hier_m1, tweezer_top_m15_hier_m1,
-  ha_three_black_crows_h1_ha_hier, ha_bearish_harami_m15_hier_m1,
-  ha_hanging_man_m15_hier_m1, ha_inverted_hammer_m15_ha_hier,
-  ha_three_black_crows_m15_hier_m1,
+  adx_ha_hier, supertrend_hier_m1, ema_cross_hier_m1, williams_hier_m1,
+  aroon_hier_m1, sar_hier_m1, hull_ha_hier, roc_hier_m1, tsi_hier_m1,
+  ao_hier_m1, macd_hist_hier_m1, bb_reversion_counter_m1,
+  pivot_hier_m1, obv_ha_hier, bearish_engulfing_h1_hier_m1,
+  tweezer_top_h1_hier, bearish_engulfing_m15_hier_m1,
+  bearish_harami_m15_hier_m1, bullish_engulfing_m15_ha_hier,
+  dark_cloud_m15_hier_m1, hanging_man_m15_hier_m1,
+  marubozu_bearish_m15_hier_m1, shooting_star_m15_hier_m1,
+  tweezer_top_m15_hier_m1, ha_three_black_crows_h1_ha_hier,
+  ha_bearish_harami_m15_hier_m1, ha_hanging_man_m15_hier_m1,
+  ha_inverted_hammer_m15_ha_hier, ha_three_black_crows_m15_hier_m1,
   ha_three_white_soldiers_m15_ha_hier, ha_tweezer_top_m15_hier_m1.
   The per-playbook kill switch (`/set playbook.<name> off`) is the
   opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
@@ -217,6 +220,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (5,410 test
-functions in 484 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (5,412 test
+functions in 485 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

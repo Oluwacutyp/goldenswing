@@ -27,7 +27,7 @@ from test_step17_revalidation import _runner, _sig
 
 # ---------------------------------------------------------- declarations
 def test_every_playbook_declares_a_valid_horizon():
-    assert len(PLAYBOOK_REGISTRY) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 104  # candle-hier +17 = 104; was 87 # 31 at step18 + session/reversion/fade families + qm_m15/qm_m15_daily/levels_h4_sup_buy (desk 94231c1)
+    assert len(PLAYBOOK_REGISTRY) == 125  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 104  # candle-hier +17 = 104; was 87 # 31 at step18 + session/reversion/fade families + qm_m15/qm_m15_daily/levels_h4_sup_buy (desk 94231c1)
     for spec in PLAYBOOK_REGISTRY:
         assert spec.management_horizon in MANAGEMENT_HORIZONS, \
             spec.name

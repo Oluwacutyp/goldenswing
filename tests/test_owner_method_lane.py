@@ -24,7 +24,7 @@ def _frame(n=400, start=2000.0, step=0.5, minutes=15):
 
 def test_registered_and_evidence():
     assert "owner_ema_dir" in PLAYBOOK_NAMES
-    assert len(PLAYBOOK_NAMES) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108
+    assert len(PLAYBOOK_NAMES) == 125  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108
     assert "owner_ema_dir" in PLAYBOOK_EVIDENCE
 
 

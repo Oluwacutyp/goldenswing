@@ -436,6 +436,79 @@ def indicator_setups(m15: _F, shape: str):
                             adjust=False).mean().to_numpy()
     don_h = pd.Series(h).rolling(20).max().shift(1).to_numpy()
     don_l = pd.Series(lo).rolling(20).min().shift(1).to_numpy()
+    # indicator-depth round 2 shapes (exact definitions of
+    # scripts/indicator2_variants.py)
+    def _ema(x, span):
+        return pd.Series(x).ewm(span=span, adjust=False).mean().to_numpy()
+    def _wma(x, n):
+        w = np.arange(1, n + 1, dtype=float)
+        return pd.Series(x).rolling(n).apply(
+            lambda v: np.dot(v, w) / w.sum(), raw=True).to_numpy()
+    atr10 = atr_series(h, lo, c, period=10) \
+        if "period" in atr_series.__code__.co_varnames else atr
+    hl2 = (h + lo) / 2
+    up_band, lo_band = hl2 + 3 * atr10, hl2 - 3 * atr10
+    st_dir = np.ones(len(c), dtype=int)
+    fu, fl = up_band.copy(), lo_band.copy()
+    for i in range(1, len(c)):
+        fu[i] = up_band[i] if (up_band[i] < fu[i - 1]
+                               or c[i - 1] > fu[i - 1]) else fu[i - 1]
+        fl[i] = lo_band[i] if (lo_band[i] > fl[i - 1]
+                               or c[i - 1] < fl[i - 1]) else fl[i - 1]
+        st_dir[i] = 1 if c[i] > fu[i - 1] else (
+            -1 if c[i] < fl[i - 1] else st_dir[i - 1])
+    ema9, ema21 = _ema(c, 9), _ema(c, 21)
+    hh14 = pd.Series(h).rolling(14).max().to_numpy()
+    ll14 = pd.Series(lo).rolling(14).min().to_numpy()
+    willr = -100 * (hh14 - c) / np.maximum(hh14 - ll14, 1e-12)
+    aroon_up = np.full(len(c), np.nan)
+    aroon_dn = np.full(len(c), np.nan)
+    for i in range(25, len(c)):
+        aroon_up[i] = 100 * (25 - (25 - np.argmax(h[i - 25:i + 1]))) / 25
+        aroon_dn[i] = 100 * (25 - (25 - np.argmin(lo[i - 25:i + 1]))) / 25
+    sar = np.full(len(c), np.nan)
+    sar_dir = np.ones(len(c), dtype=int)
+    if len(c) > 2:
+        sar[1] = lo[0]
+        ep, af = h[1], 0.02
+        for i in range(2, len(c)):
+            prev = sar[i - 1] + af * (ep - sar[i - 1])
+            if sar_dir[i - 1] > 0:
+                prev = min(prev, lo[i - 1], lo[i - 2])
+                if lo[i] < prev:
+                    sar_dir[i], sar[i], ep, af = -1, ep, lo[i], 0.02
+                else:
+                    sar_dir[i], sar[i] = 1, prev
+                    if h[i] > ep:
+                        ep, af = h[i], min(af + 0.02, 0.2)
+            else:
+                prev = max(prev, h[i - 1], h[i - 2])
+                if h[i] > prev:
+                    sar_dir[i], sar[i], ep, af = 1, ep, h[i], 0.02
+                else:
+                    sar_dir[i], sar[i] = -1, prev
+                    if lo[i] < ep:
+                        ep, af = lo[i], min(af + 0.02, 0.2)
+    hma = _wma(2 * _wma(c, 10) - _wma(c, 20), 4)
+    roc = np.full(len(c), np.nan)
+    roc[14:] = (c[14:] / np.maximum(c[:-14], 1e-12) - 1) * 100
+    mom = np.diff(c, prepend=c[0])
+    tsi = 100 * _ema(_ema(mom, 25), 13) / np.maximum(
+        _ema(_ema(np.abs(mom), 25), 13), 1e-12)
+    tsi_sig = _ema(tsi, 7)
+    ao = (pd.Series(hl2).rolling(5).mean()
+          - pd.Series(hl2).rolling(34).mean()).to_numpy()
+    macd_line = _ema(c, 12) - _ema(c, 26)
+    macd_hist = macd_line - _ema(macd_line, 9)
+    pctb = ((pd.Series(c) - (bb_mid - 2 * bb_sd))
+            / np.maximum(4 * bb_sd, 1e-12)).to_numpy()
+    dfd = pd.DataFrame({"day": day, "h": h, "lo": lo, "c": c})
+    daily = dfd.groupby("day").agg(hh=("h", "max"), ll=("lo", "min"),
+                                   cc=("c", "last"))
+    pivot = day.map(((daily.hh + daily.ll + daily.cc) / 3)
+                    .shift(1)).to_numpy(float)
+    obv = np.cumsum(np.sign(mom) * vol)
+    obv_ema = _ema(obv, 20)
     poc = np.full(len(c), np.nan)
     if shape == "poc_reclaim":
         for i in range(200, len(c)):
@@ -490,6 +563,72 @@ def indicator_setups(m15: _F, shape: str):
             if mdi[i] > pdi[i] and c[i - 1] >= ema20[i - 1] \
                     and c[i] < ema20[i]:
                 add(i, -1, ema20[i] + atr[i])
+        elif shape == "supertrend_flip":
+            if st_dir[i] != st_dir[i - 1]:
+                add(i, int(st_dir[i]),
+                    fl[i] if st_dir[i] > 0 else fu[i])
+        elif shape == "ema_cross_9_21":
+            if ema9[i - 1] <= ema21[i - 1] and ema9[i] > ema21[i]:
+                add(i, 1, ema21[i] - atr[i])
+            if ema9[i - 1] >= ema21[i - 1] and ema9[i] < ema21[i]:
+                add(i, -1, ema21[i] + atr[i])
+        elif shape == "williams_r" and not np.isnan(willr[i]):
+            if willr[i - 1] >= -20 > willr[i]:
+                add(i, -1)
+            if willr[i - 1] <= -80 < willr[i]:
+                add(i, 1)
+        elif shape == "aroon_cross" and not np.isnan(aroon_up[i]):
+            if aroon_up[i - 1] <= aroon_dn[i - 1] \
+                    and aroon_up[i] > aroon_dn[i] and aroon_up[i] > 50:
+                add(i, 1)
+            if aroon_dn[i - 1] <= aroon_up[i - 1] \
+                    and aroon_dn[i] > aroon_up[i] and aroon_dn[i] > 50:
+                add(i, -1)
+        elif shape == "sar_flip":
+            if sar_dir[i] != sar_dir[i - 1] and not np.isnan(sar[i]):
+                add(i, int(sar_dir[i]), sar[i])
+        elif shape == "hull_slope" and not np.isnan(hma[i]) \
+                and not np.isnan(hma[i - 2]):
+            s_now, s_prev = hma[i] - hma[i - 1], hma[i - 1] - hma[i - 2]
+            if s_prev <= 0 < s_now:
+                add(i, 1, hma[i] - atr[i])
+            if s_prev >= 0 > s_now:
+                add(i, -1, hma[i] + atr[i])
+        elif shape == "roc_zero" and not np.isnan(roc[i]):
+            if roc[i - 1] <= 0 < roc[i]:
+                add(i, 1)
+            if roc[i - 1] >= 0 > roc[i]:
+                add(i, -1)
+        elif shape == "tsi_cross":
+            if tsi[i - 1] <= tsi_sig[i - 1] and tsi[i] > tsi_sig[i]:
+                add(i, 1)
+            if tsi[i - 1] >= tsi_sig[i - 1] and tsi[i] < tsi_sig[i]:
+                add(i, -1)
+        elif shape == "ao_zero" and not np.isnan(ao[i]):
+            if ao[i - 1] <= 0 < ao[i]:
+                add(i, 1)
+            if ao[i - 1] >= 0 > ao[i]:
+                add(i, -1)
+        elif shape == "macd_hist_flip":
+            if macd_hist[i - 1] <= 0 < macd_hist[i]:
+                add(i, 1)
+            if macd_hist[i - 1] >= 0 > macd_hist[i]:
+                add(i, -1)
+        elif shape == "bb_reversion" and not np.isnan(pctb[i]):
+            if pctb[i - 1] >= 1 > pctb[i]:
+                add(i, -1)
+            if pctb[i - 1] <= 0 < pctb[i]:
+                add(i, 1)
+        elif shape == "pivot_reclaim" and not np.isnan(pivot[i]):
+            if c[i - 1] <= pivot[i] and c[i] > pivot[i]:
+                add(i, 1, pivot[i] - 0.5 * atr[i])
+            if c[i - 1] >= pivot[i] and c[i] < pivot[i]:
+                add(i, -1, pivot[i] + 0.5 * atr[i])
+        elif shape == "obv_ema":
+            if obv[i - 1] <= obv_ema[i - 1] and obv[i] > obv_ema[i]:
+                add(i, 1)
+            if obv[i - 1] >= obv_ema[i - 1] and obv[i] < obv_ema[i]:
+                add(i, -1)
     return out
 
 
@@ -1183,6 +1322,174 @@ class AdxHaHierPlaybook(_HierarchyBase):
     trigger_kind = "ha_m5"
     measured = "hierarchy +0.139R PF 1.29 n=37 halves +0.216/+0.065 (HA bias+trigger) (indicators lane)"
     description = ("M15 adx_trend_pullback indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+class SupertrendHierM1Playbook(_HierarchyBase):
+    name = "supertrend_hier_m1"
+    shape = "ind:supertrend_flip"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.074R PF 1.14 n=39 halves +0.012/+0.133 thin (indicator-depth lane)"
+    description = ("M15 supertrend_flip indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class EmaCrossHierM1Playbook(_HierarchyBase):
+    name = "ema_cross_hier_m1"
+    shape = "ind:ema_cross_9_21"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.202R PF 1.40 n=61 halves +0.362/+0.048 (indicator-depth lane)"
+    description = ("M15 ema_cross_9_21 indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class WilliamsHierM1Playbook(_HierarchyBase):
+    name = "williams_hier_m1"
+    shape = "ind:williams_r"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.284R PF 1.58 n=198 halves +0.308/+0.260; solo -0.033R (indicator-depth lane)"
+    description = ("M15 williams_r indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class AroonHierM1Playbook(_HierarchyBase):
+    name = "aroon_hier_m1"
+    shape = "ind:aroon_cross"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.092R PF 1.16 n=58 halves +0.178/+0.006 thin (indicator-depth lane)"
+    description = ("M15 aroon_cross indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class SarHierM1Playbook(_HierarchyBase):
+    name = "sar_hier_m1"
+    shape = "ind:sar_flip"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.224R PF 1.46 n=118 halves +0.211/+0.236 (indicator-depth lane)"
+    description = ("M15 sar_flip indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class HullHaHierPlaybook(_HierarchyBase):
+    name = "hull_ha_hier"
+    shape = "ind:hull_slope"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = "hierarchy +0.038R PF 1.07 n=164 halves +0.074/+0.002 thin (HA bias+trigger) (indicator-depth lane)"
+    description = ("M15 hull_slope indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class RocHierM1Playbook(_HierarchyBase):
+    name = "roc_hier_m1"
+    shape = "ind:roc_zero"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.294R PF 1.61 n=183 halves +0.203/+0.384 (indicator-depth lane)"
+    description = ("M15 roc_zero indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class TsiHierM1Playbook(_HierarchyBase):
+    name = "tsi_hier_m1"
+    shape = "ind:tsi_cross"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.374R PF 1.83 n=130 halves +0.351/+0.396 (indicator-depth lane)"
+    description = ("M15 tsi_cross indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class AoHierM1Playbook(_HierarchyBase):
+    name = "ao_hier_m1"
+    shape = "ind:ao_zero"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.116R PF 1.21 n=59 halves +0.178/+0.056 (indicator-depth lane)"
+    description = ("M15 ao_zero indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class MacdHistHierM1Playbook(_HierarchyBase):
+    name = "macd_hist_hier_m1"
+    shape = "ind:macd_hist_flip"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.465R PF 2.12 n=117 halves +0.517/+0.413 (indicator-depth lane)"
+    description = ("M15 macd_hist_flip indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class BbReversionCounterM1Playbook(_HierarchyBase):
+    name = "bb_reversion_counter_m1"
+    shape = "ind:bb_reversion"
+    bias_kind = "ema_counter"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy counter-bias +0.400R PF 1.91 n=91 halves +0.302/+0.497 (indicator-depth lane)"
+    description = ("M15 bb_reversion indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class PivotHierM1Playbook(_HierarchyBase):
+    name = "pivot_hier_m1"
+    shape = "ind:pivot_reclaim"
+    bias_kind = "ema"
+    trigger_kind = "m1_bos"
+    measured = "hierarchy +0.561R PF 2.50 n=72 halves +0.627/+0.495 (indicator-depth lane)"
+    description = ("M15 pivot_reclaim indicator setups in "
+                   "multi-timeframe hierarchy sequence")
+    context_description = (
+        "M5 clock. Without threaded M1/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class ObvHaHierPlaybook(_HierarchyBase):
+    name = "obv_ha_hier"
+    shape = "ind:obv_ema"
+    bias_kind = "ha"
+    trigger_kind = "ha_m5"
+    measured = "hierarchy +0.135R PF 1.26 n=175 halves +0.040/+0.229 (HA bias+trigger) (indicator-depth lane)"
+    description = ("M15 obv_ema indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
         "M5 clock. Without threaded M1/M15/H4/D1 frames it "

@@ -79,6 +79,19 @@ OB_EARNERS = ("ob_midpoint_m15", "ob_midpoint_h1",
               "poc_hier_m1", "keltner_hier_m1",
               "bb_squeeze_hier_m1", "donchian_hier_m1",
               "adx_ha_hier",
+              "supertrend_hier_m1",  # indicator-depth lane
+              "ema_cross_hier_m1",  # indicator-depth lane
+              "williams_hier_m1",  # indicator-depth lane
+              "aroon_hier_m1",  # indicator-depth lane
+              "sar_hier_m1",  # indicator-depth lane
+              "hull_ha_hier",  # indicator-depth lane
+              "roc_hier_m1",  # indicator-depth lane
+              "tsi_hier_m1",  # indicator-depth lane
+              "ao_hier_m1",  # indicator-depth lane
+              "macd_hist_hier_m1",  # indicator-depth lane
+              "bb_reversion_counter_m1",  # indicator-depth lane
+              "pivot_hier_m1",  # indicator-depth lane
+              "obv_ha_hier",  # indicator-depth lane
               # Candle-hier lane +17.
               "bearish_engulfing_h1_hier_m1", "tweezer_top_h1_hier", "bearish_engulfing_m15_hier_m1", "bearish_harami_m15_hier_m1", "bullish_engulfing_m15_ha_hier", "dark_cloud_m15_hier_m1", "hanging_man_m15_hier_m1", "marubozu_bearish_m15_hier_m1", "shooting_star_m15_hier_m1", "tweezer_top_m15_hier_m1", "ha_three_black_crows_h1_ha_hier", "ha_bearish_harami_m15_hier_m1", "ha_hanging_man_m15_hier_m1", "ha_inverted_hammer_m15_ha_hier", "ha_three_black_crows_m15_hier_m1", "ha_three_white_soldiers_m15_ha_hier", "ha_tweezer_top_m15_hier_m1")
 CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
@@ -97,7 +110,7 @@ CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
 
 
 def test_registry_57_earners_native_macd_absent():
-    assert len(PLAYBOOK_NAMES) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == 125  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
     for name in EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
@@ -213,7 +226,7 @@ def test_mtf_pattern_clocks_and_no_duplicates():
         assert spec is not None and spec.route == ROUTE_NATIVE
         assert spec.native_tf == tf, (name, spec.native_tf)
     # Same family, different clocks coexist; H1 shapes once each.
-    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 125  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
     for name in ("rectangle_dn_bias", "diamond_dn",
                  "abcd_loose_bias"):
         assert PLAYBOOK_NAMES.count(name) == 1
