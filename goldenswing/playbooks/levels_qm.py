@@ -201,12 +201,25 @@ def h4_level_context(h4_df, cutoff, qm_level) -> H4LevelContext | None:
     """
     if h4_df is None or len(h4_df) < 20:
         return None
+    try:
+        qm_level = float(qm_level)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(qm_level):
+        return None
     idx = h4_df.index
+    # Live frames are UTC DatetimeIndex (TimeframeStack contract).
+    # A RangeIndex frame (time as a column — the re-measurement
+    # drive shape) used to die here with UFuncTypeError comparing
+    # a float step to a timedelta, swallowed by earner
+    # containment; degenerate shapes fail closed instead.
+    if not isinstance(idx, pd.DatetimeIndex) or idx.hasnans:
+        return None
     if not idx.is_monotonic_increasing or len(idx) < 2:
         return None
     times = idx.values
     step = np.median(np.diff(times))
-    if step <= np.timedelta64(0, "ns"):
+    if not step > np.timedelta64(0, "ns"):
         return None
     cut_ts = pd.Timestamp(cutoff)
     if cut_ts.tzinfo is None:
@@ -222,7 +235,7 @@ def h4_level_context(h4_df, cutoff, qm_level) -> H4LevelContext | None:
     l = h4_df["low"].to_numpy(dtype=float)
     c = h4_df["close"].to_numpy(dtype=float)
     atr_h4 = _atr(h, l, c, hc, ATR_N_H4)
-    if atr_h4 <= 0:
+    if not np.isfinite(atr_h4) or atr_h4 <= 0:
         return None
     # Confirmed swing lows within the lookback (j <= hc - 3).
     recent = [(j, p) for (j, p) in h4_swing_lows(h4_df)
