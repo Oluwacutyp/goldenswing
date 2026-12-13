@@ -282,6 +282,14 @@ class DevelopingSeries:
             frame is not None and isinstance(
                 frame.index, pd.DatetimeIndex))
         if frame is not None and isinstance(
+                frame.index, pd.DatetimeIndex) \
+                and not frame.index.is_monotonic_increasing:
+            # An unsorted clock is a lookahead machine: a
+            # day slice by position would include bars
+            # timestamped after the read bar.  Absent,
+            # never guessed (the trend lane's clock rule).
+            self._keys = [None] * self.n
+        elif frame is not None and isinstance(
                 frame.index, pd.DatetimeIndex):
             # NaT bars belong to no trading day: key None,
             # never a crash and never grouped with a day.

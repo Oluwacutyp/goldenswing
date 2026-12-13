@@ -262,7 +262,8 @@ def auction_sequence_at(prep: PreparedAuction,
     the sequence state at ``j`` is a function of what
     was observable at ``j`` (each bar's value state is
     the developing state AT that bar, itself causal)."""
-    if prep is None or j < 0 or j >= prep.n:
+    if prep is None or not isinstance(j, (int, np.integer)) \
+            or isinstance(j, bool) or j < 0 or j >= prep.n:
         return None
     frame = prep.frame
     pos = prep.values.day_positions(j)

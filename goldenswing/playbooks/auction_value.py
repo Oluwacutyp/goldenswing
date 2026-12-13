@@ -55,6 +55,11 @@ order).
 """
 from __future__ import annotations
 
+import math
+
+import numpy as np
+import pandas as pd
+
 from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
@@ -89,6 +94,41 @@ EXPECTED_HOLD_BARS = 16
 #: distribution.  (Owner correction 2026-12-11: a
 #: conservative-fallback number is never a rule to enforce.)
 LVN_FAST_EXPIRY_BARS = 8
+
+
+def _fin(v) -> float | None:
+    """Finite float or None — corrupt geometry is absent,
+    never a level."""
+    if isinstance(v, bool):
+        return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _bar_ok(o, h, l, c) -> bool:
+    vals = [_fin(v) for v in (o, h, l, c)]
+    if any(v is None or v <= 0 for v in vals):
+        return False
+    o, h, l, c = vals
+    return l <= min(o, c) and max(o, c) <= h
+
+
+def _trigger_arrays(df):
+    """(open, high, low, close) float arrays or None when
+    the trigger frame cannot carry a read (missing /
+    duplicated / non-numeric columns)."""
+    if not isinstance(df, pd.DataFrame) or not {
+            "open", "high", "low", "close"}.issubset(df.columns) \
+            or df.columns.duplicated().any():
+        return None
+    try:
+        return tuple(df[k].to_numpy(dtype=float)
+                     for k in ("open", "high", "low", "close"))
+    except (TypeError, ValueError):
+        return None
 
 
 def _ts(frame, k):
@@ -186,6 +226,12 @@ class _AuctionValueBase(Playbook):
         Recorded as evidence, never a gate: no threshold is
         invented here, and the family's shadow book measures
         it before any gate is set from it."""
+        if direction not in (1, -1) \
+                or isinstance(direction, bool) \
+                or not isinstance(bar, (int, np.integer)) \
+                or isinstance(bar, bool):
+            return {"state": "decaying", "net_atr": None,
+                    "efficiency": None, "direction": 0}
         if self._formation_frame is None:
             return {"state": "decaying", "net_atr": None,
                     "efficiency": None,
@@ -205,10 +251,14 @@ class _AuctionValueBase(Playbook):
         re-entry anchor — the zone this family offers,
         stamped explicitly so the S1 shared anchor resolves
         it (precedence 1) and the shared hold can judge it."""
-        if not state or state.get("status") != "ok":
+        if not isinstance(state, dict) \
+                or state.get("status") != "ok":
             return None
-        return {"top": float(state["vah"]),
-                "bottom": float(state["val"]),
+        top, bottom = _fin(state.get("vah")), _fin(state.get("val"))
+        if top is None or bottom is None or top < bottom:
+            return None
+        return {"top": top,
+                "bottom": bottom,
                 "tf": self._formation_tf,
                 "kind": "value_area"}
 
@@ -228,18 +278,26 @@ class _AuctionValueBase(Playbook):
         beyond (the caller falls back to the measured
         projection and says so)."""
         snap = self._situation
-        if not isinstance(snap, dict):
+        if not isinstance(snap, dict) \
+                or direction not in (1, -1) \
+                or isinstance(direction, bool) \
+                or _fin(entry) is None:
             return None
-        location = snap.get("location") or {}
+        location = snap.get("location")
+        if not isinstance(location, dict):
+            return None
         zones = location.get(
             "zones_above" if direction > 0 else "zones_below")
+        if not isinstance(zones, (list, tuple)):
+            return None
         best = None
-        for z in zones or []:
-            near = z.get("bottom") if direction > 0 \
-                else z.get("top")
+        for z in zones:
+            if not isinstance(z, dict):
+                continue
+            near = _fin(z.get("bottom") if direction > 0
+                        else z.get("top"))
             if near is None:
                 continue
-            near = float(near)
             if (near - entry) * direction <= 0:
                 continue
             if best is None or (near - best) * direction < 0:
@@ -265,7 +323,8 @@ class _AuctionValueBase(Playbook):
         (the scans' no_setup records carry the unarmed
         reads).  With no snapshot threaded the frame read
         stands alone (the research path)."""
-        if df is None or self._formation_frame is None \
+        if not isinstance(df, pd.DataFrame) \
+                or self._formation_frame is None \
                 or len(df) < 2:
             return None
         m = len(df) - 1
@@ -285,10 +344,14 @@ class _AuctionValueBase(Playbook):
         corroborated = state.get("status") == "ok"
         snap = self._situation
         if corroborated and isinstance(snap, dict):
-            snap_value = (snap.get("location") or {}).get(
-                "value") or {}
-            developing = snap_value.get("developing_state") \
-                or {}
+            location = snap.get("location")
+            snap_value = location.get("value") \
+                if isinstance(location, dict) else None
+            if not isinstance(snap_value, dict):
+                snap_value = {}
+            developing = snap_value.get("developing_state")
+            if not isinstance(developing, dict):
+                developing = {}
             if developing.get("day_key") not in (
                     None, state.get("day_key")) or not snap_value:
                 corroborated = False
@@ -322,7 +385,8 @@ class _AuctionValueBase(Playbook):
         candidates: each trigger bar's read sees
         formation bars closed by that trigger bar's
         close, and trigger bars <= itself."""
-        if self._formation_frame is None:
+        if self._formation_frame is None \
+                or _trigger_arrays(df) is None:
             return
         prep = _av.PreparedAuction(self._formation_frame)
         for m in range(start, end + 1):
@@ -337,7 +401,9 @@ class _AuctionValueBase(Playbook):
                 yield m, sig
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if not isinstance(df, pd.DataFrame) \
+                or not isinstance(t, (int, np.integer)) \
+                or isinstance(t, bool) or t < 0 or t >= len(df):
             return []
         out = [sig for _m, sig in
                self._scan(df, self._processed + 1, t)]
@@ -371,8 +437,8 @@ class _AuctionValueBase(Playbook):
         the exit differs (the ladder may refuse sub-floor
         setups and drop unresolved ones; it never invents
         a trade)."""
-        df = ctx.df
-        if df is None or len(df) < 30 \
+        df = getattr(ctx, "df", None)
+        if not isinstance(df, pd.DataFrame) or len(df) < 30 \
                 or self._formation_frame is None:
             return []
         mode = exit_mode or self.default_exit_mode
@@ -402,7 +468,11 @@ class _AuctionValueBase(Playbook):
         return {"processed": self._processed}
 
     def import_state(self, state: dict) -> None:
-        self._processed = int((state or {}).get("processed", -1))
+        raw = state.get("processed", -1) \
+            if isinstance(state, dict) else -1
+        value = _fin(raw)
+        self._processed = int(value) \
+            if value is not None and value >= -1 else -1
 
     # -- shared signal construction ---------------------------
 
@@ -458,7 +528,19 @@ class _AuctionValueBase(Playbook):
 
     def _signal(self, *, index, timestamp, direction, score,
                 factors, entry_ref, entry_zone, invalidation,
-                targets, atr, context) -> GoldenSignal:
+                targets, atr, context) -> GoldenSignal | None:
+        # A corrupt geometry never becomes a signal:
+        # direction exactly +-1, every level finite.
+        if direction not in (1, -1) \
+                or isinstance(direction, bool):
+            return None
+        levels = [_fin(entry_ref), _fin(invalidation),
+                  _fin(atr), _fin(score),
+                  _fin(entry_zone[0]), _fin(entry_zone[1])]
+        targets = [_fin(t) for t in targets]
+        if any(v is None for v in levels) or not targets \
+                or any(t is None for t in targets):
+            return None
         sig = GoldenSignal(
             index=index, timestamp=timestamp,
             direction=direction, score=float(score),
@@ -547,9 +629,17 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
         if not atr_f:
             return None
         tol = _av.RETEST_TOL_ATR * atr_f
-        closes = df["close"].to_numpy(dtype=float)
-        lows = df["low"].to_numpy(dtype=float)
-        highs = df["high"].to_numpy(dtype=float)
+        arrays = _trigger_arrays(df)
+        if arrays is None:
+            return None
+        opens, highs, lows, closes = arrays
+        # A corrupt trigger bar inside the retest window
+        # voids the read: whether it closed back inside
+        # is unknowable, and unknown is not a hold.
+        if any(not _bar_ok(opens[k], highs[k], lows[k],
+                           closes[k])
+               for k in range(m0, m + 1)):
+            return None
 
         def _touched(k: int) -> bool:
             # The bar's range came back to the probed
@@ -604,7 +694,7 @@ class AuctionValueAcceptancePlaybook(_AuctionValueBase):
         if not targets:
             return None
         score = 64.0 + (4.0 if _av.body_dominated(
-            float(df["open"].iloc[m]), float(highs[m]),
+            float(opens[m]), float(highs[m]),
             float(lows[m]), entry, d) else 0.0)
         terms = [
             f"{self._formation_tf} close back inside the "
@@ -767,7 +857,12 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
         state = prep.value_at(rej_bar)
         if state.get("status") != "ok":
             return None
-        entry = float(df["close"].iloc[m])
+        arrays = _trigger_arrays(df)
+        if arrays is None or not _bar_ok(
+                arrays[0][m], arrays[1][m], arrays[2][m],
+                arrays[3][m]):
+            return None
+        entry = float(arrays[3][m])
         if not (state["val"] <= entry <= state["vah"]):
             return None
         atr_f = prep.atr(rej_bar)
@@ -802,9 +897,8 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
         if runner_zone is not None:
             targets = targets + [runner_zone]
         score = 63.0 + (4.0 if _av.body_dominated(
-            float(df["open"].iloc[m]),
-            float(df["high"].iloc[m]),
-            float(df["low"].iloc[m]), entry, -d) else 0.0)
+            float(arrays[0][m]), float(arrays[1][m]),
+            float(arrays[2][m]), entry, -d) else 0.0)
         terms = [
             f"{self._formation_tf} close beyond the "
             f"probe extreme {extreme:.2f} — the auction "
@@ -825,8 +919,7 @@ class AuctionValueRejectionPlaybook(_AuctionValueBase):
         # extreme was re-tested intrabar (the entry bar's
         # range reached the extreme).  Evidence first, gate
         # only after measurement.
-        highs = df["high"].to_numpy(dtype=float)
-        lows = df["low"].to_numpy(dtype=float)
+        highs, lows = arrays[1], arrays[2]
         extreme_retested = (highs[m] >= extreme if d > 0
                             else lows[m] <= extreme)
         context = self._context(
@@ -932,10 +1025,17 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
     def _detect_at(self, prep, df, m, f_idx):
         if m < 1:
             return None
-        prev_close = float(df["close"].iloc[m - 1])
+        arrays = _trigger_arrays(df)
+        if arrays is None or not _bar_ok(
+                arrays[0][m - 1], arrays[1][m - 1],
+                arrays[2][m - 1], arrays[3][m - 1]) \
+                or not _bar_ok(arrays[0][m], arrays[1][m],
+                               arrays[2][m], arrays[3][m]):
+            return None
+        prev_close = float(arrays[3][m - 1])
         cross = _av.lvn_crossing_at(
             prep, f_idx, prev_close,
-            float(df["close"].iloc[m]))
+            float(arrays[3][m]))
         if cross is None:
             return None
         # One traversal per contiguous visit to the thin
@@ -948,19 +1048,28 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
         # value entirely) for this crossing to be a new
         # traversal.
         for other in cross["value"].get("lvns") or []:
-            if other is not cross["lvn"] and \
-                    other["low"] <= prev_close <= other["high"]:
+            if not isinstance(other, dict) \
+                    or other is cross["lvn"]:
+                continue
+            o_low, o_high = _fin(other.get("low")), \
+                _fin(other.get("high"))
+            if o_low is not None and o_high is not None \
+                    and o_low <= prev_close <= o_high:
                 return None
         d = int(cross["direction"])
         lvn = cross["lvn"]
         atr_f = prep.atr(f_idx)
         if not atr_f:
             return None
-        entry = float(df["close"].iloc[m])
-        near = float(lvn["below_hvn"] if d > 0
-                     else lvn["above_hvn"])
-        far = float(lvn["above_hvn"] if d > 0
-                    else lvn["below_hvn"])
+        entry = float(arrays[3][m])
+        near = _fin(lvn.get("below_hvn") if d > 0
+                    else lvn.get("above_hvn"))
+        far = _fin(lvn.get("above_hvn") if d > 0
+                   else lvn.get("below_hvn"))
+        if near is None or far is None \
+                or _fin(lvn.get("low")) is None \
+                or _fin(lvn.get("high")) is None:
+            return None
         stop = near - d * _av.STOP_BUFFER_ATR * atr_f
         # Slice S5 (audit §3(b)): TP1 = far shelf; TP2 = the
         # next HVN shelf beyond the far shelf when the
@@ -969,7 +1078,12 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
         # no further shelf/zone exists the signal carries TP1
         # only and says so — no invented level.
         state = cross["value"]
-        hvns = [float(v) for v in state.get("hvns") or []]
+        hvns = [v for v in (_fin(x) for x in
+                (state.get("hvns") or [])
+                if not isinstance(state.get("hvns"), str))
+                if v is not None] \
+            if isinstance(state.get("hvns"), (list, tuple)) \
+            else []
         beyond = [v for v in hvns if (v - far) * d > 0]
         next_hvn = min(beyond, key=lambda v: (v - far) * d) \
             if beyond else None
@@ -981,9 +1095,8 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
         if runner_zone is not None:
             targets.append(runner_zone)
         score = 62.0 + (4.0 if _av.body_dominated(
-            float(df["open"].iloc[m]),
-            float(df["high"].iloc[m]),
-            float(df["low"].iloc[m]), entry, d) else 0.0)
+            float(arrays[0][m]), float(arrays[1][m]),
+            float(arrays[2][m]), entry, d) else 0.0)
         terms = [
             f"{self._trigger_tf} close back beyond the "
             f"near shelf {near:.2f} — the node rejected "
@@ -1000,10 +1113,12 @@ class AuctionLVNTraversalPlaybook(_AuctionValueBase):
         # area band, stamped explicitly.
         ladder = declare_ladder(entry=entry, stop=stop,
                                 direction=d, targets=targets)
-        near_share = float(lvn["below_hvn_share"] if d > 0
-                           else lvn["above_hvn_share"])
-        far_share = float(lvn["above_hvn_share"] if d > 0
-                          else lvn["below_hvn_share"])
+        near_share = _fin(lvn.get("below_hvn_share") if d > 0
+                          else lvn.get("above_hvn_share"))
+        far_share = _fin(lvn.get("above_hvn_share") if d > 0
+                         else lvn.get("below_hvn_share"))
+        if near_share is None or far_share is None:
+            return None
         # How far into the node the entry close already sits
         # (0 = at the near edge, 1 = at the far edge): the
         # traversal is partly consumed at the fill when this
