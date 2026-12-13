@@ -1397,18 +1397,104 @@ class TickPump:
                  reconnect_after_sec: float = 120.0,
                  clock=None, sleep=None, market_open=None) -> None:
         self.feed = feed
-        self.interval = interval if interval is not None \
-            else feed.cfg.tick_interval
+        # Degenerate cadence/watchdog values must never kill or
+        # storm the pump (runner lane 2026-12-13): a NaN interval
+        # raised inside time.sleep on the first spin, a NaN
+        # reconnect window compared False both ways and reconnected
+        # on EVERY idle spin, a string raised at construction.
+        # 0 interval stays legal (test hook / tight fake feeds);
+        # anything else unreadable falls back to the feed's own
+        # sanitized cadence, then the 0.25s default.
+        def _cadence(value):
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                return None
+            v = float(value)
+            return v if math.isfinite(v) and 0.0 <= v <= 60.0 \
+                else None
+        self.interval = _cadence(interval)
+        if self.interval is None:
+            self.interval = _cadence(
+                getattr(getattr(feed, "cfg", None),
+                        "tick_interval", None))
+        if self.interval is None:
+            self.interval = 0.25
         self._stopped = False
         self.delivered = 0
         # Mid-run disconnect watchdog: no NEW tick for this long
         # while the market is open -> feed.reconnect(), throttled
         # to one attempt per window.  Weekend silence is the
         # calendar pause, never a reconnect storm.
+        if isinstance(reconnect_after_sec, bool) or not isinstance(
+                reconnect_after_sec, (int, float)) \
+                or not math.isfinite(float(reconnect_after_sec)) \
+                or not 0.0 < float(reconnect_after_sec) <= 86400.0:
+            reconnect_after_sec = 120.0
         self.reconnect_after_sec = float(reconnect_after_sec)
-        self._clock = clock or time.monotonic
-        self._sleep = sleep or time.sleep
-        self._market_open = market_open
+        self._clock = clock if callable(clock) else time.monotonic
+        self._sleep = sleep if callable(sleep) else time.sleep
+        self._market_open = market_open \
+            if callable(market_open) else None
+
+    @staticmethod
+    def _sound_tick(tick) -> bool:
+        """A deliverable tick: dict, real datetime, finite
+        positive bid/ask with ask >= bid.  Anything else is
+        absent evidence — a junk tick (missing keys, string
+        time, NaN bid) used to raise KeyError/TypeError OUTSIDE
+        the pump's guards and kill the engine, and a NaN bid
+        never compared equal so the same stale tick redelivered
+        forever (runner lane 2026-12-13)."""
+        if not isinstance(tick, dict):
+            return False
+        ts = tick.get("time")
+        if not isinstance(ts, datetime):
+            return False
+        for key in ("bid", "ask"):
+            v = tick.get(key)
+            if isinstance(v, bool) or not isinstance(
+                    v, (int, float)) or not math.isfinite(float(v)) \
+                    or float(v) <= 0:
+                return False
+        return float(tick["ask"]) >= float(tick["bid"])
+
+    @staticmethod
+    def _tick_stamp(tick) -> float:
+        """Epoch seconds for ordering; naive stamps read as UTC
+        (mixing naive/aware datetimes raised TypeError in the
+        dedupe compare and killed the pump)."""
+        ts = tick["time"]
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return ts.timestamp()
+
+    def _sleep_safe(self) -> None:
+        """Cadence sleep that never kills the pump: an injected
+        sleep raising (or a degenerate interval reaching the
+        real one) falls back to a bounded real sleep instead of
+        a busy spin or a dead engine.  KeyboardInterrupt still
+        propagates — the owner's stop stays a stop."""
+        try:
+            self._sleep(self.interval)
+        except KeyboardInterrupt:
+            raise
+        except Exception:  # noqa: BLE001 - pump survives
+            _log.warning("tick pump sleep failed; real sleep",
+                         exc_info=True)
+            time.sleep(min(max(self.interval, 0.01), 1.0))
+
+    def _now(self) -> float | None:
+        """Monotonic read, or None when the clock is unreadable
+        (raising / NaN / string): watchdog math on a corrupt
+        clock must abstain, never storm or kill."""
+        try:
+            v = self._clock()
+        except Exception:  # noqa: BLE001 - pump survives
+            return None
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(float(v)):
+            return None
+        return float(v)
 
     def stop(self) -> None:
         self._stopped = True
@@ -1451,31 +1537,70 @@ class TickPump:
         replies).  Now the pump reports the error and keeps going;
         the caller journals / alerts from ``on_error``.
         """
+        # Cap is an exact non-negative int or no cap: a NaN cap
+        # compared False forever (capped run never ended), a
+        # string cap raised TypeError on the first spin, True
+        # silently meant 1 (runner lane 2026-12-13).
+        if isinstance(max_ticks, bool) or not isinstance(
+                max_ticks, int):
+            max_ticks = None
+        elif max_ticks < 0:
+            max_ticks = 0
+        # delivered/attempts are PER RUN: a reused pump (restart
+        # loop) with a cap used to break instantly on the second
+        # run because the first run's count still satisfied it.
+        # Attempts (delivered + failed) bound the cap so a tick
+        # handler failing on every tick cannot spin a capped run
+        # forever.
+        self.delivered = 0
+        attempts = 0
         last: dict | None = None
-        last_new_at = self._clock()
+        last_stamp: float | None = None
+        last_new_at = self._now()
         last_reconnect_at = None
+
+        def _report(exc):
+            if on_error is not None:
+                try:
+                    on_error(exc)
+                except Exception:  # noqa: BLE001 - reporting
+                    _log.debug("tick-error report failed",
+                               exc_info=True)
 
         def _maybe_reconnect():
             nonlocal last_new_at, last_reconnect_at
-            now_c = self._clock()
-            if self._market_open is not None:
-                is_open = bool(self._market_open())
-                since_open = None
-            else:
-                from ..live.health import OPEN_GRACE_SEC
-                from ..live.market_hours import (
-                    seconds_since_market_open,
-                    xauusd_market_open,
-                )
-                is_open = xauusd_market_open()
-                since_open = seconds_since_market_open()
-                if is_open and since_open is not None \
-                        and since_open <= OPEN_GRACE_SEC:
-                    # Open grace (health's rule): the first tick
-                    # may legitimately lag the Sunday/daily open;
-                    # reconnecting into it churns the terminal at
-                    # the exact open moment.
-                    return
+            now_c = self._now()
+            if now_c is None:
+                return
+            if last_new_at is None:
+                last_new_at = now_c
+                return
+            try:
+                if self._market_open is not None:
+                    is_open = self._market_open() is True
+                    since_open = None
+                else:
+                    from ..live.health import OPEN_GRACE_SEC
+                    from ..live.market_hours import (
+                        seconds_since_market_open,
+                        xauusd_market_open,
+                    )
+                    is_open = xauusd_market_open() is True
+                    since_open = seconds_since_market_open()
+                    if is_open and since_open is not None \
+                            and since_open <= OPEN_GRACE_SEC:
+                        # Open grace (health's rule): the first
+                        # tick may legitimately lag the
+                        # Sunday/daily open; reconnecting into it
+                        # churns the terminal at the exact open
+                        # moment.
+                        return
+            except Exception:  # noqa: BLE001 - pump survives
+                # A raising calendar read used to kill the pump
+                # outright; unreadable calendar = abstain.
+                _log.warning("tick pump market-open read failed",
+                             exc_info=True)
+                return
             if not is_open:
                 # Silence across a closure is the calendar pause,
                 # never feed death: the silence clock resets
@@ -1490,7 +1615,7 @@ class TickPump:
                     now_c - last_reconnect_at < self.reconnect_after_sec:
                 return
             reconnect = getattr(self.feed, "reconnect", None)
-            if reconnect is None:
+            if not callable(reconnect):
                 return
             last_reconnect_at = now_c
             try:
@@ -1503,61 +1628,66 @@ class TickPump:
                              exc_info=True)
 
         while not self._stopped:
-            if max_ticks is not None and self.delivered >= max_ticks:
+            if max_ticks is not None and attempts >= max_ticks:
                 break
             try:
                 tick = self.feed.tick()
             except Exception as exc:  # noqa: BLE001 - one bad read
                 # never kills the pump; reported via on_error.
-                if on_error is not None:
-                    try:
-                        on_error(exc)
-                    except Exception:  # noqa: BLE001 - reporting
-                        _log.debug("tick-error report failed",
-                                   exc_info=True)
+                _report(exc)
                 # A terminal that errors on every read must not
                 # starve the idle hook: command polling lives in
                 # on_idle, so a raising feed used to silence the
                 # poller while the pump looked alive.
                 self._idle(on_idle)
                 _maybe_reconnect()
-                self._sleep(self.interval)
+                self._sleep_safe()
                 continue
             if tick is None:
                 self._idle(on_idle)
                 _maybe_reconnect()
-                self._sleep(self.interval)
+                self._sleep_safe()
                 continue
-            if last is not None and tick["time"] < last["time"]:
+            if not self._sound_tick(tick):
+                # Junk tick = absent evidence, reported once per
+                # spin through on_error, never delivered, never
+                # fatal (see _sound_tick).
+                _report(ValueError(
+                    f"unsound tick ignored: {tick!r:.120}"))
+                self._idle(on_idle)
+                _maybe_reconnect()
+                self._sleep_safe()
+                continue
+            stamp = self._tick_stamp(tick)
+            if last_stamp is not None and stamp < last_stamp:
                 # Out-of-order print: delivering it regresses
                 # `last` and the next real tick redelivers —
                 # ping-pong management on stale prices.
                 self._idle(on_idle)
-                self._sleep(self.interval)
+                self._sleep_safe()
                 continue
-            if last is not None and tick["time"] == last["time"] \
-                    and tick["bid"] == last["bid"] \
-                    and tick["ask"] == last["ask"]:
+            if last is not None and stamp == last_stamp \
+                    and float(tick["bid"]) == float(last["bid"]) \
+                    and float(tick["ask"]) == float(last["ask"]):
                 self._idle(on_idle)
                 _maybe_reconnect()
-                self._sleep(self.interval)
+                self._sleep_safe()
                 continue
             last = tick
-            last_new_at = self._clock()
+            last_stamp = stamp
+            now_c = self._now()
+            if now_c is not None:
+                last_new_at = now_c
+            attempts += 1
             try:
                 on_tick(tick)
             except StopIteration:
                 break
             except Exception as exc:  # noqa: BLE001 - one bad tick
                 # never kills the pump; reported via on_error.
-                if on_error is not None:
-                    try:
-                        on_error(exc)
-                    except Exception:  # noqa: BLE001 - reporting
-                        _log.debug("tick-error report failed",
-                                   exc_info=True)
-                self._sleep(self.interval)
+                _report(exc)
+                self._sleep_safe()
                 continue
             self.delivered += 1
-            self._sleep(self.interval)
+            self._sleep_safe()
         return self.delivered

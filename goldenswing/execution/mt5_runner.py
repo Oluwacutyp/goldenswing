@@ -10119,17 +10119,21 @@ class MT5Runner:
                     except Exception:  # noqa: BLE001 - best-effort
                         _log.debug("stop-cancel note failed",
                                    exc_info=True)
-            self._det_journal("runner_stopped", dict(stats))
-            self.journal.log_note(
-                f"mt5 runner: stopped: {stats['ticks']} ticks, "
-                f"{stats['bars']} H1 bars, {stats['signals']} signals, "
-                f"{stats['executed']} executed, "
-                f"{stats['hierarchy_blocked']} hierarchy-blocked, "
-                f"{stats['triggers']} triggers, "
-                f"{stats['invalidated']} invalidated, "
-                f"{stats['pending']} pending, "
-                f"{stats['pending_filled']} pending-filled, "
-                f"{stats['pending_cancelled']} pending-cancelled")
+            # Journal writes in the finally are best-effort: an
+            # unguarded raise here MASKED the original death (or
+            # killed a clean stop) with a journal error — the
+            # owner heard the wrong cause, or none (runner lane
+            # 2026-12-13).
+            try:
+                self._det_journal("runner_stopped", dict(stats))
+            except Exception:  # noqa: BLE001 - best-effort
+                _log.debug("runner_stopped det-journal failed",
+                           exc_info=True)
+            try:
+                self._journal_stopped(stats)
+            except Exception:  # noqa: BLE001 - best-effort
+                _log.debug("stopped journal note failed",
+                           exc_info=True)
         # A normal return is a deliberate stop (kill switch /
         # stop() / max-ticks) — the supervisor must NOT restart
         # it.  The clean-stop file says so; the heartbeat is
@@ -10162,6 +10166,19 @@ class MT5Runner:
         def _handle(tick: dict) -> None:
             if self._stopped or Path(self.cfg.kill_switch_path).exists():
                 raise StopIteration
+            # Junk tick = absent evidence, counted as a tick
+            # error by the guard, never managed on: a missing/
+            # NaN mid used to raise mid-body after stats/health
+            # already recorded a fresh live tick (runner lane
+            # 2026-12-13).  The pump validates bid/ask/time; the
+            # runner additionally needs a real mid.
+            _mid = tick.get("mid") if isinstance(tick, dict) \
+                else None
+            if isinstance(_mid, bool) or not isinstance(
+                    _mid, (int, float)) \
+                    or not math.isfinite(float(_mid)) \
+                    or float(_mid) <= 0:
+                raise ValueError(f"unsound tick mid: {_mid!r}")
             stats["ticks"] += 1
             self._tick_count += 1
             self._last_tick = tick
@@ -10187,6 +10204,8 @@ class MT5Runner:
                     # 5min old — unmeasured (None) until such a
                     # baseline exists, never normal-by-default.
                     _t = pd.Timestamp(tick.get("time"))
+                    if pd.isna(_t):
+                        raise ValueError("tick time is NaT")
                     _times = getattr(
                         self, "_spread_sample_times", None)
                     if _times is None:
@@ -32159,6 +32178,43 @@ class MT5Runner:
         except Exception as exc:
             self._note_tg_failure(f"startup ping failed: {exc}")
 
+    def _journal_stopped(self, stats: dict) -> None:
+        self.journal.log_note(
+            f"mt5 runner: stopped: {stats.get('ticks', 0)} ticks, "
+            f"{stats.get('bars', 0)} H1 bars, "
+            f"{stats.get('signals', 0)} signals, "
+            f"{stats.get('executed', 0)} executed, "
+            f"{stats.get('hierarchy_blocked', 0)} hierarchy-blocked, "
+            f"{stats.get('triggers', 0)} triggers, "
+            f"{stats.get('invalidated', 0)} invalidated, "
+            f"{stats.get('pending', 0)} pending, "
+            f"{stats.get('pending_filled', 0)} pending-filled, "
+            f"{stats.get('pending_cancelled', 0)} pending-cancelled")
+
+    def _fail_dedupe(self, key: str) -> bool:
+        """True when this failure key may print now (600s window).
+
+        The dedupe dict was unbounded: every distinct error key
+        (prices/tickets in the first 80 chars) stayed forever —
+        a months-long run leaked one entry per distinct failure
+        (runner lane 2026-12-13).  Past 512 keys, expired
+        entries prune; still full, the oldest half goes (a
+        reprint is harmless, growth is not)."""
+        now = time.monotonic()
+        last = self._tg_fail_last.get(key)
+        if last is not None and now - last < 600:
+            return False
+        if len(self._tg_fail_last) >= 512:
+            self._tg_fail_last = {
+                k: v for k, v in self._tg_fail_last.items()
+                if now - v < 600}
+            if len(self._tg_fail_last) >= 512:
+                for k in sorted(self._tg_fail_last,
+                                key=self._tg_fail_last.get)[:256]:
+                    del self._tg_fail_last[k]
+        self._tg_fail_last[key] = now
+        return True
+
     def _note_tg_failure(self, detail: str) -> None:
         """Journal + deduped console error for a Telegram send failure.
 
@@ -32177,12 +32233,8 @@ class MT5Runner:
             self.journal.log_note(f"mt5: alert send failed: {detail}")
         except Exception:  # noqa: BLE001 - reporting never breaks
             _log.debug("tg-failure journal note failed", exc_info=True)
-        key = (detail or "")[:80]
-        now = time.monotonic()
-        last = self._tg_fail_last.get(key)
-        if last is not None and now - last < 600:
+        if not self._fail_dedupe((detail or "")[:80]):
             return
-        self._tg_fail_last[key] = now
         print(f"MT5 Telegram send FAILED: {detail}", flush=True)
 
     def _send_alert(self, text: str, *,
@@ -32976,17 +33028,17 @@ class MT5Runner:
         but it must never again look like "no new commands"."""
         self._tg_poll_failures += 1
         self._tg_poll_last_error = err
-        self.journal.log_note(
-            f"mt5: Telegram poll failed "
-            f"({self._tg_poll_failures} consecutive): {err}")
+        try:
+            self.journal.log_note(
+                f"mt5: Telegram poll failed "
+                f"({self._tg_poll_failures} consecutive): {err}")
+        except Exception:  # noqa: BLE001 - reporting never breaks
+            _log.debug("poll-failure journal note failed",
+                       exc_info=True)
         # Console: deduped per 600s (same window as
         # _note_tg_failure) so a dead poller is visible without
         # flooding the log every 30s poll.
-        key = (err or "")[:80]
-        now = time.monotonic()
-        last = self._tg_fail_last.get(key)
-        if last is None or now - last >= 600:
-            self._tg_fail_last[key] = now
+        if self._fail_dedupe((err or "")[:80]):
             print(f"MT5 engine: WARNING: Telegram command poll "
                   f"failed: {err}", flush=True)
         if (self._tg_poll_failures >= self._tg_poll_alert_threshold
@@ -33070,11 +33122,7 @@ class MT5Runner:
             _log.debug("tick-error journal note failed",
                        exc_info=True)
         try:
-            key = (str(exc) or "")[:80]
-            now = time.monotonic()
-            last = self._tg_fail_last.get(key)
-            if last is None or now - last >= 600:
-                self._tg_fail_last[key] = now
+            if self._fail_dedupe((str(exc) or "")[:80]):
                 print("MT5 engine: WARNING: tick handling failed "
                       f"(loop continues): {exc}", flush=True)
             if (self._tick_error_streak

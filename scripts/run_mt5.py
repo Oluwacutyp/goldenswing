@@ -312,8 +312,16 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
     (test hook; None = unbounded in production).  Returns the
     clean-stop stats.
     """
-    if sleep_fn is None:
+    if not callable(sleep_fn):
         sleep_fn = time.sleep
+    # Junk bound = unbounded (production semantics), never a
+    # crash after the first death: a NaN bound compared False
+    # forever, a string bound raised TypeError inside the death
+    # handler and killed the restart loop itself, True meant 1
+    # (runner lane 2026-12-13).
+    if isinstance(max_restarts, bool) or not isinstance(
+            max_restarts, int) or max_restarts < 0:
+        max_restarts = None
     backoff = 5.0
     restarts = 0
     while True:
@@ -339,11 +347,21 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
                     f"mt5: engine died, restarting: {death}")
             except Exception:  # noqa: BLE001, S110 - best-effort
                 pass
-            runner._last_death = death
+            try:
+                runner._last_death = death
+            except Exception:  # noqa: BLE001, S110 - best-effort
+                pass
             restarts += 1
             if max_restarts is not None and restarts > max_restarts:
                 raise
-            sleep_fn(backoff)
+            try:
+                sleep_fn(backoff)
+            except KeyboardInterrupt:
+                raise
+            except Exception:  # noqa: BLE001 - a broken sleep
+                # must not kill the restart loop it paces.
+                print("MT5 restart backoff sleep failed — "
+                      "restarting now", flush=True)
             if rapid_death:
                 backoff = min(backoff * 2, 60.0)
 
