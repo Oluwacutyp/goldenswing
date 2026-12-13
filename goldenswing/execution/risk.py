@@ -117,6 +117,15 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     sized honestly (bad inputs, or the risk budget cannot buy the
     broker minimum).
     """
+    # Non-finite inputs fail closed with a reason — NaN comparisons
+    # are all False, so without this leg a NaN balance/risk/entry
+    # fell through to math.floor(NaN) and RAISED inside the order
+    # path instead of refusing (sizing lane 2026-12-12).
+    if not all(math.isfinite(v) for v in
+               (balance, risk_pct, entry, stop, spec.tick_value,
+                spec.tick_size, spec.volume_min, spec.volume_max,
+                spec.volume_step)):
+        return SizingResult(0.0, 0.0, "non-finite sizing input refused")
     if balance <= 0:
         return SizingResult(0.0, 0.0, f"balance must be positive (got {balance})")
     if risk_pct <= 0 or risk_pct > 0.25:
@@ -136,7 +145,11 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     # (0.29/0.01 == 28.999999999999996); it can never push a size UP
     # across a real step boundary.
     lots = math.floor(raw / step + 1e-9) * step
-    lots = round(min(lots, spec.volume_max), 10)
+    # The volume_max cap is step-floored too: a broker max that is
+    # not a step multiple (50.005 at step 0.01) must never emit a
+    # non-step size the broker rejects.
+    cap = math.floor(spec.volume_max / step + 1e-9) * step
+    lots = round(min(lots, cap), 10)
     if lots < spec.volume_min:
         return SizingResult(
             0.0, 0.0,
@@ -200,7 +213,9 @@ def drawdown_snapshot(*, day_start_balance: float | None, balance: float,
     rather than as 0.00).  The all-time peak never enters this
     arithmetic; it is display information only.
     """
-    if not day_start_balance or not limit:
+    if not day_start_balance or not limit or not all(
+            math.isfinite(v) for v in (day_start_balance, balance,
+                                        limit)):
         return {"drawdown_pct": None, "distance_pct": None,
                 "breached": False}
     dd = (day_start_balance - balance) / day_start_balance
@@ -263,6 +278,15 @@ class RiskGuards:
             raw = json.loads(self.state_path.read_text())
             state = self._fresh_state()
             state.update({k: raw[k] for k in state if k in raw})
+            # A poisoned file (NaN/Infinity written by an older
+            # build — Python's json accepts them, strict JSON does
+            # not) must not carry non-finite money into the guards:
+            # reset those fields to fresh defaults, keep the rest
+            # (a latched halt survives the sanitize).
+            fresh = self._fresh_state()
+            for key, value in list(state.items()):
+                if isinstance(value, float) and not math.isfinite(value):
+                    state[key] = fresh[key]
             return state
         except Exception as exc:  # corrupt state must not silently pass
             self.load_error = f"risk state unreadable ({exc}); started fresh"
@@ -271,7 +295,8 @@ class RiskGuards:
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self._state, indent=1))
+        tmp.write_text(json.dumps(self._state, indent=1,
+                                  allow_nan=False))
         tmp.replace(self.state_path)
 
     def _roll_periods(self) -> None:
@@ -347,6 +372,8 @@ class RiskGuards:
         only since the owner's 2026-11-09 correction; no guard
         decision reads it.  Called on every check and outcome."""
         self._roll_periods()
+        if not math.isfinite(balance):
+            return
         changed = False
         if self._state["day_start_balance"] is None and balance > 0:
             self._state["day_start_balance"] = balance
@@ -378,6 +405,21 @@ class RiskGuards:
         if self.kill_switch_active():
             return GuardDecision(
                 False, f"kill switch active ({self.kill_switch_path})")
+        # Non-finite money fails closed: every NaN comparison is
+        # False, so a NaN balance/exposure/equity previously read
+        # as "no breach, no cap hit" and ALLOWED new risk
+        # (sizing lane 2026-12-12).  equity=None stays the honest
+        # "unknown" (no floating check); equity=NaN is a broken
+        # read and refuses.
+        if not all(math.isfinite(v) for v in
+                   (balance, open_risk_money, new_risk_money)) or \
+                (equity is not None and not math.isfinite(equity)):
+            return GuardDecision(
+                False, "non-finite account/risk read — new risk refused")
+        if open_count < 0:
+            return GuardDecision(
+                False, f"open_count negative ({open_count}) — book "
+                       "state unreadable, new risk refused")
         if balance <= 0:
             return GuardDecision(False, f"balance must be positive (got {balance})")
         self.note_balance(balance)
@@ -400,7 +442,11 @@ class RiskGuards:
             return GuardDecision(
                 False, f"{unstopped_positions} open position(s) have NO stop — "
                        "exposure is unknowable, new risk refused")
-        if new_position and open_count >= self.cfg.max_positions:
+        # max_positions == 0 disables the cap, matching the other
+        # 0-disables in this file (drawdown / consecutive-loss /
+        # exposure); it previously blocked every trade (0 >= 0).
+        if new_position and self.cfg.max_positions and \
+                open_count >= self.cfg.max_positions:
             return GuardDecision(
                 False, f"max positions reached ({open_count}/{self.cfg.max_positions})")
         # max_total_risk_pct == 0 disables the exposure cap, matching
@@ -434,7 +480,8 @@ class RiskGuards:
         still open."""
         st = self._state
         start = st["day_start_balance"]
-        if start and self.cfg.max_drawdown_pct:
+        if start and self.cfg.max_drawdown_pct and \
+                math.isfinite(balance) and math.isfinite(start):
             dd = (start - balance) / start
             if dd >= self.cfg.max_drawdown_pct:
                 return (f"daily drawdown hit ({dd:.1%} from day start "
@@ -454,6 +501,8 @@ class RiskGuards:
         zero — the unknown counters record the leg instead."""
         self.note_balance(balance)
         st = self._state
+        if pnl_money is not None and not math.isfinite(pnl_money):
+            pnl_money = None  # non-finite money is UNKNOWN money
         if pnl_money is None:
             st["day_pnl_unknown"] = int(
                 st.get("day_pnl_unknown", 0)) + 1
@@ -480,6 +529,11 @@ class RiskGuards:
         balance-based drawdown check still runs."""
         self.note_balance(balance)
         st = self._state
+        if pnl_money is not None and not math.isfinite(pnl_money):
+            # NaN/Inf P&L booked as-is poisoned day/week realized
+            # forever and wrote non-strict-JSON state; it is
+            # UNKNOWN money, same as None.
+            pnl_money = None
         if pnl_money is None:
             st["day_pnl_unknown"] = int(
                 st.get("day_pnl_unknown", 0)) + 1

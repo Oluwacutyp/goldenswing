@@ -45,6 +45,7 @@ not enforce it.  See LANE_RECORD.md for what is NOT known.
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -252,7 +253,9 @@ def size_for_trade(*, balance: float, risk_pct: float,
     Returns 0.0 for a degenerate stop.
     """
     dist = abs(entry - stop)
-    if dist <= 0 or balance <= 0 or risk_pct <= 0:
+    if dist <= 0 or balance <= 0 or risk_pct <= 0 or not all(
+            math.isfinite(v)
+            for v in (balance, risk_pct, entry, stop)):
         return 0.0
     return (balance * risk_pct) / dist
 

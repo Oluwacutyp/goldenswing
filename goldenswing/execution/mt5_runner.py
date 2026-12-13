@@ -12505,7 +12505,9 @@ class MT5Runner:
             now, spread_ratio=self._spread_ratio)
         st = {}
         try:
-            st = self.guards.state()
+            # guards.state is a PROPERTY: state() raised into the
+            # except and the loss ladder always read streak 0.
+            st = self.guards.state or {}
         except Exception:
             st = {}
         # Per-style opens reset on the NY trading day.
@@ -23117,7 +23119,8 @@ class MT5Runner:
             abs(float(sig.entry_ref) - stop0), lots)
         decision = self.guards.check_new_trade(
             balance=float(acct.get("balance", 0.0)),
-            equity=float(acct.get("equity", 0.0) or 0.0) or None,
+            equity=(float(acct["equity"])
+                        if acct.get("equity") is not None else None),
             open_risk_money=open_risk, new_risk_money=new_risk,
             open_count=self._open_slot_count(),
             unstopped_positions=unstopped,
@@ -23185,7 +23188,8 @@ class MT5Runner:
             open_risk, unstopped = self._open_risk_state(spec)
             decision = self.guards.check_new_trade(
                 balance=float(acct.get("balance", 0.0)),
-                equity=float(acct.get("equity", 0.0) or 0.0) or None,
+                equity=(float(acct["equity"])
+                        if acct.get("equity") is not None else None),
                 open_risk_money=open_risk,
                 new_risk_money=new_risk,
                 open_count=self._open_slot_count(),
@@ -23228,6 +23232,10 @@ class MT5Runner:
         """
         free = float(acct.get("free_margin", 0.0))
         equity = float(acct.get("equity", 0.0))
+        if not (math.isfinite(free) and math.isfinite(equity)):
+            self._record_blocked(
+                "margin: non-finite account read — no order", pb.name)
+            return False
         try:
             margin_req = self.feed.order_margin(
                 volume=float(lots), price=float(sig.entry_ref),
@@ -23251,6 +23259,11 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: terminal could not "
                 "compute margin — no order without a margin number")
+            return False
+        if not math.isfinite(margin_req) or margin_req < 0:
+            self._record_blocked(
+                "margin: terminal margin non-finite — no order",
+                pb.name)
             return False
         buffered = margin_req * (1.0 + self.cfg.margin_buffer_pct / 100.0)
         if buffered > free:
@@ -23536,7 +23549,11 @@ class MT5Runner:
             # Consecutive losses (RiskGuards) + open positions.
             streak = 0
             try:
-                streak = int((self.guards.state() or {}).get(
+                # guards.state is a PROPERTY (dict), not a method:
+                # state() raised TypeError into the except below,
+                # so the desk proposal's streak was ALWAYS 0 and
+                # the losing_streak risk factor could never fire.
+                streak = int((self.guards.state or {}).get(
                     "consecutive_losses", 0) or 0)
             except Exception:
                 streak = 0

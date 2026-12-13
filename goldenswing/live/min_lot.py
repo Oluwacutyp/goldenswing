@@ -43,6 +43,8 @@ margin insufficient for min lot risk".
 
 from __future__ import annotations
 
+import math
+
 MIN_LOT = 0.01
 XAUUSD_OZ_PER_LOT = 100.0
 #: The 15% drawdown halt allowance: when the broker minimum's
@@ -74,6 +76,22 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     warnings, log.  SL is never adjusted here — the caller
     keeps the invalidation SL exactly as computed.
     """
+    # Non-finite inputs skip: NaN equity previously read as
+    # pct=NaN, exceeds_allowance=False and ACCEPTED the minimum
+    # against an unreadable account.
+    if not all(math.isfinite(v) for v in
+               (sl_distance, target_risk, equity)) or equity <= 0:
+        return {"decision": "skip", "lots": 0.0, "min_risk": 0.0,
+                "min_risk_pct": float("inf"),
+                "target_risk": target_risk, "mode": mode,
+                "guards": {"max_trades": 1, "no_layering": True,
+                           "no_scaling_in": True,
+                           "margin_shield": True},
+                "warnings": [("non-finite or nonpositive account "
+                              "read — min lot refused")],
+                "exceeds_halt_allowance": False,
+                "log": "margin shield: account read unreadable "
+                       "(non-finite/nonpositive equity)"}
     min_risk = min_lot_risk(sl_distance)
     pct = (min_risk / equity) if equity > 0 else float("inf")
     target_pct = (target_risk / equity) if equity > 0 else 0.0

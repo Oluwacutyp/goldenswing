@@ -83,6 +83,7 @@ runner owns submission and journaling.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from decimal import ROUND_FLOOR, Decimal
 
@@ -199,10 +200,18 @@ def size_for_risk(risk_money, stop_distance, spec, *,
                 return SizingResult("decline_volume_limit", None, raw,
                                     risk_money, realized,
                                     risk_money - realized)
-    if lots < cons.min_volume:
+    # The tradable minimum is the smallest STEP MULTIPLE at or
+    # above volume_min: when step > min (min 0.01, step 0.05) the
+    # raw minimum itself is not a size the broker accepts, and a
+    # raw size between min and step quantizes to zero — the floor
+    # must land on the step, never emit a non-step lot count.
+    eff_min = quantize_down(cons.min_volume, cons.step)
+    if eff_min < cons.min_volume:
+        eff_min += cons.step
+    if lots < eff_min:
         # Min floor (2026-10-24 ruling): trade the minimum, flag it.
-        realized = cons.min_volume * ticks * tick_value
-        return SizingResult("ok", cons.min_volume, raw, risk_money,
+        realized = eff_min * ticks * tick_value
+        return SizingResult("ok", eff_min, raw, risk_money,
                             realized, risk_money - realized, True)
     realized = lots * ticks * tick_value
     return SizingResult("ok", lots, raw, risk_money, realized,
@@ -235,23 +244,39 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     - Pure function: no journal, no runner, no config — the caller
       supplies the rows and the cap (``cfg.risk_pct``).
     """
+    # Unusable rows (missing/None/non-numeric/non-finite r_net)
+    # are skipped and counted, never raised on: a journal row the
+    # sizer cannot read must not crash the order path, and must
+    # not silently dilute the population either.
+    usable = []
+    skipped = 0
+    for r in rows:
+        try:
+            value = float(r["r_net"])
+        except (KeyError, TypeError, ValueError):
+            skipped += 1
+            continue
+        if not math.isfinite(value):
+            skipped += 1
+            continue
+        usable.append(value)
+    rows = usable
     n = len(rows)
     if n < min_n:
         return {"fraction": float(cold_start), "n": n, "win_rate": None,
                 "payoff": None, "full_kelly": None,
-                "source": "cold_start"}
+                "source": "cold_start", "skipped": skipped}
     # Breakeven (r_net == 0) trades are neither wins nor losses:
     # counting them as zero-size losses dilutes the average loss,
     # inflates the payoff ratio b, and overstates Kelly (risk
     # lane 2026-12-12).  p is over DECIDED trades only.
-    wins = [float(r["r_net"]) for r in rows if float(r["r_net"]) > 0]
-    losses = [abs(float(r["r_net"])) for r in rows
-              if float(r["r_net"]) < 0]
+    wins = [v for v in rows if v > 0]
+    losses = [abs(v) for v in rows if v < 0]
     decided = len(wins) + len(losses)
     if decided == 0:
         return {"fraction": float(floor), "n": n, "win_rate": None,
                 "payoff": None, "full_kelly": None,
-                "source": "journal", "decided": 0}
+                "source": "journal", "decided": 0, "skipped": skipped}
     p = len(wins) / decided
     q = 1.0 - p
     if not losses:
@@ -273,7 +298,7 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
         if full is not None else float(floor)
     return {"fraction": fraction, "n": n, "win_rate": p, "payoff": b,
             "full_kelly": full, "source": "journal",
-            "decided": decided}
+            "decided": decided, "skipped": skipped}
 
 
 # ------------------------------------------------------------- RiskPool
@@ -334,8 +359,24 @@ class RiskPool:
         """Book a layer if its realized risk fits the ceiling.
         Returns False (books nothing) when the position cap would
         be exceeded — the cap is a hard line (spec §4.4)."""
-        layer = _PoolLayer(lots=D(lots), entry=D(entry), stop=D(stop),
-                           direction=int(direction),
+        # A duplicate layer_id previously OVERWROTE the booked
+        # layer: consumption dropped the first layer's risk while
+        # both layers were really open — the ceiling undercounted.
+        # Invalid layers (nonpositive/NaN lots, direction not
+        # +/-1) book nothing.
+        if str(layer_id) in self._layers:
+            return False
+        try:
+            lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
+            direction_i = int(direction)
+        except Exception:  # noqa: BLE001 - unreadable layer books nothing
+            return False
+        if direction_i not in (1, -1) or not lots_d.is_finite() \
+                or lots_d <= 0 or not entry_d.is_finite() \
+                or not stop_d.is_finite():
+            return False
+        layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
+                           direction=direction_i,
                            tick_size=D(spec.tick_size),
                            tick_value=D(spec.tick_value),
                            accounted=Decimal("0"))
@@ -350,6 +391,8 @@ class RiskPool:
         (net of the friction reserve).  Tightening only — a stop
         that would WIDEN the layer's risk raises."""
         layer = self._layers[str(layer_id)]
+        if not D(new_stop).is_finite():
+            raise ValueError(f"non-finite stop for layer {layer_id}")
         old = layer.accounted
         old_stop = layer.stop
         layer.stop = D(new_stop)
