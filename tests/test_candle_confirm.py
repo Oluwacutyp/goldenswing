@@ -569,8 +569,8 @@ def test_failed_retest_rearms_after_through():
     # Touch, through (kills), touch again, leave, retest: confirms.
     frame = _bars([(101.0, 102.0, 99.5, 101.5),
                    (101.5, 103.0, 99.0, 99.5),
-                   (99.5, 101.0, 99.8, 100.8),
-                   (100.8, 103.0, 101.0, 102.5),
+                   (100.0, 101.0, 99.8, 100.8),
+                   (101.2, 103.0, 101.0, 102.5),
                    (102.5, 102.8, 100.5, 101.8)])
     ann = confirm_at_poi(frame, 1, 100.0, 102.0)
     assert "failed_retest" in ann.shapes
@@ -734,7 +734,7 @@ def test_sweep_reclaim_too_late_does_not_confirm():
 def test_fvg_reaction_long_confirms():
     frame = _bars([(100.0, 101.0, 99.5, 100.5),
                    (100.5, 101.5, 100.2, 101.0),
-                   (101.0, 102.5, 101.8, 102.0),
+                   (101.9, 102.5, 101.8, 102.0),
                    (102.0, 102.5, 101.2, 102.2)])
     ann = confirm_at_poi(frame, 1, 100.0, 102.0)
     assert "fvg_reaction" in ann.shapes
@@ -744,7 +744,7 @@ def test_fvg_reaction_long_confirms():
 def test_fvg_reaction_short_confirms():
     frame = _bars([(101.5, 102.5, 101.0, 101.8),
                    (101.8, 102.0, 101.2, 101.5),
-                   (101.5, 100.8, 99.5, 100.0),
+                   (100.2, 100.8, 99.5, 100.0),
                    (100.0, 100.9, 99.5, 99.8)])
     ann = confirm_at_poi(frame, -1, 100.0, 102.0)
     assert "fvg_reaction" in ann.shapes

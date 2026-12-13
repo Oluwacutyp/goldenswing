@@ -8019,11 +8019,16 @@ class MT5Runner:
             return False
         try:
             import math as _math
-            conviction = 1.0 / (1.0 + _math.exp(-float(log_odds)))
+            lo = float(log_odds)
+            if not _math.isfinite(lo):
+                # Corrupt conviction is not alive-by-default:
+                # NaN compared False against the kill line and
+                # the setup bound forever.
+                return True
+            conviction = 1.0 / (1.0 + _math.exp(-lo))
             return conviction < _validity.KILL_CONVICTION
         except Exception:
-            # benign: record labelling only; routing itself fails closed inline
-            return False
+            return True
 
     def _emit_trigger_binding(self, *, direction: int, verdict,
                               frame, t: int, armed_all: list,
@@ -20889,23 +20894,44 @@ class MT5Runner:
         instance, so a bind is auditable from the record alone;
         the selection itself is byte-identical to
         :meth:`_select_lifecycle_candidate`."""
+        setups = list(setups or [])
+        if not setups:
+            return None, "none"
         if len(setups) == 1:
             return setups[0], "single"
         try:
             entry = float((verdict or {}).get("entry"))
         except (TypeError, ValueError):
             entry = None
-        if entry is None or not math.isfinite(entry):
+        if entry is None or not math.isfinite(entry) or entry <= 0:
             return setups[0], "oldest"
         for s in setups:
-            zone = list(getattr(s, "entry_zone", None) or [])
-            if len(zone) == 2:
+            try:
+                zone = list(getattr(s, "entry_zone", None) or [])
+                if len(zone) != 2:
+                    continue
                 lo, hi = float(min(zone)), float(max(zone))
-                if hi > lo and lo <= entry <= hi:
-                    return s, "bracket"
-        distances = [abs(float(s.entry_ref) - entry)
-                     for s in setups]
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(lo) and math.isfinite(hi) \
+                    and hi > lo > 0 and lo <= entry <= hi:
+                return s, "bracket"
+        # A corrupt entry_ref never wins "nearest": NaN distances
+        # compare False against everything and min() kept the
+        # first (corrupt) setup.  Unusable refs sort last.
+        distances = []
+        for s in setups:
+            try:
+                ref = float(s.entry_ref)
+            except (TypeError, ValueError):
+                ref = float("nan")
+            distances.append(
+                abs(ref - entry)
+                if math.isfinite(ref) and ref > 0
+                else float("inf"))
         best = min(distances)
+        if not math.isfinite(best):
+            return setups[0], "oldest"
         picked = setups[distances.index(best)]
         # A unique nearest wins as ``nearest``; a distance tie
         # resolves to the oldest of the tied (the list is

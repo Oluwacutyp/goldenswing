@@ -12,6 +12,7 @@ is noise. The two together are a trade.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -33,6 +34,25 @@ class CandleValidation:
     detail: str = ""
 
 
+def _valid_bar(o, h, l, c) -> bool:
+    """Finite, positive, geometrically possible OHLC."""
+    try:
+        o, h, l, c = float(o), float(h), float(l), float(c)
+    except (TypeError, ValueError):
+        return False
+    return (all(math.isfinite(v) and v > 0 for v in (o, h, l, c))
+            and h >= max(o, c) and l <= min(o, c))
+
+
+def _valid_level_atr(level, atr) -> bool:
+    try:
+        level, atr = float(level), float(atr)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(level) and level > 0 \
+        and math.isfinite(atr) and atr > 0
+
+
 def validate_bearish_rejection(open_: float, high: float, low: float,
                                close: float, level: float,
                                atr: float) -> CandleValidation:
@@ -44,8 +64,10 @@ def validate_bearish_rejection(open_: float, high: float, low: float,
     2. Bearish engulfing: body engulfs prior candle, closes below level
     3. Close-back: wicked above level but closed back below it
     """
-    if atr <= 0:
+    if not _valid_level_atr(level, atr):
         return CandleValidation(False, "none", 0.0, "no ATR")
+    if not _valid_bar(open_, high, low, close):
+        return CandleValidation(False, "none", 0.0, "corrupt bar")
 
     body = abs(close - open_)
     upper_wick = high - max(open_, close)
@@ -82,8 +104,10 @@ def validate_bullish_rejection(open_: float, high: float, low: float,
                                close: float, level: float,
                                atr: float) -> CandleValidation:
     """Mirror of bearish: bullish rejection at a support level."""
-    if atr <= 0:
+    if not _valid_level_atr(level, atr):
         return CandleValidation(False, "none", 0.0, "no ATR")
+    if not _valid_bar(open_, high, low, close):
+        return CandleValidation(False, "none", 0.0, "corrupt bar")
 
     body = abs(close - open_)
     lower_wick = min(open_, close) - low
@@ -128,7 +152,9 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
     if setup_kind in aggressive_kinds:
         return EntryType.MARKET_ON_CONFIRM
     # default: strong validation -> limit, weak -> market
-    if validation.strength >= 0.7:
+    strength = validation.strength
+    if isinstance(strength, (int, float)) \
+            and math.isfinite(strength) and strength >= 0.7:
         return EntryType.LIMIT_AT_ZONE
     return EntryType.MARKET_ON_CONFIRM
 
@@ -456,7 +482,7 @@ def _candle_hits(o, h, l, c, labels, direction: int,
 
     m = len(o)
     for pos in range(m):
-        if not _finite(o[pos], h[pos], l[pos], c[pos]):
+        if not _valid_bar(o[pos], h[pos], l[pos], c[pos]):
             continue
         if _is_rejection(o[pos], h[pos], l[pos], c[pos], direction,
                          poi_bottom, poi_top):
@@ -465,8 +491,8 @@ def _candle_hits(o, h, l, c, labels, direction: int,
                        poi_bottom, poi_top):
             _record("pin_bar", pos)
         if pos > 0:
-            if not _finite(o[pos - 1], h[pos - 1], l[pos - 1],
-                            c[pos - 1]):
+            if not _valid_bar(o[pos - 1], h[pos - 1], l[pos - 1],
+                              c[pos - 1]):
                 continue
             if _is_engulfing(o[pos], h[pos], l[pos], c[pos],
                              o[pos - 1], c[pos - 1], direction,
@@ -477,8 +503,8 @@ def _candle_hits(o, h, l, c, labels, direction: int,
             if tw is not None:
                 _record(tw, pos)
         if pos > 1:
-            if not _finite(o[pos - 2], h[pos - 2], l[pos - 2],
-                            c[pos - 2]):
+            if not _valid_bar(o[pos - 2], h[pos - 2], l[pos - 2],
+                              c[pos - 2]):
                 continue
             star = _star_shape(o, h, l, c, pos, direction,
                                poi_bottom, poi_top)
@@ -513,7 +539,7 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
 
     n = len(o)
     frame_set = set(frame_positions)
-    valid = [_finite(o[p], h[p], l[p], c[p]) for p in range(n)]
+    valid = [_valid_bar(o[p], h[p], l[p], c[p]) for p in range(n)]
     overlap = [valid[p] and l[p] <= poi_top and h[p] >= poi_bottom
                for p in range(n)]
 
@@ -634,14 +660,15 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
         for j in sorted(frame_set):
             if not valid[j] or not overlap[j]:
                 continue
-            if not np.isfinite(v[j]):
+            if not np.isfinite(v[j]) or v[j] < 0:
                 continue
             prior = np.asarray(v[max(0, j - VOLUME_LOOKBACK):j],
                                dtype=float)
-            prior = prior[np.isfinite(prior)]
+            prior = prior[np.isfinite(prior) & (prior >= 0)]
             if len(prior) < VOLUME_MIN_PRIOR:
                 continue
-            if v[j] >= VOLUME_SPIKE_MULT * float(prior.mean()):
+            mean = float(prior.mean())
+            if mean > 0 and v[j] >= VOLUME_SPIKE_MULT * mean:
                 _record("volume_spike", j)
 
     # --- sweep of the POI edge + reclaim --------------------------
@@ -705,8 +732,11 @@ def _extract_arrays(df):
         h = df["high"].to_numpy(dtype=float)
         l = df["low"].to_numpy(dtype=float)
         c = df["close"].to_numpy(dtype=float)
-        v = df["volume"].to_numpy(dtype=float) \
-            if "volume" in cols else None
+        try:
+            v = df["volume"].to_numpy(dtype=float) \
+                if "volume" in cols else None
+        except Exception:  # noqa: BLE001 - corrupt volume degrades
+            v = None
         return o, h, l, c, v, list(df.index)
     except Exception:
         return None
@@ -724,8 +754,18 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     ``frame``.  Never raises on data (NaN / empty) — only on a bad
     contract (bad direction, inverted band).
     """
-    if direction not in (1, -1):
+    if isinstance(direction, bool) or direction not in (1, -1):
         raise ValueError(f"direction must be +1/-1, got {direction!r}")
+    if not (isinstance(poi_bottom, (int, float))
+            and isinstance(poi_top, (int, float))
+            and math.isfinite(poi_bottom)
+            and math.isfinite(poi_top)
+            and poi_bottom > 0 and poi_top > 0):
+        # A corrupt zone never confirms — and never crashes the
+        # live trigger that handed it over.
+        return POIConfirmation(False, "none", None,
+                               "degenerate POI band",
+                               shapes=[], bar_indices={})
     if poi_bottom > poi_top:
         raise ValueError(
             f"inverted POI band: bottom {poi_bottom} > top {poi_top}")

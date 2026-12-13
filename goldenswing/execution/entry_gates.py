@@ -16,6 +16,7 @@ Also in this module (same order path, same pure-function shape):
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,12 +52,43 @@ class EntryGateConfig:
     fingerprint_ttl_sec: float = 3600.0
 
 
+def _finite_nonneg(value, default: float) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) and v >= 0 else default
+
+
+def _sanitize_config(cfg: EntryGateConfig) -> EntryGateConfig:
+    """Degenerate config falls back to defaults, never fail-open:
+    a NaN cooldown/TTL/cap compared False everywhere and silently
+    disabled the gate it was meant to enforce."""
+    d = EntryGateConfig()
+    ttl = _finite_nonneg(cfg.fingerprint_ttl_sec,
+                         d.fingerprint_ttl_sec)
+    return EntryGateConfig(
+        max_daily_trades=int(_finite_nonneg(
+            cfg.max_daily_trades, d.max_daily_trades)),
+        max_hourly_trades=int(_finite_nonneg(
+            cfg.max_hourly_trades, d.max_hourly_trades)),
+        loss_cooldown_sec=_finite_nonneg(
+            cfg.loss_cooldown_sec, d.loss_cooldown_sec),
+        win_cooldown_sec=_finite_nonneg(
+            cfg.win_cooldown_sec, d.win_cooldown_sec),
+        fingerprint_ttl_sec=ttl if ttl > 0 else d.fingerprint_ttl_sec)
+
+
+def _valid_now(now) -> bool:
+    return isinstance(now, (int, float)) and math.isfinite(now)
+
+
 class EntryGate:
     """Pacing gate for new base entries.  Clock-injectable."""
 
     def __init__(self, cfg: EntryGateConfig | None = None, *,
                  clock=None):
-        self.cfg = cfg or EntryGateConfig()
+        self.cfg = _sanitize_config(cfg or EntryGateConfig())
         self._clock = clock or time.time
         self._day_counts: dict[str, int] = {}
         self._hour_counts: dict[str, int] = {}
@@ -95,6 +127,8 @@ class EntryGate:
         re-firing — a NEW trigger at the same levels is a re-form
         (a second trade), never a duplicate, so the dedup never
         vetoes a revalidation claim (survey finding 1.9)."""
+        if not _valid_now(now):
+            return False, "bad_clock"
         cfg = self.cfg
         day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
         hour = datetime.fromtimestamp(
@@ -125,6 +159,8 @@ class EntryGate:
     # ----------------------------------------------------------- record
     def record_open(self, now: float, fingerprint: str, *,
                     trigger_key: str = "") -> None:
+        if not _valid_now(now):
+            return
         day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
         hour = datetime.fromtimestamp(
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
@@ -137,6 +173,8 @@ class EntryGate:
     def record_close(self, now: float, won: bool, *,
                      setup_key: str = "",
                      trigger_key: str = "") -> None:
+        if not _valid_now(now):
+            return
         self._last_close_at = now
         self._last_close_won = bool(won)
         # Step 17: remember the closed trade's parent setup +
@@ -169,8 +207,17 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
     not the event — the trigger event is the caller's trigger_key,
     and the dedup keys on the pair: the same levels under a new
     trigger are a re-form, a second trade (survey finding 1.9)."""
-    return (f"{playbook}:{direction:+d}:{entry_ref:.2f}:"
-            f"{invalidation:.2f}")
+    def _lvl(v) -> str:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "invalid"
+        return f"{f:.2f}" if math.isfinite(f) and f > 0 else "invalid"
+    try:
+        d = int(direction)
+    except (TypeError, ValueError):
+        d = 0
+    return f"{playbook}:{d:+d}:{_lvl(entry_ref)}:{_lvl(invalidation)}"
 
 
 # ------------------------------------------------------------ session / friday
@@ -186,7 +233,11 @@ def session_multiplier(
         session, _kz = session_of(now)
     except Exception:
         return 1.0
-    return float(table.get(session, 1.0))
+    try:
+        mult = float(table.get(session, 1.0))
+    except (TypeError, ValueError):
+        return 1.0
+    return mult if math.isfinite(mult) and mult >= 0 else 1.0
 
 
 def is_friday_close(now: datetime, close_hour: int = 20) -> bool:
@@ -197,4 +248,7 @@ def is_friday_close(now: datetime, close_hour: int = 20) -> bool:
         ts = ts.astimezone(timezone.utc)
     except Exception:
         return False
-    return ts.weekday() == 4 and ts.hour >= close_hour
+    hour = close_hour if isinstance(close_hour, int) \
+        and not isinstance(close_hour, bool) \
+        and 0 <= close_hour <= 23 else DEFAULT_FRIDAY_CLOSE_HOUR
+    return ts.weekday() == 4 and ts.hour >= hour
