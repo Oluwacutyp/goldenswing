@@ -2,7 +2,7 @@
 
 One consolidated trading desk for XAUUSD. **MT5 is the source of
 truth** — prices, bars, ticks, volumes, account, and positions all
-come from the MT5 terminal. The registered playbooks (43,
+come from the MT5 terminal. The registered playbooks (105,
 below) keep their own identities and methodologies; one desk
 evaluates every opportunity,
 one judgment (fixed code — no LLM in the live decision path) decides,
@@ -198,7 +198,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 
 - `scripts/run_mt5.py` — supervisor + engine entry.
 - `goldenswing/execution/mt5_runner.py` — the engine loop.
-- `goldenswing/execution/playbook_registry.py` — the 57.
+- `goldenswing/execution/playbook_registry.py` — the 105.
 - `goldenswing/execution/consolidated_desk.py` — the desk.
 - `goldenswing/execution/judgment.py` — fixed-code judgment.
 - `goldenswing/execution/census_reads.py`, `conviction.py`,

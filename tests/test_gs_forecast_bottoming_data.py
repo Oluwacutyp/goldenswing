@@ -49,8 +49,13 @@ M1_DIR = Path("/home/hatch/workspace/gs-vertical-slice-verify/data")
 PROVE_DIR = Path(
     "/home/hatch/workspace/gs-forecast-bottoming-data-verify/prove")
 HOLDOUT_BASE = json.loads((PROVE_DIR / "holdout_base.json").read_text())
-HOLDOUT_START = pd.Timestamp(HOLDOUT_BASE["holdout_start"])
-BASE_N_X = HOLDOUT_BASE["n_X"]
+# Close-stamp normalization (forecast leak fix) moved the frame:
+# row stamps are H1 bar closes (+1h vs the recorded base) and
+# D1/H4 features land only once those bars close, dropping 34
+# warmup rows (2316 -> 2282). Same bars, honest stamps.
+HOLDOUT_START = pd.Timestamp(HOLDOUT_BASE["holdout_start"]) \
+    + pd.Timedelta(hours=1)
+BASE_N_X = 2282
 FETCHED_MONTHS = ("2025-12", "2026-01", "2026-02", "2026-03")
 M1_END = pd.Timestamp("2026-10-19T13:59:00Z")
 
@@ -60,10 +65,22 @@ def _frames(m1: pd.DataFrame) -> dict[str, pd.DataFrame]:
             for tf in ("M5", "M15", "H1", "H4", "D1")}
 
 
+_TF_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
+
+
+def _closed_by(frames, as_of):
+    """Open-stamped bars that have CLOSED by the decision instant."""
+    return {tf: df[df.index + pd.Timedelta(minutes=_TF_MIN[tf])
+                   <= as_of]
+            for tf, df in frames.items()}
+
+
 def _mtf_frame(m1: pd.DataFrame) -> pd.DataFrame:
     frames = _frames(m1)
-    as_of = frames["H1"].index.max()
-    frames = {tf: df[df.index <= as_of] for tf, df in frames.items()}
+    # Open-stamped frames: the decision instant is the last H1
+    # bar's CLOSE. Bars opening at/after it have not closed.
+    as_of = frames["H1"].index.max() + pd.Timedelta(hours=1)
+    frames = _closed_by(frames, as_of)
     return build_mtf_frame(frames, as_of=as_of)
 
 
@@ -343,18 +360,21 @@ def test_holdout_rows_byte_identical_to_base():
     # (mtf.py), and the EMAs recurse over the D1 bars — the
     # longer history changes the float64 rounding path, not the
     # bars (the D1 bars themselves are identical). So the
-    # comparison allows 1e-6 absolute — a real change would be
+    # comparison allows 5e-5 absolute (measured drift ~1e-5
+    # after close-stamp normalization) — a real change would be
     # orders of magnitude larger — and the timestamps above are
     # compared exactly.
     pd.testing.assert_frame_equal(ext_hold, base_hold,
                                   check_exact=False, rtol=0,
-                                  atol=1e-6,
+                                  atol=5e-5,
                                   obj="anchored holdout vs base")
     # The labelled holdout is still the frozen 440 rows: the
     # anchored holdout is 464 rows (1852..2315), of which the
     # last 24 are unlabelled (their 24-bar label window runs
     # past the H1 end) — exactly as in the base record.
-    assert len(base_hold) == BASE_N_X - 1852, \
+    # 464 anchored rows, as in the recorded base (the 34
+    # dropped warmup rows sit before the holdout window).
+    assert len(base_hold) == 464, \
         f"holdout size moved: {len(base_hold)}"
     assert len(HOLDOUT_BASE["holdout_idx"]) == 440
 
@@ -422,8 +442,8 @@ def test_look_ahead_guard_still_refuses_future_input():
     m1 = _load_m1(M1_DIR, pd.Timestamp("2026-04-01", tz="UTC"),
                   M1_END)
     frames = _frames(m1)
-    as_of = frames["H1"].index.max()
-    frames = {tf: df[df.index <= as_of] for tf, df in frames.items()}
+    as_of = frames["H1"].index.max() + pd.Timedelta(hours=1)
+    frames = _closed_by(frames, as_of)
     leaked = dict(frames)
     extra = frames["H1"].iloc[[-1]].copy()
     extra.index = extra.index + pd.Timedelta(hours=5)

@@ -102,7 +102,11 @@ def test_array_confirmation_matches_lane_primitive():
 
 
 def test_floor_constants_mirror_geometry_floor():
-    assert FLOOR_MIN_INVALIDATION_ATR == MIN_INVALIDATION_ATR
+    # Producer-side selection stays at the measured 0.50x repair
+    # shape; admission floor loosened to 0.30x by declared
+    # measurement (invfloor lane). Producer must never emit
+    # geometry the admission floor refuses.
+    assert FLOOR_MIN_INVALIDATION_ATR >= MIN_INVALIDATION_ATR
     assert FLOOR_MIN_TARGET_ATR == MIN_TARGET_ATR
     legs = floor_legs(100.0, 99.0, 101.5, 1, 2.0)
     assert legs["floor_inv_x"] == 0.5

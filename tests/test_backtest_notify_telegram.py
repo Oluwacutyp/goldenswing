@@ -9,10 +9,9 @@ string.  All HTTP is faked via an injected opener — no real network.
 import importlib.util
 import io
 import json
+import sys
 import urllib.error
 from pathlib import Path
-
-import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "backtest_full_engine.py"
 
@@ -21,6 +20,7 @@ def _load_script():
     spec = importlib.util.spec_from_file_location(
         "backtest_full_engine_notify", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

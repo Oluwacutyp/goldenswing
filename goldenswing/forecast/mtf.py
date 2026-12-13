@@ -85,6 +85,10 @@ def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
         if frame is None or len(frame) == 0 or minutes is None:
             out[tf] = frame
             continue
+        if not isinstance(frame.index, pd.DatetimeIndex):
+            raise ValueError(
+                f"{tf} frame index must be a DatetimeIndex, "
+                f"got {type(frame.index).__name__}")
         shifted = frame.copy()
         shifted.index = frame.index + pd.Timedelta(minutes=minutes)
         out[tf] = shifted
@@ -193,7 +197,8 @@ def build_mtf_frame(frames: dict, *, as_of=None,
     if h1 is None or len(h1) == 0:
         raise ValueError("cannot build MTF frame: no H1 frame")
     if not isinstance(h1.index, pd.DatetimeIndex):
-        raise ValueError("cannot build MTF frame: H1 needs a DatetimeIndex")
+        raise ValueError(  # noqa: TRY004 — callers catch ValueError
+            "cannot build MTF frame: H1 needs a DatetimeIndex")
     if as_of is not None:
         for tf, frame in frames.items():
             frame_cutoff(frame, as_of, what=f"{tf} frame")
@@ -841,7 +846,9 @@ def bundle_accrual(bundle_path: str | Path, h1,
         through = through.tz_localize("UTC")
     elif idx.tz is None and through.tzinfo is not None:
         through = through.tz_localize(None)
-    new_bars = int((idx > through).sum())
+    # trained_through is a CLOSE stamp: the next bar's open
+    # equals it and is genuinely new — count >=, not >.
+    new_bars = int((idx >= through).sum())
     acc.update(new_bars=new_bars,
                trained_through=str(bundle["trained_through"]))
     if new_bars >= MIN_NEW_BARS_RETRAIN:

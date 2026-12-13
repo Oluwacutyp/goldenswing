@@ -169,8 +169,11 @@ def test_hub_is_six_sections_and_details_holds_the_rest(
     hub_result = _mt5_status(runner._command_context(), [])
     headers = _sections(hub_result)
     titles = [h.split(" ", 1)[1] for h in headers[1:]]
+    # Reader + MACD Engine joined the hub 2026-12-12 (standing
+    # read + owner MACD dashboard) — eight sections now.
     assert titles == ["Feed", "Engine", "Open Positions",
-                      "Today (UTC)", "Live Setup", "Health"], titles
+                      "Today (UTC)", "Live Setup", "Reader",
+                      "MACD Engine", "Health"], titles
     hub = _hub_edit(runner, api)
     datas = _datas(hub["reply_markup"])
     assert "mt5:cmd:/status details" in datas

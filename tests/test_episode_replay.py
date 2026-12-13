@@ -148,10 +148,12 @@ def test_handoff_leg_every_candidate_named_terminal(tmp_path):
                              "invalidated"]
     assert ob["entry"] == 3972.506 and ob["invalidation"] == 3999.328
     inv = by_playbook["inversion"]
-    assert inv["stage"] == "expired"
-    assert inv["history"] == ["candidate_detected", "setup_armed",
-                              "expired"]
-    assert all(f["terminal"] for f in finals.values())
+    # Validity by conviction (2026-12-12): no clock expiry — the
+    # inversion setup is still armed at tape end, honestly
+    # non-terminal, instead of expiring on bar count.
+    assert inv["stage"] == "setup_armed"
+    assert inv["history"] == ["candidate_detected", "setup_armed"]
+    assert ob["terminal"] and not inv["terminal"]
     # Registration is not authority: the scan path placed no
     # orders in replay, exactly as designed.
     assert facts["orders_placed"] == 0
@@ -251,7 +253,7 @@ def test_battery_verdicts_and_residuals(results):
     v = center["verdicts"]
     assert v["WS1 thesis revision"]["verdict"] == "DEMONSTRATED"
     assert v["WS2 Hot Scalp targets"]["verdict"] == "DEMONSTRATED"
-    assert v["WS3 H1 handoff"]["verdict"] == "DEMONSTRATED"
+    assert v["WS3 H1 handoff"]["verdict"] == "PARTIAL"  # armed setup outlives tape under conviction validity
     assert v["Timestamp law / forecast availability"]["verdict"] == \
         "DEMONSTRATED"
     # Honest residuals are findings, not decorations: the

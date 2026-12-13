@@ -5,6 +5,7 @@ and the split constants keep holdout B strictly after the
 contaminated gate window A.
 """
 import importlib.util
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ _PATH = (Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location(
     "forecast_fresh_gate", _PATH)
 mod = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = mod
 _spec.loader.exec_module(mod)
 
 

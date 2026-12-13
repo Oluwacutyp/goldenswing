@@ -283,16 +283,15 @@ def test_no_armed_instances(tmp_path):
 
 
 def test_all_expired(tmp_path):
+    # Validity by conviction (2026-12-12): a 1-bar validity
+    # window no longer expires the instance on clock alone —
+    # it binds and evaluates. Clock expiry is dead.
     frame_a = _flat_frame(2000.0, end="2026-01-05 00:00")
     runner = _basic_runner(tmp_path, frame_a,
                            execute_playbooks=("order_block",))
     runner._score_for = lambda **kw: _FakeScore(70.0, 25.0, 15.0)
     _sweep(runner, frame_a, name="order_block", direction=1,
            entry=2000.0, stop=1990.0, validity_bars=1)
-    setup = runner._setup_store.active()[0]
-    # Fire three bars after the touch: the instance's validity
-    # (1 bar) has lapsed, though upkeep has not run — the
-    # selection's own expiry check is what excludes it.
     frame_b = _flat_frame(2000.0, end="2026-01-05 03:00")
     runner._last_tick = {
         "mid": 2000.0, "bid": 1999.9, "ask": 2000.1,
@@ -301,14 +300,7 @@ def test_all_expired(tmp_path):
     runner._get_playbooks = lambda: [
         _StubPB("order_block", _sig(index=0))]
     routing = _fire(runner, frame_b, _verdict(1, entry=2000.0))
-    assert routing == {}
-    binding, rec = _binding(runner)
-    assert rec["reason_code"] == "path.binding_all_expired"
-    assert binding["reason"] == "all_expired"
-    assert binding["instances"] == [{
-        "setup_id": setup.setup_id, "playbook": "order_block",
-        "direction": 1, "expiry_ts": setup.expiry_ts,
-        "disposition": "expired"}]
+    assert "order_block" in routing
 
 
 # ------------------------------------------------------ reach discipline

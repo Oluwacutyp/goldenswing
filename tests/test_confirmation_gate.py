@@ -217,6 +217,9 @@ def _drive(tmp_path, *, funding):
     """
     from goldenswing.playbooks.base import EngineContext
     runner = _runner(tmp_path)
+    # Judgment shadow: confirmation-gate pin, not judgment's
+    # verdict (see confluence _drive_floor).
+    runner.cfg.judgment_mode = "shadow"
     frames = _point3_frames()
     zone = StructuralZone(
         tf="H4", side="support", level=4110.0, top=4122.0,

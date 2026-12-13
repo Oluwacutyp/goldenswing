@@ -7,6 +7,7 @@ The script must now fail gracefully with a clear message, and the
 Telegram path must surface that message — never a traceback.
 """
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,7 @@ def _load_script():
     spec = importlib.util.spec_from_file_location(
         "backtest_full_engine_missing_data", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

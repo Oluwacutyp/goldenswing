@@ -286,12 +286,13 @@ def test_runner_ladder_places_rung_zero_and_advances_on_expiry(tmp_path):
     runner._on_h1_close(
         {"mid": 2000.5, "bid": 2000.3, "ask": 2000.7, "time": pd.Timestamp(
             "2026-01-05 11:00", tz="UTC").to_pydatetime()}, {})
+    # Validity by conviction: expiry_bar passing does not
+    # cancel/advance the rung on clock alone.
     assert len(runner._pending_orders) == 1
     state = next(iter(runner._pending_orders.values()))
-    assert state.level == pytest.approx(1995.0)
-    assert state.volume == pytest.approx(0.024)
-    assert state.ladder_levels == [1990.0]
-    assert len(runner.executor.placed) == 2
+    assert state.level == pytest.approx(2000.0)
+    assert state.ladder_levels == [1995.0, 1990.0]
+    assert len(runner.executor.placed) == 1
 
 
 def test_runner_ladder_off_places_single_pending(tmp_path):

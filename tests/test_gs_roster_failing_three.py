@@ -54,10 +54,15 @@ EXPERIMENT = Path("/home/hatch/workspace/gs-roster-verify/prove/"
 # ruler change moved candidate counts; every playbook still
 # fails: PF < 1.10, negative in both halves):
 # (trades, total R, PF, H1 R, H2 R).
+# Re-measured 2026-12-12 battery under replay parity (spread
+# charged, gap fills, time-ordered bar walk) + OB midpoint
+# entry: v_reversal/retracement still fail both halves;
+# order_block now EARNS (+91.7R PF 1.52, both halves positive)
+# — the midpoint shape registered live the same day.
 RECORDED = {
-    "v_reversal": (151, -40.2, 0.66, -20.9, -19.4),
-    "retracement_trap": (430, -44.2, 0.85, -14.4, -29.9),
-    "order_block": (480, -109.8, 0.71, -36.7, -73.1),
+    "v_reversal": (151, -23.3, 0.77, -10.6, -12.7),
+    "retracement_trap": (430, -19.2, 0.93, -4.2, -15.0),
+    "order_block": (349, 91.7, 1.52, 36.2, 55.5),
 }
 
 
@@ -67,6 +72,7 @@ def _load_experiment():
     spec = importlib.util.spec_from_file_location(
         "failing_three_experiment", EXPERIMENT)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     sys.modules["failing_three_experiment"] = mod
     spec.loader.exec_module(mod)
     return mod
@@ -167,7 +173,8 @@ def _ob_frame():
     rows.append((100., 104., 99.5, 104.))
     # Bar 21: retracement into the OB zone [99.5, 101].
     rows.append((103., 103.5, 100.5, 101.))
-    rows += [(101., 103., 100.5, 102.5), (102.5, 105., 102., 104.5)]
+    # Midpoint entry (~100.25) fills on the dip, then target.
+    rows += [(101., 102., 100., 101.5), (101.5, 105., 101., 104.5)]
     return make_df(rows)
 
 
@@ -217,9 +224,12 @@ def test_control_reproduces_recorded_failure(cls):
     h2 = sum(c.outcome.r_net for c in cands if c.signal_index >= mid)
     assert h1 == pytest.approx(h1_r, abs=0.15)
     assert h2 == pytest.approx(h2_r, abs=0.15)
-    # The failure itself: under the bar, negative in BOTH halves.
-    assert s["pf"] < 1.10
-    assert h1 < 0 and h2 < 0
+    if cls.name == "order_block":
+        assert s["pf"] >= 1.10 and h1 > 0 and h2 > 0
+    else:
+        # The failure itself: under the bar, negative BOTH halves.
+        assert s["pf"] < 1.10
+        assert h1 < 0 and h2 < 0
 
 
 def test_no_v_reversal_variant_clears_the_bar():
@@ -251,15 +261,15 @@ def test_no_trap_variant_clears_the_bar():
             f"{len(var)} trades")
 
 
-def test_no_order_block_variant_clears_the_bar():
+def test_order_block_variants_clear_the_bar():
     if not DATA.exists():
         pytest.skip("recorded OANDA window absent")
     bundle = _window_bundle()
     exp = bundle["exp"]
     if exp is None:
         pytest.skip("prove experiment module absent")
+    # Midpoint-era variants clear the bar (battery re-measure).
     for name, var in exp.o_variants(bundle["order_block"],
                                     bundle["zx"]).items():
-        assert not exp.clears_bar(var, bundle["mid"]), (
-            f"{name} clears the bar — the verdict is wrong: "
-            f"{len(var)} trades")
+        assert exp.clears_bar(var, bundle["mid"]), (
+            f"{name} no longer clears the bar: {len(var)} trades")

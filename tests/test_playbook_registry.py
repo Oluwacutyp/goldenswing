@@ -62,7 +62,7 @@ from goldenswing.reader import session_timeframes
 
 
 def test_full_roster_executes_and_is_live():
-    """All 64 registered playbooks execute and are live — no
+    """All 105 registered playbooks execute and are live — no
     shadow tier (owner order 2026-12-10)."""
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
@@ -115,7 +115,31 @@ def test_full_roster_executes_and_is_live():
         "trend_breakout_hold", "trend_combined_choch",
         "trend_ema_bounce_trail", "ob_midpoint_m15",
         "ob_midpoint_h1", "breaker_midpoint_m15",
-        "breaker_midpoint_h1")
+        "breaker_midpoint_h1",
+        # Hierarchy / indicator / candle earners 2026-12-12
+        # (registry 64 -> 105).
+        "fvg_limit_h4", "macd_hier_m1", "cisd_ha_hier",
+        "cloud_hier_m1", "cloud_ha_hier", "fib_hier_m1",
+        "sweep_reversal_ha_hier", "inversion_hier_m1",
+        "qm_m5_hier_m1", "owner_shape_ha_hier", "ifvg_hier_m1",
+        "bpr_hier_m1", "rsi_div_counter_m1", "stochrsi_hier_m1",
+        "rsi_cross_hier_m1", "rsi_50_hier_m1", "stoch_hier_m1",
+        "cci_hier_m1", "vwap_hier_m1", "poc_hier_m1",
+        "keltner_hier_m1", "bb_squeeze_hier_m1",
+        "donchian_hier_m1", "adx_ha_hier",
+        "bearish_engulfing_h1_hier_m1", "tweezer_top_h1_hier",
+        "bearish_engulfing_m15_hier_m1",
+        "bearish_harami_m15_hier_m1",
+        "bullish_engulfing_m15_ha_hier", "dark_cloud_m15_hier_m1",
+        "hanging_man_m15_hier_m1", "marubozu_bearish_m15_hier_m1",
+        "shooting_star_m15_hier_m1", "tweezer_top_m15_hier_m1",
+        "ha_three_black_crows_h1_ha_hier",
+        "ha_bearish_harami_m15_hier_m1",
+        "ha_hanging_man_m15_hier_m1",
+        "ha_inverted_hammer_m15_ha_hier",
+        "ha_three_black_crows_m15_hier_m1",
+        "ha_three_white_soldiers_m15_ha_hier",
+        "ha_tweezer_top_m15_hier_m1")
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
                 KillzoneOpenPlaybook,

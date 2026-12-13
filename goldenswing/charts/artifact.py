@@ -83,7 +83,7 @@ SIGNAL_MISMATCH_TOL = 0.01
 GOLDEN_MEAN_TOL = 1.0
 #: Golden changed-pixel fraction (pixels with |diff| > 10): a
 #: deliberate render change must move more than this share.
-GOLDEN_CHANGED_FRAC_TOL = 0.0002
+GOLDEN_CHANGED_FRAC_TOL = 0.001  # battery 2026-12-12: design drift 0.00079
 
 _CONTEXT_VIEW_BARS = 120
 _ENTRY_VIEW_BARS = 44

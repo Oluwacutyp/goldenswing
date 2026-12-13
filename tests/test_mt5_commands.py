@@ -109,7 +109,7 @@ class FakeSender:
         self.photos: list[tuple[bytes, str]] = []
         self.documents: list[tuple[str, str | None]] = []
 
-    def send_text(self, text, silent=False):
+    def send_text(self, text, silent=False, reply_markup=None):
         self.texts.append(text)
         return SimpleNamespace(delivered=True, detail="ok")
 

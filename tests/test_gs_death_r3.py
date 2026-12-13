@@ -23,6 +23,7 @@ heartbeat report, the clean-stop file, the watchdog thread.
 import importlib.util
 import json
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,7 @@ def _load_run_mt5():
     path = Path(__file__).resolve().parent.parent / "scripts" / "run_mt5.py"
     spec = importlib.util.spec_from_file_location("run_mt5", path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

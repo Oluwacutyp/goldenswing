@@ -29,6 +29,7 @@ waits below.
 """
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,7 @@ def _load_run_mt5():
     path = Path(__file__).resolve().parent.parent / "scripts" / "run_mt5.py"
     spec = importlib.util.spec_from_file_location("run_mt5", path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

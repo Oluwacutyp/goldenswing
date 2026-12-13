@@ -594,7 +594,9 @@ def retrain_accrual(artifact: dict | None, h1_index,
         through = through.tz_localize("UTC")
     elif idx.tz is None and through.tzinfo is not None:
         through = through.tz_localize(None)
-    new_bars = int((idx > through).sum())
+    # trained_through is a CLOSE stamp: the next bar's open
+    # equals it and is genuinely new — count >=, not >.
+    new_bars = int((idx >= through).sum())
     trained_at = pd.Timestamp(artifact["trained_at"])
     age_days = (pd.Timestamp(now) - trained_at).total_seconds() \
         / 86400.0

@@ -7,6 +7,7 @@ separate journal/state (tested via the script's constants + runner
 injection), and R-guards that cannot refuse a fixed-lot trade.
 """
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -281,6 +282,7 @@ def _load_script():
     spec = importlib.util.spec_from_file_location(
         "paper_live_exness", REPO_ROOT / "scripts" / "paper_live_exness.py")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

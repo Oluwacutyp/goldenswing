@@ -208,7 +208,7 @@ def _scan(journal, *, today: str | None = None,
         "todays": todays,
         "recent": list(recent),
         "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "journal": str(journal.path),
+        "journal": str(getattr(journal, "path", "")),
     }
 
 

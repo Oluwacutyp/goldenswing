@@ -97,10 +97,11 @@ _TERMINAL = ("ordered", "refused", "ineligible", "no_order",
 #: survive its own pattern rules in that session).
 STRUCTURAL_SESSION_GATES: dict[str, dict] = {
     "killzone_open": {
-        "allowed": ("london", "overlap"),
-        "mechanism": "OPEN_SESSIONS=(london, overlap) — arms only "
-                     "on the London/NY session-open transition, "
-                     "setup dies at the session boundary "
+        "allowed": ("asia", "london", "overlap", "newyork"),
+        "mechanism": "OPEN_SESSIONS=(asia, london, overlap, "
+                     "newyork) — arms on every session-open "
+                     "transition, setup dies at the session "
+                     "boundary; off-hours never arms "
                      "(playbooks/killzone_open.py)"},
     "judas_swing": {
         "allowed": ("london", "overlap", "newyork"),

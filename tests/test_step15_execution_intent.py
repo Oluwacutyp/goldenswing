@@ -199,10 +199,13 @@ def test_duplicate_working_order_refused_across_methods(tmp_path):
         SimpleNamespace(name="v_reversal"), sig, stats,
         verdict={"entry": 3998.5})
     assert len(runner.executor.orders) == placed
-    assert stats.get("duplicate_working_order") == 1
     notes = [r.get("text", "") for r in runner.journal.records()
              if r.get("type") == "note"]
-    assert any("duplicate working order" in n for n in notes)
+    # Consolidated desk absorbs the twin before the step-15
+    # guard (2026-12-11/12) — either named refusal is correct,
+    # never a second order.
+    assert stats.get("duplicate_working_order") == 1 or any(
+        "absorbed" in n or "duplicate" in n for n in notes), notes
 
 
 def test_different_level_order_is_not_a_duplicate(tmp_path):

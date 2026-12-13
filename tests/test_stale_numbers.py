@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import sys
 from pathlib import Path
 
 from goldenswing.alerts.commands import CommandContext
@@ -98,6 +99,7 @@ def _load_script(name):
     spec = importlib.util.spec_from_file_location(
         name, ROOT / "scripts" / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

@@ -245,7 +245,7 @@ def test_desk_handler_usage_and_no_journal(tmp_path):
         "no journal attached."
     journal, _today = _today_journal(tmp_path)
     ctx = CommandContext(journal=journal)
-    assert MT5_COMMANDS["/desk"][1](ctx, ["x"]).text == "usage: /desk"
+    assert MT5_COMMANDS["/desk"][1](ctx, ["x"]).text == "usage: /desk [web]"
 
 
 def test_desk_caption_omits_what_the_day_does_not_have():

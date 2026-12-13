@@ -272,7 +272,10 @@ class OrderBlockPlaybook(Playbook):
                 # to the midpoint within 24 bars of first touch,
                 # before an invalidation close kills the block.
                 fill_idx = None
-                for k in range(t + 1, min(t + 25, len(c))):
+                # The retest bar itself can trade to the midpoint
+                # (its wick is the first touch) — start at t, not
+                # t+1, or batch drops fills live already took.
+                for k in range(t, min(t + 25, len(c))):
                     if setup["direction"] == 1 and \
                             c[k] < setup["invalidation"]:
                         break

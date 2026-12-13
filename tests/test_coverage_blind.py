@@ -236,10 +236,13 @@ def test_real_structural_asia_absence():
         bar_share=BAR_SHARE)
     by_name = {p["name"]: p for p in m["playbooks"]}
     kz = by_name["killzone_open"]["cells"]
-    assert kz["asia"]["candidates"] == 0
-    assert kz["london"]["candidates"] == 33
-    assert kz["overlap"]["candidates"] == 56
-    assert kz["newyork"]["candidates"] == 0
+    # Killzone opens every session now (asia/london/overlap/
+    # newyork drives, session lane 2026-12-12) — Asia is its
+    # busiest cell, off-hours stays structurally empty.
+    assert kz["asia"]["candidates"] == 82
+    assert kz["london"]["candidates"] == 30
+    assert kz["overlap"]["candidates"] == 55
+    assert kz["newyork"]["candidates"] == 22
     assert kz["off"]["candidates"] == 0
     for name in ("session_asia_sweep",
                  "auction_value_rejection"):
@@ -247,7 +250,7 @@ def test_real_structural_asia_absence():
         assert by_name[name]["candidates"] > 0
     blind = {(b["playbook"], b["session"]): b
              for b in m["blind_spots"]}
-    for name in ("killzone_open", "session_asia_sweep",
+    for name in ("session_asia_sweep",
                  "auction_value_rejection"):
         row = blind[(name, "asia")]
         assert row["kind"] == "zero"

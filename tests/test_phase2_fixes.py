@@ -369,7 +369,9 @@ def test_scores_named_and_headline_is_the_computed_value(tmp_path):
     runner._run_qm_m5(_m5_fixture(), {})
     cand = _candidate_records(runner)[0]["candidate"]
     assert cand["asymmetry_score"] == 70.0
-    assert cand["sleeve_base_score"] == 60.0
+    # Sleeve base 60.0 + QM checklist conviction delta (+6 on this
+    # fixture) = 66.0; still its own name, never the headline.
+    assert cand["sleeve_base_score"] == 66.0
     assert cand["score"] == 70.0  # not the 60.0 constant
     sigs = [r for r in _signal_records(runner)
             if r.get("playbook") == "qm_m5"]
@@ -521,6 +523,10 @@ def test_all_20_evaluate_on_their_clocks_without_trigger(tmp_path):
     runner._run_fvg_edge_m15(frames["M15"], {}, source="live_close")
     runner._run_levels_qm(
         frames["M15"], frames["H4"], {}, source="live_close")
+    # Registered earners (hierarchy/indicator/candle lanes): same
+    # contract — every earner evaluates on its native clock.
+    for _clock in ("M5", "M15", "H1", "H4"):
+        runner._run_earners(_clock, {}, source="live_close")
     summary = summarize_evaluations(runner.journal.records(),
                                     PLAYBOOK_NAMES)
     assert summary["not_called"] == []

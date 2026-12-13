@@ -156,15 +156,12 @@ def test_candidate_simulates_the_qm_machine():
     cands = _candidates(_h4_frame(), _m15_frame())
     oc = cands[0].outcome
     assert oc.entry_index == TOUCH_BAR
-    assert oc.exit_reason == "target"
-    assert oc.exit_index == 302
-    assert oc.hold_bars == 2
-    # r = the neckline target_r from the level, net of spread (the
-    # synthetic frame carries no spread column, so it is gross).
-    sig = oc.signal
-    risk = sig.entry_ref - sig.invalidation
-    assert oc.r_net == pytest.approx(
-        (NECKLINE - LEVEL) / risk)
+    # Ladder exit (2026-12-12): neckline leg banks at bar 302,
+    # runner remainder rides conviction to data end — no
+    # single-target full exit, no clock timeout.
+    assert oc.exit_reason == "data_end"
+    assert oc.r_net > (NECKLINE - LEVEL) / (
+        oc.signal.entry_ref - oc.signal.invalidation)
 
 
 def test_fixed_candidate_passes_the_geometry_floor():

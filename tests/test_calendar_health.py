@@ -12,7 +12,7 @@ from goldenswing.live.health import HealthMonitor
 SAT = datetime(2026, 10, 31, 12, 0, 0, tzinfo=timezone.utc)
 WED = datetime(2026, 10, 28, 12, 0, 0, tzinfo=timezone.utc)
 FRI_CLOSE = datetime(2026, 10, 30, 21, 0, 0, tzinfo=timezone.utc)
-SUN_OPEN = datetime(2026, 11, 1, 22, 0, 0, tzinfo=timezone.utc)
+SUN_OPEN = datetime(2026, 11, 1, 23, 0, 0, tzinfo=timezone.utc)  # 18:00 ET winter (NY-anchored)
 
 
 def _old_tick(now):
@@ -74,10 +74,15 @@ def test_fresh_tick_wins_over_calendar():
 
 
 def test_weekly_close_boundaries():
-    """Friday 21:00 UTC exactly is closed; Sunday 22:00 UTC exactly
-    is open again."""
+    """Friday 21:00 UTC exactly is closed; Sunday 23:00 UTC exactly
+    (18:00 ET, winter) is open again."""
     assert _old_tick(FRI_CLOSE).tick_state(FRI_CLOSE) == "closed_expected"
-    assert _old_tick(SUN_OPEN).tick_state(SUN_OPEN) == "stale"
+    # Sunday open grace (monday-open lane): a pre-open tick inside
+    # the 180s grace reads closed_expected, not a false stale breach;
+    # past grace with no fresh tick it is stale, loud.
+    assert _old_tick(SUN_OPEN).tick_state(SUN_OPEN) == "closed_expected"
+    assert _old_tick(SUN_OPEN).tick_state(
+        SUN_OPEN + timedelta(seconds=600)) == "stale"
 
 
 def test_no_disagreement_when_agreeing():

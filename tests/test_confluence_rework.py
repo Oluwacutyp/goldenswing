@@ -468,6 +468,7 @@ def _point3_frames():
 def test_point3_fresh_h4_poi_absorption_produces_layer1_authorization_without_structural_break(
         tmp_path):
     runner = _runner(tmp_path)
+    runner.cfg.judgment_mode = "shadow"  # layer-1 pin, see _drive_floor
     frames = _point3_frames()
     zone = StructuralZone(
         tf="H4", side="support", level=4110.0, top=4122.0,
@@ -682,6 +683,11 @@ def _drive_floor(tmp_path, *, verdict_extra, fake):
     band / POI), so the per-style floor actually applies."""
     from goldenswing.playbooks.base import EngineContext
     runner = _runner(tmp_path)
+    # Judgment shadow: this drive pins floor routing, not
+    # judgment's verdict (its own tests cover it). The
+    # fixture's single measured read abstains under the
+    # minimum-evidence bar.
+    runner.cfg.judgment_mode = "shadow"
     frames = _point3_frames()
     zone = StructuralZone(
         tf="H4", side="support", level=4110.0, top=4122.0,

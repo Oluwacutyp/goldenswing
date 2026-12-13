@@ -230,7 +230,7 @@ def test_order_block_bullish_fires_on_retracement():
     assert idx == [28]
     sig = OrderBlockPlaybook().candidates(_ctx(df))[0].outcome.signal
     assert sig.direction == 1
-    assert sig.entry_ref == pytest.approx(103.5)  # OB near edge (top)
+    assert sig.entry_ref == pytest.approx(102.75)  # OB midpoint
     assert sig.invalidation == pytest.approx(102.0)  # OB far edge (bottom)
 
 

@@ -65,6 +65,7 @@ def test_platt_repairs_overconfident_probabilities():
     spec = importlib.util.spec_from_file_location(
         "gate_evaluation", str(REPO / "scripts" / "gate_evaluation.py"))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     _ece = mod._ece
 
@@ -95,6 +96,7 @@ def _tick_defaults():
     spec = importlib.util.spec_from_file_location(
         "gate_evaluation", str(REPO / "scripts" / "gate_evaluation.py"))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod.TICK_FILES_DEFAULT
 
@@ -157,6 +159,8 @@ def test_lookahead_guard_still_refuses_leaked_frame():
     with pytest.raises(ValueError, match="look-ahead"):
         build_mtf_frame(frames,
                         as_of=pd.Timestamp("2026-09-05 12:00", tz="UTC"))
-    # And the same frame builds fine at its own last bar.
-    ok = build_mtf_frame(frames, as_of=idx[-1])
+    # And the same frame builds fine once every bar has closed:
+    # frames are open-stamped, so the decision instant is the
+    # last bar's close (D1 frame here closes a day after open).
+    ok = build_mtf_frame(frames, as_of=idx[-1] + pd.Timedelta(days=1))
     assert len(ok) > 0

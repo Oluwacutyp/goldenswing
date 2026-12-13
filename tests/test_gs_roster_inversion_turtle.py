@@ -94,11 +94,12 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
 # producer now selects the nearest confirmed swing in
 # [0.50, 1.50]x ATR or abstains.  Re-measured on this OANDA
 # window: 1070 trades, +138.3R, PF 1.22, halves +36.4/+101.9.
+# Re-measured 2026-12-12 battery under replay parity.
 RECORDED = {
-    "inversion": {"trades": 1070, "total_r": 138.3, "pf": 1.22,
-                  "h1": 36.4, "h2": 101.9},
-    "turtle_soup": {"trades": 78, "total_r": 2.1, "pf": 1.07,
-                    "h1": -0.0, "h2": 2.1},
+    "inversion": {"trades": 1070, "total_r": 224.3, "pf": 1.40,
+                  "h1": 72.6, "h2": 151.8},
+    "turtle_soup": {"trades": 78, "total_r": 4.3, "pf": 1.16,
+                    "h1": 1.1, "h2": 3.2},
 }
 
 

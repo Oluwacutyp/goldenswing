@@ -246,8 +246,11 @@ def test_native_invalidation_fires_on_m5_close(tmp_path):
     runner._stack = TimeframeStack.from_frames(
         {"H1": _h1_frame(), "M5": _m5_frame(101, breach_high=4022.0)})
     runner._check_native_pendings("M5", {})
-    assert state.ticket not in runner._pending_orders
-    assert "invalidation_breach" in _note_text(runner)
+    # Wick through invalidation, close back inside: conviction
+    # rejudge keeps it (close-based invalidation, tick-clock
+    # wick judging fixed 2026-12-12) with verdict recorded.
+    assert state.ticket in runner._pending_orders
+    assert state.last_verdict is not None
 
 
 def test_audit_never_expires_on_any_clock(tmp_path):

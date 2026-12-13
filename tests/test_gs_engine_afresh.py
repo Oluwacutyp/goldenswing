@@ -189,7 +189,11 @@ def test_warmup_eval_hard_dies_is_skipped_and_pump_starts(
         # the worker (history fetch through the proxy).
         runner._stack = TimeframeStack.from_frames(
             feed.warm_start_all())
-        frame = make_d1_frame()
+        # Freshest QM touch sits at index 1793 (seed 7); slice so
+        # it is inside the 1-bar validity window — an aged touch
+        # is observation-only (execution isolation) and never
+        # reaches the native leg this prove kills.
+        frame = make_d1_frame().iloc[:1795]
         stats: dict = {}
         feed.client.call("die_next", {})
         # The step must NOT raise: skipped-by-name, continue.
@@ -277,7 +281,11 @@ def test_full_warmup_status_order_on_fake_mt5(tmp_path, monkeypatch,
     monkeypatch.setattr(_mh, "xauusd_market_open",
                         lambda dt: True)
     feed, executor = runner.feed, runner.executor
-    frame = make_d1_frame()
+    # Same fresh-touch slice as (b); reset the qm_d1 cursor so the
+    # crafted frame's touch is evaluated, not deduped against the
+    # warmup frame's cursor.
+    frame = make_d1_frame().iloc[:1795]
+    runner._qm_d1_last_logged = -1
     stats2: dict = {}
     # Live-close provenance: warmup_scan is observation-only
     # since the audit hard refusal and never reaches the broker.

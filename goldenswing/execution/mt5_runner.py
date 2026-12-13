@@ -2439,14 +2439,10 @@ class MT5Runner:
         self._levels_qm_disabled_noted: bool = False
         # Registered earners (owner order 2026-12-12): measured
         # composition shapes live on desk-native routes.
-        for _earner in ("owner_shape", "breaker_seq",
-                        "two_touch_seq", "mm_displacement",
-                        "kijun_bounce", "double_top",
-                        "sweep_reclaim_a", "rectangle_dn_bias",
-                        "diamond_dn", "abcd_loose_bias",
-                        "trend_breakout_hold",
-                        "trend_combined_choch",
-                        "trend_ema_bounce_trail"):
+        # Every registered earner, from the registry itself — a
+        # hardcoded list here left 56 earners dead live (route
+        # failed on the missing cursor attr every close).
+        for _earner in self._EARNERS:
             setattr(self, f"_{_earner}_last_logged", -1)
             setattr(self, f"_{_earner}_disabled_noted", False)
         # Journal-derived restart idempotency (afresh: no sidecar,
@@ -10966,7 +10962,8 @@ class MT5Runner:
                 _idle, _entry = _finalize_narrative_exit(
                     _narr_state, reason=reason, final_r=float(pnl_r),
                     partials=partials or None,
-                    pnl_dollars=float(pnl_money), exit_price=float(price))
+                    pnl_dollars=float(pnl_money or 0.0),
+                    exit_price=float(price))
                 self.journal.log_note(
                     f"mt5 narrative STATE 7 EXIT: "
                     f"{_entry.get('exit_reason', reason)} "
@@ -28660,7 +28657,7 @@ class MT5Runner:
                                 instrument=self.cfg.symbol)
             out: list[dict] = []
             last_index = len(frame) - 1
-            cursor = int(getattr(self, cursor_attr))
+            cursor = int(getattr(self, cursor_attr, -1))
             for cand in pb.candidates(ctx):
                 if cand.signal_index <= cursor:
                     continue  # already evaluated on an earlier scan

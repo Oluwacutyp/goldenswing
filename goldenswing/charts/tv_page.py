@@ -291,9 +291,15 @@ function build(el, cfg, opts){
       pane.setHeight(Math.round((cfg.height || 600) * 0.16));
       const vol = chart.addSeries(LWC.HistogramSeries, {
         priceLineVisible: false, lastValueVisible: false,
+        priceScaleId: 'volume',
       }, 1);
       vol.setData(cfg.volume);
-      vol.priceScale().applyOptions({visible: false});
+      // vol.priceScale() throws "Value is null" for a pane-1
+      // series on the default scale (LWC 5.0.8) — the whole
+      // chart died blank. Name the scale and address it via
+      // the chart instead.
+      chart.priceScale('volume', 1).applyOptions(
+        {visible: false});
       out.volume = vol;
     } else {
       const vol = chart.addSeries(LWC.HistogramSeries, {

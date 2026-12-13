@@ -358,7 +358,7 @@ class RenderTests(unittest.TestCase):
         base = render_daily_recap(desk_stats())
         with_t = render_daily_recap(desk_stats(**target_prog()))
         self.assertNotEqual(base, with_t)
-        band = (0.315, 0.60, 0.302, 0.318)
+        band = (0.315, 0.60, 0.20, 0.25)  # recap strip moved in design pass
         self.assertLess(_ink_near_edge(base, band), 200)
         self.assertGreater(_ink_near_edge(with_t, band), 800)
 

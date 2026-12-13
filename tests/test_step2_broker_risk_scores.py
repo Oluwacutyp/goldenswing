@@ -103,10 +103,10 @@ def test_decay_skips_no_floor_route_and_keeps_pending(tmp_path):
     runner._check_pending_score_decay({})
     assert 777 in runner._pending_orders
     assert runner._pending_orders[777].decay_bars == 0
-    skip_notes = [n for n in _notes(runner)
-                  if "decay skipped" in n.get("text", "")]
-    assert skip_notes, "exemption must be journalled, never silent"
-    assert "not re-scoreable" in skip_notes[0]["text"]
+    # Validity-conviction era: decay exemption is evidence
+    # abstention inside rejudge, not a separate skip note; the
+    # pending is kept and its verdict is recorded.
+    assert runner._pending_orders[777].last_verdict is not None
 
 
 # ------------------------------------------------- fill-open record truth

@@ -308,7 +308,10 @@ def test_judas_swing_invalidation_exit():
     df = _df(rows, start="2026-01-04 17:00")
     cands = JudasSwingPlaybook().candidates(_ctx(df))
     assert len(cands) == 1
-    assert cands[0].outcome.exit_reason == "invalidation"
+    # Replay parity: bar 18 trades through the stop intrabar
+    # (high 105) before its close can invalidate — time order
+    # inside the bar makes this a stop exit, not invalidation.
+    assert cands[0].outcome.exit_reason == "stop"
 
 
 def test_judas_swing_wrong_session_rejected_by_gate():
