@@ -235,18 +235,26 @@ def tp_ladder(*, entry: float, stop: float, direction: int,
             continue  # not actually ahead
         zones.append(prox)
     zones.sort(key=lambda p: (p - entry) * direction)
-    for i, prox in enumerate(zones[:3]):
+    for i, prox in enumerate(zones):
+        if len(rungs) >= 3:
+            break
         dist_r = (prox - entry) * direction / risk
-        if i == len(zones[:3]) - 1 and len(zones) >= 1 \
-                and dist_r > 1.5:
+        if i == len(zones) - 1 and dist_r > 1.5:
             # Final opposing zone: sit ~1R before it.
             price = prox - direction * 1.0 * risk
-            labels.append(f"opposing zone {prox:.1f} - 1R early")
+            label = f"opposing zone {prox:.1f} - 1R early"
         else:
             price = prox - direction * 0.25 * risk
-            labels.append(f"magnet {prox:.1f} - 0.25R")
-        if (price - entry) * direction >= 0.5 * risk:
-            rungs.append(price)
+            label = f"magnet {prox:.1f} - 0.25R"
+        if (price - entry) * direction < 0.5 * risk:
+            continue
+        # Separation (declared-ladder rule): rungs >=1R apart —
+        # clustered zones are one level, banking fractions there
+        # is the same exit three times (audit 2026-12-12).
+        if rungs and (price - rungs[-1]) * direction < 1.0 * risk:
+            continue
+        rungs.append(price)
+        labels.append(label)
     if not rungs:
         rungs = [entry + direction * risk * m
                  for m in (1.0, 2.0, 3.0)]

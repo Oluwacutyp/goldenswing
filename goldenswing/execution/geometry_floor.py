@@ -113,17 +113,26 @@ def _finite(value) -> float | None:
     return out if math.isfinite(out) else None
 
 
-def _first_target(targets) -> float | None:
-    """First declared target price, else None (no target)."""
+def _nearest_target(targets, entry: float, direction: int):
+    """(nearest target ahead, any declared) — the floor measures
+    the NEAREST declared target in the trade direction, never
+    targets[0]: producers do not guarantee ordering, and a far
+    first target must not pass a nearest target inside noise
+    (audit 2026-12-12).  None ahead + declared = every target
+    is wrong-side."""
     if targets is None:
-        return None
+        return None, False
     try:
         seq = list(targets)
     except TypeError:
-        return _finite(targets)
-    if not seq:
-        return None
-    return _finite(seq[0])
+        seq = [targets]
+    vals = [v for v in (_finite(t) for t in seq) if v is not None]
+    if not vals:
+        return None, False
+    ahead = [v for v in vals if (v - entry) * direction > 0]
+    if not ahead:
+        return None, True
+    return min(ahead, key=lambda v: (v - entry) * direction), True
 
 
 def assess_geometry(*, entry, invalidation, targets=None,
@@ -174,7 +183,7 @@ def assess_geometry(*, entry, invalidation, targets=None,
         # carry BOTH numbers that refused it (invalidation/ATR
         # and target/ATR vs their floors), not only the leg
         # that tripped first.
-        _tgt_f = _first_target(targets)
+        _tgt_f, _declared = _nearest_target(targets, entry_f, d)
         _tgt_signed = ((_tgt_f - entry_f) * d
                        if _tgt_f is not None else None)
         return GeometryAssessment(
@@ -190,8 +199,8 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    f"{inv_signed:.2f} = {inv_x:.2f}x ATR < "
                    f"{MIN_INVALIDATION_ATR:.2f}x ATR — the stop "
                    "fits inside noise, no order")
-    tgt_f = _first_target(targets)
-    if tgt_f is None:
+    tgt_f, _declared = _nearest_target(targets, entry_f, d)
+    if tgt_f is None and not _declared:
         return GeometryAssessment(
             refused=False, atr=atr_f, inv_distance=inv_signed,
             inv_x=inv_x, range_distance=inv_signed,
@@ -200,14 +209,14 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    f"= {inv_x:.2f}x ATR >= "
                    f"{MIN_INVALIDATION_ATR:.2f}x ATR; no declared "
                    "target (target check skipped)")
-    tgt_signed = (tgt_f - entry_f) * d
-    if tgt_signed <= 0:
+    if tgt_f is None:
         return GeometryAssessment(
             refused=True, atr=atr_f, inv_distance=inv_signed,
-            inv_x=inv_x, tgt_distance=tgt_signed,
+            inv_x=inv_x,
             detail="geometry floor: target does not pay in the "
-                   f"trade direction (entry {entry_f}, target "
-                   f"{tgt_f}, direction {d:+d}) — no order")
+                   f"trade direction (entry {entry_f}, direction "
+                   f"{d:+d}) — no order")
+    tgt_signed = (tgt_f - entry_f) * d
     tgt_x = tgt_signed / atr_f
     range_x = inv_x + tgt_x
     if tgt_x < MIN_TARGET_ATR:
