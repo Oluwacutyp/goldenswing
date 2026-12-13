@@ -115,6 +115,62 @@ def test_probe_and_backtest_rosters_derive_from_registry():
         EXECUTE_PLAYBOOK_NAMES)
 
 
+_TEXT_SUFFIXES = {
+    ".py", ".md", ".txt", ".toml", ".cfg", ".ini", ".yaml",
+    ".yml", ".json", ".jsonl", ".rs", ".go", ".js", ".ts",
+    ".html", ".mq5", ".mod", ".lock", ".csv", ".gitignore", "",
+}
+_SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "venv",
+              "node_modules", "target"}
+
+
+def _conflict_marker_hits(root):
+    # Markers built at runtime so this file never carries a
+    # literal one and trips its own guard.  A bare seven-equals
+    # line is a legal Markdown setext underline, so it counts
+    # only in conflict context (same file also carries an
+    # angle/diff3 marker — every real conflict does).
+    hard = tuple(c * 7 for c in "<>|")
+    soft = "=" * 7
+    hits = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.suffix not in _TEXT_SUFFIXES:
+            continue
+        if _SKIP_DIRS & set(p.relative_to(root).parts):
+            continue
+        lines = p.read_text(errors="ignore").splitlines()
+        flagged = [(i, ln) for i, ln in enumerate(lines, 1)
+                   if ln.startswith(hard)
+                   and (len(ln) == 7 or ln[7] in " \t")]
+        if flagged:
+            flagged += [(i, ln) for i, ln in enumerate(lines, 1)
+                        if ln.rstrip() == soft]
+        hits += [f"{p.relative_to(root)}:{i}: {ln.strip()}"
+                 for i, ln in sorted(flagged)]
+    return hits
+
+
+def test_no_conflict_markers_in_tracked_text():
+    # Conflict markers reached main twice via cherry-pick ship
+    # (README count line, 2026-12-13).  Unresolved-merge text
+    # in any tracked text file fails here, loudly, at ship.
+    hits = _conflict_marker_hits(ROOT)
+    assert not hits, "unresolved conflict markers:\n" + \
+        "\n".join(hits)
+
+
+def test_conflict_marker_scanner_catches_planted(tmp_path):
+    bad = tmp_path / "README.md"
+    bad.write_text("\n".join([
+        "before", "<" * 7 + " HEAD", "ours", "=" * 7,
+        "theirs", ">" * 7 + " abc123 (lane)", "after", ""]))
+    hits = _conflict_marker_hits(tmp_path)
+    assert [h.split(":")[1] for h in hits] == ["2", "4", "6"]
+    # Setext underline alone is not a conflict.
+    bad.write_text("Title\n" + "=" * 7 + "\nbody\n")
+    assert _conflict_marker_hits(tmp_path) == []
+
+
 def test_evidence_surface_family_words_cover_census():
     families = set(RECORDED_ONLY_REASONS) | set(CENSUS_READ_NAMES)
     assert families <= set(_FAMILY_WORDS), (
