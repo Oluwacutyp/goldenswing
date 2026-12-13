@@ -59,6 +59,7 @@ returns [] — hierarchy cannot be measured, never guessed.
 """
 from __future__ import annotations
 
+import hashlib
 from typing import ClassVar
 
 import numpy as np
@@ -128,6 +129,48 @@ class _F:
 
     def closed_idx(self, t):
         return int(np.searchsorted(self.end, t, side="right")) - 1
+
+
+# -- shared frame-prep cache (perf lane 2026-12-12) ----------------
+# Every hierarchy earner is a fresh instance on every close, and
+# each rebuilt identical _F frames (EMA200 + Heikin Ashi over up
+# to 10k M5 bars), identical M1/M5 BOS events, and identical
+# candle-taxonomy scans — 39 earners, same frames, same close.
+# Cache keyed by a content hash of time+OHLC (a revised forming
+# bar changes the hash, so no stale prep can be served), bounded
+# so memory stays flat on the 2GB box.  Cached objects are only
+# ever read by the setup collectors.
+_PREP_CACHE: dict = {}
+_PREP_CACHE_MAX = 32
+
+
+def _frame_key(tf, df):
+    h = hashlib.blake2b(digest_size=16)
+    h.update(tf.encode())
+    h.update(pd.DatetimeIndex(df["time"]).asi8.tobytes())
+    for col in ("open", "high", "low", "close"):
+        h.update(df[col].to_numpy(float).tobytes())
+    return h.hexdigest()
+
+
+def _cached(key, build):
+    hit = _PREP_CACHE.get(key)
+    if hit is not None:
+        return hit
+    if len(_PREP_CACHE) >= _PREP_CACHE_MAX:
+        _PREP_CACHE.clear()
+    val = build()
+    _PREP_CACHE[key] = val
+    return val
+
+
+def _prep_frame(tf, df):
+    return _cached(("F", _frame_key(tf, df)), lambda: _F(tf, df))
+
+
+def _prep_bos(f: _F):
+    return _cached(("bos", _frame_key(f.tf, f.df)),
+                   lambda: bos_events(f.df))
 
 
 def fib_setups(m15: _F):
@@ -401,18 +444,26 @@ def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
         o, h, lo, c = f.ha
     else:
         o, h, lo, c = f.o, f.h, f.lo, f.c
+
+    def _scan():
+        return [(i, name, d)
+                for i in range(210, len(f.c))
+                for name, d in patterns_at(
+                    o, h, lo, c, float(atr[i]), i)]
+
+    hits = _cached(("candle", _frame_key(f.tf, f.df), ha_candles),
+                   _scan)
     out = []
-    for i in range(210, len(f.c)):
-        for name, d in patterns_at(o, h, lo, c, float(atr[i]), i):
-            if name != pattern or d == 0:
-                continue
-            if d > 0:
-                stop = float(f.lo[max(0, i - 2):i + 1].min()
-                             - 0.1 * atr[i])
-            else:
-                stop = float(f.h[max(0, i - 2):i + 1].max()
-                             + 0.1 * atr[i])
-            out.append((f.end[i], int(d), stop, float(f.c[i])))
+    for i, name, d in hits:
+        if name != pattern or d == 0:
+            continue
+        if d > 0:
+            stop = float(f.lo[max(0, i - 2):i + 1].min()
+                         - 0.1 * atr[i])
+        else:
+            stop = float(f.h[max(0, i - 2):i + 1].max()
+                         + 0.1 * atr[i])
+        out.append((f.end[i], int(d), stop, float(f.c[i])))
     return out
 
 
@@ -593,12 +644,12 @@ class _HierarchyBase(Playbook):
                 continue
             if tf in tail and len(df) > tail[tf]:
                 df = df.iloc[-tail[tf]:].reset_index(drop=True)
-            fr[tf] = _F(tf, df)
+            fr[tf] = _prep_frame(tf, df)
         m5 = fr["M5"]
-        bos1 = bos_events(fr["M1"].df) if "M1" in fr else []
+        bos1 = _prep_bos(fr["M1"]) if "M1" in fr else []
         bos1_t = np.array([fr["M1"].end[i] for i, _ in bos1]) \
             if bos1 else np.array([], dtype="datetime64[ns]")
-        bos5 = bos_events(m5.df) \
+        bos5 = _prep_bos(m5) \
             if self.trigger_kind == "m5_bos" else []
         bos5_t = np.array([m5.end[i] for i, _ in bos5]) \
             if bos5 else np.array([], dtype="datetime64[ns]")

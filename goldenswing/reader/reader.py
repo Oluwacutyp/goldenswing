@@ -32,6 +32,22 @@ from .state import (
 )
 
 
+def _latest_active(items, n):
+    """Latest ``n`` active items, newest first.  Items are appended
+    in created_at order, so a reverse scan collecting actives is
+    exactly ``sorted(active, key=created_at, reverse=True)[:n]``
+    (stable sort keeps append order among equal created_at; the
+    reverse scan reverses those ties — created_at ties cannot
+    occur: at most one FVG and one OB are created per bar)."""
+    out = []
+    for it in reversed(items):
+        if it.active:
+            out.append(it)
+            if len(out) == n:
+                break
+    return out
+
+
 @dataclass
 class ReaderConfig:
     fractal_n: int = 2            # bars each side for a fractal swing
@@ -263,6 +279,27 @@ class MarketReader:
                 sess_hi = max(sess_hi, float(high[t]))
                 sess_lo = min(sess_lo, float(low[t]))
 
+            # -- 6b. compaction (perf lane 2026-12-12) ----------------------
+            # Inactive structures never reactivate (swept/cleared/
+            # mitigated/flip-off are monotonic), so dropping them
+            # from the running lists changes no state: earlier
+            # snapshots hold their own lists of the same objects.
+            # Without this every bar rescans every structure ever
+            # created — quadratic on a 10k-bar M5 frame.
+            if t % 128 == 127:
+                pools[:] = [p for p in pools if p.active]
+                fvgs[:] = [g for g in fvgs if g.active]
+                obs[:] = [o for o in obs if o.active]
+                flips[:] = [f for f in flips if f.active]
+                for _sw in (swing_highs, swing_lows):
+                    _keep_from = 0
+                    while (_keep_from < len(_sw) - 8
+                           and _sw[_keep_from].index
+                           < t - cfg.range_lookback):
+                        _keep_from += 1
+                    if _keep_from:
+                        del _sw[:_keep_from]
+
             # -- 7. snapshot -------------------------------------------------
             d_bias, d_trend, d_sh, d_sl = snap_by_day.get(
                 bar_day[t], (0, "range", None, None))
@@ -442,10 +479,8 @@ class MarketReader:
             pools_below=below,
             last_sweep=last_sweep,
             sweep_age=(t - last_sweep.index) if last_sweep else None,
-            active_fvgs=sorted((g for g in fvgs if g.active),
-                               key=lambda g: g.created_at, reverse=True)[:8],
-            active_obs=sorted((o for o in obs if o.active),
-                              key=lambda o: o.created_at, reverse=True)[:8],
+            active_fvgs=_latest_active(fvgs, 8),
+            active_obs=_latest_active(obs, 8),
             range_high=r_hi,
             range_low=r_lo,
             eq_position=eq,

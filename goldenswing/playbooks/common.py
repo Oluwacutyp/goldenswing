@@ -165,17 +165,26 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     """
     h = np.asarray(high, dtype=float)
     l = np.asarray(low, dtype=float)
-    highs: list[tuple[int, float]] = []
-    lows: list[tuple[int, float]] = []
     lo = max(n, up_to - lookback)
     hi = min(up_to, len(h) - n - 1)
-    for i in range(lo, hi + 1):
-        if float(h[i]) > float(np.max(h[i - n:i])) \
-                and float(h[i]) > float(np.max(h[i + 1:i + n + 1])):
-            highs.append((i, float(h[i])))
-        if float(l[i]) < float(np.min(l[i - n:i])) \
-                and float(l[i]) < float(np.min(l[i + 1:i + n + 1])):
-            lows.append((i, float(l[i])))
+    if hi < lo or n < 1:
+        return [], []
+    # Vectorized (perf lane 2026-12-12): the same strict
+    # comparisons against each of the n bars either side, as
+    # shifted-array masks — exact float compares, identical set.
+    core_h = h[lo:hi + 1]
+    core_l = l[lo:hi + 1]
+    hi_ok = np.ones(len(core_h), dtype=bool)
+    lo_ok = np.ones(len(core_l), dtype=bool)
+    for k in range(1, n + 1):
+        hi_ok &= core_h > h[lo - k:hi + 1 - k]
+        hi_ok &= core_h > h[lo + k:hi + 1 + k]
+        lo_ok &= core_l < l[lo - k:hi + 1 - k]
+        lo_ok &= core_l < l[lo + k:hi + 1 + k]
+    highs = [(int(i + lo), float(h[i + lo]))
+             for i in np.flatnonzero(hi_ok)]
+    lows = [(int(i + lo), float(l[i + lo]))
+            for i in np.flatnonzero(lo_ok)]
     return highs, lows
 
 

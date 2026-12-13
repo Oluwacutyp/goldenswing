@@ -77,17 +77,37 @@ def direction_series(df: pd.DataFrame) -> np.ndarray:
 def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
     """Fractal swings; returns (_idx, price, kind) kind +1 high/-1 low.
     A swing at i is only knowable at i+w (causality handled by caller
-    requiring i+w <= decision bar)."""
+    requiring i+w <= decision bar).
+
+    Vectorized (perf lane 2026-12-12): identical comparisons to the
+    per-bar loop — strict vs the w left bars, non-strict vs the w
+    right bars — evaluated as shifted-array masks.  Exact float
+    comparisons, no arithmetic, so the swing set is bit-identical.
+    """
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    n = len(high)
+    if n <= 2 * w or w < 1:
+        return []
+    core_h = high[w:n - w]
+    core_l = low[w:n - w]
+    hi_ok = np.ones(len(core_h), dtype=bool)
+    lo_ok = np.ones(len(core_l), dtype=bool)
+    for k in range(1, w + 1):
+        hi_ok &= core_h > high[w - k:n - w - k]
+        hi_ok &= core_h >= high[w + k:n - w + k]
+        lo_ok &= core_l < low[w - k:n - w - k]
+        lo_ok &= core_l <= low[w + k:n - w + k]
     out = []
-    for i in range(w, len(high) - w):
-        if high[i] == high[i - w:i + w + 1].max() and \
-                (high[i] > high[i - w:i]).all() and \
-                (high[i] >= high[i + 1:i + w + 1]).all():
-            out.append((i, float(high[i]), 1))
-        if low[i] == low[i - w:i + w + 1].min() and \
-                (low[i] < low[i - w:i]).all() and \
-                (low[i] <= low[i + 1:i + w + 1]).all():
-            out.append((i, float(low[i]), -1))
+    hi_idx = np.flatnonzero(hi_ok) + w
+    lo_idx = np.flatnonzero(lo_ok) + w
+    # Merge in bar order; a bar that is both appends high first,
+    # exactly as the loop did.
+    merged = sorted(
+        [(int(i), float(high[i]), 1) for i in hi_idx]
+        + [(int(i), float(low[i]), -1) for i in lo_idx],
+        key=lambda r: (r[0], -r[2]))
+    out.extend(merged)
     return out
 
 
