@@ -572,7 +572,13 @@ def _tail_records(journal, n: int = _TAIL_RECORDS) -> list[dict]:
 
 
 def _today_utc() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+    """Today's NY trading-day date (name kept for callers):
+    Sunday evening is already Monday; UTC midnight must not
+    split the evening session's P&L (dayroll lane)."""
+    from ..live.market_hours import trading_day
+    day = trading_day()
+    return day.isoformat() if day is not None else \
+        datetime.now(timezone.utc).date().isoformat()
 
 
 def _open_position_lines(ctx: CommandContext) -> list[str]:
@@ -650,8 +656,8 @@ def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
               if t.get("pnl_money") is not None]
     day_pnl = sum(_known)
     day_pnl_unknown = len(todays) - len(_known)
-    lines += ["", fmt_section("📅", "Today (UTC)"),
-              f"today (UTC): {len(todays)} closed, "
+    lines += ["", fmt_section("📅", "Today (trading day)"),
+              f"today (trading day): {len(todays)} closed, "
               f"{fmt_r(day_r)} "
               f"({fmt_pnl(day_pnl, day_pnl_unknown)})"]
     last_open = None
@@ -1234,7 +1240,7 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
     if ctx.journal is None:
         lines += ["## Results", "", "(no journal attached — no trade stats)", ""]
     else:
-        _today = datetime.now(timezone.utc).date().isoformat()
+        _today = _today_utc()
         stats = report_bundle(ctx.journal, _today)
         book = stats.get("book", {}) or {}
         lines += ["## Results (from journal)", "",

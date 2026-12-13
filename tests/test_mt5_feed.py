@@ -146,8 +146,10 @@ def test_closed_bar_close_floor():
         "2026-10-14 10:00", tz="UTC")
     assert MT5Feed.closed_bar_close("M15", t) == pd.Timestamp(
         "2026-10-14 10:15", tz="UTC")
+    # D1 closes 17:00 ET on its session day (dayroll lane):
+    # latest closed D1 on Oct 14 daytime is Oct 13 21:00Z.
     assert MT5Feed.closed_bar_close("D1", t) == pd.Timestamp(
-        "2026-10-14 00:00", tz="UTC")
+        "2026-10-13 21:00", tz="UTC")
 
 
 def test_tick_pump_dedupes_identical_ticks():

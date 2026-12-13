@@ -1,6 +1,7 @@
 """Entry gates for the live order path (base orders only).
 
-- Trade-count caps (per UTC day / hour),
+- Trade-count caps (per NY trading day / hour — the daily cap
+  rolls at the 18:00 ET open, never at UTC midnight mid-session),
 - cooldowns after a close (per outcome),
 - fingerprint dedup (the same trigger event cannot place twice).
 
@@ -21,6 +22,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from ..live.market_hours import trading_day
 from ..reader.session_timeframes import session_of
 
 #: Session size multipliers (owner's session_multipliers mapped onto
@@ -79,6 +81,24 @@ def _sanitize_config(cfg: EntryGateConfig) -> EntryGateConfig:
         fingerprint_ttl_sec=ttl if ttl > 0 else d.fingerprint_ttl_sec)
 
 
+def _trading_day_key(now: float) -> str:
+    """Daily-cap bucket: the NY trading day ``now`` belongs to.
+
+    UTC midnight falls mid-session (one hour after the Sunday
+    open in winter), so a UTC-date bucket refunded the daily
+    cap mid-trading-day and split Sunday evening across two
+    buckets (dayroll lane 2026-12-13 — the risk guard's halt
+    had the same shape, monday2 lane).  A degenerate epoch
+    (out of datetime range) reads as its own bucket, never a
+    guessed day shared with real trades."""
+    try:
+        day = trading_day(
+            datetime.fromtimestamp(now, tz=timezone.utc))
+    except (OverflowError, OSError, ValueError):
+        day = None
+    return day.isoformat() if day is not None else f"bad:{now!r}"
+
+
 def _valid_now(now) -> bool:
     return isinstance(now, (int, float)) and math.isfinite(now)
 
@@ -130,7 +150,7 @@ class EntryGate:
         if not _valid_now(now):
             return False, "bad_clock"
         cfg = self.cfg
-        day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
+        day = _trading_day_key(now)
         hour = datetime.fromtimestamp(
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
         self._prune(now, day, hour)
@@ -161,7 +181,7 @@ class EntryGate:
                     trigger_key: str = "") -> None:
         if not _valid_now(now):
             return
-        day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
+        day = _trading_day_key(now)
         hour = datetime.fromtimestamp(
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
         self._prune(now, day, hour)

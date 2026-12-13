@@ -377,12 +377,16 @@ def detect_fvgs(frame) -> list[dict]:
 
 # ------------------------------------------------------------ session levels
 def _day_groups(frame) -> list[tuple[object, int, int]]:
-    """(UTC date, first bar, last bar) per calendar day."""
+    """(trading-day date, first bar, last bar) per NY trading
+    day.  UTC-calendar grouping made Sunday evening a stub
+    "Sunday" session completed at UTC midnight and cut it out
+    of Monday's levels (dayroll lane 2026-12-13)."""
+    from ..live.day_context import trading_day_keys
     idx = frame.index
     days: list[tuple[object, int, int]] = []
     cur = None
-    for i, ts in enumerate(idx):
-        d = pd.Timestamp(ts).date()
+    for i, key in enumerate(trading_day_keys(idx)):
+        d = key.date() if key is not None else None
         if d != cur:
             days.append((d, i, i))
             cur = d
@@ -394,8 +398,8 @@ def _day_groups(frame) -> list[tuple[object, int, int]]:
 def session_levels(frame, *, count: int = 2) -> list[dict]:
     """Named levels of the last ``count`` COMPLETED sessions.
 
-    A UTC day is completed only when the frame holds a bar from a
-    later day — the levels of the day still forming are never
+    A trading day is completed only when the frame holds a bar
+    from a later day — the levels of the day still forming are never
     presented as finished.  Each level carries the weekday name
     the owner reads on the chart ("Friday H", "Thursday L").
     """

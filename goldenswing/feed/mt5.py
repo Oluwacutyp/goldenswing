@@ -1663,15 +1663,17 @@ class MT5Feed:
     def closed_bar_close(tf: str, tick_time) -> pd.Timestamp:
         """Close of the latest bar that had CLOSED by ``tick_time``.
 
-        MT5 bars align to UTC boundaries: an H1 bar opens on the hour
-        and closes on the next hour, so the latest closed H1 close is
-        ``tick_time`` floored to the hour.  D1 floors to midnight UTC.
-        W1 floors to this week's Monday (the close of last week's
-        bar); MN1 floors to the first of this month (the close of
-        last month's bar).  Same UTC-boundary convention as D1.
-        The runner compares this against its per-TF last-processed
-        close to detect new closed bars — from tick time, never from
-        a poll timer.
+        Intraday bars up to H1 align to UTC boundaries.  The
+        server-stamped frames do not: H4 opens 17:00/21:00/
+        01:00... ET, D1 closes 17:00 ET on its session day,
+        W1's period ends Sunday 17:00 ET (server midnight),
+        MN1's at 17:00 ET on the month's last calendar day.
+        The old UTC floors (D1 midnight, W1 Monday 00:00, MN1
+        month-start 00:00) released forming bars as closed
+        hours after they opened — the Monday-open lane fixed
+        the runner's due logic stamp-side; this helper now
+        agrees (dayroll lane 2026-12-13).  H2/M3 are derived
+        engine frames on UTC alignment and keep UTC floors.
         """
         try:
             ts = pd.Timestamp(tick_time)
@@ -1681,22 +1683,52 @@ class MT5Feed:
             ) from exc
         if pd.isna(ts):
             raise ValueError("closed_bar_close NaT tick_time")
-        if tf == "D1":
-            return ts.floor("D")
-        if tf == "W1":
-            # Monday 00:00 UTC of this week (floor("W-MON") is
-            # rejected: non-fixed frequency).
-            return ts.normalize() - pd.Timedelta(days=ts.weekday())
-        if tf == "MN1":
-            # First of this month, 00:00 UTC (floor("MS") rejected:
-            # non-fixed frequency).
-            return ts.replace(day=1, hour=0, minute=0, second=0,
-                              microsecond=0, nanosecond=0)
+        if tf in ("H4", "D1", "W1", "MN1"):
+            from datetime import datetime, time, timedelta, timezone
+            from zoneinfo import ZoneInfo
+            ny_tz = ZoneInfo("America/New_York")
+            aware = ts.to_pydatetime()
+            if aware.tzinfo is None:
+                aware = aware.replace(tzinfo=timezone.utc)
+            ny = aware.astimezone(ny_tz)
+            if tf == "H4":
+                anchor = ny.replace(hour=17, minute=0, second=0,
+                                    microsecond=0)
+                if anchor > ny:
+                    anchor -= timedelta(days=1)
+                steps = int((ny - anchor).total_seconds()) // (4 * 3600)
+                close = anchor + timedelta(hours=4 * steps)
+            elif tf == "D1":
+                from ..live.market_hours import last_market_close
+                last = last_market_close(aware)
+                if last is None:
+                    raise ValueError(
+                        "closed_bar_close D1 degenerate clock")
+                session_day = last.astimezone(ny_tz).date()
+                close = datetime.combine(session_day, time(17, 0),
+                                         tzinfo=ny_tz)
+            elif tf == "W1":
+                sunday = ny.date() - timedelta(
+                    days=(ny.weekday() + 1) % 7)
+                close = datetime.combine(sunday, time(17, 0),
+                                         tzinfo=ny_tz)
+                if close > ny:
+                    close -= timedelta(days=7)
+            else:  # MN1
+                import calendar as _cal
+                last_day = _cal.monthrange(ny.year, ny.month)[1]
+                close = datetime.combine(
+                    ny.date().replace(day=last_day), time(17, 0),
+                    tzinfo=ny_tz)
+                if close > ny:
+                    prev = ny.date().replace(day=1) - timedelta(days=1)
+                    close = datetime.combine(prev, time(17, 0),
+                                             tzinfo=ny_tz)
+            return pd.Timestamp(close.astimezone(timezone.utc))
         if tf not in TF_MINUTES:
             raise ValueError(f"closed_bar_close unknown TF {tf!r}")
         minutes = TF_MINUTES[tf]
         return ts.floor(f"{int(minutes)}min")
-
 
 def _valid_tick(tick) -> bool:
     if not isinstance(tick, dict):

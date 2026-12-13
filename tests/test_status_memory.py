@@ -125,7 +125,7 @@ def test_status_makes_no_full_journal_load(tmp_path, monkeypatch):
     router = mt5_router(OWNER)
     result, _ = router.dispatch(_update("/status"), _ctx(j, tmp_path))
     assert calls["n"] == 0
-    assert "Today (UTC)" in result.text
+    assert "Today (trading day)" in result.text
     assert "closed trades  1" in result.text
 
 
@@ -222,7 +222,7 @@ def test_status_names_failure_with_live_positions(tmp_path):
     t = result.text
     assert "#7 fvg_midline LONG" in t  # live position still shows
     assert t.count("out of memory") == 1  # the note, exactly once
-    assert "today (UTC): unknown — trade journal unreadable" in t
+    assert "today (trading day): unknown — trade journal unreadable" in t
 
 
 # ------------------------------------------------------------ output identity

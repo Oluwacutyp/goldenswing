@@ -174,10 +174,12 @@ def test_closed_only_w1_mn1_calendar():
 
 def test_closed_bar_close_w1_mn1():
     ts = pd.Timestamp("2026-10-15 12:34", tz="UTC")  # a Thursday
+    # W1 period ends Sunday 17:00 ET, MN1 at 17:00 ET on the
+    # month's last calendar day (dayroll lane).
     assert MT5Feed.closed_bar_close("W1", ts) == \
-        pd.Timestamp("2026-10-12", tz="UTC")  # Monday
+        pd.Timestamp("2026-10-11 21:00", tz="UTC")
     assert MT5Feed.closed_bar_close("MN1", ts) == \
-        pd.Timestamp("2026-10-01", tz="UTC")
+        pd.Timestamp("2026-09-30 21:00", tz="UTC")
 
 
 # ------------------------------------------------------------- alignment

@@ -9,14 +9,36 @@ numbers are the audited ones, not a side counter's.
 from __future__ import annotations
 
 import math
-from datetime import date
+from datetime import datetime, timezone
+
+from ..live.market_hours import trading_day
 
 
 def _day_of(rec: dict) -> str | None:
+    """The NY trading day a journal record belongs to.
+
+    The old ``str(ts)[:10]`` bucket was the UTC calendar date:
+    Sunday-evening records (already Monday's trading day)
+    counted into Sunday, and every evening session split at
+    UTC midnight (dayroll lane 2026-12-13).  Unparseable stamps
+    are absent, never a guessed day."""
     if not isinstance(rec, dict):
         return None
-    ts = rec.get("ts") or rec.get("timestamp") or ""
-    return str(ts)[:10] or None
+    ts = rec.get("ts") or rec.get("timestamp")
+    if isinstance(ts, datetime):
+        parsed = ts
+    elif isinstance(ts, str) and ts:
+        try:
+            parsed = datetime.fromisoformat(
+                ts.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    day = trading_day(parsed)
+    return day.isoformat() if day is not None else None
 
 
 def _fin(x):
@@ -36,11 +58,15 @@ def build_daily_summary(*, day: str | None = None,
                         alerts_sent: int = 0) -> str:
     """Render the day's summary as plain text.
 
-    ``day`` defaults to today (UTC).  ``records`` are journal records;
-    only those stamped with ``day`` are counted.
+    ``day`` defaults to the current NY trading day (the old
+    default was the LOCAL calendar date despite the docstring
+    claiming UTC).  ``records`` are journal records; only those
+    whose stamp falls in trading day ``day`` are counted.
     """
-    day = day if isinstance(day, str) and day else \
-        date.today().isoformat()
+    if not (isinstance(day, str) and day):
+        current = trading_day()
+        day = (current.isoformat() if current is not None else
+               datetime.now(timezone.utc).date().isoformat())
     records = records if isinstance(records, (list, tuple)) else []
     todays = [r for r in records if _day_of(r) == day]
     opens = [r for r in todays if r.get("type") == "open"]

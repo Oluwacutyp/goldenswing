@@ -401,7 +401,12 @@ class SimClock:
         return self.now.to_pydatetime()
 
     def now_date(self) -> date:
-        return self.now.date()
+        # The guards' day is the NY trading day; injecting the
+        # sim UTC date reintroduced the mid-session roll the
+        # monday2 lane removed (dayroll lane).
+        from goldenswing.live.market_hours import trading_day
+        return trading_day(self.now.to_pydatetime()) \
+            or self.now.date()
 
 
 # ------------------------------------------------------------------- data

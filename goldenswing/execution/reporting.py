@@ -64,6 +64,21 @@ def _side(direction) -> str:
         "SHORT" if direction == -1 else "FLAT?"
 
 
+def _trading_day_of_ts(value) -> str | None:
+    """NY trading-day iso date of a journal stamp, or None.
+
+    Day surfaces key on the trading day (18:00 ET open), never
+    the UTC calendar date: UTC midnight splits the evening
+    session and Sunday evening is already Monday (dayroll
+    lane 2026-12-13)."""
+    ts = _parse_ts(value)
+    if ts is None:
+        return None
+    from ..live.market_hours import trading_day
+    day = trading_day(ts)
+    return day.isoformat() if day is not None else None
+
+
 def _ts_key(trade) -> str:
     ts = trade.get("closed_ts") if isinstance(trade, dict) else None
     return ts if isinstance(ts, str) else ""
@@ -151,7 +166,8 @@ def trade_book_scan(journal: TradeJournal, today: str
     Returns ``(closed_today, opens, bad_lines)``. ``closed_today``
     are the joined trade dicts (same shape as
     :func:`iter_paper_trades`) whose ``closed_ts`` falls on
-    ``today`` (a UTC date string); ``opens`` are the open records
+    ``today`` (a trading-day date string); ``opens`` are the
+    open records
     with no matching close. Memory is O(open trades + closed
     ids + today's closes), never O(journal) records: the scan
     keeps one record at a time plus the fold state. This is the helper
@@ -164,7 +180,8 @@ def trade_book_scan(journal: TradeJournal, today: str
     today = today if isinstance(today, str) else ""
     if _use_index(journal):
         todays = [t for t in _dict_rows(journal.index_closed_trades())
-                  if today and _ts_key(t)[:10] == today]
+                  if today and _trading_day_of_ts(
+                      t.get("closed_ts")) == today]
         todays.sort(key=_ts_key)
         bad = _exact_int(journal.index_bad_lines())
         return (todays, _dict_rows(journal.index_open_positions()),
@@ -179,7 +196,7 @@ def trade_book_scan(journal: TradeJournal, today: str
         opened = fold.add(r)
         ts = r.get("ts")
         if opened is not None and today \
-                and isinstance(ts, str) and ts[:10] == today:
+                and _trading_day_of_ts(ts) == today:
             todays.append(_join_open_close(opened, r))
     todays.sort(key=_ts_key)
     bad = _exact_int(getattr(journal, "last_read_bad_lines", 0))
@@ -286,7 +303,8 @@ def _scan(journal, *, today: str | None = None,
             per_pb.setdefault(str(t.get("playbook") or "?"),
                               _Agg()).add(t)
             book.add(t)
-            if today and _ts_key(t)[:10] == today:
+            if today and _trading_day_of_ts(
+                    t.get("closed_ts")) == today:
                 todays.append(t)
             if recent_n:
                 recent.append(t)
@@ -522,7 +540,7 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     lines = [
         f"# GoldenSwing recap — {_md(title)}",
         "",
-        f"Window (UTC): {_md(window_label)}",
+        f"Window: {_md(window_label)}",
         "",
     ]
     stats = _stats(trades)
@@ -584,8 +602,10 @@ def monthly_target_progress(journal: TradeJournal, day, *,
                             target: float) -> dict:
     """Month-to-date realized P&L vs the owner's monthly target.
 
-    The window is the UTC calendar month containing ``day``,
-    from its first instant through the end of ``day`` — computed
+    The window is the trading month containing ``day`` (its
+    first trading day opens 18:00 ET on the previous month's
+    last calendar day), through the end of trading day
+    ``day`` — computed
     with the SAME ``recap_trades`` + ``_stats`` machinery the
     daily recap renders, so the desk card, the recap image and
     the recap text can never disagree about the month's number.
@@ -597,9 +617,8 @@ def monthly_target_progress(journal: TradeJournal, day, *,
     live-config key); nothing here gates anything.
     """
     day = _coerce_day(day)
-    start = datetime(day.year, day.month, 1, tzinfo=timezone.utc)
-    end = datetime(day.year, day.month, day.day,
-                   tzinfo=timezone.utc) + timedelta(days=1)
+    from ..live.market_hours import trading_month_window
+    start, end = trading_month_window(day)
     trades = recap_trades(journal, since=start, until=end)
     stats = _stats(trades)
     pnl = _finite(stats.get("total_pnl")) or 0.0
@@ -616,7 +635,8 @@ def monthly_target_progress(journal: TradeJournal, day, *,
 
 def build_daily_recap(journal: TradeJournal, day, *,
                       monthly_target: float | None = None) -> str:
-    """Recap for one UTC calendar day (``day``: a ``date``).
+    """Recap for one NY trading day (``day``: a ``date``;
+    the day opens 18:00 ET the evening before).
 
     With ``monthly_target`` set (the owner's display-only live
     config), one line is appended: the month-to-date progress
@@ -624,12 +644,13 @@ def build_daily_recap(journal: TradeJournal, day, *,
     numbers the day's desk / recap images draw.  Unset (the
     default) the text is exactly what it has always been."""
     day = _coerce_day(day)
-    start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
-    end = start + timedelta(days=1)
+    from ..live.market_hours import trading_day_window
+    start, end = trading_day_window(day)
     trades = recap_trades(journal, since=start, until=end)
     text = render_recap_markdown(
         trades, title=f"daily — {day.isoformat()}",
-        window_label=f"{start.date().isoformat()} (UTC calendar day)")
+        window_label=f"{day.isoformat()} (trading day, "
+                     "18:00 ET open)")
     if monthly_target is None:
         return text
     prog = monthly_target_progress(journal, day, target=monthly_target)
@@ -645,17 +666,17 @@ def build_daily_recap(journal: TradeJournal, day, *,
 
 
 def build_weekly_recap(journal: TradeJournal, week_start) -> str:
-    """Recap for one Mon–Sun UTC week (``week_start``: Monday date)."""
+    """Recap for one trading week (``week_start``: its Monday
+    trading-day date; Sunday 18:00 ET open to Friday close)."""
     week_start = _coerce_day(week_start)
-    start = datetime(week_start.year, week_start.month, week_start.day,
-                     tzinfo=timezone.utc)
-    end = start + timedelta(days=7)
+    from ..live.market_hours import trading_week_window
+    start, end = trading_week_window(week_start)
     trades = recap_trades(journal, since=start, until=end)
     return render_recap_markdown(
-        trades, title=f"weekly — {start.date().isoformat()}",
-        window_label=f"{start.date().isoformat()} -> "
-                     f"{(end - timedelta(days=1)).date().isoformat()} "
-                     f"(UTC Mon–Sun week)")
+        trades, title=f"weekly — {week_start.isoformat()}",
+        window_label=f"{week_start.isoformat()} -> "
+                     f"{(week_start + timedelta(days=4)).isoformat()} "
+                     f"(trading week, Sun 18:00 ET open)")
 
 
 def daily_recap_image_stats(journal: TradeJournal, day, *,
@@ -674,8 +695,8 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
     zero closed trades is undefined -> None, not 0%.
     """
     day = _coerce_day(day)
-    start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
-    end = start + timedelta(days=1)
+    from ..live.market_hours import trading_day_window
+    start, end = trading_day_window(day)
     trades = recap_trades(journal, since=start, until=end)
     stats = _stats(trades)
     trades = _dict_rows(trades)
@@ -752,8 +773,11 @@ def build_report_file(journal: TradeJournal, *,
     if safe_name in ("", ".", ".."):
         safe_name = f"goldenswing-report-{stamp}.md"
     path = out / safe_name
+    from ..live.market_hours import trading_day
+    _tday = trading_day()
     bundle = report_bundle(
-        journal, datetime.now(timezone.utc).date().isoformat())
+        journal, _tday.isoformat() if _tday is not None else
+        datetime.now(timezone.utc).date().isoformat())
     stats = bundle
     trades = bundle["recent"]
     if measured_oos is None:

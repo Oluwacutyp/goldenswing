@@ -111,7 +111,7 @@ def test_refresh_edits_one_hub_message(tmp_path, monkeypatch):
     assert "MT5 ENGINE STATUS" in edit["text"]
     assert "engine:" in edit["text"]
     assert "<b>RUNNING</b>" in edit["text"]  # state word bold now
-    assert "Today (UTC)" in edit["text"]
+    assert "Today (trading day)" in edit["text"]
     assert "feed" in edit["text"].lower()
     # The condensed hub fits one message, so it carries no section
     # buttons — the sections are in the text.  The control rows

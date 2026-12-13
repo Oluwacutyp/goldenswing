@@ -172,7 +172,7 @@ def test_hub_is_six_sections_and_details_holds_the_rest(
     # Reader + MACD Engine joined the hub 2026-12-12 (standing
     # read + owner MACD dashboard) — eight sections now.
     assert titles == ["Feed", "Engine", "Open Positions",
-                      "Today (UTC)", "Live Setup", "Reader",
+                      "Today (trading day)", "Live Setup", "Reader",
                       "MACD Engine", "Health"], titles
     hub = _hub_edit(runner, api)
     datas = _datas(hub["reply_markup"])
@@ -215,7 +215,7 @@ def test_hub_picks_are_the_condensed_set():
     shows one key line per condensed section, nothing else."""
     assert HUB_PICKS["/status"] == (
         "Feed", "Engine", "Open Positions",
-        "Today (UTC)", "Live Setup", "Health")
+        "Today (trading day)", "Live Setup", "Health")
 
 
 # ------------------------------------------------------------ (c) formatting

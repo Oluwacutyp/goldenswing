@@ -555,9 +555,10 @@ def restore_runner(bundle: dict, *, cfg, feed, journal_path: Path) -> MT5Runner:
     # snapshot and sync it to disk.  today_fn returns the checkpoint's
     # wall date so construction never rolls a period spuriously; the
     # _state overwrite then makes the roll question moot.
-    ckpt_date = datetime.fromtimestamp(
-        bundle["wall_time"], tz=timezone.utc
-    ).date()
+    from goldenswing.live.market_hours import trading_day
+    _wall = datetime.fromtimestamp(
+        bundle["wall_time"], tz=timezone.utc)
+    ckpt_date = trading_day(_wall) or _wall.date()
     guards = RiskGuards(
         cfg.risk_state_path,
         RiskConfig(max_total_risk_pct=0.0),

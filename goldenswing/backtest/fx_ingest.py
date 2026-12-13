@@ -308,18 +308,29 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
     # not missing data): a gap starting Mon-Thu longer than 2 bars.
     gap_mask = diffs.iloc[1:].to_numpy() > 2 * minutes
     gap_pairs = list(zip(idx[:-1][gap_mask], idx[1:][gap_mask]))
-    # The daily rollover break (~21:00-22:00 UTC) and the weekend
-    # are the calendar, not missing data: a gap spanning a 21:00
-    # UTC boundary or starting Fri/Sat/Sun is not counted.
+    # The daily rollover break (17:00-18:00 ET = 22:00-23:00Z
+    # winter, 21:00-22:00Z summer) and the weekend are the
+    # calendar, not missing data: a gap spanning a 17:00 ET
+    # boundary or starting Fri/Sat/Sun is not counted.  The old
+    # fixed 21:00Z boundary counted every winter break as
+    # missing data (dayroll lane 2026-12-13).
     def _spans_daily_break(a, b):
-        boundary = a.normalize() + pd.Timedelta(hours=21)
-        if boundary <= a:
+        from zoneinfo import ZoneInfo
+        ny = a.tz_convert(ZoneInfo("America/New_York")) \
+            if a.tzinfo is not None else a
+        boundary = ny.normalize() + pd.Timedelta(hours=17)
+        if boundary <= ny:
             boundary += pd.Timedelta(days=1)
-        return boundary < b
+        return boundary < (b.tz_convert(boundary.tz)
+                           if b.tzinfo is not None else b)
     intraweek = [(a, b) for a, b in gap_pairs
                  if a.weekday() < 4 and not _spans_daily_break(a, b)]
     report["intraweek_gaps_over_2bars"] = len(intraweek)
-    per_day = df.groupby(idx.date).size()
+    # Bars per TRADING day (18:00 ET open): UTC-date grouping
+    # split Sunday evening into a stub day and understated
+    # the median (dayroll lane).
+    from ..live.day_context import trading_day_keys
+    per_day = df.groupby(trading_day_keys(idx)).size()
     trading = per_day[per_day > 1]
     report["median_bars_per_trading_day"] = (
         float(trading.median()) if len(trading) else 0.0)

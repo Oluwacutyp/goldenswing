@@ -1308,9 +1308,11 @@ class LiveRunner:
         # position-lifecycle narration (fills/partials/stops/closes)
         notifier = PositionNotifier(self._telegram_sender())
         manager = _LiveManager(self, mt5, notifier=notifier)
-        # daily summary: first one fires at the next UTC day rollover
-        from datetime import datetime, timezone
-        summary_day = datetime.now(timezone.utc).date().isoformat()
+        # daily summary: first one fires at the next trading-day
+        # rollover (18:00 ET open), reporting the day that ended
+        from ..live.market_hours import trading_day as _tday
+        _cur = _tday()
+        summary_day = _cur.isoformat() if _cur else None
         n_alerts_sent = 0
         if meta.get("last_bar_time"):
             try:
@@ -1419,12 +1421,21 @@ class LiveRunner:
                 for pb in self._get_playbooks():
                     store.save_playbook(pb.name, pb.export_state())
 
-                # daily summary at UTC day rollover (silent report)
-                today = datetime.now(timezone.utc).date().isoformat()
-                if today != summary_day:
-                    summary_day = today
-                    self._send_daily_summary(mt5, n_alerts_sent)
+                # Daily summary at trading-day rollover (silent
+                # report): the ENDED day's summary.  The old UTC
+                # rollover fired mid-session and then summarized
+                # the NEW day — a near-empty report that missed
+                # the day it claimed to close (dayroll lane).
+                from ..live.market_hours import trading_day as _tday
+                _cur = _tday()
+                today = _cur.isoformat() if _cur else summary_day
+                if summary_day is not None and today != summary_day:
+                    ended, summary_day = summary_day, today
+                    self._send_daily_summary(
+                        mt5, n_alerts_sent, day=ended)
                     n_alerts_sent = 0
+                elif summary_day is None:
+                    summary_day = today
 
                 if max_iterations is None:
                     time.sleep(poll_seconds)
@@ -1443,10 +1454,10 @@ class LiveRunner:
                 sender.send_text(f"GoldenSwing watchdog: {text}",
                                  silent=False)
 
-    def _send_daily_summary(self, mt5, n_alerts_sent: int) -> None:
+    def _send_daily_summary(self, mt5, n_alerts_sent: int,
+                            day: str | None = None) -> None:
         """Build and send the day's summary (silent).  Numbers come
         from the journal — the audited record, not a side counter."""
-        from datetime import datetime, timezone
         try:
             records = self.journal.records()
         except Exception:
@@ -1469,7 +1480,7 @@ class LiveRunner:
         except Exception:
             pass
         text = build_daily_summary(
-            day=datetime.now(timezone.utc).date().isoformat(),
+            day=day,
             records=records, halted=bool(gst.get("halted")),
             halt_reason=str(gst.get("halt_reason") or ""),
             balance=balance, drawdown_pct=drawdown,

@@ -419,8 +419,11 @@ def test_rollover_sends_daily_recap(tmp_path):
     journal = _journal_with_trades(tmp_path)
     runner.journal = journal
     runner._last_tick_date = date(2026, 10, 13)
+    # 22:30Z = 18:30 EDT: Oct 14's trading day just opened
+    # (dayroll lane — the roll is the 18:00 ET open, not
+    # UTC midnight).
     runner._maybe_send_rollover_recap(
-        {"time": pd.Timestamp("2026-10-14 00:00", tz="UTC"),
+        {"time": pd.Timestamp("2026-10-13 22:30", tz="UTC"),
          "mid": 2000.0})
     assert len(sender.texts) == 1
     assert "daily — 2026-10-13" in sender.texts[0]
@@ -432,12 +435,14 @@ def test_rollover_monday_sends_weekly_too(tmp_path):
     runner = _runner(tmp_path, sender)
     journal = _journal_with_trades(tmp_path)
     runner.journal = journal
-    runner._last_tick_date = date(2026, 10, 11)  # Sunday
+    runner._last_tick_date = date(2026, 10, 9)  # Friday
+    # Sunday 22:30Z = 18:30 EDT: Monday's trading day and the
+    # new trading week open together.
     runner._maybe_send_rollover_recap(
-        {"time": pd.Timestamp("2026-10-12 00:00", tz="UTC"),
+        {"time": pd.Timestamp("2026-10-11 22:30", tz="UTC"),
          "mid": 2000.0})
     assert len(sender.texts) == 2
-    assert "daily — 2026-10-11" in sender.texts[0]
+    assert "daily — 2026-10-09" in sender.texts[0]
     assert "weekly — 2026-10-05" in sender.texts[1]
 
 

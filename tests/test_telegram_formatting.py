@@ -130,7 +130,7 @@ def test_fmt_progress_bar():
 def test_mt5_status_sections_in_order(tmp_path):
     text = _mt5_text(_journal(tmp_path), tmp_path, "/status")
     sections = ["📊 MT5 ENGINE STATUS", "📡 Feed", "⚙️ Engine",
-                "📈 Open Positions", "📅 Today (UTC)",
+                "📈 Open Positions", "📅 Today (trading day)",
                 "🎯 Live Setup", "❤️ Health"]
     assert "➡️ Next:" not in text  # next actions are buttons now
     positions = [text.index(s) for s in sections]
@@ -232,7 +232,7 @@ def test_oanda_status_has_emoji_sections_and_cta(tmp_path):
     text = _oanda_text(_journal(tmp_path), tmp_path, "/status")
     assert "📊 PAPER LOOP STATUS" in text
     assert "📡 Feed" in text and "📈 Open Paper Positions" in text
-    assert "📅 Today (UTC)" in text and "➡️ Next:" in text
+    assert "📅 Today (trading day)" in text and "➡️ Next:" in text
     assert "✅" in text
 
 

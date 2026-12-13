@@ -65,12 +65,17 @@ def main() -> None:
 
     day_pnl, week_pnl = collections.defaultdict(float), \
         collections.defaultdict(float)
+    from goldenswing.live.market_hours import trading_day
     for o in book:
         ts = df.index[o.exit_index]
         pnl = o.r_net * 100.0  # 1% risk on $10k = $100/trade
-        day_pnl[ts.date().isoformat()] += pnl
-        iso = ts.isocalendar()
-        week_pnl[f"{iso.year}-W{iso.week:02d}"] += pnl
+        # Trading day/week, not UTC calendar: the guards this
+        # calibrates roll at the 18:00 ET open (dayroll lane).
+        day = trading_day(ts.to_pydatetime()) or ts.date()
+        day_pnl[day.isoformat()] += pnl
+        monday = day.fromordinal(
+            day.toordinal() - day.weekday())
+        week_pnl[monday.isoformat()] += pnl
     print(f"worst day: ${min(day_pnl.values()):.0f} "
           f"({min(day_pnl.values())/100:.1%} of $10k)")
     print(f"worst week: ${min(week_pnl.values()):.0f} "

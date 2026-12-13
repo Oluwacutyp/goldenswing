@@ -1675,11 +1675,13 @@ class HotScalpResearchEngine:
                 detail=f"EMA9-EMA21={ema_gap:.5f}; normalized by ATR={normalized_gap:.3f}"))
         session = session_label(now)
         in_killzone = bool(session.get("in_killzone"))
+        from .market_hours import trading_day as _tday
+        _sday = _tday(now) or now.date()
         evidence.append(EvidenceItem(
-            key=f"session:{now.date()}:{session.get('session')}:{session.get('killzone')}",
+            key=f"session:{_sday}:{session.get('session')}:{session.get('killzone')}",
             label="session / killzone state", source="reader.session_timeframes + patterns.session_label",
             observed_at=now.isoformat(), timeframe="clock", category="timing",
-            correlation_group=f"session-window:{now.date()}:{session.get('session')}:{session.get('killzone')}",
+            correlation_group=f"session-window:{_sday}:{session.get('session')}:{session.get('killzone')}",
             stance="supports" if in_killzone else "neutral",
             strength=0.7 if in_killzone else 0.0,
             detail=str(session.get("detail", "session state unavailable"))))

@@ -3254,7 +3254,8 @@ class MT5Runner:
         self._last_sig_bar: dict[str, object] = {}  # pb -> signal ts
         self._tick_count = 0
         self._last_tick: dict | None = None
-        # UTC date of the last tick seen (rollover recap clock).
+        # Trading-day date of the last tick seen (rollover
+        # recap clock — rolls at the 18:00 ET open).
         self._last_tick_date = None
         # UTC date the Friday-close action last fired (once per day).
         self._friday_close_done_date = None
@@ -7740,7 +7741,19 @@ class MT5Runner:
                     remaining.append(entry)
             st["pending"] = remaining
             st["book"] = book.data
-            today = bar[:10]
+            # Summary cadence rolls on the trading day, not
+            # the bar stamp's UTC date (dayroll lane).
+            from ..live.market_hours import trading_day as _tday
+            _parsed = None
+            try:
+                from datetime import datetime as _dt
+                _parsed = _dt.fromisoformat(
+                    str(bar).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                _parsed = None
+            _day = _tday(_parsed) if _parsed is not None else None
+            today = _day.isoformat() if _day is not None \
+                else bar[:10]
             if st["since_summary"] >= 50 or (
                     st["since_summary"] > 0
                     and st.get("last_summary_day")
@@ -8086,9 +8099,15 @@ class MT5Runner:
             # Periodic summary: every 50 reconciliations, or the
             # first cycle of a new day with anything to report.
             last_summary = st.get("last_summary_bar")
-            day_changed = (last_summary is None
-                           or str(bar_ts.date())
-                           != str(pd.Timestamp(last_summary).date()))
+            from ..live.market_hours import trading_day as _tday
+            _last_ts = pd.Timestamp(last_summary) \
+                if last_summary is not None else None
+            day_changed = (
+                _last_ts is None or pd.isna(_last_ts)
+                or _tday(bar_ts.to_pydatetime()
+                         if hasattr(bar_ts, "to_pydatetime")
+                         else bar_ts)
+                != _tday(_last_ts.to_pydatetime()))
             if st["since_summary"] >= 50 or (
                     day_changed and st["reconciled_total"] > 0):
                 st["last_summary_bar"] = str(bar_ts)
@@ -11812,43 +11831,44 @@ class MT5Runner:
             return []
 
     def _maybe_send_rollover_recap(self, tick: dict) -> None:
-        """UTC day rollover -> Telegram recap(s) for what just ended.
+        """Trading-day rollover -> Telegram recap(s) for what
+        just ended.
 
-        On the first tick of a new UTC day: the DAILY recap for the
-        day that just ended.  When the new day is a Monday, the
-        WEEKLY recap for the Mon–Sun week that just ended too.
-        Both report wins AND losses (see reporting.py) — the recap
-        never hides losers.  No senders configured -> nothing sent
-        (and no journal read).  Never raises into the tick loop; a
-        recap failure is one journal note.
+        On the first tick of a new NY trading day (the 18:00
+        ET open): the DAILY recap for the trading day that
+        just ended.  When that roll also crosses into a new
+        trading week (Sunday open), the WEEKLY recap for the
+        week that just ended too.  The old UTC-midnight
+        trigger fired mid-session — 19:00/20:00 ET — and its
+        UTC windows split Sunday evening across two days and
+        two weeks (dayroll lane 2026-12-13).  Both report
+        wins AND losses (see reporting.py) — the recap never
+        hides losers.  No senders configured -> nothing sent
+        (and no journal read).  Never raises into the tick
+        loop; a recap failure is one journal note.
         """
-        if not self.senders:
-            # Still advance the clock: a sender-less run must not
-            # "roll over" the same day twice if senders appear later.
-            try:
-                ts = pd.Timestamp(tick["time"])
-                if ts.tzinfo is None:
-                    ts = ts.tz_localize("UTC")
-                self._last_tick_date = ts.tz_convert("UTC").date()
-            except Exception as exc:
-                self._swallow_note(
-                    'rollover_date',
-                    'rollover date advance (recap clock stale)', exc)
-            return
+        from ..live.market_hours import trading_day
         try:
             ts = pd.Timestamp(tick["time"])
             if ts.tzinfo is None:
                 ts = ts.tz_localize("UTC")
-            day = ts.tz_convert("UTC").date()
-        except Exception as exc:  # noqa: BLE001 — same failure
-            # the no-sender branch already notes: a tick clock
-            # that never parses means the recap never sends
+            day = trading_day(ts.to_pydatetime())
+            if day is None:
+                raise ValueError("degenerate tick clock")
+        except Exception as exc:
+            # A tick clock that never parses means the recap
+            # never sends — named, never silent.
             self._swallow_note(
                 'rollover_date',
                 'rollover date advance (recap clock stale)', exc)
             return
         prev = self._last_tick_date
         self._last_tick_date = day
+        if not self.senders:
+            # Still advance the clock: a sender-less run must
+            # not "roll over" the same day twice if senders
+            # appear later.
+            return
         if prev is None or prev == day:
             return  # first tick, or same day: no rollover
         try:
@@ -11861,9 +11881,13 @@ class MT5Runner:
                     monthly_target=getattr(
                         self.cfg, "monthly_target", None)),
                 chart_png=self._daily_recap_png(prev))
-            if day.weekday() == 0:  # Monday: the week just ended
+            prev_monday = prev - _td(days=prev.weekday())
+            day_monday = day - _td(days=day.weekday())
+            if prev_monday < day_monday:
+                # The roll crossed into a new trading week:
+                # recap the week that just ended.
                 self._send_alert(build_weekly_recap(
-                    self.journal, prev - _td(days=6)))
+                    self.journal, prev_monday))
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: rollover recap failed: {exc}")
@@ -13614,9 +13638,11 @@ class MT5Runner:
             # named active window is supportive; ordinary time is neutral.
             session = _ev_session_label(now)
             in_window = bool(session.get("in_killzone"))
-            _item(f"session:{now.date()}:{session.get('session')}:{session.get('killzone')}",
+            from ..live.market_hours import trading_day as _tday
+            _sday = _tday(now) or now.date()
+            _item(f"session:{_sday}:{session.get('session')}:{session.get('killzone')}",
                   "session / killzone context", "patterns.session_label", now,
-                  "clock", "timing", f"session-window:{now.date()}:{session.get('session')}:{session.get('killzone')}",
+                  "clock", "timing", f"session-window:{_sday}:{session.get('session')}:{session.get('killzone')}",
                   "supports" if in_window else "neutral", 0.5 if in_window else 0.0,
                   detail=str(session.get("detail", "session unavailable")))
 

@@ -36,7 +36,7 @@ _BUTTON_LABEL_LIMIT = 30       # section buttons stay tappable
 #: Health.  The Live Setup first line is the why-no-trades answer.
 HUB_PICKS = {
     "/status": ("Feed", "Engine", "Open Positions",
-                "Today (UTC)", "Live Setup", "Health"),
+                "Today (trading day)", "Live Setup", "Health"),
 }
 
 

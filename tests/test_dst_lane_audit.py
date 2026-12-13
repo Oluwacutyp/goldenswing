@@ -68,7 +68,7 @@ def test_holiday_health_no_phantom_gap():
                                _z("2026-04-02T00:00"),
                                _z("2026-04-04T00:00"))
     assert health.healthy is True
-    health = check_data_health(_z("2026-12-24T16:00"),
+    health = check_data_health(_z("2026-12-24T18:00"),
                                _z("2026-12-24T00:00"),
                                _z("2026-12-25T17:00"))
     assert health.healthy is True

@@ -77,7 +77,13 @@ def mt5_router(owner_chat_id, owner_user_id=None, on_denied=None,
 
 
 def _today_utc() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+    """Today's NY trading-day date (name kept for callers):
+    Sunday evening is already Monday; UTC midnight must not
+    split the evening session's P&L (dayroll lane)."""
+    from ..live.market_hours import trading_day
+    day = trading_day()
+    return day.isoformat() if day is not None else \
+        datetime.now(timezone.utc).date().isoformat()
 
 
 # ------------------------------------------------------- inline keyboards
@@ -706,11 +712,11 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
         lines.append("")
         lines += _pending_lines(ctx)
         lines.append("")
-        lines.append(fmt_section("📅", "Today (UTC)"))
+        lines.append(fmt_section("📅", "Today (trading day)"))
         if scan_note is not None:
             if not note_shown:
                 lines.append(scan_note)
-            lines.append("today (UTC): unknown — trade journal unreadable")
+            lines.append("today (trading day): unknown — trade journal unreadable")
         else:
             from .clarity import kv_lines
             day_r = sum(_fin(t.get("r_net")) for t in todays)
@@ -1550,7 +1556,8 @@ def _desk_day_stats(ctx: CommandContext):
     (None, today) when no journal is attached."""
     from ..execution.reporting import (daily_recap_image_stats,
                                        monthly_target_progress)
-    today = datetime.now(timezone.utc).date()
+    from ..live.market_hours import trading_day
+    today = trading_day() or datetime.now(timezone.utc).date()
     if ctx.journal is None:
         return None, today
     vitals = None
@@ -1565,21 +1572,17 @@ def _desk_day_stats(ctx: CommandContext):
             # The drawdown anchor belongs to the guard's day (the
             # rollover recap's rule): before today's first tick the
             # guard still stands on yesterday, and its day-start
-            # balance must not dress up as today's drawdown.  The
-            # guard day is the NY trading day (Sunday evening is
-            # already Monday), so it legitimately differs from
-            # the UTC date in the evening session — that anchor
-            # IS today's and must not be hidden.
+            # balance must not dress up as today's drawdown.
+            # The desk day IS the guard's NY trading day now
+            # (dayroll lane): the anchor is today's exactly
+            # when the guard stands on it.
             gday = None
             try:
                 gday = (ctrl0.guards.state or {}).get("day")
             except Exception:
                 gday = None
-            from ..live.market_hours import trading_day
-            tday = trading_day()
-            if gday is not None and str(gday) not in (
-                    today.isoformat(),
-                    tday.isoformat() if tday else ""):
+            if gday is not None and \
+                    str(gday) != today.isoformat():
                 vitals = dict(vitals)
                 vitals["drawdown_pct"] = None
     stats = daily_recap_image_stats(
@@ -2395,7 +2398,7 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
     if ctx.journal is None:
         lines += ["## Results", "", "(no journal attached — no trade stats)", ""]
     else:
-        _today = datetime.now(timezone.utc).date().isoformat()
+        _today = _today_utc()
         from ..execution.reporting import report_bundle
         stats = report_bundle(ctx.journal, _today)
         book = stats.get("book", {}) or {}
@@ -2420,7 +2423,7 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
         trades = stats["recent"]
         today = _today
         todays = stats["todays"]
-        lines += ["", f"### Today (UTC {today})", "",
+        lines += ["", f"### Today (trading day {today})", "",
                   f"closed: {len(todays)}, "
                   f"total_R: {sum(t['r_net'] for t in todays):+.2f}R, "
                   f"PnL: {sum(t['pnl_money'] for t in todays if t.get('pnl_money') is not None):+.2f}"

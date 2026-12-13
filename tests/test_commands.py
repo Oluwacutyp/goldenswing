@@ -267,7 +267,7 @@ def test_status_reports_health(router, journal, tmp_path):
     t = result.text
     assert "STALE" in t and "no successful poll yet" in t
     assert "#1" in t and "LONG" in t            # the open position
-    assert "today (UTC)" in t
+    assert "today (trading day)" in t
     assert "last signal" in t
 
 

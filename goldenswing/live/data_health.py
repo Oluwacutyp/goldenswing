@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 
 H4_SECONDS = 4 * 3600
 H4_TOLERANCE = timedelta(minutes=30)   # normal broker feed delay after close
-D1_TOLERANCE = timedelta(hours=6)      # daily bar must arrive within 6h of 00:00Z
+D1_TOLERANCE = timedelta(hours=6)      # daily bar must arrive within 6h of its 17:00 ET close
 
 
 @dataclass
@@ -105,9 +105,23 @@ def _stamp_or_none(value) -> datetime | None:
 
 
 def _floor_4h(ts: datetime) -> datetime:
-    epoch = int(ts.timestamp())
-    floored = epoch - (epoch % H4_SECONDS)
-    return datetime.fromtimestamp(floored, tz=timezone.utc)
+    """Latest H4 close boundary at or before ``ts``.
+
+    Broker H4 bars open on server time (00/04/.../20), which
+    is 17:00/21:00/01:00/... ET all year — closes on the same
+    ET grid.  The old UTC-epoch floor (00/04/08Z) coincides
+    only in summer; in winter it invented a missing H4 bar
+    every day from 30 minutes past each UTC boundary
+    (dayroll lane 2026-12-13)."""
+    from zoneinfo import ZoneInfo
+    ny = ts.astimezone(ZoneInfo("America/New_York"))
+    anchor = ny.replace(hour=17, minute=0, second=0,
+                        microsecond=0)
+    if anchor > ny:
+        anchor -= timedelta(days=1)
+    steps = int((ny - anchor).total_seconds()) // H4_SECONDS
+    return (anchor + timedelta(seconds=steps * H4_SECONDS)
+            ).astimezone(timezone.utc)
 
 
 def check_data_health(latest_h4_close: datetime | None,
@@ -147,13 +161,18 @@ def check_data_health(latest_h4_close: datetime | None,
             have = latest_h4_close or expected_h4 - timedelta(hours=4)
             h4_gap = max(1, round((expected_h4 - have).total_seconds() / H4_SECONDS))
 
-    # --- D1: yesterday's bar must exist within tolerance of 00:00Z ---
+    # --- D1: the last session's bar must exist within
+    # tolerance of its 17:00 ET close.  The old 00:00Z
+    # expectation read stale every weekday daytime (the real
+    # D1 close is 22:00Z winter / 21:00Z summer, so the newest
+    # closed D1 always predates today's UTC midnight) and all
+    # Monday (dayroll lane 2026-12-13).
     d1_stale = False
-    today_open = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    if now - today_open >= D1_TOLERANCE:
-        # It's late enough that today's 00:00Z close must be in hand.
-        if latest_d1_close is None or latest_d1_close < today_open:
-            d1_stale = True
+    expected_d1 = last_market_close(now - D1_TOLERANCE)
+    if expected_d1 is not None and (
+            latest_d1_close is None
+            or latest_d1_close < expected_d1):
+        d1_stale = True
 
     if h4_gap:
         return DataHealth(False, f"H4 feed gap: {h4_gap} expected bar(s) missing",

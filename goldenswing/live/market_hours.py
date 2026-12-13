@@ -133,6 +133,48 @@ def trading_day(now: datetime | None = None) -> date | None:
     return (now.astimezone(_NY) + timedelta(hours=6)).date()
 
 
+def trading_day_window(day: date) -> tuple[datetime, datetime]:
+    """UTC [start, end) instants of trading day ``day``.
+
+    The day opens 18:00 ET the evening before and the next day
+    opens 18:00 ET on ``day`` itself, so the window is
+    [18:00 ET day-1, 18:00 ET day) — the 17:00-18:00 ET break
+    carries no trades and falls at the window's tail.  This is
+    the ONE window every day-keyed surface (recaps, desk,
+    status, summary) reads, so none of them can split the
+    evening session at UTC midnight again (dayroll lane
+    2026-12-13)."""
+    start = datetime.combine(day - timedelta(days=1), _OPEN,
+                             tzinfo=_NY)
+    end = datetime.combine(day, _OPEN, tzinfo=_NY)
+    return (start.astimezone(timezone.utc),
+            end.astimezone(timezone.utc))
+
+
+def trading_week_window(monday: date) -> tuple[datetime, datetime]:
+    """UTC [start, end) of the trading week opening ``monday``:
+    Sunday 18:00 ET before it to Friday 18:00 ET (the Friday
+    17:00 close sits inside; the weekend carries no trades)."""
+    start = datetime.combine(monday - timedelta(days=1), _OPEN,
+                             tzinfo=_NY)
+    end = datetime.combine(monday + timedelta(days=4), _OPEN,
+                           tzinfo=_NY)
+    return (start.astimezone(timezone.utc),
+            end.astimezone(timezone.utc))
+
+
+def trading_month_window(day: date) -> tuple[datetime, datetime]:
+    """UTC [start, end) of ``day``'s trading month to date: the
+    first trading day of the month opens 18:00 ET on the last
+    calendar day of the previous month, through the end of
+    trading day ``day``."""
+    first = date(day.year, day.month, 1)
+    start = datetime.combine(first - timedelta(days=1), _OPEN,
+                             tzinfo=_NY)
+    return (start.astimezone(timezone.utc),
+            trading_day_window(day)[1])
+
+
 def xauusd_market_open(now: datetime | None = None) -> bool:
     """True when XAUUSD trades at ``now`` (naive read as UTC).
 
