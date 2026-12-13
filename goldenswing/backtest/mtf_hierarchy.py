@@ -42,53 +42,23 @@ from __future__ import annotations
 
 import argparse
 import math
-import sys
 from collections import Counter
-from pathlib import Path
 
 import pandas as pd
 
 from ..entry.validator import confirm_at_poi
-from ..live.hierarchy import (STACK_TFS, TF_MINUTES, TimeframeStack,
-                              evaluate_hierarchy)
+from ..live.hierarchy import STACK_TFS, TF_MINUTES, TimeframeStack, evaluate_hierarchy
 from ..live.volume import volume_features
-from .mtf12 import _clean_resample_source, _summarize, load_ohlc_csv
-
-#: Resample rules incl. M30 (``mtf12.resample_bars`` has no M30 rule —
-#: this module needs it for the session entry clock, so the rule lives
-#: here rather than changing mtf12's shared helper).
-_RESAMPLE_RULE: dict[str, str] = {
-    "M1": "1min", "M5": "5min", "M15": "15min", "M30": "30min",
-    "H1": "1h", "H4": "4h", "D1": "1D", "W1": "1W",
-}
+from .mtf12 import _summarize, load_ohlc_csv, resample_bars
 
 
 def _resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
-    """Aggregate a finer frame into coarser ``tf`` bars (same
-    convention as ``mtf12.resample_bars``: input stamped at open,
-    output stamped at period CLOSE, so ``index <= trigger_time``
-    selects exactly the closed bars)."""
-    if tf not in _RESAMPLE_RULE:
-        raise ValueError(f"cannot resample to unknown TF {tf!r}")
-    df = _clean_resample_source(df)
-    if len(df) < 2:
-        return df.iloc[0:0].copy()
-    diffs = df.index.to_series().diff().dropna()
-    step = diffs.median()
-    _tf_min = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60,
-               "H4": 240, "D1": 1440, "W1": 10080}[tf]
-    if step.total_seconds() / 60.0 > _tf_min:
-        raise ValueError(
-            f"cannot resample {step} bars down to {tf}: finer bars "
-            f"cannot be reconstructed from coarser ones")
-    shifted = df.copy()
-    shifted.index = df.index + step
-    agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
-    if "volume" in shifted.columns:
-        agg["volume"] = "sum"
-    out = shifted.resample(_RESAMPLE_RULE[tf], closed="right",
-                           label="right").agg(agg)
-    return out.dropna(subset=["open", "high", "low", "close"])
+    """Aggregate a finer frame into coarser ``tf`` bars — the shared
+    mtf12 seam (close-stamped output, corrupt bars absent, finer-TF
+    resampling refused).  This module used to carry a duplicate
+    implementation that minted inf HTF highs from corrupt bars."""
+    return resample_bars(df, tf)
+
 
 TIME_STOP_BARS = 72          # H1 bars, harness parity
 WINDOW = 300                 # rolling window per TF passed to evaluate
@@ -116,18 +86,37 @@ def build_hierarchy_frames(h1: pd.DataFrame, m15: pd.DataFrame,
     resampled frames (H4/D1/M30) are CLOSE-stamped — see
     ``PRODUCTION_STAMPS`` and ``hierarchy.evaluate_hierarchy``.
     """
-    frames: dict[str, pd.DataFrame] = {"H1": h1.sort_index()}
+    for name, frame in (("H1", h1), ("M15", m15), ("M5", m5)):
+        if frame is not None and (not isinstance(frame, pd.DataFrame)
+                                  or not len(frame)
+                                  or not isinstance(
+                                      frame.index, pd.DatetimeIndex)):
+            raise ValueError(
+                f"{name} frame needs bars on a DatetimeIndex")
+    h1 = h1[~h1.index.duplicated(keep="last")].sort_index()
+    m15 = m15[~m15.index.duplicated(keep="last")].sort_index()
+    frames: dict[str, pd.DataFrame] = {"H1": h1}
     frames["H4"] = _resample_bars(h1, "H4")
     frames["D1"] = _resample_bars(h1, "D1")
-    frames["M15"] = m15.sort_index()
+    frames["M15"] = m15
     frames["M30"] = _resample_bars(m15, "M30")
     if m5 is not None:
-        frames["M5"] = m5.sort_index()
+        frames["M5"] = m5[~m5.index.duplicated(keep="last")].sort_index()
+    for tf in ("H1", "M15", "M5"):
+        if tf in frames:
+            frames[tf].attrs.setdefault("stamp", "open")
     # Intersection window across all supplied frames.
-    start = max(f.index[0] for f in frames.values())
-    end = min(f.index[-1] for f in frames.values())
-    return {tf: f.loc[(f.index >= start) & (f.index <= end)]
-            for tf, f in frames.items()}
+    nonempty = {tf: f for tf, f in frames.items() if len(f)}
+    if not nonempty:
+        raise ValueError("no usable bars in any hierarchy frame")
+    start = max(f.index[0] for f in nonempty.values())
+    end = min(f.index[-1] for f in nonempty.values())
+    out = {}
+    for tf, f in frames.items():
+        sliced = f.loc[(f.index >= start) & (f.index <= end)]
+        sliced.attrs.update(f.attrs)
+        out[tf] = sliced
+    return out
 
 
 def _closed_slice(frame: pd.DataFrame, tf: str,
@@ -140,11 +129,28 @@ def _closed_slice(frame: pd.DataFrame, tf: str,
     ``searchsorted`` keeps this O(log n) per bar — a boolean mask
     over the full frame per H1 bar would be quadratic.
     """
+    if stamp not in ("open", "close"):
+        raise ValueError(f"unknown stamp convention {stamp!r}")
+    if not isinstance(frame, pd.DataFrame) or not len(frame) \
+            or not isinstance(frame.index, pd.DatetimeIndex):
+        return frame.iloc[0:0] if isinstance(frame, pd.DataFrame) \
+            else pd.DataFrame()
+    try:
+        close = pd.Timestamp(h1_close)
+    except (ValueError, TypeError, OverflowError):
+        return frame.iloc[0:0]
+    if pd.isna(close):
+        return frame.iloc[0:0]
     if stamp == "close":
-        cutoff = h1_close
+        cutoff = close
     else:
-        cutoff = h1_close - pd.Timedelta(minutes=TF_MINUTES[tf])
-    pos = int(frame.index.searchsorted(cutoff, side="right"))
+        if tf not in TF_MINUTES:
+            raise ValueError(f"unknown TF {tf!r}")
+        cutoff = close - pd.Timedelta(minutes=TF_MINUTES[tf])
+    try:
+        pos = int(frame.index.searchsorted(cutoff, side="right"))
+    except TypeError:
+        return frame.iloc[0:0]  # tz mismatch: absent, never guessed
     return frame.iloc[:pos]
 
 
@@ -199,12 +205,25 @@ def _latest_qm_touch(touches: list[dict], asof: pd.Timestamp
                      ) -> dict | None:
     """Latest QM touch at/before ``asof`` (causal: future touches are
     invisible), or None."""
+    try:
+        asof_ts = pd.Timestamp(asof)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if pd.isna(asof_ts):
+        return None
     best = None
-    for touch in touches:
-        if touch["touch_ts"] <= asof:
-            best = touch
-        else:
-            break
+    best_ts = None
+    for touch in touches or []:
+        if not isinstance(touch, dict):
+            continue
+        try:
+            ts = pd.Timestamp(touch.get("touch_ts"))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if pd.isna(ts) or ts > asof_ts:
+            continue  # future touches are invisible, wherever they sit
+        if best_ts is None or ts >= best_ts:
+            best, best_ts = touch, ts
     return best
 
 

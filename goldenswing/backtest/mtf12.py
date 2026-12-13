@@ -58,15 +58,16 @@ import pandas as pd
 from ..intelligence.data import sound_bars
 from ..live.multitf import (PAPER_START_BALANCE_12, PRESETS,
                             TimeframeConfig, evaluate, get_preset)
+from .harness import _dir_ok, _fin, _frame_arrays, _pos
 
 # minutes per bar, for coarser/finer reasoning
 TF_MINUTES: dict[str, float] = {
-    "M1": 1.0, "M5": 5.0, "M15": 15.0, "H1": 60.0, "H4": 240.0,
-    "D1": 1440.0, "W1": 10080.0,
+    "M1": 1.0, "M5": 5.0, "M15": 15.0, "M30": 30.0, "H1": 60.0,
+    "H4": 240.0, "D1": 1440.0, "W1": 10080.0,
 }
 _RESAMPLE_RULE: dict[str, str] = {
-    "M1": "1min", "M5": "5min", "M15": "15min", "H1": "1h", "H4": "4h",
-    "D1": "1D", "W1": "1W",
+    "M1": "1min", "M5": "5min", "M15": "15min", "M30": "30min",
+    "H1": "1h", "H4": "4h", "D1": "1D", "W1": "1W",
 }
 
 TIME_STOP_BARS = 72          # trigger-TF bars, harness parity
@@ -78,8 +79,14 @@ def session_of(ts: pd.Timestamp) -> str:
     """Rough UTC session label from the bar timestamp (naive stamps
     are treated as UTC).  Boundaries are approximate, not exchange
     definitions: Asia 00-08, London 08-13, Overlap 13-17, NY 17-22,
-    Asia again 22-24."""
-    ts = pd.Timestamp(ts)
+    Asia again 22-24.  An unreadable stamp is "unknown" — it used to
+    fabricate "Asia" (NaT.hour comparisons all read False)."""
+    try:
+        ts = pd.Timestamp(ts)
+    except (ValueError, TypeError, OverflowError):
+        return "unknown"
+    if pd.isna(ts):
+        return "unknown"
     if ts.tzinfo is not None:
         ts = ts.tz_convert("UTC").tz_localize(None)
     h = ts.hour
@@ -95,8 +102,13 @@ def session_of(ts: pd.Timestamp) -> str:
 
 
 def regime_of(bias: int) -> str:
-    """Trend/range from the HTF bias: biased = trending, flat = range."""
-    return "trend" if bias != 0 else "range"
+    """Trend/range from the HTF bias: biased = trending, flat = range.
+    Anything that is not exactly -1/0/+1 is "unknown", never trend."""
+    if _dir_ok(bias):
+        return "trend"
+    if isinstance(bias, int) and not isinstance(bias, bool) and bias == 0:
+        return "range"
+    return "unknown"
 
 
 def oanda_1unit_feasible(stop_distance: float, risk_money: float) -> bool:
@@ -106,9 +118,62 @@ def oanda_1unit_feasible(stop_distance: float, risk_money: float) -> bool:
     iff ``stop_distance <= risk_money``.  Risk-only by design (see the
     module docstring): margin is reported separately as ``margin_50x``.
     """
-    if stop_distance <= 0 or risk_money <= 0:
+    stop_f, risk_f = _pos(stop_distance), _pos(risk_money)
+    if stop_f is None or risk_f is None:
         return False
-    return stop_distance <= risk_money
+    return stop_f <= risk_f
+
+
+def _frame_duration(frame: pd.DataFrame):
+    """Median bar spacing as a Timedelta, or None when the frame has
+    no readable clock (too short, non-datetime, unsorted)."""
+    if not isinstance(frame, pd.DataFrame) or len(frame) < 2 \
+            or not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.isna().any() \
+            or not frame.index.is_monotonic_increasing:
+        return None
+    diffs = frame.index.to_series().diff().dropna()
+    diffs = diffs[diffs > pd.Timedelta(0)]
+    if not len(diffs):
+        return None
+    step = diffs.median()
+    return step if step > pd.Timedelta(0) else None
+
+
+def _closed_pos(frame: pd.DataFrame, decision_close,
+                duration=None) -> int:
+    """How many bars of ``frame`` had CLOSED by ``decision_close``.
+
+    Stamp convention is explicit, never guessed from the label:
+    frames built by :func:`resample_bars` / :func:`build_tf_frames`
+    carry ``attrs["stamp"] == "close"`` (stamp IS the close);
+    supplied native frames are open-stamped (the repo convention),
+    so a bar counts only when open + duration <= decision.  The old
+    slice (stamp <= trigger open) included the native HTF bar
+    CONTAINING the trigger bar — future bars — while resampled
+    frames read a trigger bar stale.  ``duration`` is the frame's
+    median spacing (precompute with :func:`_frame_duration`)."""
+    if not isinstance(frame, pd.DataFrame) or not len(frame) \
+            or not isinstance(frame.index, pd.DatetimeIndex):
+        return 0
+    try:
+        decision = pd.Timestamp(decision_close)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+    if pd.isna(decision):
+        return 0
+    if frame.attrs.get("stamp") == "close":
+        cutoff = decision
+    else:
+        if duration is None:
+            duration = _frame_duration(frame)
+        if duration is None:
+            return 0  # cannot prove any bar closed: absent, not guessed
+        cutoff = decision - duration
+    try:
+        return int(frame.index.searchsorted(cutoff, side="right"))
+    except TypeError:
+        return 0  # tz-naive vs aware mismatch: absent, never guessed
 
 
 def _clean_resample_source(df: pd.DataFrame) -> pd.DataFrame:
@@ -134,33 +199,55 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     """Aggregate a finer frame into coarser ``tf`` bars.
 
     Input bars are stamped at their OPEN; the output bars are stamped
-    at their CLOSE (period end), so ``index <= trigger_time`` selects
-    exactly the bars that had closed by the trigger bar.  The final
-    partial bucket (if any) carries a close stamp in the future and is
-    therefore never selected by a causal slice — no lookahead.
+    at their CLOSE (period end, ``attrs["stamp"] == "close"``), so a
+    causal slice selects exactly the bars that had closed by the
+    decision instant.  The final partial bucket (if any) carries a
+    close stamp in the future and is therefore never selected early
+    — no lookahead.  Corrupt bars are absent (blanked before
+    aggregation, so an inf high cannot become the HTF high); an
+    unsorted/duplicated clock is sorted/deduped, never position-
+    guessed; resampling to a FINER tf than the input spacing is
+    refused — finer bars cannot be reconstructed from coarser ones.
     """
     if tf not in _RESAMPLE_RULE:
         raise ValueError(f"cannot resample to unknown TF {tf!r}")
-    # Corrupt bar = absent; unsorted/duplicate clock is sorted and
-    # deduplicated first — a negative median step would shift bars
+    if not isinstance(df, pd.DataFrame) \
+            or not isinstance(df.index, pd.DatetimeIndex):
+        return df.iloc[0:0].copy() if isinstance(df, pd.DataFrame) \
+            else pd.DataFrame(columns=["open", "high", "low", "close"])
+    # Step from the raw clock (sorted/deduped, corrupt bars still
+    # stamped): cleaning first could widen gaps and fake a coarser
+    # step.  An unsorted clock sorted here never shifts bars
     # BACKWARD in time (lookahead by construction).
-    df = _clean_resample_source(df)
-    if len(df) < 2:
-        return df.iloc[0:0].copy()
-    diffs = df.index.to_series().diff().dropna()
-    step = diffs.median()
-    if step.total_seconds() / 60.0 > TF_MINUTES[tf]:
+    clock = df[~df.index.duplicated(keep="last")].sort_index()
+    clock = clock[clock.index.notna()]
+    step = _frame_duration(clock)
+    if step is None or len(clock) < 2:
+        return clock.iloc[0:0].copy()
+    if TF_MINUTES[tf] < step.total_seconds() / 60.0 - 1e-9:
         raise ValueError(
             f"cannot resample {step} bars down to {tf}: finer bars "
             f"cannot be reconstructed from coarser ones")
+    # Corrupt bar = absent before aggregation, so an inf high
+    # cannot become the HTF high.
+    df = _clean_resample_source(df)
+    if len(df) < 2:
+        return df.iloc[0:0].copy()
     shifted = df.copy()
     shifted.index = df.index + step
     agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
     if "volume" in shifted.columns:
-        agg["volume"] = "sum"
+        agg["volume"] = lambda v: v.sum(min_count=1)
     out = shifted.resample(_RESAMPLE_RULE[tf], closed="right",
                            label="right").agg(agg)
-    return out.dropna(subset=["open", "high", "low", "close"])
+    out = out.dropna(subset=["open", "high", "low", "close"])
+    # A bucket whose surviving bars are geometrically impossible
+    # (e.g. open from one bar, close outside the range) is absent.
+    arrs = _frame_arrays(out)
+    if arrs is not None:
+        out = out[arrs[4]]
+    out.attrs["stamp"] = "close"
+    return out
 
 
 def build_tf_frames(frames: dict[str, pd.DataFrame],
@@ -174,11 +261,18 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
     TF is left missing and the engine treats it as fail-open (no
     veto), never an error.
     """
-    have = dict(frames)
+    have = {}
+    for tf, frame in (frames or {}).items():
+        marked = frame.copy()
+        marked.attrs.setdefault("stamp", "open")
+        have[tf] = marked
     for tf in (preset.bias_tf, preset.zone_tf, preset.trigger_tf):
         if tf in have:
             continue
-        finer = [t for t in have if TF_MINUTES[t] < TF_MINUTES[tf]]
+        if tf not in TF_MINUTES:
+            raise ValueError(f"preset needs unknown TF {tf!r}")
+        finer = [t for t in have
+                 if t in TF_MINUTES and TF_MINUTES[t] < TF_MINUTES[tf]]
         if not finer:
             raise ValueError(
                 f"preset needs {tf} bars (or finer) but only "
@@ -201,11 +295,18 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
 
 # ------------------------------------------------------------------ core
 def _summarize(trades: list[dict], risk_money: float) -> dict:
-    if not trades:
+    """Aggregate over measurable trades only: a non-finite r_net is
+    unmeasured and excluded (it used to poison every total), and a
+    degenerate risk budget reports dollar_pnl 0, never sign-flipped."""
+    rs = []
+    for t in trades or []:
+        r = _fin(t.get("r_net")) if isinstance(t, dict) else None
+        if r is not None:
+            rs.append(r)
+    if not rs:
         return {"total_trades": 0, "wins": 0, "win_rate": 0.0,
                 "total_R": 0.0, "avg_R": 0.0, "max_drawdown_R": 0.0,
                 "profit_factor": 0.0, "dollar_pnl": 0.0}
-    rs = [t["r_net"] for t in trades]
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r <= 0]
     if losses and sum(losses) != 0:
@@ -220,11 +321,13 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
         cum += r
         peak = max(peak, cum)
         max_dd = max(max_dd, peak - cum)
-    return {"total_trades": len(trades), "wins": len(wins),
-            "win_rate": 100.0 * len(wins) / len(trades),
+    risk_f = _fin(risk_money)
+    return {"total_trades": len(rs), "wins": len(wins),
+            "win_rate": 100.0 * len(wins) / len(rs),
             "total_R": float(sum(rs)), "avg_R": float(sum(rs) / len(rs)),
             "max_drawdown_R": float(max_dd), "profit_factor": float(pf),
-            "dollar_pnl": float(sum(rs) * risk_money)}
+            "dollar_pnl": float(sum(rs) * risk_f)
+            if risk_f is not None and risk_f >= 0 else 0.0}
 
 
 def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
@@ -270,12 +373,24 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
     if n < 2:
         raise ValueError("trigger frame too short")
 
-    risk_money = float(start_balance) * float(risk_pct)
-    opens = trigger["open"].to_numpy(dtype=float)
-    highs = trigger["high"].to_numpy(dtype=float)
-    lows = trigger["low"].to_numpy(dtype=float)
-    closes = trigger["close"].to_numpy(dtype=float)
+    bal, rp = _pos(start_balance), _pos(risk_pct)
+    cost_f, slip_f = _fin(cost_per_oz), _fin(slippage_per_oz)
+    if bal is None or rp is None or rp > 1 or cost_f is None \
+            or cost_f < 0 or slip_f is None or slip_f < 0:
+        raise ValueError(
+            "start_balance/risk_pct must be positive (risk_pct <= 1) "
+            "and costs finite non-negative")
+    risk_money = bal * rp
+    arrs = _frame_arrays(trigger)
+    if arrs is None:
+        raise ValueError("trigger frame lacks usable OHLC columns")
+    opens, highs, lows, closes, valid = arrs
     times = trigger.index
+    trig_dur = _frame_duration(trigger) or pd.Timedelta(
+        minutes=TF_MINUTES.get(preset.trigger_tf, 60.0))
+    zone_dur, bias_dur = _frame_duration(zone), _frame_duration(bias_df)
+    veto_durs = {vtf: _frame_duration(vdf)
+                 for vtf, vdf in veto_dfs.items()}
 
     trades: list[dict] = []
     skipped_gap = 0
@@ -285,15 +400,16 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
     i = 30  # need a trigger window for ATR / avg-body / swings
     while i <= n - 2:  # need bar i+1 for the next-open entry
         t = times[i]
-        zpos = int(zone.index.searchsorted(t, side="right"))
-        bpos = int(bias_df.index.searchsorted(t, side="right"))
+        decision = t + trig_dur  # signal known at trigger bar close
+        zpos = _closed_pos(zone, decision, zone_dur)
+        bpos = _closed_pos(bias_df, decision, bias_dur)
         trig_win = trigger.iloc[max(0, i - WINDOW + 1):i + 1]
         zone_win = zone.iloc[max(0, zpos - WINDOW):zpos]
         bias_win = bias_df.iloc[max(0, bpos - WINDOW):bpos]
         eval_frames = {preset.bias_tf: bias_win, preset.zone_tf: zone_win,
                        preset.trigger_tf: trig_win}
         for vtf, vdf in veto_dfs.items():
-            vpos = int(vdf.index.searchsorted(t, side="right"))
+            vpos = _closed_pos(vdf, decision, veto_durs.get(vtf))
             eval_frames[vtf] = vdf.iloc[max(0, vpos - WINDOW):vpos]
         res = evaluate(eval_frames, preset, enable_veto=enable_veto)
         evaluated += 1
@@ -303,23 +419,30 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
             i += 1
             continue
         # enter at the NEXT bar's open, only if still inside the POI band
-        fill = float(opens[i + 1])
-        band = res["zone"]
-        if not (band["bottom"] <= fill <= band["top"]):
+        fill = _pos(opens[i + 1]) if valid[i + 1] else None
+        band = res.get("zone") or {}
+        band_lo, band_hi = _pos(band.get("bottom")), _pos(band.get("top"))
+        if fill is None or band_lo is None or band_hi is None \
+                or not (band_lo <= fill <= band_hi):
             skipped_gap += 1
             i += 1
             continue
-        stop = float(res["stop"])
-        d = int(res["direction"])
+        stop = _pos(res.get("stop"))
+        d = res.get("direction")
+        if stop is None or not _dir_ok(d):
+            skipped_bad_stop += 1
+            i += 1
+            continue
+        d = int(d)
         risk = (fill - stop) * d
-        if risk <= 0:
+        if not math.isfinite(risk) or risk <= 0:
             skipped_bad_stop += 1
             i += 1
             continue
         # target: evaluate()'s pool target, with the 2R floor
         # re-measured from the actual fill (harness rule).
-        pool = float(res["target"])
-        if (pool - fill) * d >= 2.0 * risk:
+        pool = _pos(res.get("target"))
+        if pool is not None and (pool - fill) * d >= 2.0 * risk:
             target = pool
         else:
             target = fill + d * 2.0 * risk
@@ -327,7 +450,11 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         # exit scan from the entry bar; stop wins same-bar ties.
         last = min(i + TIME_STOP_BARS, n - 1)
         exit_price, exit_idx, reason = float(closes[last]), last, "timeout"
+        corrupt_walk = False
         for k in range(i + 1, last + 1):
+            if not valid[k]:
+                corrupt_walk = True  # outcome unmeasured, never booked
+                break
             if d == 1:
                 if lows[k] <= stop:
                     exit_price = stop if opens[k] > stop else opens[k]
@@ -346,8 +473,16 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
                     exit_price = target if opens[k] > target else opens[k]
                     exit_idx, reason = k, "target"
                     break
+        if corrupt_walk or not valid[last] and reason == "timeout":
+            skipped_bad_stop += 1
+            i += 1
+            continue
         r_gross = d * (exit_price - fill) / risk
-        r_net = r_gross - (cost_per_oz + slippage_per_oz) / risk
+        r_net = r_gross - (cost_f + slip_f) / risk
+        if not math.isfinite(r_net):
+            skipped_bad_stop += 1
+            i += 1
+            continue
         trades.append({
             "signal_index": int(i), "entry_index": int(i + 1),
             "exit_index": int(exit_idx), "exit_reason": reason,
@@ -359,11 +494,12 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
                 oanda_1unit_feasible(risk, risk_money)),
             "margin_50x": float(fill / 50.0),
             "session": session_of(times[i]),
-            "regime": regime_of(int(res["bias"])),
-            "htf_state": int(res["bias"]),
+            "regime": regime_of(res.get("bias")),
+            "htf_state": int(res["bias"]) if _dir_ok(res.get("bias"))
+            or res.get("bias") == 0 else 0,
             "amd_phase": "unknown",
             "hold_bars": int(exit_idx - i),
-            "zone_level": float(band["level"]),
+            "zone_level": _fin(band.get("level")) or 0.0,
             "trigger": res["trigger"],
         })
         # resume at the exit bar: the next signal enters at exit+1,
@@ -388,11 +524,11 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         "preset": {"bias_tf": preset.bias_tf, "zone_tf": preset.zone_tf,
                    "trigger_tf": preset.trigger_tf,
                    "swing_n": preset.swing_n},
-        "start_balance": float(start_balance),
-        "risk_pct": float(risk_pct),
+        "start_balance": bal,
+        "risk_pct": rp,
         "risk_money": risk_money,
-        "cost_per_oz": float(cost_per_oz),
-        "slippage_per_oz": float(slippage_per_oz),
+        "cost_per_oz": cost_f,
+        "slippage_per_oz": slip_f,
         "n_trigger_bars": n,
         "evaluated_bars": evaluated,
         "skipped_gap_out_of_poi": skipped_gap,
@@ -487,10 +623,16 @@ def load_ohlc_csv(path: str | Path) -> pd.DataFrame:
     df = pd.read_csv(path)
     if "ts" not in df.columns:
         raise ValueError(f"{path}: no ts column")
+    if df.columns.duplicated().any() or any(
+            c not in df.columns
+            for c in ("open", "high", "low", "close")):
+        raise ValueError(f"{path}: frame lacks usable OHLC columns")
     df = df.rename(columns={"ts": "timestamp"})
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True,
                                      errors="coerce")
     df = df[df["timestamp"].notna()].set_index("timestamp")
+    # Corrupt bars absent, duplicates keep-last, clock sorted — the
+    # loader used to hand inf/inverted bars straight to the engine.
     return _clean_resample_source(df)
 
 
@@ -499,11 +641,12 @@ def infer_tf(df: pd.DataFrame) -> str:
     if not isinstance(df, pd.DataFrame) or len(df) < 2 \
             or not isinstance(df.index, pd.DatetimeIndex):
         raise ValueError("cannot infer TF: no bar clock")
-    diffs = df.sort_index().index.to_series().diff().dropna()
-    diffs = diffs[diffs > pd.Timedelta(0)]
-    if not len(diffs):
+    clock = df[~df.index.duplicated(keep="last")].sort_index()
+    clock = clock[clock.index.notna()]
+    step = _frame_duration(clock)
+    if step is None:
         raise ValueError("cannot infer TF: no positive bar interval")
-    minutes = diffs.median().total_seconds() / 60.0
+    minutes = step.total_seconds() / 60.0
     best = min(TF_MINUTES, key=lambda t: abs(TF_MINUTES[t] - minutes))
     if abs(TF_MINUTES[best] - minutes) > 1.0:
         raise ValueError(

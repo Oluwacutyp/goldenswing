@@ -85,8 +85,9 @@ import pandas as pd
 
 from ..live.multitf import PRESETS, TimeframeConfig, atr14, check_hard_veto, evaluate_bias, find_swings, get_preset
 from ..live.revival import (VARIANTS as REVIVAL_VARIANTS, body_stop_level, find_breaker, godce_allow, has_bodybreak, has_engulfing, marco_entry, ote_zone, retest_edge_limit)
-from .mtf12 import TF_MINUTES, build_tf_frames, infer_tf, load_ohlc_csv, session_of
-from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, daily_pools, detect_displacement, detect_sweep, killzone_of
+from .harness import _dir_ok, _fin, _frame_arrays, _pos
+from .mtf12 import TF_MINUTES, _closed_pos, _frame_duration, build_tf_frames, infer_tf, load_ohlc_csv, session_of
+from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, causal_asia_arrays, daily_pools, detect_displacement, detect_sweep, killzone_of
 
 # Exness Standard MT5 specs (user screenshot + verified stop-out)
 START_BALANCE_12 = 12.00
@@ -103,13 +104,19 @@ WINDOW = 300
 def margin_required(entry: float, lot_oz: float = LOT_OZ, leverage: float = LEVERAGE) -> float:
     """Margin = notional / leverage. Notional = entry * oz.
 
-    Unlimited leverage (inf) -> margin ~$0. 1:2 -> ~$2000 at $4000 gold.
-    """
-    if leverage is None or (isinstance(leverage, float) and math.isinf(leverage)):
+    Unlimited leverage (inf, or None) -> margin ~$0. 1:2 -> ~$2000 at
+    $4000 gold.  Degenerate entry/lot/leverage raises ValueError —
+    a negative entry used to report negative margin (free money)."""
+    entry_f, lot_f = _pos(entry), _pos(lot_oz)
+    if entry_f is None or lot_f is None:
+        raise ValueError("entry and lot_oz must be finite positive")
+    if leverage is None or (isinstance(leverage, float)
+                            and math.isinf(leverage)):
         return 0.0
-    if leverage <= 0:
+    lev = _pos(leverage)
+    if lev is None:
         raise ValueError("leverage must be positive or inf for unlimited")
-    return float(entry * lot_oz / leverage)
+    return float(entry_f * lot_f / lev)
 
 
 def stop_out_price(entry: float, direction: int, balance_before: float, spread: float = SPREAD_PER_OZ, lot_oz: float = LOT_OZ) -> float:
@@ -120,60 +127,46 @@ def stop_out_price(entry: float, direction: int, balance_before: float, spread: 
     Set = 0 -> price = entry -/+ (balance_before - spread_total) / oz.
     For 1 oz: long stop-out = entry - (balance - spread).
     For 2 oz: long stop-out = entry - (balance - 2*spread)/2.
-    """
-    spread_total = float(spread * lot_oz)
-    room = float(balance_before - spread_total)
-    if direction == 1:
-        return float(entry - room / lot_oz)
-    return float(entry + room / lot_oz)
+    Direction must be exactly +/-1 (0/2 used to read as short)."""
+    entry_f, lot_f = _pos(entry), _pos(lot_oz)
+    bal, spread_f = _fin(balance_before), _fin(spread)
+    if entry_f is None or lot_f is None or not _dir_ok(direction) \
+            or bal is None or bal < 0 or spread_f is None or spread_f < 0:
+        raise ValueError(
+            "stop_out_price needs positive entry/lot, direction +/-1, "
+            "non-negative balance and spread")
+    room = bal - spread_f * lot_f
+    return float(entry_f - int(direction) * room / lot_f)
 
 
 def parse_leverage(value: str | float) -> float:
-    """Parse CLI leverage: 'unlimited' / 'inf' -> inf, else float."""
-    if isinstance(value, float):
-        return value
-    s = str(value).strip().lower()
-    if s in ("unlimited", "inf", "infinity", "1:unlimited", "1:inf"):
-        return float("inf")
-    # allow "1:2000" or "2000"
-    if ":" in s:
-        s = s.split(":")[-1]
-    return float(s)
+    """Parse CLI leverage: 'unlimited' / 'inf' -> inf, else a finite
+    positive float.  Zero/negative/NaN leverage is refused, never
+    passed through to margin math."""
+    if isinstance(value, bool):
+        raise ValueError(f"unusable leverage {value!r}")
+    if isinstance(value, (int, float)):
+        lev = float(value)
+    else:
+        text = str(value).strip().lower()
+        if text in ("unlimited", "inf", "infinity",
+                    "1:unlimited", "1:inf"):
+            return float("inf")
+        if ":" in text:  # allow "1:2000" or "2000"
+            text = text.split(":")[-1]
+        lev = float(text)  # ValueError on junk, as before
+    if math.isinf(lev):
+        return lev
+    if not math.isfinite(lev) or lev <= 0:
+        raise ValueError(f"leverage must be positive, got {value!r}")
+    return lev
 
 
 def leverage_label(leverage: float) -> str:
     if isinstance(leverage, float) and math.isinf(leverage):
         return "1:Unlimited"
-    return f"1:{leverage:.0f}"
-
-
-def causal_asia_arrays(trigger: pd.DataFrame) -> tuple[list[float | None], list[float | None]]:
-    """Rolling Asia (00-06 UTC) high/low using only bars <= i. No lookahead.
-
-    pools_by_date Asia is full-day (future bars leak). This is the causal replacement.
-    """
-    highs = trigger["high"].to_numpy(dtype=float)
-    lows = trigger["low"].to_numpy(dtype=float)
-    times = trigger.index
-    high_out: list[float | None] = [None] * len(trigger)
-    low_out: list[float | None] = [None] * len(trigger)
-    cur_date = None
-    ah: float | None = None
-    al: float | None = None
-    for idx, ts in enumerate(times):
-        d = ts.date()
-        if d != cur_date:
-            cur_date = d
-            ah = None
-            al = None
-        if 0 <= ts.hour < 6:
-            h = float(highs[idx])
-            l = float(lows[idx])
-            ah = h if ah is None else max(ah, h)
-            al = l if al is None else min(al, l)
-        high_out[idx] = ah
-        low_out[idx] = al
-    return high_out, low_out
+    lev = _pos(leverage)
+    return f"1:{lev:.0f}" if lev is not None else "1:unknown"
 
 
 def _summarize_dollar(trades: list[dict]) -> dict:
@@ -181,7 +174,11 @@ def _summarize_dollar(trades: list[dict]) -> dict:
         return {"total_trades": 0, "wins": 0, "win_rate": 0.0, "total_pnl": 0.0,
                 "avg_pnl": 0.0, "avg_win": 0.0, "avg_loss": 0.0,
                 "profit_factor": 0.0, "max_drawdown_dollar": 0.0, "moves_caught": 0}
-    pnls = [t["pnl_net"] for t in trades]
+    pnls = [v for v in (_fin(t.get("pnl_net"))
+                        if isinstance(t, dict) else None
+                        for t in trades) if v is not None]
+    if not pnls:
+        return _summarize_dollar([])
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p <= 0]
     if losses and sum(losses) != 0:
@@ -196,13 +193,16 @@ def _summarize_dollar(trades: list[dict]) -> dict:
         cum += p
         peak = max(peak, cum)
         max_dd = max(max_dd, peak - cum)
-    return {"total_trades": len(trades), "wins": len(wins),
-            "win_rate": 100.0 * len(wins) / len(trades),
+    return {"total_trades": len(pnls), "wins": len(wins),
+            "win_rate": 100.0 * len(wins) / len(pnls),
             "total_pnl": float(sum(pnls)), "avg_pnl": float(sum(pnls) / len(pnls)),
             "avg_win": float(sum(wins) / len(wins)) if wins else 0.0,
             "avg_loss": float(sum(losses) / len(losses)) if losses else 0.0,
             "profit_factor": float(pf), "max_drawdown_dollar": float(max_dd),
-            "moves_caught": int(sum(1 for t in trades if t["exit_reason"] == "target"))}
+            "moves_caught": int(sum(
+                1 for t in trades if isinstance(t, dict)
+                and t.get("exit_reason") == "target"
+                and _fin(t.get("pnl_net")) is not None))}
 
 
 def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConfig, *,
@@ -246,21 +246,39 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
     n = len(trigger)
     if n < 2:
         raise ValueError("trigger frame too short")
+    bal = _pos(start_balance)
+    spread_f, comm_f = _fin(spread_per_oz), _fin(commission_per_trade)
+    slip_f, lot_f = _fin(slippage_per_oz), _pos(lot_oz)
+    lev_ok = leverage is None or (
+        isinstance(leverage, float) and math.isinf(leverage)) \
+        or _pos(leverage) is not None
+    if bal is None or spread_f is None or spread_f < 0 \
+            or comm_f is None or comm_f < 0 or slip_f is None \
+            or slip_f < 0 or lot_f is None or not lev_ok \
+            or not isinstance(trigger.index, pd.DatetimeIndex):
+        raise ValueError(
+            "start_balance/lot_oz positive, costs finite non-negative, "
+            "leverage positive or unlimited, trigger on a datetime clock")
     pools_by_date = daily_pools(trigger)
     # CAUSAL Asia pools: daily_pools() computes Asia high/low from the FULL
     # day, including bars after t (lookahead). For Exness we must use only
     # Asia bars with index <= i. PDH/PDL from pools_by_date are previous-day
     # only, so they are causal.
-    opens = trigger["open"].to_numpy(dtype=float)
-    highs = trigger["high"].to_numpy(dtype=float)
-    lows = trigger["low"].to_numpy(dtype=float)
-    closes = trigger["close"].to_numpy(dtype=float)
+    arrs = _frame_arrays(trigger)
+    if arrs is None:
+        raise ValueError("trigger frame lacks usable OHLC columns")
+    opens, highs, lows, closes, valid = arrs
     times = trigger.index
     asia_high_causal, asia_low_causal = causal_asia_arrays(trigger)
+    trig_dur = _frame_duration(trigger) or pd.Timedelta(
+        minutes=TF_MINUTES.get(preset.trigger_tf, 60.0))
+    zone_dur, bias_dur = _frame_duration(zone), _frame_duration(bias_df)
+    veto_durs = {vtf: _frame_duration(vdf)
+                 for vtf, vdf in veto_dfs.items()}
 
-    balance = float(start_balance)
-    equity_curve = [float(start_balance)]
-    peak_balance = float(start_balance)
+    balance = bal
+    equity_curve = [bal]
+    peak_balance = bal
     max_dd_dollar = 0.0
     trades: list[dict] = []
     blocked_trades: list[dict] = []
@@ -275,8 +293,9 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
     while i <= n - 2:
         t = times[i]
         day = t.date()
-        zpos = int(zone.index.searchsorted(t, side="right"))
-        bpos = int(bias_df.index.searchsorted(t, side="right"))
+        decision = t + trig_dur  # signal known at trigger bar close
+        zpos = _closed_pos(zone, decision, zone_dur)
+        bpos = _closed_pos(bias_df, decision, bias_dur)
         trig_win = trigger.iloc[max(0, i - WINDOW + 1):i + 1]
         zone_win = zone.iloc[max(0, zpos - WINDOW):zpos]
         bias_win = bias_df.iloc[max(0, bpos - WINDOW):bpos]
@@ -298,7 +317,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         if enable_veto:
             vetoed = False
             for vtf, vdf in veto_dfs.items():
-                vpos = int(vdf.index.searchsorted(t, side="right"))
+                vpos = _closed_pos(vdf, decision, veto_durs.get(vtf))
                 vwin = vdf.iloc[max(0, vpos - WINDOW):vpos]
                 if check_hard_veto(vwin, bias,
                                    swing_n=preset.swing_n)["vetoed"]:
@@ -310,8 +329,8 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
                     "long" if bias == 1 else "short"] += 1
                 shadow_blocked = True
         direction = bias
-        atr_t = atr14(trig_win)
-        if atr_t <= 0:
+        atr_t = _pos(atr14(trig_win))
+        if atr_t is None:
             rejects["no_atr"] += 1
             i += 1
             continue
@@ -474,8 +493,10 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
                 if enable_veto:
                     _brk_vetoed = False
                     for _vtf, _vdf in veto_dfs.items():
-                        _vpos = int(_vdf.index.searchsorted(
-                            times[brk["violation_idx"]], side="right"))
+                        _vpos = _closed_pos(
+                            _vdf,
+                            times[brk["violation_idx"]] + trig_dur,
+                            veto_durs.get(_vtf))
                         _vwin = _vdf.iloc[max(0, _vpos - WINDOW):_vpos]
                         if check_hard_veto(
                                 _vwin, int(brk["direction"]),
@@ -655,7 +676,11 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         max_adverse = 0.0
         # If fill is on the last bar, no exit bar exists: exit at close (timeout).
         _exit_start = filled_idx + 1 if filled_idx + 1 <= last else filled_idx
+        corrupt_walk = False
         for k in range(_exit_start, last + 1):
+            if not valid[k]:
+                corrupt_walk = True  # outcome unmeasured, never booked
+                break
             # track min equity / max adverse for this trade
             if direction == 1:
                 adverse = entry - float(lows[k])
@@ -706,6 +731,10 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
                         exit_price = float(closes[k])
                         exit_idx, reason = k, "structure_break"
                         break
+        if corrupt_walk:
+            rejects["corrupt_walk"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
         move = direction * (exit_price - entry) * lot_oz
         # Spread scales with lot (per-oz). Commission is flat per trade (0.00 here).
         pnl_net = float(move - spread_total - commission_per_trade - slippage_per_oz * lot_oz)
@@ -766,7 +795,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         trades.append(trade)
         if is_blowup:
             if reset_on_blowup:
-                balance = float(start_balance)
+                balance = bal
                 equity_curve.append(float(balance))
                 i = exit_idx + 1
                 continue
@@ -787,7 +816,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
 
     summary = _summarize_dollar(trades)
     # balance-curve DD (more honest than PnL-curve DD for compounding)
-    peak_c, dd_c = float(start_balance), 0.0
+    peak_c, dd_c = bal, 0.0
     for b in equity_curve:
         peak_c = max(peak_c, b)
         dd_c = max(dd_c, peak_c - b)
@@ -811,7 +840,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         "engine": "exness12_timing_v1",
         "variant": variant,
         "godce_filter": bool(godce_filter),
-        "start_balance": float(start_balance),
+        "start_balance": bal,
         "final_balance": float(balance),
         "growth_multiple": float(balance / start_balance) if start_balance else 0.0,
         "peak_balance": float(peak_balance),

@@ -122,11 +122,19 @@ def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
 
 def pick_winner(a: ValResult, b: ValResult) -> ValResult:
     """Pre-declared rule: higher book-@60 return; within 1.0pp, lower
-    MaxDD wins."""
-    ra, rb = a.book60["return_pct"], b.book60["return_pct"]
+    MaxDD wins.  A config whose numbers are non-finite is unmeasured
+    and cannot win (NaN return used to win by comparison-false);
+    both unmeasured keeps ``a`` — no winner is invented."""
+    from .harness import _fin
+    ra, rb = _fin(a.book60.get("return_pct")), _fin(b.book60.get("return_pct"))
+    da, db = _fin(a.book60.get("max_dd_pct")), _fin(b.book60.get("max_dd_pct"))
+    if ra is None or da is None:
+        return b if (rb is not None and db is not None) else a
+    if rb is None or db is None:
+        return a
     if abs(ra - rb) > 1.0:
         return a if ra > rb else b
-    return a if a.book60["max_dd_pct"] <= b.book60["max_dd_pct"] else b
+    return a if da <= db else b
 
 
 def load_btc_h1(refresh: bool = False) -> pd.DataFrame:

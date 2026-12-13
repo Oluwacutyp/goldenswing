@@ -107,8 +107,15 @@ def run_ablation(df: pd.DataFrame, peers: dict | None = None,
 def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
     """Mechanical verdict from the two deltas (book return in pp,
     shadow-@>=60 avg-R).  FEATURES.md prints the numbers beside it."""
-    d_ret = res.book60["return_pct"] - base.book60["return_pct"]
-    d_shadow = res.shadow60["avg_r"] - base.shadow60["avg_r"]
+    from .harness import _fin
+    vals = [_fin(res.book60.get("return_pct")),
+            _fin(base.book60.get("return_pct")),
+            _fin(res.shadow60.get("avg_r")),
+            _fin(base.shadow60.get("avg_r"))]
+    if any(v is None for v in vals):
+        return "UNMEASURED"  # never NEUTRAL/ADDS on non-finite deltas
+    d_ret = vals[0] - vals[1]
+    d_shadow = vals[2] - vals[3]
     if d_ret > 1.0 and d_shadow >= -0.005:
         return "ADDS"
     if d_ret < -1.0 or d_shadow < -0.010:

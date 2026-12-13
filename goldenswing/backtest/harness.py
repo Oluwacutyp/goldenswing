@@ -18,6 +18,7 @@ Method (deliberately conservative):
 from __future__ import annotations
 
 import argparse
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,6 +33,105 @@ from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1
 HORIZON = 72          # bars (~3 days of H1)
 COST_PER_OZ = 0.45    # round trip, dollars per ounce
 RISK_PCT = 0.01       # 1% of equity per trade
+
+
+# ------------------------------------------------- degenerate-input seam
+# Backtest-core audit: corrupt input reads ABSENT, never as evidence.
+# A negative signal index wrapped to the LAST bar (lookahead), an inf
+# high minted a target fill, a NaN bar booked NaN R into the shadow
+# book, direction True / horizon -72 / partial_frac 2.0 all simulated.
+# One seam for every simulator in this module (v1, v2, ladder) and
+# for the metrics/book below; sibling backtest engines import these.
+# Clean inputs pass through byte-identical.
+
+def _fin(x) -> float | None:
+    """Finite float or None.  Bools and strings are not numbers here."""
+    if isinstance(x, bool) or not isinstance(
+            x, (int, float, np.integer, np.floating)):
+        return None
+    v = float(x)
+    return v if math.isfinite(v) else None
+
+
+def _pos(x) -> float | None:
+    v = _fin(x)
+    return v if v is not None and v > 0 else None
+
+
+def _dir_ok(d) -> bool:
+    return isinstance(d, (int, np.integer)) \
+        and not isinstance(d, bool) and d in (1, -1)
+
+
+def _int_ok(i) -> int | None:
+    if isinstance(i, (int, np.integer)) and not isinstance(i, bool):
+        return int(i)
+    return None
+
+
+def _targets(sig) -> list[float]:
+    """The signal's usable target levels: finite positive only.
+    A non-list targets field is absent, never a crash."""
+    raw = getattr(sig, "targets", None)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out = []
+    for p in raw:
+        v = _pos(p)
+        if v is not None:
+            out.append(v)
+    return out
+
+
+def _frame_arrays(df):
+    """(open, high, low, close, valid) float arrays, or None when the
+    frame lacks usable OHLC columns.  ``valid`` marks geometrically
+    possible bars (finite positive OHLC, body inside [low, high]);
+    a corrupt bar inside a trade's walk voids the outcome — unknown
+    is not a hold, and it is not a fill either."""
+    if not isinstance(df, pd.DataFrame) or not len(df):
+        return None
+    cols = ("open", "high", "low", "close")
+    if any(c not in df.columns for c in cols) \
+            or df.columns.duplicated().any():
+        return None
+    arrs = []
+    for c in cols:
+        try:
+            arrs.append(pd.to_numeric(
+                df[c], errors="coerce").to_numpy(dtype=float))
+        except (TypeError, ValueError):
+            return None
+    o, h, l, cl = arrs
+    valid = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
+             & np.isfinite(cl) & (o > 0) & (h > 0) & (l > 0)
+             & (cl > 0) & (h >= np.maximum(o, cl))
+             & (l <= np.minimum(o, cl)))
+    return o, h, l, cl, valid
+
+
+def _signal_head(df, sig, horizon):
+    """Shared simulator head: (arrays, t, d, entry, invalidation,
+    last) or None when the signal/frame/horizon cannot form a trade.
+    Entry is the NEXT bar's open; a signal on the last bar (or a
+    negative/wrapped index) has no entry bar and is refused."""
+    arrs = _frame_arrays(df)
+    if arrs is None or sig is None:
+        return None
+    t = _int_ok(getattr(sig, "index", None))
+    hz = _int_ok(horizon)
+    d = getattr(sig, "direction", None)
+    inv = _pos(getattr(sig, "invalidation", None))
+    n = len(df)
+    if t is None or hz is None or hz < 1 or not _dir_ok(d) \
+            or inv is None or not (0 <= t < n - 1):
+        return None
+    open_, _h, _l, _c, valid = arrs
+    if not valid[t + 1]:
+        return None  # corrupt entry bar: no fill price exists
+    entry = float(open_[t + 1])
+    last = min(t + hz, n - 1)
+    return arrs, t, int(d), entry, inv, last
 
 
 # --------------------------------------------------------------- simulation
@@ -55,37 +155,33 @@ class Outcome:
 def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
                     horizon: int = HORIZON, cost: float = COST_PER_OZ
                     ) -> Outcome | None:
-    t = sig.index
-    n = len(df)
-    if t + 1 >= n:
+    head = _signal_head(df, sig, horizon)
+    cost_f = _fin(cost)
+    if head is None or cost_f is None or cost_f < 0:
         return None
-    open_ = df["open"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-
-    d = sig.direction
-    entry = open_[t + 1]
-    stop = sig.invalidation
-    if d not in (1, -1) or not np.isfinite(
-            [entry, stop, cost]).all() or cost < 0:
-        return None
+    (open_, high, low, close, valid), t, d, entry, stop, last = head
     risk = (entry - stop) * d
-    if not np.isfinite(risk) or risk <= 0:
+    if not math.isfinite(risk) or risk <= 0:
+        return None  # gapped through the stop before entry: no trade
+    # target: nearest pool beyond entry, 2R floor.  Pools that all sit
+    # BEHIND the fill mean price already ran to target before entry —
+    # the setup is spent, not re-armed with a fresh 2R target from the
+    # gapped entry (the old check for this could never fire, because
+    # the recomputed 2R target is always ahead of the entry open).
+    targets = _targets(sig)
+    ahead = [p for p in targets if (p - entry) * d > 0]
+    if targets and not ahead:
         return None
-    # target: nearest pool beyond entry, 2R floor
-    ahead = [p for p in sig.targets if (p - entry) * d > 0]
     target = entry + d * 2.0 * risk
     if ahead:
         nearest = min(ahead, key=lambda p: abs(p - entry))
         if abs(nearest - entry) >= 2.0 * risk:
             target = nearest
-    if (target - entry) * d <= 0 or (open_[t + 1] - target) * d >= 0:
-        return None  # already ran to target before entry
 
-    exit_price, exit_idx, reason = close[min(t + horizon, n - 1)], min(t + horizon, n - 1), "timeout"
-    last = min(t + horizon, n - 1)
+    exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     for k in range(t + 1, last + 1):
+        if not valid[k]:
+            return None  # corrupt bar in the walk: outcome unmeasured
         if d == 1:
             if low[k] <= stop:
                 exit_price = stop if open_[k] > stop else open_[k]
@@ -105,10 +201,11 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
                 exit_idx, reason = k, "target"
                 break
     else:
-        exit_price, exit_idx, reason = close[last], last, "timeout"
+        exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
-    r_gross = d * (exit_price - entry) / risk
-    r_net = r_gross - cost / risk
+    r_net = d * (exit_price - entry) / risk - cost_f / risk
+    if not math.isfinite(r_net):
+        return None
     return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t)
@@ -157,6 +254,49 @@ class ExitConfig:
     trail_dist_r: float = 1.0
     nina_ladder: bool = False
 
+    def __post_init__(self):
+        # Degenerate config reads as the standing default, never as a
+        # fabricated exit shape (partial_frac 2.0 banked twice the
+        # position, a negative buffer tightened the stop inside the
+        # invalidation and inflated R, nina_ladder="false" ran the
+        # ladder).  This config is shared with the live exit managers,
+        # so the sanitize lives at construction; the simulators
+        # re-validate at use because fields are mutated in the wild
+        # (session_range sets exits.cost after construction).
+        hz = _int_ok(self.horizon)
+        self.horizon = hz if hz is not None and hz >= 1 else HORIZON
+        cost = _fin(self.cost)
+        self.cost = cost if cost is not None and cost >= 0 else COST_PER_OZ
+        buf = _fin(self.stop_buffer_atr)
+        self.stop_buffer_atr = max(0.0, buf) if buf is not None else 0.25
+        frac = _fin(self.partial_frac)
+        self.partial_frac = min(1.0, max(0.0, frac)) \
+            if frac is not None else 0.5
+        pmr = _fin(self.partial_min_r)
+        self.partial_min_r = max(0.0, pmr) if pmr is not None else 1.0
+        trig = _fin(self.trail_trigger_r)
+        self.trail_trigger_r = trig \
+            if trig is not None and trig >= 0 else 1.5
+        dist = _fin(self.trail_dist_r)
+        self.trail_dist_r = dist \
+            if dist is not None and dist >= 0 else 1.0
+        self.nina_ladder = self.nina_ladder is True
+
+    def usable(self) -> bool:
+        """Every field still in its valid range (post-mutation check)."""
+        hz = _int_ok(self.horizon)
+        cost, buf = _fin(self.cost), _fin(self.stop_buffer_atr)
+        frac, pmr = _fin(self.partial_frac), _fin(self.partial_min_r)
+        trig, dist = _fin(self.trail_trigger_r), _fin(self.trail_dist_r)
+        return (hz is not None and hz >= 1
+                and cost is not None and cost >= 0
+                and buf is not None and buf >= 0
+                and frac is not None and 0.0 <= frac <= 1.0
+                and pmr is not None and pmr >= 0
+                and trig is not None and trig >= 0
+                and dist is not None and dist >= 0
+                and isinstance(self.nina_ladder, bool))
+
 
 def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
                                exits: ExitConfig) -> Outcome | None:
@@ -179,34 +319,28 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     (TP1 +1R, TP2 +2R, runner +3R).  Refusals are visible as ``None``
     outcomes, so a re-validation can count them.
     """
-    t = sig.index
-    n = len(df)
-    if t + 1 >= n:
+    if not isinstance(exits, ExitConfig) or not exits.usable():
         return None
-    open_ = df["open"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-
-    d = sig.direction
-    entry = open_[t + 1]
-    inv = sig.invalidation
-    if d not in (1, -1) or not np.isfinite(
-            [entry, inv, exits.cost]).all() or exits.cost < 0:
+    head = _signal_head(df, sig, exits.horizon)
+    if head is None:
         return None
-    buffer = exits.stop_buffer_atr * sig.atr \
-        if np.isfinite(sig.atr) and sig.atr > 0 else 0.0
+    (open_, high, low, close, valid), t, d, entry, inv, last = head
+    atr = _pos(getattr(sig, "atr", None))
+    buffer = exits.stop_buffer_atr * atr if atr is not None else 0.0
     stop0 = inv - d * buffer
+    if stop0 <= 0:
+        return None  # buffered stop at/below zero is not a price
     risk = (entry - stop0) * d
-    if not np.isfinite(risk) or risk <= 0:
+    if not math.isfinite(risk) or risk <= 0:
         return None
+    targets = _targets(sig)
 
     # R on the actual fill: refuse when the fill collapses R below the
     # floor, plan to the first clearing target when the nearest pool is
     # sub-floor.  (1.50R is the hot-scalp conservative fallback, NOT a
     # Nina number — see live/shared_mechanisms.R_FLOOR_NOTE.)
     floor = assess_r_floor(entry_fill=entry, stop=stop0, direction=d,
-                           targets=sig.targets, spread=0.0)
+                           targets=targets, spread=0.0)
     if floor["decision"] == "refuse":
         return None
     planned_tp1 = floor["planned_target"]
@@ -222,7 +356,7 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
         # beyond TP1 (else the next R rung), the runner the next beyond
         # TP2 (else the next R rung).  Fractions are the desk's
         # standing 50/25/25.
-        ahead = [p for p in sig.targets
+        ahead = [p for p in targets
                  if (p - entry) * d >= (planned_tp1 - entry) * d]
         ladder = declare_ladder(entry=entry, stop=stop0, direction=d,
                                 targets=ahead)
@@ -235,7 +369,6 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     frac1 = float(ladder.legs[0]["fraction"])
     frac2 = float(ladder.legs[1]["fraction"])
 
-    last = min(t + exits.horizon, n - 1)
     r_banked = 0.0
     rest_frac = 1.0
     tp1_done = tp2_done = False
@@ -245,6 +378,8 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
     for k in range(t + 1, last + 1):
+        if not valid[k]:
+            return None  # corrupt bar in the walk: outcome unmeasured
         # did price cross the raw invalidation this bar? (fact, recorded
         # regardless of what the buffered stop does with it)
         if (d == 1 and low[k] < inv) or (d == -1 and high[k] > inv):
@@ -301,6 +436,8 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
 
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
         - exits.cost / risk
+    if not math.isfinite(r_net):
+        return None
     return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=tp1_done,
@@ -311,39 +448,34 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
 
 def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
                        exits: ExitConfig | None = None) -> Outcome | None:
-    exits = exits or ExitConfig()
+    if exits is None:
+        exits = ExitConfig()
+    if not isinstance(exits, ExitConfig) or not exits.usable():
+        return None
     if exits.nina_ladder:
         return _simulate_signal_v2_ladder(df, sig, exits)
-    t = sig.index
-    n = len(df)
-    if t + 1 >= n:
+    head = _signal_head(df, sig, exits.horizon)
+    if head is None:
         return None
-    open_ = df["open"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-
-    d = sig.direction
-    entry = open_[t + 1]
-    inv = sig.invalidation
-    if d not in (1, -1) or not np.isfinite(
-            [entry, inv, exits.cost]).all() or exits.cost < 0:
-        return None
-    buffer = exits.stop_buffer_atr * sig.atr \
-        if np.isfinite(sig.atr) and sig.atr > 0 else 0.0
+    (open_, high, low, close, valid), t, d, entry, inv, last = head
+    atr = _pos(getattr(sig, "atr", None))
+    buffer = exits.stop_buffer_atr * atr if atr is not None else 0.0
     stop0 = inv - d * buffer
+    if stop0 <= 0:
+        return None  # buffered stop at/below zero is not a price
     risk = (entry - stop0) * d
-    if not np.isfinite(risk) or risk <= 0:
+    if not math.isfinite(risk) or risk <= 0:
         return None
+    targets = _targets(sig)
 
     # partial target: nearest pool ahead at least partial_min_r away
     partial_price: float | None = None
-    ahead = sorted((p for p in sig.targets if (p - entry) * d >= exits.partial_min_r * risk),
+    ahead = sorted((p for p in targets
+                    if (p - entry) * d >= exits.partial_min_r * risk),
                    key=lambda p: abs(p - entry))
     if ahead and exits.partial_frac > 0:
         partial_price = float(ahead[0])
 
-    last = min(t + exits.horizon, n - 1)
     r_banked = 0.0
     rest_frac = 1.0
     partial_done = False
@@ -353,6 +485,8 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
     for k in range(t + 1, last + 1):
+        if not valid[k]:
+            return None  # corrupt bar in the walk: outcome unmeasured
         # did price cross the raw invalidation this bar? (fact, recorded
         # regardless of what the buffered stop does with it)
         if (d == 1 and low[k] < inv) or (d == -1 and high[k] > inv):
@@ -398,6 +532,8 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
 
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
         - exits.cost / risk
+    if not math.isfinite(r_net):
+        return None
     return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=partial_done,
@@ -405,51 +541,106 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
 
 
 # ----------------------------------------------------------------- metrics
+def _measurable(outcomes) -> list[tuple[float, float | None]]:
+    """(r_net, hold_bars|None) for outcomes with a finite R — corrupt
+    outcomes never poison the aggregates (and never crash them)."""
+    out = []
+    for o in outcomes or []:
+        r = _fin(getattr(o, "r_net", None))
+        if r is None:
+            continue
+        hold = _fin(getattr(o, "hold_bars", None))
+        out.append((r, hold if hold is not None and hold >= 0 else None))
+    return out
+
+
+def _pf(rs: np.ndarray) -> float:
+    wins = rs[rs > 0]
+    losses = rs[rs <= 0]
+    if len(losses) and losses.sum() != 0:
+        return float(wins.sum() / abs(losses.sum()))
+    return float("inf") if len(wins) else 0.0
+
+
 def book_metrics(outcomes: list[Outcome], years: float) -> dict:
-    if not outcomes:
-        return {"trades": 0, "win_rate": 0.0, "pf": 0.0, "return_pct": 0.0,
-                "max_dd_pct": 0.0, "sharpe": 0.0, "avg_r": 0.0, "avg_hold": 0.0}
-    rs = np.array([o.r_net for o in outcomes
-                   if np.isfinite(o.r_net)])
-    if not len(rs):
-        return {"trades": 0, "win_rate": 0.0, "pf": 0.0,
-                "return_pct": 0.0, "max_dd_pct": 0.0, "sharpe": 0.0,
-                "avg_r": 0.0, "avg_hold": 0.0}
-    equity = np.cumprod(1.0 + RISK_PCT * rs)
+    empty = {"trades": 0, "win_rate": 0.0, "pf": 0.0, "return_pct": 0.0,
+             "max_dd_pct": 0.0, "sharpe": 0.0, "avg_r": 0.0,
+             "avg_hold": 0.0}
+    rows = _measurable(outcomes)
+    if not rows:
+        return empty
+    rs = np.array([r for r, _ in rows])
+    # Equity factor floored at zero: a trade worse than -100R at 1%
+    # risk wipes the account (return -100%, drawdown 100%) — it does
+    # not flip the equity curve negative and keep compounding.
+    equity = np.cumprod(np.maximum(0.0, 1.0 + RISK_PCT * rs))
     curve = np.concatenate([[1.0], equity])
     peak = np.maximum.accumulate(curve)
     dd = (curve - peak) / peak
-    wins = rs[rs > 0]
-    losses = rs[rs <= 0]
-    pf = float(wins.sum() / abs(losses.sum())) if len(losses) and losses.sum() != 0 \
-        else float("inf")
-    tpy = len(rs) / years if years > 0 else 0.0
-    sharpe = float(rs.mean() / rs.std(ddof=1) * np.sqrt(tpy)) \
-        if len(rs) > 1 and rs.std(ddof=1) > 0 else 0.0
+    yrs = _fin(years)
+    tpy = len(rs) / yrs if yrs is not None and yrs > 0 else 0.0
+    sharpe = float(rs.mean() / rs.std(ddof=1) * math.sqrt(tpy)) \
+        if len(rs) > 1 and rs.std(ddof=1) > 0 and tpy > 0 else 0.0
+    holds = [h for _, h in rows if h is not None]
     return {
         "trades": int(len(rs)),
         "win_rate": float(np.mean(rs > 0) * 100.0),
-        "pf": pf,
+        "pf": _pf(rs),
         "return_pct": float((curve[-1] - 1.0) * 100.0),
         "max_dd_pct": float(-dd.min() * 100.0),
         "sharpe": sharpe,
         "avg_r": float(rs.mean()),
-        "avg_hold": float(np.mean([o.hold_bars for o in outcomes])),
+        "avg_hold": float(np.mean(holds)) if holds else 0.0,
     }
 
 
 def build_book(outcomes: list[Outcome], threshold: float) -> list[Outcome]:
-    """Greedy sequential book: one position at a time."""
+    """Greedy sequential book: one position at a time.
+
+    A NaN threshold admitted every signal (``score < nan`` is False)
+    and a NaN score passed every threshold the same way — both read
+    absent now.  Outcomes whose exit precedes their signal are not
+    trades and never enter the book."""
+    th = _fin(threshold)
+    if th is None:
+        return []
+    usable = []
+    for o in outcomes or []:
+        sig = getattr(o, "signal", None)
+        idx = _int_ok(getattr(sig, "index", None))
+        score = _fin(getattr(sig, "score", None))
+        exit_idx = _int_ok(getattr(o, "exit_index", None))
+        if idx is None or idx < 0 or score is None \
+                or exit_idx is None or exit_idx < idx:
+            continue
+        usable.append((idx, score, exit_idx, o))
     book: list[Outcome] = []
     free_from = -1
-    for o in sorted(outcomes, key=lambda x: x.signal.index):
-        if o.signal.score < threshold:
-            continue
-        if o.signal.index < free_from:
+    for idx, score, exit_idx, o in sorted(usable, key=lambda x: x[0]):
+        if score < th or idx < free_from:
             continue
         book.append(o)
-        free_from = o.exit_index
+        free_from = exit_idx
     return book
+
+
+def _check_run_frame(df, primary_threshold, thresholds=()):
+    """Named refusal for frames a backtest cannot honestly run on:
+    no clock, an unsorted/duplicated clock (span and signal indices
+    would lie), or a degenerate threshold.  Returns the span years."""
+    if not isinstance(df, pd.DataFrame) or len(df) < 2 \
+            or not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.isna().any() \
+            or not df.index.is_monotonic_increasing \
+            or df.index.has_duplicates:
+        raise ValueError(
+            "backtest frame needs >=2 bars on a sorted, deduplicated "
+            "DatetimeIndex")
+    if _fin(primary_threshold) is None or any(
+            _fin(t) is None for t in thresholds):
+        raise ValueError("backtest thresholds must be finite numbers")
+    span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
+    return span_days / 365.25
 
 
 @dataclass
@@ -470,6 +661,7 @@ BANDS = [(35.0, 50.0), (50.0, 60.0), (60.0, 75.0), (75.0, 101.0)]
 def run_backtest(df: pd.DataFrame, primary_threshold: float = 60.0,
                  thresholds: tuple[float, ...] = (50.0, 60.0, 70.0)
                  ) -> BacktestResult:
+    years = _check_run_frame(df, primary_threshold, thresholds)
     reader = MarketReader()
     states = reader.read(df)
     detector = GoldenSwingDetector(
@@ -482,9 +674,6 @@ def run_backtest(df: pd.DataFrame, primary_threshold: float = 60.0,
         if o is not None:
             outcomes.append(o)
 
-    span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
-    years = span_days / 365.25
-
     books = {}
     for th in thresholds:
         books[th] = book_metrics(build_book(outcomes, th), years)
@@ -494,18 +683,10 @@ def run_backtest(df: pd.DataFrame, primary_threshold: float = 60.0,
 
     bands: list[dict] = []
     for lo_b, hi_b in BANDS:
-        sub = [o for o in outcomes if lo_b <= o.signal.score < hi_b]
-        if sub:
-            rs = np.array([o.r_net for o in sub])
-            wins = rs[rs > 0]
-            losses = rs[rs <= 0]
-            pf = float(wins.sum() / abs(losses.sum())) if len(losses) and losses.sum() != 0 else float("inf")
-            bands.append({"lo": lo_b, "hi": hi_b, "n": len(sub),
-                          "win_rate": float(np.mean(rs > 0) * 100.0),
-                          "avg_r": float(rs.mean()), "pf": pf})
-        else:
-            bands.append({"lo": lo_b, "hi": hi_b, "n": 0,
-                          "win_rate": 0.0, "avg_r": 0.0, "pf": 0.0})
+        sub = [o for o in outcomes
+               if _fin(o.signal.score) is not None
+               and lo_b <= o.signal.score < hi_b]
+        bands.append({"lo": lo_b, "hi": hi_b, **slice_stats(sub)})
 
     return BacktestResult(
         bars=len(df), start=str(df.index[0]), end=str(df.index[-1]),
@@ -600,18 +781,13 @@ def main(argv: list[str] | None = None) -> None:
 
 # ------------------------------------------------------------- Phase 2 run
 def slice_stats(outcomes: list[Outcome]) -> dict:
-    if not outcomes:
+    rows = _measurable(outcomes)
+    if not rows:
         return {"n": 0, "win_rate": 0.0, "avg_r": 0.0, "pf": 0.0}
-    rs = np.array([o.r_net for o in outcomes
-                   if np.isfinite(o.r_net)])
-    if not len(rs):
-        return {"n": 0, "win_rate": 0.0, "avg_r": 0.0, "pf": 0.0}
-    wins = rs[rs > 0]
-    losses = rs[rs <= 0]
-    pf = float(wins.sum() / abs(losses.sum())) if len(losses) and losses.sum() != 0 \
-        else float("inf")
-    return {"n": int(len(rs)), "win_rate": float(np.mean(rs > 0) * 100.0),
-            "avg_r": float(rs.mean()), "pf": pf}
+    rs = np.array([r for r, _ in rows])
+    return {"n": int(len(rs)),
+            "win_rate": float(np.mean(rs > 0) * 100.0),
+            "avg_r": float(rs.mean()), "pf": _pf(rs)}
 
 
 @dataclass
@@ -637,6 +813,7 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
                   thresholds: tuple[float, ...] = (50.0, 60.0, 70.0),
                   confirm_window: int = 8,
                   exits: ExitConfig | None = None) -> BacktestResult2:
+    years = _check_run_frame(df, primary_threshold, thresholds)
     reader = MarketReader()
     states = reader.read(df)
     detector = GoldenSwingDetector(DetectorConfig(
@@ -650,9 +827,6 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
         o = simulate_signal_v2(df, sig, exits)
         if o is not None:
             outcomes.append(o)
-
-    span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
-    years = span_days / 365.25
 
     books = {}
     for th in thresholds:

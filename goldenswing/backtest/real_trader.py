@@ -37,16 +37,29 @@ import argparse
 import math
 import sys
 from collections import Counter
-from pathlib import Path
 
 import pandas as pd
 
 from ..live.multitf import (
-    PAPER_START_BALANCE_12, PRESETS, TimeframeConfig, atr14,
-    check_hard_veto, evaluate_bias, find_swings, get_preset,
+    PAPER_START_BALANCE_12,
+    PRESETS,
+    TimeframeConfig,
+    atr14,
+    check_hard_veto,
+    evaluate_bias,
+    find_swings,
+    get_preset,
 )
+from .harness import _dir_ok, _fin, _frame_arrays, _pos
 from .mtf12 import (
-    TF_MINUTES, build_tf_frames, infer_tf, load_ohlc_csv, session_of,
+    TF_MINUTES,
+    _closed_pos,
+    _frame_duration,
+    _summarize,
+    build_tf_frames,
+    infer_tf,
+    load_ohlc_csv,
+    session_of,
 )
 
 # patience window for limit revisit, in trigger bars
@@ -61,8 +74,14 @@ WINDOW = 300
 
 # ------------------------------------------------------------------ sessions
 def killzone_of(ts: pd.Timestamp) -> str:
-    """Real killzone label from UTC hour."""
-    ts = pd.Timestamp(ts)
+    """Real killzone label from UTC hour.  Unreadable stamp reads
+    "unknown", never a fabricated session."""
+    try:
+        ts = pd.Timestamp(ts)
+    except (ValueError, TypeError, OverflowError):
+        return "unknown"
+    if pd.isna(ts):
+        return "unknown"
     if ts.tzinfo is not None:
         ts = ts.tz_convert("UTC").tz_localize(None)
     h = ts.hour
@@ -79,28 +98,78 @@ def killzone_of(ts: pd.Timestamp) -> str:
 def daily_pools(trigger: pd.DataFrame) -> dict:
     """Per-date PDH/PDL + Asia (00-06 UTC) high/low, from trigger bars.
 
-    PDH/PDL for date D = previous calendar day's high/low.
-    Asia high/low for date D = bars of D with hour in [0,6).
-    All computed from closed bars only; lookup by date is causal
-    because the backtest only queries dates <= trigger bar date,
-    and PDH/PDL use the *previous* day.
-    """
+    PDH/PDL for date D = previous calendar day's high/low (causal).
+    Asia high/low here is the FULL 00-06 window of date D — querying
+    it before 06:00 on D is lookahead, so the run loop uses
+    :func:`causal_asia_arrays` for Asia and this only for PDH/PDL.
+    Corrupt bars are absent (an inf high used to become PDH and the
+    Asia pool for the next day); a frame without a datetime clock
+    has no pools."""
+    if not isinstance(trigger, pd.DataFrame) or not len(trigger) \
+            or not isinstance(trigger.index, pd.DatetimeIndex):
+        return {}
+    arrs = _frame_arrays(trigger)
+    if arrs is None:
+        return {}
+    _o, highs, lows, _c, valid = arrs
     out: dict = {}
     dates = sorted(set(trigger.index.date))
     prev_high = prev_low = None
     for d in dates:
-        day = trigger[trigger.index.date == d]
-        asia = day[(day.index.hour >= 0) & (day.index.hour < 6)]
+        mask = (trigger.index.date == d) & valid
+        asia_mask = mask & (trigger.index.hour >= 0) \
+            & (trigger.index.hour < 6)
         out[d] = {
             "pdh": prev_high,
             "pdl": prev_low,
-            "asia_high": float(asia["high"].max()) if len(asia) else None,
-            "asia_low": float(asia["low"].min()) if len(asia) else None,
+            "asia_high": float(highs[asia_mask].max())
+            if asia_mask.any() else None,
+            "asia_low": float(lows[asia_mask].min())
+            if asia_mask.any() else None,
         }
-        if len(day):
-            prev_high = float(day["high"].max())
-            prev_low = float(day["low"].min())
+        if mask.any():
+            prev_high = float(highs[mask].max())
+            prev_low = float(lows[mask].min())
     return out
+
+
+def causal_asia_arrays(trigger: pd.DataFrame
+                       ) -> tuple[list[float | None], list[float | None]]:
+    """Rolling Asia (00-06 UTC) high/low using only bars <= i.
+
+    The causal replacement for daily_pools' full-day Asia (which
+    leaks future bars when queried intraday — exness12 already ran
+    causal; real_trader did not).  Corrupt bars are absent; a frame
+    without a datetime clock yields all-None."""
+    n = len(trigger) if isinstance(trigger, pd.DataFrame) else 0
+    high_out: list[float | None] = [None] * n
+    low_out: list[float | None] = [None] * n
+    if not n or not isinstance(trigger.index, pd.DatetimeIndex) \
+            or not trigger.index.is_monotonic_increasing:
+        return high_out, low_out  # unsorted clock: no causal read
+    arrs = _frame_arrays(trigger)
+    if arrs is None:
+        return high_out, low_out
+    _o, highs, lows, _c, valid = arrs
+    cur_date = None
+    ah: float | None = None
+    al: float | None = None
+    for idx, ts in enumerate(trigger.index):
+        if pd.isna(ts):
+            high_out[idx], low_out[idx] = ah, al
+            continue
+        d = ts.date()
+        if d != cur_date:
+            cur_date = d
+            ah = None
+            al = None
+        if 0 <= ts.hour < 6 and valid[idx]:
+            h, l = float(highs[idx]), float(lows[idx])
+            ah = h if ah is None else max(ah, h)
+            al = l if al is None else min(al, l)
+        high_out[idx] = ah
+        low_out[idx] = al
+    return high_out, low_out
 
 
 def find_fvgs(bars: pd.DataFrame) -> list[dict]:
@@ -108,11 +177,15 @@ def find_fvgs(bars: pd.DataFrame) -> list[dict]:
 
     Bull FVG at i: low[i] > high[i-2], gap = [high[i-2], low[i]].
     Bear FVG at i: high[i] < low[i-2], gap = [high[i], low[i-2]].
-    """
+    Corrupt bars mint no gap (an inf/-inf extreme used to)."""
+    arrs = _frame_arrays(bars)
+    if arrs is None:
+        return []
+    _o, highs, lows, _c, valid = arrs
     out = []
-    highs = bars["high"].to_numpy(dtype=float)
-    lows = bars["low"].to_numpy(dtype=float)
     for i in range(2, len(bars)):
+        if not (valid[i] and valid[i - 2]):
+            continue
         if lows[i] > highs[i - 2]:
             out.append({"direction": 1, "top": float(lows[i]),
                         "bottom": float(highs[i - 2]), "index": i})
@@ -132,19 +205,23 @@ def detect_sweep(trig_win: pd.DataFrame, pools: list[float],
     pool then close falls back below it.
     Returns {pool, extreme, bar_pos} of the most recent sweep, or None.
     """
-    if atr <= 0:
+    atr_f = _pos(atr)
+    if atr_f is None or not _dir_ok(direction):
+        return None  # direction 0 used to read as a short sweep
+    buf = 0.05 * atr_f
+    arrs = _frame_arrays(trig_win)
+    if arrs is None:
         return None
-    buf = 0.05 * atr
+    _o, highs, lows, closes, valid = arrs
     n = len(trig_win)
     start = max(0, n - 20)
-    highs = trig_win["high"].to_numpy(dtype=float)
-    lows = trig_win["low"].to_numpy(dtype=float)
-    closes = trig_win["close"].to_numpy(dtype=float)
+    clean_pools = [p for p in (_pos(x) for x in (pools or []))
+                   if p is not None]
     best = None
     for k in range(start, n):
-        for pool in pools:
-            if pool is None:
-                continue
+        if not valid[k]:
+            continue
+        for pool in clean_pools:
             if direction == 1:
                 if lows[k] < pool - buf and closes[k] > pool:
                     best = {"pool": float(pool), "extreme": float(lows[k]),
@@ -165,7 +242,13 @@ def detect_displacement(trig_win: pd.DataFrame, atr: float,
     side, body >= 0.5x ATR OR body/range >= 0.5, and an FVG in the
     same direction in the last 3 bars.
     """
-    if atr <= 0 or len(trig_win) < 5:
+    atr = _pos(atr)
+    if atr is None or not _dir_ok(direction) \
+            or not isinstance(trig_win, pd.DataFrame) \
+            or len(trig_win) < 5:
+        return None
+    arrs = _frame_arrays(trig_win)
+    if arrs is None or not arrs[4][-1]:
         return None
     last = trig_win.iloc[-1]
     body = abs(float(last["close"]) - float(last["open"]))
@@ -195,32 +278,6 @@ def detect_displacement(trig_win: pd.DataFrame, atr: float,
     fvg = fvgs[-1]
     return {"fvg_top": fvg["top"], "fvg_bottom": fvg["bottom"],
             "body": float(body), "range": float(rng)}
-
-
-def _summarize(trades: list[dict], risk_money: float) -> dict:
-    if not trades:
-        return {"total_trades": 0, "wins": 0, "win_rate": 0.0,
-                "total_R": 0.0, "avg_R": 0.0, "max_drawdown_R": 0.0,
-                "profit_factor": 0.0, "dollar_pnl": 0.0}
-    rs = [t["r_net"] for t in trades]
-    wins = [r for r in rs if r > 0]
-    losses = [r for r in rs if r <= 0]
-    if losses and sum(losses) != 0:
-        pf = sum(wins) / abs(sum(losses))
-    elif wins:
-        pf = float("inf")
-    else:
-        pf = 0.0
-    peak, max_dd, cum = 0.0, 0.0, 0.0
-    for r in rs:
-        cum += r
-        peak = max(peak, cum)
-        max_dd = max(max_dd, peak - cum)
-    return {"total_trades": len(trades), "wins": len(wins),
-            "win_rate": 100.0 * len(wins) / len(trades),
-            "total_R": float(sum(rs)), "avg_R": float(sum(rs) / len(rs)),
-            "max_drawdown_R": float(max_dd), "profit_factor": float(pf),
-            "dollar_pnl": float(sum(rs) * risk_money)}
 
 
 def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
@@ -254,13 +311,28 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
     n = len(trigger)
     if n < 2:
         raise ValueError("trigger frame too short")
-    risk_money = float(start_balance) * float(risk_pct)
+    bal, rp = _pos(start_balance), _pos(risk_pct)
+    cost_f, slip_f = _fin(cost_per_oz), _fin(slippage_per_oz)
+    if bal is None or rp is None or rp > 1 or cost_f is None \
+            or cost_f < 0 or slip_f is None or slip_f < 0:
+        raise ValueError(
+            "start_balance/risk_pct must be positive (risk_pct <= 1) "
+            "and costs finite non-negative")
+    if not isinstance(trigger.index, pd.DatetimeIndex):
+        raise ValueError("trigger frame needs a DatetimeIndex")
+    risk_money = bal * rp
     pools_by_date = daily_pools(trigger)
-    opens = trigger["open"].to_numpy(dtype=float)
-    highs = trigger["high"].to_numpy(dtype=float)
-    lows = trigger["low"].to_numpy(dtype=float)
-    closes = trigger["close"].to_numpy(dtype=float)
+    asia_high_causal, asia_low_causal = causal_asia_arrays(trigger)
+    arrs = _frame_arrays(trigger)
+    if arrs is None:
+        raise ValueError("trigger frame lacks usable OHLC columns")
+    opens, highs, lows, closes, valid = arrs
     times = trigger.index
+    trig_dur = _frame_duration(trigger) or pd.Timedelta(
+        minutes=TF_MINUTES.get(preset.trigger_tf, 60.0))
+    zone_dur, bias_dur = _frame_duration(zone), _frame_duration(bias_df)
+    veto_durs = {vtf: _frame_duration(vdf)
+                 for vtf, vdf in veto_dfs.items()}
 
     trades: list[dict] = []
     blocked_trades: list[dict] = []
@@ -280,8 +352,9 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                 j += 1
             i = max(j, i + 1)
             continue
-        zpos = int(zone.index.searchsorted(t, side="right"))
-        bpos = int(bias_df.index.searchsorted(t, side="right"))
+        decision = t + trig_dur  # signal known at trigger bar close
+        zpos = _closed_pos(zone, decision, zone_dur)
+        bpos = _closed_pos(bias_df, decision, bias_dur)
         trig_win = trigger.iloc[max(0, i - WINDOW + 1):i + 1]
         zone_win = zone.iloc[max(0, zpos - WINDOW):zpos]
         bias_win = bias_df.iloc[max(0, bpos - WINDOW):bpos]
@@ -308,7 +381,7 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         if enable_veto:
             vetoed = False
             for vtf, vdf in veto_dfs.items():
-                vpos = int(vdf.index.searchsorted(t, side="right"))
+                vpos = _closed_pos(vdf, decision, veto_durs.get(vtf))
                 vwin = vdf.iloc[max(0, vpos - WINDOW):vpos]
                 if check_hard_veto(vwin, bias,
                                    swing_n=preset.swing_n)["vetoed"]:
@@ -320,8 +393,8 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                     "long" if bias == 1 else "short"] += 1
                 shadow_blocked = True
         direction = bias  # HTF veto: trigger must equal bias
-        atr_t = atr14(trig_win)
-        if atr_t <= 0:
+        atr_t = _pos(atr14(trig_win))
+        if atr_t is None:
             rejects["no_atr"] += 1
             i += 1
             continue
@@ -334,17 +407,17 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         else:
             pool_vals += [p for _, p in th[-3:]]
         dp = pools_by_date.get(day, {})
-        # previous-day pools + today's Asia (already closed portion is
-        # causal: Asia bars up to t are closed; today's Asia high/low
-        # so far is known at t)
+        # previous-day pools + today's Asia SO FAR (causal arrays:
+        # daily_pools' Asia is the full 00-06 window — querying it
+        # intraday leaked future bars into sweep and target pools)
         if dp.get("pdl") is not None and direction == 1:
             pool_vals.append(dp["pdl"])
         if dp.get("pdh") is not None and direction == -1:
             pool_vals.append(dp["pdh"])
-        if dp.get("asia_low") is not None and direction == 1:
-            pool_vals.append(dp["asia_low"])
-        if dp.get("asia_high") is not None and direction == -1:
-            pool_vals.append(dp["asia_high"])
+        if asia_low_causal[i] is not None and direction == 1:
+            pool_vals.append(asia_low_causal[i])
+        if asia_high_causal[i] is not None and direction == -1:
+            pool_vals.append(asia_high_causal[i])
 
         sweep = detect_sweep(trig_win, pool_vals, direction, atr_t)
         if sweep is None:
@@ -382,6 +455,8 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         gap_skip = False
         last_pat = min(i + PATIENCE_BARS, n - 1)
         for j in range(i + 1, last_pat + 1):
+            if not valid[j]:
+                continue  # corrupt bar cannot fill a limit
             # gap out of POI on the far side: price jumped through,
             # do not assume a fill, do not chase.
             if direction == 1 and opens[j] < poi_bottom:
@@ -427,16 +502,16 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         if direction == 1:
             if dp.get("pdh") is not None:
                 cands.append(dp["pdh"])
-            if dp.get("asia_high") is not None:
-                cands.append(dp["asia_high"])
+            if asia_high_causal[i] is not None:
+                cands.append(asia_high_causal[i])
             zh, _ = find_swings(zone_win["high"].to_numpy(),
                                 zone_win["low"].to_numpy(), preset.swing_n)
             cands += [p for _, p in zh if p > entry]
         else:
             if dp.get("pdl") is not None:
                 cands.append(dp["pdl"])
-            if dp.get("asia_low") is not None:
-                cands.append(dp["asia_low"])
+            if asia_low_causal[i] is not None:
+                cands.append(asia_low_causal[i])
             _, zl = find_swings(zone_win["high"].to_numpy(),
                                 zone_win["low"].to_numpy(), preset.swing_n)
             cands += [p for _, p in zl if p < entry]
@@ -457,7 +532,11 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         # structural break, then emergency time stop ----
         last = min(filled_idx + emergency, n - 1)
         exit_price, exit_idx, reason = float(closes[last]), last, "timeout"
+        corrupt_walk = False
         for k in range(filled_idx, last + 1):
+            if not valid[k]:
+                corrupt_walk = True
+                break
             if direction == 1:
                 if lows[k] <= stop:
                     exit_price = stop if opens[k] > stop else opens[k]
@@ -494,8 +573,16 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                         exit_price = float(closes[k])
                         exit_idx, reason = k, "structure_break"
                         break
+        if corrupt_walk:
+            rejects["corrupt_walk"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
         r_gross = direction * (exit_price - entry) / stop_dist
-        r_net = r_gross - (cost_per_oz + slippage_per_oz) / stop_dist
+        r_net = r_gross - (cost_f + slip_f) / stop_dist
+        if not math.isfinite(r_net):
+            rejects["corrupt_walk"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
         feasible = stop_dist <= risk_money
         trade = {
             "signal_index": int(i), "entry_index": int(filled_idx),
@@ -565,11 +652,11 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                    "trigger_tf": preset.trigger_tf,
                    "swing_n": preset.swing_n},
         "engine": "real_trader_v1",
-        "start_balance": float(start_balance),
-        "risk_pct": float(risk_pct),
+        "start_balance": bal,
+        "risk_pct": rp,
         "risk_money": risk_money,
-        "cost_per_oz": float(cost_per_oz),
-        "slippage_per_oz": float(slippage_per_oz),
+        "cost_per_oz": cost_f,
+        "slippage_per_oz": slip_f,
         "n_trigger_bars": n,
         "evaluated_bars": evaluated,
         "rejects": dict(rejects),

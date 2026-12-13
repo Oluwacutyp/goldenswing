@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from ..intelligence.data import sound_bars
@@ -43,7 +44,8 @@ def clean_bars(df) -> pd.DataFrame:
     Missing OHLC columns or a non-frame read is an absent frame,
     never a wrong-shaped frame handed downstream."""
     empty = pd.DataFrame(columns=OHLCV)
-    if not isinstance(df, pd.DataFrame) or not len(df):
+    if not isinstance(df, pd.DataFrame) or not len(df) \
+            or df.columns.duplicated().any():
         return empty
     cols = {str(c).lower(): c for c in df.columns}
     if any(c not in cols for c in OHLCV[:4]):
@@ -59,6 +61,40 @@ def clean_bars(df) -> pd.DataFrame:
     out["volume"] = vol.where(vol.map(
         lambda v: pd.notna(v) and abs(v) != float("inf") and v >= 0), 0.0)
     return sound_bars(out)[OHLCV] if len(out) else empty
+
+
+def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+    """Loader seam: only geometrically possible bars on a real clock.
+
+    The cache path used to return the CSV verbatim — unsorted,
+    duplicated, inf/negative/inverted bars and all — while the fetch
+    path only dropped NaNs.  Corrupt bar = absent (finite positive
+    OHLC, body inside [low, high]); duplicate stamps keep the last
+    read; the clock is UTC, sorted.  Clean frames pass through with
+    identical values.  Raises ValueError when the shape is unusable
+    so callers fall back instead of simulating on junk."""
+    cols = ["open", "high", "low", "close"]
+    if not isinstance(df, pd.DataFrame) \
+            or any(c not in df.columns for c in cols) \
+            or df.columns.duplicated().any():
+        raise ValueError("frame lacks usable OHLC columns")
+    out = df.copy()
+    out.index = pd.to_datetime(out.index, utc=True, errors="coerce")
+    out = out[out.index.notna()]
+    for c in cols + (["volume"] if "volume" in out.columns else []):
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+    o, h, l, cl = (out[c].to_numpy(dtype=float) for c in cols)
+    ok = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
+          & np.isfinite(cl) & (o > 0) & (h > 0) & (l > 0) & (cl > 0)
+          & (h >= np.maximum(o, cl)) & (l <= np.minimum(o, cl)))
+    out = out[ok]
+    if "volume" in out.columns:
+        vol = out["volume"].to_numpy(dtype=float)
+        out["volume"] = np.where(
+            np.isfinite(vol) & (vol >= 0), vol, np.nan)
+    out = out[~out.index.duplicated(keep="last")].sort_index()
+    keep = cols + (["volume"] if "volume" in out.columns else [])
+    return out[keep]
 
 
 def _load_oanda_h1() -> pd.DataFrame:
@@ -112,7 +148,8 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
         # through to fetch/fallback instead of being served.
         try:
             df = clean_bars(pd.read_csv(cache_path, index_col=0))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("GC=F cache unusable (%s); refetching", exc)
             df = pd.DataFrame(columns=OHLCV)
         if len(df) > 1000:
             df.attrs["feed"] = "gcf_cache"
@@ -156,7 +193,7 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(cache_path)
         return df
-    except Exception:
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -165,7 +202,9 @@ def load_peer_h1(name: str, refresh: bool = False) -> pd.DataFrame | None:
 
     Returns None when unavailable — callers must treat that as "RS
     unavailable", never as zeros."""
-    symbol = PEER_SYMBOLS[name]
+    symbol = PEER_SYMBOLS.get(name)
+    if symbol is None:
+        return None  # unknown peer is unavailable data, not a crash
     cache_path = REPO_ROOT / "data" / f"{name.upper()}_H1_2y.csv"
     if cache_path.exists() and not refresh:
         try:

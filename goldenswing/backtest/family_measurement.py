@@ -20,8 +20,6 @@ Pass 9 grading can import it.
 """
 from __future__ import annotations
 
-import math
-
 #: The harness's standing stop buffer (``ExitConfig.
 #: stop_buffer_atr`` default) — the buffered stop the outcome's
 #: own risk is measured on.
@@ -36,20 +34,12 @@ def _harness_risk(*, fill: float, invalidation: float,
     stop0) * direction``).  None when the numbers do not form
     a risk (unreadable, non-finite, or the fill sits on the
     stop)."""
-    try:
-        fill_f = float(fill)
-        inv_f = float(invalidation)
-        atr_f = float(atr)
-        d = int(direction)
-    except (TypeError, ValueError):
+    from .harness import _dir_ok, _pos
+    fill_f, inv_f, atr_f = _pos(fill), _pos(invalidation), _pos(atr)
+    if fill_f is None or inv_f is None or atr_f is None \
+            or not _dir_ok(direction):
         return None
-    if d not in (1, -1):
-        return None
-    if not (math.isfinite(fill_f) and math.isfinite(inv_f)
-            and math.isfinite(atr_f)):
-        return None
-    if atr_f <= 0:
-        return None
+    d = int(direction)
     stop0 = inv_f - d * STOP_BUFFER_ATR * atr_f
     risk = (fill_f - stop0) * d
     if risk <= 0:
@@ -78,23 +68,24 @@ def measure_outcome(df, cand) -> dict | None:
     sig = getattr(oc, "signal", None)
     if sig is None or df is None:
         return None
-    try:
-        entry_idx = int(oc.entry_index)
-        exit_idx = int(oc.exit_index)
-        d = int(sig.direction)
-    except (TypeError, ValueError):
+    from .harness import _dir_ok, _fin, _frame_arrays, _int_ok, _targets
+    entry_idx = _int_ok(getattr(oc, "entry_index", None))
+    exit_idx = _int_ok(getattr(oc, "exit_index", None))
+    sig_idx = _int_ok(getattr(sig, "index", None))
+    realized = _fin(getattr(oc, "r_net", None))
+    if entry_idx is None or exit_idx is None or sig_idx is None \
+            or realized is None or not _dir_ok(sig.direction):
         return None
-    if d not in (1, -1):
-        return None
+    d = int(sig.direction)
     if entry_idx < 0 or exit_idx < entry_idx \
             or entry_idx >= len(df) or exit_idx >= len(df):
         return None
-    try:
-        opens = df["open"].to_numpy(dtype=float)
-        highs = df["high"].to_numpy(dtype=float)
-        lows = df["low"].to_numpy(dtype=float)
-    except (KeyError, TypeError, ValueError):
+    arrs = _frame_arrays(df)
+    if arrs is None:
         return None
+    opens, highs, lows, _closes, valid = arrs
+    if not valid[entry_idx:exit_idx + 1].all():
+        return None  # corrupt bar in the hold window: MFE/MAE unknown
     fill = float(opens[entry_idx])
     risk = _harness_risk(fill=fill,
                          invalidation=sig.invalidation,
@@ -109,7 +100,7 @@ def measure_outcome(df, cand) -> dict | None:
     else:
         mfe = float(max(0.0, (fill - window_low.min()) / risk))
         mae = float(max(0.0, (window_high.max() - fill) / risk))
-    targets = [float(t) for t in (sig.targets or [])]
+    targets = _targets(sig)
     tp1 = targets[0] if targets else None
     tp2 = targets[1] if len(targets) > 1 else None
 
@@ -122,7 +113,7 @@ def measure_outcome(df, cand) -> dict | None:
 
     return {
         "playbook": getattr(cand, "playbook", None),
-        "signal_index": int(sig.index),
+        "signal_index": sig_idx,
         "entry_index": entry_idx,
         "exit_index": exit_idx,
         "exit_reason": str(oc.exit_reason),
@@ -131,7 +122,7 @@ def measure_outcome(df, cand) -> dict | None:
         "mae_r": mae,
         "tp1_reached": _reached(tp1),
         "tp2_reached": _reached(tp2),
-        "realized_r": float(oc.r_net),
+        "realized_r": realized,
         "potential_r": mfe,
     }
 
@@ -139,19 +130,32 @@ def measure_outcome(df, cand) -> dict | None:
 def summarize_family(rows) -> dict:
     """Aggregate one family's per-trade measurements: mean
     MFE/MAE, TP1/TP2 reach rates, realized vs potential R.
-    Empty input aggregates to zeros, never a guess."""
-    rows = [dict(r) for r in (rows or [])]
-    n = len(rows)
+    Rows with non-finite measurements are unmeasured and excluded
+    (a NaN MFE used to poison every mean); empty input aggregates
+    to zeros, never a guess."""
+    from .harness import _fin
+    clean = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        vals = {k: _fin(r.get(k)) for k in
+                ("mfe_r", "mae_r", "realized_r", "potential_r")}
+        if any(v is None for v in vals.values()):
+            continue
+        clean.append({**vals,
+                      "tp1_reached": r.get("tp1_reached") is True,
+                      "tp2_reached": r.get("tp2_reached") is True})
+    n = len(clean)
     if n == 0:
         return {"n": 0, "mean_mfe_r": 0.0, "mean_mae_r": 0.0,
                 "tp1_reach": 0.0, "tp2_reach": 0.0,
                 "realized_r": 0.0, "potential_r": 0.0}
     return {
         "n": n,
-        "mean_mfe_r": sum(r["mfe_r"] for r in rows) / n,
-        "mean_mae_r": sum(r["mae_r"] for r in rows) / n,
-        "tp1_reach": sum(1 for r in rows if r["tp1_reached"]) / n,
-        "tp2_reach": sum(1 for r in rows if r["tp2_reached"]) / n,
-        "realized_r": sum(r["realized_r"] for r in rows),
-        "potential_r": sum(r["potential_r"] for r in rows),
+        "mean_mfe_r": sum(r["mfe_r"] for r in clean) / n,
+        "mean_mae_r": sum(r["mae_r"] for r in clean) / n,
+        "tp1_reach": sum(1 for r in clean if r["tp1_reached"]) / n,
+        "tp2_reach": sum(1 for r in clean if r["tp2_reached"]) / n,
+        "realized_r": sum(r["realized_r"] for r in clean),
+        "potential_r": sum(r["potential_r"] for r in clean),
     }
