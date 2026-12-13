@@ -15,7 +15,28 @@ import pandas as pd
 
 
 def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
-    """Return (session_name, in_killzone) for a UTC timestamp."""
+    """Return (session_name, in_killzone) for a UTC timestamp.
+
+    Degenerate input (None / NaT / non-datetime) is absent —
+    ("off", False), never a crash and never a guessed session.
+    A tz-aware timestamp is converted to UTC first (the buckets
+    are UTC hours); naive is treated as UTC, the reader
+    convention."""
+    try:
+        if ts is None or ts is pd.NaT:
+            return "off", False
+        if isinstance(ts, pd.Timestamp):
+            if pd.isna(ts):
+                return "off", False
+            ts = ts.to_pydatetime()
+        from datetime import datetime, timezone
+
+        if not isinstance(ts, datetime):
+            return "off", False
+        if ts.tzinfo is not None:
+            ts = ts.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001 — degenerate clock is absent
+        return "off", False
     h = ts.hour
     if 7 <= h < 10 or 12 <= h < 15:
         kz = True
@@ -37,6 +58,8 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
 def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
     names: list[str] = []
     kzs: list[bool] = []
+    if index is None:
+        return names, kzs
     for ts in index:
         n, k = session_of(ts)
         names.append(n)

@@ -286,6 +286,12 @@ def mapping_for(ts, *, amd_phase: str | None = None,
     (e.g. ``"qm_m5"``) records that the playbook keeps its own entry
     clock; the session mapping annotates, never overrides it.
     """
+    # Non-string phase/playbook is absent, never a fabricated tag
+    # or a non-JSON-safe value in the journal dict.
+    if not isinstance(amd_phase, str):
+        amd_phase = None
+    if not isinstance(playbook, str):
+        playbook = None
     session, killzone = session_of(ts)
     trigger = KILLZONE_TRIGGER_TF if killzone else \
         OFF_KILLZONE_TRIGGER_TF
@@ -333,7 +339,13 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
     signal (for chaining).  Never touches direction, score, entry,
     stop, or targets — annotation, not a gate.
     """
-    ctx = dict(getattr(signal, "live_context", None) or {})
+    if signal is None:
+        return signal
+    existing = getattr(signal, "live_context", None)
+    ctx = dict(existing) if isinstance(existing, dict) else {}
     ctx["session"] = compose(ts, amd_phase=amd_phase, playbook=playbook)
-    signal.live_context = ctx
+    try:
+        signal.live_context = ctx
+    except Exception:  # noqa: BLE001, S110 — annotation, never a gate
+        pass
     return signal

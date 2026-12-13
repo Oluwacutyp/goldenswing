@@ -14,11 +14,13 @@ are recorded with their bar so a state never "knows" a future outcome.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
 
+from ..heikin_ashi import valid_ohlc
 from . import indicators, sessions
 from .state import (
     FairValueGap,
@@ -65,14 +67,70 @@ class ReaderConfig:
     daily_min_days: int = 10      # completed days before an EMA-tilt bias
     flip_max_age: int = 30        # bars a broken S/R level stays a flip candidate
 
+    def sanitized(self) -> ReaderConfig:
+        """Degenerate fields fall back to defaults, never fabricate.
+
+        fractal_n=0 made every bar a swing; fractal_n<0 indexed
+        future bars (lookahead) then crashed; daily_ema_period=0
+        divided by zero; NaN displacement thresholds compared
+        false forever.  Clean configs pass through unchanged."""
+        d = ReaderConfig()
+
+        def _int(v, default, lo):
+            if isinstance(v, bool):
+                return default
+            try:
+                iv = int(v)
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return iv if iv >= lo else default
+
+        def _float(v, default, lo):
+            if isinstance(v, bool):
+                return default
+            try:
+                fv = float(v)
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return fv if math.isfinite(fv) and fv >= lo else default
+
+        return replace(
+            self,
+            fractal_n=_int(self.fractal_n, d.fractal_n, 1),
+            atr_period=_int(self.atr_period, d.atr_period, 1),
+            atr_pct_window=_int(self.atr_pct_window, d.atr_pct_window, 1),
+            range_lookback=_int(self.range_lookback, d.range_lookback, 1),
+            displacement_min=_float(self.displacement_min,
+                                    d.displacement_min, 0.0),
+            ob_search=_int(self.ob_search, d.ob_search, 0),
+            pool_merge_tol_atr=_float(self.pool_merge_tol_atr,
+                                      d.pool_merge_tol_atr, 0.0),
+            max_level_age=_int(self.max_level_age, d.max_level_age, 0),
+            max_pool_age=_int(self.max_pool_age, d.max_pool_age, 0),
+            disp_body_atr=_float(self.disp_body_atr, d.disp_body_atr, 0.0),
+            daily_fractal_n=_int(self.daily_fractal_n, d.daily_fractal_n, 1),
+            daily_ema_period=_int(self.daily_ema_period,
+                                  d.daily_ema_period, 1),
+            daily_min_days=_int(self.daily_min_days, d.daily_min_days, 0),
+            flip_max_age=_int(self.flip_max_age, d.flip_max_age, 0),
+        )
+
 
 class MarketReader:
     def __init__(self, config: ReaderConfig | None = None):
-        self.cfg = config or ReaderConfig()
+        self.cfg = config if isinstance(config, ReaderConfig) \
+            else ReaderConfig()
 
     # -- fractal helper ----------------------------------------------------
     def _is_swing(self, arr: np.ndarray, i: int, n: int, kind: str) -> bool:
+        # n<1 would make every bar a swing (n=0) or index future
+        # bars (n<0, lookahead); out-of-range centre is absent.
+        if not isinstance(n, (int, np.integer)) or isinstance(n, bool) \
+                or n < 1 or i < n or i + n >= len(arr):
+            return False
         v = arr[i]
+        if not np.isfinite(v):
+            return False
         left = arr[i - n : i]
         right = arr[i + 1 : i + n + 1]
         if kind == "high":
@@ -80,36 +138,80 @@ class MarketReader:
         return bool(np.all(v < left) and np.all(v <= right))
 
     def read(self, df: pd.DataFrame) -> list[MarketState]:
-        cfg = self.cfg
-        df = df.sort_index()
+        cfg = self.cfg.sanitized()
+        # Absent frame / absent OHLC columns / absent clock is
+        # absent data — [], never a crash and never fabricated
+        # states (a RangeIndex read as epoch-ns invented "asia"
+        # sessions; a NaT index invented "off" states).
+        if not isinstance(df, pd.DataFrame) or len(df) == 0:
+            return []
+        if any(c not in df.columns
+               for c in ("open", "high", "low", "close")):
+            return []
+        index = df.index
+        if isinstance(index, pd.DatetimeIndex):
+            index_utc = (index.tz_convert("UTC") if index.tz is not None
+                         else index.tz_localize("UTC"))
+        elif index.dtype == object:
+            # object index of datetimes (e.g. CSV round-trip)
+            index_utc = pd.to_datetime(index, utc=True, errors="coerce")
+        else:  # numeric / RangeIndex: no clock, no read
+            return []
+        if index_utc.isna().any():
+            return []
+        df = df.assign(_ts=index_utc).sort_values("_ts", kind="stable")
+        # Duplicate timestamps: keep the last read of the bar
+        # (feed convention); two states at one instant would let
+        # the second "know" the first at the same close.
+        df = df[~df["_ts"].duplicated(keep="last")]
+        index_utc = pd.DatetimeIndex(df["_ts"])
+        df = df.drop(columns=["_ts"])
+        df.index = index_utc
         n_bars = len(df)
         if n_bars == 0:
             return []
 
-        open_ = df["open"].to_numpy(dtype=float)
-        high = df["high"].to_numpy(dtype=float)
-        low = df["low"].to_numpy(dtype=float)
-        close = df["close"].to_numpy(dtype=float)
+        def _col(name):
+            return pd.to_numeric(df[name], errors="coerce") \
+                .to_numpy(dtype=float)
+
+        open_, high, low, close = (_col("open"), _col("high"),
+                                   _col("low"), _col("close"))
+        # Corrupt-bar seam: a non-finite / non-positive /
+        # geometrically impossible bar is ABSENT (all-NaN), never
+        # evidence — an inf high minted an inf swing/pool/range,
+        # negative prices flipped trend and minted FVGs, a zero
+        # close dragged the EMA stack.  Clean frames identical.
+        ok = valid_ohlc(open_, high, low, close)
+        if not ok.all():
+            open_ = np.where(ok, open_, np.nan)
+            high = np.where(ok, high, np.nan)
+            low = np.where(ok, low, np.nan)
+            close = np.where(ok, close, np.nan)
+            df = pd.DataFrame(
+                {"open": open_, "high": high, "low": low, "close": close},
+                index=index_utc)
 
         atr_s = indicators.atr(df, cfg.atr_period)
         atr_arr = atr_s.to_numpy(dtype=float)
-        atr_pct = indicators.rolling_percentile(atr_arr, cfg.atr_pct_window)
+        # Warm-up ATR is 0/NaN before seeding: percentile of that
+        # read 100 ("expanded") — absent reads neutral 50.
+        atr_for_pct = np.where(
+            np.isfinite(atr_arr) & (atr_arr > 0), atr_arr, np.nan)
+        atr_pct = indicators.rolling_percentile(atr_for_pct,
+                                                cfg.atr_pct_window)
         br = indicators.body_ratio(df, atr_s)  # signed body / ATR
         br = np.nan_to_num(br, nan=0.0)
 
-        # EMA stack (9/21/50) for directional alignment gating
-        ema9 = df["close"].ewm(span=9, adjust=False).mean().to_numpy()
-        ema21 = df["close"].ewm(span=21, adjust=False).mean().to_numpy()
-        ema50 = df["close"].ewm(span=50, adjust=False).mean().to_numpy()
+        # EMA stack (9/21/50) for directional alignment gating.
+        # Corrupt closes are NaN here; pandas ewm carries the last
+        # honest EMA through the gap instead of being dragged.
+        close_s = pd.Series(close, index=index_utc)
+        ema9 = close_s.ewm(span=9, adjust=False).mean().to_numpy()
+        ema21 = close_s.ewm(span=21, adjust=False).mean().to_numpy()
+        ema50 = close_s.ewm(span=50, adjust=False).mean().to_numpy()
 
-        index = df.index
-        if isinstance(index, pd.DatetimeIndex):
-            if index.tz is not None:
-                index_utc = index.tz_convert("UTC")
-            else:
-                index_utc = index.tz_localize("UTC")
-        else:  # object index of datetimes (e.g. CSV round-trip)
-            index_utc = pd.to_datetime(index, utc=True)
+        index = index_utc
         sess_names, sess_kz = sessions.tag_sessions(index_utc)
 
         # ---- daily (higher-timeframe) context, completed days only -----
@@ -140,8 +242,17 @@ class MarketReader:
 
         states: list[MarketState] = []
 
+        last_valid_close = float("nan")
+        last_valid_atr = 0.0
         for t in range(n_bars):
-            a = atr_arr[t] if np.isfinite(atr_arr[t]) and atr_arr[t] > 0 else 1e-9
+            # Absent ATR (warm-up / corrupt) is 0, never 1e-9:
+            # momentum divided by 1e-9 read ~1e10 ATRs and the
+            # detector scored "momentum aligned" on warm-up bars.
+            if np.isfinite(atr_arr[t]) and atr_arr[t] > 0:
+                last_valid_atr = float(atr_arr[t])
+            a = last_valid_atr
+            if ok[t]:
+                last_valid_close = float(close[t])
 
             # -- 1. mitigation of levels created before t -------------------
             for g in fvgs:
@@ -271,13 +382,18 @@ class MarketReader:
                 last_bear_disp = t
 
             # -- 6. session range -------------------------------------------
+            # A corrupt bar is absent: it neither starts nor extends
+            # the session range (max(nan, x) poisoned it forever).
             key = (index_utc[t].date(), sess_names[t])
             if key != sess_key:
                 sess_key = key
-                sess_hi, sess_lo = float(high[t]), float(low[t])
-            else:
-                sess_hi = max(sess_hi, float(high[t]))
-                sess_lo = min(sess_lo, float(low[t]))
+                sess_hi = float(high[t]) if ok[t] else float("nan")
+                sess_lo = float(low[t]) if ok[t] else float("nan")
+            elif ok[t]:
+                sess_hi = float(high[t]) if not np.isfinite(sess_hi) \
+                    else max(sess_hi, float(high[t]))
+                sess_lo = float(low[t]) if not np.isfinite(sess_lo) \
+                    else min(sess_lo, float(low[t]))
 
             # -- 6b. compaction (perf lane 2026-12-12) ----------------------
             # Inactive structures never reactivate (swept/cleared/
@@ -305,11 +421,17 @@ class MarketReader:
                 bar_day[t], (0, "range", None, None))
             states.append(
                 self._snapshot(
-                    t=t, ts=index[t], close=float(close[t]), atr=float(a),
+                    t=t, ts=index[t],
+                    # Corrupt bar: close is the last honest close
+                    # (known at t), NaN only before any valid bar.
+                    close=last_valid_close,
+                    atr=float(atr_arr[t]) if np.isfinite(atr_arr[t])
+                    and atr_arr[t] > 0 else 0.0,
                     trend=trend, swing_highs=swing_highs, swing_lows=swing_lows,
                     pools=pools, fvgs=fvgs, obs=obs, last_event=last_event,
                     last_sweep=last_sweep, atr_pct=float(atr_pct[t]),
-                    momentum=float((close[t] - close[t - 10]) / a) if t >= 10 else 0.0,
+                    momentum=float((close[t] - close[t - 10]) / a)
+                    if t >= 10 and a > 0 and ok[t] and ok[t - 10] else 0.0,
                     body=float(br[t]),
                     bull_disp=float(np.max(np.maximum(br[max(0, t - 2): t + 1], 0.0))),
                     bear_disp=float(np.max(np.maximum(-br[max(0, t - 2): t + 1], 0.0))),
@@ -348,9 +470,17 @@ class MarketReader:
         """
         if len(df) == 0:
             return {}
+        cfg = cfg.sanitized()
+        # Last VALID close of the day: a corrupt final bar (NaN
+        # after the seam) must not erase the day's close / EMA
+        # tilt.  max/min already skip NaN; all-corrupt day = NaN.
+        def _last_valid(s):
+            v = s.dropna()
+            return v.iloc[-1] if len(v) else float("nan")
+
         daily = df.groupby(bar_day).agg(
             open=("open", "first"), high=("high", "max"),
-            low=("low", "min"), close=("close", "last"))
+            low=("low", "min"), close=("close", _last_valid))
         days = list(daily.index)
         d_high = daily["high"].to_numpy(dtype=float)
         d_low = daily["low"].to_numpy(dtype=float)
@@ -434,7 +564,7 @@ class MarketReader:
                   bear_disp_fvg_age=None, daily_trend="range", daily_bias=0,
                   daily_swing_high=None, daily_swing_low=None,
                   ema_stack=0, flips=None) -> MarketState:
-        cfg = self.cfg
+        cfg = self.cfg.sanitized()
         active_pools = [p for p in pools if p.active]
         above = sorted((p for p in active_pools if p.price > close),
                        key=lambda p: p.price)[:6]
@@ -450,8 +580,12 @@ class MarketReader:
             r_hi, r_lo = max(hs), min(ls)
         else:
             w = slice(max(0, t - 50), t + 1)
-            r_hi, r_lo = float(np.max(high[w])), float(np.min(low[w]))
-        if r_hi > r_lo:
+            hw = high[w][np.isfinite(high[w])]
+            lw = low[w][np.isfinite(low[w])]
+            r_hi = float(np.max(hw)) if len(hw) else float("nan")
+            r_lo = float(np.min(lw)) if len(lw) else float("nan")
+        if np.isfinite(r_hi) and np.isfinite(r_lo) and r_hi > r_lo \
+                and np.isfinite(close):
             eq = float(np.clip((close - r_lo) / (r_hi - r_lo), 0.0, 1.0))
         else:
             eq = 0.5

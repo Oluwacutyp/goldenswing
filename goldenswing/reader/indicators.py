@@ -5,8 +5,27 @@ import numpy as np
 import pandas as pd
 
 
+def _column(df, name: str) -> pd.Series:
+    """One column as float; missing/non-numeric is absent (all-NaN),
+    never a crash in the live path."""
+    if not isinstance(df, pd.DataFrame) or name not in df.columns:
+        idx = df.index if isinstance(df, pd.DataFrame) else None
+        return pd.Series(np.nan, index=idx, dtype=float)
+    return pd.to_numeric(df[name], errors="coerce").astype(float)
+
+
+def _period(period, default: int) -> int:
+    if isinstance(period, bool):
+        return default
+    try:
+        p = int(period)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return p if p >= 1 else default
+
+
 def true_range(df: pd.DataFrame) -> pd.Series:
-    high, low, close = df["high"], df["low"], df["close"]
+    high, low, close = _column(df, "high"), _column(df, "low"), _column(df, "close")
     prev_close = close.shift(1)
     tr = pd.concat(
         [
@@ -16,7 +35,15 @@ def true_range(df: pd.DataFrame) -> pd.Series:
         ],
         axis=1,
     ).max(axis=1)
-    return tr
+    # A corrupt bar (non-finite / non-positive / inverted, or a
+    # corrupt previous close) has no true range — NaN, absent,
+    # never inf/negative evidence.  Clean frames are identical.
+    sound = (
+        np.isfinite(high) & np.isfinite(low) & np.isfinite(close)
+        & (high > 0) & (low > 0) & (close > 0) & (high >= low)
+        & (prev_close.isna() | (np.isfinite(prev_close) & (prev_close > 0)))
+    )
+    return tr.where(sound)
 
 
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -27,18 +54,25 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     is kept so every consumer reads one ruler.
     """
     from ..live.atr import atr_series as _canonical_atr_series
+    if not isinstance(df, pd.DataFrame):
+        return pd.Series(dtype=float)
     return pd.Series(
-        _canonical_atr_series(df["high"], df["low"], df["close"], period),
+        _canonical_atr_series(_column(df, "high"), _column(df, "low"),
+                              _column(df, "close"), _period(period, 14)),
         index=df.index)
 
 
 def ema(values: np.ndarray, period: int) -> np.ndarray:
     """Causal EWM (alpha = 1/period, adjust=False) matching pandas."""
+    try:
+        values = np.asarray(values, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(0, np.nan)
     n = len(values)
     out = np.full(n, np.nan)
     if n == 0:
         return out
-    alpha = 1.0 / period
+    alpha = 1.0 / _period(period, 50)
     acc = None
     for i in range(n):
         v = values[i]
@@ -53,6 +87,11 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
 def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
     """Percentile (0..100) of each value within its trailing window,
     including itself.  Warm-up bars use whatever history exists."""
+    try:
+        values = np.asarray(values, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(0, 50.0)
+    window = _period(window, 252)
     n = len(values)
     out = np.full(n, 50.0)
     for t in range(n):
@@ -68,7 +107,15 @@ def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
 
 def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
     """Signed candle body in ATR units: (close-open)/ATR."""
-    body = (df["close"].to_numpy(dtype=float) - df["open"].to_numpy(dtype=float))
-    a = atr_s.to_numpy(dtype=float)
-    a = np.where(a > 0, a, np.nan)
-    return body / a
+    body = (_column(df, "close").to_numpy(dtype=float)
+            - _column(df, "open").to_numpy(dtype=float))
+    try:
+        a = np.asarray(atr_s, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(len(body), np.nan)
+    if len(a) != len(body):
+        return np.full(len(body), np.nan)
+    a = np.where(np.isfinite(a) & (a > 0), a, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = body / a
+    return np.where(np.isfinite(out), out, np.nan)

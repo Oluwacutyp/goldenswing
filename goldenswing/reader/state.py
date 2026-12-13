@@ -198,11 +198,24 @@ class MarketState:
     features: object = None
 
     def nearest_fvg(self, direction: int) -> FairValueGap | None:
-        """Nearest active FVG in ``direction`` whose zone is at/near price."""
+        """Nearest active FVG in ``direction`` whose zone is at/near price.
+
+        Degenerate direction / close / zone is absent — None,
+        never a NaN-distance match."""
+        import math
+
+        if direction not in (1, -1) or isinstance(direction, bool):
+            return None
+        if not (isinstance(self.close, (int, float))
+                and math.isfinite(self.close)):
+            return None
         best: FairValueGap | None = None
         best_dist = float("inf")
         for g in self.active_fvgs:
             if g.direction != direction:
+                continue
+            if not (math.isfinite(g.top) and math.isfinite(g.bottom)
+                    and g.top >= g.bottom):
                 continue
             if self.close > g.top:
                 dist = self.close - g.top
@@ -215,10 +228,20 @@ class MarketState:
         return best
 
     def nearest_ob(self, direction: int) -> OrderBlock | None:
+        import math
+
+        if direction not in (1, -1) or isinstance(direction, bool):
+            return None
+        if not (isinstance(self.close, (int, float))
+                and math.isfinite(self.close)):
+            return None
         best: OrderBlock | None = None
         best_dist = float("inf")
         for ob in self.active_obs:
             if ob.direction != direction:
+                continue
+            if not (math.isfinite(ob.top) and math.isfinite(ob.bottom)
+                    and ob.top >= ob.bottom):
                 continue
             if self.close > ob.top:
                 dist = self.close - ob.top
