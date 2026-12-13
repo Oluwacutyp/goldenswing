@@ -58,6 +58,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kill-path", default=None,
                     help="KILL file path (default: data/KILL)")
     args = ap.parse_args(argv)
+    if not args.reason.strip():
+        # A blank rationale defeats the journaled-reason contract.
+        print("--reason must say why the halt is being cleared")
+        return 2
 
     repo = Path(__file__).resolve().parents[1]
     state_path = (Path(args.state) if args.state
@@ -66,26 +70,45 @@ def main(argv: list[str] | None = None) -> int:
     st = guards.state
     print(f"halted: {st.get('halted')}")
     print(f"halt_reason: {st.get('halt_reason') or '(none)'}")
-    if not st.get("halted"):
-        print("nothing to reset — the halt is not latched.")
-        return 0
+    actions: list[str] = []
+    if st.get("halted"):
+        guards.reset_halt()
+        print("halt cleared.")
+        actions.append("halt cleared")
+    else:
+        print("halt is not latched.")
 
-    guards.reset_halt()
-    print("halt cleared.")
-
+    # --kill-switch is its own operator action: it must be honored
+    # even when no halt is latched (the old early return left the
+    # KILL file in place while reporting success).
+    kill_failed = False
     if args.kill_switch:
         kp = Path(args.kill_path) if args.kill_path else repo / "data" / "KILL"
-        if kp.exists():
-            kp.unlink()
-            print(f"removed {kp}")
+        if kp.is_dir():
+            print(f"KILL path is a directory, not removing: {kp}")
+            kill_failed = True
+        elif kp.exists():
+            try:
+                kp.unlink()
+            except OSError as exc:
+                print(f"could not remove {kp}: {exc}")
+                kill_failed = True
+            else:
+                print(f"removed {kp}")
+                actions.append("KILL removed")
         else:
             print("no KILL file present")
 
+    if not actions:
+        print("nothing to reset.")
+        return 2 if kill_failed else 0
+
     journal_path = Path(args.journal) if args.journal else repo / "data" / "trade_journal.jsonl"
     TradeJournal(journal_path).log_note(
-        f"RISK HALT RESET by operator: {args.reason}")
+        f"RISK HALT RESET by operator ({', '.join(actions)}): "
+        f"{args.reason.strip()}")
     print(f"journaled reset rationale to {journal_path}")
-    return 0
+    return 2 if kill_failed else 0
 
 
 if __name__ == "__main__":

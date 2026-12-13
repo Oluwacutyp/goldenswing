@@ -53,6 +53,7 @@ Never run --once concurrently with the daemon form of THIS loop.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from pathlib import Path
@@ -144,6 +145,10 @@ def main(argv: list[str] | None = None) -> None:
                          "then exit (cron mode; state in "
                          "data/exness12/paper_state/)")
     args = ap.parse_args(argv)
+    if args.max_bars is not None and args.max_bars <= 0:
+        ap.error("--max-bars must be positive")
+    if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
+        ap.error("--poll-seconds must be a positive finite number")
 
     runner = build_runner()
     feed = OandaFeed(OandaFeedConfig(poll_seconds=args.poll_seconds))

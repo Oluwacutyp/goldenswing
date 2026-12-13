@@ -74,6 +74,12 @@ def walkforward(pb: Playbook, ctx: EngineContext,
                 train_months: int = 12, step_months: int = 3,
                 ) -> list[dict]:
     """Expanding-window walk-forward.  Returns per-window dicts."""
+    if train_months <= 0 or step_months <= 0:
+        # step_months=0 never advances the window loop (infinite);
+        # a non-positive train window fits on nothing.
+        raise ValueError(
+            f"train_months/step_months must be positive, got "
+            f"{train_months}/{step_months}")
     states, df = ctx.states, ctx.df
     cands = pb.candidates(ctx)
     # Apply the SAME three gates the engine applies (in the same order):

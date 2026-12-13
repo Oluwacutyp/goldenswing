@@ -50,6 +50,7 @@ for _stream in (_sys.stdout, _sys.stderr):
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -325,7 +326,15 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
     """Seconds to wait before another start, given recent start
     timestamps.  First CRASH_FREE_STARTS in the window are free;
     then 5/10/20/40 min, capped 60."""
-    recent = [t for t in starts if now - t < CRASH_WINDOW_S]
+    # Degenerate persisted starts (inf/NaN/future from a torn or
+    # clock-poisoned state file) must never block a restart
+    # forever: inf made the wait inf, a far-future start made it
+    # decades.  Only finite starts not ahead of now count.
+    recent = [t for t in starts
+              if isinstance(t, (int, float))
+              and not isinstance(t, bool)
+              and math.isfinite(t) and t <= now
+              and now - t < CRASH_WINDOW_S]
     extra = len(recent) - CRASH_FREE_STARTS
     if extra <= 0:
         return 0.0
@@ -335,8 +344,13 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
 
 def _load_starts(state: Path) -> list[float]:
     try:
-        return [float(t) for t in
-                json.loads(state.read_text(encoding="utf-8"))]
+        raw = json.loads(state.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        return [float(t) for t in raw
+                if isinstance(t, (int, float))
+                and not isinstance(t, bool)
+                and math.isfinite(t)]
     except (OSError, ValueError, TypeError):
         return []
 

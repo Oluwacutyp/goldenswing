@@ -85,6 +85,13 @@ def _closed_asof(frame: pd.DataFrame, minutes: int,
 
 def measure(m5: pd.DataFrame, m15: pd.DataFrame, *, window: int,
             step: int, horizon_bars: int, spread: float) -> dict:
+    if window <= 0 or step <= 0 or horizon_bars <= 0:
+        raise ValueError(
+            f"window/step/horizon_bars must be positive, got "
+            f"{window}/{step}/{horizon_bars}")
+    if not math.isfinite(spread) or spread < 0:
+        # A negative/NaN spread fabricates the measured outcomes.
+        raise ValueError(f"spread must be finite and >= 0, got {spread}")
     tmp = Path(tempfile.mkdtemp(prefix="gs-measure-evidence-"))
     cfg = MT5RunnerConfig(
         journal_path=tmp / "mt5_journal.jsonl",

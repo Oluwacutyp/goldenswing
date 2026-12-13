@@ -25,6 +25,7 @@ daemon loop.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -48,8 +49,14 @@ def main(argv: list[str] | None = None) -> None:
                          "then exit (cron mode; state in data/paper_state/)")
     args = ap.parse_args(argv)
 
+    if args.max_bars is not None and args.max_bars <= 0:
+        ap.error("--max-bars must be positive")
+    if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
+        # NaN/negative poll = busy-loop hammering the feed (or a
+        # sleep that never ends); refuse at the console.
+        ap.error("--poll-seconds must be a positive finite number")
     overrides = {}
-    if args.balance:
+    if args.balance is not None:
         overrides["paper_balance"] = args.balance
     cfg = RunnerConfig.from_env(**overrides)
     # Production paper loop: hierarchy REQUIRED — a missing stack

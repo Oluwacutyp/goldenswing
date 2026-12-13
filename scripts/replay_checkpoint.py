@@ -419,6 +419,10 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
     except Exception as exc:  # noqa: BLE001 -- corrupt manifest
         print(f"[ckpt] manifest unreadable ({exc!r}); treating as absent", flush=True)
         return None
+    if not isinstance(manifest, dict):
+        print("[ckpt] manifest is not an object; treating as absent",
+              flush=True)
+        return None
     if manifest.get("format") != FORMAT:
         print(
             f"[ckpt] manifest format {manifest.get('format')!r} != {FORMAT}; "
@@ -435,6 +439,15 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
         )
         return None
 
+    # Manifest names are plain file names inside the tmpdir; a
+    # traversal name ("../x") must never resolve outside it.
+    for _key in ("pickle_file", "ckpt_dir"):
+        _name = manifest.get(_key, "")
+        if (not isinstance(_name, str) or not _name
+                or Path(_name).name != _name):
+            print(f"[ckpt] manifest {_key} {_name!r} is not a plain "
+                  f"name; treating as absent", flush=True)
+            return None
     pkl_path = tmp / manifest.get("pickle_file", "")
     if not pkl_path.exists():
         print(f"[ckpt] pickle {pkl_path.name} missing; treating as absent", flush=True)
@@ -446,6 +459,10 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
         bundle = pickle.loads(pkl_path.read_bytes())
     except Exception as exc:  # noqa: BLE001 -- corrupt pickle
         print(f"[ckpt] pickle unreadable ({exc!r}); treating as absent", flush=True)
+        return None
+    if not isinstance(bundle, dict):
+        print("[ckpt] bundle is not an object; treating as absent",
+              flush=True)
         return None
     if bundle.get("format") != FORMAT:
         print("[ckpt] bundle format mismatch; treating as absent", flush=True)
@@ -460,15 +477,21 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
     if not journal_path.exists():
         print("[ckpt] journal missing; treating as absent", flush=True)
         return None
+    journal_lines = bundle.get("journal_lines")
+    if (not isinstance(journal_lines, int)
+            or isinstance(journal_lines, bool) or journal_lines < 0):
+        print(f"[ckpt] bundle journal_lines {journal_lines!r} "
+              f"invalid; treating as absent", flush=True)
+        return None
     lines = journal_line_count(journal_path)
-    if lines < bundle["journal_lines"]:
+    if lines < journal_lines:
         print(
             f"[ckpt] journal has {lines} lines < manifest "
-            f"{bundle['journal_lines']}; treating as absent",
+            f"{journal_lines}; treating as absent",
             flush=True,
         )
         return None
-    if not _journal_last_line_parses(journal_path, bundle["journal_lines"]):
+    if not _journal_last_line_parses(journal_path, journal_lines):
         print("[ckpt] last kept journal line torn; treating as absent", flush=True)
         return None
 

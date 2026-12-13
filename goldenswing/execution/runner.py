@@ -25,6 +25,7 @@ GS_MT5_PASSWORD / GS_MT5_SERVER, plus the Phase-7 alert env
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -175,26 +176,76 @@ class RunnerConfig:
                                      # single-TF feeds leave it False
                                      # and run ungated but loud.
 
+    def validate(self) -> RunnerConfig:
+        """Fail-closed numeric sanity for the script/env path.
+
+        Degenerate values fall back to the field default, loudly
+        (same shape as MT5RunnerConfig.validate): a NaN risk_pct
+        sizes NaN orders, a negative paper balance fabricates a
+        book, min_score outside [0, 100] admits everything or
+        nothing.  Direct construction in tests/research is not
+        rewritten — only from_env and the entrypoint mains call
+        this."""
+        def _num(name, default, lo, hi, *, lo_exclusive=False):
+            val = getattr(self, name)
+            ok = (isinstance(val, (int, float))
+                  and not isinstance(val, bool)
+                  and math.isfinite(val) and val <= hi
+                  and (val > lo if lo_exclusive else val >= lo))
+            if not ok:
+                print(f"RunnerConfig: {name}={val!r} outside "
+                      f"{'(' if lo_exclusive else '['}{lo}, {hi}] "
+                      f"— default {default} stands", flush=True)
+                setattr(self, name, default)
+        _num("risk_pct", 0.01, 0.0, 0.10)
+        _num("paper_balance", 10_000.0, 0.0, 1e12, lo_exclusive=True)
+        _num("min_score", 60.0, 0.0, 100.0)
+        if self.fixed_lots is not None:
+            _num("fixed_lots", 0.01, 0.0, 100.0, lo_exclusive=True)
+        if (not isinstance(self.min_gap_bars, int)
+                or isinstance(self.min_gap_bars, bool)
+                or self.min_gap_bars < 0):
+            print(f"RunnerConfig: min_gap_bars="
+                  f"{self.min_gap_bars!r} invalid — default 0 stands",
+                  flush=True)
+            self.min_gap_bars = 0
+        return self
+
     @classmethod
     def from_env(cls, **overrides) -> "RunnerConfig":
+        def _env_float(name, default):
+            raw = os.environ.get(name)
+            if raw is None or not raw.strip():
+                return default
+            try:
+                return float(raw)
+            except ValueError:
+                # Garbage env must not crash the entrypoint into a
+                # restart loop; validate() names the fallback.
+                return float("nan")
         cfg = cls(
             instrument=os.environ.get("GS_SYMBOL", "XAUUSD"),
             mode=os.environ.get("GS_MODE", "swing"),
             auto_execute=os.environ.get("GS_AUTO_EXECUTE", "0") == "1",
-            risk_pct=float(os.environ.get("GS_RISK_PCT", "0.01")),
-            paper_balance=float(os.environ.get("GS_PAPER_BALANCE", "10000")),
+            risk_pct=_env_float("GS_RISK_PCT", 0.01),
+            paper_balance=_env_float("GS_PAPER_BALANCE", 10000.0),
             forecast_bundle_path=Path(os.environ["GS_FORECAST_BUNDLE"])
             if os.environ.get("GS_FORECAST_BUNDLE")
             else DATA_DIR / "forecast_models.joblib",
             use_confluence=os.environ.get("GS_USE_CONFLUENCE", "1") == "1",
-            fixed_lots=float(os.environ["GS_FIXED_LOTS"])
+            fixed_lots=_env_float("GS_FIXED_LOTS", float("nan"))
             if os.environ.get("GS_FIXED_LOTS") else None,
             hierarchy_required=os.environ.get(
                 "GS_HIERARCHY_REQUIRED", "0") == "1",
         )
         for key, value in overrides.items():
+            if not hasattr(cfg, key):
+                # A typo'd override silently setattr-ing a new
+                # attribute means the intended config never lands.
+                raise TypeError(
+                    f"RunnerConfig has no field {key!r}")
             setattr(cfg, key, value)
-        return cfg
+        return cfg.validate()
 
 
 # ------------------------------------------------------------------ runner
@@ -1795,10 +1846,12 @@ def main(argv: list[str] | None = None) -> None:
     overrides = {}
     if args.symbol:
         overrides["instrument"] = args.symbol
-    if args.balance:
+    if args.balance is not None:
         overrides["paper_balance"] = args.balance
-    if args.min_score:
+    if args.min_score is not None:
         overrides["min_score"] = args.min_score
+    if args.max_bars is not None and args.max_bars <= 0:
+        ap.error("--max-bars must be positive")
     if args.auto:
         overrides["auto_execute"] = True
     cfg = RunnerConfig.from_env(**overrides)

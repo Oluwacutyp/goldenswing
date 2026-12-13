@@ -51,7 +51,7 @@ TYPE_RE = re.compile(rb'"type":\s*"([^"]+)"')
 TS_RE = re.compile(rb'"ts":\s*"(\d{4}-\d{2}-\d{2})')
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("src")
@@ -60,7 +60,7 @@ def main() -> int:
                     help="keep bulky types newer than this many days (default 3)")
     ap.add_argument("--cutoff", default=None,
                     help="YYYY-MM-DD: bulky types strictly older than this are dropped")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     src, dst = Path(args.src), Path(args.dst)
     if not src.is_file():
@@ -69,8 +69,25 @@ def main() -> int:
     if dst.exists():
         print(f"refusing to overwrite existing {dst}")
         return 2
+    if not dst.parent.is_dir():
+        print(f"destination directory not found: {dst.parent}")
+        return 2
+    if args.keep_days < 0:
+        # A negative keep window puts the cutoff in the future and
+        # drops bulky records from today — refuse, never guess.
+        print(f"--keep-days must be >= 0, got {args.keep_days}")
+        return 2
     if args.cutoff:
-        cutoff = args.cutoff
+        # The cutoff is compared lexically against record dates;
+        # garbage ("abc", "9999-99-99") sorts after every real
+        # date and would drop ALL bulky records.  Only a real
+        # ISO calendar date is a cutoff.
+        try:
+            cutoff = dt.date.fromisoformat(args.cutoff).isoformat()
+        except ValueError:
+            print(f"--cutoff must be a real YYYY-MM-DD date, "
+                  f"got {args.cutoff!r}")
+            return 2
     else:
         cutoff = (dt.datetime.now(dt.timezone.utc).date()
                   - dt.timedelta(days=args.keep_days)).isoformat()
