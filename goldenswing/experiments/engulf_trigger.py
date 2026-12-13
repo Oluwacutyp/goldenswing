@@ -41,6 +41,7 @@ from ..features.engine import read_and_featurize
 from ..golden.detector import (DetectorConfig, GoldenSignal,
                                GoldenSwingDetector)
 from ..reader.state import SweepEvent
+from ._guard import dir_ok, idx_ok, pos
 from .candles import _location as candle_location
 from .candles import engulfing
 
@@ -70,7 +71,9 @@ def _sweeps_in_order(states) -> list[SweepEvent]:
     seen: set[int] = set()
     for s in states:
         sw = s.last_sweep
-        if sw is not None and sw.index not in seen:
+        if sw is not None and idx_ok(sw.index, len(states)) \
+                and dir_ok(sw.direction) and pos(sw.extreme) is not None \
+                and sw.index not in seen:
             seen.add(sw.index)
             out.append(sw)
     return out
@@ -78,21 +81,25 @@ def _sweeps_in_order(states) -> list[SweepEvent]:
 
 def _invalidation(sweep: SweepEvent, atr: float, d: int) -> float:
     """Detector's structural invalidation at the sweep extreme."""
-    return sweep.extreme - INV_BUFFER_ATR * atr if d == 1 \
-        else sweep.extreme + INV_BUFFER_ATR * atr
+    a, ex = pos(atr), pos(sweep.extreme)
+    if a is None or ex is None or not dir_ok(d):
+        return float("nan")
+    return ex - INV_BUFFER_ATR * a if d == 1 else ex + INV_BUFFER_ATR * a
 
 
 def _passes_gates(det: GoldenSwingDetector, s, d: int,
                   sweep: SweepEvent, inv: float) -> bool:
     """The detector's non-score gates: daily veto, room, stop band."""
     cfg = det.cfg
-    atr = s.atr
-    if atr is None or atr <= 0:
+    atr = pos(s.atr)
+    if atr is None or not dir_ok(d) or pos(s.close) is None \
+            or pos(inv) is None:
         return False
     if cfg.daily_veto and s.daily_bias != 0 and d == -s.daily_bias:
         if not det._daily_exception(s, d, "sweep_reversal", sweep):
             return False
-    pools_ahead = s.pools_above if d == 1 else s.pools_below
+    pools_ahead = [p for p in (s.pools_above if d == 1 else s.pools_below)
+                   if pos(p.price) is not None]
     room_atr = abs(pools_ahead[0].price - s.close) / atr if pools_ahead \
         else ROOM_NO_POOL_ATR
     if room_atr < cfg.min_room_atr:
@@ -104,7 +111,8 @@ def _passes_gates(det: GoldenSwingDetector, s, d: int,
 
 
 def _make_signal(s, d: int, sweep: SweepEvent, inv: float) -> GoldenSignal:
-    pools_ahead = s.pools_above if d == 1 else s.pools_below
+    pools_ahead = [p for p in (s.pools_above if d == 1 else s.pools_below)
+                   if pos(p.price) is not None]
     return GoldenSignal(
         index=s.index, timestamp=s.timestamp, direction=d, score=100.0,
         kind="sweep_reversal", invalidation=float(inv),
@@ -116,7 +124,8 @@ def _make_signal(s, d: int, sweep: SweepEvent, inv: float) -> GoldenSignal:
 def scan_variant(df: pd.DataFrame, states, det: GoldenSwingDetector,
                  mode: str) -> list[TriggerHit]:
     """First trigger bar per sweep for variant A/B/C.  Fully causal."""
-    assert mode in VARIANTS
+    if mode not in VARIANTS:
+        return []
     o = df["open"].to_numpy(dtype=float)
     h = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
@@ -127,15 +136,17 @@ def scan_variant(df: pd.DataFrame, states, det: GoldenSwingDetector,
         d = sw.direction
         if d not in (1, -1):
             continue
-        hi = min(sw.index + CONFIRM_WINDOW, n - 2)  # need t+1 for entry
+        if not idx_ok(sw.index, min(n, len(states))):
+            continue
+        hi = min(sw.index + CONFIRM_WINDOW, n - 2, len(states) - 1)
         for t in range(sw.index, hi + 1):
             s = states[t]
             # Sweep superseded by a newer one: the reader (and the
             # detector) no longer sees this setup.
             if s.last_sweep is None or s.last_sweep.index != sw.index:
                 break
-            atr = s.atr
-            if atr is None or atr <= 0:
+            atr = pos(s.atr)
+            if atr is None:
                 continue
             inv = _invalidation(sw, atr, d)
             eng = engulfing(o, h, low, c, t) == d
@@ -163,6 +174,8 @@ def simulate_hits(df: pd.DataFrame,
 
 
 def _years(df: pd.DataFrame) -> float:
+    if len(df) < 2:
+        return 0.0
     span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
     return span_days / 365.25
 

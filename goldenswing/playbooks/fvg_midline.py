@@ -337,6 +337,8 @@ class FVGMidlinePlaybook(Playbook):
             else:
                 target = fill.entry + d * FIXED_TP_R * setup.risk
                 oc = simulate_trade(ctx.df, fill, target)
+                if oc is None:
+                    continue
                 metrics = None
                 first_target = target
                 exit_note = f"fixed 2R target {target:.1f}"

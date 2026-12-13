@@ -66,6 +66,7 @@ from ..backtest.data import REPO_ROOT
 from ..backtest.harness import (Outcome, book_metrics, build_book,
                                 slice_stats)
 from ..golden.detector import GoldenSignal
+from ._guard import bar_finite, dir_ok, fin, idx_ok, pos
 
 # ---------------------------------------------------------------- constants
 #: yfinance server caps: M5 -> ~60d, M1 -> ~7d (verified 2026-10-11).
@@ -161,9 +162,24 @@ def opening_range(day_df: pd.DataFrame, grid: str):
     is the high/low of the first five 1m bars.  Returns
     (hi, lo, first_signal_offset) where the offset is the first bar
     AFTER the OR window."""
+    if grid not in ("1m", "5m") or len(day_df) == 0:
+        return float("nan"), float("nan"), 0
     n = 5 if grid == "1m" else 1
-    hi = float(day_df["high"].iloc[:n].max())
-    lo = float(day_df["low"].iloc[:n].min())
+    if len(day_df) < n:
+        return float("nan"), float("nan"), n
+    try:
+        o = day_df["open"].to_numpy(dtype=float)
+        h = day_df["high"].to_numpy(dtype=float)
+        l = day_df["low"].to_numpy(dtype=float)
+        c = day_df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return float("nan"), float("nan"), n
+    if not all(bar_finite(o, h, l, c, k) for k in range(n)):
+        return float("nan"), float("nan"), n
+    hi = float(h[:n].max())
+    lo = float(l[:n].min())
+    if pos(hi) is None or pos(lo) is None or hi < lo:
+        return float("nan"), float("nan"), n
     return hi, lo, n
 
 
@@ -172,8 +188,14 @@ def has_fvg(high: np.ndarray, low: np.ndarray, end: int,
     """3-candle fair value gap in ``direction`` formed within
     ``lookback`` bars ending at ``end`` (all closed bars).  Bullish FVG
     at bar i: low[i] > high[i-2]; bearish: high[i] < low[i-2]."""
-    lo = max(2, end - lookback + 1)
+    if not dir_ok(direction) or fin(lookback) is None or lookback < 1 \
+            or not idx_ok(end, min(len(high), len(low))):
+        return False
+    lo = max(2, end - int(lookback) + 1)
     for i in range(lo, end + 1):
+        if pos(high[i]) is None or pos(low[i]) is None \
+                or pos(high[i - 2]) is None or pos(low[i - 2]) is None:
+            continue
         if direction == 1 and low[i] > high[i - 2]:
             return True
         if direction == -1 and high[i] < low[i - 2]:
@@ -182,6 +204,8 @@ def has_fvg(high: np.ndarray, low: np.ndarray, end: int,
 
 
 def _fill_price(direction: int, level: float, open_: float) -> float:
+    if not dir_ok(direction) or pos(level) is None or pos(open_) is None:
+        return float("nan")
     if direction == 1:
         return level if open_ > level else open_
     return level if open_ < level else open_
@@ -199,18 +223,31 @@ def scan_day(day_df: pd.DataFrame, or_hi: float, or_lo: float,
     ``prev_or_widths`` holds completed prior days' OR widths (causal).
     ``bias`` is the daily-trend bias decided before the open (+1/-1/0).
     """
-    high = day_df["high"].to_numpy(dtype=float)
-    low = day_df["low"].to_numpy(dtype=float)
-    close = day_df["close"].to_numpy(dtype=float)
-    pos = day_df["pos"].to_numpy(dtype=int)
+    if grid not in ("1m", "5m") or pos(or_hi) is None \
+            or pos(or_lo) is None or or_hi <= or_lo \
+            or pos(or_width) is None \
+            or abs(or_width - (or_hi - or_lo)) > 1e-9 * max(1.0, or_hi) \
+            or fin(first_sig) is None or first_sig < 0 \
+            or (bias is not None and bias not in (-1, 0, 1)):
+        return []
+    try:
+        open_ = day_df["open"].to_numpy(dtype=float)
+        high = day_df["high"].to_numpy(dtype=float)
+        low = day_df["low"].to_numpy(dtype=float)
+        close = day_df["close"].to_numpy(dtype=float)
+        positions = day_df["pos"].to_numpy(dtype=int)
+    except (KeyError, TypeError, ValueError):
+        return []
     expiry = RETEST_EXPIRY_M1 if grid == "1m" else RETEST_EXPIRY_M5
 
     gate_ok = True
-    if use_gate and len(prev_or_widths) >= MIN_GATE_HISTORY:
-        gate_ok = or_width >= RANGE_GATE_RATIO * float(
-            np.median(prev_or_widths))
+    widths = [w for w in (prev_or_widths or []) if pos(w) is not None]
+    if use_gate and len(widths) >= MIN_GATE_HISTORY:
+        gate_ok = or_width >= RANGE_GATE_RATIO * float(np.median(widths))
 
-    for k in range(first_sig, len(day_df)):
+    for k in range(int(first_sig), len(day_df)):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         d = 0
         if close[k] > or_hi:
             d = 1
@@ -224,7 +261,7 @@ def scan_day(day_df: pd.DataFrame, or_hi: float, or_lo: float,
         level = or_hi if d == 1 else or_lo
         return [ORSetup(day=day_df["ts"].iloc[0].date(), direction=d,
                         or_hi=or_hi, or_lo=or_lo, or_width=or_width,
-                        break_pos=int(pos[k]), expiry=expiry,
+                        break_pos=int(positions[k]), expiry=expiry,
                         bias_ok=bias_ok, gate_ok=gate_ok, grid=grid)]
     return []
 
@@ -240,17 +277,30 @@ def find_retest_fill(df: pd.DataFrame, setup: ORSetup,
     (break failure) is booked filled-then-stopped.
     """
     d = setup.direction
+    n = len(df)
+    if not dir_ok(d) or pos(setup.or_hi) is None \
+            or pos(setup.or_lo) is None or setup.or_hi <= setup.or_lo \
+            or pos(setup.or_width) is None \
+            or not idx_ok(setup.break_pos, n) \
+            or fin(setup.expiry) is None or setup.expiry < 0:
+        return None
     level = setup.or_hi if d == 1 else setup.or_lo
     or_width = setup.or_width
     stop = (level - STOP_BUFFER_OR * or_width) if d == 1 \
         else (level + STOP_BUFFER_OR * or_width)
-    n = len(df)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    open_ = df["open"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-    last = min(setup.break_pos + setup.expiry, n - 1)
+    if pos(stop) is None:
+        return None
+    try:
+        high = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    last = min(setup.break_pos + int(setup.expiry), n - 1)
     for k in range(setup.break_pos + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         entry = _fill_price(d, level, open_[k])
         if d == 1:
             touched = low[k] <= level
@@ -298,37 +348,58 @@ def simulate_trade(df: pd.DataFrame, day_end_pos: int, fill: ORFill,
     """Intraday trade walk: stop wins ties, adverse opens, flat per-share
     cost, time stop at the last regular-session bar (timeout at close).
     ``target=None`` means no qualifying level target -> skip the trade."""
-    if target is None:
+    if target is None or pos(target) is None:
         return None
     s = fill.setup
     d = s.direction
+    n = len(df)
+    if not dir_ok(d) or pos(s.or_hi) is None or pos(s.or_lo) is None \
+            or s.or_hi <= s.or_lo or pos(s.or_width) is None \
+            or pos(fill.entry) is None \
+            or not idx_ok(fill.fill_pos, n) \
+            or not idx_ok(day_end_pos, n) or day_end_pos < fill.fill_pos \
+            or fin(cost) is None or cost < 0:
+        return None
     or_width = s.or_width
     level = s.or_hi if d == 1 else s.or_lo
     stop = (level - STOP_BUFFER_OR * or_width) if d == 1 \
         else (level + STOP_BUFFER_OR * or_width)
     entry = fill.entry
-    risk = abs(entry - stop)
-    if risk <= 0:
+    risk = (entry - stop) * d
+    if pos(stop) is None or fin(risk) is None or risk <= 0 \
+            or (target - entry) * d <= 0:
         return None
     sig = _to_signal(fill, target)
 
     def _net(exit_price: float, idx: int, reason: str, hold: int):
+        if fin(exit_price) is None:
+            return None
         r = d * (exit_price - entry) / risk - cost / risk
+        if fin(r) is None:
+            return None
         return Outcome(signal=sig, entry_index=fill.fill_pos,
                        exit_index=idx, exit_reason=reason, r_net=float(r),
                        hold_bars=hold)
 
     if fill.same_bar_stop:
-        return _net(entry, fill.fill_pos, "stop", 0)
+        # Filled then stopped: exit AT the stop (-1R - cost), the
+        # sleeve convention — exiting at entry booked ~0R.
+        return _net(stop, fill.fill_pos, "stop", 0)
 
-    n = len(df)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    open_ = df["open"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
+    try:
+        high = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not bar_finite(open_, high, low, close, fill.fill_pos):
+        return None
     last = min(day_end_pos, n - 1)
     f = fill.fill_pos
     for k in range(f + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         if d == 1:
             if low[k] <= stop:
                 px = stop if open_[k] > stop else open_[k]
@@ -343,7 +414,10 @@ def simulate_trade(df: pd.DataFrame, day_end_pos: int, fill: ORFill,
             if low[k] <= target:
                 px = target if open_[k] > target else open_[k]
                 return _net(px, k, "target", k - f)
-    return _net(close[last], last, "timeout", last - f)
+    for k in range(last, f - 1, -1):
+        if bar_finite(open_, high, low, close, k):
+            return _net(float(close[k]), k, "timeout", k - f)
+    return None
 
 # -------------------------------------------------------------------- run
 @dataclass
@@ -372,9 +446,18 @@ def _daily_bias(daily: pd.DataFrame, day) -> int | None:
     idxs = [i for i, dd in enumerate(dates) if dd < day]
     if len(idxs) < 21:
         return None
-    closes = daily["close"].to_numpy(dtype=float)
+    try:
+        closes = daily["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    window = closes[idxs[-21:-1]]  # 20 completed closes before prev;
+    # closes[idxs[-21]:-1] sliced to the END of frame (future days).
+    if pos(closes[idxs[-1]]) is None or len(window) != 20 \
+            or not np.all(np.isfinite(window)) \
+            or not np.all(window > 0):
+        return None
     prev = closes[idxs[-1]]
-    sma = float(np.mean(closes[idxs[-21]:-1]))
+    sma = float(np.mean(window))
     if prev > sma:
         return 1
     if prev < sma:
@@ -391,7 +474,11 @@ def _pdh_pdl(daily: pd.DataFrame, day):
     if not idxs:
         return None, None
     i = idxs[-1]
-    return (float(daily["high"].iloc[i]), float(daily["low"].iloc[i]))
+    hi = pos(daily["high"].iloc[i])
+    lo = pos(daily["low"].iloc[i])
+    if hi is None or lo is None or hi < lo:
+        return None, None
+    return hi, lo
 
 
 def _level_target(setup: ORSetup, entry: float, pdh: float | None,
@@ -399,13 +486,15 @@ def _level_target(setup: ORSetup, entry: float, pdh: float | None,
     """PDH (long) / PDL (short) target, skipped when it leaves less
     than 1R of room."""
     d = setup.direction
-    level = setup.or_hi if d == 1 else setup.or_lo
+    if not dir_ok(d) or pos(entry) is None \
+            or pos(setup.or_width) is None:
+        return None
     risk = STOP_BUFFER_OR * setup.or_width
     if d == 1:
-        if pdh is None or pdh - entry < LEVEL_TARGET_MIN_R * risk:
+        if pos(pdh) is None or pdh - entry < LEVEL_TARGET_MIN_R * risk:
             return None
         return pdh
-    if pdl is None or entry - pdl < LEVEL_TARGET_MIN_R * risk:
+    if pos(pdl) is None or entry - pdl < LEVEL_TARGET_MIN_R * risk:
         return None
     return pdl
 
@@ -433,8 +522,7 @@ def run_experiment(grid: str = "5m", refresh: bool = False) -> ORResult:
             continue
         or_hi, or_lo, first_sig = opening_range(day_df, grid)
         or_width = or_hi - or_lo
-        if or_width <= 0:
-            prev_widths.append(or_width)
+        if pos(or_width) is None or or_width <= 0:
             continue
         bias = _daily_bias(daily, day)
         pdh, pdl = _pdh_pdl(daily, day)
@@ -478,7 +566,8 @@ def run_experiment(grid: str = "5m", refresh: bool = False) -> ORResult:
                 outs["pdh_pdl"].append(o)
         return outs, skipped
 
-    years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    years = ((df.index[-1] - df.index[0]).total_seconds()
+             / 86400.0 / 365.25) if len(df) >= 2 else 0.0
     variants: dict[str, dict] = {}
     for g in (False, True):
         for b in (False, True):

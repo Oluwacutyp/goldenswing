@@ -43,6 +43,7 @@ from ..features.engine import read_and_featurize
 from ..golden.detector import (DetectorConfig, GoldenSignal,
                                GoldenSwingDetector)
 from ..reader.state import SweepEvent
+from ._guard import dir_ok, idx_ok, pos
 from .engulf_trigger import (_invalidation, _make_signal, _passes_gates,
                              _sweeps_in_order, simulate_hits)
 
@@ -76,27 +77,37 @@ def body_break_trigger(o: np.ndarray, c: np.ndarray, sw_index: int,
     direction ``d``?  Bullish (d=+1): close above the sweep candle's body
     top.  Bearish (d=-1): close below the sweep candle's body bottom.
     Pure function of bars <= t (the sweep bar is in the past)."""
-    body_top = max(o[sw_index], c[sw_index])
-    body_bot = min(o[sw_index], c[sw_index])
+    n = min(len(o), len(c))
+    if not dir_ok(d) or not idx_ok(sw_index, n) or not idx_ok(t, n):
+        return False
+    oo, cc, ct = pos(o[sw_index]), pos(c[sw_index]), pos(c[t])
+    if oo is None or cc is None or ct is None:
+        return False
     if d == 1:
-        return bool(c[t] > body_top)
-    return bool(c[t] < body_bot)
+        return bool(ct > max(oo, cc))
+    return bool(ct < min(oo, cc))
 
 
 def _momentum_ok(o: np.ndarray, h: np.ndarray, low: np.ndarray,
                  c: np.ndarray, t: int) -> bool:
     """The author's momentum gate: the confirmation candle's body must
     exceed half its range -- real momentum, not weak drift."""
-    rng = h[t] - low[t]
+    if not idx_ok(t, min(len(o), len(h), len(low), len(c))):
+        return False
+    oo, hh, ll, cc = pos(o[t]), pos(h[t]), pos(low[t]), pos(c[t])
+    if None in (oo, hh, ll, cc) or hh < max(oo, cc) or ll > min(oo, cc):
+        return False
+    rng = hh - ll
     if rng <= 0:
         return False
-    return bool(abs(c[t] - o[t]) > MOMENTUM_BODY_FRAC * rng)
+    return bool(abs(cc - oo) > MOMENTUM_BODY_FRAC * rng)
 
 
 def scan_variant(df: pd.DataFrame, states, det: GoldenSwingDetector,
                  mode: str) -> list[TriggerHit]:
     """First trigger bar per sweep for each variant.  Fully causal."""
-    assert mode in VARIANTS
+    if mode not in VARIANTS:
+        return []
     o = df["open"].to_numpy(dtype=float)
     h = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
@@ -109,15 +120,17 @@ def scan_variant(df: pd.DataFrame, states, det: GoldenSwingDetector,
         d = sw.direction
         if d not in (1, -1):
             continue
-        hi = min(sw.index + window, n - 2)  # need t+1 for entry
+        if not idx_ok(sw.index, min(n, len(states))):
+            continue
+        hi = min(sw.index + window, n - 2, len(states) - 1)
         for t in range(sw.index, hi + 1):
             s = states[t]
             # Sweep superseded by a newer one: the reader (and the
             # detector) no longer sees this setup.
             if s.last_sweep is None or s.last_sweep.index != sw.index:
                 break
-            atr = s.atr
-            if atr is None or atr <= 0:
+            atr = pos(s.atr)
+            if atr is None:
                 continue
             inv = _invalidation(sw, atr, d)
             confirmed = det._sweep_confirmed(s, d)
@@ -138,6 +151,8 @@ def scan_variant(df: pd.DataFrame, states, det: GoldenSwingDetector,
 
 
 def _years(df: pd.DataFrame) -> float:
+    if len(df) < 2:
+        return 0.0
     span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
     return span_days / 365.25
 

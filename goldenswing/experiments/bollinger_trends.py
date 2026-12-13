@@ -59,6 +59,7 @@ from ..golden.detector import (
     GoldenSignal,
     GoldenSwingDetector,
 )
+from ._guard import bar_finite, atr_array, clean_rs, dir_ok, fin, idx_ok, pf as _guard_pf, pos
 
 # ------------------------------------------------------------------ knobs
 SQUEEZE_MIN_BARS = 5      # min run length to count as a squeeze episode
@@ -73,9 +74,7 @@ ANCHOR_FAMS = COMBO_A | {"aoc"}
 
 # ------------------------------------------------------------- pure utils
 def _pf(rs: list[float]) -> float:
-    wins = sum(r for r in rs if r > 0)
-    losses = -sum(r for r in rs if r < 0)
-    return wins / losses if losses > 0 else float("inf")
+    return _guard_pf(rs)
 
 
 def _halves(n: int) -> tuple[slice, slice]:
@@ -97,9 +96,9 @@ def squeeze_episodes(squeeze: np.ndarray) -> list[SqueezeEpisode]:
     n = len(squeeze)
     t = 0
     while t < n:
-        if squeeze[t]:
+        if squeeze[t] is True or squeeze[t] == 1 and not isinstance(squeeze[t], float):
             s = t
-            while t < n and squeeze[t]:
+            while t < n and (squeeze[t] is True or (squeeze[t] == 1 and not isinstance(squeeze[t], float))):
                 t += 1
             if t - s >= SQUEEZE_MIN_BARS:
                 out.append(SqueezeEpisode(start=s, end=t - 1,
@@ -130,15 +129,21 @@ def _simulate_breakout(df: pd.DataFrame, entry_idx: int, direction: int,
                        stop: float) -> Outcome | None:
     """Fixed-2R breakout trade walk, repo conventions."""
     n = len(df)
-    if entry_idx + 1 >= n:
+    if not dir_ok(direction) or not idx_ok(entry_idx, n) \
+            or entry_idx + 1 >= n or pos(stop) is None:
         return None
-    open_ = df["open"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-    entry = open_[entry_idx + 1]
-    risk = abs(entry - stop)
-    if risk <= 0:
+    try:
+        open_ = df["open"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not bar_finite(open_, high, low, close, entry_idx + 1):
+        return None
+    entry = float(open_[entry_idx + 1])
+    risk = (entry - stop) * direction
+    if fin(risk) is None or risk <= 0:
         return None
     target = entry + direction * FIXED_TP_R * risk
     sig = GoldenSignal(index=entry_idx, timestamp=None,
@@ -146,8 +151,18 @@ def _simulate_breakout(df: pd.DataFrame, entry_idx: int, direction: int,
                        kind="squeeze_breakout", entry_ref=entry,
                        invalidation=stop, targets=[target], atr=risk)
     last = min(entry_idx + 1 + HORIZON, n - 1)
-    exit_price, exit_idx, reason = close[last], last, "timeout"
-    for k in range(entry_idx + 2, last + 1):
+    exit_price, exit_idx, reason = None, last, "timeout"
+    for k in range(last, entry_idx, -1):
+        if bar_finite(open_, high, low, close, k):
+            exit_price, exit_idx = float(close[k]), k
+            break
+    if exit_price is None:
+        return None
+    # Entry bar included: its stop/target touch is real (skipping it
+    # was a favorable bias vs every other experiment walk).
+    for k in range(entry_idx + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         if direction == 1:
             if low[k] <= stop:
                 exit_price = stop if open_[k] > stop else open_[k]
@@ -166,24 +181,35 @@ def _simulate_breakout(df: pd.DataFrame, entry_idx: int, direction: int,
                 exit_price = target if open_[k] > target else open_[k]
                 exit_idx, reason = k, "target"
                 break
+    if fin(exit_price) is None:
+        return None
     r_net = direction * (exit_price - entry) / risk - COST_PER_OZ / risk
+    if fin(r_net) is None:
+        return None
     return Outcome(signal=sig, entry_index=entry_idx + 1,
                    exit_index=exit_idx, exit_reason=reason,
                    r_net=float(r_net), hold_bars=exit_idx - entry_idx - 1)
 
 
 def run_squeeze(df: pd.DataFrame, states) -> SqueezeResult:
-    close = df["close"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    n = len(df)
-    squeeze = np.array([bool(s.features.bollinger.squeeze)
-                        for s in states])
-    atr = np.array([s.atr for s in states], dtype=float)
+    try:
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        open_ = close = high = low = np.array([])
+    n = min(len(df), len(states))
+    squeeze = np.array([s.features.bollinger.squeeze is True
+                        for s in states[:n]])
+    atr = atr_array(states, n)
     episodes = [ep for ep in squeeze_episodes(squeeze)
                 if ep.end + EXPANSION_BARS < n
                 and ep.end - RANGE_LOOKBACK + 1 >= 0
-                and atr[ep.end] > 0]
+                and pos(atr[ep.end]) is not None
+                and bar_finite(open_, high, low, close, ep.end)
+                and bar_finite(open_, high, low, close,
+                            ep.end + EXPANSION_BARS)]
 
     mags: list[float] = []
     drifts: list[float] = []
@@ -200,10 +226,15 @@ def run_squeeze(df: pd.DataFrame, states) -> SqueezeResult:
         # (a) magnitude vs baseline
         mags.append(abs(close[e + EXPANSION_BARS] - close[e]) / a)
         # (b) breakout direction: first close outside the 20-bar range
+        seg = range(e - RANGE_LOOKBACK + 1, e + 1)
+        if not all(bar_finite(open_, high, low, close, k) for k in seg):
+            continue
         rng_hi = high[e - RANGE_LOOKBACK + 1: e + 1].max()
         rng_lo = low[e - RANGE_LOOKBACK + 1: e + 1].min()
         b, direction = -1, 0
         for k in range(1, EXPANSION_BARS + 1):
+            if not bar_finite(open_, high, low, close, e + k):
+                continue
             up = close[e + k] > rng_hi
             dn = close[e + k] < rng_lo
             if up and dn:      # ambiguous bar: skip the breakout test
@@ -212,7 +243,7 @@ def run_squeeze(df: pd.DataFrame, states) -> SqueezeResult:
             if up or dn:
                 b, direction = e + k, (1 if up else -1)
                 break
-        if direction != 0 and b + EXPANSION_BARS < n and atr[b] > 0:
+        if direction != 0 and b + EXPANSION_BARS < n and pos(atr[b]) is not None and bar_finite(open_, high, low, close, b + EXPANSION_BARS):
             drift = ((close[b + EXPANSION_BARS] - close[b]) * direction
                      / atr[b])
             drifts.append(drift)
@@ -228,7 +259,7 @@ def run_squeeze(df: pd.DataFrame, states) -> SqueezeResult:
                 outcomes.append(o)
         # (c) context direction: does the HTF bias predict the sign?
         bias = states[e].daily_bias
-        if bias != 0:
+        if bias in (1, -1):
             ctx_n += 1
             if np.sign(close[e + EXPANSION_BARS] - close[e]) == bias:
                 ctx_hits += 1
@@ -236,12 +267,16 @@ def run_squeeze(df: pd.DataFrame, states) -> SqueezeResult:
     # seeded random-bar magnitude baseline
     rng = np.random.default_rng(BASELINE_SEED)
     valid = [t for t in range(RANGE_LOOKBACK, n - EXPANSION_BARS)
-             if atr[t] > 0]
-    base_idx = rng.choice(valid, size=min(2000, len(valid)), replace=False)
+             if pos(atr[t]) is not None
+             and bar_finite(open_, high, low, close, t)
+             and bar_finite(open_, high, low, close, t + EXPANSION_BARS)]
+    base_idx = (rng.choice(valid, size=min(2000, len(valid)),
+                           replace=False) if valid else [])
     base_mags = [abs(close[t + EXPANSION_BARS] - close[t]) / atr[t]
                  for t in base_idx]
 
-    years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    years = ((df.index[-1] - df.index[0]).total_seconds()
+             / 86400.0 / 365.25) if len(df) >= 2 else 0.0
     book = book_metrics(build_book(outcomes, 0.0), years)
     mid = n // 2
     o1 = [o for o in outcomes if o.entry_index < mid]
@@ -250,7 +285,7 @@ def run_squeeze(df: pd.DataFrame, states) -> SqueezeResult:
     return SqueezeResult(
         n_episodes=len(episodes),
         mag_mean_atr=float(np.mean(mags)) if mags else float("nan"),
-        mag_base_mean_atr=float(np.mean(base_mags)),
+        mag_base_mean_atr=(float(np.mean(base_mags)) if base_mags else float("nan")),
         n_breakouts=len(drifts),
         brk_drift_mean_atr=float(np.mean(drifts)) if drifts
         else float("nan"),
@@ -295,6 +330,8 @@ def run_walk(df: pd.DataFrame, states) -> WalkResult:
         o = simulate_signal_v2(df, sig)
         if o is None:
             continue
+        if not idx_ok(sig.index, len(states)) or fin(o.r_net) is None:
+            continue
         walk = states[sig.index].features.bollinger.walk
         if walk == sig.direction and walk != 0:
             with_r.append(o.r_net)
@@ -305,7 +342,8 @@ def run_walk(df: pd.DataFrame, states) -> WalkResult:
             without_w.append(1.0 if o.r_net > 0 else 0.0)
 
     def avg(xs):
-        return float(np.mean(xs)) if xs else float("nan")
+        vals = clean_rs(xs)
+        return float(np.mean(vals)) if vals else float("nan")
 
     return WalkResult(
         n_with=len(with_r), n_without=len(without_r),
@@ -331,15 +369,23 @@ class RejectionResult:
 
 def run_rejection(df: pd.DataFrame, states) -> RejectionResult:
     """Drift after a band-rejection wick, in ATR, in the rejection dir."""
-    close = df["close"].to_numpy(dtype=float)
-    n = len(df)
-    atr = np.array([s.atr for s in states], dtype=float)
+    try:
+        open_ = df["open"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        open_ = high = low = close = np.array([])
+    n = min(len(df), len(states))
+    atr = atr_array(states, n)
     d8, d12, d24 = [], [], []
     mid = n // 2
     h1_d, h2_d = [], []
     for t in range(n - 24):
         rej = states[t].features.bollinger.rejection
-        if rej == 0 or atr[t] <= 0:
+        if rej not in (1, -1) or pos(atr[t]) is None or not all(
+                bar_finite(open_, high, low, close, t + k)
+                for k in (0, 8, 12, 24)):
             continue
         d = (close[t + 8] - close[t]) * rej / atr[t]
         d8.append(d)
@@ -350,10 +396,13 @@ def run_rejection(df: pd.DataFrame, states) -> RejectionResult:
         (h1_d if t < mid else h2_d).append(d)
     # unconditional base rate: 24-bar drift magnitude-agnostic mean
     base = [abs(close[t + 24] - close[t]) / atr[t]
-            for t in range(n - 24) if atr[t] > 0]
+            for t in range(n - 24) if pos(atr[t]) is not None
+            and bar_finite(open_, high, low, close, t)
+            and bar_finite(open_, high, low, close, t + 24)]
 
     def avg(xs):
-        return float(np.mean(xs)) if xs else float("nan")
+        vals = clean_rs(xs)
+        return float(np.mean(vals)) if vals else float("nan")
 
     return RejectionResult(
         n_events=len(d24),

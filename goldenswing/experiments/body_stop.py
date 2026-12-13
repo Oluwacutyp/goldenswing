@@ -39,6 +39,7 @@ from ..features.engine import read_and_featurize
 from ..golden.detector import (DetectorConfig, GoldenSignal,
                                GoldenSwingDetector)
 from ..reader.state import SweepEvent
+from ._guard import dir_ok, idx_ok, pos
 from .engulf_trigger import (_invalidation, _make_signal, _passes_gates,
                              _sweeps_in_order)
 
@@ -70,24 +71,31 @@ def body_anchor(o: np.ndarray, c: np.ndarray, sw_index: int,
     the body top, max(open, close).  Pure function of the sweep bar,
     which is always in the past at decision time.
     """
-    if d == 1:
-        return float(min(o[sw_index], c[sw_index]))
-    return float(max(o[sw_index], c[sw_index]))
+    if not dir_ok(d) or not idx_ok(sw_index, min(len(o), len(c))):
+        return float("nan")
+    oo, cc = pos(o[sw_index]), pos(c[sw_index])
+    if oo is None or cc is None:
+        return float("nan")
+    return float(min(oo, cc)) if d == 1 else float(max(oo, cc))
 
 
 def body_invalidation(o: np.ndarray, c: np.ndarray, sw: SweepEvent,
                       atr: float, d: int) -> float:
     """Variant B invalidation: body anchor +/- the detector's 0.15 ATR
     offset -- same structure as A, different anchor point."""
+    a = pos(atr)
+    if a is None or not dir_ok(d):
+        return float("nan")
     anchor = body_anchor(o, c, sw.index, d)
-    return anchor - INV_BUFFER_ATR * atr if d == 1 \
-        else anchor + INV_BUFFER_ATR * atr
+    return anchor - INV_BUFFER_ATR * a if d == 1 \
+        else anchor + INV_BUFFER_ATR * a
 
 
 def variant_invalidation(o: np.ndarray, c: np.ndarray, sw: SweepEvent,
                          atr: float, d: int, mode: str) -> float:
     """The structural invalidation each variant carries."""
-    assert mode in VARIANTS
+    if mode not in VARIANTS or not dir_ok(d):
+        return float("nan")
     if mode == "A":
         return _invalidation(sw, atr, d)
     if mode == "B":
@@ -98,7 +106,6 @@ def variant_invalidation(o: np.ndarray, c: np.ndarray, sw: SweepEvent,
 
 def variant_exits(mode: str) -> ExitConfig:
     """B2 runs with zero stop buffer; A and B use the repo default."""
-    assert mode in VARIANTS
     if mode == "B2":
         return ExitConfig(stop_buffer_atr=0.0)
     return ExitConfig()
@@ -108,7 +115,8 @@ def scan_variant(df: pd.DataFrame, states, det: GoldenSwingDetector,
                  mode: str) -> list[TriggerHit]:
     """First confirmation-trigger bar per sweep, with each variant's own
     invalidation evaluated by the gates.  Fully causal."""
-    assert mode in VARIANTS
+    if mode not in VARIANTS:
+        return []
     o = df["open"].to_numpy(dtype=float)
     c = df["close"].to_numpy(dtype=float)
     n = len(df)
@@ -117,15 +125,17 @@ def scan_variant(df: pd.DataFrame, states, det: GoldenSwingDetector,
         d = sw.direction
         if d not in (1, -1):
             continue
-        hi = min(sw.index + CONFIRM_WINDOW, n - 2)  # need t+1 for entry
+        if not idx_ok(sw.index, min(n, len(states))):
+            continue
+        hi = min(sw.index + CONFIRM_WINDOW, n - 2, len(states) - 1)
         for t in range(sw.index, hi + 1):
             s = states[t]
             # Sweep superseded by a newer one: the reader (and the
             # detector) no longer sees this setup.
             if s.last_sweep is None or s.last_sweep.index != sw.index:
                 break
-            atr = s.atr
-            if atr is None or atr <= 0:
+            atr = pos(s.atr)
+            if atr is None:
                 continue
             inv = variant_invalidation(o, c, sw, atr, d, mode)
             if det._sweep_confirmed(s, d) and \
@@ -167,6 +177,8 @@ def exit_mix(outcomes: list[Outcome]) -> dict:
 
 
 def _years(df: pd.DataFrame) -> float:
+    if len(df) < 2:
+        return 0.0
     span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
     return span_days / 365.25
 

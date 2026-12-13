@@ -50,6 +50,7 @@ from ..features.config import FeatureConfig
 from ..features.engine import read_and_featurize
 from ..features.patterns import compute as patterns_compute
 from .candles import is_doji, pin_bar
+from ._guard import bar_finite, atr_array, clean_rs, dir_ok, fin, idx_ok, pf as _guard_pf, pos
 from .retest_entry import ENTRY_EDGE, ORDER_EXPIRY_BARS, scan_setups
 
 #: Bars after the trigger event inside which the failure must confirm.
@@ -91,21 +92,35 @@ def _simulate(df: pd.DataFrame, signal_index: int, direction: int,
     """
     t = signal_index
     n = len(df)
-    if t + 1 >= n:
+    if not dir_ok(direction) or not idx_ok(t, n) or t + 1 >= n \
+            or pos(stop) is None:
         return None
-    o = df["open"].to_numpy(dtype=float)
-    h = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    cl = df["close"].to_numpy(dtype=float)
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        cl = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not bar_finite(o, h, low, cl, t + 1):
+        return None
     d = direction
-    entry = o[t + 1]
+    entry = float(o[t + 1])
     risk = (entry - stop) * d
-    if risk <= 0:
+    if fin(risk) is None or risk <= 0:
         return None
     target = entry + d * FIXED_TP_R * risk
     last = min(t + TRADE_HORIZON, n - 1)
-    exit_price, exit_idx, reason = cl[last], last, "timeout"
+    exit_price, exit_idx, reason = None, last, "timeout"
+    for k in range(last, t, -1):
+        if bar_finite(o, h, low, cl, k):
+            exit_price, exit_idx = float(cl[k]), k
+            break
+    if exit_price is None:
+        return None
     for k in range(t + 1, last + 1):
+        if not bar_finite(o, h, low, cl, k):
+            continue
         if d == 1:
             stop_hit = low[k] <= stop
             tgt_hit = h[k] >= target
@@ -142,8 +157,12 @@ def _simulate(df: pd.DataFrame, signal_index: int, direction: int,
                 exit_price = target if o[k] > target else o[k]
                 exit_idx, reason = k, "target"
                 break
+    if fin(exit_price) is None:
+        return None
     r_gross = d * (exit_price - entry) / risk
     r_net = r_gross - COST_PER_OZ / risk
+    if fin(r_net) is None:
+        return None
     return PlacementOutcome(
         probe=probe, signal_index=t, direction=d, entry=entry, stop=stop,
         r_net=float(r_net), exit_reason=reason,
@@ -166,23 +185,31 @@ def _t1_signals(df: pd.DataFrame, states,
     patterns.  Signals that hit the pattern's own invalidation before
     the reclaim are skipped (the pattern is dead, not failed).
     """
-    cl = df["close"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    h = df["high"].to_numpy(dtype=float)
-    atr = np.array([s.atr if s.atr and s.atr > 0 else np.nan
-                    for s in states], dtype=float)
+    if fin(fail_bars) is None or fail_bars < 0:
+        return []
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        cl = df["close"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
+    atr = atr_array(states, len(df))
     pat_states = patterns_compute(df, states, FeatureConfig())
     out: list[tuple[int, int, float, float]] = []
-    n = len(df)
+    n = min(len(df), len(states), len(pat_states))
     for t in range(n):
         ev = pat_states[t].event
         if ev is None or ev.status != "broken":
             continue
         d_pat = ev.direction  # -1: breakdown short pattern | +1: breakout long
-        if d_pat not in (-1, 1):
+        if not dir_ok(d_pat) or pos(ev.neckline) is None \
+                or pos(ev.invalidation) is None:
             continue
-        last = min(t + fail_bars, n - 2)  # need bar j+1 for entry
+        last = min(t + int(fail_bars), n - 2)  # need bar j+1 for entry
         for j in range(t + 1, last + 1):
+            if not bar_finite(o, h, low, cl, j):
+                continue
             # Pattern died on its own invalidation: not a failure, skip.
             if d_pat == -1 and cl[j] > ev.invalidation:
                 break
@@ -193,11 +220,16 @@ def _t1_signals(df: pd.DataFrame, states,
             if not reclaimed:
                 continue
             d = -d_pat  # bias: trade the failure, opposite the pattern
-            a = atr[j]
-            if not np.isfinite(a):
+            a = pos(atr[j]) if j < len(atr) else None
+            if a is None:
                 break
-            lo_min = float(np.min(low[t + 1: j + 1]))
-            hi_max = float(np.max(h[t + 1: j + 1]))
+            seg_l, seg_h = low[t + 1: j + 1], h[t + 1: j + 1]
+            if not np.all(np.isfinite(seg_l)) \
+                    or not np.all(np.isfinite(seg_h)) \
+                    or not np.all(seg_l > 0) or not np.all(seg_h > 0):
+                break
+            lo_min = float(np.min(seg_l))
+            hi_max = float(np.max(seg_h))
             if d == 1:
                 stop_bias = lo_min - STOP_BUFFER_ATR * a
                 stop_inv = hi_max + STOP_BUFFER_ATR * a
@@ -227,19 +259,20 @@ def _t2_signals(df: pd.DataFrame, states,
     h = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
     cl = df["close"].to_numpy(dtype=float)
-    atr = np.array([s.atr if s.atr and s.atr > 0 else np.nan
-                    for s in states], dtype=float)
+    atr = atr_array(states, len(df))
+    if fin(fail_bars) is None or fail_bars < 0:
+        return []
     out: list[tuple[int, int, float, float]] = []
-    n = len(df)
+    n = min(len(df), len(states))
     for i in range(n):
         r = pin_bar(o, h, low, cl, i)
         if r == 0:
             continue
-        last = min(i + fail_bars, n - 2)
+        last = min(i + int(fail_bars), n - 2)
         for j in range(i + 1, last + 1):
-            a = atr[j]
-            if not np.isfinite(a):
-                break
+            a = pos(atr[j]) if j < len(atr) else None
+            if a is None or not bar_finite(o, h, low, cl, j):
+                continue
             if r == -1 and cl[j] > h[i]:
                 # Bias long (violation); inverse short (pin's rejection).
                 out.append((j, 1,
@@ -272,19 +305,29 @@ def _t3_signals(df: pd.DataFrame, states,
     failures.  NOTE: ``states`` must be featurized (read_and_featurize),
     plain reader states carry no supply/demand zones.
     """
-    low = df["low"].to_numpy(dtype=float)
-    h = df["high"].to_numpy(dtype=float)
-    cl = df["close"].to_numpy(dtype=float)
-    atr = np.array([s.atr if s.atr and s.atr > 0 else np.nan
-                    for s in states], dtype=float)
+    if fin(fail_bars) is None or fail_bars < 0:
+        return []
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        cl = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
+    atr = atr_array(states, len(df))
     out: list[tuple[int, int, float, float]] = []
-    n = len(df)
+    n = min(len(df), len(states))
     for s in scan_setups(df, states, entry=ENTRY_EDGE):
         t, d, zb, zt = s.index, s.direction, s.zone_bottom, s.zone_top
+        if not dir_ok(d) or not idx_ok(t, n) or pos(zb) is None \
+                or pos(zt) is None or zt <= zb:
+            continue
         window_end = min(t + ORDER_EXPIRY_BARS, n - 2)
         # Phase 1: the retest must actually happen (wick into the zone).
         touch = None
         for j1 in range(t + 1, window_end + 1):
+            if not bar_finite(o, h, low, cl, j1):
+                continue
             if d == 1 and low[j1] <= zt:
                 touch = j1
                 break
@@ -295,9 +338,9 @@ def _t3_signals(df: pd.DataFrame, states,
             continue
         # Phase 2: close through the zone against the thesis = failure.
         for j2 in range(touch + 1, window_end + 1):
-            a = atr[j2]
-            if not np.isfinite(a):
-                break
+            a = pos(atr[j2]) if j2 < len(atr) else None
+            if a is None or not bar_finite(o, h, low, cl, j2):
+                continue
             if d == 1 and cl[j2] < zb:
                 # Bias: short the broken demand. Inverse: long the thesis.
                 out.append((j2, -1,
@@ -329,20 +372,21 @@ def _t4_signals(df: pd.DataFrame, states,
     h = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
     cl = df["close"].to_numpy(dtype=float)
-    atr = np.array([s.atr if s.atr and s.atr > 0 else np.nan
-                    for s in states], dtype=float)
+    atr = atr_array(states, len(df))
+    if fin(fail_bars) is None or fail_bars < 0:
+        return []
     out: list[tuple[int, int, float, float]] = []
-    n = len(df)
+    n = min(len(df), len(states))
     i = 0
     while i < n - 2:
-        a = atr[i]
-        if not np.isfinite(a) or a <= 0 or not is_doji(o, h, low, cl, a, i):
+        a = pos(atr[i]) if i < len(atr) else None
+        if a is None or not is_doji(o, h, low, cl, a, i):
             i += 1
             continue
         j = i
         while j + 1 < n:
-            aj = atr[j + 1]
-            if not np.isfinite(aj) or aj <= 0:
+            aj = pos(atr[j + 1]) if j + 1 < len(atr) else None
+            if aj is None:
                 break
             if not is_doji(o, h, low, cl, aj, j + 1):
                 break
@@ -352,11 +396,11 @@ def _t4_signals(df: pd.DataFrame, states,
             continue
         c_hi = float(np.max(h[i:j + 1]))
         c_lo = float(np.min(low[i:j + 1]))
-        last = min(j + fail_bars, n - 2)
+        last = min(j + int(fail_bars), n - 2)
         for k in range(j + 1, last + 1):
-            ak = atr[k]
-            if not np.isfinite(ak) or ak <= 0:
-                break
+            ak = pos(atr[k]) if k < len(atr) else None
+            if ak is None or not bar_finite(o, h, low, cl, k):
+                continue
             if h[k] - low[k] < EXPANSION_MIN_RANGE_ATR * ak:
                 continue  # drift through the edge is not expansion
             if cl[k] > c_hi:
@@ -387,24 +431,42 @@ def wedge_breakout_drift(df: pd.DataFrame, states) -> dict:
     """
     from .trendline_claims import (WEDGE_DRIFT_BARS, build_lines,
                                    detect_wedges, scan_wedge_breakouts)
-    o = df["open"].to_numpy(dtype=float)
-    cl = df["close"].to_numpy(dtype=float)
-    n = len(df)
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        cl = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return {"n_wedges": 0, "all": {"n": 0, "mean_drift": float("nan"),
+                "win_rate": float("nan")},
+                "in_trend": {"n": 0, "mean_drift": float("nan"),
+                             "win_rate": float("nan")},
+                "counter": {"n": 0, "mean_drift": float("nan"),
+                            "win_rate": float("nan")}}
+    n = min(len(df), len(states))
     line_states = build_lines(df, states, FeatureConfig(), mode="shadow")
     wedges = detect_wedges(line_states, states, df)
     brks = scan_wedge_breakouts(wedges, df, states)
     recs: list[dict] = []
     for b in brks:
-        k, bdir, atr = b["break_bar"], b["bdir"], b["atr"]
+        k, bdir, atr = b.get("break_bar"), b.get("bdir"), b.get("atr")
+        if not dir_ok(bdir) or pos(atr) is None \
+                or not idx_ok(k, n) or k + 1 >= n \
+                or b.get("kind") not in ("in_trend", "counter"):
+            continue
         kk = min(k + WEDGE_DRIFT_BARS, n - 1)
-        if k + 1 >= n or atr <= 0:
+        if not bar_finite(o, h, low, cl, k + 1) \
+                or not bar_finite(o, h, low, cl, kk):
             continue
         drift = bdir * (cl[kk] - o[k + 1]) / atr
+        if fin(drift) is None:
+            continue
         recs.append({"kind": b["kind"], "drift_r": float(drift)})
     def _agg(rs: list[float]) -> dict:
-        a = np.array(rs)
+        a = np.array(clean_rs(rs))
         if len(a) == 0:
-            return {"n": 0, "mean_drift": 0.0, "win_rate": 0.0}
+            return {"n": 0, "mean_drift": float("nan"),
+                    "win_rate": float("nan")}
         return {"n": len(a), "mean_drift": float(a.mean()),
                 "win_rate": float(np.mean(a > 0) * 100.0)}
     all_r = [r["drift_r"] for r in recs]
@@ -430,20 +492,21 @@ class ProbeResult:
 
 def _stats(outcomes: list[PlacementOutcome], name: str,
            notes: str = "") -> ProbeResult:
-    n = len(outcomes)
+    vals = clean_rs([o.r_net for o in outcomes])
+    n = len(vals)
     if n == 0:
-        return ProbeResult(name, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, notes)
-    rs = np.array([o.r_net for o in outcomes])
-    wins = rs[rs > 0].sum()
-    losses = -rs[rs < 0].sum()
+        return ProbeResult(name, 0, 0, float("nan"), float("nan"),
+                           float("nan"), float("nan"), float("nan"),
+                           notes)
+    rs = np.array(vals)
     mid = n // 2
     return ProbeResult(
         name=name, n_signals=n, n_trades=n,
         win_rate=float((rs > 0).mean()),
         avg_r=float(rs.mean()),
-        pf=float(wins / losses) if losses > 0 else float("inf"),
-        h1_avg_r=float(rs[:mid].mean()) if mid else 0.0,
-        h2_avg_r=float(rs[mid:].mean()) if n - mid else 0.0,
+        pf=_guard_pf(vals),
+        h1_avg_r=float(rs[:mid].mean()) if mid else float("nan"),
+        h2_avg_r=float(rs[mid:].mean()) if n - mid else float("nan"),
         notes=notes)
 
 
@@ -467,6 +530,10 @@ def _dedupe(signals: list[tuple[int, int, float, float]]
     seen: set[tuple[int, int]] = set()
     out: list[tuple[int, int, float, float]] = []
     for sig in signals:
+        if len(sig) < 4 or not dir_ok(sig[1]) \
+                or fin(sig[0]) is None or sig[0] < 0 \
+                or pos(sig[2]) is None or pos(sig[3]) is None:
+            continue
         key = (sig[0], sig[1])
         if key in seen:
             continue

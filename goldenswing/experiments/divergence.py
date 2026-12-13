@@ -30,6 +30,7 @@ from ..features import FeatureEngine
 from ..features.config import FeatureConfig
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.reader import MarketReader
+from ._guard import clean_rs, dir_ok, fin, idx_ok, pf as _guard_pf
 
 ANCHOR_FAMS = COMBO_A | {"aoc"}
 TEST_FAMS = COMBO_A | {"aoc", "divergence"}
@@ -68,12 +69,11 @@ def anchor_outcomes(df, states):
 
 
 def _pf(rs: list[float]) -> float:
-    wins = sum(r for r in rs if r > 0)
-    losses = -sum(r for r in rs if r < 0)
-    return wins / losses if losses > 0 else float("inf")
+    return _guard_pf(rs)
 
 
 def _bucket_stats(rs: list[float]) -> dict:
+    rs = clean_rs(rs)
     n = len(rs)
     if n == 0:
         return {"n": 0, "avg_r": float("nan"), "win": float("nan"),
@@ -94,6 +94,9 @@ def context_table(states, outcomes):
     }
     for o in outcomes:
         d = o.signal.direction
+        if not dir_ok(d) or fin(o.r_net) is None \
+                or not idx_ok(o.signal.index, len(states)):
+            continue
         st = states[o.signal.index].features.divergence
         al = st.aligned(d)
         op = st.opposing(d)
@@ -118,6 +121,9 @@ def divergence_census(states):
     seen = set()
     for s in states:
         for dv in s.features.divergence.divergences:
+            if dv.kind not in counts \
+                    or not idx_ok(dv.confirmed_at, len(states)):
+                continue
             key = (dv.kind, dv.confirmed_at)
             if key not in seen:
                 seen.add(key)

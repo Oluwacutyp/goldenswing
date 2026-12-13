@@ -55,6 +55,7 @@ from ..backtest.validation import COMBO_A
 from ..features.engine import read_and_featurize
 from ..golden.detector import DetectorConfig, GoldenSignal, GoldenSwingDetector
 from ..reader.state import MarketState, OrderBlock
+from ._guard import bar_finite, clean_rs, dir_ok, fin, idx_ok, pos
 
 # ---------------------------------------------------------------- constants
 #: Fib retracement levels swept as the resting-limit price.
@@ -119,6 +120,8 @@ def _obs_active_at(df_close: np.ndarray,
     capped, so the live set is reconstructed from the union of snapshots
     up to ``upto`` — causal, bars <= ``upto`` only.
     """
+    if not idx_ok(upto, min(len(df_close), len(states))):
+        return []
     seen: dict[tuple, OrderBlock] = {}
     for s in states[: upto + 1]:
         for ob in s.active_obs:
@@ -127,10 +130,16 @@ def _obs_active_at(df_close: np.ndarray,
             seen.setdefault(key, ob)
     out: list[OrderBlock] = []
     for ob in seen.values():
-        if ob.created_at > upto:
+        if not dir_ok(ob.direction) or pos(ob.top) is None \
+                or pos(ob.bottom) is None or ob.top < ob.bottom \
+                or not idx_ok(ob.created_at, len(df_close)) \
+                or ob.created_at > upto:
             continue
         dead = False
         for j in range(ob.created_at + 1, upto + 1):
+            if pos(df_close[j]) is None:
+                dead = True
+                break
             if ob.direction == 1 and df_close[j] < ob.bottom:
                 dead = True
                 break
@@ -144,6 +153,9 @@ def _obs_active_at(df_close: np.ndarray,
 
 def _ote_zone(d: int, leg_lo: float, leg_hi: float) -> tuple[float, float]:
     """(zone_lo, zone_hi): 62-79% retracement of the manipulation leg."""
+    if not dir_ok(d) or pos(leg_lo) is None or pos(leg_hi) is None \
+            or leg_hi <= leg_lo:
+        return float("nan"), float("nan")
     rng = leg_hi - leg_lo
     if d == 1:
         # leg runs low -> high; retracement measured down from the high
@@ -154,6 +166,8 @@ def _ote_zone(d: int, leg_lo: float, leg_hi: float) -> tuple[float, float]:
 
 def _fill_price(direction: int, limit: float, open_: float) -> float:
     """Resting-limit fill: the limit, or the adverse open on a gap."""
+    if not dir_ok(direction) or pos(limit) is None or pos(open_) is None:
+        return float("nan")
     if direction == 1:
         return limit if open_ > limit else open_
     return limit if open_ < limit else open_
@@ -168,22 +182,31 @@ def scan_setups(df: pd.DataFrame, states: list[MarketState],
     extremes, the fib zone, the OB confluence and the stop are all
     knowable at the close of ``setup.index``.
     """
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
+    try:
+        open_ = df["open"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
     setups: list[OTESetup] = []
     for sig in signals:
         if sig.kind != "sweep_reversal":
             continue
         t = sig.index
         d = sig.direction
+        if not dir_ok(d) or not idx_ok(t, min(len(df), len(states))) \
+                or fin(sig.score) is None:
+            continue
         st = states[t]
-        atr = st.atr
-        if not (atr and atr > 0 and np.isfinite(atr)):
+        atr = pos(st.atr)
+        if atr is None or not bar_finite(open_, high, low, close, t):
             continue
         sweep = st.last_sweep
         # The signal must be built on this sweep (detector invariant).
-        if sweep is None or sweep.direction != d:
+        if sweep is None or sweep.direction != d \
+                or not idx_ok(sweep.index, len(df)) or sweep.index > t \
+                or pos(sweep.extreme) is None:
             continue
         if sig.sweep_index is not None and sweep.index != sig.sweep_index:
             continue
@@ -191,12 +214,17 @@ def scan_setups(df: pd.DataFrame, states: list[MarketState],
         # the extreme in the trade direction over (sweep.index, t].
         seg_lo = low[sweep.index: t + 1]
         seg_hi = high[sweep.index: t + 1]
+        if len(seg_lo) == 0 or not np.all(np.isfinite(seg_lo)) \
+                or not np.all(np.isfinite(seg_hi)) \
+                or not np.all(seg_lo > 0) or not np.all(seg_hi > 0):
+            continue
         if d == 1:
             leg_lo, leg_hi = float(sweep.extreme), float(seg_hi.max())
         else:
             leg_lo, leg_hi = float(seg_lo.min()), float(sweep.extreme)
         rng = leg_hi - leg_lo
-        if rng < MIN_LEG_ATR * atr:
+        if pos(leg_lo) is None or pos(leg_hi) is None \
+                or fin(rng) is None or rng < MIN_LEG_ATR * atr:
             continue
         zone_lo, zone_hi = _ote_zone(d, leg_lo, leg_hi)
         # Pullback requirement: the whole zone on the pullback side of
@@ -209,7 +237,8 @@ def scan_setups(df: pd.DataFrame, states: list[MarketState],
         # the OTE zone (the displacement OB).
         confluent = None
         for ob in _obs_active_at(close, states, t):
-            if ob.direction != d:
+            if ob.direction != d or pos(ob.top) is None \
+                    or pos(ob.bottom) is None:
                 continue
             if ob.bottom <= zone_hi and ob.top >= zone_lo:
                 confluent = ob
@@ -217,11 +246,15 @@ def scan_setups(df: pd.DataFrame, states: list[MarketState],
         if confluent is None:
             continue
         stop = sweep.extreme - d * STOP_BUFFER_ATR * atr
+        if pos(stop) is None or pos(zone_lo) is None \
+                or pos(zone_hi) is None or zone_hi <= zone_lo:
+            continue
         setups.append(OTESetup(
             index=t, direction=d, zone_lo=zone_lo, zone_hi=zone_hi,
             stop=stop, atr=atr, sweep_index=sweep.index,
             sweep_extreme=float(sweep.extreme), leg_lo=leg_lo, leg_hi=leg_hi,
-            targets=list(sig.targets), score=sig.score,
+            targets=[p for p in sig.targets if pos(p) is not None],
+            score=sig.score,
             ob_top=float(confluent.top), ob_bottom=float(confluent.bottom)))
     return setups
 
@@ -236,20 +269,34 @@ def find_fill(df: pd.DataFrame, setup: OTESetup, fib: float) -> OTEFill | None:
     """
     t = setup.index
     d = setup.direction
+    n = len(df)
+    if not dir_ok(d) or not idx_ok(t, n) or fin(fib) is None \
+            or not (0.0 < fib < 1.0) or pos(setup.leg_lo) is None \
+            or pos(setup.leg_hi) is None or setup.leg_hi <= setup.leg_lo \
+            or pos(setup.zone_lo) is None or pos(setup.zone_hi) is None \
+            or setup.zone_hi <= setup.zone_lo or pos(setup.stop) is None \
+            or pos(setup.atr) is None:
+        return None
     rng = setup.leg_hi - setup.leg_lo
     limit = setup.leg_hi - fib * rng if d == 1 \
         else setup.leg_lo + fib * rng
     stop = setup.stop
     risk = (limit - stop) * d
-    if risk < MIN_RISK_ATR * setup.atr or risk > MAX_RISK_ATR * setup.atr:
+    if pos(limit) is None or fin(risk) is None \
+            or risk < MIN_RISK_ATR * setup.atr \
+            or risk > MAX_RISK_ATR * setup.atr:
         return None
-    n = len(df)
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    open_ = df["open"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
+    try:
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
     last = min(t + ORDER_EXPIRY_BARS, n - 1)
     for k in range(t + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         # Zone violation cancels the order BEFORE any fill logic: a
         # close through the far edge means the pullback went too deep.
         if d == 1 and close[k] < setup.zone_lo:
@@ -287,7 +334,7 @@ def _to_signal(fill: OTEFill) -> GoldenSignal:
 
 def simulate_ote_trade(df: pd.DataFrame, fill: OTEFill,
                        exits: ExitConfig | None = None,
-                       cost: float = COST_PER_OZ) -> Outcome:
+                       cost: float = COST_PER_OZ) -> Outcome | None:
     """Phase-2 exit walk with an explicit entry price.
 
     Exit logic mirrors ``simulate_signal_v2`` exactly (stop first,
@@ -302,14 +349,30 @@ def simulate_ote_trade(df: pd.DataFrame, fill: OTEFill,
     d = s.direction
     entry, stop, risk = fill.entry, s.stop, fill.risk
     n = len(df)
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    open_ = df["open"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
-
+    if not dir_ok(d) or not idx_ok(fill.fill_index, n) \
+            or pos(entry) is None or pos(stop) is None \
+            or pos(risk) is None or (entry - stop) * d <= 0 \
+            or fin(cost) is None or cost < 0 \
+            or fin(exits.cost) is None or exits.cost < 0 \
+            or fin(exits.partial_frac) is None \
+            or not (0.0 <= exits.partial_frac <= 1.0) \
+            or fin(exits.partial_min_r) is None \
+            or exits.partial_min_r < 0 \
+            or fin(exits.trail_trigger_r) is None \
+            or fin(exits.trail_dist_r) is None:
+        return None
+    try:
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not bar_finite(open_, high, low, close, fill.fill_index):
+        return None
     sig = _to_signal(fill)
-    if fill.same_bar_stop or risk <= 0:
-        r_net = -1.0 - cost / max(risk, 1e-9)
+    if fill.same_bar_stop:
+        r_net = -1.0 - cost / risk
         return Outcome(signal=sig, entry_index=fill.fill_index,
                        exit_index=fill.fill_index, exit_reason="stop",
                        r_net=float(r_net), hold_bars=0)
@@ -317,7 +380,8 @@ def simulate_ote_trade(df: pd.DataFrame, fill: OTEFill,
     # partial target: nearest pool ahead at least partial_min_r away
     partial_price: float | None = None
     ahead = sorted(
-        (p for p in s.targets if (p - entry) * d >= exits.partial_min_r * risk),
+        (p for p in s.targets if pos(p) is not None
+         and (p - entry) * d >= exits.partial_min_r * risk),
         key=lambda p: abs(p - entry))
     if ahead and exits.partial_frac > 0:
         partial_price = float(ahead[0])
@@ -329,8 +393,16 @@ def simulate_ote_trade(df: pd.DataFrame, fill: OTEFill,
     partial_done = False
     best_r = 0.0
     trail_level: float | None = None
-    exit_price, exit_idx, reason = float(close[last]), last, "timeout"
+    exit_price, exit_idx, reason = None, last, "timeout"
+    for k in range(last, f - 1, -1):
+        if bar_finite(open_, high, low, close, k):
+            exit_price, exit_idx = float(close[k]), k
+            break
+    if exit_price is None:
+        return None
     for k in range(f + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         active_stop = stop
         stop_is_trail = False
         if trail_level is not None:
@@ -366,11 +438,12 @@ def simulate_ote_trade(df: pd.DataFrame, fill: OTEFill,
             if trail_level is None or (d == 1 and lvl > trail_level) or \
                     (d == -1 and lvl < trail_level):
                 trail_level = lvl
-    else:
-        exit_price, exit_idx, reason = float(close[last]), last, "timeout"
-
+    if fin(exit_price) is None:
+        return None
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
         - exits.cost / risk
+    if fin(r_net) is None:
+        return None
     return Outcome(signal=sig, entry_index=f, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - f)
@@ -406,7 +479,8 @@ def run_ote(fib_levels: tuple[float, ...] = FIB_LEVELS,
     df = load_gold_h1(refresh=refresh)
     peers = load_peers()
     states = read_and_featurize(df, peers)
-    years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    years = ((df.index[-1] - df.index[0]).total_seconds()
+             / 86400.0 / 365.25) if len(df) >= 2 else 0.0
 
     detector = _anchor_detector()
     signals = [s for s in detector.scan(states)
@@ -443,23 +517,25 @@ def run_ote(fib_levels: tuple[float, ...] = FIB_LEVELS,
                     n_expired += 1
             else:
                 fills.append(fl)
-        outcomes = [simulate_ote_trade(df, fl) for fl in fills]
+        outcomes = [oc for fl in fills
+                    if (oc := simulate_ote_trade(df, fl)) is not None]
         book = build_book(outcomes, 60.0)
         # Missed-trade cost: what did the anchor do with the setups the
         # OTE limit never filled?  (setup bars that produced no fill)
         filled_setup_idx = {fl.setup.index for fl in fills}
-        missed_r = [o.r_net for o in anchor_outcomes
-                    if o.signal.index not in filled_setup_idx]
+        missed_r = clean_rs([o.r_net for o in anchor_outcomes
+                             if o.signal.index not in filled_setup_idx])
         # Fill-price improvement vs the anchor's next-bar-open entry,
         # in OTE-risk units (positive = OTE got the better price).
         open_ = df["open"].to_numpy(dtype=float)
         improv = []
         for fl in fills:
             t = fl.setup.index
-            if t + 1 < len(df):
+            if idx_ok(t + 1, len(df)) and pos(open_[t + 1]) is not None \
+                    and pos(fl.risk) is not None:
                 improv.append(
                     fl.setup.direction * (open_[t + 1] - fl.entry)
-                    / max(fl.risk, 1e-9))
+                    / fl.risk)
         fib_results[fib] = dict(
             n_fills=len(fills), n_expired=n_expired,
             n_risk_skip=n_risk_skip,

@@ -37,6 +37,7 @@ from ..backtest.harness import COST_PER_OZ
 from ..features import read_and_featurize
 from ..heikin_ashi import bar_ok as _bar_ok
 from ..reader.reader import MarketReader
+from ._guard import bar_finite, clean_rs, dir_ok, fin, idx_ok, pf as _pf, pos
 
 # ---------------------------------------------------------------- constants
 #: Stop buffer beyond the signal extreme (Phase-2 convention).
@@ -81,7 +82,8 @@ def pin_bar(o, h, l, c, i: int) -> int:
     Returns +1 (bullish, lower-wick rejection), -1 (bearish, upper-wick
     rejection), 0 (no pin).  Pure geometry, no context.
     """
-    if not _bar_ok(o, h, l, c, i):
+    if not idx_ok(i, min(len(o), len(h), len(l), len(c))) \
+            or not _bar_ok(o, h, l, c, i):
         return 0
     rng = h[i] - l[i]
     if rng <= 0:
@@ -100,7 +102,8 @@ def pin_bar(o, h, l, c, i: int) -> int:
 
 def engulfing(o, h, l, c, i: int) -> int:
     """Body of bar i fully engulfs body of bar i-1, opposite colours."""
-    if i < 1 or not _bar_ok(o, h, l, c, i) \
+    if not idx_ok(i, min(len(o), len(h), len(l), len(c))) or i < 1 \
+            or not _bar_ok(o, h, l, c, i) \
             or not _bar_ok(o, h, l, c, i - 1):
         return 0
     b0, b1 = c[i - 1] - o[i - 1], c[i] - o[i]
@@ -120,8 +123,9 @@ def displacement(o, h, l, c, atr: float, i: int,
     Wick-only structure breaks are NOT displacement (MSS rule) — this is
     enforced by the wick cap, not by structure (the caller gates on it).
     """
-    if not _bar_ok(o, h, l, c, i) or not np.isfinite(atr) \
-            or atr <= 0:
+    if not idx_ok(i, min(len(o), len(h), len(l), len(c))) \
+            or not _bar_ok(o, h, l, c, i) or pos(atr) is None \
+            or pos(mult) is None:
         return 0
     rng = h[i] - l[i]
     if rng <= 0:
@@ -138,7 +142,8 @@ def displacement(o, h, l, c, atr: float, i: int,
 
 def inside_break(o, h, l, c, i: int) -> int:
     """Bar i-1 inside bar i-2, bar i closes beyond bar i-1's extreme."""
-    if i < 2 or not all(_bar_ok(o, h, l, c, k)
+    if not idx_ok(i, min(len(o), len(h), len(l), len(c))) or i < 2 \
+            or not all(_bar_ok(o, h, l, c, k)
                         for k in (i - 2, i - 1, i)):
         return 0
     if h[i - 1] <= h[i - 2] and l[i - 1] >= l[i - 2]:
@@ -151,8 +156,8 @@ def inside_break(o, h, l, c, i: int) -> int:
 
 def is_doji(o, h, l, c, atr: float, i: int) -> bool:
     """Indecision: tiny body on a non-trivial range."""
-    if not _bar_ok(o, h, l, c, i) or not np.isfinite(atr) \
-            or atr <= 0:
+    if not idx_ok(i, min(len(o), len(h), len(l), len(c))) \
+            or not _bar_ok(o, h, l, c, i) or pos(atr) is None:
         return False
     rng = h[i] - l[i]
     if rng <= 0 or rng < 0.5 * atr:
@@ -167,7 +172,7 @@ def three_push(o, h, l, c, i: int) -> int:
     Bulkowski's stats say soldiers/crows act as REVERSALS (the push
     exhausts), so the traded signal fades the push (see ``push_fade``).
     """
-    if i < 2:
+    if not idx_ok(i, min(len(o), len(h), len(l), len(c))) or i < 2:
         return 0
     dirs = []
     for k in (i - 2, i - 1, i):
@@ -210,7 +215,9 @@ def _zone_near(zones, supply: bool, tol_atr: float) -> bool:
         if zones.in_demand:
             return True
         d = zones.demand_dist_atr
-    return bool(d is not None and not np.isnan(d) and d <= tol_atr)
+    dv, tol = fin(d), fin(tol_atr)
+    return bool(dv is not None and tol is not None and tol >= 0
+                and dv <= tol)
 
 
 def _location(state, direction: int) -> str:
@@ -218,40 +225,48 @@ def _location(state, direction: int) -> str:
     fs = getattr(state, "features", None)
     zones = getattr(fs, "zones", None) if fs else None
     aoc = getattr(fs, "aoc", None) if fs else None
-    atr = state.atr if state.atr > 0 else 1e-9
+    if not dir_ok(direction):
+        return "midrange"
+    atr = pos(getattr(state, "atr", None))
+    close = pos(getattr(state, "close", None))
     if direction == 1:
         if _zone_near(zones, supply=False, tol_atr=ZONE_TOL_ATR):
             return "at_zone"
         if aoc is not None and aoc.below is not None \
-                and not np.isnan(aoc.below_dist_atr) \
+                and fin(aoc.below_dist_atr) is not None \
                 and aoc.below_dist_atr <= AOC_TOL_ATR:
             return "at_aoc"
-        if any((p.price - state.close) <= POOL_TOL_ATR * atr
-               for p in state.pools_below):
+        if atr is not None and close is not None and any(
+                pos(p.price) is not None
+                and (p.price - close) <= POOL_TOL_ATR * atr
+                for p in state.pools_below):
             return "at_pool"
     else:
         if _zone_near(zones, supply=True, tol_atr=ZONE_TOL_ATR):
             return "at_zone"
         if aoc is not None and aoc.above is not None \
-                and not np.isnan(aoc.above_dist_atr) \
+                and fin(aoc.above_dist_atr) is not None \
                 and aoc.above_dist_atr <= AOC_TOL_ATR:
             return "at_aoc"
-        if any((state.close - p.price) <= POOL_TOL_ATR * atr
-               for p in state.pools_above):
+        if atr is not None and close is not None and any(
+                pos(p.price) is not None
+                and (close - p.price) <= POOL_TOL_ATR * atr
+                for p in state.pools_above):
             return "at_pool"
     return "midrange"
 
 
 def _context(state, direction: int) -> dict:
     """The how/where/when cell for one signal."""
-    if state.bias == 0:
+    if state.bias not in (-1, 0, 1) or state.bias == 0:
         align = "range"
     elif state.bias == direction:
         align = "with"
     else:
         align = "against"
-    ap = state.atr_percentile
-    regime = "hi" if ap >= ATR_HI else ("lo" if ap <= ATR_LO else "mid")
+    ap = fin(state.atr_percentile)
+    regime = ("unknown" if ap is None else
+              "hi" if ap >= ATR_HI else ("lo" if ap <= ATR_LO else "mid"))
     return {
         "location": _location(state, direction),
         "trend": state.trend,
@@ -263,28 +278,55 @@ def _context(state, direction: int) -> dict:
 
 # ------------------------------------------------------------------- scan
 def _atr(df: pd.DataFrame) -> np.ndarray:
-    """Causal ATR(14) via Wilder smoothing on confirmed bars."""
-    h = df["high"].to_numpy(dtype=float)
-    l = df["low"].to_numpy(dtype=float)
-    c = df["close"].to_numpy(dtype=float)
-    n = len(df)
-    tr = np.empty(n)
-    tr[0] = h[0] - l[0]
-    for i in range(1, n):
-        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
-    atr = np.empty(n)
-    atr[:14] = np.nan
-    if n > 14:
-        atr[13] = tr[:14].mean()
-        for i in range(14, n):
-            atr[i] = (atr[i - 1] * 13 + tr[i]) / 14
-    return atr
+    """Causal ATR(14) via Wilder smoothing on confirmed bars.
 
+    Corrupt bars are absent: they neither seed nor update the
+    recursion (one inf bar must not poison ATR forever), and the
+    last honest ATR carries across the gap.
+    """
+    try:
+        o, h, l, c = _o_h_l_c(df)
+    except (KeyError, TypeError, ValueError):
+        return np.full(len(df), np.nan)
+    n = len(df)
+    atr = np.full(n, np.nan)
+    seed: list[float] = []
+    cur: float | None = None
+    for i in range(n):
+        if not bar_finite(o, h, l, c, i):
+            if cur is not None:
+                atr[i] = cur
+            continue
+        if i == 0:
+            tr = h[i] - l[i]
+        elif pos(c[i - 1]) is None:
+            if cur is not None:
+                atr[i] = cur
+            continue
+        else:
+            tr = max(h[i] - l[i], abs(h[i] - c[i - 1]),
+                     abs(l[i] - c[i - 1]))
+        if fin(tr) is None or tr < 0:
+            if cur is not None:
+                atr[i] = cur
+            continue
+        if cur is None:
+            seed.append(float(tr))
+            if len(seed) == 14:
+                cur = float(np.mean(seed))
+                atr[i] = cur
+        else:
+            cur = (cur * 13 + tr) / 14
+            atr[i] = cur
+    return atr
 
 def scan(df: pd.DataFrame, states: list) -> list[CandleSetup]:
     """Find every candle signal on confirmed bars.  Causal: geometry uses
     bars <= i, context uses the state's confirmed features at bar i."""
-    o, h, l, c = _o_h_l_c(df)
+    try:
+        o, h, l, c = _o_h_l_c(df)
+    except (KeyError, TypeError, ValueError):
+        return []
     atr = _atr(df)
     n = len(df)
     setups: list[CandleSetup] = []
@@ -293,19 +335,22 @@ def scan(df: pd.DataFrame, states: list) -> list[CandleSetup]:
         return extreme - direction * STOP_BUFFER_ATR * atr_i
 
     def _add(i: int, signal: str, direction: int, extreme: float):
-        atr_i = atr[i]
-        if np.isnan(atr_i) or atr_i <= 0:
+        atr_i = pos(atr[i])
+        if atr_i is None or not dir_ok(direction) \
+                or pos(extreme) is None or pos(c[i]) is None:
             return
         stop = _stop(direction, extreme, atr_i)
         # risk measured from the signal bar close (refined at fill)
         risk = (c[i] - stop) * direction
-        if risk < MIN_RISK_ATR * atr_i or risk > MAX_RISK_ATR * atr_i:
+        if fin(risk) is None or fin(stop) is None \
+                or risk < MIN_RISK_ATR * atr_i \
+                or risk > MAX_RISK_ATR * atr_i:
             return
         ctx = _context(states[i], direction)
         setups.append(CandleSetup(index=i, signal=signal, direction=direction,
                                   stop=stop, risk=risk, atr=atr_i, ctx=ctx))
 
-    for i in range(3, n - 1):          # need i+1 for the fill bar
+    for i in range(3, min(n - 1, len(states))):  # need i+1 for fill
         st = states[i]
         if getattr(st, "atr", 0) is None:
             continue
@@ -371,22 +416,33 @@ def simulate(df: pd.DataFrame, s: CandleSetup) -> CandleOutcome | None:
     confirmation that the candle's read was tradeable."""
     t = s.index
     n = len(df)
-    if t + 1 >= n:
+    if not dir_ok(s.direction) or not idx_ok(t, n) or t + 1 >= n \
+            or pos(s.stop) is None:
         return None
-    o = df["open"].to_numpy(dtype=float)
-    h = df["high"].to_numpy(dtype=float)
-    l = df["low"].to_numpy(dtype=float)
-    cl = df["close"].to_numpy(dtype=float)
+    try:
+        o, h, l, cl = _o_h_l_c(df)
+    except (KeyError, TypeError, ValueError):
+        return None
     d = s.direction
-    entry = o[t + 1]
+    entry = pos(o[t + 1])
+    if entry is None or not bar_finite(o, h, l, cl, t + 1):
+        return None
     risk = (entry - s.stop) * d
-    if risk <= 0:
+    if fin(risk) is None or risk <= 0:
         return None
     target = entry + d * FIXED_TP_R * risk
 
     last = min(t + TRADE_HORIZON, n - 1)
-    exit_price, exit_idx, reason = cl[last], last, "timeout"
+    exit_price, exit_idx, reason = None, last, "timeout"
+    for k in range(last, t, -1):
+        if bar_finite(o, h, l, cl, k):
+            exit_price, exit_idx = float(cl[k]), k
+            break
+    if exit_price is None:
+        return None
     for k in range(t + 1, last + 1):
+        if not bar_finite(o, h, l, cl, k):
+            continue
         if d == 1:
             stop_hit = l[k] <= s.stop
             tgt_hit = h[k] >= target
@@ -425,8 +481,12 @@ def simulate(df: pd.DataFrame, s: CandleSetup) -> CandleOutcome | None:
                 exit_price = target if o[k] > target else o[k]
                 exit_idx, reason = k, "target"
                 break
+    if fin(exit_price) is None:
+        return None
     r_gross = d * (exit_price - entry) / risk
     r_net = r_gross - COST_PER_OZ / risk
+    if fin(r_net) is None:
+        return None
     return CandleOutcome(index=t, signal=s.signal, direction=d,
                          entry_index=t + 1, exit_index=exit_idx,
                          exit_reason=reason, r_net=float(r_net),
@@ -435,13 +495,13 @@ def simulate(df: pd.DataFrame, s: CandleSetup) -> CandleOutcome | None:
 
 # ------------------------------------------------------------ context map
 def _cell_stats(outcomes: list[CandleOutcome]) -> dict:
-    rs = np.array([o.r_net for o in outcomes])
-    wins = rs[rs > 0]
-    losses = rs[rs <= 0]
-    pf = float(wins.sum() / abs(losses.sum())) if len(losses) \
-        and losses.sum() != 0 else float("inf")
+    vals = clean_rs([o.r_net for o in outcomes])
+    if not vals:
+        return {"n": 0, "win_rate": float("nan"),
+                "avg_r": float("nan"), "pf": float("nan")}
+    rs = np.array(vals)
     return {"n": int(len(rs)), "win_rate": float(np.mean(rs > 0) * 100.0),
-            "avg_r": float(rs.mean()), "pf": pf}
+            "avg_r": float(rs.mean()), "pf": _pf(vals)}
 
 
 def context_map(outcomes: list[CandleOutcome]) -> dict:

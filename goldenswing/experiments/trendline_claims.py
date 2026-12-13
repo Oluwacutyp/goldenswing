@@ -49,6 +49,7 @@ from ..features.state import TrendlinesState
 from ..features.trendlines import _Builder
 from ..golden.detector import (DetectorConfig, GoldenSignal,
                                GoldenSwingDetector)
+from ._guard import bar_finite, clean_rs, dir_ok, fin, idx_ok, pf as _guard_pf, pos
 
 ANCHOR_FAMS = COMBO_A | {"aoc"}
 
@@ -73,11 +74,19 @@ class _BodyBuilder(_Builder):
 
     def _ingest(self, s) -> list[tuple]:
         new = []
+        n = min(len(self.open), len(self.close))
         for sp in list(s.recent_swing_highs) + list(s.recent_swing_lows):
+            if sp.kind not in ("high", "low") \
+                    or not idx_ok(sp.index, n) \
+                    or not idx_ok(sp.confirmed_at, n) \
+                    or not idx_ok(s.index, n):
+                continue
             key = (sp.kind, sp.index)
             if key not in self.seen and sp.confirmed_at <= s.index:
-                self.seen.add(key)
                 i = int(sp.index)
+                if pos(self.open[i]) is None or pos(self.close[i]) is None:
+                    continue
+                self.seen.add(key)
                 price = (max(self.open[i], self.close[i])
                          if sp.kind == "high"
                          else min(self.open[i], self.close[i]))
@@ -90,7 +99,8 @@ class _BodyBuilder(_Builder):
 def build_lines(df: pd.DataFrame, states, cfg: FeatureConfig,
                 mode: str) -> list[TrendlinesState]:
     """Streaming trendline states under one anchor convention."""
-    assert mode in ("shadow", "body")
+    if mode not in ("shadow", "body"):
+        return []
     builder = _Builder(df, cfg) if mode == "shadow" else _BodyBuilder(df, cfg)
     return [builder.update(t, s) for t, s in enumerate(states)]
 
@@ -101,13 +111,20 @@ def _line_key(tl) -> tuple:
 
 
 def _price_at(tl, t: int) -> float:
+    if pos(tl.anchor1_price) is None or fin(tl.slope) is None \
+            or fin(t) is None or fin(tl.anchor1_index) is None:
+        return float("nan")
     return tl.anchor1_price + tl.slope * (t - tl.anchor1_index)
 
 
 def _match_snapshot(line_states, t: int, ev):
     """Snapshot whose line fired this event (exact float identity)."""
+    if not idx_ok(t, len(line_states)) or not dir_ok(ev.direction) \
+            or pos(ev.line_price) is None:
+        return None
     for tl in line_states[t].active:
-        if tl.direction == ev.direction \
+        if tl.direction == ev.direction and dir_ok(tl.direction) \
+                and pos(_price_at(tl, t)) is not None \
                 and abs(_price_at(tl, t) - ev.line_price) < 1e-6:
             return tl
     return None
@@ -122,6 +139,9 @@ def index_lines(line_states) -> dict:
     lines: dict = {}
     for t, ls in enumerate(line_states):
         for tl in ls.active:
+            if not dir_ok(tl.direction) \
+                    or pos(_price_at(tl, t)) is None:
+                continue
             key = _line_key(tl)
             rec = lines.setdefault(key, {"tl": tl, "touches": [],
                                          "breaks": []})
@@ -155,10 +175,18 @@ def claim29_touch_quality(df: pd.DataFrame, states, line_states) -> dict:
     (ATR units) and whether price closed through the line within 12 bars
     (a failed touch).  Forward bars are outcome measurement only.
     """
-    h = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    c = df["close"].to_numpy(dtype=float)
-    n = len(df)
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return {"n_lines": 0, "n_touches": 0, "n_bounces": 0,
+                "bounce_rate": float("nan"),
+                "mean_adverse_atr": float("nan"),
+                "median_adverse_atr": float("nan"),
+                "failed_touch_rate": float("nan")}
+    n = min(len(df), len(states))
     lines = index_lines(line_states)
     adv: list[float] = []
     failed = 0
@@ -167,12 +195,16 @@ def claim29_touch_quality(df: pd.DataFrame, states, line_states) -> dict:
     for _key, rec in lines.items():
         tl = rec["tl"]
         d = tl.direction
+        if not dir_ok(d):
+            continue
         for (t, kind, _lp) in rec["touches"]:
+            if kind not in ("touch", "bounce") or not idx_ok(t, n):
+                continue
             touches += 1
             if kind == "bounce":
                 bounces += 1
-            atr = states[t].atr
-            if atr is None or atr <= 0:
+            atr = pos(states[t].atr)
+            if atr is None:
                 continue
             tol = TL_TOL_ATR * atr
             worst = 0.0
@@ -181,7 +213,11 @@ def claim29_touch_quality(df: pd.DataFrame, states, line_states) -> dict:
                 tt = t + k
                 if tt >= n:
                     break
+                if not bar_finite(o, h, low, c, tt):
+                    continue
                 lpk = _price_at(tl, tt)
+                if pos(lpk) is None:
+                    continue
                 if d == 1:
                     worst = max(worst, (lpk - low[tt]) / atr)
                     if c[tt] < lpk - tol:
@@ -192,8 +228,9 @@ def claim29_touch_quality(df: pd.DataFrame, states, line_states) -> dict:
                     if c[tt] > lpk + tol:
                         broke = True
                         break
-            adv.append(worst)
-            failed += 1 if broke else 0
+            if fin(worst) is not None:
+                adv.append(worst)
+                failed += 1 if broke else 0
     return {
         "n_lines": len(lines),
         "n_touches": touches,
@@ -201,7 +238,8 @@ def claim29_touch_quality(df: pd.DataFrame, states, line_states) -> dict:
         "bounce_rate": bounces / touches if touches else float("nan"),
         "mean_adverse_atr": float(np.mean(adv)) if adv else float("nan"),
         "median_adverse_atr": float(np.median(adv)) if adv else float("nan"),
-        "failed_touch_rate": failed / touches if touches else float("nan"),
+        "failed_touch_rate": (failed / len(adv) if adv
+                              else float("nan")),
     }
 
 
@@ -215,6 +253,9 @@ def claim29_entry_context(line_states, outcomes, window: int = 2) -> dict:
     tb = touch_bars(line_states)
     buckets = {"touch": [], "no_touch": []}
     for oc in outcomes:
+        if fin(oc.r_net) is None or fin(oc.signal.index) is None \
+                or oc.signal.index < 0:
+            continue
         t = oc.signal.index
         near = any(b in tb for b in range(t - window, t + 1))
         buckets["touch" if near else "no_touch"].append(oc.r_net)
@@ -222,15 +263,14 @@ def claim29_entry_context(line_states, outcomes, window: int = 2) -> dict:
 
 
 def _rs(rs: list[float]) -> dict:
-    n = len(rs)
+    vals = clean_rs(rs)
+    n = len(vals)
     if n == 0:
-        return {"n": 0, "win_rate": 0.0, "avg_r": 0.0, "pf": 0.0}
-    a = np.array(rs)
-    wins = a[a > 0].sum()
-    losses = -a[a <= 0].sum()
+        return {"n": 0, "win_rate": float("nan"),
+                "avg_r": float("nan"), "pf": float("nan")}
+    a = np.array(vals)
     return {"n": n, "win_rate": float(np.mean(a > 0) * 100.0),
-            "avg_r": float(a.mean()),
-            "pf": float(wins / losses) if losses > 0 else float("inf")}
+            "avg_r": float(a.mean()), "pf": _guard_pf(vals)}
 
 
 # ============================================================ claim #30 ====
@@ -247,21 +287,34 @@ def detect_wedges(line_states, states, df) -> list[dict]:
     """Causal wedge detection: converging support + resistance, both
     respected (>= 1 touch each), price between them, distance contracting.
     One record per boundary pair (first detection bar)."""
-    c = df["close"].to_numpy(dtype=float)
-    n = len(df)
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
+    n = min(len(df), len(states), len(line_states))
     wedges: list[dict] = []
     seen: set[tuple] = set()
     start = max(WEDGE_LOOKBACK, WEDGE_PRIOR_BARS)
     for t in range(start, n):
-        atr = states[t].atr
-        if atr is None or atr <= 0:
+        atr = pos(states[t].atr)
+        if atr is None or not bar_finite(o, h, low, c, t) \
+                or not bar_finite(o, h, low, c, t - WEDGE_PRIOR_BARS):
             continue
         sup = [tl for tl in line_states[t].active
-               if tl.direction == 1 and tl.touches >= 1
-               and tl.created_at <= t - WEDGE_LOOKBACK]
+               if tl.direction == 1 and fin(tl.touches) is not None
+               and tl.touches >= 1 and fin(tl.slope) is not None
+               and idx_ok(tl.created_at, n)
+               and tl.created_at <= t - WEDGE_LOOKBACK
+               and pos(_price_at(tl, t)) is not None]
         res = [tl for tl in line_states[t].active
-               if tl.direction == -1 and tl.touches >= 1
-               and tl.created_at <= t - WEDGE_LOOKBACK]
+               if tl.direction == -1 and fin(tl.touches) is not None
+               and tl.touches >= 1 and fin(tl.slope) is not None
+               and idx_ok(tl.created_at, n)
+               and tl.created_at <= t - WEDGE_LOOKBACK
+               and pos(_price_at(tl, t)) is not None]
         for s in sup:
             for r in res:
                 key = (_line_key(s), _line_key(r))
@@ -275,7 +328,8 @@ def detect_wedges(line_states, states, df) -> list[dict]:
                 d_now = pr - ps
                 d_then = (_price_at(r, t - WEDGE_LOOKBACK)
                           - _price_at(s, t - WEDGE_LOOKBACK))
-                if d_then <= 0 or d_now > WEDGE_CONTRACT * d_then:
+                if fin(d_then) is None or fin(d_now) is None \
+                        or d_then <= 0 or d_now > WEDGE_CONTRACT * d_then:
                     continue
                 if s.touches + r.touches < WEDGE_MIN_TOUCHES:
                     continue
@@ -291,19 +345,29 @@ def detect_wedges(line_states, states, df) -> list[dict]:
 
 def scan_wedge_breakouts(wedges, df, states) -> list[dict]:
     """First breakout per wedge (either direction), fully causal."""
-    o = df["open"].to_numpy(dtype=float)
-    c = df["close"].to_numpy(dtype=float)
-    n = len(df)
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
+    n = min(len(df), len(states))
     out: list[dict] = []
     for w in wedges:
-        s, r, t0, d_prior = (w["support"], w["resist"],
-                             w["detect_bar"], w["d_prior"])
+        s, r, t0, d_prior = (w.get("support"), w.get("resist"),
+                             w.get("detect_bar"), w.get("d_prior"))
+        if s is None or r is None or not dir_ok(d_prior) \
+                or not idx_ok(t0, n):
+            continue
         for k in range(t0 + 1, min(t0 + WEDGE_BREAK_WINDOW, n - 1)):
-            atr = states[k].atr
-            if atr is None or atr <= 0:
+            atr = pos(states[k].atr)
+            if atr is None or not bar_finite(o, h, low, c, k):
                 continue
             tol = TL_TOL_ATR * atr
             ps, pr = _price_at(s, k), _price_at(r, k)
+            if pos(ps) is None or pos(pr) is None:
+                continue
             brk_up, brk_dn = c[k] > pr + tol, c[k] < ps - tol
             if not (brk_up or brk_dn):
                 continue
@@ -314,7 +378,12 @@ def scan_wedge_breakouts(wedges, df, states) -> list[dict]:
             # (diagnostic: is it a continuation or a breakout system?).
             d = d_prior if kind == "in_trend" else bdir
             kk = min(k + WEDGE_DRIFT_BARS, n - 1)
+            if not bar_finite(o, h, low, c, k + 1) \
+                    or not bar_finite(o, h, low, c, kk):
+                continue
             drift = d * (c[kk] - o[k + 1]) / atr
+            if fin(drift) is None:
+                continue
             out.append({"wedge": w, "break_bar": k, "kind": kind,
                         "bdir": bdir, "drift_r": float(drift),
                         "atr": float(atr)})
@@ -325,17 +394,30 @@ def scan_wedge_breakouts(wedges, df, states) -> list[dict]:
 def wedge_base_rate(df, states) -> dict:
     """Unconditional prior-trend drift: does buying the prior-trend
     direction work WITHOUT the wedge?  The honest control."""
-    o = df["open"].to_numpy(dtype=float)
-    c = df["close"].to_numpy(dtype=float)
-    n = len(df)
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return {"n": 0, "mean_drift": float("nan"),
+                "win_rate": float("nan")}
+    n = min(len(df), len(states))
     drifts: list[float] = []
     for t in range(WEDGE_PRIOR_BARS, n - WEDGE_DRIFT_BARS - 1):
-        atr = states[t].atr
-        if atr is None or atr <= 0:
+        atr = pos(states[t].atr)
+        if atr is None or not all(
+                bar_finite(o, h, low, c, t + k)
+                for k in (-WEDGE_PRIOR_BARS, 0, 1, WEDGE_DRIFT_BARS)):
             continue
         d = 1 if c[t] > c[t - WEDGE_PRIOR_BARS] else -1
-        drifts.append(d * (c[t + WEDGE_DRIFT_BARS] - o[t + 1]) / atr)
-    a = np.array(drifts)
+        drift = d * (c[t + WEDGE_DRIFT_BARS] - o[t + 1]) / atr
+        if fin(drift) is not None:
+            drifts.append(drift)
+    a = np.array(clean_rs(drifts))
+    if len(a) == 0:
+        return {"n": 0, "mean_drift": float("nan"),
+                "win_rate": float("nan")}
     return {"n": len(a), "mean_drift": float(a.mean()),
             "win_rate": float(np.mean(a > 0) * 100.0)}
 
@@ -343,21 +425,32 @@ def wedge_base_rate(df, states) -> dict:
 def claim30_book(df, states, det, breakouts) -> dict:
     """Traded book: in-trend wedge breakouts, Phase-2 exits."""
     n = len(df)
-    yrs = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    yrs = ((df.index[-1] - df.index[0]).total_seconds()
+           / 86400.0 / 365.25) if n >= 2 else 0.0
     signals: list[GoldenSignal] = []
     for b in breakouts:
-        if b["kind"] != "in_trend":
+        if b.get("kind") != "in_trend":
             continue
-        w, k = b["wedge"], b["break_bar"]
-        d = w["d_prior"]
+        w, k = b.get("wedge") or {}, b.get("break_bar")
+        d = w.get("d_prior")
+        if not dir_ok(d) or not idx_ok(k, min(n, len(states))):
+            continue
         s = states[k]
-        atr = s.atr
+        atr = pos(s.atr)
+        if atr is None or pos(s.close) is None:
+            continue
         # invalidation: the opposite boundary at the breakout bar
-        bound = w["support"] if d == 1 else w["resist"]
+        bound = w.get("support") if d == 1 else w.get("resist")
+        if bound is None:
+            continue
         inv = _price_at(bound, k)
+        if pos(inv) is None:
+            continue
         if not _passes_gates(det, s, d, inv):
             continue
-        pools_ahead = s.pools_above if d == 1 else s.pools_below
+        pools_ahead = [p for p in (s.pools_above if d == 1
+                                   else s.pools_below)
+                       if pos(p.price) is not None]
         signals.append(GoldenSignal(
             index=k, timestamp=s.timestamp, direction=d, score=100.0,
             kind="wedge_breakout", invalidation=float(inv),
@@ -389,12 +482,14 @@ def _passes_gates(det: GoldenSwingDetector, s, d: int, inv: float) -> bool:
     pool, stop-distance band.  Mirrors engulf_trigger's gates so the
     trigger/entry comparisons stay about the entry, not the plumbing."""
     cfg = det.cfg
-    atr = s.atr
-    if atr is None or atr <= 0:
+    atr = pos(s.atr)
+    if atr is None or not dir_ok(d) or pos(s.close) is None \
+            or pos(inv) is None:
         return False
-    if cfg.daily_veto and s.daily_bias != 0 and d == -s.daily_bias:
+    if cfg.daily_veto and s.daily_bias in (1, -1) and d == -s.daily_bias:
         return False
-    pools_ahead = s.pools_above if d == 1 else s.pools_below
+    pools_ahead = [p for p in (s.pools_above if d == 1 else s.pools_below)
+                   if pos(p.price) is not None]
     room_atr = abs(pools_ahead[0].price - s.close) / atr if pools_ahead \
         else 2.5
     if room_atr < cfg.min_room_atr:
@@ -406,7 +501,8 @@ def _passes_gates(det: GoldenSwingDetector, s, d: int, inv: float) -> bool:
 
 
 def _make_signal(s, d: int, inv: float, kind: str) -> GoldenSignal:
-    pools_ahead = s.pools_above if d == 1 else s.pools_below
+    pools_ahead = [p for p in (s.pools_above if d == 1 else s.pools_below)
+                   if pos(p.price) is not None]
     return GoldenSignal(
         index=s.index, timestamp=s.timestamp, direction=d, score=100.0,
         kind=kind, invalidation=float(inv),
@@ -424,25 +520,33 @@ def scan_retests(df: pd.DataFrame, states, line_states,
     (wick reaches the line, close stays on the breakout side) within
     RETEST_WINDOW bars is the entry.  One trade per break.
     """
-    h = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    c = df["close"].to_numpy(dtype=float)
-    n = len(df)
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
+    n = min(len(df), len(states), len(line_states))
     # broken lines awaiting a retest
     pending: list[dict] = []
     signals: list[GoldenSignal] = []
     for t in range(n):
         s = states[t]
-        atr = s.atr
+        atr = pos(s.atr)
         # age out stale setups
         pending = [b for b in pending
                    if t - b["break_bar"] <= RETEST_WINDOW
                    and not b["traded"]]
         for ev in line_states[t].events:
-            if ev.kind != "break" or ev.touches < 1:
+            if ev.kind != "break" or fin(ev.touches) is None \
+                    or ev.touches < 1 or not dir_ok(ev.direction):
                 continue
             tl = _match_snapshot(line_states, t, ev)
             if tl is None:
+                continue
+            if fin(tl.slope) is None or pos(tl.anchor1_price) is None \
+                    or fin(tl.anchor1_index) is None:
                 continue
             pending.append({
                 "slope": tl.slope, "a1i": tl.anchor1_index,
@@ -450,7 +554,7 @@ def scan_retests(df: pd.DataFrame, states, line_states,
                 "d_trade": -tl.direction,   # breakout direction
                 "break_bar": t, "traded": False, "away": 0, "armed": False,
             })
-        if atr is None or atr <= 0:
+        if atr is None or not bar_finite(o, h, low, c, t):
             continue
         tol = TL_TOL_ATR * atr
         for b in pending:
@@ -458,6 +562,8 @@ def scan_retests(df: pd.DataFrame, states, line_states,
                 continue
             lp = b["a1p"] + b["slope"] * (t - b["a1i"])
             d = b["d_trade"]
+            if pos(lp) is None or not dir_ok(d):
+                continue
             if d == -1:  # broken support -> resistance; short the retest
                 near = h[t] >= lp - tol
                 away = h[t] < lp - tol
@@ -486,7 +592,8 @@ def scan_retests(df: pd.DataFrame, states, line_states,
 
 def claim31_book(df: pd.DataFrame, signals: list[GoldenSignal]) -> dict:
     n = len(df)
-    yrs = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    yrs = ((df.index[-1] - df.index[0]).total_seconds()
+           / 86400.0 / 365.25) if n >= 2 else 0.0
     outcomes = [oc for sig in signals
                 if (oc := simulate_signal_v2(df, sig)) is not None]
     book = build_book(outcomes, 0.0)  # scores are 100: keep everything
@@ -505,6 +612,8 @@ def claim31_book(df: pd.DataFrame, signals: list[GoldenSignal]) -> dict:
 
 # ================================================================ runner ====
 def _years(df: pd.DataFrame) -> float:
+    if len(df) < 2:
+        return 0.0
     return (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
 
 

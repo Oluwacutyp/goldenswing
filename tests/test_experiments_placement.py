@@ -224,7 +224,7 @@ def test_t3_needs_featurized_states_note():
 # ------------------------------------------------------------- stats/report
 def test_stats_empty_and_basic():
     r = P._stats([], "x")
-    assert r.n_trades == 0 and r.avg_r == 0.0
+    assert r.n_trades == 0 and r.avg_r != r.avg_r  # nan: no evidence
     df = _df(60)
     df.loc[df.index[11], "open"] = 100.0
     for k in (11, 12):

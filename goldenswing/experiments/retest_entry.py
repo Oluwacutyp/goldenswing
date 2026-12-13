@@ -57,6 +57,7 @@ from ..backtest.harness import (COST_PER_OZ, Outcome, book_metrics,
 from ..features.engine import read_and_featurize
 from ..golden.detector import GoldenSignal
 from ..reader.state import LiquidityPool
+from ._guard import bar_finite, dir_ok, fin, idx_ok, pos
 
 # ---------------------------------------------------------------- constants
 #: BoS must be this fresh at the signal bar (repo confirm-window scale).
@@ -117,6 +118,8 @@ class RetestFill:
 # ------------------------------------------------------------- pure helpers
 def _fill_price(direction: int, level: float, open_: float) -> float:
     """Resting-limit fill: the level, or the adverse open on a gap through."""
+    if not dir_ok(direction) or pos(level) is None or pos(open_) is None:
+        return float("nan")
     if direction == 1:
         return level if open_ > level else open_
     return level if open_ < level else open_
@@ -133,27 +136,38 @@ def scan_setups(df: pd.DataFrame, states,
     completed bars.  ``entry`` selects the resting-limit level: the zone
     midline ("mid") or the first-touched edge ("edge").
     """
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
+    if entry not in (ENTRY_MID, ENTRY_EDGE):
+        return []
+    try:
+        open_ = df["open"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
     setups: list[RetestSetup] = []
-    for t, st in enumerate(states):
+    for t, st in enumerate(states[:len(df)]):
         ev = st.last_structure_event
         if ev is None or ev.kind != "BOS":
             continue
-        if st.structure_event_age is None or \
-                st.structure_event_age > BOS_FRESH_BARS:
+        age = fin(st.structure_event_age)
+        if age is None or age < 0 or age > BOS_FRESH_BARS:
             continue
         d = ev.direction
-        atr = st.atr
-        if not (atr and atr > 0 and np.isfinite(atr)):
+        atr = pos(st.atr)
+        if atr is None or not dir_ok(d) or pos(ev.level) is None \
+                or not idx_ok(ev.index, len(df)) or ev.index > t \
+                or not bar_finite(open_, high, low, close, t):
             continue
         # Context: the move swept the OPPOSITE side first (failed raid),
         # then reversed through the zone.
         sw = st.last_sweep
-        if sw is None or sw.direction != -d:
+        if sw is None or sw.direction != -d \
+                or not idx_ok(sw.index, len(df)):
             continue
-        if st.sweep_age is None or st.sweep_age > SWEEP_BACK_BARS:
+        sweep_age = fin(st.sweep_age)
+        if sweep_age is None or sweep_age < 0 \
+                or sweep_age > SWEEP_BACK_BARS:
             continue
         if sw.index >= ev.index:
             continue
@@ -164,7 +178,9 @@ def scan_setups(df: pd.DataFrame, states,
         if fs is None or fs.zones is None:
             continue
         z = fs.zones.nearest_demand if d == 1 else fs.zones.nearest_supply
-        if z is None or z.direction != d:
+        if z is None or z.direction != d or pos(z.top) is None \
+                or pos(z.bottom) is None or z.top <= z.bottom \
+                or not idx_ok(z.created_at, len(df)):
             continue
         if z.freshness != "fresh":
             continue
@@ -198,6 +214,8 @@ def scan_setups(df: pd.DataFrame, states,
         if entry == ENTRY_MID:
             seg = low[z.created_at: t + 1] if d == 1 \
                 else high[z.created_at: t + 1]
+            if not np.all(np.isfinite(seg)) or not np.all(seg > 0):
+                continue
             if d == 1 and bool((seg <= level).any()):
                 continue
             if d == -1 and bool((seg >= level).any()):
@@ -205,7 +223,8 @@ def scan_setups(df: pd.DataFrame, states,
         stop = (z.bottom - STOP_BUFFER_ATR * atr) if d == 1 \
             else (z.top + STOP_BUFFER_ATR * atr)
         risk = (level - stop) * d
-        if risk < MIN_RISK_ATR * atr or risk > MAX_RISK_ATR * atr:
+        if pos(level) is None or pos(stop) is None or fin(risk) is None \
+                or risk < MIN_RISK_ATR * atr or risk > MAX_RISK_ATR * atr:
             continue
         setups.append(RetestSetup(
             index=t, direction=d, mid=level, stop=stop, risk=risk, atr=atr,
@@ -232,13 +251,25 @@ def find_fill(df: pd.DataFrame, setup: RetestSetup) -> RetestFill | None:
     d = setup.direction
     mid, stop = setup.mid, setup.stop
     n = len(df)
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    open_ = df["open"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
+    if not dir_ok(d) or not idx_ok(t, n) or pos(mid) is None \
+            or pos(stop) is None or pos(setup.risk) is None \
+            or (mid - stop) * d <= 0 or pos(setup.zone_top) is None \
+            or pos(setup.zone_bottom) is None \
+            or setup.zone_top <= setup.zone_bottom \
+            or setup.entry_mode not in (ENTRY_MID, ENTRY_EDGE):
+        return None
+    try:
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
     ztop, zbot = setup.zone_top, setup.zone_bottom
     last = min(t + ORDER_EXPIRY_BARS, n - 1)
     for k in range(t + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         entry = _fill_price(d, mid, open_[k])
         if d == 1:
             touched = low[k] <= mid
@@ -276,10 +307,14 @@ def select_pool_target(states, fill: RetestFill) -> float | None:
     d = fill.setup.direction
     entry, risk = fill.entry, fill.setup.risk
     f = fill.fill_index
+    if not dir_ok(d) or pos(entry) is None or pos(risk) is None \
+            or not idx_ok(f, len(states)):
+        return None
     pools: list[LiquidityPool] = (
         states[f].pools_above if d == 1 else states[f].pools_below)
     for p in pools:
-        if p.created_at > f:
+        if pos(p.price) is None or not idx_ok(p.created_at, len(states)) \
+                or p.created_at > f:
             continue
         if d == 1:
             if p.price < entry + POOL_TARGET_MIN_R * risk:
@@ -301,17 +336,28 @@ def _to_signal(fill: RetestFill, target: float) -> GoldenSignal:
 
 
 def simulate_trade(df: pd.DataFrame, fill: RetestFill, target: float,
-                   cost: float = COST_PER_OZ) -> Outcome:
+                   cost: float = COST_PER_OZ) -> Outcome | None:
     """Trade walk with the v1 harness conventions: stop wins ties, adverse
     opens on gaps, flat cost in R, 72-bar time stop from the fill bar."""
     s = fill.setup
     d = s.direction
     entry, stop, risk = fill.entry, s.stop, s.risk
     n = len(df)
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    open_ = df["open"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
+    if not dir_ok(d) or not idx_ok(fill.fill_index, n) \
+            or pos(entry) is None or pos(stop) is None \
+            or pos(risk) is None or pos(target) is None \
+            or fin(cost) is None or cost < 0 \
+            or (entry - stop) * d <= 0 or (target - entry) * d <= 0:
+        return None
+    try:
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not bar_finite(open_, high, low, close, fill.fill_index):
+        return None
 
     sig = _to_signal(fill, target)
     if fill.same_bar_stop:
@@ -322,8 +368,16 @@ def simulate_trade(df: pd.DataFrame, fill: RetestFill, target: float,
 
     f = fill.fill_index
     last = min(f + TRADE_HORIZON, n - 1)
-    exit_price, exit_idx, reason = close[last], last, "timeout"
+    exit_price, exit_idx, reason = None, last, "timeout"
+    for k in range(last, f - 1, -1):
+        if bar_finite(open_, high, low, close, k):
+            exit_price, exit_idx = float(close[k]), k
+            break
+    if exit_price is None:
+        return None
     for k in range(f + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         if d == 1:
             if low[k] <= stop:
                 exit_price = stop if open_[k] > stop else open_[k]
@@ -342,8 +396,12 @@ def simulate_trade(df: pd.DataFrame, fill: RetestFill, target: float,
                 exit_price = target if open_[k] > target else open_[k]
                 exit_idx, reason = k, "target"
                 break
+    if fin(exit_price) is None:
+        return None
     r_gross = d * (exit_price - entry) / risk
     r_net = r_gross - cost / risk
+    if fin(r_net) is None:
+        return None
     return Outcome(signal=sig, entry_index=f, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - f)
@@ -372,7 +430,8 @@ def run_sleeve(refresh: bool = False,
     """Full experiment: scan, fill, both variants, books + shadow."""
     df = load_gold_h1(refresh=refresh)
     states = read_and_featurize(df)
-    years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    years = ((df.index[-1] - df.index[0]).total_seconds()
+             / 86400.0 / 365.25) if len(df) >= 2 else 0.0
 
     setups = scan_setups(df, states, entry=entry)
     fills: list[RetestFill] = []
@@ -391,13 +450,17 @@ def run_sleeve(refresh: bool = False,
         if target is None:
             n_skipped_no_pool += 1
             continue
-        outcomes_a.append(simulate_trade(df, fl, target))
+        oc = simulate_trade(df, fl, target)
+        if oc is not None:
+            outcomes_a.append(oc)
 
     outcomes_b: list[Outcome] = []
     for fl in fills:
         d = fl.setup.direction
-        outcomes_b.append(
-            simulate_trade(df, fl, fl.entry + d * FIXED_TP_R * fl.setup.risk))
+        oc = simulate_trade(df, fl,
+                            fl.entry + d * FIXED_TP_R * fl.setup.risk)
+        if oc is not None:
+            outcomes_b.append(oc)
 
     return RetestResult(
         bars=len(df), start=str(df.index[0]), end=str(df.index[-1]),

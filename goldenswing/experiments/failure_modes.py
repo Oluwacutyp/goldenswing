@@ -54,6 +54,7 @@ from ..reader.sessions import session_of
 from .placement import PlacementOutcome, _dedupe, _simulate
 from .placement import (_t1_signals, _t2_signals, _t3_signals, _t4_signals,
                         FAIL_BARS)
+from ._guard import dir_ok, fin, idx_ok, pos
 
 #: Post-stop drift windows, in bars.
 DRIFT_WINDOWS = (12, 24)
@@ -100,7 +101,8 @@ class StrategyDiagnosis:
     def split(self) -> dict[str, int]:
         out = {k.value: 0 for k in FailureKind}
         for r in self.records:
-            out[r.kind.value] += 1
+            if isinstance(r.kind, FailureKind):
+                out[r.kind.value] += 1
         return out
 
     def split_by_half(self) -> dict[str, dict[str, int]]:
@@ -109,12 +111,15 @@ class StrategyDiagnosis:
             "H2": {k.value: 0 for k in FailureKind},
         }
         for r in self.records:
-            halves[r.half][r.kind.value] += 1
+            if r.half in halves and isinstance(r.kind, FailureKind):
+                halves[r.half][r.kind.value] += 1
         return halves
 
 
 def classify(drift_24: float) -> FailureKind:
     """Pure classification rule on NET post-stop drift, unit-tested."""
+    if fin(drift_24) is None:
+        return FailureKind.INSUFFICIENT
     if drift_24 >= TIMING_DRIFT_R:
         return FailureKind.TIMING
     if drift_24 <= DIRECTION_DRIFT_R:
@@ -131,10 +136,19 @@ def _drift(df_close: np.ndarray, df_high: np.ndarray, df_low: np.ndarray,
     stop price.  Max excursions use wicks over the same span.  Returns
     None when fewer than MIN_POST_BARS are available.
     """
+    if not dir_ok(d) or pos(ref) is None or pos(risk) is None \
+            or not idx_ok(exit_idx, n) or fin(window) is None \
+            or window < MIN_POST_BARS \
+            or n > min(len(df_close), len(df_high), len(df_low)):
+        return None
     lo = exit_idx + 1
-    hi = min(exit_idx + window, n - 1)
+    hi = min(exit_idx + int(window), n - 1)
     used = hi - lo + 1
     if used < MIN_POST_BARS:
+        return None
+    seg_all = np.concatenate([df_close[lo:hi + 1], df_high[lo:hi + 1],
+                              df_low[lo:hi + 1]])
+    if not np.all(np.isfinite(seg_all)) or not np.all(seg_all > 0):
         return None
     drift = d * (float(df_close[hi]) - ref) / risk
     seg_h = df_high[lo:hi + 1]
@@ -145,6 +159,9 @@ def _drift(df_close: np.ndarray, df_high: np.ndarray, df_low: np.ndarray,
     else:
         max_recovery = (ref - float(seg_l.min())) / risk
         max_continued = (float(seg_h.max()) - ref) / risk
+    if fin(drift) is None or fin(max_recovery) is None \
+            or fin(max_continued) is None:
+        return None
     return drift, max_recovery, max_continued, used
 
 
@@ -158,19 +175,27 @@ def diagnose_trades(df: pd.DataFrame,
     counted by the caller.
     """
     n = len(df)
-    df_close = df["close"].to_numpy(dtype=float)
-    df_high = df["high"].to_numpy(dtype=float)
-    df_low = df["low"].to_numpy(dtype=float)
+    try:
+        df_close = df["close"].to_numpy(dtype=float)
+        df_high = df["high"].to_numpy(dtype=float)
+        df_low = df["low"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
     half = n // 2
     records: list[LoserRecord] = []
     for t in trades:
-        if not (t["exit_reason"] == "stop" and t["r_net"] < 0
-                and not t["partial_taken"]):
+        if not isinstance(t, dict):
             continue
-        d = t["direction"]
-        ref = t["stop"]
-        risk = t["risk"]
-        if risk <= 0:
+        if not (t.get("exit_reason") == "stop"
+                and fin(t.get("r_net")) is not None and t["r_net"] < 0
+                and not t.get("partial_taken")):
+            continue
+        d = t.get("direction")
+        ref = t.get("stop")
+        risk = t.get("risk")
+        if not dir_ok(d) or pos(ref) is None or pos(risk) is None \
+                or not idx_ok(t.get("signal_index"), n) \
+                or not idx_ok(t.get("exit_index"), n):
             continue
         w12 = _drift(df_close, df_high, df_low, t["exit_index"], d,
                      ref, risk, 12, n)
@@ -215,15 +240,23 @@ def _norm_placement(oc: PlacementOutcome, strategy: str) -> dict:
 
 def _norm_outcome(df: pd.DataFrame, oc: Outcome, strategy: str,
                   stop_buffer_atr: float = 0.25) -> dict | None:
-    o = df["open"].to_numpy(dtype=float)
-    d = oc.signal.direction
-    entry = float(o[oc.entry_index])
-    atr = oc.signal.atr
-    if not atr or atr <= 0:
+    try:
+        o = df["open"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
         return None
+    d = oc.signal.direction
+    atr = pos(oc.signal.atr)
+    if not dir_ok(d) or atr is None or fin(stop_buffer_atr) is None \
+            or stop_buffer_atr < 0 or not idx_ok(oc.entry_index, len(df)) \
+            or not idx_ok(oc.signal.index, len(df)) \
+            or not idx_ok(oc.exit_index, len(df)) \
+            or pos(oc.signal.invalidation) is None \
+            or fin(oc.r_net) is None or pos(o[oc.entry_index]) is None:
+        return None
+    entry = float(o[oc.entry_index])
     stop = oc.signal.invalidation - d * stop_buffer_atr * atr
     risk = (entry - stop) * d
-    if risk <= 0:
+    if pos(stop) is None or fin(risk) is None or risk <= 0:
         return None
     return {
         "strategy": strategy, "signal_index": oc.signal.index,
@@ -314,7 +347,9 @@ def run_all(df: pd.DataFrame | None = None) -> list[StrategyDiagnosis]:
     diagnoses: list[StrategyDiagnosis] = []
     for name, trades, n_sig, n_tr in jobs:
         records = diagnose_trades(df, trades)
-        n_losers = sum(1 for t in trades if t["r_net"] < 0)
+        n_losers = sum(1 for t in trades
+                       if fin(t.get("r_net")) is not None
+                       and t["r_net"] < 0)
         n_diag = len(records)
         diagnoses.append(StrategyDiagnosis(
             strategy=name, n_signals=n_sig, n_trades=n_tr,
@@ -325,11 +360,17 @@ def run_all(df: pd.DataFrame | None = None) -> list[StrategyDiagnosis]:
 
 def verdict(split: dict[str, int]) -> str:
     """Flip / refine / buried from a classified split."""
-    classified = (split["direction"] + split["timing"] + split["neither"])
+    counts = {}
+    for k in ("direction", "timing", "neither"):
+        v = fin(split.get(k)) if isinstance(split, dict) else None
+        if v is None or v < 0 or v != int(v):
+            return "no-data"
+        counts[k] = int(v)
+    classified = sum(counts.values())
     if classified == 0:
         return "no-data"
-    d_share = split["direction"] / classified
-    t_share = split["timing"] / classified
+    d_share = counts["direction"] / classified
+    t_share = counts["timing"] / classified
     if d_share >= 0.60:
         return "flip-candidate"
     if t_share >= 0.60:
@@ -350,10 +391,24 @@ def run_random_control(df: pd.DataFrame, n: int = 2000, seed: int = 7,
     """
     from .placement import _simulate as placement_sim
 
+    if not isinstance(n, (int, np.integer)) or isinstance(n, bool) \
+            or n <= 0 or len(df) <= 50 + 72 + 24 + 2:
+        return []
     rng = np.random.default_rng(seed)
-    h = df["high"].to_numpy(dtype=float)
-    low = df["low"].to_numpy(dtype=float)
-    closes = df["close"].to_numpy(dtype=float)
+    try:
+        h = df["high"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        closes = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
+    if not (np.all(np.isfinite(h)) and np.all(np.isfinite(low))
+            and np.all(np.isfinite(closes))):
+        # corrupt bars absent: ATR from a poisoned frame is no control
+        ok = np.isfinite(h) & np.isfinite(low) & np.isfinite(closes) \
+            & (h > 0) & (low > 0) & (closes > 0)
+        h = np.where(ok, h, np.nan)
+        low = np.where(ok, low, np.nan)
+        closes = np.where(ok, closes, np.nan)
     # Wilder ATR(14) for the generic structural stop.
     prev_close = np.roll(closes, 1)
     prev_close[0] = closes[0]
@@ -364,6 +419,8 @@ def run_random_control(df: pd.DataFrame, n: int = 2000, seed: int = 7,
                             adjust=False).mean().to_numpy()
     diags: list[StrategyDiagnosis] = []
     for mult in stop_atr_mults:
+        if pos(mult) is None:
+            continue
         name = f"control_random_{mult}atr"
         trades: list[dict] = []
         n_sig = 0
@@ -372,7 +429,7 @@ def run_random_control(df: pd.DataFrame, n: int = 2000, seed: int = 7,
         bars = rng.integers(lo, hi, size=n)
         for t in sorted(set(int(b) for b in bars)):
             a = atr[t]
-            if not np.isfinite(a) or a <= 0:
+            if pos(a) is None or pos(closes[t]) is None:
                 continue
             d = 1 if rng.random() < 0.5 else -1
             entry_ref = closes[t]
@@ -382,7 +439,9 @@ def run_random_control(df: pd.DataFrame, n: int = 2000, seed: int = 7,
             if oc is not None:
                 trades.append(_norm_placement(oc, name))
         records = diagnose_trades(df, trades)
-        n_losers = sum(1 for t in trades if t["r_net"] < 0)
+        n_losers = sum(1 for t in trades
+                       if fin(t.get("r_net")) is not None
+                       and t["r_net"] < 0)
         diags.append(StrategyDiagnosis(
             strategy=name, n_signals=n_sig, n_trades=len(trades),
             n_losers=n_losers, n_other_exits=n_losers - len(records),

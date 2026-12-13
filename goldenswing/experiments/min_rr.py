@@ -47,6 +47,7 @@ from ..backtest.data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
 from ..backtest.harness import (ExitConfig, Outcome, book_metrics, build_book,
                                 simulate_signal_v2, slice_stats)
 from ..backtest.validation import COMBO_A
+from ._guard import dir_ok, fin, pos
 
 FAMILIES = COMBO_A | {"aoc"}
 THRESHOLDS: tuple[float, ...] = (1.5, 2.0, 2.5, 3.0)
@@ -72,18 +73,29 @@ def qualification(sig: GoldenSignal, min_rr: float,
     exits = exits or ExitConfig()
     d = sig.direction
     entry = sig.entry_ref
-    buffer = exits.stop_buffer_atr * sig.atr if sig.atr > 0 else 0.0
+    if not dir_ok(d) or pos(entry) is None \
+            or pos(sig.invalidation) is None or pos(sig.atr) is None \
+            or fin(min_rr) is None or min_rr < 0 \
+            or fin(exits.stop_buffer_atr) is None \
+            or exits.stop_buffer_atr < 0 \
+            or fin(exits.partial_min_r) is None \
+            or exits.partial_min_r < 0:
+        return False, None
+    buffer = exits.stop_buffer_atr * sig.atr
     stop = sig.invalidation - d * buffer
     risk = (entry - stop) * d
-    if risk <= 0:
+    if pos(stop) is None or fin(risk) is None or risk <= 0:
         return False, None
     ahead = sorted(
         (p for p in sig.targets
-         if (p - entry) * d >= exits.partial_min_r * risk),
+         if pos(p) is not None
+         and (p - entry) * d >= exits.partial_min_r * risk),
         key=lambda p: abs(p - entry))
     if not ahead:
         return False, None
     rr = float((ahead[0] - entry) * d / risk)
+    if fin(rr) is None:
+        return False, None
     return rr >= min_rr, rr
 
 
@@ -127,7 +139,8 @@ def run_min_rr(df: pd.DataFrame, peers: dict | None,
         if o is not None:
             outcomes.append(o)
 
-    span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
+    span_days = ((df.index[-1] - df.index[0]).total_seconds() / 86400.0
+                 if len(df) >= 2 else 0.0)
     years = span_days / 365.25
     mid = len(df) // 2
 
@@ -178,6 +191,10 @@ def verdict_for(anchor: dict, res: FilterResult) -> str:
     total return is DILUTES — stated explicitly, not hidden.
     """
     b, a = res.book, anchor
+    keys = ("return_pct", "sharpe", "max_dd_pct", "pf")
+    if not isinstance(a, dict) or not isinstance(b, dict) or any(
+            fin(a.get(k)) is None or fin(b.get(k)) is None for k in keys):
+        return "NO-DATA"
     d_ret = b["return_pct"] - a["return_pct"]
     risk_ok = (b["sharpe"] >= a["sharpe"]
                or b["max_dd_pct"] <= a["max_dd_pct"] - 1.0

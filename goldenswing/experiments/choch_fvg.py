@@ -45,6 +45,7 @@ from ..backtest.harness import (COST_PER_OZ, Outcome, book_metrics,
 from ..golden.detector import GoldenSignal
 from ..reader.reader import MarketReader
 from ..reader.state import MarketState, OrderBlock
+from ._guard import bar_finite, dir_ok, fin, idx_ok, pos
 
 # ---------------------------------------------------------------- constants
 #: CHoCH must be this fresh at the signal bar (repo confirm-window scale).
@@ -102,10 +103,16 @@ def _fvg_alive(df_low: np.ndarray, df_high: np.ndarray, top: float,
     Only bars (created_at, upto] can mitigate — mirrors reader.py, which
     skips levels with ``created_at >= t`` in the mitigation pass.
     """
+    n = min(len(df_low), len(df_high))
+    if not dir_ok(direction) or pos(top) is None or pos(bottom) is None \
+            or top < bottom or not idx_ok(created_at, n) \
+            or not idx_ok(upto, n) or upto < created_at:
+        return False
     for j in range(created_at + 1, upto + 1):
-        if direction == 1 and df_low[j] <= bottom:
-            return False
-        if direction == -1 and df_high[j] >= top:
+        if direction == 1:
+            if pos(df_low[j]) is None or df_low[j] <= bottom:
+                return False
+        elif pos(df_high[j]) is None or df_high[j] >= top:
             return False
     return True
 
@@ -119,6 +126,8 @@ def _obs_active_at(df_close: np.ndarray,
     live set is reconstructed from the union of snapshots — deduplicated
     on identity.  Causal: only bars <= ``upto`` are consulted.
     """
+    if not idx_ok(upto, min(len(df_close), len(states))):
+        return []
     seen: dict[tuple, OrderBlock] = {}
     for s in states[: upto + 1]:
         for ob in s.active_obs:
@@ -127,10 +136,16 @@ def _obs_active_at(df_close: np.ndarray,
             seen.setdefault(key, ob)
     out: list[OrderBlock] = []
     for ob in seen.values():
-        if ob.created_at > upto:
+        if not dir_ok(ob.direction) or pos(ob.top) is None \
+                or pos(ob.bottom) is None or ob.top < ob.bottom \
+                or not idx_ok(ob.created_at, len(df_close)) \
+                or ob.created_at > upto:
             continue
         dead = False
         for j in range(ob.created_at + 1, upto + 1):
+            if pos(df_close[j]) is None:
+                dead = True
+                break
             if ob.direction == 1 and df_close[j] < ob.bottom:
                 dead = True
                 break
@@ -144,6 +159,8 @@ def _obs_active_at(df_close: np.ndarray,
 
 def _fill_price(direction: int, mid: float, open_: float) -> float:
     """Resting-limit fill: midline, or the adverse open on a gap through."""
+    if not dir_ok(direction) or pos(mid) is None or pos(open_) is None:
+        return float("nan")
     if direction == 1:
         return mid if open_ > mid else open_
     return mid if open_ < mid else open_
@@ -158,26 +175,35 @@ def scan_setups(df: pd.DataFrame,
     ``setup.index``: the CHoCH, the FVG, the midline-touch history and the
     stop all come from completed bars.
     """
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
+    try:
+        open_ = df["open"].to_numpy(dtype=float)
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return []
     setups: list[SleeveSetup] = []
-    for t, st in enumerate(states):
+    for t, st in enumerate(states[:len(df)]):
         ev = st.last_structure_event
         if ev is None or ev.kind != "CHOCH":
             continue
-        if st.structure_event_age is None or \
-                st.structure_event_age > CHOCH_FRESH_BARS:
+        age = fin(st.structure_event_age)
+        if age is None or age < 0 or age > CHOCH_FRESH_BARS:
             continue
         d = ev.direction
-        atr = st.atr
-        if not (atr and atr > 0 and np.isfinite(atr)):
+        atr = pos(st.atr)
+        if atr is None or not dir_ok(d) or pos(ev.level) is None \
+                or not idx_ok(ev.index, len(df)) or ev.index > t \
+                or not bar_finite(open_, high, low, close, t):
             continue
         best = None
         for g in st.active_fvgs:
-            if g.direction != d:
+            if g.direction != d or pos(g.top) is None \
+                    or pos(g.bottom) is None or g.top <= g.bottom \
+                    or pos(g.midpoint) is None:
                 continue
-            if g.created_at > t or g.created_at < ev.index - FVG_PAIR_BACK_BARS:
+            if not idx_ok(g.created_at, len(df)) or g.created_at > t \
+                    or g.created_at < ev.index - FVG_PAIR_BACK_BARS:
                 continue
             mid = g.midpoint
             # The limit must be a pullback: price on the favourable side.
@@ -188,6 +214,8 @@ def scan_setups(df: pd.DataFrame,
             # Midline untraded since the FVG was created.
             seg = low[g.created_at: t + 1] if d == 1 \
                 else high[g.created_at: t + 1]
+            if not np.all(np.isfinite(seg)) or not np.all(seg > 0):
+                continue
             if d == 1 and bool((seg <= mid).any()):
                 continue
             if d == -1 and bool((seg >= mid).any()):
@@ -199,7 +227,8 @@ def scan_setups(df: pd.DataFrame,
         mid = best.midpoint
         stop = ev.level - d * STOP_BUFFER_ATR * atr
         risk = (mid - stop) * d
-        if risk < MIN_RISK_ATR * atr or risk > MAX_RISK_ATR * atr:
+        if fin(stop) is None or pos(stop) is None or fin(risk) is None \
+                or risk < MIN_RISK_ATR * atr or risk > MAX_RISK_ATR * atr:
             continue
         setups.append(SleeveSetup(
             index=t, direction=d, mid=mid, stop=stop, risk=risk, atr=atr,
@@ -217,11 +246,23 @@ def find_fill(df: pd.DataFrame, setup: SleeveSetup) -> SleeveFill | None:
     d = setup.direction
     mid, stop = setup.mid, setup.stop
     n = len(df)
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    open_ = df["open"].to_numpy(dtype=float)
+    if not dir_ok(d) or not idx_ok(t, n) or pos(mid) is None \
+            or pos(stop) is None or pos(setup.risk) is None \
+            or (mid - stop) * d <= 0 \
+            or not idx_ok(setup.fvg_created_at, n) \
+            or setup.fvg_created_at > t:
+        return None
+    try:
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
     last = min(t + ORDER_EXPIRY_BARS, n - 1)
     for k in range(t + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         # FVG death cancels the order BEFORE any fill logic (a dead level
         # is not a level; the reader's rule, recomputed from bars <= k).
         if not _fvg_alive(low, high, setup.fvg_top, setup.fvg_bottom, d,
@@ -252,10 +293,16 @@ def select_ob_target(df: pd.DataFrame, states: list[MarketState],
     """
     d = fill.setup.direction
     entry, risk = fill.entry, fill.setup.risk
-    close = df["close"].to_numpy(dtype=float)
+    if not dir_ok(d) or pos(entry) is None or pos(risk) is None:
+        return None
+    try:
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
     best: float | None = None
     for ob in _obs_active_at(close, states, fill.fill_index):
-        if ob.direction == d:           # opposing ("red" for longs) only
+        if ob.direction == d or pos(ob.top) is None \
+                or pos(ob.bottom) is None:
             continue
         if d == 1:
             if ob.bottom < entry + OB_TARGET_MIN_R * risk:
@@ -280,17 +327,28 @@ def _to_signal(fill: SleeveFill, target: float) -> GoldenSignal:
 
 
 def simulate_trade(df: pd.DataFrame, fill: SleeveFill, target: float,
-                   cost: float = COST_PER_OZ) -> Outcome:
+                   cost: float = COST_PER_OZ) -> Outcome | None:
     """Trade walk with the v1 harness conventions: stop wins ties, adverse
     opens on gaps, flat cost in R, 72-bar time stop from the fill bar."""
     s = fill.setup
     d = s.direction
     entry, stop, risk = fill.entry, s.stop, s.risk
     n = len(df)
-    low = df["low"].to_numpy(dtype=float)
-    high = df["high"].to_numpy(dtype=float)
-    open_ = df["open"].to_numpy(dtype=float)
-    close = df["close"].to_numpy(dtype=float)
+    if not dir_ok(d) or not idx_ok(fill.fill_index, n) \
+            or pos(entry) is None or pos(stop) is None \
+            or pos(risk) is None or pos(target) is None \
+            or fin(cost) is None or cost < 0 \
+            or (entry - stop) * d <= 0 or (target - entry) * d <= 0:
+        return None
+    try:
+        low = df["low"].to_numpy(dtype=float)
+        high = df["high"].to_numpy(dtype=float)
+        open_ = df["open"].to_numpy(dtype=float)
+        close = df["close"].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not bar_finite(open_, high, low, close, fill.fill_index):
+        return None
 
     sig = _to_signal(fill, target)
     if fill.same_bar_stop:
@@ -301,8 +359,16 @@ def simulate_trade(df: pd.DataFrame, fill: SleeveFill, target: float,
 
     f = fill.fill_index
     last = min(f + TRADE_HORIZON, n - 1)
-    exit_price, exit_idx, reason = close[last], last, "timeout"
+    exit_price, exit_idx, reason = None, last, "timeout"
+    for k in range(last, f - 1, -1):
+        if bar_finite(open_, high, low, close, k):
+            exit_price, exit_idx = float(close[k]), k
+            break
+    if exit_price is None:
+        return None
     for k in range(f + 1, last + 1):
+        if not bar_finite(open_, high, low, close, k):
+            continue
         if d == 1:
             if low[k] <= stop:
                 exit_price = stop if open_[k] > stop else open_[k]
@@ -321,8 +387,12 @@ def simulate_trade(df: pd.DataFrame, fill: SleeveFill, target: float,
                 exit_price = target if open_[k] > target else open_[k]
                 exit_idx, reason = k, "target"
                 break
+    if fin(exit_price) is None:
+        return None
     r_gross = d * (exit_price - entry) / risk
     r_net = r_gross - cost / risk
+    if fin(r_net) is None:
+        return None
     return Outcome(signal=sig, entry_index=f, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - f)
@@ -349,7 +419,8 @@ def run_sleeve(refresh: bool = False) -> SleeveResult:
     """Full experiment: scan, fill, both variants, books + shadow."""
     df = load_gold_h1(refresh=refresh)
     states = MarketReader().read(df)
-    years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    years = ((df.index[-1] - df.index[0]).total_seconds()
+             / 86400.0 / 365.25) if len(df) >= 2 else 0.0
 
     setups = scan_setups(df, states)
     fills: list[SleeveFill] = []
@@ -368,13 +439,17 @@ def run_sleeve(refresh: bool = False) -> SleeveResult:
         if target is None:
             n_skipped_no_ob += 1
             continue
-        outcomes_a.append(simulate_trade(df, fl, target))
+        oc = simulate_trade(df, fl, target)
+        if oc is not None:
+            outcomes_a.append(oc)
 
     outcomes_b: list[Outcome] = []
     for fl in fills:
         d = fl.setup.direction
-        outcomes_b.append(
-            simulate_trade(df, fl, fl.entry + d * FIXED_TP_R * fl.setup.risk))
+        oc = simulate_trade(df, fl,
+                            fl.entry + d * FIXED_TP_R * fl.setup.risk)
+        if oc is not None:
+            outcomes_b.append(oc)
 
     return SleeveResult(
         bars=len(df), start=str(df.index[0]), end=str(df.index[-1]),
