@@ -73,6 +73,7 @@ import os
 
 import numpy as np
 
+from ..heikin_ashi import heikin_ashi_frame
 from ..reader import session_timeframes as sessions
 from . import screenshot, tv_page
 from .signal_model import admit_level_bounds, chart_targets, panel_role, score_text
@@ -170,20 +171,7 @@ def _swing_markers(state, view, start: int) -> list:
 
 
 def _heikin_ashi(view):
-    o, h, l, c = (view[k].to_numpy(dtype=float)
-                  for k in ("open", "high", "low", "close"))
-    ha_c = (o + h + l + c) / 4.0
-    ha_o = np.empty_like(ha_c)
-    if len(ha_c):
-        ha_o[0] = (o[0] + c[0]) / 2.0
-        for i in range(1, len(ha_c)):
-            ha_o[i] = (ha_o[i - 1] + ha_c[i - 1]) / 2.0
-    import pandas as pd
-    return pd.DataFrame(
-        {"open": ha_o,
-         "high": np.maximum.reduce([h, ha_o, ha_c]),
-         "low": np.minimum.reduce([l, ha_o, ha_c]),
-         "close": ha_c}, index=view.index)
+    return heikin_ashi_frame(view)
 
 
 # ------------------------------------------------------------ render()

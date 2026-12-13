@@ -59,6 +59,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from matplotlib.patches import Rectangle  # noqa: E402
 
+from ..heikin_ashi import heikin_ashi_frame
 from ..reader import session_timeframes as sessions  # Step 3: DST-aware authority (was fixed-UTC sessions)
 from .signal_model import (  # Step 7: one shared signal-view model
     MAX_ROLE_OVERLAYS,
@@ -127,20 +128,9 @@ class ForecastNote:
 
 
 def heikin_ashi(df: pd.DataFrame) -> pd.DataFrame:
-    """Heikin-Ashi candles for a frame with open/high/low/close."""
-    o, h, l, c = (df[k].to_numpy(dtype=float)
-                  for k in ("open", "high", "low", "close"))
-    ha_c = (o + h + l + c) / 4.0
-    ha_o = np.empty_like(ha_c)
-    if len(ha_c):
-        ha_o[0] = (o[0] + c[0]) / 2.0
-        for i in range(1, len(ha_c)):
-            ha_o[i] = (ha_o[i - 1] + ha_c[i - 1]) / 2.0
-    ha_h = np.maximum.reduce([h, ha_o, ha_c])
-    ha_l = np.minimum.reduce([l, ha_o, ha_c])
-    return pd.DataFrame(
-        {"open": ha_o, "high": ha_h, "low": ha_l, "close": ha_c},
-        index=df.index)
+    """Heikin-Ashi candles (shared seam; corrupt bars absent,
+    recursion reseeds instead of blanking the rest)."""
+    return heikin_ashi_frame(df)
 
 
 # ------------------------------------------------------------------ helpers

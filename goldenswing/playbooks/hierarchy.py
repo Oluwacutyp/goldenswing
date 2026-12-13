@@ -68,6 +68,7 @@ import pandas as pd
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
+from ..heikin_ashi import heikin_ashi_arrays
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
 from .inversion import InversionPlaybook
@@ -85,17 +86,12 @@ _TIMEOUT = 288
 
 
 def heikin_ashi(df):
-    o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
-    lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
-    ha_c = (o + h + lo + c) / 4.0
-    ha_o = np.empty_like(ha_c)
-    if len(c):
-        ha_o[0] = (o[0] + c[0]) / 2.0
-        for i in range(1, len(c)):
-            ha_o[i] = (ha_o[i - 1] + ha_c[i - 1]) / 2.0
-    ha_h = np.maximum(np.maximum(h, ha_o), ha_c)
-    ha_l = np.minimum(np.minimum(lo, ha_o), ha_c)
-    return ha_o, ha_h, ha_l, ha_c
+    """Shared seam (goldenswing/heikin_ashi.py): a corrupt bar
+    reads absent and the recursion reseeds — it used to poison
+    every later HA bar in the frame."""
+    return heikin_ashi_arrays(
+        df["open"].to_numpy(float), df["high"].to_numpy(float),
+        df["low"].to_numpy(float), df["close"].to_numpy(float))
 
 
 def _norm(df):
@@ -679,6 +675,10 @@ def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
         else:
             stop = float(f.h[max(0, i - 2):i + 1].max()
                          + 0.1 * atr[i])
+        if not (np.isfinite(stop) and np.isfinite(f.c[i])
+                and stop > 0 and f.c[i] > 0):
+            continue  # corrupt ATR/extreme: no candidate, never
+            # a NaN stop into geometry/risk
         out.append((f.end[i], int(d), stop, float(f.c[i])))
     return out
 

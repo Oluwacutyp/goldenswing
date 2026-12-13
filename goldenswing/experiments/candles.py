@@ -35,6 +35,7 @@ import pandas as pd
 from ..backtest.data import load_gold_h1
 from ..backtest.harness import COST_PER_OZ
 from ..features import read_and_featurize
+from ..heikin_ashi import bar_ok as _bar_ok
 from ..reader.reader import MarketReader
 
 # ---------------------------------------------------------------- constants
@@ -80,6 +81,8 @@ def pin_bar(o, h, l, c, i: int) -> int:
     Returns +1 (bullish, lower-wick rejection), -1 (bearish, upper-wick
     rejection), 0 (no pin).  Pure geometry, no context.
     """
+    if not _bar_ok(o, h, l, c, i):
+        return 0
     rng = h[i] - l[i]
     if rng <= 0:
         return 0
@@ -97,7 +100,8 @@ def pin_bar(o, h, l, c, i: int) -> int:
 
 def engulfing(o, h, l, c, i: int) -> int:
     """Body of bar i fully engulfs body of bar i-1, opposite colours."""
-    if i < 1:
+    if i < 1 or not _bar_ok(o, h, l, c, i) \
+            or not _bar_ok(o, h, l, c, i - 1):
         return 0
     b0, b1 = c[i - 1] - o[i - 1], c[i] - o[i]
     if b0 == 0 or b1 == 0 or (b0 > 0) == (b1 > 0):
@@ -116,8 +120,11 @@ def displacement(o, h, l, c, atr: float, i: int,
     Wick-only structure breaks are NOT displacement (MSS rule) — this is
     enforced by the wick cap, not by structure (the caller gates on it).
     """
+    if not _bar_ok(o, h, l, c, i) or not np.isfinite(atr) \
+            or atr <= 0:
+        return 0
     rng = h[i] - l[i]
-    if rng <= 0 or atr <= 0:
+    if rng <= 0:
         return 0
     body = c[i] - o[i]
     if abs(body) < mult * atr:
@@ -131,7 +138,8 @@ def displacement(o, h, l, c, atr: float, i: int,
 
 def inside_break(o, h, l, c, i: int) -> int:
     """Bar i-1 inside bar i-2, bar i closes beyond bar i-1's extreme."""
-    if i < 2:
+    if i < 2 or not all(_bar_ok(o, h, l, c, k)
+                        for k in (i - 2, i - 1, i)):
         return 0
     if h[i - 1] <= h[i - 2] and l[i - 1] >= l[i - 2]:
         if c[i] > h[i - 1]:
@@ -143,8 +151,11 @@ def inside_break(o, h, l, c, i: int) -> int:
 
 def is_doji(o, h, l, c, atr: float, i: int) -> bool:
     """Indecision: tiny body on a non-trivial range."""
+    if not _bar_ok(o, h, l, c, i) or not np.isfinite(atr) \
+            or atr <= 0:
+        return False
     rng = h[i] - l[i]
-    if rng <= 0 or atr <= 0 or rng < 0.5 * atr:
+    if rng <= 0 or rng < 0.5 * atr:
         return False
     return abs(c[i] - o[i]) <= DOJI_BODY_FRAC * rng
 
@@ -160,6 +171,8 @@ def three_push(o, h, l, c, i: int) -> int:
         return 0
     dirs = []
     for k in (i - 2, i - 1, i):
+        if not _bar_ok(o, h, l, c, k):
+            return 0
         rng = h[k] - l[k]
         if rng <= 0:
             return 0

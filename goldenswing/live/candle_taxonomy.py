@@ -63,6 +63,7 @@ import pandas as pd
 from ..experiments.candles import engulfing as _engulfing
 from ..experiments.candles import is_doji as _is_doji
 from ..experiments.candles import pin_bar as _pin_bar
+from ..heikin_ashi import valid_ohlc as _valid_ohlc
 from ..reader.indicators import atr as _atr_series
 
 #: Every name this detector can emit (the census-named set:
@@ -117,7 +118,23 @@ def patterns_at(o, h, l, c, atr_v: float, i: int) -> list[tuple[str, int]]:
     of bars <= i only).  Returns [(name, direction)] with
     direction +1 bullish / -1 bearish / 0 indecision."""
     out: list[tuple[str, int]] = []
-    if i < 1:
+    # Degenerate input reads absent, never fabricated: index in
+    # bounds, every bar the pattern window can touch (i-4..i)
+    # geometrically possible, ATR finite (inf ATR made tweezer
+    # tolerance infinite; NaN/negative ATR is unknown = 0.0,
+    # the sheet patterns' existing bypass semantics).
+    try:
+        n = len(c)
+        atr_v = float(atr_v)
+    except (TypeError, ValueError):
+        return out
+    if not np.isfinite(atr_v) or atr_v < 0:
+        atr_v = 0.0
+    if i < 1 or i >= n or not (len(o) == len(h) == len(l) == n):
+        return out
+    if not _valid_ohlc(o[max(0, i - 4):i + 1], h[max(0, i - 4):i + 1],
+                       l[max(0, i - 4):i + 1],
+                       c[max(0, i - 4):i + 1]).all():
         return out
     rng = h[i] - l[i]
     if rng <= 0:
@@ -337,11 +354,21 @@ def detect_named_patterns(df: pd.DataFrame, *,
     in bars relative to the frame's last bar.  Oldest first."""
     if df is None or len(df) < 2:
         return []
-    o = df["open"].to_numpy(dtype=float)
-    h = df["high"].to_numpy(dtype=float)
-    l = df["low"].to_numpy(dtype=float)
-    c = df["close"].to_numpy(dtype=float)
-    atr_s = _atr_series(df).to_numpy(dtype=float)
+    try:
+        window = int(window)
+    except (TypeError, ValueError):
+        return []
+    if window <= 0 or not {"open", "high", "low", "close"} \
+            <= set(df.columns):
+        return []
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        l = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+        atr_s = _atr_series(df).to_numpy(dtype=float)
+    except (TypeError, ValueError, KeyError):
+        return []
     n = len(df)
     out: list[dict] = []
     for i in range(max(1, n - window), n):
