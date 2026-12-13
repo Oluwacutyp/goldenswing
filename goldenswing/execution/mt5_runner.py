@@ -15138,39 +15138,59 @@ class MT5Runner:
                       touches=0, bars_in_zone=0,
                       current_score="absent", score_floor=0.0,
                       price_override=None):
-        price = price_override
+        def _pos(v):
+            if isinstance(v, bool) or not isinstance(
+                    v, (int, float)):
+                return None
+            f = float(v)
+            return f if math.isfinite(f) and f > 0 else None
+
+        def _cnt(v):
+            return v if isinstance(v, int) and not isinstance(
+                v, bool) and v >= 0 else 0
+
+        price = _pos(price_override)
         frames = self._validity_frames()
+        if not isinstance(frames, dict):
+            frames = {}
         if price is None:
             # Close Rule (owner 2026-10-15): validity judges
             # the entry clock's last CLOSE, never a tick wick
             # through invalidation.  Tick price only when no
             # closed bar exists to judge.
             frame = frames.get(entry_tf) or frames.get("H1") or {}
-            closes = frame.get("close")
+            closes = frame.get("close") \
+                if isinstance(frame, dict) else None
             if closes is not None and len(closes):
-                price = float(closes[-1])
+                # NaN close used to force-kill via the breach
+                # producer; corrupt close = no price read.
+                price = _pos(closes[-1])
         if price is None:
             tick = getattr(self, "_last_tick", None) or {}
-            price = tick.get("mid")
+            price = _pos(tick.get("mid")) \
+                if isinstance(tick, dict) else None
         hour = None
         try:
             hour = self._evaluation_now().hour
         except Exception:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
             hour = None
         setup = getattr(self, "_live_setup", None) or {}
+        if not isinstance(setup, dict):
+            setup = {}
         regime_dir = None
         regime = str(setup.get("regime", ""))
         if regime in ("trend", "breakout_trend"):
-            regime_dir = int(setup.get("direction", 0) or 0)
+            _rd = setup.get("direction")
+            regime_dir = _rd if _rd in (1, -1) and not isinstance(
+                _rd, bool) else None
         elif regime == "hold":
             regime_dir = 0
         zone_pair = None
-        if zone:
-            try:
-                zone_pair = (float(zone["bottom"]),
-                             float(zone["top"]))
-            except (KeyError, TypeError, ValueError):
-                zone_pair = None
+        if isinstance(zone, dict):
+            _zb, _zt = _pos(zone.get("bottom")), _pos(
+                zone.get("top"))
+            if _zb is not None and _zt is not None and _zb < _zt:
+                zone_pair = (_zb, _zt)
         # Volatility evidence inputs, computed from the entry
         # clock's own bars: current Wilder ATR vs its trailing
         # mean, and the recent signed move in ATRs.  Without
@@ -15180,10 +15200,13 @@ class MT5Runner:
         recent_move_atr = 0.0
         try:
             _f = frames.get(entry_tf) or frames.get("H1") or {}
-            _h = [float(x) for x in (_f.get("high") or [])]
-            _l = [float(x) for x in (_f.get("low") or [])]
-            _c = [float(x) for x in (_f.get("close") or [])]
-            if len(_c) >= 40:
+            _h = [_pos(x) for x in (_f.get("high") or [])]
+            _l = [_pos(x) for x in (_f.get("low") or [])]
+            _c = [_pos(x) for x in (_f.get("close") or [])]
+            if len(_c) >= 40 and len(_h) == len(_c) \
+                    and len(_l) == len(_c) \
+                    and all(v is not None
+                            for v in _h + _l + _c):
                 _trs = [max(_h[i] - _l[i],
                             abs(_h[i] - _c[i - 1]),
                             abs(_l[i] - _c[i - 1]))
@@ -15196,25 +15219,32 @@ class MT5Runner:
                 _cur = _wilder(_trs[-60:])
                 _base = _wilder(_trs[-160:-60]) \
                     if len(_trs) >= 160 else _cur
-                if _cur > 0 and _base > 0:
+                if math.isfinite(_cur) and math.isfinite(_base) \
+                        and _cur > 0 and _base > 0:
                     atr_ratio = _cur / _base
                     recent_move_atr = ((_c[-1] - _c[-6]) / _cur
                                        if len(_c) >= 6 else 0.0)
         except Exception:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
             atr_ratio = None
+        _d = direction if direction in (1, -1) and not \
+            isinstance(direction, bool) else 0
         ctx = {
             "atr_ratio": atr_ratio,
             "recent_move_atr": recent_move_atr,
-            "direction": int(direction), "level": float(level),
-            "invalidation": float(invalidation),
-            "zone": zone_pair, "target": target,
-            "atr": float(atr or 0.0), "price": price,
+            "direction": _d, "level": _pos(level),
+            "invalidation": _pos(invalidation),
+            "zone": zone_pair, "target": _pos(target),
+            "atr": _pos(atr) or 0.0, "price": price,
             "frames": frames, "entry_tf": entry_tf,
-            "hour_utc": hour, "age_bars": int(age_bars),
-            "touches": int(touches),
-            "bars_in_zone": int(bars_in_zone),
+            "hour_utc": hour, "age_bars": _cnt(age_bars),
+            "touches": _cnt(touches),
+            "bars_in_zone": _cnt(bars_in_zone),
             "regime_direction": regime_dir, "kind": kind,
-            "score_floor": float(score_floor or 0.0)}
+            "score_floor": score_floor
+            if isinstance(score_floor, (int, float))
+            and not isinstance(score_floor, bool)
+            and math.isfinite(float(score_floor))
+            and float(score_floor) >= 0 else 0.0}
         if current_score != "absent":
             ctx["current_score"] = current_score
         return ctx
@@ -15236,13 +15266,13 @@ class MT5Runner:
         actually happened, journaled with the deltas."""
         try:
             deltas = self._weights().learn(
-                evidence, conviction=float(conviction),
-                outcome_valid=bool(outcome_valid))
+                evidence, conviction=conviction,
+                outcome_valid=outcome_valid)
             self._save_validity_weights()
             self.journal.log_note(
                 f"mt5 validity learn ({label}): outcome "
-                f"{'valid' if outcome_valid else 'invalid'} vs "
-                f"conviction {float(conviction):.2f}; weight "
+                f"{'valid' if outcome_valid is True else 'invalid'} vs "
+                f"conviction {conviction if isinstance(conviction, (int, float)) and not isinstance(conviction, bool) and math.isfinite(float(conviction)) else float('nan'):.2f}; weight "
                 f"deltas {deltas or 'none'} "
                 f"({self._weights().outcomes} outcomes)")
         except Exception as exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
@@ -15259,28 +15289,59 @@ class MT5Runner:
         that; if it invalidates first or never fills, the kill
         was right.  Resolution is by price facts, never by a
         bar count — a watch resolves when the market answers."""
-        if getattr(self, "_validity_watches", None) is None:
+        if not isinstance(
+                getattr(self, "_validity_watches", None), list):
             self._validity_watches = []
+
+        def _pos(v):
+            if isinstance(v, bool) or not isinstance(
+                    v, (int, float)):
+                return None
+            f = float(v)
+            return f if math.isfinite(f) and f > 0 else None
+
+        lvl, inv = _pos(level), _pos(invalidation)
+        if direction not in (1, -1) or isinstance(
+                direction, bool) or lvl is None or inv is None \
+                or (lvl - inv) * direction <= 0:
+            return  # unwatchable geometry teaches nothing
+        conv = conviction if isinstance(
+            conviction, (int, float)) and not isinstance(
+            conviction, bool) and math.isfinite(
+            float(conviction)) else 0.5
         self._validity_watches.append({
-            "label": label, "direction": int(direction),
-            "level": float(level),
-            "invalidation": float(invalidation),
-            "target": (float(target) if target else None),
-            "evidence": list(evidence),
-            "conviction": float(conviction),
+            "label": str(label), "direction": direction,
+            "level": lvl, "invalidation": inv,
+            "target": _pos(target),
+            "evidence": list(evidence)
+            if isinstance(evidence, (list, tuple)) else [],
+            "conviction": max(0.0, min(1.0, float(conv))),
             "filled": False})
+        # Bounded: a watch that never resolves (target None,
+        # price never returns) must not grow the book forever.
+        del self._validity_watches[:-200]
 
     def _resolve_validity_watches(self) -> None:
         """Resolve counterfactual watches on current price."""
         if not getattr(self, "_validity_watches", None):
             return
         tick = getattr(self, "_last_tick", None) or {}
-        price = tick.get("mid")
-        if price is None:
-            return
+        price = tick.get("mid") if isinstance(tick, dict) else None
+        if isinstance(price, bool) or not isinstance(
+                price, (int, float)) or not math.isfinite(
+                float(price)) or float(price) <= 0:
+            return  # corrupt tick resolves nothing
         price = float(price)
         survivors = []
         for w in self._validity_watches:
+            if not isinstance(w, dict) or w.get(
+                    "direction") not in (1, -1) or not all(
+                    isinstance(w.get(k), (int, float))
+                    and not isinstance(w.get(k), bool)
+                    and math.isfinite(float(w[k]))
+                    and float(w[k]) > 0
+                    for k in ("level", "invalidation")):
+                continue  # junk watch dropped, never crashes
             d = w["direction"]
             if not w["filled"]:
                 if (d > 0 and price <= w["level"]) or \

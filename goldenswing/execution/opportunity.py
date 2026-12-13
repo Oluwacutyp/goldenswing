@@ -49,6 +49,7 @@ still argues for it.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -264,14 +265,26 @@ class OpportunityTracker:
         for opp in list(self._live.values()):
             if opp.state != OPP_AWAITING_CONFIRMATION:
                 continue
-            verdict = rejudge(opp)
+            try:
+                verdict = rejudge(opp)
+            except Exception:  # noqa: BLE001,S112 — read abstains
+                continue
             if verdict is None:
                 continue
-            conviction, detail = verdict
+            try:
+                conviction, detail = verdict
+            except (TypeError, ValueError):
+                continue
+            if isinstance(conviction, bool) or not isinstance(
+                    conviction, (int, float)) or not math.isfinite(
+                    float(conviction)):
+                continue  # NaN conviction never expires, never holds
+            conviction = max(0.0, min(1.0, float(conviction)))
+            detail = detail if isinstance(detail, str) else ""
             opp.last_verdict = {
-                "conviction": round(float(conviction), 3),
+                "conviction": round(conviction, 3),
                 "detail": detail}
-            if float(conviction) < 0.35:
+            if conviction < 0.35:
                 opp._record(OPP_EXPIRED, now, detail)
                 opp.validity_reason = detail
                 expired.append(opp)

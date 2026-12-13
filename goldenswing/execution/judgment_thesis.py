@@ -994,9 +994,9 @@ class ThesisKeeper:
         if thesis is None:
             return None
         state = ValidityState(
-            prior=float(thesis.get("conviction_prior") or 0.6),
+            prior=thesis.get("conviction_prior"),
             log_odds=thesis.get("conviction_log_odds"),
-            bars_judged=int(thesis.get("conviction_cycles") or 0))
+            bars_judged=thesis.get("conviction_cycles"))
         probs = _scenario_probs(assessment)
         scenario = thesis["scenario"]
         p_now = float(probs.get(scenario) or 0.0)

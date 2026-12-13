@@ -97,6 +97,49 @@ WEIGHT_MAX = 4.0
 #: Online learning rate for outcome feedback.
 LEARN_LR = 0.03
 
+#: Force is log-odds for overwhelming facts (breach = -4);
+#: clamp so one corrupt reading cannot pin conviction forever.
+FORCE_MAX = 10.0
+
+
+def _fin(v):
+    """Finite real or None.  Bool/string/None are not readings
+    (True fabricated +1 support; "false" is not a number)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def _pos(v):
+    f = _fin(v)
+    return f if f is not None and f > 0 else None
+
+
+def _dir(v):
+    f = _fin(v)
+    return int(f) if f in (1.0, -1.0) else None
+
+
+def _count(v):
+    """Exact non-negative count or None (1.9/True/"3" refuse)."""
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v if v >= 0 else None
+
+
+def _atr(ctx):
+    """ATR scale: absent/zero keeps the historical 1.0 unit;
+    present-but-corrupt (NaN/inf/negative/bool/string) is
+    absent evidence — negative ATR fabricated +8 force."""
+    raw = ctx.get("atr")
+    if raw is None:
+        return 1.0
+    f = _fin(raw)
+    if f is None or f < 0:
+        return None
+    return f or 1.0
+
 
 def _sigmoid(x: float) -> float:
     from ..finite import finite_or
@@ -129,16 +172,25 @@ class Evidence:
     force: float = 0.0
 
     def __post_init__(self) -> None:
-        # A non-finite reading is no reading: neutral, never
-        # support (max/min with NaN silently yielded +1.0 —
-        # full support from a corrupt read) and never a kill.
-        v = float(self.value)
+        # A corrupt reading is no reading: neutral, never
+        # support (True/NaN silently yielded +1.0) and never
+        # a kill (junk force).  Name/detail are journal text.
+        object.__setattr__(
+            self, "name",
+            self.name if isinstance(self.name, str) and self.name
+            else "unknown")
+        object.__setattr__(
+            self, "detail",
+            self.detail if isinstance(self.detail, str) else "")
+        v = _fin(self.value)
         object.__setattr__(
             self, "value",
-            max(-1.0, min(1.0, v)) if math.isfinite(v) else 0.0)
-        f = float(self.force)
+            max(-1.0, min(1.0, v)) if v is not None else 0.0)
+        f = _fin(self.force)
         object.__setattr__(
-            self, "force", f if math.isfinite(f) else 0.0)
+            self, "force",
+            max(-FORCE_MAX, min(FORCE_MAX, f))
+            if f is not None else 0.0)
 
 
 #: Starting weights: research priors, replaced by learned
@@ -171,14 +223,20 @@ class EvidenceWeights:
         default_factory=lambda: dict(DEFAULT_WEIGHTS))
     outcomes: int = 0
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.weights, dict):
+            self.weights = dict(DEFAULT_WEIGHTS)
+        if _count(self.outcomes) is None:
+            self.outcomes = 0
+
     def weight(self, name: str) -> float:
         if name == "age":
             return 0.0  # time never argues, whatever persisted
-        try:
-            w = float(self.weights.get(name, 1.0))
-        except (TypeError, ValueError):
+        if not isinstance(name, str) or not isinstance(
+                self.weights, dict):
             return 1.0
-        if not math.isfinite(w):
+        w = _fin(self.weights.get(name, 1.0))
+        if w is None:
             return 1.0  # corrupt weight = plain voice, not max
         return max(WEIGHT_MIN, min(WEIGHT_MAX, w))
 
@@ -194,39 +252,45 @@ class EvidenceWeights:
         evidence that argued wrong loses it.  Returns the
         per-name deltas actually applied (journaled).
         """
-        try:
-            conv = float(conviction)
-        except (TypeError, ValueError):
-            conv = float("nan")
-        if not math.isfinite(conv):
-            # A non-finite conviction is no measurement: the
-            # outcome teaches nothing and poisons nothing.
+        # Exact shapes only: outcome "false" taught as valid,
+        # lr NaN/inf slammed weights to the cap, negative lr
+        # taught backwards.  Any of those = no measurement.
+        if not isinstance(outcome_valid, bool):
+            return {}
+        rate = _fin(lr)
+        if rate is None or not 0.0 < rate <= 1.0:
+            return {}
+        conv = _fin(conviction)
+        if conv is None:
             return {}
         conv = max(0.0, min(1.0, conv))
         err = (1.0 if outcome_valid else 0.0) - conv
         # One producer, one voice per outcome: duplicate
         # readings of the same name average into a single
         # step, so the journaled delta is the delta applied.
+        if not isinstance(evidence, (list, tuple)):
+            return {}
         by_name: dict[str, list[float]] = {}
         for ev in evidence:
-            if ev.name == "age":
+            name = getattr(ev, "name", None)
+            if not isinstance(name, str) or name == "age":
                 continue  # time never learns a voice
-            value = float(ev.value)
-            if not math.isfinite(value):
+            value = _fin(getattr(ev, "value", None))
+            if value is None:
                 continue
-            by_name.setdefault(ev.name, []).append(
+            by_name.setdefault(name, []).append(
                 max(-1.0, min(1.0, value)))
         if not by_name:
             return {}  # nothing learnable: no outcome counted
         deltas: dict[str, float] = {}
         for name, values in by_name.items():
             w = self.weight(name)
-            step = lr * err * (sum(values) / len(values))
+            step = rate * err * (sum(values) / len(values))
             new = max(WEIGHT_MIN, min(WEIGHT_MAX, w + step))
             if new != w:
                 self.weights[name] = new
                 deltas[name] = round(new - w, 4)
-        self.outcomes += 1
+        self.outcomes = (_count(self.outcomes) or 0) + 1
         return deltas
 
     def to_dict(self) -> dict:
@@ -236,8 +300,7 @@ class EvidenceWeights:
         return {
             "weights": {str(k): self.weight(str(k))
                         for k in self.weights},
-            "outcomes": max(0, int(self.outcomes))
-            if isinstance(self.outcomes, int) else 0}
+            "outcomes": _count(self.outcomes) or 0}
 
     @classmethod
     def from_dict(cls, d: dict | None) -> EvidenceWeights:
@@ -253,13 +316,8 @@ class EvidenceWeights:
         raw = d.get("weights")
         if isinstance(raw, dict):
             for k, v in raw.items():
-                if isinstance(v, bool):
-                    continue
-                try:
-                    fv = float(v)
-                except (TypeError, ValueError):
-                    continue
-                if not math.isfinite(fv):
+                fv = _fin(v)
+                if fv is None:
                     continue  # keep default; NaN is not dominance
                 w[str(k)] = (0.0 if str(k) == "age" else
                              max(WEIGHT_MIN,
@@ -288,16 +346,28 @@ class ValidityState:
     history: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        prior = float(self.prior)
+        prior = _fin(self.prior)
         self.prior = (min(0.95, max(0.05, prior))
-                      if math.isfinite(prior) else 0.6)
-        if self.log_odds is None or not math.isfinite(
-                float(self.log_odds)):
-            self.log_odds = _logit(self.prior)
+                      if prior is not None and 0.0 < prior < 1.0
+                      else 0.6)
+        lo = _fin(self.log_odds)
+        self.log_odds = (max(-20.0, min(20.0, lo))
+                         if lo is not None
+                         else _logit(self.prior))
+        if _count(self.bars_judged) is None:
+            self.bars_judged = 0
+        if not isinstance(self.last_evidence, list):
+            self.last_evidence = []
+        if not isinstance(self.last_movers, list):
+            self.last_movers = []
+        if not isinstance(self.history, list):
+            self.history = []
 
     @property
     def conviction(self) -> float:
-        return _sigmoid(float(self.log_odds))
+        lo = _fin(self.log_odds)
+        return _sigmoid(max(-20.0, min(20.0, lo))
+                        if lo is not None else _logit(self.prior))
 
     @property
     def alive(self) -> bool:
@@ -308,13 +378,8 @@ class ValidityState:
         """Prior from a 0-100 decision score; unmeasured setups
         start at a plain 0.6 — placed, therefore believed, but
         not strongly."""
-        if score is None:
-            return cls()
-        try:
-            s = float(score)
-        except (TypeError, ValueError):
-            return cls()
-        if not math.isfinite(s) or s <= 0:
+        s = _fin(score)
+        if s is None or s <= 0:
             return cls()
         return cls(prior=min(0.9, max(0.4, s / 100.0)))
 
@@ -322,8 +387,8 @@ class ValidityState:
         return {
             "prior": round(self.prior, 4),
             "conviction": round(self.conviction, 4),
-            "log_odds": round(float(self.log_odds), 4),
-            "bars_judged": int(self.bars_judged),
+            "log_odds": round(_fin(self.log_odds) or 0.0, 4),
+            "bars_judged": _count(self.bars_judged) or 0,
             "alive": bool(self.alive),
             "movers": list(self.last_movers),
         }
@@ -337,9 +402,31 @@ class Verdict:
     evidence: list        # the Evidence snapshot judged
     detail: str
 
+    def _sound_movers(self) -> list:
+        out = []
+        for m in self.movers if isinstance(
+                self.movers, (list, tuple)) else []:
+            if not isinstance(m, dict):
+                continue
+            contrib = _fin(m.get("contribution"))
+            value = _fin(m.get("value"))
+            if contrib is None or value is None:
+                continue
+            out.append({**m, "contribution": contrib,
+                        "value": value,
+                        "name": m.get("name")
+                        if isinstance(m.get("name"), str)
+                        else "unknown",
+                        "weight": _fin(m.get("weight")) or 0.0,
+                        "detail": m.get("detail")
+                        if isinstance(m.get("detail"), str)
+                        else ""})
+        return out
+
     def kill_detail(self) -> str:
         """The journal line for a kill: the actual evidence."""
-        neg = [m for m in self.movers if m["contribution"] < 0]
+        neg = [m for m in self._sound_movers()
+               if m["contribution"] < 0]
         neg.sort(key=lambda m: m["contribution"])
         bits = "; ".join(
             f"{m['name']} {m['value']:+.2f} (w{m['weight']:.2f})"
@@ -350,7 +437,8 @@ class Verdict:
                 f"{bits or 'no single mover — sustained drift'}")
 
     def keep_detail(self) -> str:
-        pos = [m for m in self.movers if m["contribution"] > 0]
+        pos = [m for m in self._sound_movers()
+               if m["contribution"] > 0]
         pos.sort(key=lambda m: -m["contribution"])
         bits = "; ".join(
             f"{m['name']} {m['value']:+.2f}"
@@ -362,7 +450,8 @@ class Verdict:
         """What is currently arguing hardest against the setup —
         the honest 'what would kill it' for /status: the live
         weakest evidence, not an exhaustive list."""
-        neg = [m for m in self.movers if m["contribution"] < 0]
+        neg = [m for m in self._sound_movers()
+               if m["contribution"] < 0]
         if not neg:
             return "nothing arguing against it right now"
         neg.sort(key=lambda m: m["contribution"])
@@ -378,14 +467,23 @@ def rejudge(state: ValidityState, evidence: list,
     # One producer, one voice: duplicate readings of the same
     # name (producer + caller extra, double gather) average
     # into a single reading instead of amplifying.
+    if not isinstance(weights, EvidenceWeights):
+        weights = EvidenceWeights()
+    if not isinstance(state, ValidityState):
+        state = ValidityState()
     by_name: dict[str, list] = {}
-    for ev in evidence:
-        by_name.setdefault(ev.name, []).append(ev)
+    for ev in evidence if isinstance(
+            evidence, (list, tuple)) else []:
+        if isinstance(ev, Evidence):
+            by_name.setdefault(ev.name, []).append(ev)
+    # Value averages (one voice); force takes the strongest
+    # reading — averaging diluted a breach force-kill with a
+    # neutral duplicate of the same producer.
     evidence = [
         Evidence(name,
-                 sum(float(e.value) for e in evs) / len(evs),
-                 evs[0].detail,
-                 sum(float(e.force) for e in evs) / len(evs))
+                 sum(e.value for e in evs) / len(evs),
+                 next((e.detail for e in evs if e.detail), ""),
+                 max(evs, key=lambda e: abs(e.force)).force)
         for name, evs in by_name.items()]
     total_w = 0.0
     weighted = 0.0
@@ -405,9 +503,11 @@ def rejudge(state: ValidityState, evidence: list,
             "detail": ev.detail})
     accum = (weighted / math.sqrt(total_w)
              if total_w > 0 else 0.0)
-    state.log_odds = (DECAY * float(state.log_odds)
-                      + GAIN * accum + force)
-    state.bars_judged += 1
+    lo = _fin(state.log_odds)
+    state.log_odds = max(-20.0, min(20.0, (
+        DECAY * (lo if lo is not None else _logit(state.prior))
+        + GAIN * accum + force)))
+    state.bars_judged = (_count(state.bars_judged) or 0) + 1
     state.last_evidence = list(evidence)
     movers.sort(key=lambda m: -abs(m["contribution"]))
     state.last_movers = movers
@@ -417,6 +517,8 @@ def rejudge(state: ValidityState, evidence: list,
         movers=movers, evidence=list(evidence), detail="")
     verdict.detail = (verdict.keep_detail() if verdict.alive
                       else verdict.kill_detail())
+    if not isinstance(state.history, list):
+        state.history = []
     state.history.append({
         "bars_judged": state.bars_judged,
         "conviction": round(conv, 4),
@@ -449,7 +551,8 @@ _PRODUCERS: list = []
 
 
 def register_producer(fn):
-    _PRODUCERS.append(fn)
+    if callable(fn):
+        _PRODUCERS.append(fn)
     return fn
 
 
@@ -461,27 +564,42 @@ def gather_evidence(ctx: dict) -> list:
     """Every registered producer reads the current context.
     A producer that crashes abstains — a failed read is not
     evidence against the setup."""
+    if not isinstance(ctx, dict):
+        return []
     out: list = []
-    for fn in _PRODUCERS:
+    for fn in tuple(_PRODUCERS):
         try:
             ev = fn(ctx)
         except Exception:  # noqa: BLE001 — producer abstains;
             # a crashed read is not evidence against the setup
             ev = None
-        if ev is not None:
+        if isinstance(ev, Evidence):
             out.append(ev)
-    out.extend(ctx.get("extra") or [])
+    extra = ctx.get("extra")
+    if isinstance(extra, (list, tuple)):
+        out.extend(e for e in extra if isinstance(e, Evidence))
     return out
 
 
 def _arr(frame: dict, key: str):
-    v = frame.get(key) if frame else None
-    if v is None:
+    """Sound price array or absent: one corrupt bar (NaN/inf/
+    negative/bool/string) voids the read — an inf close read
+    as full bias support, a NaN high as neutral structure."""
+    v = frame.get(key) if isinstance(frame, dict) else None
+    if v is None or isinstance(v, (str, bytes, dict)):
         return None
     try:
-        return [float(x) for x in v]
-    except (TypeError, ValueError):
+        vals = [_pos(x) for x in v]
+    except TypeError:
         return None
+    if not vals or any(x is None for x in vals):
+        return None
+    return vals
+
+
+def _frames(ctx: dict) -> dict:
+    f = ctx.get("frames")
+    return f if isinstance(f, dict) else {}
 
 
 def _ema(vals: list, n: int) -> float | None:
@@ -498,8 +616,10 @@ def _ema(vals: list, n: int) -> float | None:
 def _bias_alignment(ctx: dict):
     """Higher-TF bias vs the setup's direction, graded per TF:
     price vs EMA200 and EMA50-vs-EMA200 on D1/H4/H1."""
-    frames = ctx.get("frames") or {}
-    d = int(ctx["direction"])
+    frames = _frames(ctx)
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
     # HTF only: entry-TF bias deteriorates precisely as price
     # pulls back into a resting limit — that deterioration is
     # the fill mechanism, not the thesis dying.  The thesis
@@ -513,7 +633,9 @@ def _bias_alignment(ctx: dict):
         e200 = _ema(closes, 200)
         if e50 is None or e200 is None:
             continue
-        atr = float(ctx.get("atr") or 0.0) or 1.0
+        atr = _atr(ctx)
+        if atr is None:
+            return None
         pos = max(-1.0, min(1.0, (closes[-1] - e200) / (2.0 * atr)))
         trend = max(-1.0, min(1.0, (e50 - e200) / (2.0 * atr)))
         reads.append((w, d * (0.6 * pos + 0.4 * trend), tf))
@@ -532,14 +654,17 @@ def _structure(ctx: dict):
     progression.  Entry-clock structure against the setup is
     the pullback that fills a resting limit, not evidence the
     thesis died."""
-    frames = ctx.get("frames") or {}
+    frames = _frames(ctx)
     tf = "H4" if frames.get("H4") else str(
         ctx.get("entry_tf") or "H1")
     frame = frames.get(tf) or frames.get("H1") or {}
     highs, lows = _arr(frame, "high"), _arr(frame, "low")
-    if not highs or not lows or len(highs) < 40:
+    if not highs or not lows or len(highs) < 40 \
+            or len(highs) != len(lows):
         return None
-    d = int(ctx["direction"])
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
     window = 60
     h, l = highs[-window:], lows[-window:]
     # Swing extremes in thirds: progression of highs and lows.
@@ -548,7 +673,9 @@ def _structure(ctx: dict):
                l[i * n // 3:(i + 1) * n // 3]) for i in range(3)]
     hh = [max(t[0]) for t in thirds]
     ll = [min(t[1]) for t in thirds]
-    atr = float(ctx.get("atr") or 0.0) or 1.0
+    atr = _atr(ctx)
+    if atr is None:
+        return None
     high_prog = (hh[2] - hh[0]) / (2.0 * atr)
     low_prog = (ll[2] - ll[0]) / (2.0 * atr)
     val = max(-1.0, min(1.0, d * 0.5 * (high_prog + low_prog)))
@@ -569,14 +696,18 @@ def _opposing_displacement(ctx: dict):
     direction is the trigger forming; against it, the breakout
     is failing.  ``kind`` in ctx selects the reading; absent
     kind reads as limit (the resting-order default)."""
-    frames = ctx.get("frames") or {}
+    frames = _frames(ctx)
     tf = str(ctx.get("entry_tf") or "H1")
     frame = frames.get(tf) or frames.get("H1") or {}
     o, c = _arr(frame, "open"), _arr(frame, "close")
-    if not o or not c or len(c) < 6:
+    if not o or not c or len(c) < 6 or len(o) != len(c):
         return None
-    d = int(ctx["direction"])
-    atr = float(ctx.get("atr") or 0.0) or 1.0
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
+    atr = _atr(ctx)
+    if atr is None:
+        return None
     bodies = [(c[i] - o[i]) / atr for i in range(len(c) - 5, len(c))]
     # Signed displacement in the setup's direction, recent
     # bars weighted heavier; opposing displacement is negative.
@@ -599,41 +730,45 @@ def _invalidation_breach(ctx: dict):
     """A close through the invalidation: overwhelming evidence.
     It enters with force so conviction collapses this bar —
     through the same arithmetic, journaled as evidence."""
-    inv = ctx.get("invalidation")
-    price = ctx.get("price")
+    inv = _pos(ctx.get("invalidation"))
+    price = _pos(ctx.get("price"))
     if inv is None or price is None:
         return None
-    d = int(ctx["direction"])
-    atr = float(ctx.get("atr") or 0.0) or 1.0
-    through = (float(inv) - float(price)) * d  # >0 = breached
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
+    atr = _atr(ctx)
+    if atr is None:
+        return None
+    level = _pos(ctx.get("level"))
+    if level is not None and (level - inv) * d <= 0:
+        return None  # invalidation not on the loss side
+    through = (inv - price) * d  # >0 = breached
     if through <= 0:
         # Traded through intraday but closed back: the
         # invalidation was touched by the market — strong
         # evidence against, mitigated by the close-back.
-        frames = ctx.get("frames") or {}
+        frames = _frames(ctx)
         frame = frames.get(str(ctx.get("entry_tf") or "H1")) \
             or {}
-        extreme = None
-        if d > 0 and frame.get("low") is not None \
-                and len(frame["low"]):
-            extreme = float(frame["low"][-1])
-        elif d < 0 and frame.get("high") is not None \
-                and len(frame["high"]):
-            extreme = float(frame["high"][-1])
+        lows = _arr(frame, "low")
+        highs = _arr(frame, "high")
+        extreme = (lows[-1] if d > 0 and lows else
+                   highs[-1] if d < 0 and highs else None)
         if extreme is not None and \
-                (float(inv) - extreme) * d > 0:
+                (inv - extreme) * d > 0:
             # Close Rule (owner 2026-10-15): a wick through
             # invalidation that closes back is a stop-hunt /
             # sweep reclaim, NOT a breach — only a CLOSE
             # beyond invalidates.  Graded mild evidence by
             # depth, never a force kill.
-            depth = (float(inv) - extreme) * d / atr
+            depth = (inv - extreme) * d / atr
             return Evidence(
                 "invalidation_breach",
                 -min(0.35, 0.1 + depth),
-                f"wick through invalidation {float(inv):.2f} "
+                f"wick through invalidation {inv:.2f} "
                 f"(extreme {extreme:.2f}), closed back "
-                f"{float(price):.2f} — sweep reclaim, "
+                f"{price:.2f} — sweep reclaim, "
                 "close rule holds")
         # Intact is neutral, not support: evidence is centered
         # so a quiet context holds conviction at the prior
@@ -641,12 +776,12 @@ def _invalidation_breach(ctx: dict):
         dist = -through / atr
         return Evidence(
             "invalidation_breach", 0.0,
-            f"invalidation {float(inv):.2f} intact "
+            f"invalidation {inv:.2f} intact "
             f"({dist:.1f} ATR away)")
     return Evidence(
         "invalidation_breach", -1.0,
-        f"close {float(price):.2f} through invalidation "
-        f"{float(inv):.2f}",
+        f"close {price:.2f} through invalidation "
+        f"{inv:.2f}",
         force=-4.0)
 
 
@@ -656,14 +791,21 @@ def _level_integrity(ctx: dict):
     far edge, graded by how far, argues the level is consumed;
     price respecting the zone argues it still holds."""
     zone = ctx.get("zone")
-    price = ctx.get("price")
-    if not zone or price is None:
+    price = _pos(ctx.get("price"))
+    if price is None or not isinstance(zone, (list, tuple)) \
+            or len(zone) != 2:
         return None
-    bottom, top = float(zone[0]), float(zone[1])
-    d = int(ctx["direction"])
-    atr = float(ctx.get("atr") or 0.0) or 1.0
+    bottom, top = _pos(zone[0]), _pos(zone[1])
+    if bottom is None or top is None or bottom >= top:
+        return None  # inverted/corrupt zone is absent
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
+    atr = _atr(ctx)
+    if atr is None:
+        return None
     far = bottom if d > 0 else top
-    through = (far - float(price)) * d
+    through = (far - price) * d
     if through > 0:
         # Graded by depth: a close a hair beyond the far
         # edge is weak evidence, not a force kill — force
@@ -672,10 +814,10 @@ def _level_integrity(ctx: dict):
         val = -min(1.0, 0.1 + depth)
         return Evidence(
             "level_integrity", val,
-            f"close {float(price):.2f} through zone far edge "
+            f"close {price:.2f} through zone far edge "
             f"{far:.2f} by {depth:.2f} ATR",
             force=-2.0 * min(1.0, depth))
-    inside = bottom <= float(price) <= top
+    inside = bottom <= price <= top
     return Evidence(
         "level_integrity", 0.1 if inside else 0.0,
         f"zone {bottom:.2f}-{top:.2f} intact"
@@ -689,7 +831,9 @@ def _zone_consumption(ctx: dict):
     touches = ctx.get("touches")
     if touches is None:
         return None
-    t = int(touches)
+    t = _count(touches)
+    if t is None:
+        return None
     if t <= 0:
         return Evidence("zone_consumption", 0.0,
                         "zone untested since placement")
@@ -704,31 +848,35 @@ def _distance_approach(ctx: dict):
     toward the level in an orderly pullback supports waiting;
     price running away toward the target without filling
     (opportunity consumed) or drifting far argues against."""
-    price, level = ctx.get("price"), ctx.get("level")
+    price, level = _pos(ctx.get("price")), _pos(ctx.get("level"))
     if price is None or level is None:
         return None
-    d = int(ctx["direction"])
-    atr = float(ctx.get("atr") or 0.0) or 1.0
-    dist = abs(float(price) - float(level)) / atr
-    frames = ctx.get("frames") or {}
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
+    atr = _atr(ctx)
+    if atr is None:
+        return None
+    dist = abs(price - level) / atr
+    frames = _frames(ctx)
     tf = str(ctx.get("entry_tf") or "H1")
     closes = _arr(frames.get(tf) or frames.get("H1") or {},
                   "close")
     approach = 0.0
     if closes and len(closes) >= 6:
         # Movement toward the level over recent bars, in ATR.
-        toward = (abs(closes[-6] - float(level))
-                  - abs(closes[-1] - float(level))) / atr
+        toward = (abs(closes[-6] - level)
+                  - abs(closes[-1] - level)) / atr
         approach = max(-1.0, min(1.0, toward))
-    target = ctx.get("target")
+    target = _pos(ctx.get("target"))
     consumed = 0.0
-    if target is not None:
+    if target is not None and (target - level) * d > 0:
         # Price already travelled most of the way to target
         # without us: the move the setup wanted is happening
         # without the fill.
-        span = abs(float(target) - float(level))
+        span = abs(target - level)
         if span > 0:
-            travelled = (float(price) - float(level)) * d / span
+            travelled = (price - level) * d / span
             consumed = max(0.0, min(1.0, travelled))
     val = 0.5 * approach - 0.7 * consumed
     if dist > 3.0:
@@ -747,7 +895,9 @@ def _session(ctx: dict):
     hour = ctx.get("hour_utc")
     if hour is None:
         return None
-    h = int(hour) % 24
+    h = _count(hour)
+    if h is None or h > 23:
+        return None  # 24+ is not a wrapped session read
     if 12 <= h < 16:
         val, name = 0.5, "London/NY overlap"
     elif 7 <= h < 12:
@@ -767,18 +917,20 @@ def _volatility(ctx: dict):
     supports; expansion against it argues the move is the
     other side's.  Caller supplies atr_ratio (current ATR vs
     its own recent mean) and recent signed move."""
-    ratio = ctx.get("atr_ratio")
-    if ratio is None or not math.isfinite(float(ratio)):
+    ratio = _pos(ctx.get("atr_ratio"))
+    if ratio is None:
         return None
-    move = float(ctx.get("recent_move_atr") or 0.0)
-    if not math.isfinite(move):
+    move = _fin(ctx.get("recent_move_atr", 0.0))
+    if move is None:
         return None
-    d = int(ctx["direction"])
-    expansion = max(-1.0, min(1.0, float(ratio) - 1.0))
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
+    expansion = max(-1.0, min(1.0, ratio - 1.0))
     val = expansion * max(-1.0, min(1.0, d * move))
     return Evidence(
         "volatility", val,
-        f"ATR ratio {float(ratio):.2f}, recent move "
+        f"ATR ratio {ratio:.2f}, recent move "
         f"{move:+.2f} ATR")
 
 
@@ -792,13 +944,15 @@ def _rescore(ctx: dict):
     if "current_score" not in ctx:
         return None
     cur = ctx.get("current_score")
-    floor = float(ctx.get("score_floor") or 0.0)
+    floor = _fin(ctx.get("score_floor", 0.0))
+    if floor is None or floor < 0:
+        return None
     if cur is None:
         return Evidence(
             "rescore", -0.7,
             "playbook no longer emits this setup at this level")
-    cur = float(cur)
-    if not math.isfinite(cur) or not math.isfinite(floor):
+    cur = _fin(cur)
+    if cur is None or cur < 0:
         return None
     if floor > 0:
         val = max(-1.0, min(1.0, (cur - floor) / max(floor, 1.0)
@@ -816,7 +970,12 @@ def _regime(ctx: dict):
     rd = ctx.get("regime_direction")
     if rd is None:
         return None
-    d = int(ctx["direction"])
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
+    rd = _fin(rd)
+    if rd not in (-1.0, 0.0, 1.0):
+        return None
     rd = int(rd)
     if rd == 0:
         return Evidence("regime", -0.2,
@@ -834,7 +993,9 @@ def _absorption(ctx: dict):
     bars = ctx.get("bars_in_zone")
     if bars is None:
         return None
-    b = int(bars)
+    b = _count(bars)
+    if b is None:
+        return None
     if b <= 0:
         return None
     val = -min(0.9, 0.18 * b)
@@ -849,19 +1010,23 @@ def _candle_patterns(ctx: dict):
     measured weights (live/candle_evidence.py): earners argue
     for, inverts argue against, noise is absent.  Never a
     gate — one weighted read among the producers."""
-    frames = ctx.get("frames") or {}
+    frames = _frames(ctx)
     tf = str(ctx.get("entry_tf") or "")
     frame = frames.get(tf) or {}
     o, h = _arr(frame, "open"), _arr(frame, "high")
     low, c = _arr(frame, "low"), _arr(frame, "close")
-    if not o or not h or not low or not c or len(c) < 6:
+    if not o or not h or not low or not c or len(c) < 6 \
+            or not (len(o) == len(h) == len(low) == len(c)):
         return None
     try:
         from ..live.candle_evidence import candle_value
         from ..live.candle_taxonomy import patterns_at
-        pats = patterns_at(o, h, low, c,
-                           float(ctx.get("atr") or 0.0), len(c) - 1)
-        val, detail = candle_value(tf, pats, int(ctx["direction"]))
+        atr = _atr(ctx)
+        d = _dir(ctx.get("direction"))
+        if atr is None or d is None:
+            return None
+        pats = patterns_at(o, h, low, c, atr, len(c) - 1)
+        val, detail = candle_value(tf, pats, d)
     except Exception:  # noqa: BLE001 — read abstains on failure
         return None
     if not detail:
@@ -874,8 +1039,8 @@ def _age(ctx: dict):
     """Age is evidence with value exactly zero, forever.
     Recorded so the journal shows time-in-force; it never
     argues, never learns a voice, never kills."""
-    age = ctx.get("age_bars")
+    age = _count(ctx.get("age_bars"))
     if age is None:
         return None
     return Evidence("age", 0.0,
-                    f"{int(age)} bars resting (evidence only)")
+                    f"{age} bars resting (evidence only)")
