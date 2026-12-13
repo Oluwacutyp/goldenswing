@@ -31,7 +31,6 @@ stop path.
 """
 from __future__ import annotations
 
-import json
 from datetime import timezone
 from pathlib import Path
 
@@ -47,6 +46,7 @@ from .signal_model import (
     admit_level_bounds,
     chart_targets,
 )
+from .safe_json import clean_bar_dicts, dumps_for_html
 from .studies import asof_align, study_levels, study_series
 
 LWC_VERSION = "5.0.8"
@@ -74,12 +74,11 @@ def lwc_js() -> str:
 
 
 def _json_for_html(obj) -> str:
-    """JSON safe to embed in a <script> block (same rule as the
-    signal view's: <, >, & escaped so data can never break out)."""
-    return (json.dumps(obj)
-            .replace("&", "\\u0026")
-            .replace("<", "\\u003c")
-            .replace(">", "\\u003e"))
+    """Strict JSON safe to embed in a <script> block — the shared
+    seam (charts.safe_json): non-finite values sanitize to null
+    instead of emitting NaN/Infinity tokens JSON.parse throws
+    on, and <, >, & are escaped so data can never break out."""
+    return dumps_for_html(obj)
 
 
 def _fmt(x: float) -> str:
@@ -318,6 +317,7 @@ function build(el, cfg, opts){
                              && !cfg.volumePane)
                       ? 0.21 : 0.05}});
   const addLine = function(L){
+    if (!isFinite(L.price)) return null;
     const pl = candle.createPriceLine({
       price: L.price, color: L.color, lineWidth: L.width || 2,
       lineStyle: L.style || 0, lineVisible: true,
@@ -382,7 +382,8 @@ function build(el, cfg, opts){
   out.setMarkers = function(markers){
     if (out.markersApi){ out.markersApi.detach(); out.markersApi = null; }
     if (markers && markers.length){
-      const sorted = markers.slice().sort(function(a, b){
+      const sorted = markers.filter(function(m){
+        return isFinite(m.time); }).slice().sort(function(a, b){
         return a.time - b.time; });
       out.markersApi = LWC.createSeriesMarkers(candle, sorted);
     }
@@ -412,10 +413,14 @@ _DOWN_RGBA = "rgba(239,83,80,{})"
 
 
 def _bars_json(view) -> list:
-    return [{"time": _epoch(ts),
-             "open": float(r["open"]), "high": float(r["high"]),
-             "low": float(r["low"]), "close": float(r["close"])}
-            for ts, r in view.iterrows()]
+    # Cleaned at construction: a corrupt bar is dropped, never
+    # drawn; duplicate times keep the last read; ascending —
+    # LWC setData requires all three.
+    return clean_bar_dicts(
+        [{"time": _epoch(ts),
+          "open": float(r["open"]), "high": float(r["high"]),
+          "low": float(r["low"]), "close": float(r["close"])}
+         for ts, r in view.iterrows()])
 
 
 def _volume_json(view):
@@ -425,13 +430,15 @@ def _volume_json(view):
     vol = view["volume"].to_numpy(dtype=float)
     if not np.isfinite(vol).any() or float(np.nanmax(vol)) <= 0:
         return None
-    out = []
+    by_time = {}
     for (ts, r), v in zip(view.iterrows(), vol):
+        if not np.isfinite(v) or v < 0:
+            continue
         up = float(r["close"]) >= float(r["open"])
-        out.append({"time": _epoch(ts), "value": float(v),
-                    "color": (_UP_RGBA if up else _DOWN_RGBA).format(
-                        0.55)})
-    return out
+        by_time[_epoch(ts)] = {
+            "time": _epoch(ts), "value": float(v),
+            "color": (_UP_RGBA if up else _DOWN_RGBA).format(0.55)}
+    return [by_time[t] for t in sorted(by_time)] or None
 
 
 def _view_times(view) -> list:
@@ -447,7 +454,11 @@ def _price_range(view, candidates, *, mult: float = 1.6):
     caller's edge tags, never an axis stretch."""
     lows = view["low"].to_numpy(dtype=float)
     highs = view["high"].to_numpy(dtype=float)
-    lo, hi = float(np.nanmin(lows)), float(np.nanmax(highs))
+    lows = lows[np.isfinite(lows)]
+    highs = highs[np.isfinite(highs)]
+    if not len(lows) or not len(highs):
+        return None
+    lo, hi = float(lows.min()), float(highs.max())
     lo, hi = admit_level_bounds(lo, hi, candidates, mult=mult)
     pad = 0.05 * max(hi - lo, 1e-9)
     return lo - pad, hi + pad
@@ -463,8 +474,14 @@ def _split_lines(lines: list, price_range) -> tuple:
     and chip is still drawn; the values are all named once, in
     one readable string instead of a smeared pile — the cluster
     case is real: TP1/TP2 0.1 apart on ticket 540274935)."""
-    lo, hi = price_range
     inside, tags = [], []
+    lines = [ln for ln in lines
+             if isinstance(ln.get("price"), (int, float))
+             and ln["price"] == ln["price"]
+             and abs(ln["price"]) != float("inf")]
+    if not price_range:
+        return lines, tags
+    lo, hi = price_range
     for ln in lines:
         if ln["price"] < lo:
             tags.append({"price": ln["price"], "edge": "bottom",
@@ -650,7 +667,7 @@ def _trade_cfg(frame, lc, *, tf_label: str) -> dict:
         "bars": _bars_json(view), "volume": _volume_json(view),
         "lines": inside, "lineSeries": step_series,
         "bands": bands, "timeBands": [], "markers": markers,
-        "edgeTags": tags, "priceRange": [rng[0], rng[1]],
+        "edgeTags": tags, "priceRange": list(rng) if rng else None,
         "header": {"role": f"A · Trade — fill overview · {tf_label}"
                            f" · {arrow}",
                    "arrow": arrow},
@@ -725,7 +742,7 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
             pts = []
             prev = None
             for t, v in zip(times, values):
-                if v != v:  # NaN — the study has not started
+                if not np.isfinite(v):  # not started / corrupt
                     continue
                 pts.append({"time": t, "value": float(v),
                             "color": "#26a69a" if prev is None
@@ -742,7 +759,8 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
             aligned = asof_align(src.index, comp_values,
                                  view.index)
             pts = [{"time": t, "value": float(v)}
-                   for t, v in zip(times, aligned) if v == v]
+                   for t, v in zip(times, aligned)
+                   if np.isfinite(v)]
             if not pts:
                 continue
             aux.append({"points": pts,
@@ -971,7 +989,7 @@ def _context_cfg(h1, ctx, lc, *, window: int = 120,
         "bars": _bars_json(view), "volume": _volume_json(view),
         "lines": inside, "lineSeries": aux, "bands": bands,
         "timeBands": [], "markers": markers, "edgeTags": tags,
-        "priceRange": [rng[0], rng[1]],
+        "priceRange": list(rng) if rng else None,
         "header": {"role": title, "arrow": ""},
         "ledger": ledger + study_ledger,
         "subSeries": sub,
@@ -1109,7 +1127,7 @@ def _entry_cfg(frame, es, lc, *, tf_label: str,
         "bars": _bars_json(view), "volume": _volume_json(view),
         "lines": inside, "lineSeries": aux, "bands": bands,
         "timeBands": [], "markers": markers, "edgeTags": tags,
-        "priceRange": [rng[0], rng[1]],
+        "priceRange": list(rng) if rng else None,
         "header": {"role": f"C · {tf_label} — entry precision",
                    "arrow": ""},
         "ledger": ledger,

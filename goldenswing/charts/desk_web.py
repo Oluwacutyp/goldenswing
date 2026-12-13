@@ -39,7 +39,8 @@ as a result.
 from __future__ import annotations
 
 import html
-import json
+
+from .safe_json import dumps_strict
 
 _CSS = """
 :root{--bg:#0b0e13;--panel:#12161f;--edge:#232a38;--text:#e8ecf3;
@@ -129,7 +130,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                      stats.get("by_risk_class") or {})
         + _split_table("Expectancy by playbook",
                        stats.get("by_playbook") or {}))
-    payload = html.escape(json.dumps(stats, sort_keys=True))
+    payload = html.escape(dumps_strict(stats, sort_keys=True))
     day_line = f" · {html.escape(day)}" if day else ""
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">

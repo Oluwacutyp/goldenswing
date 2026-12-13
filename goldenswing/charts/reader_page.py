@@ -27,10 +27,11 @@ The compiled ``reader_chart.js`` is checked in beside
 from __future__ import annotations
 
 import html
-import json
+import math
 from pathlib import Path
 
 from ..features.divergence import rsi_wilder
+from .safe_json import clean_bar_dicts, dumps_for_html
 
 _ASSETS = Path(__file__).resolve().parent / "assets"
 _LWC_BUNDLE = _ASSETS / "lightweight-charts.standalone.production.js"
@@ -91,13 +92,17 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                 "close": float(row["close"]),
                 "volume": float(row.get("volume", 0.0) or 0.0),
             })
+    raw_times = times
+    bars = clean_bar_dicts(bars)
+    times = [b["time"] for b in bars]
     # RSI(14) on the entry clock's closes (data, not rendering).
     rsi = []
     if frame is not None and len(frame) > RSI_PERIOD:
         closes = frame["close"].to_numpy(dtype=float)[-MAX_BARS:]
         values = rsi_wilder(closes, RSI_PERIOD)
         rsi = [{"time": int(t), "value": round(float(v), 1)}
-               for t, v in zip(times[-len(values):], values)]
+               for t, v in zip(raw_times[-len(values):], values)
+               if math.isfinite(v)]
     # Fib from the entry clock's read.
     fib = []
     entry_read = (reads or {}).get(entry_clock)
@@ -224,7 +229,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         reader_js = _READER_JS.read_text(encoding="utf-8")
     except OSError:
         return None
-    model_json = json.dumps(model, separators=(",", ":"))
+    model_json = dumps_for_html(model, separators=(",", ":"))
     title = html.escape(str(model.get("title") or "reader chart"))
     note = html.escape(str(model.get("note") or ""))
     reader_html = _reader_html(model.get("reader"))

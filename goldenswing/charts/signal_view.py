@@ -40,10 +40,10 @@ JetBrains Mono stack), distinct from the signal web's serif display.
 from __future__ import annotations
 
 import html as _html
-import json
 import math
 
 from ..reader import session_timeframes as sessions  # Step 3: DST-aware authority (was fixed-UTC sessions)
+from .safe_json import clean_bar_rows, dumps_for_html
 from .signal_model import (  # Step 7: one shared signal-view model
     chart_targets,
     effective_r,
@@ -56,12 +56,12 @@ _BARS_CAP = 500
 
 
 def _json_for_html(obj) -> str:
-    """JSON safe to embed in a <script> block: <, >, & escaped so a
-    payload string can never break out of the block."""
-    return (json.dumps(obj)
-            .replace("&", "\\u0026")
-            .replace("<", "\\u003c")
-            .replace(">", "\\u003e"))
+    """Strict JSON safe to embed in a <script> block — the shared
+    seam (charts.safe_json): non-finite values sanitize to null
+    instead of NaN/Infinity tokens JSON.parse throws on, and
+    <, >, & are escaped so a payload string can never break
+    out of the block."""
+    return dumps_for_html(obj)
 
 
 def _fmt(x: float) -> str:
@@ -81,7 +81,9 @@ def _bars_for_json(frame) -> list:
                          float(row["low"]), float(row["close"]), vol])
         except Exception:
             continue
-    return rows
+    # Corrupt bars dropped, duplicates keep the last read,
+    # ascending — LWC setData requires all three.
+    return clean_bar_rows(rows)
 
 
 def _session_spans(frame) -> list:

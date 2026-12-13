@@ -2,7 +2,7 @@
 
 One consolidated trading desk for XAUUSD. **MT5 is the source of
 truth** — prices, bars, ticks, volumes, account, and positions all
-come from the MT5 terminal. The registered playbooks (106,
+come from the MT5 terminal. The registered playbooks (105,
 below) keep their own identities and methodologies; one desk
 evaluates every opportunity,
 one judgment (fixed code — no LLM in the live decision path) decides,
@@ -199,7 +199,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 
 - `scripts/run_mt5.py` — supervisor + engine entry.
 - `goldenswing/execution/mt5_runner.py` — the engine loop.
-- `goldenswing/execution/playbook_registry.py` — the 106.
+- `goldenswing/execution/playbook_registry.py` — the 105.
 - `goldenswing/execution/consolidated_desk.py` — the desk.
 - `goldenswing/execution/judgment.py` — fixed-code judgment.
 - `goldenswing/execution/census_reads.py`, `conviction.py`,
@@ -215,6 +215,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (5,333 test
-functions in 473 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (5,341 test
+functions in 474 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

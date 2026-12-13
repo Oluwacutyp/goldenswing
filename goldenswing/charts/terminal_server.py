@@ -75,6 +75,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlparse
 
 from ..reader import session_timeframes as sessions
+from .safe_json import clean_bar_rows, dumps_strict
 from .structure import measure_workspace, mtf_state
 from .terminal import build_terminal_page
 
@@ -137,7 +138,7 @@ def bars_to_rows(frame) -> list:
             rows.append(out)
         except Exception:
             continue
-    return rows
+    return clean_bar_rows(rows)
 
 
 def session_spans(frame) -> list:
@@ -198,7 +199,7 @@ def make_handler(provider, instrument: str):
             pass
 
         def _send_json(self, code: int, payload: dict) -> None:
-            body = json.dumps(payload).encode()
+            body = dumps_strict(payload).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

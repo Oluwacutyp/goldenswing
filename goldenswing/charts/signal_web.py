@@ -99,12 +99,13 @@ slice.
 from __future__ import annotations
 
 import html
-import json
+import math
 from pathlib import Path
 
 import pandas as pd
 
 from ..features.divergence import rsi_wilder
+from .safe_json import clean_bar_dicts, dumps_for_html
 from .structure import (
     label_swings,
     measure_workspace,
@@ -209,7 +210,9 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
         closes = frame["close"].to_numpy(dtype=float)[-MAX_BARS:]
         values = rsi_wilder(closes, RSI_PERIOD)
         rsi = [{"time": int(t), "value": round(float(v), 1)}
-               for t, v in zip(times[-len(values):], values)]
+               for t, v in zip(times[-len(values):], values)
+               if math.isfinite(v)]
+    bars = clean_bar_dicts(bars)
     return {"tf": tf, "bars": bars, "rsi": rsi,
             "last_close": bars[-1]["close"] if bars else None,
             "last_time": bars[-1]["time"] if bars else None}
@@ -1058,14 +1061,15 @@ def build_signal_web_page(model: dict) -> str:
     h1 = model["h1"]
     page = _PAGE_TEMPLATE
     page = page.replace("%%MODEL_JSON%%",
-                        json.dumps(model, separators=(",", ":")))
+                        dumps_for_html(model, separators=(",", ":")))
     page = page.replace("%%LWC%%", lwc)
     page = page.replace("%%SYMBOL%%", html.escape(model["symbol"]))
     page = page.replace("%%PLAYBOOK%%", html.escape(model["playbook"]))
     page = page.replace("%%AS_OF%%", html.escape(str(model["as_of"])))
     page = page.replace("%%N%%", str(s["n"]))
     page = page.replace("%%WINS%%", str(s["wins"]))
-    page = page.replace("%%VERDICT%%", model["verdict"])
+    page = page.replace("%%VERDICT%%",
+                        html.escape(str(model["verdict"])))
     page = page.replace("%%VERDICT_CLASS%%",
                         "take" if model["verdict"] == "TAKE" else "hold")
     page = page.replace("%%VERDICT_LINE%%",
