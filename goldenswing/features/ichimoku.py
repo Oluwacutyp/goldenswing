@@ -72,7 +72,10 @@ def _d1_cloud_loop(df: pd.DataFrame, cfg: FeatureConfig,
             bots.append(float("nan"))
             bulls.append(False)
     known_at = trading_day_close_ns(sub.index)
-    keys = (idx + bar_duration(idx)).to_numpy()
+    # int64-ns keys, same seam as the vector path: known_at is
+    # ns ints, so Timestamp keys raise TypeError in searchsorted
+    # (day-boundary change broke this loop fallback).
+    keys = idx.asi8 + bar_duration(idx).value
     pos_idx = np.searchsorted(known_at, keys, side="right") - 1
     close = ohlcv_arrays(df)["close"]
     positions, bullish = [], []
