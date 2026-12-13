@@ -91,13 +91,22 @@ class SymbolSpec:
 
     def risk_per_lot(self, stop_distance: float) -> float:
         """Money lost by 1.0 lot if price travels ``stop_distance``."""
-        if self.tick_size <= 0 or self.tick_value <= 0:
+        if not all(isinstance(v, (int, float))
+                   and not isinstance(v, bool) and math.isfinite(v)
+                   for v in (stop_distance, self.tick_size,
+                             self.tick_value)) \
+                or self.tick_size <= 0 or self.tick_value <= 0:
             return 0.0
         return abs(stop_distance) / self.tick_size * self.tick_value
 
     def money_for_move(self, distance: float, volume: float) -> float:
         """Money value of a price move of ``distance`` at ``volume``."""
-        if self.tick_size <= 0:
+        if not all(isinstance(v, (int, float))
+                   and not isinstance(v, bool) and math.isfinite(v)
+                   for v in (distance, volume, self.tick_size,
+                             self.tick_value)) \
+                or self.tick_size <= 0 or self.tick_value <= 0 \
+                or volume < 0:
             return 0.0
         return abs(distance) / self.tick_size * self.tick_value * volume
 
@@ -140,10 +149,12 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     # are all False, so without this leg a NaN balance/risk/entry
     # fell through to math.floor(NaN) and RAISED inside the order
     # path instead of refusing (sizing lane 2026-12-12).
-    if not all(math.isfinite(v) for v in
-               (balance, risk_pct, entry, stop, spec.tick_value,
-                spec.tick_size, spec.volume_min, spec.volume_max,
-                spec.volume_step)):
+    if not all(isinstance(v, (int, float))
+               and not isinstance(v, bool) and math.isfinite(v)
+               for v in (balance, risk_pct, entry, stop,
+                         spec.tick_value, spec.tick_size,
+                         spec.volume_min, spec.volume_max,
+                         spec.volume_step)):
         return SizingResult(0.0, 0.0, "non-finite sizing input refused")
     if balance <= 0:
         return SizingResult(0.0, 0.0, f"balance must be positive (got {balance})")
@@ -159,7 +170,15 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
                       f"({spec.tick_value}/{spec.tick_size})")
     budget = balance * risk_pct
     raw = budget / per_lot
-    step = spec.volume_step if spec.volume_step > 0 else spec.volume_min
+    # Degenerate volume rules refuse: step=0 with min=0 divided
+    # by zero; max < min emitted past the cap (sizing lane).
+    if spec.volume_min <= 0 or spec.volume_max < spec.volume_min \
+            or spec.volume_step <= 0:
+        return SizingResult(
+            0.0, 0.0, f"symbol {spec.name} has unusable volume "
+                      f"rules (min {spec.volume_min} max "
+                      f"{spec.volume_max} step {spec.volume_step})")
+    step = spec.volume_step
     # The 1e-9 epsilon only absorbs binary representation error
     # (0.29/0.01 == 28.999999999999996); it can never push a size UP
     # across a real step boundary.

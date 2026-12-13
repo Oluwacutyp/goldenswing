@@ -156,7 +156,21 @@ def desk_risk_cap(kelly_fraction: float, risk_pct: float) -> float:
     """The desk order's risk fraction: ``min(Kelly, 0.5%, the
     account risk cap)`` — the Rust 0.5% per-trade default is the
     desk-level binding cap; the account cap still applies."""
-    return min(kelly_fraction, DESK_RISK_CAP, risk_pct)
+    # Degenerate inputs cap at zero, never NaN/negative: min()
+    # with a NaN operand returns the NaN, which sized straight
+    # into risk_money (sizing lane 2026-12-13).
+    vals = []
+    for v in (kelly_fraction, risk_pct):
+        if isinstance(v, bool):
+            return 0.0
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(f) or f <= 0:
+            return 0.0
+        vals.append(f)
+    return min(vals[0], DESK_RISK_CAP, vals[1])
 
 
 def daily_loss_state(day_pnl_pct: float) -> dict:
@@ -166,6 +180,14 @@ def daily_loss_state(day_pnl_pct: float) -> dict:
     daily drawdown the sole account-level hard halt.  The 3% is
     recorded here so the desk can warn on it, and the 15% halt is
     the only halt this returns."""
+    if isinstance(day_pnl_pct, bool) or not isinstance(
+            day_pnl_pct, (int, float)) \
+            or not math.isfinite(day_pnl_pct):
+        # Unreadable day P&L halts: NaN previously read as
+        # "inside the 3% warning threshold" (sizing lane).
+        return {"halt": True, "warning": True,
+                "reason": "daily loss unreadable (non-finite) — "
+                          "halted fail-closed"}
     if day_pnl_pct <= -15.0:
         return {"halt": True, "warning": True,
                 "reason": (

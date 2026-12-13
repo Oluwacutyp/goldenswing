@@ -79,8 +79,25 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     # Non-finite inputs skip: NaN equity previously read as
     # pct=NaN, exceeds_allowance=False and ACCEPTED the minimum
     # against an unreadable account.
-    if not all(math.isfinite(v) for v in
-               (sl_distance, target_risk, equity)) or equity <= 0:
+    mode = str(mode or "").upper()
+    # Margin/open-trade reads are part of the shield: a NaN free
+    # margin previously compared False against every threshold
+    # and ACCEPTED with the shield unreadable; NaN open_trades
+    # bypassed the one-trade fast-growth guard; lowercase mode
+    # bypassed both (sizing lane 2026-12-13).
+    _shield_bad = any(
+        v is not None and (isinstance(v, bool)
+                           or not isinstance(v, (int, float))
+                           or not math.isfinite(v) or v < 0)
+        for v in (free_margin, margin_required)) or (
+        mode in FAST_GROWTH_MODES and (
+            isinstance(open_trades, bool)
+            or not isinstance(open_trades, int) or open_trades < 0))
+    if _shield_bad or not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v)
+            for v in (sl_distance, target_risk, equity)) \
+            or equity <= 0 or sl_distance <= 0 or target_risk < 0:
         return {"decision": "skip", "lots": 0.0, "min_risk": 0.0,
                 "min_risk_pct": float("inf"),
                 "target_risk": target_risk, "mode": mode,

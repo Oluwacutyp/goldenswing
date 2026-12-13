@@ -311,10 +311,12 @@ def size_for_trade(*, balance: float, risk_pct: float,
     sizing is standard (Turtle 1% per 1N — Part D #9).
     Returns 0.0 for a degenerate stop.
     """
+    if not all(isinstance(v, (int, float))
+               and not isinstance(v, bool) and math.isfinite(v)
+               for v in (balance, risk_pct, entry, stop)):
+        return 0.0
     dist = abs(entry - stop)
-    if dist <= 0 or balance <= 0 or risk_pct <= 0 or not all(
-            math.isfinite(v)
-            for v in (balance, risk_pct, entry, stop)):
+    if dist <= 0 or balance <= 0 or risk_pct <= 0 or risk_pct > 1:
         return 0.0
     return (balance * risk_pct) / dist
 

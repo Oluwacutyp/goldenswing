@@ -94,10 +94,19 @@ FRICTION_FRAC = Decimal("0.05")
 def D(x) -> Decimal:
     """The ONLY Decimal constructor in the sizing path: via str(),
     so a float input contributes its decimal repr, not its binary
-    expansion."""
-    if isinstance(x, Decimal):
-        return x
-    return Decimal(str(x))
+    expansion.  Bool/None/non-finite/unparseable raise ValueError:
+    Decimal('nan') comparisons are all False, so a NaN that slips
+    through reads as neither <= 0 nor > 0 and poisons every
+    downstream comparison (sizing lane 2026-12-13)."""
+    if isinstance(x, bool) or x is None:
+        raise ValueError(f"not a sizing number: {x!r}")
+    try:
+        out = x if isinstance(x, Decimal) else Decimal(str(x))
+    except Exception as exc:
+        raise ValueError(f"not a sizing number: {x!r}") from exc
+    if not out.is_finite():
+        raise ValueError(f"non-finite sizing number: {x!r}")
+    return out
 
 
 @dataclass(frozen=True)
@@ -120,6 +129,7 @@ class VolumeConstraints:
 def quantize_down(raw: Decimal, step: Decimal) -> Decimal:
     """Floor ``raw`` to a whole number of steps (integer step-count
     arithmetic — exact in Decimal for any step)."""
+    raw, step = D(raw), D(step)
     if step <= 0:
         raise ValueError(f"volume step must be positive, got {step}")
     steps = (raw / step).to_integral_value(rounding=ROUND_FLOOR)
@@ -162,7 +172,7 @@ class SizingResult:
 
 def size_for_risk(risk_money, stop_distance, spec, *,
                   constraints: VolumeConstraints | None = None,
-                  open_volume=Decimal("0")) -> SizingResult:
+                  open_volume=Decimal(0)) -> SizingResult:
     """Lots for one layer: risk_money / (stop ticks * tick value),
     step-quantized down, limit- and min-checked.
 
@@ -175,14 +185,29 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     engine trades, never abandons.  The caller journals the flag
     and the estimated stop exposure on every such record.
     """
-    cons = constraints or VolumeConstraints.from_spec(spec)
-    risk_money = D(risk_money)
-    stop_distance = D(stop_distance)
-    tick_size = D(spec.tick_size)
-    tick_value = D(spec.tick_value)
-    zero = Decimal("0")
+    zero = Decimal(0)
+    try:
+        cons = constraints or VolumeConstraints.from_spec(spec)
+        risk_money = D(risk_money)
+        stop_distance = D(stop_distance)
+        tick_size = D(spec.tick_size)
+        tick_value = D(spec.tick_value)
+        open_vol = D(open_volume)
+        cons = VolumeConstraints(
+            D(cons.min_volume), D(cons.max_volume), D(cons.step),
+            D(cons.limit) if cons.limit is not None else None)
+    except Exception:  # noqa: BLE001 - unreadable input declines
+        return SizingResult("decline_nonpositive", None, zero,
+                            zero, zero, zero)
+    # Degenerate broker constraints decline, never emit: min > max
+    # previously floored UP past VOLUME_MAX (60 lots on a 50 cap),
+    # inf risk sized at the cap, inf stop floored to the minimum
+    # with infinite realized risk (sizing lane 2026-12-13).
     if risk_money <= 0 or stop_distance <= 0 or tick_size <= 0 \
-            or tick_value <= 0:
+            or tick_value <= 0 or cons.min_volume <= 0 \
+            or cons.max_volume < cons.min_volume or cons.step <= 0 \
+            or (cons.limit is not None and cons.limit < 0) \
+            or open_vol < 0:
         return SizingResult("decline_nonpositive", None, zero,
                             risk_money, zero, zero)
     ticks = stop_distance / tick_size
@@ -191,7 +216,7 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     if lots > cons.max_volume:
         lots = quantize_down(cons.max_volume, cons.step)
     if cons.limit is not None and cons.limit > 0:
-        allowed = cons.limit - D(open_volume)
+        allowed = cons.limit - open_vol
         if lots > allowed:
             lots = quantize_down(allowed, cons.step) \
                 if allowed > 0 else zero
@@ -248,11 +273,45 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     # are skipped and counted, never raised on: a journal row the
     # sizer cannot read must not crash the order path, and must
     # not silently dilute the population either.
+    # Degenerate parameters sanitize to the documented defaults,
+    # never propagate: cold_start=inf/NaN previously returned an
+    # infinite/NaN fraction straight into risk_money, floor=NaN
+    # poisoned the clamp, kelly_mult=inf floored a positive edge
+    # (sizing lane 2026-12-13).  The cap always binds, cold start
+    # included; floor above cap yields to the cap.
+    def _param(v, default):
+        if isinstance(v, bool):
+            return default
+        try:
+            out = float(v)
+        except (TypeError, ValueError):
+            return default
+        return out if math.isfinite(out) else default
+    floor = _param(floor, 0.005)
+    if floor < 0:
+        floor = 0.005
+    cap = _param(cap, floor)
+    if cap <= 0:
+        cap = floor
+    cap = min(cap, 1.0)
+    floor = min(floor, cap)
+    cold_start = min(max(_param(cold_start, 0.01), floor), cap)
+    kelly_mult = _param(kelly_mult, 0.25)
+    if kelly_mult <= 0:
+        kelly_mult = 0.25
+    kelly_mult = min(kelly_mult, 1.0)
+    if isinstance(min_n, bool) or not isinstance(min_n, int) \
+            or min_n < 1:
+        min_n = 20
     usable = []
     skipped = 0
-    for r in rows:
+    for r in rows or []:
         try:
-            value = float(r["r_net"])
+            raw_r = r["r_net"]
+            if isinstance(raw_r, bool) or not isinstance(
+                    raw_r, (int, float, Decimal)):
+                raise TypeError("r_net not numeric")
+            value = float(raw_r)
         except (KeyError, TypeError, ValueError):
             skipped += 1
             continue
@@ -317,7 +376,7 @@ class _PoolLayer:
     def raw_risk(self) -> Decimal:
         dist = (self.entry - self.stop) * D(self.direction)
         if dist <= 0:
-            return Decimal("0")
+            return Decimal(0)
         return self.lots * (dist / self.tick_size) * self.tick_value
 
 
@@ -326,19 +385,31 @@ class RiskPool:
 
     def __init__(self, budget, *,
                  friction_frac: Decimal = FRICTION_FRAC) -> None:
-        self.budget = D(budget)
-        self.friction_frac = D(friction_frac)
+        # Degenerate budget = zero envelope (every authorize
+        # refuses, fail-closed); degenerate friction = the
+        # documented default, clamped to [0, 1] — friction=inf
+        # previously drove consumption to -inf, minting infinite
+        # headroom (sizing lane 2026-12-13).
+        try:
+            self.budget = max(Decimal(0), D(budget))
+        except ValueError:
+            self.budget = Decimal(0)
+        try:
+            self.friction_frac = min(
+                Decimal(1), max(Decimal(0), D(friction_frac)))
+        except ValueError:
+            self.friction_frac = FRICTION_FRAC
         self._layers: dict[str, _PoolLayer] = {}
 
     # ------------------------------------------------ reads
     def consumption(self) -> Decimal:
-        total = Decimal("0")
+        total = Decimal(0)
         for layer in self._layers.values():
             total += layer.accounted
-        return max(Decimal("0"), total)
+        return max(Decimal(0), total)
 
     def headroom(self) -> Decimal:
-        return max(Decimal("0"), self.budget - self.consumption())
+        return max(Decimal(0), self.budget - self.consumption())
 
     def layer_ids(self) -> list[str]:
         return list(self._layers)
@@ -367,20 +438,25 @@ class RiskPool:
         # +/-1) book nothing.
         if str(layer_id) in self._layers:
             return False
+        # Direction exactly +/-1: int(1.5) truncated to a long and
+        # int(True) booked as one.  Entry/stop must be positive
+        # prices; a stop already in profit (trailed/adopted) still
+        # books at zero raw risk — that is the ledger's design.
+        if isinstance(direction, bool) or direction not in (1, -1):
+            return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
-            direction_i = int(direction)
+            tick_size, tick_value = D(spec.tick_size), D(spec.tick_value)
         except Exception:  # noqa: BLE001 - unreadable layer books nothing
             return False
-        if direction_i not in (1, -1) or not lots_d.is_finite() \
-                or lots_d <= 0 or not entry_d.is_finite() \
-                or not stop_d.is_finite():
+        if lots_d <= 0 or entry_d <= 0 or stop_d <= 0 \
+                or tick_size <= 0 or tick_value <= 0:
             return False
         layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
-                           direction=direction_i,
-                           tick_size=D(spec.tick_size),
-                           tick_value=D(spec.tick_value),
-                           accounted=Decimal("0"))
+                           direction=int(direction),
+                           tick_size=tick_size,
+                           tick_value=tick_value,
+                           accounted=Decimal(0))
         layer.accounted = layer.raw_risk()
         if self.consumption() + layer.accounted > self.budget:
             return False
@@ -409,7 +485,7 @@ class RiskPool:
     def remove(self, layer_id: str) -> Decimal:
         """Close out a layer; returns the consumption released."""
         layer = self._layers.pop(str(layer_id), None)
-        return layer.accounted if layer is not None else Decimal("0")
+        return layer.accounted if layer is not None else Decimal(0)
 
     def resize_stop_distance(self, layer_id: str) -> Decimal:
         layer = self._layers[str(layer_id)]
