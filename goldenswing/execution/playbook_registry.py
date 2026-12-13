@@ -40,7 +40,8 @@ from ..playbooks import (AbcdLooseBiasPlaybook, AbcdStrictM15Playbook,
                          AuctionLVNTraversalPlaybook,
                          BreakerMidpointH1Playbook, FvgMidlineHierPlaybook,
                          KillzoneHierPlaybook,
-                         AuctionRejectionHierPlaybook,
+                         AuctionRejectionHierPlaybook, QmM5HierPlaybook,
+                         QmM15HierPlaybook, QmM15DailyHierPlaybook,
                          BreakerMidpointM15Playbook,
                          BreakerSeqPlaybook, DiamondDnPlaybook,
                          DoubleTopPlaybook,
@@ -677,6 +678,21 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  AuctionRejectionHierPlaybook,
                  "M15", ROUTE_NATIVE,
                  management_horizon="intraday"),
+    # QM/levels lane 2026-12-12: 6 bespoke QM/levels natives
+    # measured hierarchically, predeclared (scripts/
+    # qmlevels_hier_variants.py, spread-charged QM simulator).
+    # qm_m5 hier +0.371R n=325, qm_m15 hier +0.524R n=104,
+    # qm_m15_daily hier +0.254R n=66 — all both halves positive,
+    # exp above base. Registry 109 -> 112.
+    PlaybookSpec("qm_m5_hier", QmM5HierPlaybook,
+                 "M5", ROUTE_NATIVE,
+                 management_horizon="scalp", reversal=True),
+    PlaybookSpec("qm_m15_hier", QmM15HierPlaybook,
+                 "M15", ROUTE_NATIVE,
+                 management_horizon="scalp", reversal=True),
+    PlaybookSpec("qm_m15_daily_hier", QmM15DailyHierPlaybook,
+                 "M15", ROUTE_NATIVE,
+                 management_horizon="intraday", reversal=True),
     # Weakest lane 2026-12-12: fvg_limit earns only on H4
     # (+0.077R n=79 halves +0.006/+0.147 gate-passing;
     # H1/M15 negative).  Registry 64 -> 65.

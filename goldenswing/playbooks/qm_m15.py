@@ -62,7 +62,10 @@ class QMM15Playbook(QMPlaybookBase):
     # unmeasured — forward live-demo performance is the measurement.
     live_threshold = 0.0  # every qualifying touch is graded
     context_description = (
-        "UNVALIDATED (no backtest, no win rate, no context map yet). "
+        "MEASURED qmlevels lane 2026-12-12 on the real MT5 export "
+        "(spread charged): base +0.277R n=252 halves "
+        "+0.467/+0.087; D1+H4 EMA200 hierarchy +0.524R n=104 "
+        "(qm_m15_hier); counter-bias +0.048R h2 negative. "
         "M15 Quasimodo reversal: confirmed fractal pivots (swing_n=3), "
         "both legs >= 0.5 ATR, failed rally short of the head by "
         ">= 0.25 ATR, close through the neckline, first "

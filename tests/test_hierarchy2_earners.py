@@ -17,7 +17,7 @@ CLASSES = (SweepReversalHaHierPlaybook, InversionHierM1Playbook,
 def test_registered():
     for name in NEW:
         assert name in PLAYBOOK_NAMES
-    assert len(PLAYBOOK_NAMES) == 109  # families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 87
+    assert len(PLAYBOOK_NAMES) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 87
 
 
 def test_earner_contract_set_frames():

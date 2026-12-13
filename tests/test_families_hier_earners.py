@@ -17,7 +17,7 @@ from goldenswing.playbooks.registered_earners import AuctionRejectionHierPlayboo
 
 
 def test_registry_109_with_families_hier_earner():
-    assert len(PLAYBOOK_NAMES) == 109  # families lane +1 = 109
+    assert len(PLAYBOOK_NAMES) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 = 109
     assert "auction_rejection_hier" in PLAYBOOK_NAMES
     assert "auction_rejection_hier" in PLAYBOOK_EVIDENCE
 

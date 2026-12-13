@@ -224,7 +224,9 @@ def test_clean_levels_qm_fires():
     assert c.outcome.exit_reason == "data_end"
     assert c.outcome.exit_index == 50
     assert c.outcome.hold_bars == 19
-    assert c.outcome.r_net == pytest.approx(2.231, rel=0.01)
+    # qmlevels lane: spread 0.24/risk charged in _simulate
+    # (was gross 2.231; net 2.177).
+    assert c.outcome.r_net == pytest.approx(2.177, rel=0.01)
     assert c.context["head"] == pytest.approx(100.0)
     assert c.context["neckline"] == pytest.approx(111.0)
     assert c.context["qm_level"] == pytest.approx(104.0)

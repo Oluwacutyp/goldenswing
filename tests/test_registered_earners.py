@@ -61,6 +61,8 @@ OB_EARNERS = ("ob_midpoint_m15", "ob_midpoint_h1",
               "fvg_midline_hier", "killzone_hier",
               # Families lane +1 hierarchy-composed family earner.
               "auction_rejection_hier",
+              # QM/levels lane +3 hierarchy-composed QM earners.
+              "qm_m5_hier", "qm_m15_hier", "qm_m15_daily_hier",
               # Weakest lane: fvg_limit earns only on H4.
               "fvg_limit_h4",
               # Hierarchy lane: HTF bias -> setup -> LTF trigger.
@@ -95,7 +97,7 @@ CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
 
 
 def test_registry_57_earners_native_macd_absent():
-    assert len(PLAYBOOK_NAMES) == 109  # families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
     for name in EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
@@ -211,7 +213,7 @@ def test_mtf_pattern_clocks_and_no_duplicates():
         assert spec is not None and spec.route == ROUTE_NATIVE
         assert spec.native_tf == tf, (name, spec.native_tf)
     # Same family, different clocks coexist; H1 shapes once each.
-    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 109  # families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
+    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners
     for name in ("rectangle_dn_bias", "diamond_dn",
                  "abcd_loose_bias"):
         assert PLAYBOOK_NAMES.count(name) == 1

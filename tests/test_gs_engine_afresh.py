@@ -285,7 +285,7 @@ def test_full_warmup_status_order_on_fake_mt5(tmp_path, monkeypatch,
     # crafted frame's touch is evaluated, not deduped against the
     # warmup frame's cursor.
     frame = make_d1_frame().iloc[:1795]
-    runner._qm_d1_last_logged = -1
+    runner._qm_d1_last_logged = None  # ts cursor
     stats2: dict = {}
     # Live-close provenance: warmup_scan is observation-only
     # since the audit hard refusal and never reaches the broker.

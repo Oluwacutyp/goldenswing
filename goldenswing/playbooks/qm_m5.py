@@ -125,6 +125,12 @@ MIN_STOP_ATR, MAX_STOP_ATR = 0.25, 3.5
 #: it only ranks sleeve-vs-sleeve.
 SLEEVE_BASE_SCORE = 60.0
 
+#: Spread charged per outcome, $/oz (export H1 median, the
+#: replay-parity constant common.simulate_exit charges).  The QM
+#: simulator charged NOTHING before the qmlevels lane — every QM
+#: r_net was gross while levels_qm claimed net.
+SPREAD = 0.24
+
 #: Engine universe (XAUUSD M5 bars).  This is the feed universe, NOT
 #: a validation claim — QM is unvalidated on every instrument.
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -429,6 +435,10 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     exits at the stop, at the invalidation close, or at the
     timeout close; when every leg has banked the exit reason is
     "target".  Timeout exits at the close, booked (not dropped).
+    Replay parity (qmlevels lane): spread charged once
+    (``SPREAD``/risk), a gap through the stop fills at the open,
+    a gap through a ladder leg fills at the open — live fills,
+    never the level the market jumped over.
     """
     n = len(c)
     if touch.risk <= 0 or touch.target_r < touch.min_target_r:
@@ -458,7 +468,8 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     for k in range(touch.touch_index + 1, last + 1):
         if d == 1:
             if l[k] <= stop:
-                r = banked + remaining * (stop - entry) / touch.risk
+                fill = min(float(o[k]), stop)
+                r = banked + remaining * (fill - entry) / touch.risk
                 exit_idx, reason = k, "stop"
                 break
             if c[k] < touch.head:
@@ -468,7 +479,8 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
             extreme = h[k]
         else:
             if h[k] >= stop:
-                r = banked + remaining * (entry - stop) / touch.risk
+                fill = max(float(o[k]), stop)
+                r = banked + remaining * (entry - fill) / touch.risk
                 exit_idx, reason = k, "stop"
                 break
             if c[k] > touch.head:
@@ -484,7 +496,12 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
                        else extreme <= leg["price"])
             if not reached:
                 continue
-            banked += leg["fraction"] * leg["r_multiple"]
+            # Gap through the leg fills at the open (better),
+            # never worse than the leg price.
+            fill = (max(float(o[k]), leg["price"]) if d == 1
+                    else min(float(o[k]), leg["price"]))
+            banked += (leg["fraction"]
+                       * d * (fill - entry) / touch.risk)
             remaining -= leg["fraction"]
             banked_roles.add(role)
         if remaining <= 0:
@@ -515,6 +532,7 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
         r = banked + remaining * close_r
         exit_idx = last
         reason = "timeout" if touch.clock_expiry else "data_end"
+    r -= SPREAD / touch.risk
     return entry, stop, target, r, exit_idx, reason
 
 
@@ -946,7 +964,10 @@ class QMM5Playbook(QMPlaybookBase):
     # unmeasured — forward live-demo performance is the measurement.
     live_threshold = 0.0  # every qualifying touch is graded
     context_description = (
-        "UNVALIDATED (no backtest, no win rate, no context map yet). "
+        "MEASURED qmlevels lane 2026-12-12 on the real MT5 export "
+        "(spread charged): base +0.265R n=775 halves "
+        "+0.287/+0.243; D1+H4 EMA200 hierarchy +0.371R n=325 "
+        "(qm_m5_hier). "
         "M5 Quasimodo reversal: confirmed fractal pivots (swing_n=3), "
         "both legs >= 0.5 ATR, failed rally short of the head by "
         ">= 0.25 ATR, close through the neckline, first "

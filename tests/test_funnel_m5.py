@@ -370,15 +370,17 @@ def test_friction_gate_refuses_and_setup_stays_alive(tmp_path):
     assert any("risk.friction" in n and "spread=" in n
                for n in notes)
     assert runner._blocked_leg_counts.get("friction_gate") == 1
-    # Setup ALIVE: the dedupe cursor held below the touch...
-    assert runner._qm_m5_last_logged < 31
+    # Setup ALIVE: the dedupe cursor held below the touch
+    # (timestamp cursor since the qmlevels lane)...
+    assert (runner._qm_m5_last_logged is None
+            or runner._qm_m5_last_logged < m5.index[31])
     # ...so when friction normalizes, the SAME touch re-evaluates
     # and reaches the order path.
     runner._last_tick = _fresh_tick(m5, minutes_after_close=7)
     out2 = runner._run_qm_m5(m5, {})
     assert len(out2) == 1
     assert len(runner.executor.orders) == 1
-    assert runner._qm_m5_last_logged == 31
+    assert runner._qm_m5_last_logged == m5.index[31]
 
 
 # ------------------------------------------------------ (h) ruling 1
@@ -462,7 +464,7 @@ def test_registry_consistency_and_killability(tmp_path):
     # the partition is roster ∪ native ∪ vol ∪ trend ∪ auction (the
     # scheduled-shadow families sit deliberately outside
     # the trigger path).
-    assert len(PLAYBOOK_NAMES) == 109  # families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # +2 Pass 7a vol family, +2 Pass 7b trend family, +3 Pass 7c auction family, +2 Pass 7d mean reversion family, +4 Pass 7e session family, +3 consolidated-desk (qm_m15, qm_m15_daily, levels_h4_sup_buy), +1 FvgGold FVG (fvg_edge_m15), +1 levels_qm (was missing from the evidence map), +7 registered earners 2026-12-12 (owner_shape, breaker_seq, two_touch_seq, mm_displacement, kijun_bounce, double_top, sweep_reclaim_a), +3 chart-pattern earners 2026-12-12 (rectangle_dn_bias, diamond_dn, abcd_loose_bias), +11 multi-TF pattern earners 2026-12-12 (pennant_m5, triple_top_m5, bump_run_dn_m5, triangle_break_dn_m5, double_top_m15, abcd_strict_m15, triangle_break_dn_m15, bump_run_dn_m15, diamond_dn_m15, triangle_break_dn_h1, rectangle_dn_h4)
+    assert len(PLAYBOOK_NAMES) == 112  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # +2 Pass 7a vol family, +2 Pass 7b trend family, +3 Pass 7c auction family, +2 Pass 7d mean reversion family, +4 Pass 7e session family, +3 consolidated-desk (qm_m15, qm_m15_daily, levels_h4_sup_buy), +1 FvgGold FVG (fvg_edge_m15), +1 levels_qm (was missing from the evidence map), +7 registered earners 2026-12-12 (owner_shape, breaker_seq, two_touch_seq, mm_displacement, kijun_bounce, double_top, sweep_reclaim_a), +3 chart-pattern earners 2026-12-12 (rectangle_dn_bias, diamond_dn, abcd_loose_bias), +11 multi-TF pattern earners 2026-12-12 (pennant_m5, triple_top_m5, bump_run_dn_m5, triangle_break_dn_m5, double_top_m15, abcd_strict_m15, triangle_break_dn_m15, bump_run_dn_m15, diamond_dn_m15, triangle_break_dn_h1, rectangle_dn_h4)
     assert {s.name for s in ROSTER_SPECS} | {
         s.name for s in NATIVE_SPECS} | {
         s.name for s in TREND_SPECS} | {

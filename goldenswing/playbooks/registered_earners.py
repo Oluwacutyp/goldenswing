@@ -1047,3 +1047,102 @@ class AuctionRejectionHierPlaybook(_RosterHierBase):
 
     def _thread_inner(self, pb) -> None:
         pb.set_formation(self._h1, "H1")
+
+
+class QmM5HierPlaybook(_RosterHierBase):
+    """QM M5 producer inside D1+H4 EMA200 hierarchy bias
+    (qmlevels lane 2026-12-12, scripts/qmlevels_hier_variants.py,
+    predeclared; spread-charged simulator): hier +0.371R n=325
+    halves +0.594/+0.149 vs QM M5 base +0.265R n=775; counter
+    +0.167R.  Distinct from qm_m5_hier_m1 (M1 BOS trigger shape)."""
+
+    name = "qm_m5_hier"
+    roster_name = "qm_m5"
+    _scan_tf = "M5"
+    measured = ("D1+H4 EMA200 aligned +0.371R n=325 halves "
+                "+0.594/+0.149 (qm_m5 base +0.265R n=775; "
+                "qmlevels lane predeclared, spread charged)")
+    description = ("Quasimodo M5 producer inside D1+H4 EMA200 "
+                   "hierarchy bias")
+    context_description = (
+        "M5 entries, any session. Needs threaded D1+H4 frames; "
+        "without them it produces nothing.")
+
+    @property
+    def roster_cls(self):
+        from .qm_m5 import QMM5Playbook
+        return QMM5Playbook
+
+
+class QmM15HierPlaybook(_RosterHierBase):
+    """QM M15 producer inside D1+H4 EMA200 hierarchy bias
+    (qmlevels lane, predeclared): hier +0.524R n=104 halves
+    +0.924/+0.125 vs QM M15 base +0.277R n=252; counter +0.048R
+    (h2 negative) — hierarchy is the earner."""
+
+    name = "qm_m15_hier"
+    roster_name = "qm_m15"
+    _scan_tf = "M15"
+    measured = ("D1+H4 EMA200 aligned +0.524R n=104 halves "
+                "+0.924/+0.125 (qm_m15 base +0.277R n=252; "
+                "qmlevels lane predeclared, spread charged)")
+    description = ("Quasimodo M15 producer inside D1+H4 EMA200 "
+                   "hierarchy bias")
+    context_description = (
+        "M15 entries, any session. Needs threaded D1+H4 frames; "
+        "without them it produces nothing.")
+
+    @property
+    def roster_cls(self):
+        from .qm_m15 import QMM15Playbook
+        return QMM15Playbook
+
+
+class QmM15DailyHierPlaybook(QmM15HierPlaybook):
+    """QM M15 + causal D1 EMA100 daily bias + D1+H4 EMA200
+    hierarchy (qmlevels lane, predeclared): hier +0.254R n=66
+    halves +0.012/+0.495 vs causal daily-bias base +0.072R n=88
+    (h1 negative); counter -0.611R n=3.  The daily bias is read
+    causally per candidate (EMA100 slope over completed days as
+    of the touch), never today's bias over history."""
+
+    name = "qm_m15_daily_hier"
+    roster_name = "qm_m15_daily"
+    measured = ("daily-bias + D1+H4 EMA200 aligned +0.254R n=66 "
+                "halves +0.012/+0.495 (causal qm_m15_daily base "
+                "+0.072R n=88; qmlevels lane predeclared)")
+    description = ("Quasimodo M15 with causal daily bias inside "
+                   "D1+H4 EMA200 hierarchy bias")
+
+    def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        out = super().candidates(ctx)
+        if not out or self._d1 is None:
+            return []
+        from .qm_m15_daily import D1_BIAS_DAYS, D1_EMA_LEN, _ema
+        closes = self._d1["close"].to_numpy(dtype=float)
+        if len(closes) < D1_EMA_LEN + D1_BIAS_DAYS + 1:
+            return []
+        ema = _ema(closes, D1_EMA_LEN)
+        times = _times(self._d1)
+        frame_times = _times(_norm(ctx.df))
+        kept: list[Candidate] = []
+        for cand in out:
+            when = frame_times[cand.signal_index]
+            # Last D1 bar opened by the touch; its slope read is
+            # over the completed days before it (d1_bias_from_frame
+            # on the truncated frame — EMA is causal, same values).
+            i = int(times.searchsorted(when, side="right")) - 1
+            if i < D1_EMA_LEN + D1_BIAS_DAYS:
+                continue
+            tail = ema[i - D1_BIAS_DAYS:i]
+            if all(tail[j + 1] > tail[j]
+                   for j in range(len(tail) - 1)):
+                bias = 1
+            elif all(tail[j + 1] < tail[j]
+                     for j in range(len(tail) - 1)):
+                bias = -1
+            else:
+                bias = 0
+            if bias == cand.direction:
+                kept.append(cand)
+        return kept

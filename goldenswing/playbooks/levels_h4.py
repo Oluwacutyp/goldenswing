@@ -569,11 +569,10 @@ class LevelsH4SupBuyPlaybook(Playbook):
 
         The batch outcome is the QM trade machine (_simulate on
         the signal's re-based touch — entry at the level, stop
-        beyond the head, neckline target, 16-bar hold), NET of the
-        entry bar's spread (the frame's spread column, in points
-        x the measured 0.001 point; 0.0 when the frame carries no
-        spread column, e.g. synthetic frames — then the outcome
-        is gross, and the record says so).  The old path simulated
+        beyond the head, neckline target), NET of spread charged
+        inside _simulate (qmlevels lane: the entry-bar spread
+        column subtraction here double-charged once the QM
+        machine charged its own).  The old path simulated
         a next-bar-open entry with a flat $0.45/oz cost; the fixed
         construction is simulated as the trade it is.
         """
@@ -582,9 +581,6 @@ class LevelsH4SupBuyPlaybook(Playbook):
                 or self._formation_frame is None:
             return []
         o, h, l, c = _arrays(df)
-        has_spread = "spread" in df.columns
-        spread = (df["spread"].to_numpy(dtype=float)
-                  if has_spread else None)
         out: list[Candidate] = []
         for m, sig in self._scan(df, 0, len(df) - 1,
                                  engine=_QMEngine(M15_PARAMS)):
@@ -615,13 +611,9 @@ class LevelsH4SupBuyPlaybook(Playbook):
             if sim is None:
                 continue
             _, _, _, r, exit_idx, reason = sim
-            cost_r = 0.0
-            if has_spread:
-                cost_r = float(spread[m]) * SPREAD_POINT / touch.risk \
-                    if touch.risk > 0 else 0.0
             oc = Outcome(signal=sig, entry_index=m,
                          exit_index=exit_idx, exit_reason=reason,
-                         r_net=r - cost_r, hold_bars=exit_idx - m)
+                         r_net=r, hold_bars=exit_idx - m)
             out.append(Candidate(
                 playbook=self.name, outcome=oc,
                 base_score=float(sig.score),

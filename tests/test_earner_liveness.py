@@ -85,12 +85,12 @@ def test_every_registered_playbook_one_route_family():
 def test_state_attrs_complete_at_init(tmp_path):
     runner = _runner(tmp_path)
     for name in EARNER_ROUTES:
-        assert getattr(runner, f"_{name}_last_logged") == -1, name
+        assert getattr(runner, f"_{name}_last_logged") is None, name  # ts cursor (qmlevels lane)
         assert getattr(
             runner, f"_{name}_disabled_noted") is False, name
     assert set(DESK_NATIVE_STEMS) <= BESPOKE_NATIVE_NAMES
     for stem in DESK_NATIVE_STEMS.values():
-        assert getattr(runner, f"_{stem}_last_logged") == -1, stem
+        assert getattr(runner, f"_{stem}_last_logged") is None, stem
         assert getattr(
             runner, f"_{stem}_disabled_noted") is False, stem
 

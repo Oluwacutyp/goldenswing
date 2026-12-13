@@ -1,0 +1,93 @@
+"""Predeclared QM/levels hierarchy variants (declared before measuring).
+
+Population: candidates from the 6 QM/levels bespoke native playbooks
+(qm_m5 M5, qm_m15 M15, qm_m15_daily M15+D1 bias as route threads it,
+qm_d1 D1, levels_h4_sup_buy M15+H4 formation, levels_qm M15+H4)
+on the real export, native frames/threading exactly as runner routes.
+Outcome = candidate outcome.r_net (own machinery, spread charged).
+Variants per playbook:
+  base        all candidates
+  hier        D1+H4 EMA200 bias aligned with direction (causal asof
+              signal bar; for qm_d1 the D1 leg is its own clock)
+  hier_ha     same, Heikin Ashi D1+H4 closes
+  counter     D1+H4 EMA200 bias against direction
+Wire rule for a NEW hierarchy earner: exp>0, both halves>0, n>=30,
+exp>base exp. Bespoke playbooks stay registered regardless.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from goldenswing.playbooks import ob_definitions as obd
+from goldenswing.playbooks.base import EngineContext
+from goldenswing.playbooks.levels_h4 import LevelsH4SupBuyPlaybook
+from goldenswing.playbooks.levels_qm import LevelsQMPlaybook
+from goldenswing.playbooks.qm_d1 import QMD1Playbook
+from goldenswing.playbooks.qm_m5 import QMM5Playbook
+from goldenswing.playbooks.qm_m15 import QMM15Playbook
+from goldenswing.playbooks.qm_m15_daily import d1_bias_from_frame
+
+
+def summ(rs):
+    rs=[float(r) for r in rs]
+    if not rs: return {"n":0}
+    h=len(rs)//2
+    return {"n":len(rs),"exp":round(float(np.mean(rs)),4),
+            "total":round(float(np.sum(rs)),2),
+            "h1":round(float(np.mean(rs[:h])),4) if h else None,
+            "h2":round(float(np.mean(rs[h:])),4) if h else None}
+def ha_close(df):
+    o,h,l,c=[df[x].to_numpy(float) for x in ("open","high","low","close")]
+    return pd.Series((o+h+l+c)/4,index=df.index)
+def bias(df,ha=False):
+    close=ha_close(df) if ha else df["close"].astype(float)
+    return np.sign(close-close.ewm(span=200,adjust=False).mean())
+def main():
+    raw={tf:obd.load(tf) for tf in ("M5","M15","H4","D1")}
+    F={tf:df.set_index(pd.DatetimeIndex(df["time"])) for tf,df in raw.items()}
+    d1,h4=bias(F["D1"]),bias(F["H4"]); d1ha,h4ha=bias(F["D1"],1),bias(F["H4"],1)
+    def aligned(t,d,a,b): return a.asof(t)==d and b.asof(t)==d
+    jobs=[]
+    jobs.append(("qm_m5",QMM5Playbook(),"M5"))
+    jobs.append(("qm_m15",QMM15Playbook(),"M15"))
+    # qm_m15_daily population is CAUSAL: qm_m15 candidates kept only
+    # where the D1 EMA100 bias known at the touch (D1 frame truncated
+    # to bars opened by then; slope reads completed days) agrees.
+    # Threading today's bias over history would be lookahead.
+    jobs.append(("qm_m15_daily",QMM15Playbook(),"M15"))
+    jobs.append(("qm_d1",QMD1Playbook(),"D1"))
+    pb=LevelsH4SupBuyPlaybook(); pb.set_formation(F["H4"],"H4")
+    jobs.append(("levels_h4_sup_buy",pb,"M15"))
+    pb=LevelsQMPlaybook(); pb.set_h4_frame(F["H4"])
+    jobs.append(("levels_qm",pb,"M15"))
+    results={}
+    for name,pb,clock in jobs:
+        df=F[clock]
+        ctx=EngineContext(df=df,states=[],years=1.0,instrument="XAUUSD")
+        try: cands=pb.candidates(ctx)
+        except Exception as e:  # noqa: BLE001
+            results[name]={"error":f"{type(e).__name__}: {e}"}; print(name,results[name],flush=True); continue
+        rows=[(cd.r_net,cd.direction,df.index[min(cd.signal_index,len(df)-1)],
+               bool(np.isfinite(cd.r_net))) for cd in cands]
+        if name=="qm_m15_daily":
+            d1f=F["D1"]
+            bias_at=[d1_bias_from_frame(d1f.iloc[:i+1]) for i in range(len(d1f))]
+            bser=pd.Series(bias_at,index=d1f.index)
+            rows=[r for r in rows if bser.asof(r[2])==r[1]]
+        results[name]={
+          "base":summ([r for r,_,_,_ in rows]),
+          "hier":summ([r for r,d,t,_ in rows if aligned(t,d,d1,h4)]),
+          "hier_ha":summ([r for r,d,t,_ in rows if aligned(t,d,d1ha,h4ha)]),
+          "counter":summ([r for r,d,t,_ in rows if aligned(t,-d,d1,h4)]),
+          "nonfinite":sum(1 for *_,f in rows if not f),
+          "dirs":{str(k):int(v) for k,v in pd.Series([d for _,d,_,_ in rows]).value_counts().items()} if rows else {},
+        }
+        print(name,results[name],flush=True)
+    Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").write_text(json.dumps(results,indent=1))
+if __name__=="__main__": main()

@@ -1360,6 +1360,34 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "predeclared. +0.527R n=33 halves "
                  "+0.522/+0.531; family base +0.189R n=72.",
     },
+    "qm_m5_hier": {
+        "route": "qm_m5_hier_native",
+        "detector": "Quasimodo M5 producer inside D1+H4 EMA200 "
+                    "hierarchy bias",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-12 qmlevels lane, "
+                 "predeclared, spread charged. +0.371R n=325 "
+                 "halves +0.594/+0.149; qm_m5 base +0.265R n=775.",
+    },
+    "qm_m15_hier": {
+        "route": "qm_m15_hier_native",
+        "detector": "Quasimodo M15 producer inside D1+H4 EMA200 "
+                    "hierarchy bias",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12 qmlevels lane, "
+                 "predeclared, spread charged. +0.524R n=104 "
+                 "halves +0.924/+0.125; qm_m15 base +0.277R n=252.",
+    },
+    "qm_m15_daily_hier": {
+        "route": "qm_m15_daily_hier_native",
+        "detector": "Quasimodo M15 with causal daily bias inside "
+                    "D1+H4 EMA200 hierarchy bias",
+        "authority": "desk-native M15 route",
+        "notes": "Registered 2026-12-12 qmlevels lane, "
+                 "predeclared, spread charged. +0.254R n=66 "
+                 "halves +0.012/+0.495; causal daily base "
+                 "+0.072R n=88.",
+    },
 }
 
 

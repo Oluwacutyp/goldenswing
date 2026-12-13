@@ -50,6 +50,8 @@ def d1_bias_from_frame(d1_df) -> int:
         return 0
     if len(closes) < D1_EMA_LEN + D1_BIAS_DAYS + 1:
         return 0
+    if not np.all(np.isfinite(closes[-D1_EMA_LEN:])):
+        return 0  # corrupt recent closes: no bias, never guessed
     ema = _ema(closes, D1_EMA_LEN)
     # Last 3 COMPLETED days: the final bar may still be forming,
     # so the slope is read over the 3 bars before it.
@@ -90,7 +92,10 @@ class QMM15DailyPlaybook(QMM15Playbook):
     # unmeasured — forward live-demo performance is the measurement.
     live_threshold = 0.0  # every qualifying touch is graded
     context_description = (
-        "UNVALIDATED (no backtest, no win rate, no context map yet). "
+        "MEASURED qmlevels lane 2026-12-12, causal daily bias, "
+        "spread charged: base +0.072R n=88 halves -0.043/+0.186; "
+        "+ D1+H4 EMA200 hierarchy +0.254R n=66 both halves "
+        "positive (qm_m15_daily_hier). "
         "M15 Quasimodo + D1 EMA(100) bias (Gold Trend Breakout Lite, "
         "REAL_TRADER_EVIDENCE.md A4).  The M15 pattern is the shared "
         "QM engine (M15 params); the daily bias is a route-level "
@@ -108,8 +113,15 @@ class QMM15DailyPlaybook(QMM15Playbook):
         self.d1_bias: int = 0
 
     def set_d1_bias(self, bias: int) -> None:
-        """Set the daily bias for the next evaluation (+1 / -1 / 0)."""
-        self.d1_bias = int(bias) if int(bias) in (-1, 0, 1) else 0
+        """Set the daily bias for the next evaluation (+1 / -1 / 0).
+
+        Non-finite / non-numeric bias is no bias (0), never an
+        exception and never a guessed direction."""
+        try:
+            value = int(bias)
+        except (TypeError, ValueError, OverflowError):
+            value = 0
+        self.d1_bias = value if value in (-1, 0, 1) else 0
 
     def candidates(self, ctx):
         if self.d1_bias == 0:

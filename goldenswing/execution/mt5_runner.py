@@ -2567,16 +2567,20 @@ class MT5Runner:
         # M1 refresh never breaks the main clock).
         self._hot_scalp_m1_refresh_error_key: str | None = None
         self._qm_touch: dict | None = None
-        # Daily QM: last touch index already journal-logged
+        # Daily QM: last touch TIMESTAMP already journal-logged
         # (the D1 scan logs each touch once, never re-logs history).
-        self._qm_d1_last_logged: int = -1
+        # Timestamp, never bar index: live frames are capped and
+        # slide (FRAME_CAPS), so an index cursor reaches the cap
+        # and every later candidate compares <= cursor — the route
+        # dies until restart (qmlevels lane 2026-12-12).
+        self._qm_d1_last_logged = None
         # FUNNEL §2: the native M5 route's state — its dedupe
         # cursor (the roster used to feed this playbook H1 bars;
         # the route now owns its evaluation, see _run_qm_m5), its
         # latest-touch annotation state, and the kill-switch
         # record latch (one not_eligible record per disable, not
         # one per M5 close).
-        self._qm_m5_last_logged: int = -1
+        self._qm_m5_last_logged = None  # touch-ts cursor, see _qm_d1
         self._qm_m5_last_touch: dict | None = None
         self._qm_m5_disabled_noted: bool = False
         # Consolidated desk (owner order 2026-12-11): the
@@ -2587,7 +2591,7 @@ class MT5Runner:
         # added there gets its state by construction (hand-listed
         # attr lines are how earners died live, 2026-12-12).
         for _stem in DESK_NATIVE_STEMS.values():
-            setattr(self, f"_{_stem}_last_logged", -1)
+            setattr(self, f"_{_stem}_last_logged", None)
             setattr(self, f"_{_stem}_disabled_noted", False)
         # Registered earners (owner order 2026-12-12): measured
         # composition shapes live on desk-native routes.
@@ -2595,7 +2599,7 @@ class MT5Runner:
         # hardcoded list here left 56 earners dead live (route
         # failed on the missing cursor attr every close).
         for _earner in self._EARNERS:
-            setattr(self, f"_{_earner}_last_logged", -1)
+            setattr(self, f"_{_earner}_last_logged", None)
             setattr(self, f"_{_earner}_disabled_noted", False)
         # Journal-derived restart idempotency (afresh: no sidecar,
         # no marks) — the set of instance keys this engine has
@@ -26353,7 +26357,9 @@ class MT5Runner:
                           "tags": lc0.get("tags", [])}
                 self._qm_m5_last_touch = latest
                 self._qm_touch = latest
-                if cand.signal_index <= self._qm_m5_last_logged:
+                if (self._qm_m5_last_logged is not None
+                        and m5_df.index[cand.signal_index]
+                        <= self._qm_m5_last_logged):
                     continue  # already evaluated on an earlier scan
                 sig = cand.outcome.signal
                 # Step 15: stamp the declared execution intent
@@ -26388,9 +26394,10 @@ class MT5Runner:
                         f"{m5_df.index[cand.signal_index]} — "
                         f"already routed (instance {key}); "
                         "skipping, never re-routed")
-                    self._qm_m5_last_logged = max(
-                        self._qm_m5_last_logged,
-                        int(cand.signal_index))
+                    _ts = m5_df.index[cand.signal_index]
+                    self._qm_m5_last_logged = (
+                        _ts if self._qm_m5_last_logged is None
+                        else max(self._qm_m5_last_logged, _ts))
                     continue
                 touch = {"direction": int(cand.direction),
                          "touch_ts": m5_df.index[cand.signal_index],
@@ -26553,9 +26560,10 @@ class MT5Runner:
                         f"{touch['touch_ts']} — setup stays alive, "
                         "will re-evaluate on the next M5 close")
                 else:
-                    self._qm_m5_last_logged = max(
-                        self._qm_m5_last_logged,
-                        int(cand.signal_index))
+                    _ts = m5_df.index[cand.signal_index]
+                    self._qm_m5_last_logged = (
+                        _ts if self._qm_m5_last_logged is None
+                        else max(self._qm_m5_last_logged, _ts))
                     if _outcome_code == _FRICTION_CODE:
                         self.journal.log_note(
                             f"mt5 qm_m5: friction refusal at "
@@ -27491,10 +27499,13 @@ class MT5Runner:
                                   + pd.Timedelta(days=1))
                       ).total_seconds())
             for cand in pb.candidates(ctx):
-                if cand.signal_index <= self._qm_d1_last_logged:
+                _ts = d1_df.index[cand.signal_index]
+                if (self._qm_d1_last_logged is not None
+                        and _ts <= self._qm_d1_last_logged):
                     continue  # already evaluated on an earlier scan
-                self._qm_d1_last_logged = max(
-                    self._qm_d1_last_logged, int(cand.signal_index))
+                self._qm_d1_last_logged = (
+                    _ts if self._qm_d1_last_logged is None
+                    else max(self._qm_d1_last_logged, _ts))
                 sig = cand.outcome.signal
                 # Step 15: stamp the declared execution intent
                 # (QM = limit thesis: entry at the QM level).
@@ -28859,9 +28870,10 @@ class MT5Runner:
                                 instrument=self.cfg.symbol)
             out: list[dict] = []
             last_index = len(frame) - 1
-            cursor = int(getattr(self, cursor_attr, -1))
+            cursor = getattr(self, cursor_attr, None)
             for cand in pb.candidates(ctx):
-                if cand.signal_index <= cursor:
+                cand_ts = frame.index[cand.signal_index]
+                if cursor is not None and cand_ts <= cursor:
                     continue  # already evaluated on an earlier scan
                 try:
                     sig = cand.outcome.signal
@@ -28880,7 +28892,8 @@ class MT5Runner:
                             f"{frame.index[cand.signal_index]} — "
                             f"already routed (instance {key}); "
                             "skipping, never re-routed")
-                        cursor = max(cursor, int(cand.signal_index))
+                        cursor = cand_ts if cursor is None \
+                            else max(cursor, cand_ts)
                         setattr(self, cursor_attr, cursor)
                         continue
                     touch_age = last_index - int(cand.signal_index)
@@ -28917,13 +28930,16 @@ class MT5Runner:
                                 "r_net": float(cand.outcome.r_net),
                                 "exit_reason":
                                     cand.outcome.exit_reason})
-                    cursor = max(cursor, int(cand.signal_index))
-                    setattr(self, cursor_attr, cursor)
                     self._execute_consolidated_candidate(
                         pb, sig, frame, stats, name=name, clock=clock,
                         style_key=style_key, source=source,
                         last_bar_ts=last_bar_ts,
                         freshness_s=freshness_s, provenance=prov)
+                    # Advance only after the execute pass: a
+                    # failure above retries next close.
+                    cursor = cand_ts if cursor is None \
+                        else max(cursor, cand_ts)
+                    setattr(self, cursor_attr, cursor)
                 except Exception as _cand_exc:  # noqa: BLE001
                     # One candidate's failure never wipes the
                     # touches already collected and never aborts
@@ -28934,8 +28950,11 @@ class MT5Runner:
                         f"{cand.signal_index} failed "
                         f"({type(_cand_exc).__name__}: {_cand_exc}) "
                         f"— skipped, next {clock} close retries")
-                    cursor = max(cursor, int(cand.signal_index))
-                    setattr(self, cursor_attr, cursor)
+                    # Cursor NOT advanced: the retry the note
+                    # promises must actually happen (it advanced
+                    # before the qmlevels lane, so it never did).
+                    # A partially-routed instance is deduped by
+                    # the routed-instances set on the retry.
                     continue
             if not out:
                 # Evaluated on the native close, no fresh
