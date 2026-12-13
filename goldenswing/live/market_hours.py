@@ -115,6 +115,24 @@ def _coerce(now) -> datetime | None:
         return None
 
 
+def trading_day(now: datetime | None = None) -> date | None:
+    """The NY trading-day date ``now`` belongs to.
+
+    The trading day opens at the 18:00 ET reopen: Sunday 18:00
+    ET opens Monday's day, Monday 18:00 ET opens Tuesday's, and
+    so on (``day_context.trading_day_key``'s convention, the
+    same day the style ceiling resets on).  A degenerate clock
+    is absent (None), never a guessed day.  Daily anchors that
+    must not reset mid-session — the risk guard's drawdown day
+    above all — key on this, not the UTC calendar date: UTC
+    midnight falls one hour after the Sunday open in winter
+    (two in summer) and mid-session every other day."""
+    now = _coerce(now)
+    if now is None:
+        return None
+    return (now.astimezone(_NY) + timedelta(hours=6)).date()
+
+
 def xauusd_market_open(now: datetime | None = None) -> bool:
     """True when XAUUSD trades at ``now`` (naive read as UTC).
 

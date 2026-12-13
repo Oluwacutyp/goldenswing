@@ -1565,13 +1565,21 @@ def _desk_day_stats(ctx: CommandContext):
             # The drawdown anchor belongs to the guard's day (the
             # rollover recap's rule): before today's first tick the
             # guard still stands on yesterday, and its day-start
-            # balance must not dress up as today's drawdown.
+            # balance must not dress up as today's drawdown.  The
+            # guard day is the NY trading day (Sunday evening is
+            # already Monday), so it legitimately differs from
+            # the UTC date in the evening session — that anchor
+            # IS today's and must not be hidden.
             gday = None
             try:
                 gday = (ctrl0.guards.state or {}).get("day")
             except Exception:
                 gday = None
-            if gday is not None and str(gday) != today.isoformat():
+            from ..live.market_hours import trading_day
+            tday = trading_day()
+            if gday is not None and str(gday) not in (
+                    today.isoformat(),
+                    tday.isoformat() if tday else ""):
                 vitals = dict(vitals)
                 vitals["drawdown_pct"] = None
     stats = daily_recap_image_stats(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(
@@ -18,6 +19,7 @@ import pandas as pd
 
 from goldenswing.alerts.telegram import mirror_worthy
 from goldenswing.execution.playbook_registry import PLAYBOOK_NAMES
+from goldenswing.execution.risk import RiskConfig, RiskGuards
 from goldenswing.feed.mt5 import MT5Feed
 from goldenswing.feed.poll import market_closed_now
 from goldenswing.live.health import HealthMonitor
@@ -70,6 +72,26 @@ def main() -> int:
     # Poll calendar agrees with the ET calendar in winter.
     if not market_closed_now(_dt("2026-12-13T22:30")):
         fails.append("poll calendar reads open Sun 22:30Z (winter)")
+    # Risk day is the trading day: a drawdown halt latched in
+    # the Sunday-evening hour must survive UTC midnight (same
+    # Monday session) and clear only at the Tuesday session.
+    clock = [_dt("2026-12-13T23:30")]
+    with tempfile.TemporaryDirectory() as tmp:
+        guards = RiskGuards(os.path.join(tmp, "risk.json"),
+                            RiskConfig(), today_fn=lambda: clock[0])
+        guards.note_balance(10_000.0)
+        guards.record_outcome(-1_600.0, 8_400.0)
+        if not guards.halted:
+            fails.append("Sunday-evening -16% did not halt")
+        clock[0] = _dt("2026-12-14T00:30")
+        guards.note_balance(8_400.0)
+        if not guards.halted:
+            fails.append("drawdown halt cleared at UTC midnight "
+                         "mid-session")
+        clock[0] = _dt("2026-12-14T23:30")
+        guards.note_balance(8_400.0)
+        if guards.halted:
+            fails.append("drawdown halt survived into Tuesday session")
     since = seconds_since_market_open(_dt("2026-12-13T23:01"))
     print(f"registry {len(PLAYBOOK_NAMES)} playbooks; "
           f"since_open@23:01Z={since}")

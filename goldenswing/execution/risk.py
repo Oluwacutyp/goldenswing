@@ -33,10 +33,16 @@ account-level hard halt" part of that ruling stands.)
 Guard state is PERSISTED as JSON on disk (the ATS library uses MT5
 GlobalVariables for the same reason): a process or terminal restart
 can never reset a halt that was already latched.  Day/week periods
-roll over by calendar date (an injectable clock keeps the rollover
-testable), and a tripped halt LATCHES — it stays tripped, with its
-reason, until a human clears it via :meth:`RiskGuards.reset_halt`
-— except a drawdown halt, which the day roll clears (above).
+roll over by TRADING day (the NY 18:00 ET reopen opens the next
+day — Sunday evening is Monday's session; an injectable clock
+keeps the rollover testable), and a tripped halt LATCHES — it
+stays tripped, with its reason, until a human clears it via
+:meth:`RiskGuards.reset_halt` — except a drawdown halt, which
+the day roll clears (above).  The UTC calendar date is NOT the
+guard day: UTC midnight falls an hour after the Sunday open in
+winter and mid-session every day, so a UTC roll re-anchored the
+drawdown and cleared its halt inside the same session — the
+15% could be spent twice per trading day (monday2 lane).
 """
 from __future__ import annotations
 
@@ -48,6 +54,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from ..live.market_hours import trading_day
 from ..state_io import atomic_write_json, quarantine
 
 
@@ -328,7 +335,7 @@ class RiskGuards:
         self.cfg = config or RiskConfig()
         self.kill_switch_path = (Path(kill_switch_path)
                                  if kill_switch_path else None)
-        self._today_fn = today_fn or (lambda: datetime.now(timezone.utc).date())
+        self._today_fn = today_fn or trading_day
         self.clock_error: str | None = None
         self.load_error: str | None = None
         self.legacy_halt_voided: str | None = None
@@ -338,25 +345,30 @@ class RiskGuards:
         self._void_legacy_halt()
 
     def _today(self) -> date:
-        """Coerce the injectable clock: a datetime-returning clock
-        made _day_key carry the time, so every call "rolled" the
-        day — resetting the anchor and clearing a drawdown halt
-        a second after it latched.  Garbage falls back to the
-        real UTC date, named on clock_error, never a crash in
-        the order path."""
+        """Coerce the injectable clock to the TRADING day: a
+        datetime-returning clock made _day_key carry the time,
+        so every call "rolled" the day — resetting the anchor
+        and clearing a drawdown halt a second after it latched.
+        A datetime is an instant and reads as its trading day
+        (naive = UTC); a bare date is that day verbatim (the
+        replay seam).  Garbage falls back to the wall trading
+        day, named on clock_error, never a crash in the order
+        path."""
         try:
             today = self._today_fn()
         except Exception as exc:  # noqa: BLE001 - broken clock seam
             today = None
             self.clock_error = f"today_fn raised ({exc}); wall clock used"
         if isinstance(today, datetime):
-            return today.date()
-        if isinstance(today, date):
+            day = trading_day(today)
+            if day is not None:
+                return day
+        elif isinstance(today, date):
             return today
         if self.clock_error is None:
             self.clock_error = (f"today_fn returned "
                                 f"{type(today).__name__}; wall clock used")
-        return datetime.now(timezone.utc).date()
+        return trading_day() or datetime.now(timezone.utc).date()
 
     def _cfg(self) -> RiskConfig:
         return self.cfg.sanitized()
