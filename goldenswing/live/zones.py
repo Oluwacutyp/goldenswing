@@ -186,6 +186,12 @@ def _ts_iso(ts) -> str:
 
 
 def _finite(x) -> bool:
+    # perf8 fast path: plain float/int (the seed's 8.6M calls)
+    # skip float() + try; identical verdicts, junk types keep
+    # the original conversion path (bool is int subclass:
+    # float(True) finite, math.isfinite(True) True — same).
+    if type(x) is float or type(x) is int:
+        return math.isfinite(x)
     try:
         return math.isfinite(float(x))
     except (TypeError, ValueError):
@@ -466,24 +472,43 @@ def major_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
 
 # ---------------------------------------------------------------- scoring
 
-def _prepared_others(others):
+def _prepared_others(others, _sort=True):
     """Confluence-scan snapshot (perf5): (zone, level,
     atr-or-None, tf) for the others score_zone would not skip.
     Valid while no level/atr/tf/status-class changes — during
     compute()'s score refresh scoring mutates only flags,
     departure_ratio and active->noise (both classes are in the
     snapshot), so one snapshot serves the whole refresh."""
-    out = []
+    out = _PreparedOthers()
+    max_atr = None
     for other in others:
         if other.status not in ("active", "noise"):
             continue
         if not _finite(other.level):
             continue
-        out.append((other, other.level,
-                    other.atr if _finite(other.atr)
-                    and other.atr > 0 else None,
-                    other.tf))
+        o_atr = other.atr if _finite(other.atr) \
+            and other.atr > 0 else None
+        if o_atr is not None and (max_atr is None
+                                  or o_atr > max_atr):
+            max_atr = o_atr
+        out.append((other, other.level, o_atr, other.tf))
+    # perf8: level-sorted so score_zone bisects the confluence
+    # window instead of scanning every other zone per score.
+    # Only when the snapshot is reused (score refresh): a
+    # single-use snapshot (insert scoring) keeps the plain
+    # scan — sorting it would cost more than it saves.
+    # pool_n/confluence are order-free either way.
+    if _sort:
+        out.sort(key=lambda e: e[1])
+        out.levels = [e[1] for e in out]
+        out.max_atr = max_atr
     return out
+
+
+class _PreparedOthers(list):
+    """Confluence snapshot; levels set only when level-sorted."""
+    levels = None
+    max_atr = None
 
 
 def score_zone(zone: StructuralZone, others, *, age_d1: float,
@@ -569,8 +594,19 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     confluence = False
     pool_n = 0
     if _prepared is None:
-        _prepared = _prepared_others(others)
-    for other, level, other_atr, other_tf in _prepared:
+        _prepared = _prepared_others(others, _sort=False)
+    entries = _prepared
+    levels = getattr(_prepared, "levels", None)
+    if levels is not None:
+        # Window bound: tol <= OVERLAP_ATR * max(atr, max other
+        # atr); exact per-entry check inside the window.
+        bound = OVERLAP_ATR * max(
+            atr, _prepared.max_atr
+            if _prepared.max_atr is not None else atr)
+        lo_i = bisect.bisect_left(levels, zone.level - bound)
+        hi_i = bisect.bisect_right(levels, zone.level + bound)
+        entries = _prepared[lo_i:hi_i]
+    for other, level, other_atr, other_tf in entries:
         if other is zone:
             continue
         tol = OVERLAP_ATR * max(
