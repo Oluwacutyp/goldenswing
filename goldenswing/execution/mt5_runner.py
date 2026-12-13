@@ -30995,8 +30995,13 @@ class MT5Runner:
                 fx.update(parse_ok=True, symbols=len(_symbols))
             except Exception as exc:  # noqa: BLE001 - reported
                 fx.update(parse_ok=False, parse_error=repr(exc))
-            playbooks = self._get_playbooks()
+            # Registry truth, not the H1 roster subset: total is
+            # every registered playbook (all clocks/routes), so
+            # preflight can never PASS on 29 of 105 again.
+            registry_names = [spec.name
+                              for spec in PLAYBOOK_REGISTRY]
             snap = {
+                "now_iso": datetime.now(timezone.utc).isoformat(),
                 "expected_tfs": list(
                     getattr(self, "_expected_tfs", ()) or ()),
                 "frame_bars": {tf: len(df)
@@ -31024,11 +31029,11 @@ class MT5Runner:
                 },
                 "export_fx": fx,
                 "registry": {
-                    "total": len(playbooks),
+                    "total": len(registry_names),
                     "executing": len([
-                        p for p in playbooks
-                        if self._executes(p.name)
-                        and p.name not in self.cfg.disabled_playbooks]),
+                        n for n in registry_names
+                        if self._executes(n)
+                        and n not in self.cfg.disabled_playbooks]),
                     "disabled": list(self.cfg.disabled_playbooks),
                 },
                 "account": acct,

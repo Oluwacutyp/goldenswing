@@ -157,29 +157,51 @@ def register_ps(spec: TaskSpec) -> str:
 
 
 def query_ps(spec: TaskSpec) -> str:
-    """PowerShell printing the installed action line, or MISSING.
+    """PowerShell printing the installed task shape, or MISSING.
 
-    Drift detection compares the action execute+arguments the
-    task actually carries against the spec — a task registered
-    by an older installer (engine-direct, no watchdog) reads
-    as drifted and gets re-registered.
+    Drift detection compares action execute+arguments AND the
+    trigger count, principal logon/run level, and multiple-
+    instance policy against the spec — a task that kept the
+    watchdog action but lost its 5-minute repetition trigger
+    (or S4U principal) reads as drifted and gets re-registered,
+    instead of passing as present while never firing again.
     """
     return (
         "$t = Get-ScheduledTask -TaskName "
         f"{_ps_quote(spec.name)} -ErrorAction SilentlyContinue; "
         "if ($null -eq $t) { 'MISSING' } else { "
-        '$a = $t.Actions[0]; "$($a.Execute)|$($a.Arguments)" }')
+        '$a = $t.Actions[0]; '
+        '"$($a.Execute)|$($a.Arguments)'
+        '|triggers=$(@($t.Triggers).Count)'
+        '|logon=$($t.Principal.LogonType)'
+        '|runlevel=$($t.Principal.RunLevel)'
+        '|instances=$($t.Settings.MultipleInstances)" }')
 
 
 def expected_action_line(spec: TaskSpec) -> str:
-    return f"{spec.python}|{spec.arguments}"
+    return (f"{spec.python}|{spec.arguments}"
+            "|triggers=3|logon=S4U|runlevel=Highest"
+            "|instances=IgnoreNew")
+
+
+PS_TIMEOUT_S = 60
 
 
 def run_ps(script: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive",
-         "-Command", script],
-        capture_output=True, text=True, check=False)
+    """PowerShell with a hard timeout: a hung CIM/task query on
+    the shared t3.small must never block supervisor startup or
+    a watchdog tick forever.  Timeout reads as a failed call
+    (rc 124), which callers already handle as unknown/failed."""
+    try:
+        return subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive",
+             "-Command", script],
+            capture_output=True, text=True, check=False,
+            timeout=PS_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            ["powershell"], 124, stdout="",
+            stderr=f"powershell timed out after {PS_TIMEOUT_S}s")
 
 
 def journal(journal_dir: Path, text: str) -> None:

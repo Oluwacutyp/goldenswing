@@ -164,19 +164,20 @@ def _load_dotenv() -> int:
     env_path = _dotenv_path()
     if not env_path.is_file():
         return 0
-    loaded = 0
+    loaded_keys: set[str] = set()
     try:
-        # utf-8-sig: Windows Notepad saves .env as UTF-8 WITH BOM by
-        # default — a bare utf-8 read leaves "\ufeff" on the first
-        # line's key, which then fails the GS_/MT5_ prefix check and
-        # is silently skipped.  The BOM bug meant a .env whose FIRST
-        # line held a Telegram key loaded nothing for that key, and
-        # the engine reported "not configured" even though .env had
-        # it.  utf-8-sig strips the BOM when present and behaves
-        # like utf-8 otherwise.
-        text = env_path.read_text(encoding="utf-8-sig", errors="replace")
+        raw_bytes = env_path.read_bytes()
     except OSError:
         return 0
+    # Encoding, by BOM: utf-8-sig (Notepad UTF-8 BOM — a bare utf-8
+    # read leaves "\ufeff" on the first key, failing the prefix
+    # check silently) and UTF-16 (PowerShell Out-File/Set-Content
+    # default on Windows — a utf-8 read garbles every key with NULs
+    # and loads nothing while reporting the file found).
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw_bytes.decode("utf-16", errors="replace")
+    else:
+        text = raw_bytes.decode("utf-8-sig", errors="replace")
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -187,13 +188,23 @@ def _load_dotenv() -> int:
         key = key.strip()
         if not key.startswith(("GS_", "MT5_")):
             continue
-        if key in os.environ:
+        # Explicit env wins — but an EMPTY export is not a value:
+        # a stale $env:GS_X="" must not shadow the .env.  A key
+        # this load already set may be overwritten by a later
+        # duplicate line (last wins, the usual dotenv rule).
+        if os.environ.get(key) and key not in loaded_keys:
             continue
         val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1]
+        if val[:1] in ("\"", "'"):
+            end = val.find(val[0], 1)
+            if end > 0:
+                val = val[1:end]
+        else:
+            # Unquoted inline comment: "value # note".
+            val = val.split(" #", 1)[0].strip()
         os.environ[key] = val
-        loaded += 1
+        loaded_keys.add(key)
+    loaded = len(loaded_keys)
     if loaded:
         print(f"MT5 startup: loaded {loaded} var(s) from {env_path} "
               "(explicit env wins)", flush=True)
@@ -288,6 +299,7 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
     backoff = 5.0
     restarts = 0
     while True:
+        started = time.monotonic()
         try:
             return runner.run(max_ticks=max_ticks)
         except KeyboardInterrupt:
@@ -296,9 +308,14 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
             # SystemExit lands here (KeyboardInterrupt is re-raised
             # above).  A SystemExit from inside run() is code
             # calling sys.exit() — a bug, never a deliberate stop.
+            rapid_death = (time.monotonic() - started
+                           < _SUPERVISOR_RAPID_SECONDS)
+            if not rapid_death:
+                backoff = 5.0  # healthy run: backoff starts over
             death = f"{type(exc).__name__}: {exc}"
-            print(f"MT5 engine died: {death} — restarting in "
-                  f"{backoff:.0f}s", flush=True)
+            with contextlib.suppress(Exception):
+                print(f"MT5 engine died: {death} — restarting in "
+                      f"{backoff:.0f}s", flush=True)
             try:
                 runner.journal.log_note(
                     f"mt5: engine died, restarting: {death}")
@@ -309,7 +326,8 @@ def _run_with_restart(runner, max_ticks, *, sleep_fn=None,
             if max_restarts is not None and restarts > max_restarts:
                 raise
             sleep_fn(backoff)
-            backoff = min(backoff * 2, 60.0)
+            if rapid_death:
+                backoff = min(backoff * 2, 60.0)
 
 
 def _enable_faulthandler(journal_dir: Path) -> None:
@@ -505,9 +523,19 @@ def _write_supervisor_pid_file(pid_file: Path, run_id: str,
               f"{pid_file}: {exc}", flush=True)
 
 
-def _remove_supervisor_pid_file(pid_file: Path) -> None:
-    with contextlib.suppress(OSError):
+def _remove_supervisor_pid_file(pid_file: Path,
+                                run_id: str | None = None) -> None:
+    """Remove the pid file only if it is still OURS: a newer
+    supervisor may have overwritten it, and deleting its file
+    blinds the watchdog's pid cross-check."""
+    try:
+        if run_id is not None:
+            rec = json.loads(pid_file.read_text(encoding="utf-8"))
+            if rec.get("run_id") != run_id:
+                return
         pid_file.unlink(missing_ok=True)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def _append_supervisor_log(journal_dir: Path, text: str) -> None:
@@ -2188,6 +2216,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     # which code it was on).
     print(f"MT5 supervisor: code version: {_engine_code_version()} "
           f"— {Path(__file__).resolve()}", flush=True)
+    # The supervisor's OWN alerts (give-up, live twin) read
+    # GS_TELEGRAM_* from the environment; a fresh PowerShell or
+    # the S4U autostart task has none — they live in .env, which
+    # only the engine child loaded.  Load it here too or every
+    # supervisor alert silently no-ops exactly when it matters.
+    _load_dotenv()
     _mem = _memory_line_supervisor("supervisor startup")
     if _mem:
         print(_mem, flush=True)
@@ -2229,7 +2263,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                           str(Path(__file__).resolve()),
                           ENGINE_CHILD_FLAG, *argv]
             env = {**os.environ,
-                   _SUPERVISOR_PID_ENV: str(os.getpid())}
+                   _SUPERVISOR_PID_ENV: str(os.getpid()),
+                   # Force, not setdefault: a preset cp1252
+                   # PYTHONIOENCODING in the session must not
+                   # re-arm the emoji crash in the child.
+                   "PYTHONUTF8": "1",
+                   "PYTHONIOENCODING": "utf-8:replace"}
             # The spawn names the engine's code version three ways
             # (console, supervisor log, journal) so the version of
             # every attempt is on the record without asking the
@@ -2327,6 +2366,7 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 rapid += 1
             else:
                 rapid = 0
+                backoff = 2.0  # healthy run: backoff starts over
             if rapid >= _SUPERVISOR_GIVE_UP_RAPID:
                 return _supervisor_give_up(journal_dir, named,
                                            alert_fn)
@@ -2338,9 +2378,10 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 f"attempt {attempt} died: {named}; "
                 f"lived {lived:.1f}s")
             sleep_fn(backoff)
-            backoff = min(backoff * 2, 60.0)
+            if lived < _SUPERVISOR_RAPID_SECONDS:
+                backoff = min(backoff * 2, 60.0)
     finally:
-        _remove_supervisor_pid_file(pid_file)
+        _remove_supervisor_pid_file(pid_file, run_id=run_id)
 
 
 def _engine_arg_parser() -> argparse.ArgumentParser:
@@ -2533,7 +2574,9 @@ def main(argv: list[str] | None = None) -> int:
         argv = [a for a in argv if a != "--detach"]
         journal_dir = _journal_dir_from_argv(argv)
         console_log = journal_dir / "mt5_supervisor_console.log"
-        env = {**os.environ, "GS_MT5_DETACHED": "1"}
+        env = {**os.environ, "GS_MT5_DETACHED": "1",
+               "PYTHONUTF8": "1",
+               "PYTHONIOENCODING": "utf-8:replace"}
         _default_spawn(
             [sys.executable, str(Path(__file__).resolve()), *argv],
             env=env, log_path=console_log)

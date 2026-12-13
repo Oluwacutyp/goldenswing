@@ -59,6 +59,10 @@ def _warmup_checks(snap: dict) -> list[Check]:
     report = snap.get("warm_report")
     if report is None:
         return [Check("warmup", WARN, "no warm report recorded")]
+    if not report:
+        return [Check("warmup", FAIL,
+                      "warm report EMPTY — 0 playbooks warmed; "
+                      "the roster never ran")]
     not_warmed = [r["playbook"] for r in report if not r.get("warmed")]
     if not_warmed:
         return [Check("warmup", FAIL,
@@ -144,8 +148,27 @@ def _autostart_checks(snap: dict) -> list[Check]:
         return [Check("autostart", FAIL,
                       "no autostart journal — self-install never ran "
                       "or failed before journaling")]
+    # The watchdog journals every 5-minute tick; a journal whose
+    # last line is old means the tasks are gone/disabled even
+    # though the file exists — presence alone is not survival.
+    last = str(auto.get("last_line") or "")
+    stamp = last.split(" ", 1)[0]
+    now_iso = snap.get("now_iso")
+    try:
+        from datetime import datetime
+        age_s = (datetime.fromisoformat(
+            str(now_iso).replace("Z", "+00:00"))
+            - datetime.fromisoformat(
+                stamp.replace("Z", "+00:00"))).total_seconds()
+    except (ValueError, TypeError, AttributeError):
+        age_s = None
+    if age_s is not None and age_s > 3600:
+        return [Check("autostart", WARN,
+                      f"autostart journal STALE — last tick "
+                      f"{age_s / 3600:.1f}h ago ({last[:80]}); "
+                      "watchdog tasks may be gone or disabled")]
     return [Check("autostart", PASS,
-                  f"journal present; last: {auto.get('last_line', '')}")]
+                  f"journal present; last: {last}")]
 
 
 def _export_fx_checks(snap: dict) -> list[Check]:
@@ -174,6 +197,14 @@ def _registry_checks(snap: dict) -> list[Check]:
         return [Check("registry", WARN,
                       f"{executing}/{total} executing; disabled: "
                       f"{', '.join(disabled)}")]
+    if executing < total:
+        # Subset executing with nothing disabled: a narrowed
+        # execute list or a roster that never covered the
+        # registry — never a silent PASS (29/74 read PASS live).
+        return [Check("registry", WARN,
+                      f"{executing}/{total} executing — "
+                      f"{total - executing} registered playbook(s) "
+                      "not executing and none disabled")]
     return [Check("registry", PASS, f"{executing}/{total} executing")]
 
 
@@ -187,7 +218,10 @@ def _account_checks(snap: dict) -> list[Check]:
     elif mode != 0:
         out.append(Check("account", WARN,
                          f"trade_mode={mode} (expected 0=demo)"))
-    if equity is not None and equity <= 0:
+    if equity is None:
+        out.append(Check("account", WARN,
+                         "equity unknown — account read incomplete"))
+    elif equity <= 0:
         out.append(Check("account", FAIL, f"equity {equity}"))
     if not out:
         out.append(Check("account", PASS,

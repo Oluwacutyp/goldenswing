@@ -190,14 +190,35 @@ def _parse_time(text) -> float | None:
         return None
 
 
+def _gs_foreign_copy(cmdline: str, repo: Path) -> bool:
+    """True when the cmdline carries an ABSOLUTE run_mt5.py path
+    from a different checkout.  Relative/bare spellings are this
+    copy (manual start from the repo root)."""
+    c = _norm(cmdline)
+    m = re.search(
+        r"(?:^|[\s\"'])([a-z]:/[^\"'\s]*run_mt5\.py"
+        r"|/[^\"'\s]*run_mt5\.py)", c)
+    if not m:
+        return False
+    script = m.group(1)
+    own = _norm(str(repo / "scripts" / "run_mt5.py"))
+    return script != own
+
+
 def gs_verdict(procs: list[dict] | None,
-               pid_file: dict | None) -> Verdict:
+               pid_file: dict | None,
+               repo: Path | None = None) -> Verdict:
     if procs is None:
         return Verdict(False, "scan FAILED — liveness unknown, "
                               "refusing to start on no evidence")
+    repo = repo or lib.repo_root()
     me = os.getpid()
+    foreign = [p for p in procs
+               if p["pid"] != me and is_gs_cmdline(p["cmdline"])
+               and _gs_foreign_copy(p["cmdline"], repo)]
     hits = [p for p in procs
-            if p["pid"] != me and is_gs_cmdline(p["cmdline"])]
+            if p["pid"] != me and is_gs_cmdline(p["cmdline"])
+            and not _gs_foreign_copy(p["cmdline"], repo)]
     notes = []
     if pid_file:
         pid = pid_file["pid"]
@@ -225,6 +246,10 @@ def gs_verdict(procs: list[dict] | None,
         return Verdict(True, ev, pids)
     ev = (f"scan: {len(procs)} processes, no run_mt5.py "
           f"entrypoint")
+    if foreign:
+        ev += (f"; different copy running (pid(s) "
+               f"{[p['pid'] for p in foreign]}) — not this "
+               f"checkout, not alive for us")
     if notes:
         ev += "; " + "; ".join(notes)
     elif pid_file:
@@ -380,8 +405,20 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"{len(starts)} recent starts) — not "
                         f"starting this tick")
             return "backoff"
-        pid = spawner(argv, cwd,
-                      journal_dir / "autostart_spawn.log")
+        try:
+            pid = spawner(argv, cwd,
+                          journal_dir / "autostart_spawn.log")
+        except Exception as exc:  # noqa: BLE001 - journal, back off
+            # Missing cwd/python must not crash every tick
+            # unjournaled: record the attempt so crash-loop
+            # backoff applies, name the failure, return.
+            starts.append(now)
+            _save_starts(state, starts)
+            lib.journal(journal_dir,
+                        f"{name}: spawn FAILED "
+                        f"({type(exc).__name__}: {exc}) "
+                        f"[evidence: {evidence}]")
+            return "spawn-failed"
         starts.append(now)
         _save_starts(state, starts)
         lib.journal(journal_dir,
