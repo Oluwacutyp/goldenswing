@@ -164,7 +164,7 @@ class _WorkerClient:
 
     # ------------------------------------------------------------- calls
     def _request(self, method: str, args: dict,
-                 timeout: float) -> object:
+                 timeout: float, feed_cfg: dict | None = None) -> object:
         """One request -> its reply's result (raises
         NativeCallKilled on EOF/timeout; RuntimeError on a worker
         Python error reply).  Caller holds the lock; the worker
@@ -175,8 +175,13 @@ class _WorkerClient:
         self._next_id += 1
         req_id = self._next_id
         req: dict = {"id": req_id, "method": method, "args": args}
-        if self._feed_cfg is not None and method.startswith("feed."):
-            req["feed_cfg"] = self._feed_cfg
+        # The cfg rides THIS call (concurrency lane): it used to
+        # be stashed on self before the lock, so a queued call's
+        # cfg was overwritten by the next caller's and the first
+        # request went out carrying the second's config.
+        cfg = feed_cfg if feed_cfg is not None else self._feed_cfg
+        if cfg is not None and method.startswith("feed."):
+            req["feed_cfg"] = cfg
         try:
             self._proc.stdin.write(
                 (json.dumps(req) + "\n").encode("utf-8"))
@@ -206,7 +211,8 @@ class _WorkerClient:
             except Exception:  # noqa: BLE001, S112 - a stray line
                 # is not our reply; keep waiting for it.
                 continue
-            if reply.get("id") != req_id:
+            if not isinstance(reply, dict) \
+                    or reply.get("id") != req_id:
                 continue
             if reply.get("symbol"):
                 self._last_symbol = reply["symbol"]
@@ -226,13 +232,14 @@ class _WorkerClient:
         mutates ``feed.cfg`` after connect).  EOF/timeout kills
         the worker and raises :class:`NativeCallKilled`; the
         worker respawns lazily on the next call."""
-        if feed_cfg is not None:
-            self._feed_cfg = feed_cfg
         if timeout is None:
             timeout = _TIMEOUTS.get(method, _DEFAULT_TIMEOUT)
         with self._lock:
+            if feed_cfg is not None:
+                self._feed_cfg = feed_cfg
             self._ensure_worker()
-            return self._request(method, args or {}, timeout)
+            return self._request(method, args or {}, timeout,
+                                 feed_cfg=feed_cfg)
 
     # -------------------------------------------------------------- death
     def _handle_death(self, method: str, args, pid: int | None,

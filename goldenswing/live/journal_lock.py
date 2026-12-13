@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -103,17 +104,25 @@ def _repair_torn_tail(journal_path: str) -> None:
     with open(journal_path, "rb+") as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
-        # Check the last byte; scan back a bounded window for the last \n.
-        window = min(size, 65536)
-        f.seek(size - window)
-        tail = f.read()
-        if tail.endswith(b"\n"):
-            return  # clean
-        idx = tail.rfind(b"\n")
-        if idx == -1:
-            f.truncate(0)  # single torn line is the whole file
-        else:
-            f.truncate(size - window + idx + 1)
+        # Scan back in bounded windows for the last \n.  A torn
+        # line longer than one window has no newline in the
+        # final window — the old code read that as "single torn
+        # line is the whole file" and truncated the WHOLE
+        # journal to 0.  Only a file with no newline anywhere
+        # truncates to 0.
+        end = size
+        while end > 0:
+            window = min(end, 65536)
+            f.seek(end - window)
+            tail = f.read(window)
+            if end == size and tail.endswith(b"\n"):
+                return  # clean
+            idx = tail.rfind(b"\n")
+            if idx != -1:
+                f.truncate(end - window + idx + 1)
+                return
+            end -= window
+        f.truncate(0)  # no complete line anywhere
 
 
 @contextmanager
@@ -132,6 +141,11 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     monitor check, making the batch one atomic unit. Crash-safe: the OS
     frees the lock if the holder dies.
     """
+    # Canonical spelling: the same journal reached by a
+    # relative and an absolute path must share ONE hold key —
+    # two spellings made a nested same-thread transaction flock
+    # against itself and deadlock (concurrency lane).
+    journal_path = os.path.abspath(journal_path)
     lock_path = journal_path + ".lock"
     os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
     key = _key(lock_path)
@@ -223,7 +237,12 @@ def call_with_timeout(fn, timeout_s, *, label="call"):
     Python 3 appends the re-raise frame to the worker's original
     __traceback__, so the true origin is preserved, not masked.
     """
-    if timeout_s <= 0:
+    try:
+        timeout_s = float(timeout_s)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"timeout_s must be positive, got {timeout_s!r}") from None
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError(f"timeout_s must be positive, got {timeout_s!r}")
     outcome = _CallOutcome()
 

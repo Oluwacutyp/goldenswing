@@ -117,6 +117,11 @@ class ErrorDeduper:
             key_len = 80
         self.key_len = key_len if 8 <= key_len <= 1000 else 80
         self._last: dict[str, float] = {}
+        # Sends run on engine/poller/worker threads: the
+        # check-set-prune sequence raced (duplicate sends, and
+        # RuntimeError: dictionary changed size during the
+        # prune comprehension).
+        self._lock = threading.Lock()
 
     def should_send(self, message: str, now: float | None = None) -> bool:
         try:
@@ -126,17 +131,19 @@ class ErrorDeduper:
         if not math.isfinite(now):
             now = time.time()
         key = (message if isinstance(message, str) else "")[:self.key_len]
-        last = self._last.get(key)
-        if last is not None and 0 <= now - last < self.window_seconds:
-            return False
-        self._last[key] = now
-        if len(self._last) > self._MAX_KEYS:
-            cutoff = now - self.window_seconds
-            self._last = {k: v for k, v in self._last.items()
-                          if v >= cutoff}
-            while len(self._last) > self._MAX_KEYS:
-                self._last.pop(next(iter(self._last)))
-        return True
+        with self._lock:
+            last = self._last.get(key)
+            if last is not None \
+                    and 0 <= now - last < self.window_seconds:
+                return False
+            self._last[key] = now
+            if len(self._last) > self._MAX_KEYS:
+                cutoff = now - self.window_seconds
+                self._last = {k: v for k, v in self._last.items()
+                              if v >= cutoff}
+                while len(self._last) > self._MAX_KEYS:
+                    self._last.pop(next(iter(self._last)))
+            return True
 
 
 #: Alert-recipient mirror prefixes (owner order 2026-12-12):

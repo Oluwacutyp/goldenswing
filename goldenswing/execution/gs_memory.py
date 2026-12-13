@@ -216,6 +216,7 @@ class MemoryWatch:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_tight_log = 0.0
+        self._state_lock = threading.Lock()
 
     def check_once(self) -> None:
         """One check: log the memory line, plus a TIGHT warning
@@ -224,8 +225,11 @@ class MemoryWatch:
             self._log(memory_line())
             if memory_tight():
                 now = time.monotonic()
-                if now - self._last_tight_log >= 60.0:
-                    self._last_tight_log = now
+                with self._state_lock:
+                    due = now - self._last_tight_log >= 60.0
+                    if due:
+                        self._last_tight_log = now
+                if due:
                     total, avail = system_memory()
                     self._log(
                         f"MT5 memory: TIGHT — only "
@@ -235,18 +239,34 @@ class MemoryWatch:
                         f"to killing a process (OOM)")
 
     def start(self) -> MemoryWatch:
-        """Start the daemon thread (idempotent)."""
-        if self._thread is not None:
-            return self
+        """Start the daemon thread (idempotent while alive).
+
+        Concurrency lane: concurrent starts spawned one thread
+        each (check-then-set), and start-after-stop returned
+        the dead thread as if watching — the stop Event stayed
+        set, so the watch never resumed.
+        """
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            self._stop = threading.Event()
+            stop = self._stop
+            thread = threading.Thread(
+                target=self._run, args=(stop,), daemon=True,
+                name="gs-memory-watch")
+            self._thread = thread
+            # Start INSIDE the lock: a not-yet-started thread
+            # reads is_alive() False, so a concurrent start
+            # would spawn a second watch.
+            thread.start()
         self.check_once()
-        self._thread = threading.Thread(
-            target=self._run, daemon=True, name="gs-memory-watch")
-        self._thread.start()
         return self
 
-    def _run(self) -> None:
-        while not self._stop.wait(self._interval):
+    def _run(self, stop: threading.Event | None = None) -> None:
+        stop = stop if stop is not None else self._stop
+        while not stop.wait(self._interval):
             self.check_once()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._state_lock:
+            self._stop.set()

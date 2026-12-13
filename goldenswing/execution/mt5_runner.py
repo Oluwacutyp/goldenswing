@@ -335,6 +335,7 @@ class _CommandRWLock:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._readers = 0
+        self._reader_counts: dict[int, int] = {}
         self._writer: int | None = None
         self._writer_depth = 0
         self._writers_waiting = 0
@@ -349,14 +350,23 @@ class _CommandRWLock:
                     while (lock._writer is not None
                            and lock._writer != ident) or (
                                lock._writers_waiting
-                               and lock._writer != ident):
+                               and lock._writer != ident
+                               and ident not in lock._reader_counts):
                         lock._cond.wait()
                     lock._readers += 1
+                    lock._reader_counts[ident] = \
+                        lock._reader_counts.get(ident, 0) + 1
                 return self
 
             def __exit__(self, *exc):
+                ident = threading.get_ident()
                 with lock._cond:
                     lock._readers -= 1
+                    left = lock._reader_counts.get(ident, 1) - 1
+                    if left > 0:
+                        lock._reader_counts[ident] = left
+                    else:
+                        lock._reader_counts.pop(ident, None)
                     if lock._readers == 0:
                         lock._cond.notify_all()
                 return False
@@ -373,27 +383,60 @@ class _CommandRWLock:
                     if lock._writer == ident:
                         lock._writer_depth += 1
                         return self
+                    # Reader->writer upgrade (concurrency lane):
+                    # a sole reader converts in place; with
+                    # other readers held it can never proceed
+                    # (it waits on itself) — refuse loudly
+                    # instead of self-deadlocking the worker.
+                    own_reads = lock._reader_counts.get(ident, 0)
+                    if own_reads:
+                        if lock._readers != own_reads \
+                                or lock._writer is not None:
+                            raise RuntimeError(
+                                "command RW lock: reader cannot "
+                                "upgrade to writer while other "
+                                "readers hold it")
+                        lock._readers -= own_reads
+                        lock._reader_counts.pop(ident, None)
+                        lock._writer = ident
+                        lock._writer_depth = 1
+                        self._upgraded_reads = own_reads
+                        return self
                     lock._writers_waiting += 1
                     try:
                         while (lock._writer is not None
                                or lock._readers):
                             lock._cond.wait()
-                    finally:
+                    except BaseException:
+                        # An interrupted wait must not fall
+                        # through and seize the lock anyway.
                         lock._writers_waiting -= 1
+                        lock._cond.notify_all()
+                        raise
+                    lock._writers_waiting -= 1
                     lock._writer = ident
                     lock._writer_depth = 1
                 return self
 
             def __exit__(self, *exc):
+                ident = threading.get_ident()
                 with lock._cond:
                     lock._writer_depth -= 1
                     if lock._writer_depth == 0:
                         lock._writer = None
+                        # Restore the reads an upgrade converted,
+                        # so the outer read ctx exits balanced.
+                        upgraded = getattr(
+                            self, "_upgraded_reads", 0)
+                        if upgraded:
+                            lock._readers += upgraded
+                            lock._reader_counts[ident] = \
+                                lock._reader_counts.get(ident, 0) \
+                                + upgraded
                         lock._cond.notify_all()
                 return False
 
         return _Ctx()
-
 
 #: Commands whose handlers mutate runner/broker/config state or
 #: write files — dispatched as writers.  Every registered
@@ -20644,7 +20687,8 @@ class MT5Runner:
         S9 management profile, the opposing magnet, one-shot
         flags.  Also books the S11 per-style daily open count.
         """
-        parked = self._signal_ctx.pop(alert_id, None) or {}
+        with _runner_lock(self, "_token_lock"):
+            parked = self._signal_ctx.pop(alert_id, None) or {}
         pb_name = parked.get("playbook") \
             or self._playbook_from_alert_id(alert_id)
         zone_d = parked.get("zone_d")
@@ -23533,10 +23577,16 @@ class MT5Runner:
     # ------------------------------------------------- confirm handshake
     def _park_signal_ctx(self, alert_id, ctx) -> None:
         """Park signal context, bounded (memory lane): contexts
-        for signals never executed evict oldest-first past 256."""
-        self._signal_ctx[alert_id] = ctx
-        while len(self._signal_ctx) > 256:
-            self._signal_ctx.pop(next(iter(self._signal_ctx)))
+        for signals never executed evict oldest-first past 256.
+
+        Concurrency lane: park runs on the tick thread while an
+        Execute tap pops on the poller — the eviction
+        pop(next(iter(...))) raced that pop (KeyError into the
+        order path).  One small lock for both dicts."""
+        with _runner_lock(self, "_token_lock"):
+            self._signal_ctx[alert_id] = ctx
+            while len(self._signal_ctx) > 256:
+                self._signal_ctx.pop(next(iter(self._signal_ctx)))
 
     def request_confirm(self, action: str, arg=None) -> str:
         """Stage a mutating action; returns the Confirm token."""
@@ -23545,11 +23595,12 @@ class MT5Runner:
         # is the owner's Confirm/Cancel tap.  Bounded by count
         # (memory lane): untapped stagings evict oldest-first, so
         # the dict cannot grow for the process life.
-        self._confirm_tokens[token] = {
-            "action": action, "arg": arg}
-        while len(self._confirm_tokens) > 64:
-            self._confirm_tokens.pop(
-                next(iter(self._confirm_tokens)))
+        with _runner_lock(self, "_token_lock"):
+            self._confirm_tokens[token] = {
+                "action": action, "arg": arg}
+            while len(self._confirm_tokens) > 64:
+                self._confirm_tokens.pop(
+                    next(iter(self._confirm_tokens)))
         return token
 
     def confirm_pending(self, token: str,
@@ -23561,7 +23612,8 @@ class MT5Runner:
                         stats: dict | None = None) -> tuple[bool, str]:
         """Execute a staged action (Confirm tap).  The token is
         single-use: consumed whether the action succeeds or not."""
-        staged = self._confirm_tokens.pop(token, None)
+        with _runner_lock(self, "_token_lock"):
+            staged = self._confirm_tokens.pop(token, None)
         if staged is None:
             return False, ("confirmation expired — nothing acted. "
                            "Send the command again.")
@@ -23590,7 +23642,8 @@ class MT5Runner:
         return ok, text
 
     def cancel_confirm(self, token: str) -> str:
-        staged = self._confirm_tokens.pop(token, None)
+        with _runner_lock(self, "_token_lock"):
+            staged = self._confirm_tokens.pop(token, None)
         if staged is None:
             return "nothing to cancel (confirmation already expired)"
         return "cancelled — nothing changed"
@@ -32195,32 +32248,58 @@ class MT5Runner:
         return out
 
     # ------------------------------------------------- live-page cache
+    def _stamp_live_page_build(self) -> None:
+        """Record the cache generation this thread is about to
+        render against (concurrency lane)."""
+        try:
+            with _runner_lock(self, "_live_page_lock"):
+                local = getattr(self, "_live_page_local", None)
+                if local is None:
+                    local = self._live_page_local = \
+                        threading.local()
+                local.generation = getattr(
+                    self, "_live_page_generation", 0)
+        except Exception:  # noqa: BLE001 - cache never breaks commands
+            _log.debug("live-page stamp failed", exc_info=True)
+
     def _store_live_pages(self, command: str, pages) -> None:
         """Remember built live pages for one command, so a section
         tap within the window edits the cached page instead of
         re-running the handler.  Never raises; a store failure
-        just means the next tap rebuilds."""
+        just means the next tap rebuilds.
+
+        A render that STARTED before a mutating action
+        invalidated the cache must not store after it: the tap
+        would serve the pre-action page for the whole TTL.
+        The generation stamp taken before the handler ran is
+        checked here under the cache lock."""
         try:
-            cache = getattr(self, "_live_page_cache", None)
-            if cache is None:
-                cache = self._live_page_cache = {}
-            cache[command] = (time.monotonic(), list(pages))
+            with _runner_lock(self, "_live_page_lock"):
+                local = getattr(self, "_live_page_local", None)
+                stamped = getattr(local, "generation", None) \
+                    if local is not None else None
+                if stamped is not None and stamped != getattr(
+                        self, "_live_page_generation", 0):
+                    return
+                cache = getattr(self, "_live_page_cache", None)
+                if cache is None:
+                    cache = self._live_page_cache = {}
+                cache[command] = (time.monotonic(), list(pages))
         except Exception:  # noqa: BLE001 - cache never breaks commands
             _log.debug("live-page cache store failed", exc_info=True)
 
     def _cached_live_pages(self, command: str):
         """Fresh cached pages for a command, or None (miss/stale)."""
         try:
-            cache = getattr(self, "_live_page_cache", None)
-            if not cache:
-                return None
-            entry = cache.get(command)
+            with _runner_lock(self, "_live_page_lock"):
+                cache = getattr(self, "_live_page_cache", None)
+                entry = cache.get(command) if cache else None
             if entry is None:
                 return None
             built_at, pages = entry
             if time.monotonic() - built_at >= _LIVE_PAGE_CACHE_TTL_S:
                 return None
-            return pages
+            return list(pages)
         except Exception:  # noqa: BLE001 - cache never breaks commands
             _log.debug("live-page cache read failed", exc_info=True)
             return None
@@ -32229,9 +32308,12 @@ class MT5Runner:
         """Drop cached pages (after a mutating action: the next tap
         must show the new state, not the pre-action render)."""
         try:
-            cache = getattr(self, "_live_page_cache", None)
-            if cache:
-                cache.clear()
+            with _runner_lock(self, "_live_page_lock"):
+                self._live_page_generation = getattr(
+                    self, "_live_page_generation", 0) + 1
+                cache = getattr(self, "_live_page_cache", None)
+                if cache:
+                    cache.clear()
         except Exception:  # noqa: BLE001 - cache never breaks commands
             _log.debug("live-page cache clear failed", exc_info=True)
 
@@ -32864,9 +32946,10 @@ class MT5Runner:
         fold's record count against the index before trusting
         it. Idempotent; never raises into startup.
         """
-        if getattr(self, "_journal_index_build_started", False):
-            return
-        self._journal_index_build_started = True
+        with _runner_lock(self, "_thread_start_lock"):
+            if getattr(self, "_journal_index_build_started", False):
+                return
+            self._journal_index_build_started = True
         try:
             from . import lifecycle_ledger as _ledger
             fold = _ledger.LedgerFold(
@@ -32910,6 +32993,10 @@ class MT5Runner:
                 daemon=True)
             thread.start()
         except Exception:  # noqa: BLE001 - fallback is the full scan
+            # Reset the claim so a later start call can retry —
+            # a failed spawn wedged the index off for the run.
+            with _runner_lock(self, "_thread_start_lock"):
+                self._journal_index_build_started = False
             _log.debug("journal index thread failed to start",
                        exc_info=True)
 
@@ -32933,26 +33020,32 @@ class MT5Runner:
         # restart the attribute still holds the dead thread, and
         # the old early-return left the engine with no poller
         # thread (only the pump's on_idle fallback).  Restart it.
-        _thread = getattr(self, "_tg_poller_thread", None)
-        if _thread is not None and _thread.is_alive():
-            return
-        try:
-            thread = threading.Thread(
-                target=self._poll_loop, args=(stats,),
-                name="mt5-command-poller", daemon=True)
-            self._tg_poller_thread = thread
-            thread.start()
-        except Exception as exc:  # noqa: BLE001 - fallback is pump
-            self._tg_poller_thread = None
+        # Check+create+start under one lock (concurrency lane):
+        # concurrent starts each spawned a poller loop.
+        with _runner_lock(self, "_thread_start_lock"):
+            _thread = getattr(self, "_tg_poller_thread", None)
+            if _thread is not None and _thread.is_alive():
+                return
             try:
-                self.journal.log_note(
-                    "mt5: command-poller thread failed to start: "
-                    f"{exc}")
-            except Exception:  # noqa: BLE001 - reporting never breaks
-                _log.debug("poller thread start note failed",
-                           exc_info=True)
-            print("MT5 startup: WARNING: command-poller thread "
-                  f"failed to start: {exc}", flush=True)
+                thread = threading.Thread(
+                    target=self._poll_loop, args=(stats,),
+                    name="mt5-command-poller", daemon=True)
+                self._tg_poller_thread = thread
+                thread.start()
+                return
+            except Exception as exc:  # noqa: BLE001 - fallback is pump
+                self._tg_poller_thread = None
+                _start_exc = exc
+        exc = _start_exc
+        try:
+            self.journal.log_note(
+                "mt5: command-poller thread failed to start: "
+                f"{exc}")
+        except Exception:  # noqa: BLE001 - reporting never breaks
+            _log.debug("poller thread start note failed",
+                       exc_info=True)
+        print("MT5 startup: WARNING: command-poller thread "
+              f"failed to start: {exc}", flush=True)
 
     def _start_watchdog_thread(self) -> None:
         """Start the watchdog thread (after the ping, before warmup).
@@ -32971,24 +33064,29 @@ class MT5Runner:
         stuck-warmup page, no process heartbeat) on the second
         run.  Restart a dead thread.
         """
-        _thread = getattr(self, "_tg_watchdog_thread", None)
-        if _thread is not None and _thread.is_alive():
-            return
-        try:
-            thread = threading.Thread(
-                target=self._watchdog_loop,
-                name="mt5-watchdog", daemon=True)
-            self._tg_watchdog_thread = thread
-            thread.start()
-        except Exception as exc:  # noqa: BLE001 - watchdogs are
-            # best-effort; the poller loop + on_idle still check.
-            # LOUD, not debug-only: a watchdog that never starts
-            # leaves a starting engine with no stuck-warmup page
-            # and no process heartbeat (2026-12-07 round 7) —
-            # the console must say so instead of going quiet.
-            _log.debug("watchdog thread failed to start: %s", exc)
-            print("MT5 startup: WARNING: watchdog thread failed "
-                  f"to start: {exc}", flush=True)
+        with _runner_lock(self, "_thread_start_lock"):
+            _thread = getattr(self, "_tg_watchdog_thread", None)
+            if _thread is not None and _thread.is_alive():
+                return
+            try:
+                thread = threading.Thread(
+                    target=self._watchdog_loop,
+                    name="mt5-watchdog", daemon=True)
+                self._tg_watchdog_thread = thread
+                thread.start()
+                return
+            except Exception as exc:  # noqa: BLE001 - watchdogs are
+                self._tg_watchdog_thread = None
+                _start_exc = exc
+        exc = _start_exc
+        # best-effort; the poller loop + on_idle still check.
+        # LOUD, not debug-only: a watchdog that never starts
+        # leaves a starting engine with no stuck-warmup page
+        # and no process heartbeat (2026-12-07 round 7) —
+        # the console must say so instead of going quiet.
+        _log.debug("watchdog thread failed to start: %s", exc)
+        print("MT5 startup: WARNING: watchdog thread failed "
+              f"to start: {exc}", flush=True)
 
     def _watchdog_loop(self) -> None:
         """Warmup watchdog check + process heartbeat, every second,
@@ -33271,6 +33369,7 @@ class MT5Runner:
             # Concurrent sends already exist in production
             # (engine-thread alerts + poller replies); each
             # send is an independent Bot API call.
+            self._stamp_live_page_build()
             try:
                 try:
                     _rw = _command_rw(self)
@@ -33325,9 +33424,33 @@ class MT5Runner:
 
         worker = threading.Thread(target=_run, daemon=True,
                                   name="goldenswing-command")
-        worker.start()
-        ack_after = getattr(self, "_command_ack_after_s", ACK_AFTER_S)
-        worker.join(timeout=ack_after)
+        try:
+            worker.start()
+        except Exception as exc:  # noqa: BLE001 - honest reply
+            # The offset already advanced past this update: a
+            # spawn failure must answer, never eat the command.
+            try:
+                self.journal.log_note(
+                    f"mt5: command worker failed to start: {exc}")
+            except Exception:  # noqa: BLE001
+                _log.debug("worker-start note failed",
+                           exc_info=True)
+            self._reply_command(
+                CommandResult(
+                    text=f"{command} failed: worker thread "
+                    f"could not start ({exc})"),
+                command=command)
+            return
+        # A degenerate ack threshold must not wedge the poll
+        # loop: join(inf) blocks forever, join(nan) raises.
+        try:
+            ack_after = float(getattr(
+                self, "_command_ack_after_s", ACK_AFTER_S))
+        except (TypeError, ValueError):
+            ack_after = ACK_AFTER_S
+        if not math.isfinite(ack_after) or ack_after < 0:
+            ack_after = ACK_AFTER_S
+        worker.join(timeout=min(ack_after, 5.0))
         if delivered.is_set():
             # Fast path: the worker already delivered; the poll
             # loop moves on with the reply in hand, exactly as
@@ -33578,13 +33701,24 @@ class MT5Runner:
             if isinstance(_query, dict) else ""
         _parts = _data.split(":", 2)
         _action = _parts[1] if len(_parts) > 1 else ""
+        # forecast_train STARTS a training thread — a mutation,
+        # not a read (concurrency lane: it ran under the read
+        # lock, concurrent with other readers and writers).
         _writer = _action in (
             "pause", "resume", "trim", "cancel_pending",
-            "confirm", "cancel")
+            "confirm", "cancel", "forecast_train")
         if _action == "cmd" and len(_parts) > 2:
             _inner = _parts[2].strip().split()
             _writer = bool(_inner) and \
                 _inner[0] in _WRITE_COMMANDS
+        if _action == "page" and len(_parts) > 2:
+            # A page tap on a cache miss RE-RUNS the handler:
+            # mt5:page:/pause:0 mutated under the read lock.
+            _cmd_text, _, _page_s = _parts[2].rpartition(":")
+            _inner = _cmd_text.strip().split()
+            _writer = bool(_inner) and \
+                _inner[0] in _WRITE_COMMANDS
+        self._stamp_live_page_build()
         _rw = _command_rw(self)
         with (_rw.write() if _writer else _rw.read()):
             return self.__handle_callback_query_locked(upd, stats)

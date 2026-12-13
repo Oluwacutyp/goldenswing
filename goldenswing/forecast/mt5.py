@@ -142,6 +142,14 @@ class MT5Forecaster:
     _last_evaluation: tuple[object, "ForecastRanks"] | None = field(
         default=None, repr=False)
     _last_error: str | None = field(default=None, repr=False)
+    # Concurrency lane: maybe_train is called from the tick
+    # thread (D1 close / warm start) AND the /forecast_train
+    # command worker.  The check-then-set on _training let both
+    # start a trainer writing the same bundle path; the claim
+    # is atomic under this lock.  The bundle cache pair is
+    # guarded by the same lock (assign only if not older).
+    _train_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False)
 
     def _load_bundle(self) -> tuple[dict | None, str]:
         path = Path(self.bundle_path)
@@ -157,8 +165,10 @@ class MT5Forecaster:
             return None, ("bundle exists but joblib is not installed "
                           "on this host — forecast unavailable")
         mtime = path.stat().st_mtime
-        if self._bundle is not None and self._bundle_mtime == mtime:
-            return self._bundle, "bundle cached"
+        with self._train_lock:
+            if self._bundle is not None \
+                    and self._bundle_mtime == mtime:
+                return self._bundle, "bundle cached"
         try:
             bundle = joblib.load(path)
         except Exception as exc:  # noqa: BLE001 — loader honesty
@@ -166,7 +176,15 @@ class MT5Forecaster:
         valid, reason = _validate_bundle(bundle)
         if not valid:
             return None, f"bundle invalid: {reason}"
-        self._bundle, self._bundle_mtime = bundle, mtime
+        with self._train_lock:
+            # A concurrent loader may have cached a NEWER bundle
+            # while this load ran; never overwrite it with the
+            # older read (the pair would read stale-as-current).
+            if self._bundle_mtime is None \
+                    or mtime >= self._bundle_mtime:
+                self._bundle, self._bundle_mtime = bundle, mtime
+            else:
+                return self._bundle, "bundle cached"
         return bundle, "bundle loaded"
 
     def maybe_train(
@@ -187,46 +205,76 @@ class MT5Forecaster:
         because this method is called on every D1 close and at warm
         start; /forecast_train is the operator's explicit lever.
         """
-        if self._training:
-            return None, "training already running"
-        h1 = frames.get("H1") if isinstance(frames, dict) else None
-        if h1 is None or len(h1) == 0:
-            return None, "no H1 frame — cannot train"
+        # Atomic claim BEFORE the expensive gates: the tick
+        # thread and a /forecast_train worker racing here both
+        # passed the old check-then-set and started two
+        # trainers on the same bundle path.
+        with self._train_lock:
+            if self._training:
+                return None, "training already running"
+            self._training = True
+        handed_off = False
         try:
-            usable = len(build_mtf_frame(frames))
-        except Exception as exc:  # noqa: BLE001 — gate honesty
-            return None, f"cannot build MTF frame: {exc}"
-        if usable < MIN_USABLE_ROWS_TRAIN:
-            return None, (
-                f"too few usable MTF rows for training "
-                f"({usable} < {MIN_USABLE_ROWS_TRAIN})")
-        # D7: the cached bundle, not another joblib.load — the
-        # D1 close used to re-read the multi-hundred-MB file here
-        # on top of the scoring load.
-        bundle, _bundle_note = self._load_bundle()
-        need, reason = needs_training(
-            self.bundle_path, h1, bundle=bundle)
-        if not need:
-            return None, f"bundle current: {reason}"
-        self._training = True
-        self._train_result = None
+            h1 = frames.get("H1") \
+                if isinstance(frames, dict) else None
+            if h1 is None or len(h1) == 0:
+                return None, "no H1 frame — cannot train"
+            try:
+                usable = len(build_mtf_frame(frames))
+            except Exception as exc:  # noqa: BLE001 — gate honesty
+                return None, f"cannot build MTF frame: {exc}"
+            if usable < MIN_USABLE_ROWS_TRAIN:
+                return None, (
+                    f"too few usable MTF rows for training "
+                    f"({usable} < {MIN_USABLE_ROWS_TRAIN})")
+            # D7: the cached bundle, not another joblib.load — the
+            # D1 close used to re-read the multi-hundred-MB file here
+            # on top of the scoring load.
+            bundle, _bundle_note = self._load_bundle()
+            need, reason = needs_training(
+                self.bundle_path, h1, bundle=bundle)
+            if not need:
+                return None, f"bundle current: {reason}"
+            handed_off = True
+        finally:
+            # Every no-train return above releases the claim;
+            # only a started thread owns it from here.
+            if not handed_off:
+                with self._train_lock:
+                    self._training = False
+        # Only a train that actually starts clears the previous
+        # result; a no-need check must not wipe a finished
+        # outcome the tick thread has not journaled yet.
+        with self._train_lock:
+            self._train_result = None
         frames_copy = dict(frames)
 
         def _run() -> None:
             try:
                 summary = train_from_frames(
                     frames_copy, self.bundle_path)
-                self._train_result = (
+                result = (
                     True,
                     f"trained through {summary['trained_through']}")
             except Exception as exc:  # noqa: BLE001 — recorded, retried
-                self._train_result = (False, f"training failed: {exc}")
-            finally:
+                result = (False, f"training failed: {exc}")
+            with self._train_lock:
+                self._train_result = result
                 self._training = False
 
         thread = threading.Thread(
             target=_run, name="forecast-train", daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 — claim released
+            # A thread that never starts must not wedge training
+            # off for the process life (the flag's only other
+            # reset lives in the thread).
+            with self._train_lock:
+                self._training = False
+                self._train_result = (
+                    False, f"training failed to start: {exc}")
+            return None, f"training failed to start: {exc}"
         return thread, f"training started: {reason}"
 
     def _decide(self, ranks: ForecastRanks) -> tuple[str | None, str]:
