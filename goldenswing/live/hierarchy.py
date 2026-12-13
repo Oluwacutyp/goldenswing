@@ -130,6 +130,19 @@ HARD_VETO_ENABLED = False
 #: Rolling window (bars per TF) passed to the structural engine.
 WINDOW = 300
 
+#: Live frame caps per TF (memory-bounds lane 2026-12-12): the
+#: warmup fetch sizes.  ``append`` trims to these so a long-lived
+#: engine's stack never grows past its warmup footprint (M1 alone
+#: adds 1,440 bars/day forever on a 2GB box).  Parity: warmup
+#: already delivered exactly this many bars, so trimming refresh
+#: appends to the same cap preserves warmup semantics exactly.
+#: ``from_frames`` (backtest full history) is NOT trimmed.
+FRAME_CAPS: dict[str, int] = {
+    "D1": 2000, "H4": 4200, "H2": 2000, "H1": 2000, "M30": 2000,
+    "M15": 3000, "M5": 10000, "M3": 3000, "M1": 2000,
+    "W1": 500, "MN1": 300,
+}
+
 #: QM touch recency: a touch older than this vs ``asof`` is stale.
 QM_RECENT_MINUTES = 30.0
 
@@ -194,6 +207,9 @@ class TimeframeStack:
                 and len(cur) else new
             merged = merged.sort_index()
             merged = merged[~merged.index.duplicated(keep="last")]
+            cap = FRAME_CAPS.get(tf)
+            if cap is not None and len(merged) > cap:
+                merged = merged.tail(cap)
             self.frames[tf] = merged
             self.cursors[tf] = merged.index[-1]
         self.rejected[tf] = self.rejected.get(tf, 0) + n_rejected

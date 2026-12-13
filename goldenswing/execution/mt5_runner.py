@@ -17240,7 +17240,7 @@ class MT5Runner:
             self._resting_shadow_key = None
             # P3: park the decision context so the FILL registers
             # a full management context (arrival_zone, zone path).
-            self._signal_ctx[alert_id] = {
+            self._park_signal_ctx(alert_id, {
                 "playbook": "arrival_zone",
                 "style_key": self._style_key_for(
                     "arrival_zone", zone_d),
@@ -17250,7 +17250,7 @@ class MT5Runner:
                 "path": "ZONE_PATH",
                 "entry_total": float(score.total),
                 "zone_d": dict(zone_d), "clock_tf": "H1",
-                "defended_stop": None}
+                "defended_stop": None})
             if detail is not None:
                 self._sizing_detail[alert_id] = detail
             self.journal.log_note(
@@ -22976,13 +22976,25 @@ class MT5Runner:
         return out
 
     # ------------------------------------------------- confirm handshake
+    def _park_signal_ctx(self, alert_id, ctx) -> None:
+        """Park signal context, bounded (memory lane): contexts
+        for signals never executed evict oldest-first past 256."""
+        self._signal_ctx[alert_id] = ctx
+        while len(self._signal_ctx) > 256:
+            self._signal_ctx.pop(next(iter(self._signal_ctx)))
+
     def request_confirm(self, action: str, arg=None) -> str:
         """Stage a mutating action; returns the Confirm token."""
         token = secrets.token_hex(4)
-        # Control tokens never expire: the only consumer is the
-        # owner's Confirm/Cancel tap.
+        # Control tokens never expire by clock: the only consumer
+        # is the owner's Confirm/Cancel tap.  Bounded by count
+        # (memory lane): untapped stagings evict oldest-first, so
+        # the dict cannot grow for the process life.
         self._confirm_tokens[token] = {
             "action": action, "arg": arg}
+        while len(self._confirm_tokens) > 64:
+            self._confirm_tokens.pop(
+                next(iter(self._confirm_tokens)))
         return token
 
     def confirm_pending(self, token: str,
@@ -24552,7 +24564,7 @@ class MT5Runner:
         # fill (market now, pending later) consumes it into the
         # per-position management context.
         if signal_ctx is not None and not is_layer:
-            self._signal_ctx[request.alert_id] = dict(signal_ctx)
+            self._park_signal_ctx(request.alert_id, dict(signal_ctx))
         # Slice S1: the decision geometry + executed ladder
         # ride the parked context even for routes that pass no
         # signal_ctx (hot_scalp) — the fill consumes them into
@@ -24578,7 +24590,7 @@ class MT5Runner:
                 _anchor = None
             if _anchor is not None:
                 _parked["reentry_anchor"] = _anchor
-            self._signal_ctx[request.alert_id] = _parked
+            self._park_signal_ctx(request.alert_id, _parked)
         # Slice S6: the signal's live_context rides the
         # parked decision context (sanitized — plain nested
         # dicts only, the same sanitizer the tracked setup
