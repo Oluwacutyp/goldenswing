@@ -33,6 +33,7 @@ Two MT5 realities this adapter handles honestly:
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -381,6 +382,22 @@ class MT5Feed:
             self._mt5.shutdown()
         self.connected = False
 
+    def reconnect(self) -> tuple[bool, str]:
+        """Re-establish a dropped terminal connection mid-run.
+
+        Nothing reconnected after startup (feed lane
+        2026-12-12): a terminal disconnect left the pump idling
+        on a stale tick until the process died.  Shutdown +
+        connect recalibrates the UTC offset from a fresh tick.
+        """
+        try:
+            mt5 = self._lib()
+            mt5.shutdown()
+        except Exception:  # noqa: BLE001 - reconnect proceeds
+            pass
+        self.connected = False
+        return self.connect()
+
     # --------------------------------------------------------------- bars
     def _tf_const(self, tf: str) -> int:
         mt5 = self._lib()
@@ -422,9 +439,15 @@ class MT5Feed:
         # zones and every downstream read silently.
         df = df[~df.index.duplicated(keep="last")]
         ohlc = df[["open", "high", "low", "close"]]
+        # Finite, positive, and geometrically possible: inf high /
+        # negative prices / close outside [low, high] are corrupt
+        # prints, not bars (feed lane 2026-12-12 — notna alone let
+        # inf and negatives into ATR and zones).
         ok = ohlc.notna().all(axis=1) \
-            & (df["high"] >= df["low"]) \
-            & (df["close"] > 0)
+            & (ohlc.abs() != float("inf")).all(axis=1) \
+            & (ohlc > 0).all(axis=1) \
+            & (df["high"] >= df[["open", "close"]].max(axis=1)) \
+            & (df["low"] <= df[["open", "close"]].min(axis=1))
         if not bool(ok.all()):
             _log.warning("MT5 frame: dropped %d corrupt bar(s)",
                          int((~ok).sum()))
@@ -537,7 +560,19 @@ class MT5Feed:
                 columns=["open", "high", "low", "close", "volume",
                          "real_volume", "spread"],
                 index=pd.DatetimeIndex([], tz="UTC"))
-        return self._frame(rates)
+        frame = self._frame(rates)
+        # The naive-datetime retry is read by the terminal in
+        # SERVER time: without a window filter it leaks bars from
+        # outside [start, end) into export chunks / backfills
+        # (feed lane 2026-12-12).  Opens are UTC here, so is the
+        # window.
+        lo = pd.Timestamp(start)
+        hi = pd.Timestamp(end)
+        if lo.tzinfo is None:
+            lo = lo.tz_localize("UTC")
+        if hi.tzinfo is None:
+            hi = hi.tz_localize("UTC")
+        return frame[(frame.index >= lo) & (frame.index < hi)]
 
     def symbol_point_digits(self, symbol: str) -> tuple[float, int]:
         """Measured (point, digits) for ``symbol`` from symbol_info.
@@ -722,7 +757,19 @@ class MT5Feed:
                                           + tuple(self.cfg.auxiliary_tfs)
                                           + tuple(self.cfg.macro_tfs))))
         for tf in requested:
-            frame = self.bars(tf, 500, warn_short=False)
+            try:
+                frame = self.bars(tf, 500, warn_short=False)
+            except Exception:  # noqa: BLE001 - one TF's fetch
+                # failure must not kill every other TF's refresh
+                # (feed lane 2026-12-12): empty frame, cursor
+                # unmoved, next close retries this TF.
+                _log.warning("MT5 %s refresh failed; other TFs "
+                             "continue", tf, exc_info=True)
+                out[tf] = pd.DataFrame(
+                    columns=["open", "high", "low", "close", "volume",
+                             "real_volume", "spread"],
+                    index=pd.DatetimeIndex([], tz="UTC"))
+                continue
             since = since_by_tf.get(tf)
             if since is not None and len(frame) >= 500 \
                     and len(frame) and frame.index[0] > since:
@@ -805,14 +852,27 @@ class MT5Feed:
         # Invalid quote (zero / inverted / non-finite): not a tick.
         # Management on a negative spread or zero mid is trading
         # on air; the pump idles until a real quote prints.
-        if not (bid > 0 and ask >= bid) \
-                or bid != bid or ask != ask:
+        # inf passes bid>0 and NaN-only checks (feed lane
+        # 2026-12-12) — finiteness is the real gate.
+        if not (math.isfinite(bid) and math.isfinite(ask)
+                and bid > 0 and ask >= bid):
             _log.warning("MT5 invalid tick ignored: bid=%s ask=%s",
                          bid, ask)
             return None
-        ts = datetime.fromtimestamp(float(t.time), tz=timezone.utc)
+        raw_time = float(getattr(t, "time", 0) or 0)
+        if not math.isfinite(raw_time) or raw_time <= 0:
+            _log.warning("MT5 tick with no time ignored: %s", raw_time)
+            return None
+        ts = datetime.fromtimestamp(raw_time, tz=timezone.utc)
         if self._utc_offset_seconds:
             ts = ts - timedelta(seconds=self._utc_offset_seconds)
+        # A tick stamped in the future (clock skew / corrupt
+        # print) reads live forever in health and jumps every
+        # bar-close clock.  Old ticks still return — the weekend
+        # pause is real and health classes it closed_expected.
+        if ts.timestamp() > time.time() + 300.0:
+            _log.warning("MT5 future tick ignored: %s", ts)
+            return None
         return {"bid": bid, "ask": ask, "mid": (bid + ask) / 2.0,
                 "spread": ask - bid, "time": ts,
                 "tick_volume": float(getattr(t, "volume", 0) or 0),
@@ -827,6 +887,11 @@ class MT5Feed:
             return pd.DataFrame(
                 columns=["time", "bid", "ask", "volume", "flags"])
         df = pd.DataFrame(ticks)
+        if {"bid", "ask"} <= set(df.columns):
+            ok = (df["bid"] > 0) & (df["ask"] >= df["bid"]) \
+                & (df["bid"].abs() != float("inf")) \
+                & (df["ask"].abs() != float("inf"))
+            df = df[ok]
         df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
         if self._utc_offset_seconds:
             df["time"] = df["time"] - pd.Timedelta(
@@ -970,12 +1035,22 @@ class TickPump:
     """
 
     def __init__(self, feed: MT5Feed, *,
-                 interval: float | None = None) -> None:
+                 interval: float | None = None,
+                 reconnect_after_sec: float = 120.0,
+                 clock=None, sleep=None, market_open=None) -> None:
         self.feed = feed
         self.interval = interval if interval is not None \
             else feed.cfg.tick_interval
         self._stopped = False
         self.delivered = 0
+        # Mid-run disconnect watchdog: no NEW tick for this long
+        # while the market is open -> feed.reconnect(), throttled
+        # to one attempt per window.  Weekend silence is the
+        # calendar pause, never a reconnect storm.
+        self.reconnect_after_sec = float(reconnect_after_sec)
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self._market_open = market_open
 
     def stop(self) -> None:
         self._stopped = True
@@ -1019,6 +1094,37 @@ class TickPump:
         the caller journals / alerts from ``on_error``.
         """
         last: dict | None = None
+        last_new_at = self._clock()
+        last_reconnect_at = None
+
+        def _maybe_reconnect():
+            nonlocal last_reconnect_at
+            now_c = self._clock()
+            if now_c - last_new_at < self.reconnect_after_sec:
+                return
+            if last_reconnect_at is not None and \
+                    now_c - last_reconnect_at < self.reconnect_after_sec:
+                return
+            reconnect = getattr(self.feed, "reconnect", None)
+            if reconnect is None:
+                return
+            if self._market_open is not None:
+                is_open = bool(self._market_open())
+            else:
+                from ..live.market_hours import xauusd_market_open
+                is_open = xauusd_market_open()
+            if not is_open:
+                return
+            last_reconnect_at = now_c
+            try:
+                ok, msg = reconnect()
+                _log.warning("tick pump reconnect after %.0fs "
+                             "silence: ok=%s %s",
+                             now_c - last_new_at, ok, msg)
+            except Exception:  # noqa: BLE001 - pump survives
+                _log.warning("tick pump reconnect failed",
+                             exc_info=True)
+
         while not self._stopped:
             if max_ticks is not None and self.delivered >= max_ticks:
                 break
@@ -1037,19 +1143,30 @@ class TickPump:
                 # on_idle, so a raising feed used to silence the
                 # poller while the pump looked alive.
                 self._idle(on_idle)
-                time.sleep(self.interval)
+                _maybe_reconnect()
+                self._sleep(self.interval)
                 continue
             if tick is None:
                 self._idle(on_idle)
-                time.sleep(self.interval)
+                _maybe_reconnect()
+                self._sleep(self.interval)
+                continue
+            if last is not None and tick["time"] < last["time"]:
+                # Out-of-order print: delivering it regresses
+                # `last` and the next real tick redelivers —
+                # ping-pong management on stale prices.
+                self._idle(on_idle)
+                self._sleep(self.interval)
                 continue
             if last is not None and tick["time"] == last["time"] \
                     and tick["bid"] == last["bid"] \
                     and tick["ask"] == last["ask"]:
                 self._idle(on_idle)
-                time.sleep(self.interval)
+                _maybe_reconnect()
+                self._sleep(self.interval)
                 continue
             last = tick
+            last_new_at = self._clock()
             try:
                 on_tick(tick)
             except StopIteration:
@@ -1062,7 +1179,7 @@ class TickPump:
                     except Exception:  # noqa: BLE001 - reporting
                         _log.debug("tick-error report failed",
                                    exc_info=True)
-                time.sleep(self.interval)
+                self._sleep(self.interval)
                 continue
             self.delivered += 1
             time.sleep(self.interval)

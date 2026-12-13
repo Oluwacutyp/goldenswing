@@ -39,6 +39,7 @@ difference is surfaced, never silently resolved.
 """
 from __future__ import annotations
 
+import math
 from collections import deque
 from datetime import datetime, timezone
 
@@ -104,12 +105,16 @@ class HealthMonitor:
 
     def note_order(self, latency_sec: float) -> None:
         self.orders_placed += 1
-        self._latencies.append(float(latency_sec))
+        # A NaN/inf sample poisons mean/max forever and the
+        # breach comparison reads False — silence, not health.
+        if math.isfinite(float(latency_sec)):
+            self._latencies.append(float(latency_sec))
 
     def note_fill(self, adverse_slip: float, atr: float) -> None:
         """Adverse slippage in price units + the ATR it is measured
         against.  ATR <= 0 -> the sample is dropped (no ratio)."""
-        if atr is None or atr <= 0:
+        if atr is None or not math.isfinite(float(atr)) or atr <= 0 \
+                or not math.isfinite(float(adverse_slip)):
             return
         self.fills_recorded += 1
         self._slippages.append(float(adverse_slip) / float(atr))
@@ -159,6 +164,15 @@ class HealthMonitor:
           is not known closed.
         """
         age = self.tick_age_sec(now)
+        if self._last_tick is not None:
+            now_dt = now or datetime.now(timezone.utc)
+            last = self._last_tick
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            if (last - now_dt).total_seconds() > self.tick_stale_sec:
+                # Future-stamped tick: age clamps to 0 and reads
+                # live forever.  Clock skew is a feed failure.
+                return "stale"
         known_closed = (self._market_open is False
                         or not xauusd_market_open(now))
         since_open = seconds_since_market_open(now)
