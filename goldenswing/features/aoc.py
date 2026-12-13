@@ -54,8 +54,11 @@ forward reference.  The truncation test proves it.
 from __future__ import annotations
 
 import math
+from operator import attrgetter
 
 from .config import FeatureConfig
+
+_PRICE_OF = attrgetter("price")
 from .state import AOCMember, AOCState, AOCZone
 
 #: family -> base weight (see module docstring for the rationale)
@@ -101,60 +104,100 @@ def harvest(s, fs, cfg: FeatureConfig, t: int) -> list[AOCMember]:
     lists and never re-checks the flags."""
     out: list[AOCMember] = []
     hl = cfg.aoc_recency_half_life
+    hl_ok = math.isfinite(hl) and hl > 0
+    append = out.append
+    isfinite = math.isfinite
 
-    def add(family: str, price: float, weight: float, created_at: int,
-            timeless: bool = False) -> None:
-        # inf/negative levels and inf weights minted inf-score zones
-        if not (math.isfinite(price) and price > 0
-                and math.isfinite(weight) and weight >= 0):
-            return
+    # Inlined add() (perf3): identical guards/arithmetic, no
+    # per-level closure call.  inf/negative levels and inf
+    # weights minted inf-score zones — refused as before.
+    def _rec(created_at) -> float | None:
         try:
             age = t - float(created_at)
         except (TypeError, ValueError):
-            return
-        rec = 1.0 if timeless else _recency(age, hl)
-        out.append(AOCMember(family=family, price=float(price),
-                             weight=weight, recency=rec))
+            return None
+        if not hl_ok or not isfinite(age):
+            return 0.5
+        if age < 0:
+            age = 0.0
+        return 0.5 + 0.5 * (2.0 ** (-age / hl))
 
     # liquidity pools (the list holds only pools live at this bar)
-    for pool in list(s.pools_above) + list(s.pools_below):
-        strength = pool.strength
-        strength = strength if math.isfinite(strength) else 1
-        add("pool", pool.price,
-            _POOL_W + _POOL_STRENGTH_W * max(1, strength),
-            pool.created_at)
+    for pools in (s.pools_above, s.pools_below):
+        for pool in pools:
+            strength = pool.strength
+            strength = strength if isfinite(strength) else 1
+            price = pool.price
+            weight = _POOL_W + _POOL_STRENGTH_W * max(1, strength)
+            if not (isfinite(price) and price > 0
+                    and isfinite(weight) and weight >= 0):
+                continue
+            rec = _rec(pool.created_at)
+            if rec is not None:
+                append(AOCMember(family="pool", price=float(price),
+                                 weight=weight, recency=rec))
 
     # supply / demand zones (the full live list, not just the nearest)
     for z in fs.zones.active:
-        w = _ZONE_FRESH_W if z.freshness == "fresh" else _ZONE_TESTED_W
-        add("sd_zone", 0.5 * (z.top + z.bottom), w, z.created_at)
+        price = 0.5 * (z.top + z.bottom)
+        if not (isfinite(price) and price > 0):
+            continue
+        rec = _rec(z.created_at)
+        if rec is not None:
+            append(AOCMember(
+                family="sd_zone", price=float(price),
+                weight=_ZONE_FRESH_W if z.freshness == "fresh"
+                else _ZONE_TESTED_W, recency=rec))
 
     # order blocks and fair value gaps (the lists hold only the
     # structures live at this bar — see the contract above)
     for ob in s.active_obs:
-        add("ob", 0.5 * (ob.top + ob.bottom), _OB_W, ob.created_at)
+        price = 0.5 * (ob.top + ob.bottom)
+        if not (isfinite(price) and price > 0):
+            continue
+        rec = _rec(ob.created_at)
+        if rec is not None:
+            append(AOCMember(family="ob", price=float(price),
+                             weight=_OB_W, recency=rec))
     for g in s.active_fvgs:
-        add("fvg", g.midpoint, _FVG_W, g.created_at)
+        price = g.midpoint
+        if not (isfinite(price) and price > 0):
+            continue
+        rec = _rec(g.created_at)
+        if rec is not None:
+            append(AOCMember(family="fvg", price=float(price),
+                             weight=_FVG_W, recency=rec))
 
     # trendlines — the line's value AT this bar, live lines only
     for ln in fs.trendlines.active:
         if ln.state not in ("FORMING", "ACTIVE"):
             continue
-        w = _TL_ACTIVE_W if ln.state == "ACTIVE" else _TL_FORMING_W
-        add("trendline", ln.price_at(t), w, ln.created_at)
+        price = ln.price_at(t)
+        if not (isfinite(price) and price > 0):
+            continue
+        rec = _rec(ln.created_at)
+        if rec is not None:
+            append(AOCMember(
+                family="trendline", price=float(price),
+                weight=_TL_ACTIVE_W if ln.state == "ACTIVE"
+                else _TL_FORMING_W, recency=rec))
 
     # Fib levels of the current leg (timeless while the leg is current)
     for _frac, price in fs.fib.levels:
-        add("fib", price, _FIB_W, 0, timeless=True)
+        if isfinite(price) and price > 0:
+            append(AOCMember(family="fib", price=float(price),
+                             weight=_FIB_W, recency=1.0))
 
     # daily swings (today's agreed pivots) and the dealing-range EQ
-    if s.daily_swing_high is not None:
-        add("daily", s.daily_swing_high, _DAILY_W, 0, timeless=True)
-    if s.daily_swing_low is not None:
-        add("daily", s.daily_swing_low, _DAILY_W, 0, timeless=True)
-    if math.isfinite(s.range_high) and math.isfinite(s.range_low):
-        add("eq", 0.5 * (s.range_high + s.range_low), _EQ_W, 0,
-            timeless=True)
+    for price in (s.daily_swing_high, s.daily_swing_low):
+        if price is not None and isfinite(price) and price > 0:
+            append(AOCMember(family="daily", price=float(price),
+                             weight=_DAILY_W, recency=1.0))
+    if isfinite(s.range_high) and isfinite(s.range_low):
+        price = 0.5 * (s.range_high + s.range_low)
+        if isfinite(price) and price > 0:
+            append(AOCMember(family="eq", price=float(price),
+                             weight=_EQ_W, recency=1.0))
 
     return out
 
@@ -167,11 +210,12 @@ def cluster(levels: list[AOCMember], tol: float,
     if not (math.isfinite(tol) and tol >= 0
             and math.isfinite(max_span) and max_span >= 0):
         return []
+    isfinite = math.isfinite
     levels = [m for m in levels
-              if math.isfinite(m.price) and m.price > 0
-              and math.isfinite(m.weight) and math.isfinite(m.recency)]
+              if isfinite(m.price) and m.price > 0
+              and isfinite(m.weight) and isfinite(m.recency)]
     clusters: list[list[AOCMember]] = []
-    for m in sorted(levels, key=lambda m: m.price):
+    for m in sorted(levels, key=_PRICE_OF):
         if clusters and m.price - clusters[-1][-1].price <= tol \
                 and m.price - clusters[-1][0].price <= max_span:
             clusters[-1].append(m)
@@ -180,13 +224,23 @@ def cluster(levels: list[AOCMember], tol: float,
     return clusters
 
 
-def _zone_of(members: list[AOCMember]) -> AOCZone:
-    sw = sum(m.weight * m.recency for m in members)
-    cw = sum(m.weight * m.recency * m.price for m in members)
+def _zone_of(members: list[AOCMember],
+             fams: tuple | None = None) -> AOCZone:
+    # sum() over list comps (perf3): CPython's float sum is
+    # Neumaier-compensated — a hand += loop rounds
+    # differently in the last ulp, so the sums stay sum().
+    sw = sum([m.weight * m.recency for m in members])
+    cw = sum([m.weight * m.recency * m.price
+              for m in members])
+    top = bottom = members[0].price
+    for m in members:
+        if m.price > top:
+            top = m.price
+        elif m.price < bottom:
+            bottom = m.price
     center = cw / sw if sw > 0 else members[0].price
-    top = max(m.price for m in members)
-    bottom = min(m.price for m in members)
-    fams = tuple(sorted({m.family for m in members}))
+    if fams is None:
+        fams = tuple(sorted({m.family for m in members}))
     return AOCZone(center=center, top=top, bottom=bottom,
                    width=top - bottom, families=fams, score=sw,
                    members=tuple(members))
@@ -210,8 +264,10 @@ def compute(df, states, cfg: FeatureConfig,
         zones: list[AOCZone] = []
         for members in cluster(harvest(s, feature_sets[t], cfg, t),
                                tol, max_span):
-            if len({m.family for m in members}) >= cfg.aoc_min_families:
-                zones.append(_zone_of(members))
+            fams = {m.family for m in members}
+            if len(fams) >= cfg.aoc_min_families:
+                zones.append(_zone_of(members,
+                                      tuple(sorted(fams))))
         zones.sort(key=lambda z: z.score, reverse=True)
         zones = zones[:cfg.aoc_max_zones] if cfg.aoc_max_zones > 0 else []
         close = s.close if math.isfinite(s.close) else float("nan")

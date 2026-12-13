@@ -133,18 +133,22 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
         return absent
     poc = float(centers[int(np.argmax(bin_vol))])
     order = np.argsort(bin_vol)[::-1]
-    va_bins, acc = [], 0.0
+    # List reads (perf3): identical accumulation order and
+    # max/min values, no fancy-index copy for the VA prices.
+    vol_list = bin_vol.tolist()
+    centers_list = centers.tolist()
+    vah = val = None
+    acc = 0.0
     for idx in order:
         if acc >= total * va_pct:
             break
-        va_bins.append(idx)
-        acc += bin_vol[idx]
-    va_prices = centers[va_bins]
+        price = centers_list[idx]
+        vah = price if vah is None or price > vah else vah
+        val = price if val is None or price < val else val
+        acc += vol_list[idx]
     return {"poc": poc,
-            "vah": float(va_prices.max()) if len(va_prices)
-            else poc,
-            "val": float(va_prices.min()) if len(va_prices)
-            else poc}
+            "vah": float(vah) if vah is not None else poc,
+            "val": float(val) if val is not None else poc}
 
 
 def nodes(centers: np.ndarray, bin_vol: np.ndarray,
@@ -177,11 +181,15 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
             or float(bin_vol.max()) <= 0:
         return {"hvns": [], "lvns": []}
     n = len(bin_vol)
+    # List reads (perf3): identical values/comparisons.
+    vol_list = bin_vol.tolist()
+    centers_list = centers.tolist()
+    edges_list = edges.tolist()
     runs: list[tuple[int, int, float]] = []
     start = 0
     for i in range(1, n + 1):
-        if i == n or bin_vol[i] != bin_vol[start]:
-            runs.append((start, i - 1, float(bin_vol[start])))
+        if i == n or vol_list[i] != vol_list[start]:
+            runs.append((start, i - 1, vol_list[start]))
             start = i
     poc_vol = float(bin_vol.max()) if n else 0.0
 
@@ -201,7 +209,7 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
 
     def _price(k: int) -> float:
         s, e, _v = runs[k]
-        return float(centers[(s + e) // 2])
+        return centers_list[(s + e) // 2]
 
     hvn_runs = [k for k in range(len(runs))
                 if _is_max(k)
@@ -224,8 +232,8 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
         # downstream.
         lvns.append({
             "price": _price(k),
-            "low": float(edges[s]),
-            "high": float(edges[e + 1]),
+            "low": edges_list[s],
+            "high": edges_list[e + 1],
             "below_hvn": _price(below[-1]),
             "above_hvn": _price(above[0]),
             "below_hvn_share": float(

@@ -90,21 +90,56 @@ def fractal_pivots(high: np.ndarray, low: np.ndarray,
     right = max(0, int(right))
     highs: list[tuple[int, int]] = []
     lows: list[tuple[int, int]] = []
-    for i in range(left, n - right):
-        window = slice(i - left, i + right + 1)
-        if not (np.all(np.isfinite(high[window]))
-                and np.all(high[window] > 0)
-                and np.all(np.isfinite(low[window]))
-                and np.all(low[window] > 0)):
-            continue                    # corrupt window: no pivot
-        is_high = all(high[i] > high[i - k] for k in range(1, left + 1)) \
-            and all(high[i] >= high[i + k] for k in range(1, right + 1))
-        is_low = all(low[i] < low[i - k] for k in range(1, left + 1)) \
-            and all(low[i] <= low[i + k] for k in range(1, right + 1))
-        if is_high:
-            highs.append((i, i + right))
-        if is_low:
-            lows.append((i, i + right))
+    if n - right <= left:
+        return highs, lows
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    # Vectorised window reads (perf3): the same comparisons the
+    # per-bar loop made — centre strictly beyond every left bar,
+    # at-or-beyond every right bar, whole window finite positive.
+    # Max/min/comparison are exact; no float arithmetic is added.
+    def _side_max(arr: np.ndarray, width: int, after: bool):
+        """Per-centre extreme of the ``width`` bars on one side;
+        -inf/+inf sentinel where the side is empty (vacuous)."""
+        fill = -np.inf
+        out = np.full(n, fill)
+        if width == 0 or n < width:
+            return out
+        win = np.lib.stride_tricks.sliding_window_view(
+            arr, width).max(axis=1)
+        if after:      # centre i reads bars i+1..i+width
+            out[:len(win) - 1] = win[1:]
+        else:          # centre i reads bars i-width..i-1
+            out[width:] = win[:-1] if len(win) > 1 else win[:0]
+        return out
+
+    def _side_min(arr: np.ndarray, width: int, after: bool):
+        out = np.full(n, np.inf)
+        if width == 0 or n < width:
+            return out
+        win = np.lib.stride_tricks.sliding_window_view(
+            arr, width).min(axis=1)
+        if after:
+            out[:len(win) - 1] = win[1:]
+        else:
+            out[width:] = win[:-1] if len(win) > 1 else win[:0]
+        return out
+
+    # Whole-window soundness via prefix counts of sound bars.
+    sound = (np.isfinite(high) & (high > 0)
+             & np.isfinite(low) & (low > 0)).astype(np.int64)
+    prefix = np.concatenate(([0], np.cumsum(sound)))
+    centres = np.arange(left, n - right)
+    width = left + right + 1
+    ok = (prefix[centres + right + 1]
+          - prefix[centres - left]) == width
+    seg = slice(left, n - right)
+    is_high = ok & (high[seg] > _side_max(high, left, False)[seg]) \
+        & (high[seg] >= _side_max(high, right, True)[seg])
+    is_low = ok & (low[seg] < _side_min(low, left, False)[seg]) \
+        & (low[seg] <= _side_min(low, right, True)[seg])
+    highs = [(int(i), int(i) + right) for i in centres[is_high]]
+    lows = [(int(i), int(i) + right) for i in centres[is_low]]
     return highs, lows
 
 

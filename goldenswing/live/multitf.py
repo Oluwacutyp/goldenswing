@@ -224,36 +224,37 @@ def find_swings(high, low, n: int) -> tuple[list[tuple[int, float]],
     """
     if n < 1:
         raise ValueError(f"swing_n must be >= 1 (got {n})")
-    h = pd.Series(np.asarray(high, dtype=float))
-    lo = pd.Series(np.asarray(low, dtype=float))
+    h = np.asarray(high, dtype=float)
+    lo = np.asarray(low, dtype=float)
     m = len(h)
     if m != len(lo) or m < 2 * n + 1:
         return [], []
 
-    def _levels(s: pd.Series, want_high: bool) -> list[tuple[int, float]]:
-        agg = "max" if want_high else "min"
-        left = s.shift(1).rolling(n, min_periods=n).agg(agg)
-        rev = s.iloc[::-1]
-        right = rev.shift(1).rolling(n, min_periods=n).agg(agg).iloc[::-1]
-        right.index = s.index
+    def _levels(s: np.ndarray,
+                want_high: bool) -> list[tuple[int, float]]:
+        # Numpy window extremes (perf3): the same comparisons the
+        # pandas rolling form made.  Centre i in [n, m-n) reads the
+        # n bars either side; max/min/comparison are exact.
+        win = np.lib.stride_tricks.sliding_window_view(s, n)
+        extreme = win.max(axis=1) if want_high else win.min(axis=1)
+        left = extreme[:m - 2 * n]        # bars i-n..i-1
+        right = extreme[n + 1:]           # bars i+1..i+n
+        centre = s[n:m - n]
         if want_high:
-            mask = (s > left) & (s > right)
+            mask = (centre > left) & (centre > right)
         else:
-            mask = (s < left) & (s < right)
+            mask = (centre < left) & (centre < right)
         # Degenerate bars mint nothing: the centre must be a real
         # positive price and every bar in the confirmation window
-        # finite (rolling agg skips NaN/inf neighbours, which would
-        # otherwise confirm a swing on corrupt evidence).
-        finite = np.isfinite(s.to_numpy()) & (s.to_numpy() > 0)
-        fin = pd.Series(finite.astype(float))
-        left_ok = fin.shift(1).rolling(n, min_periods=n).sum() == n
-        rev_fin = fin.iloc[::-1]
-        right_ok = (rev_fin.shift(1).rolling(n, min_periods=n).sum()
-                    .iloc[::-1] == n)
-        right_ok.index = s.index
-        mask = mask & pd.Series(finite, index=s.index) & left_ok & right_ok
-        return [(int(i), float(s.iloc[i]))
-                for i in np.where(mask.to_numpy())[0]]
+        # finite (a rolling agg skips NaN/inf neighbours, which
+        # would otherwise confirm a swing on corrupt evidence).
+        finite = (np.isfinite(s) & (s > 0)).astype(np.int64)
+        prefix = np.concatenate(([0], np.cumsum(finite)))
+        centres = np.arange(n, m - n)
+        mask &= (prefix[centres + n + 1]
+                 - prefix[centres - n]) == 2 * n + 1
+        return [(int(i), float(s[i]))
+                for i in centres[mask]]
 
     return _levels(h, True), _levels(lo, False)
 

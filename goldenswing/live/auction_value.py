@@ -231,6 +231,13 @@ class PreparedAuction:
                 wilder[j] = float(np.mean(head)) \
                     if len(head) else np.nan
         self._atr = wilder
+        # Perf3: timestamp strings + bar geometry once.
+        self._ts_strs = [str(ts) for ts in self.frame.index]
+        self._bar_ok = (np.isfinite(self.h)
+                        & np.isfinite(self.l)
+                        & np.isfinite(self.c)
+                        & (self.l <= self.c)
+                        & (self.c <= self.h)).tolist()
 
     def atr(self, j: int) -> float | None:
         if not isinstance(j, (int, np.integer)) \
@@ -265,7 +272,8 @@ def auction_sequence_at(prep: PreparedAuction,
     if prep is None or not isinstance(j, (int, np.integer)) \
             or isinstance(j, bool) or j < 0 or j >= prep.n:
         return None
-    frame = prep.frame
+    ts_strs = prep._ts_strs
+    bar_ok_all = prep._bar_ok
     pos = prep.values.day_positions(j)
     seq: dict | None = None      # live (probing) sequence
     done: dict | None = None     # latest resolved sequence
@@ -277,9 +285,7 @@ def auction_sequence_at(prep: PreparedAuction,
         # sequence reads closes/extremes only, so that is
         # the geometry it may trust (a NaN close must not
         # count as an outside close).
-        bar_ok = all(math.isfinite(float(v)) for v in (
-            prep.h[i], prep.l[i], prep.c[i])) \
-            and prep.l[i] <= prep.c[i] <= prep.h[i]
+        bar_ok = bar_ok_all[i]
         if st.get("status") != "ok" or not bar_ok:
             # Value unmeasurable at this bar: the chain of
             # reads breaks honestly — no probe can form
@@ -290,7 +296,7 @@ def auction_sequence_at(prep: PreparedAuction,
                     >= RESOLUTION_WINDOW:
                 seq = {**seq, "phase": PHASE_EXPIRED,
                        "resolution_bar": i,
-                       "resolution_ts": _ts(frame, i)}
+                       "resolution_ts": ts_strs[i]}
                 done, seq = seq, None
             prev_inside, prev_state = False, None
             continue
@@ -313,7 +319,7 @@ def auction_sequence_at(prep: PreparedAuction,
                 if (c - edge) * d <= 0 and poc_stalled:
                     done = {**done, "phase": PHASE_INVALIDATED,
                             "death_bar": i,
-                            "death_ts": _ts(frame, i)}
+                            "death_ts": ts_strs[i]}
                     died_here = True
             else:  # rejected: a close beyond the probe
                 # extreme = the auction re-accepted the
@@ -321,7 +327,7 @@ def auction_sequence_at(prep: PreparedAuction,
                 if (c - done["extreme_price"]) * d > 0:
                     done = {**done, "phase": PHASE_INVALIDATED,
                             "death_bar": i,
-                            "death_ts": _ts(frame, i)}
+                            "death_ts": ts_strs[i]}
                     died_here = True
         if seq is None:
             # A probe starts when a close leaves the value
@@ -345,7 +351,7 @@ def auction_sequence_at(prep: PreparedAuction,
                         "phase": PHASE_PROBING,
                         "direction": d,
                         "probe_bar": i,
-                        "probe_ts": _ts(frame, i),
+                        "probe_ts": ts_strs[i],
                         "extreme_price": float(
                             prep.h[i] if d > 0 else prep.l[i]),
                         "extreme_bar": i,
@@ -363,7 +369,7 @@ def auction_sequence_at(prep: PreparedAuction,
                         "death_bar": None,
                         "death_ts": None,
                         "identity": "|".join([
-                            "H1", str(_ts(frame, i)),
+                            "H1", ts_strs[i],
                             f"{d:+d}"]),
                     }
                     done = None
@@ -382,7 +388,7 @@ def auction_sequence_at(prep: PreparedAuction,
             # acceptance: the probe was rejected.
             seq = {**seq, "phase": PHASE_REJECTED,
                    "resolution_bar": i,
-                   "resolution_ts": _ts(frame, i)}
+                   "resolution_ts": ts_strs[i]}
             done, seq = seq, None
             prev_inside, prev_state = inside, st
             continue
@@ -392,7 +398,7 @@ def auction_sequence_at(prep: PreparedAuction,
                 and _dv.migrated_toward(st, ref, d):
             seq = {**seq, "phase": PHASE_ACCEPTED,
                    "resolution_bar": i,
-                   "resolution_ts": _ts(frame, i),
+                   "resolution_ts": ts_strs[i],
                    "accept_edge": float(ref_edge),
                    "accept_poc": float(st["poc"])}
             done, seq = seq, None
@@ -401,7 +407,7 @@ def auction_sequence_at(prep: PreparedAuction,
         if i - seq["probe_bar"] >= RESOLUTION_WINDOW:
             seq = {**seq, "phase": PHASE_EXPIRED,
                    "resolution_bar": i,
-                   "resolution_ts": _ts(frame, i)}
+                   "resolution_ts": ts_strs[i]}
             done, seq = seq, None
             prev_inside, prev_state = inside, st
             continue

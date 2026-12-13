@@ -301,6 +301,8 @@ class PreparedReversion:
                 self._day_pos.setdefault(k, []).append(i)
         self._sorted_day_keys = sorted(self._day_pos)
         self._prior_cache: dict = {}
+        # Perf3: timestamp strings once, not per read.
+        self._ts_strs = [str(ts) for ts in self.frame.index]
 
     def atr(self, j: int) -> float | None:
         return self.f.atr(j)
@@ -437,7 +439,7 @@ def reversion_episode_at(prep: PreparedReversion,
             or not isinstance(j, int) \
             or j < 0 or j >= prep.n:
         return None
-    frame = prep.frame
+    ts_strs = prep._ts_strs
     pos = prep.values.day_positions(j)
     prior_ref = None
     if prep.reference_mode == REFERENCE_PRIOR_DAY:
@@ -471,7 +473,7 @@ def reversion_episode_at(prep: PreparedReversion,
                     >= EXTENSION_MAX_BARS:
                 ep = {**ep, "phase": PHASE_EXPIRED,
                       "resolution_bar": i,
-                      "resolution_ts": _ts(frame, i)}
+                      "resolution_ts": ts_strs[i]}
                 done, ep = ep, None
                 suppressed = True
             continue
@@ -511,7 +513,7 @@ def reversion_episode_at(prep: PreparedReversion,
                     "phase": PHASE_EXTENDED,
                     "direction": d,
                     "first_bar": i,
-                    "first_ts": _ts(frame, i),
+                    "first_ts": ts_strs[i],
                     "ref": _ref_block(anchor),
                     "extension_atr_first": float(
                         (c - (anchor["vah"] if d > 0
@@ -520,7 +522,7 @@ def reversion_episode_at(prep: PreparedReversion,
                     "extreme_price": float(
                         prep.f.h[i] if d > 0 else prep.f.l[i]),
                     "extreme_bar": i,
-                    "extreme_ts": _ts(frame, i),
+                    "extreme_ts": ts_strs[i],
                     "extreme_state": dict(st),
                     "defended_swing": defended,
                     "defended_pos": defended_pos,
@@ -536,7 +538,7 @@ def reversion_episode_at(prep: PreparedReversion,
                     "resolution_bar": None,
                     "resolution_ts": None,
                     "identity": "|".join([
-                        "H1", str(_ts(frame, i)),
+                        "H1", ts_strs[i],
                         f"{d:+d}"]) + (
                         "|prior_day"
                         if prior_ref is not None else ""),
@@ -553,7 +555,7 @@ def reversion_episode_at(prep: PreparedReversion,
             if (c - ref_edge) * d <= 0:
                 ep = {**ep, "phase": PHASE_CLOSED,
                       "resolution_bar": i,
-                      "resolution_ts": _ts(frame, i)}
+                      "resolution_ts": ts_strs[i]}
                 done, ep = ep, None
             elif ep["phase"] == PHASE_EXTENDED \
                     and i - ep["first_bar"] \
@@ -570,7 +572,7 @@ def reversion_episode_at(prep: PreparedReversion,
                 # cannot renew itself forever.)
                 ep = {**ep, "phase": PHASE_EXPIRED,
                       "resolution_bar": i,
-                      "resolution_ts": _ts(frame, i)}
+                      "resolution_ts": ts_strs[i]}
                 done, ep = ep, None
                 suppressed = True
             else:
@@ -596,7 +598,7 @@ def reversion_episode_at(prep: PreparedReversion,
                         kind = "resumption"
                     ep = {**ep, "phase": PHASE_INVALIDATED,
                           "death_bar": i,
-                          "death_ts": _ts(frame, i),
+                          "death_ts": ts_strs[i],
                           "death_kind": kind}
                     done, ep = ep, None
                     suppressed = True
@@ -613,7 +615,7 @@ def reversion_episode_at(prep: PreparedReversion,
                               prep.f.h[i] if d > 0
                               else prep.f.l[i]),
                           "extreme_bar": i,
-                          "extreme_ts": _ts(frame, i),
+                          "extreme_ts": ts_strs[i],
                           "extreme_state": dict(st),
                           "defended_swing": defended,
                           "defended_pos": defended_pos}
@@ -626,7 +628,7 @@ def reversion_episode_at(prep: PreparedReversion,
                     # the failed-continuation ground.
                     ep = {**ep, "phase": PHASE_BROKE,
                           "break_bar": i,
-                          "break_ts": _ts(frame, i)}
+                          "break_ts": ts_strs[i]}
                 elif ep["phase"] == PHASE_EXTENDED:
                     # Expiry was adjudicated above (the
                     # outer window check); what remains for
@@ -645,7 +647,7 @@ def reversion_episode_at(prep: PreparedReversion,
                         ep = {**ep,
                               "phase": PHASE_STALLED,
                               "stall_bar": i,
-                              "stall_ts": _ts(frame, i),
+                              "stall_ts": ts_strs[i],
                               "momentum_at_stall": mom,
                               "stall_state": dict(st)}
         # The anchor follows the last close that sat

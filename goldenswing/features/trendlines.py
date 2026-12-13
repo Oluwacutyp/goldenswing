@@ -88,7 +88,14 @@ class _Builder:
         """Newly confirmed swings at state ``s`` (returned so the
         builder can try to anchor lines on them)."""
         new = []
-        for sp in list(s.recent_swing_highs) + list(s.recent_swing_lows):
+        for sp in (*s.recent_swing_highs, *s.recent_swing_lows):
+            # Seen-first fast path (perf3): a known anchor is
+            # never re-added whatever its other fields read —
+            # the full validation below reaches the same skip.
+            if sp.kind in ("high", "low") \
+                    and type(sp.index) is int \
+                    and (sp.kind, sp.index) in self.seen:
+                continue
             if sp.kind not in ("high", "low") \
                     or not finite_positive(sp.price):
                 continue
@@ -155,6 +162,23 @@ class _Builder:
         """No close (and no extreme) may violate the line between the
         anchors — a line price already cut through was never a line."""
         tol = self.cfg.tl_tol_atr * atr
+        if i2 - i1 > 24:
+            # Vectorised span (perf3): identical elementwise
+            # arithmetic/comparisons; any unknown or violating
+            # bar refuses, as the loop's first refusal did.
+            seg = slice(i1 + 1, i2)
+            low, high, close = self.low[seg], self.high[seg], \
+                self.close[seg]
+            if not (np.isfinite(low).all()
+                    and np.isfinite(high).all()
+                    and np.isfinite(close).all()):
+                return False
+            lp = p1 + slope * (np.arange(i1 + 1, i2) - i1)
+            if d == 1:
+                return not bool(((low < lp - tol)
+                                 | (close < lp - tol)).any())
+            return not bool(((high > lp + tol)
+                             | (close > lp + tol)).any())
         for k in range(i1 + 1, i2):
             if not (np.isfinite(self.low[k]) and np.isfinite(self.high[k])
                     and np.isfinite(self.close[k])):

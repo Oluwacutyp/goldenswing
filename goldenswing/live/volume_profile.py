@@ -71,9 +71,9 @@ def profile_histogram(frame, *, bins: int = PROFILE_BINS):
             or frame.columns.duplicated().any():
         return None, "missing columns"
     try:
-        high = frame["high"].to_numpy(dtype=float)
-        low = frame["low"].to_numpy(dtype=float)
-        volume = frame["volume"].to_numpy(dtype=float)
+        cols = frame[["high", "low", "volume"]] \
+            .to_numpy(dtype=float)
+        high, low, volume = cols[:, 0], cols[:, 1], cols[:, 2]
     except (TypeError, ValueError):
         return None, "corrupt bars"
     if high.ndim != 1 or low.ndim != 1 or volume.ndim != 1:
@@ -93,19 +93,28 @@ def profile_histogram(frame, *, bins: int = PROFILE_BINS):
     bins = int(bins)
     edges = np.linspace(lo, hi, bins + 1)
     centers = (edges[:-1] + edges[1:]) / 2
-    bin_vol = np.zeros(bins)
     # Touched bins are a contiguous run of the sorted
     # centers: searchsorted bounds instead of a np.where
-    # scan per bar.  Additions stay in bar order, so each
-    # bin accumulates the identical sequence of values.
-    first = np.searchsorted(centers, low, side="left")
-    last = np.searchsorted(centers, high, side="right") - 1
+    # scan per bar.  Accumulation in a Python list (perf3 —
+    # slice-add overhead dominates on day-sized frames);
+    # additions stay in bar order, so each bin accumulates
+    # the identical sequence of values.
+    first = np.searchsorted(centers, low, side="left").tolist()
+    last = (np.searchsorted(centers, high, side="right")
+            - 1).tolist()
+    vol_list = volume.tolist()
+    low_list = low.tolist()
+    high_list = high.tolist()
+    centers_list = centers.tolist()
+    bin_vol_list = [0.0] * bins
     for i in range(len(frame)):
-        a, b = int(first[i]), int(last[i])
+        a, b = first[i], last[i]
         if a <= b:
-            bin_vol[a:b + 1] += volume[i] / (b - a + 1)
+            share = vol_list[i] / (b - a + 1)
+            for k in range(a, b + 1):
+                bin_vol_list[k] += share
         else:
-            mid = (low[i] + high[i]) / 2.0
+            mid = (low_list[i] + high_list[i]) / 2.0
             # Nearest center, ties to the lower index —
             # argmin's exact choice, from the two
             # candidates around the insertion point.
@@ -116,9 +125,10 @@ def profile_histogram(frame, *, bins: int = PROFILE_BINS):
             elif k >= bins:
                 idx = bins - 1
             else:
-                idx = k - 1 if abs(centers[k - 1] - mid) \
-                    <= abs(centers[k] - mid) else k
-            bin_vol[idx] += volume[i]
+                idx = k - 1 if abs(centers_list[k - 1] - mid) \
+                    <= abs(centers_list[k] - mid) else k
+            bin_vol_list[idx] += vol_list[i]
+    bin_vol = np.asarray(bin_vol_list, dtype=float)
     total = float(bin_vol.sum())
     if not math.isfinite(total) or total <= 0 \
             or not np.isfinite(bin_vol).all():

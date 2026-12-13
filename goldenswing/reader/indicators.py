@@ -94,14 +94,28 @@ def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
     window = _period(window, 252)
     n = len(values)
     out = np.full(n, 50.0)
-    for t in range(n):
-        start = max(0, t - window + 1)
-        w = values[start : t + 1]
-        w = w[np.isfinite(w)]
-        if len(w) == 0 or not np.isfinite(values[t]):
-            out[t] = 50.0
-        else:
-            out[t] = 100.0 * float(np.mean(w <= values[t]))
+    if n == 0:
+        return out
+    # Chunked window matrix (perf3): count of finite window
+    # values <= the bar's own, over the finite count — the same
+    # ratio the per-bar mean computed (counts are small integers,
+    # exact in float; the division is the identical operation).
+    padded = np.concatenate(
+        (np.full(window - 1, np.nan), values))
+    windows = np.lib.stride_tricks.sliding_window_view(
+        padded, window)
+    finite_v = np.isfinite(values)
+    chunk = max(1, (1 << 22) // window)
+    for start in range(0, n, chunk):
+        block = windows[start:start + chunk]
+        finite_w = np.isfinite(block)
+        denom = finite_w.sum(axis=1)
+        counts = (finite_w
+                  & (block <= values[start:start + chunk, None])
+                  ).sum(axis=1)
+        ok = finite_v[start:start + chunk] & (denom > 0)
+        out[start:start + chunk] = np.where(
+            ok, 100.0 * (counts / np.maximum(denom, 1)), 50.0)
     return out
 
 

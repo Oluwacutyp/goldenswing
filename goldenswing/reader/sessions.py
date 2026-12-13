@@ -60,6 +60,28 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
     kzs: list[bool] = []
     if index is None:
         return names, kzs
+    if isinstance(index, pd.DatetimeIndex):
+        # Vectorised hour buckets (perf3): session_of's exact
+        # UTC-hour partition; NaT is absent ("off", False).
+        import numpy as np
+
+        idx = index
+        if idx.tz is not None:
+            from datetime import timezone
+
+            idx = idx.tz_convert(timezone.utc)
+        hours = np.asarray(idx.hour, dtype=float)
+        nat = np.asarray(idx.isna())
+        names_arr = np.full(len(idx), "off", dtype=object)
+        names_arr[hours < 7] = "asia"
+        names_arr[(hours >= 7) & (hours < 12)] = "london"
+        names_arr[(hours >= 12) & (hours < 16)] = "overlap"
+        names_arr[(hours >= 16) & (hours < 21)] = "newyork"
+        names_arr[nat] = "off"
+        kz = ((hours >= 7) & (hours < 10)) \
+            | ((hours >= 12) & (hours < 15))
+        kz = kz & ~nat
+        return names_arr.tolist(), kz.tolist()
     for ts in index:
         n, k = session_of(ts)
         names.append(n)

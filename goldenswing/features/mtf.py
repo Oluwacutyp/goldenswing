@@ -30,7 +30,7 @@ def _htf_states(df: pd.DataFrame, rule: str):
     if len(sub) == 0:
         return None
     states = MarketReader().read(sub)
-    known_at = (sub.index + _SPANS[rule]).to_numpy()
+    known_at = (sub.index + _SPANS[rule]).asi8
     trends = [s.trend for s in states]
     biases = [s.bias if s.bias in (1, -1) else 0 for s in states]
     def _swing_price(swings):
@@ -48,7 +48,12 @@ def _map(h1_index: pd.DatetimeIndex, packed) -> list[tuple]:
     if packed is None:
         return [("range", 0, None, None)] * n
     known_at, trends, biases, shs, sls = packed
-    keys = (h1_index + bar_duration(h1_index)).to_numpy()
+    # int64-ns keys (perf3): the object-Timestamp searchsorted
+    # compared Python datetimes per probe.  Ordering is the
+    # identical instant ordering; NaT (iNaT) sorts before every
+    # real instant on both paths, so a NaT bar maps to no HTF
+    # state exactly as the Timestamp comparison read it.
+    keys = h1_index.asi8 + bar_duration(h1_index).value
     pos = np.searchsorted(known_at, keys, side="right") - 1
     out = []
     for p in pos:
@@ -78,7 +83,7 @@ def compute(df: pd.DataFrame, states, cfg) -> list[MTFState]:
             h4_trend=h4t, h4_bias=h4b, d1_trend=d1t, d1_bias=d1b,
             h4_swing_high=h4sh, h4_swing_low=h4sl,
             d1_swing_high=d1sh, d1_swing_low=d1sl,
-            alignment=float(np.mean(
-                [d1b, h4b, s.bias if s.bias in (1, -1) else 0])),
+            alignment=(d1b + h4b
+                       + (s.bias if s.bias in (1, -1) else 0)) / 3.0,
         ))
     return out

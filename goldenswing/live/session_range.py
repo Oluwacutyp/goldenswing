@@ -102,8 +102,11 @@ observable at the time, never hindsight.
 """
 from __future__ import annotations
 
-import numpy as np
+import math
+
 import pandas as pd
+
+_isfinite = math.isfinite
 
 from ..reader.session_timeframes import session_of
 from . import day_context as _dc
@@ -254,6 +257,46 @@ class PreparedSession:
             days.setdefault(ks, []).append(i)
         self._days = days
         self._prior_cache: dict[str, dict | None] = {}
+        # Perf3 precomputes: timestamp strings (str(index[k])
+        # per read dominated the scan), each bar's rank in its
+        # day, OHLC python lists, and — when day keys are
+        # monotonic (the real clock) — cumulative Asia-range /
+        # London-seen prefixes so a day read does not rescan
+        # the day to rebuild them.  Values are identical to
+        # the per-read constructions.
+        self._ts_strs = [str(ts) for ts in frame.index] \
+            if self.clock_ok else []
+        self._rank = [0] * len(self._key_strs)
+        for positions in days.values():
+            for rank, i in enumerate(positions):
+                self._rank[i] = rank
+        self._o_list = self.o.tolist()
+        self._h_list = self.h.tolist()
+        self._l_list = self.l.tolist()
+        self._c_list = self.c.tolist()
+        self._prefix_ok = self.clock_ok and all(
+            a <= b for a, b in zip(self._key_strs,
+                                   self._key_strs[1:]))
+        self._asia_prefix: list = []
+        self._london_prefix: list[bool] = []
+        if self._prefix_ok:
+            asia = None
+            london = False
+            prev_key = None
+            for i, ks in enumerate(self._key_strs):
+                if ks != prev_key:
+                    asia, london, prev_key = None, False, ks
+                if self._sessions[i] == "london":
+                    london = True
+                if self._sessions[i] == "asia":
+                    hh, ll = self._h_list[i], self._l_list[i]
+                    if _finite(hh, ll):
+                        asia = (hh, ll, 1, i, i) if asia is None \
+                            else (max(asia[0], hh),
+                                  min(asia[1], ll),
+                                  asia[2] + 1, asia[3], i)
+                self._asia_prefix.append(asia)
+                self._london_prefix.append(london)
 
     def atr(self, j: int) -> float | None:
         return self.f.atr(j)
@@ -314,8 +357,12 @@ def _ts(frame, k):
 
 
 def _finite(*vals) -> bool:
-    return all(v is not None and np.isfinite(v)
-               for v in vals)
+    # math.isfinite (perf3): identical verdicts on the
+    # numeric/None inputs this seam is fed.
+    for v in vals:
+        if v is None or not _isfinite(v):
+            return False
+    return True
 
 
 def session_day_at(prep: PreparedSession,
@@ -331,13 +378,19 @@ def session_day_at(prep: PreparedSession,
     in practice: ``j`` is in its own day)."""
     if prep is None or j < 0 or j >= prep.n:
         return None
-    frame = prep.frame
-    pos_all = prep.day_positions(j)
-    pos = [i for i in pos_all if i <= j]
+    # Rank slice (perf3): day positions are ascending and j
+    # sits at its rank, so pos is the same list the filter
+    # built.  Locals for the precomputed series below.
+    pos = prep._days[prep._key_strs[j]][:prep._rank[j] + 1]
     if not pos:
         return None
+    ts_strs = prep._ts_strs
+    sessions = prep._sessions
+    h_list, l_list, c_list = prep._h_list, prep._l_list, \
+        prep._c_list
+    day_key_str = prep._key_strs[j]
     first = pos[0]
-    day_open = float(prep.o[first])
+    day_open = prep._o_list[first]
     prior = prep.prior_value(first)
     opened_outside: int | None = None
     if prior is not None and _finite(day_open) and day_open > 0:
@@ -354,7 +407,7 @@ def session_day_at(prep: PreparedSession,
     # for this family, stated with its reason.
     ib: dict | None = None
     no_range: dict | None = None
-    h0, l0 = float(prep.h[first]), float(prep.l[first])
+    h0, l0 = h_list[first], l_list[first]
     if not _finite(h0, l0, day_open):
         no_range = {"reason": "unmeasurable_open",
                     "detail": "the day's first bar carries "
@@ -374,26 +427,35 @@ def session_day_at(prep: PreparedSession,
     else:
         ib = {"high": h0, "low": l0, "width": h0 - l0,
               "mid": (h0 + l0) / 2.0, "bar": first,
-              "ts": _ts(frame, first)}
+              "ts": ts_strs[first]}
     # --- the Asia range (the day's first value, and the
     # day's overnight extremes in the situation's own
     # naming): Asia-segment bars of the day up to ``j``.
     asia: dict | None = None
-    for i in pos:
-        if prep.session_at(i) != "asia":
-            continue
-        hh, ll = float(prep.h[i]), float(prep.l[i])
-        if not _finite(hh, ll):
-            continue
-        if asia is None:
-            asia = {"high": hh, "low": ll, "bars": 1,
-                    "first_bar": i, "last_bar": i}
-        else:
-            asia = {**asia,
-                    "high": max(asia["high"], hh),
-                    "low": min(asia["low"], ll),
-                    "bars": asia["bars"] + 1,
-                    "last_bar": i}
+    if prep._prefix_ok:
+        # Cumulative prefix (perf3): the identical dict the
+        # rescan below builds.
+        got = prep._asia_prefix[j]
+        if got is not None:
+            asia = {"high": got[0], "low": got[1],
+                    "bars": got[2], "first_bar": got[3],
+                    "last_bar": got[4]}
+    else:
+        for i in pos:
+            if sessions[i] != "asia":
+                continue
+            hh, ll = h_list[i], l_list[i]
+            if not _finite(hh, ll):
+                continue
+            if asia is None:
+                asia = {"high": hh, "low": ll, "bars": 1,
+                        "first_bar": i, "last_bar": i}
+            else:
+                asia = {**asia,
+                        "high": max(asia["high"], hh),
+                        "low": min(asia["low"], ll),
+                        "bars": asia["bars"] + 1,
+                        "last_bar": i}
     if asia is not None and asia["high"] - asia["low"] <= 0:
         asia = None  # a flat Asia block forms no range
     if asia is not None:
@@ -401,9 +463,9 @@ def session_day_at(prep: PreparedSession,
                 / 2.0,
                 "width": asia["high"] - asia["low"]}
     out: dict = {
-        "day_key": prep.day_key(j),
+        "day_key": day_key_str,
         "day_open": day_open,
-        "open_ts": _ts(frame, first),
+        "open_ts": ts_strs[first],
         "ib": ib,
         "no_range": no_range,
         "asia": asia,
@@ -412,11 +474,12 @@ def session_day_at(prep: PreparedSession,
         "breakout": None,
         "sweep": None,
         "drive": None,
-        "london_seen": any(
-            prep.session_at(i) == "london" for i in pos),
+        "london_seen": prep._london_prefix[j]
+        if prep._prefix_ok else any(
+            sessions[i] == "london" for i in pos),
         "last_bar": j,
-        "last_ts": _ts(frame, j),
-        "last_session": prep.session_at(j),
+        "last_ts": ts_strs[j],
+        "last_session": sessions[j],
     }
     if ib is None:
         return out
@@ -429,14 +492,14 @@ def session_day_at(prep: PreparedSession,
     edge_closed: dict[int, bool] = {1: False, -1: False}
     london_count = 0
     for i in pos[1:]:
-        c = float(prep.c[i])
-        if not _finite(c, float(prep.h[i]), float(prep.l[i])):
+        c = c_list[i]
+        if not _finite(c, h_list[i], l_list[i]):
             # A corrupt bar is absent: it is not an outside
             # close (acceptance), not a rejection, not a sweep,
             # and it does not count toward the London-open
             # window.  Unknown is not evidence either way.
             continue
-        sess = prep.session_at(i)
+        sess = sessions[i]
         if sess == "london":
             london_count += 1
         # ---------- the IB breakout machine ----------
@@ -447,13 +510,13 @@ def session_day_at(prep: PreparedSession,
                 if (c - edge) * d <= 0:
                     brk_done = {
                         **brk_done, "phase": PHASE_INVALIDATED,
-                        "death_bar": i, "death_ts": _ts(frame, i),
+                        "death_bar": i, "death_ts": ts_strs[i],
                         "death_kind": "acceptance_failed"}
             elif brk_done["phase"] == PHASE_REJECTED:
                 if (c - brk_done["extreme_price"]) * d > 0:
                     brk_done = {
                         **brk_done, "phase": PHASE_INVALIDATED,
-                        "death_bar": i, "death_ts": _ts(frame, i),
+                        "death_bar": i, "death_ts": ts_strs[i],
                         "death_kind": "re_acceptance"}
         if brk is None and (brk_done is None
                             or brk_done["phase"]
@@ -482,9 +545,9 @@ def session_day_at(prep: PreparedSession,
                     "phase": PHASE_PROBING,
                     "direction": d,
                     "probe_bar": i,
-                    "probe_ts": _ts(frame, i),
-                    "extreme_price": float(
-                        prep.h[i] if d > 0 else prep.l[i]),
+                    "probe_ts": ts_strs[i],
+                    "extreme_price": h_list[i] if d > 0
+                    else l_list[i],
                     "extreme_bar": i,
                     "outside_closes": 1,
                     "first_close": c,
@@ -497,21 +560,21 @@ def session_day_at(prep: PreparedSession,
                     "death_ts": None,
                     "death_kind": None,
                     "identity": "|".join([
-                        "H1", prep.day_key(j),
-                        str(_ts(frame, i)), f"{d:+d}",
+                        "H1", day_key_str,
+                        ts_strs[i], f"{d:+d}",
                         "ib_breakout"]),
                 }
         elif brk is not None:
             d = brk["direction"]
             edge = ib["high"] if d > 0 else ib["low"]
-            ext = float(prep.h[i] if d > 0 else prep.l[i])
+            ext = h_list[i] if d > 0 else l_list[i]
             if (ext - brk["extreme_price"]) * d > 0:
                 brk = {**brk, "extreme_price": ext,
                        "extreme_bar": i}
             if (c - edge) * d <= 0:
                 brk = {**brk, "phase": PHASE_REJECTED,
                        "resolution_bar": i,
-                       "resolution_ts": _ts(frame, i)}
+                       "resolution_ts": ts_strs[i]}
                 brk_done, brk = brk, None
             else:
                 outside = brk["outside_closes"] + 1
@@ -526,12 +589,12 @@ def session_day_at(prep: PreparedSession,
                         and (disp or progressed):
                     brk = {**brk, "phase": PHASE_ACCEPTED,
                            "resolution_bar": i,
-                           "resolution_ts": _ts(frame, i)}
+                           "resolution_ts": ts_strs[i]}
                     brk_done, brk = brk, None
                 elif i - brk["probe_bar"] >= RESOLUTION_WINDOW:
                     brk = {**brk, "phase": PHASE_EXPIRED,
                            "resolution_bar": i,
-                           "resolution_ts": _ts(frame, i)}
+                           "resolution_ts": ts_strs[i]}
                     brk_done, brk = brk, None
         # ---------- the London Asia sweep machine ------
         # Formation is a London-open event; the death
@@ -542,7 +605,7 @@ def session_day_at(prep: PreparedSession,
             if (c - sweep["extreme_price"]) * d > 0:
                 sweep = {
                     **sweep, "phase": PHASE_INVALIDATED,
-                    "death_bar": i, "death_ts": _ts(frame, i),
+                    "death_bar": i, "death_ts": ts_strs[i],
                     "death_kind": "acceptance"}
                 sweep_done, sweep = sweep, None
         if asia is not None and sess == "london":
@@ -558,23 +621,22 @@ def session_day_at(prep: PreparedSession,
                         continue
                     a_edge = asia["high"] if d > 0 \
                         else asia["low"]
-                    ext = float(prep.h[i] if d > 0
-                                else prep.l[i])
+                    ext = h_list[i] if d > 0 else l_list[i]
                     if (ext - a_edge) * d > 0 \
                             and (c - a_edge) * d <= 0:
                         sweep = {
                             "phase": PHASE_SWEPT,
                             "direction": d,
                             "sweep_bar": i,
-                            "sweep_ts": _ts(frame, i),
+                            "sweep_ts": ts_strs[i],
                             "extreme_price": ext,
                             "edge": a_edge,
                             "death_bar": None,
                             "death_ts": None,
                             "death_kind": None,
                             "identity": "|".join([
-                                "H1", prep.day_key(j),
-                                str(_ts(frame, i)),
+                                "H1", day_key_str,
+                                ts_strs[i],
                                 f"{d:+d}", "asia_sweep"]),
                         }
                         break
@@ -588,7 +650,7 @@ def session_day_at(prep: PreparedSession,
             if (c - drive["extreme_price"]) * d > 0:
                 drive = {
                     **drive, "phase": PHASE_INVALIDATED,
-                    "death_bar": i, "death_ts": _ts(frame, i),
+                    "death_bar": i, "death_ts": ts_strs[i],
                     "death_kind": "acceptance"}
                 drive_done, drive = drive, None
         if opened_outside in (1, -1) and asia is not None \
@@ -597,22 +659,22 @@ def session_day_at(prep: PreparedSession,
                 and london_count <= DRIVE_LONDON_BARS:
             d = int(opened_outside)
             a_edge = asia["high"] if d > 0 else asia["low"]
-            ext = float(prep.h[i] if d > 0 else prep.l[i])
+            ext = h_list[i] if d > 0 else l_list[i]
             if (ext - a_edge) * d > 0 \
                     and (c - a_edge) * d <= 0:
                 drive = {
                     "phase": PHASE_DRIVE_REJECTED,
                     "direction": d,
                     "sweep_bar": i,
-                    "sweep_ts": _ts(frame, i),
+                    "sweep_ts": ts_strs[i],
                     "extreme_price": ext,
                     "edge": a_edge,
                     "death_bar": None,
                     "death_ts": None,
                     "death_kind": None,
                     "identity": "|".join([
-                        "H1", prep.day_key(j),
-                        str(_ts(frame, i)), f"{d:+d}",
+                        "H1", day_key_str,
+                        ts_strs[i], f"{d:+d}",
                         "drive_reversal"]),
                 }
     out["breakout"] = brk if brk is not None else brk_done
