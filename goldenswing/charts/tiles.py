@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import math
 
-from matplotlib.patches import FancyBboxPatch, Rectangle
+from ._mpl import fancy_box as _fancy_box
+from ._mpl import rect as _rect
 
 #: The classic chart theme (charts/engine.py) + tile neutrals.
 BG = "#ffffff"
@@ -52,7 +53,7 @@ def tile(ax, x: float, y: float, w: float, h: float) -> None:
     """One rounded bento tile at axes fraction (x, y, w, h)."""
     x, y = _coord(x), _coord(y)
     w, h = _coord(w, 0.1), _coord(h, 0.1)
-    ax.add_patch(FancyBboxPatch(
+    ax.add_patch(_fancy_box(
         (x, y), w, h,
         boxstyle="round,pad=0,rounding_size=0.012",
         linewidth=1.0, edgecolor=EDGE, facecolor=TILE))
@@ -104,10 +105,10 @@ def drawdown_bar(ax, *, x0: float, x1: float, y: float, h: float,
     frac = max(0.0, min(1.0, dd / lim)) if lim > 0 else 0.0
     breached = lim > 0 and dd >= lim
     bar_color = DOWN if (breached or halted) else BAR_IDLE
-    ax.add_patch(Rectangle((x0, y), x1 - x0, h,
+    ax.add_patch(_rect((x0, y), x1 - x0, h,
                            facecolor=EDGE, edgecolor="none"))
     if frac > 0:
-        ax.add_patch(Rectangle((x0, y), (x1 - x0) * frac, h,
+        ax.add_patch(_rect((x0, y), (x1 - x0) * frac, h,
                                facecolor=bar_color, edgecolor="none"))
     ax.plot([x1, x1], [y - 0.012, y + h + 0.012],
             color=DOWN, linewidth=1.6)
@@ -135,10 +136,10 @@ def target_bar(ax, *, x0: float, x1: float, y: float, h: float,
     tick_label = tick_label[:64] if isinstance(tick_label, str) \
         else ""
     frac = max(0.0, min(1.0, pct_v / 100.0))
-    ax.add_patch(Rectangle((x0, y), x1 - x0, h,
+    ax.add_patch(_rect((x0, y), x1 - x0, h,
                            facecolor=EDGE, edgecolor="none"))
     if frac > 0:
-        ax.add_patch(Rectangle((x0, y), (x1 - x0) * frac, h,
+        ax.add_patch(_rect((x0, y), (x1 - x0) * frac, h,
                                facecolor=BAR_IDLE, edgecolor="none"))
     ax.plot([x1, x1], [y - 0.010, y + h + 0.010],
             color=MUTED, linewidth=1.6)

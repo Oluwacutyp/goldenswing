@@ -51,25 +51,20 @@ import io
 import json
 import math
 
-import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.patches import Rectangle  # noqa: E402
-
-from .tiles import BG as _BG  # noqa: E402
-from .tiles import DOWN as _DOWN  # noqa: E402
-from .tiles import EDGE as _EDGE  # noqa: E402
-from .tiles import MONO as _MONO  # noqa: E402
-from .tiles import MUTED as _MUTED  # noqa: E402
-from .tiles import TEXT as _TEXT  # noqa: E402
-from .tiles import UP as _UP  # noqa: E402
-from .tiles import drawdown_bar  # noqa: E402
-from .tiles import target_bar as _target_bar  # noqa: E402
-from .tiles import tile as _tile  # noqa: E402
-from .tiles import tile_label as _label  # noqa: E402
-from .tiles import unavailable as _unavailable  # noqa: E402
+from ._mpl import plt as _mpl
+from ._mpl import rect as _rect
+from .tiles import BG as _BG
+from .tiles import DOWN as _DOWN
+from .tiles import EDGE as _EDGE
+from .tiles import MONO as _MONO
+from .tiles import MUTED as _MUTED
+from .tiles import TEXT as _TEXT
+from .tiles import UP as _UP
+from .tiles import drawdown_bar
+from .tiles import target_bar as _target_bar
+from .tiles import tile as _tile
+from .tiles import tile_label as _label
+from .tiles import unavailable as _unavailable
 
 #: The brand furniture: the product wordmark in the header and
 #: the typography law's stamp in the footer.
@@ -276,7 +271,7 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
     ticker_cy = 0.278 if has_target else 0.28
     target_dy = 0.085 if has_ticker else 0.0
 
-    fig = plt.figure(figsize=_FIGSIZE, dpi=_DPI)
+    fig = _mpl().figure(figsize=_FIGSIZE, dpi=_DPI)
     fig.patch.set_facecolor(_BG)
     ax = fig.add_axes((0, 0, 1, 1))
     ax.set_xlim(0, 1)
@@ -290,7 +285,7 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
             fontweight="bold", color=_MUTED, ha="left", va="top")
     ax.text(0.98, 0.965, day, fontsize=12.5, family=_MONO,
             color=_MUTED, ha="right", va="top")
-    ax.add_patch(Rectangle((0.02, 0.878), 0.96, 0.0035,
+    ax.add_patch(_rect((0.02, 0.878), 0.96, 0.0035,
                            facecolor=_EDGE, edgecolor="none"))
     if halted:
         badge = "RISK HALT ACTIVE"
@@ -405,7 +400,7 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=_DPI, facecolor=_BG,
                 metadata={"Software": "GoldenSwing charts"})
-    plt.close(fig)
+    _mpl().close(fig)
     return buf.getvalue()
 
 

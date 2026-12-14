@@ -51,14 +51,11 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.patches import Rectangle
+
+from ._mpl import plt as _mpl
+from ._mpl import rect as _rect
 
 from ..heikin_ashi import heikin_ashi_frame
 from ..reader import session_timeframes as sessions  # Step 3: DST-aware authority (was fixed-UTC sessions)
@@ -314,7 +311,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     x_lo, x_hi = start - 0.6, sig_i + margin + 0.4
     view = df.iloc[start:end]
 
-    fig, (ax, axv) = plt.subplots(
+    fig, (ax, axv) = _mpl().subplots(
         2, 1, figsize=_FIGSIZE, dpi=_DPI, sharex=True,
         gridspec_kw=dict(height_ratios=[4.2, 1.0], hspace=0.04))
     fig.patch.set_facecolor(theme["bg"])
@@ -431,7 +428,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     for _dist, g, top, bottom, mid, created in \
             _zones("active_fvgs")[:_ZONE_CAP_FVG]:
         col = theme["up"] if g.direction == 1 else theme["down"]
-        ax.add_patch(Rectangle(
+        ax.add_patch(_rect(
             (max(created, start) - 0.5, bottom),
             x_hi - max(created, start), top - bottom,
             facecolor=col, alpha=0.16, edgecolor=col, linewidth=0.6,
@@ -441,7 +438,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     for _dist, ob, top, bottom, mid, created in \
             _zones("active_obs")[:_ZONE_CAP_OB]:
         col = theme["up"] if ob.direction == 1 else theme["down"]
-        ax.add_patch(Rectangle(
+        ax.add_patch(_rect(
             (max(created, start) - 0.5, bottom),
             x_hi - max(created, start), top - bottom,
             facecolor=col, alpha=0.07, edgecolor=col, linewidth=1.1,
@@ -474,7 +471,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                     linewidth=0.9, alpha=alpha, zorder=3,
                     solid_capstyle="round")
             lo_b, hi_b = min(bo[i], bc[i]), max(bo[i], bc[i])
-            ax.add_patch(Rectangle(
+            ax.add_patch(_rect(
                 (xs[i] - 0.32, lo_b), 0.64, max(hi_b - lo_b, 1e-9),
                 facecolor=col, edgecolor=col, alpha=alpha, zorder=3))
 
@@ -587,7 +584,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
             zlo, zhi = _price(zone[0]), _price(zone[1])
             if zlo is not None and zhi is not None and zlo != zhi:
                 zlo, zhi = min(zlo, zhi), max(zlo, zhi)
-                ax.add_patch(Rectangle(
+                ax.add_patch(_rect(
                     (sig_i - 1.5, zlo), margin + 2.0, zhi - zlo,
                     facecolor="#f7b924", alpha=0.30,
                     edgecolor="#f7b924", linewidth=0.8, zorder=2))
@@ -670,7 +667,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=_DPI, facecolor=theme["bg"],
                 metadata={"Software": "GoldenSwing charts"})
-    plt.close(fig)
+    _mpl().close(fig)
     return buf.getvalue()
 
 
@@ -700,7 +697,7 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
     x_lo, x_hi = start - 0.6, sig_i + margin + 0.4
     view = df.iloc[start:sig_i + 1]
 
-    fig = plt.figure(figsize=_SIGNAL_FIGSIZE, dpi=_DPI)
+    fig = _mpl().figure(figsize=_SIGNAL_FIGSIZE, dpi=_DPI)
     fig.patch.set_facecolor(theme["bg"])
     gs = fig.add_gridspec(2, 1, height_ratios=[1.55, 8.0], hspace=0.03,
                           left=0.055, right=0.965, top=0.985, bottom=0.045)
@@ -799,18 +796,18 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
         ax.plot([xs[i], xs[i]], [l[i], h[i]], color=col, linewidth=1.7,
                 zorder=3, solid_capstyle="round")
         lo_b, hi_b = min(o[i], c[i]), max(o[i], c[i])
-        ax.add_patch(Rectangle(
+        ax.add_patch(_rect(
             (xs[i] - 0.36, lo_b), 0.72, max(hi_b - lo_b, 1e-9),
             facecolor=col, edgecolor=col, zorder=3))
 
     bounds = _sound_bounds(view)
     if bounds is None:
-        plt.close(fig)
+        _mpl().close(fig)
         raise ValueError("chart frame has no usable bars")
     lo_v, hi_v = bounds
     if signal is not None:
         if zone_pair is not None:
-            ax.add_patch(Rectangle(
+            ax.add_patch(_rect(
                 (sig_i - 1.5, zone_pair[0]), margin + 2.0,
                 zone_pair[1] - zone_pair[0],
                 facecolor="#f7b924", alpha=0.28, edgecolor="#f7b924",
@@ -885,7 +882,7 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=_DPI, facecolor=theme["bg"],
                 metadata={"Software": "GoldenSwing charts"})
-    plt.close(fig)
+    _mpl().close(fig)
     return buf.getvalue()
 
 def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
@@ -1047,7 +1044,7 @@ def _mt5_candles(ax, view, xs, theme) -> None:
         ax.plot([xs[i], xs[i]], [l[i], h[i]], color=col, linewidth=0.9,
                 zorder=3, solid_capstyle="round")
         lo_b, hi_b = min(o[i], c[i]), max(o[i], c[i])
-        ax.add_patch(Rectangle(
+        ax.add_patch(_rect(
             (xs[i] - 0.32, lo_b), 0.64, max(hi_b - lo_b, 1e-9),
             facecolor=col, edgecolor=col, zorder=3))
 
@@ -1446,7 +1443,7 @@ def _mt5_session_range(ax, view_len, offset, band, theme
     x1 = min(end_bar - offset, view_len - 1) + 0.5
     if x1 <= x0:
         return specs
-    ax.add_patch(Rectangle(
+    ax.add_patch(_rect(
         (x0, bottom), x1 - x0, top - bottom,
         facecolor=_SESSION_BAND, alpha=0.18, edgecolor="none",
         zorder=1))
@@ -1669,7 +1666,7 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         # One figure per panel (the 3-PNG order): full width,
         # readable height, the shared header line on each so a
         # saved or forwarded panel still names its signal.
-        fig = plt.figure(figsize=(16, 5.6), dpi=_DPI)
+        fig = _mpl().figure(figsize=(16, 5.6), dpi=_DPI)
         fig.patch.set_facecolor(theme["bg"])
         fig.suptitle(f"{instrument} · MT5 signal · {playbook} · "
                      f"{shown_score}",
@@ -1701,7 +1698,7 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
             fig.savefig(_buf, format="png", dpi=_DPI,
                         facecolor=theme["bg"],
                         metadata={"Software": "GoldenSwing charts"})
-            plt.close(fig)
+            _mpl().close(fig)
             panel_pngs.append(_buf.getvalue())
             continue
         view = frame.iloc[-win:]
@@ -1805,7 +1802,7 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         fig.savefig(buf, format="png", dpi=_DPI,
                     facecolor=theme["bg"],
                     metadata={"Software": "GoldenSwing charts"})
-        plt.close(fig)
+        _mpl().close(fig)
         panel_pngs.append(buf.getvalue())
     return panel_pngs
 
@@ -1926,7 +1923,7 @@ def _ts_to_pos(index, ts_epoch) -> int | None:
 def _role_scaffold(title: str, header: str):
     """Figure + price/volume axes in the alert visual language."""
     theme = _THEMES["classic"]
-    fig = plt.figure(figsize=_ROLE_FIGSIZE, dpi=_DPI)
+    fig = _mpl().figure(figsize=_ROLE_FIGSIZE, dpi=_DPI)
     fig.patch.set_facecolor(theme["bg"])
     # Portrait fallback uses the same 1242x1500 canvas as the
     # Lightweight Charts rung. Keep the header compact: the old
@@ -1947,7 +1944,7 @@ def _role_scaffold(title: str, header: str):
     ax.yaxis.set_label_position("right")
     axv.yaxis.tick_right()
     axv.yaxis.set_label_position("right")
-    plt.setp(ax.get_xticklabels(), visible=False)
+    _mpl().setp(ax.get_xticklabels(), visible=False)
     fig.text(0.045, 0.978, header, fontsize=15.0, fontweight="bold",
              color=theme["text"], ha="left", va="top")
     fig.text(0.045, 0.948, title, fontsize=13.0,
@@ -1959,7 +1956,7 @@ def _role_scaffold_sub(title: str, header: str):
     """Scaffold with ONE sub-pane under the price axis (SPEC
     §8.4): used when a declared study lives on the sub pane."""
     theme = _THEMES["classic"]
-    fig = plt.figure(figsize=_ROLE_FIGSIZE, dpi=_DPI)
+    fig = _mpl().figure(figsize=_ROLE_FIGSIZE, dpi=_DPI)
     fig.patch.set_facecolor(theme["bg"])
     # Same portrait canvas and compact header as _role_scaffold.
     gs = fig.add_gridspec(3, 1, height_ratios=[3.6, 0.85, 0.75],
@@ -1979,8 +1976,8 @@ def _role_scaffold_sub(title: str, header: str):
     axsub.yaxis.tick_right()
     axv.yaxis.tick_right()
     axv.yaxis.set_label_position("right")
-    plt.setp(ax.get_xticklabels(), visible=False)
-    plt.setp(axsub.get_xticklabels(), visible=False)
+    _mpl().setp(ax.get_xticklabels(), visible=False)
+    _mpl().setp(axsub.get_xticklabels(), visible=False)
     fig.text(0.045, 0.978, header, fontsize=15.0, fontweight="bold",
              color=theme["text"], ha="left", va="top")
     fig.text(0.045, 0.948, title, fontsize=13.0,
@@ -2132,7 +2129,7 @@ def _role_finish(fig, ax, x_hi, specs) -> bytes:
     fig.savefig(buf, format="png", dpi=_DPI,
                 facecolor=fig.get_facecolor(),
                 metadata={"Software": "GoldenSwing charts"})
-    plt.close(fig)
+    _mpl().close(fig)
     return buf.getvalue()
 
 
@@ -2151,7 +2148,7 @@ def _role_unavailable(title: str, header: str, tf: str) -> bytes:
     fig.savefig(buf, format="png", dpi=_DPI,
                 facecolor=theme["bg"],
                 metadata={"Software": "GoldenSwing charts"})
-    plt.close(fig)
+    _mpl().close(fig)
     return buf.getvalue()
 
 
@@ -2539,7 +2536,7 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
         for z in ctx.zones:
             col = theme["up"] if z.direction >= 0 else theme["down"]
             x0 = max(z.created_bar - offset, 0) - 0.5
-            ax.add_patch(Rectangle(
+            ax.add_patch(_rect(
                 (x0, z.bottom), x_hi - x0, z.top - z.bottom,
                 facecolor=col,
                 alpha=0.10 if z.kind == "FVG" else 0.06,
@@ -2741,7 +2738,7 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
 
     if es.entry_zone:
         zlo, zhi = es.entry_zone
-        ax.add_patch(Rectangle(
+        ax.add_patch(_rect(
             (x_lo, zlo), x_hi - x_lo, zhi - zlo, facecolor="#f7b924",
             alpha=0.22, edgecolor="#f7b924", linewidth=0.8, zorder=1))
         for zb in (zlo, zhi):
