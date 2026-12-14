@@ -279,8 +279,12 @@ class FakeMT5:
 
     @staticmethod
     def _is_num(v):
-        return (isinstance(v, (int, float))
-                and not isinstance(v, bool) and math.isfinite(v))
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            return False
+        try:
+            return math.isfinite(v)
+        except OverflowError:      # math.isfinite(10**400)
+            return False
 
     def _invalid(self, arg):
         self._last_error = (-2, f'Invalid "{arg}" argument')
@@ -289,11 +293,15 @@ class FakeMT5:
     def _price_ok(self, v, *, allow_zero=False):
         if not self._is_num(v):
             return False
+        if not self._is_int(self.digits) \
+                or not 0 <= self.digits <= 8:
+            return False
         v = float(v)
         if v < 0 or (v == 0 and not allow_zero):
             return False
         scaled = v * (10 ** self.digits)
-        return abs(scaled - round(scaled)) < 1e-6
+        return math.isfinite(scaled) \
+            and abs(scaled - round(scaled)) < 1e-6
 
     def _validate(self, request):
         """Return the invalid argument name, or None if the
@@ -315,16 +323,19 @@ class FakeMT5:
                 return self._invalid("comment")
         if "magic" in request:
             m = request["magic"]
-            if not self._is_int(m) or not 0 <= m < 2 ** 64:
+            if not self._is_int(m) or not 0 <= m < 2 ** 63:
                 return self._invalid("magic")
         if "deviation" in request:
             d = request["deviation"]
-            if not self._is_int(d) or d < 0:
+            # Huge deviation was accepted: slippage tolerance
+            # beyond the executor cap is an unlimited chase, and
+            # the terminal shape is a bounded ulong.
+            if not self._is_int(d) or not 0 <= d <= 100_000:
                 return self._invalid("deviation")
         for ticket_key in ("position", "order"):
             if ticket_key in request:
                 v = request[ticket_key]
-                if not self._is_int(v) or v <= 0:
+                if not self._is_int(v) or not 0 < v < 2 ** 63:
                     return self._invalid(ticket_key)
         type_time = request.get("type_time", self.ORDER_TIME_GTC)
         if not self._is_int(type_time) or type_time not in (
@@ -370,10 +381,20 @@ class FakeMT5:
         volume = request.get("volume")
         if not self._is_num(volume):
             return self._invalid("volume")
+        # A corrupt spec (step 0/NaN/str/huge, min>max) crashed
+        # the fake with ZeroDivision/TypeError instead of the
+        # terminal's invalid-argument shape.
+        spec = [getattr(info, f, None) for f in
+                ("volume_min", "volume_max", "volume_step")]
+        if not all(self._is_num(x) and float(x) > 0 for x in spec) \
+                or float(spec[0]) > float(spec[1]) \
+                or float(spec[2]) > float(spec[1]):
+            return self._invalid("volume")
         volume = float(volume)
-        steps = volume / info.volume_step
-        if volume < info.volume_min - 1e-12 \
-                or volume > info.volume_max + 1e-12 \
+        steps = volume / float(info.volume_step)
+        if not math.isfinite(steps) \
+                or volume < float(info.volume_min) - 1e-12 \
+                or volume > float(info.volume_max) + 1e-12 \
                 or abs(steps - round(steps)) > 1e-9:
             return self._invalid("volume")
         otype = request.get("type")

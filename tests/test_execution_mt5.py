@@ -29,7 +29,7 @@ class FakeMT5(_SharedFakeMT5):
                                login=555001)
 
     def symbol_info_tick(self, symbol):
-        return SimpleNamespace(ask=2000.30, bid=2000.00)
+        return SimpleNamespace(ask=2000.30, bid=2000.00, time=1700000000)
 
     def order_send(self, request):
         if isinstance(request, dict) \

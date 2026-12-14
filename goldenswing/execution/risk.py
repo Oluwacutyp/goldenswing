@@ -119,24 +119,29 @@ class SymbolSpec:
 
     def risk_per_lot(self, stop_distance: float) -> float:
         """Money lost by 1.0 lot if price travels ``stop_distance``."""
-        if not all(isinstance(v, (int, float))
-                   and not isinstance(v, bool) and math.isfinite(v)
+        # _finite_num, never bare math.isfinite: isfinite(10**400)
+        # itself raises OverflowError (exec3 — huge-int distance
+        # or tick_value crashed the helper).  A finite-input
+        # result that overflows to inf is unreadable money: 0.0,
+        # the established unreadable return.
+        if not all(_finite_num(v)
                    for v in (stop_distance, self.tick_size,
                              self.tick_value)) \
                 or self.tick_size <= 0 or self.tick_value <= 0:
             return 0.0
-        return abs(stop_distance) / self.tick_size * self.tick_value
+        out = abs(stop_distance) / self.tick_size * self.tick_value
+        return out if math.isfinite(out) else 0.0
 
     def money_for_move(self, distance: float, volume: float) -> float:
         """Money value of a price move of ``distance`` at ``volume``."""
-        if not all(isinstance(v, (int, float))
-                   and not isinstance(v, bool) and math.isfinite(v)
+        if not all(_finite_num(v)
                    for v in (distance, volume, self.tick_size,
                              self.tick_value)) \
                 or self.tick_size <= 0 or self.tick_value <= 0 \
                 or volume < 0:
             return 0.0
-        return abs(distance) / self.tick_size * self.tick_value * volume
+        out = abs(distance) / self.tick_size * self.tick_value * volume
+        return out if math.isfinite(out) else 0.0
 
 
 def gold_spec() -> SymbolSpec:
@@ -177,55 +182,69 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     # are all False, so without this leg a NaN balance/risk/entry
     # fell through to math.floor(NaN) and RAISED inside the order
     # path instead of refusing (sizing lane 2026-12-12).
-    # math.isfinite(10**400) itself raises OverflowError —
-    # _finite_num checks type first but still converts; guard
-    # the conversion (exec2 lane).
-    def _fin(v):
-        try:
-            return isinstance(v, (int, float)) \
-                and not isinstance(v, bool) and math.isfinite(v)
-        except OverflowError:
-            return False
-    if not all(_fin(v)
+    # spec=None / a spec missing fields is an unreadable spec,
+    # refused with a reason — never an AttributeError in the
+    # order path (exec3).  Fields read via getattr so a
+    # duck-typed spec with the same fields still sizes.
+    tick_value = getattr(spec, "tick_value", None)
+    tick_size = getattr(spec, "tick_size", None)
+    volume_min = getattr(spec, "volume_min", None)
+    volume_max = getattr(spec, "volume_max", None)
+    volume_step = getattr(spec, "volume_step", None)
+    spec_name = getattr(spec, "name", None) or "unknown"
+    if not all(_finite_num(v)
                for v in (balance, risk_pct, entry, stop,
-                         spec.tick_value, spec.tick_size,
-                         spec.volume_min, spec.volume_max,
-                         spec.volume_step)):
+                         tick_value, tick_size,
+                         volume_min, volume_max,
+                         volume_step)):
         return SizingResult(0.0, 0.0, "non-finite sizing input refused")
     if balance <= 0:
         return SizingResult(0.0, 0.0, f"balance must be positive (got {balance})")
     if risk_pct <= 0 or risk_pct > 0.25:
         return SizingResult(0.0, 0.0, f"risk_pct out of sane range (got {risk_pct})")
+    if entry <= 0 or stop <= 0:
+        # Negative/zero prices are not prices: entry=-2000,
+        # stop=-2010 has a sane-looking 10.0 distance and emitted
+        # lots (exec3).
+        return SizingResult(
+            0.0, 0.0, f"entry/stop must be positive prices "
+                      f"(got entry {entry}, stop {stop})")
     distance = abs(entry - stop)
     if distance <= 0:
         return SizingResult(0.0, 0.0, "stop distance is zero — no stop, no size")
-    per_lot = spec.risk_per_lot(distance)
+    # Per-lot risk computed from the guarded fields directly
+    # (SymbolSpec.risk_per_lot arithmetic): a duck spec without
+    # the method must not crash the sizer either.
+    per_lot = (distance / tick_size * tick_value
+               if tick_size > 0 and tick_value > 0 else 0.0)
+    if not math.isfinite(per_lot):
+        per_lot = 0.0
     if per_lot <= 0:
         return SizingResult(
-            0.0, 0.0, f"symbol {spec.name} has unusable tick value/size "
-                      f"({spec.tick_value}/{spec.tick_size})")
+            0.0, 0.0, f"symbol {spec_name} has unusable tick value/size "
+                      f"({tick_value}/{tick_size})")
     budget = balance * risk_pct
     raw = budget / per_lot
     # Degenerate volume rules refuse: step=0 with min=0 divided
     # by zero; max < min emitted past the cap (sizing lane).
-    if spec.volume_min <= 0 or spec.volume_max < spec.volume_min \
-            or spec.volume_step <= 0:
+    if volume_min <= 0 or volume_max < volume_min \
+            or volume_step <= 0:
         return SizingResult(
-            0.0, 0.0, f"symbol {spec.name} has unusable volume "
-                      f"rules (min {spec.volume_min} max "
-                      f"{spec.volume_max} step {spec.volume_step})")
-    step = spec.volume_step
+            0.0, 0.0, f"symbol {spec_name} has unusable volume "
+                      f"rules (min {volume_min} max "
+                      f"{volume_max} step {volume_step})")
+    step = volume_step
     # Overflow shapes (volume_max=1e308, budget/per_lot=inf)
     # raised OverflowError in math.floor(inf) inside the order
     # path instead of refusing (exec2 lane).  A cap or raw size
     # that is not finite is an unusable spec/budget, refused.
     if not (math.isfinite(budget) and math.isfinite(raw)
-            and math.isfinite(spec.volume_max / step)
+            and math.isfinite(volume_max / step)
             and math.isfinite(raw / step)):
         return SizingResult(
-            0.0, 0.0, f"symbol {spec.name} sizing overflow "
+            0.0, 0.0, f"symbol {spec_name} sizing overflow "
                       f"(budget {budget} per_lot {per_lot} "
-                      f"max {spec.volume_max} step {step})")
+                      f"max {volume_max} step {step})")
     # The 1e-9 epsilon only absorbs binary representation error
     # (0.29/0.01 == 28.999999999999996); it can never push a size UP
     # across a real step boundary.
@@ -233,16 +252,16 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     # The volume_max cap is step-floored too: a broker max that is
     # not a step multiple (50.005 at step 0.01) must never emit a
     # non-step size the broker rejects.
-    cap = math.floor(spec.volume_max / step + 1e-9) * step
+    cap = math.floor(volume_max / step + 1e-9) * step
     lots = round(min(lots, cap), 10)
     if not math.isfinite(lots) or not math.isfinite(lots * per_lot):
         return SizingResult(0.0, 0.0, "sizing overflow refused")
-    if lots < spec.volume_min:
+    if lots < volume_min:
         return SizingResult(
             0.0, 0.0,
             f"risk budget {budget:.2f} buys {raw:.4f} lots but the broker "
-            f"minimum is {spec.volume_min} (stop {distance:.2f} = "
-            f"{per_lot:.2f} per lot on {spec.name})")
+            f"minimum is {volume_min} (stop {distance:.2f} = "
+            f"{per_lot:.2f} per lot on {spec_name})")
     return SizingResult(lots, lots * per_lot, "")
 
 
@@ -452,6 +471,11 @@ class RiskGuards:
             "peak_drawdown_pct": 0.0,
             "last_equity": None,
             "halt_cleared_note": "",
+            # Bogus-anchor correction note (exec3): a day anchor
+            # orders of magnitude off the first sane balance read
+            # is re-anchored before any halt decision, and the
+            # correction is recorded here for the journal/status.
+            "anchor_corrected_note": "",
             "trades_today": 0,
         }
 
@@ -536,6 +560,9 @@ class RiskGuards:
         _num("last_equity", positive=True)
         if isinstance(raw.get("halt_cleared_note"), str):
             state["halt_cleared_note"] = raw["halt_cleared_note"]
+        if isinstance(raw.get("anchor_corrected_note"), str):
+            state["anchor_corrected_note"] = \
+                raw["anchor_corrected_note"]
         _num("day_realized")
         _num("week_realized")
         for key in ("day_pnl_unknown", "week_pnl_unknown",
@@ -612,6 +639,7 @@ class RiskGuards:
                                day_realized=0.0, day_pnl_unknown=0,
                                peak_drawdown_pct=0.0,
                                halt_cleared_note="",
+                               anchor_corrected_note="",
                                trades_today=0)
             # A drawdown halt belongs to its day (owner correction
             # 2026-11-09): the stored halt necessarily latched on a
@@ -678,6 +706,57 @@ class RiskGuards:
             and self.kill_switch_path.exists()
 
     # ------------------------------------------------------------ checks
+    def _maybe_reanchor(self, current: float, source: str) -> bool:
+        """Correct a bogus day anchor before any halt decision.
+
+        The anchor was ANY positive first read (exec3):
+        note_balance(0.01) anchored the day at a cent, so a real
+        -20% day (10000 -> 8000) read as a huge gain and never
+        halted; note_balance(1e12) anchored at a trillion and the
+        first sane read latched a ~100% drawdown halt no recovery
+        could clear.  When a subsequent balance/equity read is
+        orders of magnitude (>= 100x) off the anchor, the anchor
+        — not the account — is the broken read: re-anchor to the
+        sane read, recorded in anchor_corrected_note.
+
+        Guard, exactly: NEVER while a halt is latched (never
+        unhalt) and NEVER once any outcome/trade is booked today
+        (trades_today / day_realized / day_pnl_unknown all zero —
+        a partial leg books realized/unknown without a trade
+        count).  A real drawdown booked through outcomes is
+        therefore never erased; a sane anchor (ratio < 100x)
+        is never touched.
+        """
+        st = self._state
+        anchor = st["day_start_balance"]
+        if not _finite_num(anchor) or anchor <= 0 \
+                or not _finite_num(current) or current <= 0:
+            return False
+        ratio = max(anchor, current) / min(anchor, current)
+        if ratio < 100.0:
+            return False
+        if st["halted"] or st.get("trades_today") \
+                or st.get("day_pnl_unknown") \
+                or st.get("day_realized"):
+            return False
+        old = float(anchor)
+        st["day_start_balance"] = float(current)
+        # The same bogus first read anchored the week / peak:
+        # correct those too when they still carry the bogus
+        # value and no week money is booked against them.
+        if st.get("week_start_balance") == old \
+                and not st.get("week_realized") \
+                and not st.get("week_pnl_unknown"):
+            st["week_start_balance"] = float(current)
+        if st.get("peak_balance") == old:
+            st["peak_balance"] = float(current)
+        st["anchor_corrected_note"] = (
+            f"day anchor re-anchored: {old:g} -> {current:.2f} "
+            f"({source} read {ratio:.0f}x off the anchor, no halt "
+            f"latched and no outcomes booked today) — bogus "
+            f"first read corrected before the halt decision")
+        return True
+
     @_locked
     def note_balance(self, balance: float) -> None:
         """Feed the current balance: anchors the day/week starts
@@ -690,6 +769,8 @@ class RiskGuards:
             return  # degenerate read is absent, never a crash
                     # and never a bool anchoring the day at 1.0
         changed = False
+        if balance > 0 and self._maybe_reanchor(balance, "balance"):
+            changed = True
         if self._state["day_start_balance"] is None and balance > 0:
             self._state["day_start_balance"] = balance
             changed = True
@@ -757,8 +838,14 @@ class RiskGuards:
         # balance a fabricated drawdown halt (rehearse2
         # 2026-12-14).  Equity observes/clears; balance anchors.
         self.note_balance(balance)
-        if equity is not None and _finite_num(equity) and equity > 0:
-            self.note_equity(equity)
+        # equity <= 0 is UNKNOWN equity, uniformly (exec3):
+        # note_equity/record_outcome already treat it as absent,
+        # but check used it as the account value and latched a
+        # fabricated 100% drawdown halt that balance-only checks
+        # could never clear.  The balance leg is still judged.
+        equity_known = equity is not None and equity > 0
+        if equity_known:
+            self.note_equity(equity, balance=balance)
         st = self._state
         # Live floating drawdown (risk lane 2026-12-12): the halt
         # previously latched only on close/partial, so equity could
@@ -773,20 +860,34 @@ class RiskGuards:
         # min(balance, equity) meant floating PROFIT never
         # recovered a latch while floating loss latched it —
         # asymmetric and wrong (owner live 2026-12-14).
-        current = balance if equity is None else equity
+        current = equity if equity_known else balance
         # Balance-only callers (paper/confluence book) may LATCH on
         # a realised breach, but their simulated balance is not
         # live equity evidence and must never CLEAR a latch or
         # overwrite last_equity: recovery clears only on supplied
         # equity (owner live 2026-12-14; confluence start_balance
         # fabricated a recovery from a halted 8400 to 10000).
-        self._observe(current, record_equity=equity is not None)
+        self._observe(current, record_equity=equity_known)
         reason = self._drawdown_reason(current)
         if reason:
             self._latch([reason], ["drawdown"])
             self._save()
-        elif equity is not None:
+        elif equity_known:
             self._maybe_clear_recovery(current)
+        # Streak leg (exec3): check never enforced the
+        # consecutive-loss limit — a streak of 5 with the limit
+        # lowered 6 -> 3, or a persisted consecutive_losses=100
+        # with halted=false, opened new risk.  Latch here exactly
+        # as record_outcome does (merging into any drawdown halt,
+        # and standing after a drawdown recovery clear).
+        streak_limit = self._cfg().max_consecutive_losses
+        if streak_limit and \
+                st.get("consecutive_losses", 0) >= streak_limit:
+            self._latch(
+                [(f"{st['consecutive_losses']} consecutive losses "
+                  f"(limit {streak_limit})")],
+                ["consecutive_losses"])
+            self._save()
         if st["halted"]:
             return GuardDecision(False, self.halt_detail(current))
         cfg = self._cfg()
@@ -857,7 +958,10 @@ class RiskGuards:
         start = st["day_start_balance"]
         if _finite_num(start) and start > 0 and _finite_num(current):
             dd = (start - current) / start
-            if dd > float(st.get("peak_drawdown_pct") or 0.0):
+            # Persisted state stays finite: an overflowing dd
+            # (denormal anchor, huge current) is never stored.
+            if math.isfinite(dd) and \
+                    dd > float(st.get("peak_drawdown_pct") or 0.0):
                 st["peak_drawdown_pct"] = dd
             return dd
         return None
@@ -943,9 +1047,42 @@ class RiskGuards:
             anchor = balance if _finite_num(balance) \
                 and balance > 0 else equity
             self._state["day_start_balance"] = float(anchor)
+        elif _finite_num(balance) and balance > 0:
+            # Balance corroborates (or corrects) the anchor; an
+            # equity far below a balance-corroborated anchor is a
+            # real floating collapse, never a re-anchor (exec3).
+            self._maybe_reanchor(float(balance), "balance")
+        else:
+            # Equity is the only read: a bogus anchor orders of
+            # magnitude off it corrects to it, same guard.
+            self._maybe_reanchor(float(equity), "equity")
         cleared = self._maybe_clear_recovery(float(equity))
         self._save()
         return cleared
+
+    def _book_pnl(self, pnl_money: float | None) -> None:
+        """Book realised P&L into day/week totals, overflow-checked.
+
+        Two record_outcome(1e308) accumulated day_realized to inf,
+        which persisted as JSON null and reloaded as a reset 0
+        with load_error (exec3).  A leg whose accumulation would
+        overflow books UNKNOWN money instead (the unknown counter
+        for that period), leaving the finite total untouched —
+        state stays finite and reloadable.  Day and week are
+        judged separately: one period overflowing does not
+        discard the other's honest booking."""
+        st = self._state
+        for total_key, unknown_key in (
+                ("day_realized", "day_pnl_unknown"),
+                ("week_realized", "week_pnl_unknown")):
+            if pnl_money is None:
+                st[unknown_key] = int(st.get(unknown_key, 0)) + 1
+                continue
+            new_total = st[total_key] + pnl_money
+            if math.isfinite(new_total):
+                st[total_key] = new_total
+            else:
+                st[unknown_key] = int(st.get(unknown_key, 0)) + 1
 
     @_locked
     def record_partial(self, pnl_money: float | None,
@@ -961,19 +1098,11 @@ class RiskGuards:
         spec was unreadable): day/week are NOT moved by a fake
         zero — the unknown counters record the leg instead."""
         self.note_balance(balance)
-        st = self._state
         if pnl_money is not None and not _finite_num(pnl_money):
             pnl_money = None  # degenerate money is UNKNOWN money
                               # (bool True booked +1 and reset a
                               # loss streak; a string crashed)
-        if pnl_money is None:
-            st["day_pnl_unknown"] = int(
-                st.get("day_pnl_unknown", 0)) + 1
-            st["week_pnl_unknown"] = int(
-                st.get("week_pnl_unknown", 0)) + 1
-        else:
-            st["day_realized"] += pnl_money
-            st["week_realized"] += pnl_money
+        self._book_pnl(pnl_money)
         # Recovery clears only on supplied live EQUITY (rehearse2
         # 2026-12-14): a balance-only outcome (paper/confluence
         # simulated balance) may latch a realised breach but must
@@ -1014,14 +1143,7 @@ class RiskGuards:
             # booked +1 and reset a loss streak; a string crashed.
             # Degenerate money is UNKNOWN money, same as None.
             pnl_money = None
-        if pnl_money is None:
-            st["day_pnl_unknown"] = int(
-                st.get("day_pnl_unknown", 0)) + 1
-            st["week_pnl_unknown"] = int(
-                st.get("week_pnl_unknown", 0)) + 1
-        else:
-            st["day_realized"] += pnl_money
-            st["week_realized"] += pnl_money
+        self._book_pnl(pnl_money)
         st["trades_today"] += 1
         if pnl_money is not None and pnl_money < 0:
             st["consecutive_losses"] += 1

@@ -1865,10 +1865,12 @@ class _LiveManager:
             entry_ref=alert.entry_ref, targets=list(alert.targets),
             atr=alert.atr, alert_id=alert.alert_id,
             bar_index=alert.bar_index)
-        self.tracked[position.ticket] = self.stepper.open(
+        pos = self.stepper.open(
             ticket=position.ticket, request=req,
             fill_price=position.entry_price, entry_bar=bar_index)
-        pos = self.tracked[position.ticket]
+        if getattr(pos, "closed", True) or not pos.volume:
+            return      # degenerate geometry: broker SL only
+        self.tracked[position.ticket] = pos
         self._notify(
             "on_fill", ticket=position.ticket, alert_id=position.alert_id,
             direction=position.direction, fill_price=position.entry_price,

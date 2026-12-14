@@ -45,7 +45,8 @@ import math
 
 from ..backtest.harness import ExitConfig
 from .executor import AccountState, OrderRequest, OrderResult
-from .paper import PaperExecutor, _Meta
+from .manager import _direction
+from .paper import PaperExecutor, _Meta, _valid_bar
 from .risk import SymbolSpec, gold_spec
 
 # Exness Standard MT5 specs (owner screenshot + verified stop-out).
@@ -188,36 +189,31 @@ class ExnessPaperExecutor(PaperExecutor):
         Stop-out is checked BEFORE the stepper so it always wins
         over the structural stop on the same bar.
         """
-        idx = int(bar["index"])
-        o, h, l, c = (float(bar[k]) for k in ("open", "high", "low", "close"))
+        # exec3: same hardened pump as the base — corrupt bar is
+        # absent, pending work consumed before callbacks, fills
+        # re-validated and fill-through-stop closed immediately.
+        valid = _valid_bar(bar)
+        if valid is None:
+            return []
+        idx, o, h, l, c = valid
         self._last_close[self._spec.name] = c
         events: list[dict] = []
+        pending_closes, self._pending_closes = self._pending_closes, []
+        pending_orders, self._pending_orders = self._pending_orders, []
 
         # 1. manual closes at the open (base behaviour)
-        for ticket, volume in self._pending_closes:
+        for ticket, volume in pending_closes:
             pos = self._tracked.get(ticket)
             if pos is None:
                 continue
-            raw = o
-            self._close_volume(pos, volume, self._exit_price(raw, pos.direction),
-                               "manual", idx, events)
-        self._pending_closes.clear()
+            self._close_volume(
+                pos, volume,
+                self._exit_price(o, _direction(pos.direction) or 1),
+                "manual", idx, events)
 
         # 2. pending orders fill at the open (base behaviour)
-        for ticket, req in self._pending_orders:
-            fill = o + req.direction * self._half_spread
-            pos = self._stepper.open(ticket=ticket, request=req,
-                                     fill_price=fill, entry_bar=idx)
-            self._tracked[ticket] = pos
-            self._meta[ticket] = _Meta(
-                alert_id=req.alert_id, magic=req.magic, open_time=bar.get("time"),
-                initial_risk_money=self._money(pos.risk_price, pos.volume))
-            events.append({"kind": "fill", "ticket": ticket,
-                           "price": fill, "volume": pos.volume})
-            if self.on_fill is not None:
-                self.on_fill([p for p in self.positions()
-                              if p.ticket == ticket][0])
-        self._pending_orders.clear()
+        for ticket, req in pending_orders:
+            self._fill(ticket, req, bar, idx, o, events)
 
         # 3. stop-out first, then the stepper, per open position
         for ticket in list(self._tracked):
@@ -240,7 +236,12 @@ class ExnessPaperExecutor(PaperExecutor):
                         self._balance = 0.0
                     continue
             for ev in self._stepper.step(pos, bar, idx):
+                if ticket not in self._tracked:
+                    break
                 self._price_event(pos, ev, bar, events)
+        if self._callback_errors:
+            errors, self._callback_errors = self._callback_errors, []
+            raise errors[0]
         return events
 
     def _stop_out_price(self, pos) -> float | None:

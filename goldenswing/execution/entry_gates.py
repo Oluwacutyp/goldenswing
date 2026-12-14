@@ -68,23 +68,61 @@ def _finite_nonneg(value, default: float) -> float:
     return v if math.isfinite(v) and v >= 0 else default
 
 
-def _sanitize_config(cfg: EntryGateConfig) -> EntryGateConfig:
+def _cap_value(value) -> int:
+    """Trade-count cap: 0 = unlimited is the owner's explicit
+    setting, so a fractional cap must never TRUNCATE to it —
+    max_daily_trades=0.5/0.9 int()-truncated to 0 and silently
+    disabled the cap (exec3).  A positive fractional cap rounds
+    UP to the next whole trade (the nearest enforceable cap);
+    unreadable/negative values fall back to the 0 default."""
+    v = _finite_nonneg(value, 0.0)
+    return math.ceil(v) if v > 0 else 0
+
+
+def _sanitize_config(cfg) -> EntryGateConfig:
     """Degenerate config falls back to defaults, never fail-open:
     a NaN cooldown/TTL/cap compared False everywhere and silently
-    disabled the gate it was meant to enforce."""
+    disabled the gate it was meant to enforce.  A non-config cfg
+    (EntryGate(object())) reads as all-defaults via getattr,
+    never an AttributeError in the order path (exec3)."""
     d = EntryGateConfig()
-    ttl = _finite_nonneg(cfg.fingerprint_ttl_sec,
+    ttl = _finite_nonneg(getattr(cfg, "fingerprint_ttl_sec", None),
                          d.fingerprint_ttl_sec)
     return EntryGateConfig(
-        max_daily_trades=int(_finite_nonneg(
-            cfg.max_daily_trades, d.max_daily_trades)),
-        max_hourly_trades=int(_finite_nonneg(
-            cfg.max_hourly_trades, d.max_hourly_trades)),
+        max_daily_trades=_cap_value(
+            getattr(cfg, "max_daily_trades", None)),
+        max_hourly_trades=_cap_value(
+            getattr(cfg, "max_hourly_trades", None)),
         loss_cooldown_sec=_finite_nonneg(
-            cfg.loss_cooldown_sec, d.loss_cooldown_sec),
+            getattr(cfg, "loss_cooldown_sec", None),
+            d.loss_cooldown_sec),
         win_cooldown_sec=_finite_nonneg(
-            cfg.win_cooldown_sec, d.win_cooldown_sec),
+            getattr(cfg, "win_cooldown_sec", None),
+            d.win_cooldown_sec),
         fingerprint_ttl_sec=ttl if ttl > 0 else d.fingerprint_ttl_sec)
+
+
+def _identity_key(value) -> str:
+    """Setup/trigger identity as one canonical string on BOTH the
+    record and check sides: record str()-coerced trigger_key=456
+    to "456" while check looked up the raw int, so a type-mismatched
+    re-fire bypassed dedup; an unhashable fingerprint/trigger
+    raised TypeError (exec3).  Empty/None is identity-less ("")."""
+    if not value:
+        return ""
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - unreadable identity
+        return f"<unreadable:{type(value).__name__}>"
+
+
+def _fingerprint_key(value) -> str:
+    if value is None:
+        return ""
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - unreadable identity
+        return f"<unreadable:{type(value).__name__}>"
 
 
 def _trading_day_key(now: float) -> str:
@@ -142,6 +180,17 @@ class EntryGate:
         # record with an empty trigger is an identity-less
         # placement — it guards the fingerprint alone.
         self._fingerprints: dict[tuple[str, str], float] = {}
+        # Monotonic guard (exec3): the latest clock read ever
+        # seen.  A backward clock jump must never prune the
+        # day/hour counts or fingerprints it already recorded —
+        # jump forward past midnight, jump back, and the daily
+        # cap was refunded.  Effective time never goes backward.
+        self._max_seen: float | None = None
+
+    def _effective_now(self, now: float) -> float:
+        if self._max_seen is None or now > self._max_seen:
+            self._max_seen = now
+        return self._max_seen
 
     # ------------------------------------------------------------ check
     def check_new_entry(self, now: float, fingerprint: str, *,
@@ -166,7 +215,13 @@ class EntryGate:
         vetoes a revalidation claim (survey finding 1.9)."""
         if not _valid_now(now):
             return False, "bad_clock"
-        cfg = self.cfg
+        now = self._effective_now(now)
+        # Re-sanitize at use: config mutated after construction
+        # (frozen dataclass or not) must not re-open a gate.
+        self.cfg = cfg = _sanitize_config(self.cfg)
+        fingerprint = _fingerprint_key(fingerprint)
+        setup_key = _identity_key(setup_key)
+        trigger_key = _identity_key(trigger_key)
         day = _trading_day_key(now)
         hour = datetime.fromtimestamp(
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
@@ -198,29 +253,36 @@ class EntryGate:
                     trigger_key: str = "") -> None:
         if not _valid_now(now):
             return
+        now = self._effective_now(now)
+        self.cfg = _sanitize_config(self.cfg)
         day = _trading_day_key(now)
         hour = datetime.fromtimestamp(
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
         self._prune(now, day, hour)
         self._day_counts[day] = self._day_counts.get(day, 0) + 1
         self._hour_counts[hour] = self._hour_counts.get(hour, 0) + 1
-        self._fingerprints[(fingerprint,
-                            str(trigger_key or ""))] = now
+        self._fingerprints[(_fingerprint_key(fingerprint),
+                            _identity_key(trigger_key))] = now
 
     def record_close(self, now: float, won: bool, *,
                      setup_key: str = "",
                      trigger_key: str = "") -> None:
         if not _valid_now(now):
             return
+        now = self._effective_now(now)
         self._last_close_at = now
-        self._last_close_won = bool(won)
+        # won is True ONLY: won="false"/NaN/1 read truthy and
+        # took the win cooldown (0s) after a loss — immediate
+        # re-entry (exec3).  Anything not exactly True is a loss
+        # for cooldown purposes, the conservative side.
+        self._last_close_won = won is True
         # Step 17: remember the closed trade's parent setup +
         # trigger identity — the next same-thesis claim is
         # validated against them.  (The parent's risk history
         # itself lives in RiskGuards/RiskPool and is never reset
         # by anything here.)
-        self._last_close_setup_key = str(setup_key or "")
-        self._last_close_trigger_key = str(trigger_key or "")
+        self._last_close_setup_key = _identity_key(setup_key)
+        self._last_close_trigger_key = _identity_key(trigger_key)
 
     # ------------------------------------------------------------ prune
     def _prune(self, now: float, day: str, hour: str) -> None:
@@ -263,21 +325,29 @@ def session_multiplier(
         multipliers: dict[str, float] | None = None) -> float:
     """Size multiplier for the session ``now`` falls in (DST-aware
     session names from ``reader.session_timeframes``).  Unknown
-    sessions and missing map entries default to 1.0 (no-op)."""
+    sessions and missing map entries default to 1.0 (no-op); a
+    SUPPLIED-but-unreadable multiplier for a known session falls
+    back to that session's default — junk for "off" previously
+    read 1.0, oversizing against the 0.7 off-hours default
+    (exec3)."""
     table = multipliers if isinstance(multipliers, dict) \
         else DEFAULT_SESSION_MULTIPLIERS
     try:
         session, _kz = session_of(now)
     except Exception:
         return 1.0
-    raw_mult = table.get(session, 1.0)
-    if isinstance(raw_mult, (bool, str, bytes)):
+    if session not in table:
         return 1.0
+    fallback = DEFAULT_SESSION_MULTIPLIERS.get(session, 1.0)
+    raw_mult = table[session]
+    if isinstance(raw_mult, (bool, str, bytes)):
+        return fallback
     try:
         mult = float(raw_mult)
     except (TypeError, ValueError, OverflowError):
-        return 1.0
-    return min(mult, 2.0) if math.isfinite(mult) and mult >= 0 else 1.0
+        return fallback
+    return min(mult, 2.0) if math.isfinite(mult) and mult >= 0 \
+        else fallback
 
 
 def is_friday_close(now: datetime,

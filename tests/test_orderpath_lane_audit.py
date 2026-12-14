@@ -69,9 +69,11 @@ def test_corrupt_send_result_is_unknown_never_raise():
 
 
 def test_done_junk_price_volume_capped_not_raised():
+    # exec3: DONE with junk price / over-requested volume is an
+    # unknown outcome, never a fabricated fill at requested lots.
     out = _ex(NS(retcode=10009, order=1, price="abc",
                  volume=5.0, comment="")).place_order(REQ)
-    assert out.ok and out.price == 0.0 and out.volume == 0.1
+    assert not out.ok and out.reason_code == "order.unknown_broker"
     out = _ex(NS(retcode=10006, order=0, price="abc",
                  volume=0.0, comment="no")).place_order(REQ)
     assert not out.ok and out.price == 0.0

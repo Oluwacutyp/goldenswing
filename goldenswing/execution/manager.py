@@ -30,13 +30,16 @@ from .executor import OrderRequest
 
 
 def _fin(value) -> float | None:
-    """Finite float or None — bool/str/None/NaN/inf are absent,
-    never coerced into geometry."""
-    if isinstance(value, bool):
+    """Finite float or None — bool/str/bytes/None/NaN/inf are
+    absent, never coerced into geometry (mirror of
+    executor._finite_positive: a numeric string is a corrupt
+    shape, not a producer price — _fin("95") used to return 95.0
+    despite this docstring, exec3 audit)."""
+    if isinstance(value, (bool, str, bytes)):
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
 
@@ -44,6 +47,44 @@ def _fin(value) -> float | None:
 def _pos_fin(value) -> float | None:
     out = _fin(value)
     return out if out is not None and out > 0 else None
+
+
+def _integral(value) -> int | None:
+    """Exact int or None — bool/str/NaN/inf/non-integral floats
+    are not integers here (int() coercion turned True into
+    ticket 1 and raised outright on NaN/inf)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    out = _fin(value)
+    if out is None or out != int(out):
+        return None
+    return int(out)
+
+
+def _direction(value) -> int | None:
+    """+1/-1 as a real int, else None (True == 1 stepped long)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value in (1, -1) else None
+
+
+def _cfg_num(obj, name: str, default: float,
+             lo: float | None = None) -> float:
+    """ExitConfig/TickConfig numeric field read at USE time: a
+    config mutated to a string/NaN after construction reads as
+    the standing default, never crashes the management path."""
+    out = _fin(getattr(obj, name, None))
+    if out is None or (lo is not None and out < lo):
+        return default
+    return out
+
+
+def _clean_targets(raw) -> tuple[float, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(t for t in (_pos_fin(x) for x in raw) if t is not None)
 
 
 @dataclass
@@ -121,54 +162,100 @@ class TrackedPosition:
 
     @property
     def active_stop(self) -> float:
-        stop = self.stop0
-        if self.trail_level is not None:
-            if (self.direction == 1 and self.trail_level > stop) or \
-                    (self.direction == -1 and self.trail_level < stop):
-                stop = self.trail_level
-        return stop
+        # Corrupt-state safe: a trail_level mutated to inf/str
+        # fabricated an inf stop (or crashed the comparison);
+        # junk reads as absent and the structural stop governs.
+        # 0.0 = no honest stop on record.
+        stop = _pos_fin(self.stop0)
+        trail = _pos_fin(self.trail_level)
+        d = _direction(self.direction)
+        if trail is not None and d is not None and (
+                stop is None
+                or (d == 1 and trail > stop)
+                or (d == -1 and trail < stop)):
+            stop = trail
+        return stop if stop is not None else 0.0
 
     @property
     def stop_is_trail(self) -> bool:
-        return self.active_stop == self.trail_level \
-            and self.trail_level is not None
+        trail = _pos_fin(self.trail_level)
+        return trail is not None and self.active_stop == trail
 
 
 class ExitStepper:
     """Owns the exit state of every tracked position."""
 
     def __init__(self, exits: ExitConfig | None = None):
-        self.exits = exits or ExitConfig()
+        self.exits = exits if isinstance(exits, ExitConfig) \
+            else ExitConfig()
+
+    @staticmethod
+    def _degenerate(ticket, symbol, direction, entry_bar) -> TrackedPosition:
+        """A refused open, marked: closed, zero volume, no risk
+        basis.  Callers must not book it as a live position —
+        paper closes it immediately at the fill, the tick
+        manager keeps only the broker-stop safety net.  Never
+        raise into the fill path, never book unmanaged (a
+        wrong-side stop used to book risk<0 and step [] forever).
+        """
+        return TrackedPosition(
+            ticket=ticket if ticket is not None else 0,
+            symbol=symbol if isinstance(symbol, str) else "",
+            direction=direction if direction is not None else 0,
+            volume=0.0, orig_volume=0.0, entry_price=0.0,
+            signal_bar=entry_bar or 0, entry_bar=entry_bar or 0,
+            invalidation=0.0, stop0=0.0, risk_price=0.0,
+            partial_done=True, no_partial=True, closed=True)
 
     def open(self, *, ticket: int, request: OrderRequest,
              fill_price: float, entry_bar: int) -> TrackedPosition:
         ex = self.exits
-        d = request.direction
-        atr = _pos_fin(request.atr) or 0.0
-        buf_atr = _pos_fin(ex.stop_buffer_atr) or 0.0
-        buffer = buf_atr * atr
-        stop0 = request.stop_loss - d * buffer
-        risk = (fill_price - stop0) * d
+        tkt = _integral(ticket)
+        d = _direction(getattr(request, "direction", None))
+        fill = _pos_fin(fill_price)
+        stop_loss = _pos_fin(getattr(request, "stop_loss", None))
+        volume = _pos_fin(getattr(request, "volume", None))
+        symbol = getattr(request, "symbol", None)
+        ebar = _integral(entry_bar)
+        if ebar is not None and ebar < 0:
+            ebar = None
+        if tkt is None or d is None or fill is None \
+                or stop_loss is None or volume is None \
+                or not isinstance(symbol, str) or not symbol.strip():
+            return self._degenerate(tkt, symbol, d, ebar)
+        atr = _pos_fin(getattr(request, "atr", None)) or 0.0
+        buffer = _cfg_num(ex, "stop_buffer_atr", 0.0, lo=0.0) * atr
+        stop0 = _pos_fin(stop_loss - d * buffer) \
+            if math.isfinite(buffer) else None
+        risk = _pos_fin((fill - stop0) * d) if stop0 is not None else None
+        if stop0 is None or risk is None:
+            # Buffered stop non-positive / overflowed, or the fill
+            # is through the stop (risk <= 0): no honest R basis
+            # exists — refuse rather than book unmanaged.
+            return self._degenerate(tkt, symbol, d, ebar)
+        targets = _clean_targets(getattr(request, "targets", None))
         partial_price: float | None = None
-        if risk > 0 and ex.partial_frac > 0:
+        frac = _fin(getattr(ex, "partial_frac", None))
+        if frac is not None and frac > 0:
+            min_r = _cfg_num(ex, "partial_min_r", 1.0, lo=0.0)
             ahead = sorted(
-                (p for p in (_pos_fin(t) for t in (request.targets or ()))
-                 if p is not None
-                 and (p - fill_price) * d >= ex.partial_min_r * risk),
-                key=lambda p: abs(p - fill_price))
+                (p for p in targets
+                 if (p - fill) * d >= min_r * risk),
+                key=lambda p: abs(p - fill))
             if ahead:
                 partial_price = float(ahead[0])
+        signal_bar = _integral(getattr(request, "bar_index", None))
+        if signal_bar is None or signal_bar < 0:
+            signal_bar = ebar or 0
+        alert_id = getattr(request, "alert_id", "")
         return TrackedPosition(
-            ticket=ticket, symbol=request.symbol, direction=d,
-            alert_id=request.alert_id,
-            volume=request.volume, orig_volume=request.volume,
-            entry_price=fill_price, signal_bar=request.bar_index,
-            entry_bar=entry_bar, invalidation=request.stop_loss,
-            stop0=stop0, risk_price=risk,
-            targets=tuple(t for t in
-                          (_pos_fin(x) for x in (request.targets or ()))
-                          if t is not None),
-            partial_price=partial_price, atr=atr)
+            ticket=tkt, symbol=symbol, direction=d,
+            alert_id=alert_id if isinstance(alert_id, str) else "",
+            volume=volume, orig_volume=volume,
+            entry_price=fill, signal_bar=signal_bar,
+            entry_bar=ebar if ebar is not None else signal_bar,
+            invalidation=stop_loss, stop0=stop0, risk_price=risk,
+            targets=targets, partial_price=partial_price, atr=atr)
 
     def step(self, pos: TrackedPosition, bar: dict,
              bar_index: int) -> list[ExitEvent]:
@@ -176,15 +263,23 @@ class ExitStepper:
         open/high/low/close.  Mutates ``pos`` (trail, partial flag,
         remaining volume on emitted events is the caller's to apply
         via :meth:`apply`)."""
-        if pos.closed or pos.direction not in (1, -1) \
-                or _pos_fin(pos.risk_price) is None \
-                or _pos_fin(pos.entry_price) is None \
-                or _pos_fin(pos.volume) is None \
-                or _fin(pos.invalidation) is None \
-                or _fin(pos.stop0) is None:
+        # Validate/clean EVERY field before any mutation: corrupt
+        # state (trail_level/partial_price/orig_volume as strings,
+        # best_r=inf, bars_held/signal_bar junk) used to crash
+        # AFTER partial_done was burned, or fabricate an inf
+        # trail close.  Junk excursion/level fields read as
+        # absent; junk core geometry reads as an absent bar.
+        d = _direction(getattr(pos, "direction", None))
+        risk = _pos_fin(getattr(pos, "risk_price", None))
+        entry = _pos_fin(getattr(pos, "entry_price", None))
+        volume = _pos_fin(getattr(pos, "volume", None))
+        orig = _pos_fin(getattr(pos, "orig_volume", None))
+        invalidation = _pos_fin(getattr(pos, "invalidation", None))
+        stop0 = _pos_fin(getattr(pos, "stop0", None))
+        if getattr(pos, "closed", True) or d is None \
+                or None in (risk, entry, volume, orig, invalidation,
+                            stop0):
             return []
-        ex = self.exits
-        d = pos.direction
         if not isinstance(bar, dict):
             return []
         o = _pos_fin(bar.get("open"))
@@ -195,8 +290,22 @@ class ExitStepper:
             # Corrupt bar = absent: no stop/partial/trail read and
             # it does not count toward the horizon.
             return []
+        ex = self.exits
+        best_r = _fin(getattr(pos, "best_r", None))
+        pos.best_r = best_r if best_r is not None and best_r > 0 else 0.0
+        pos.trail_level = _pos_fin(getattr(pos, "trail_level", None))
+        pos.partial_price = _pos_fin(getattr(pos, "partial_price", None))
+        bars_held = _integral(getattr(pos, "bars_held", None))
+        pos.bars_held = bars_held if bars_held is not None \
+            and bars_held >= 0 else 0
+        signal_bar = _integral(getattr(pos, "signal_bar", None))
+        if signal_bar is not None:
+            pos.signal_bar = signal_bar
+        pos.volume, pos.orig_volume = volume, orig
+        pos.entry_price, pos.risk_price = entry, risk
+        pos.invalidation, pos.stop0 = invalidation, stop0
 
-        if (d == 1 and l < pos.invalidation) or (d == -1 and h > pos.invalidation):
+        if (d == 1 and l < invalidation) or (d == -1 and h > invalidation):
             pos.wicked_inv = True
 
         # 1. stops first — buffered structural stop or the trail level
@@ -207,18 +316,19 @@ class ExitStepper:
             pos.closed = True
             return [ExitEvent(
                 "close", "trail" if pos.stop_is_trail else "stop",
-                pos.volume, stop, pos.wicked_inv)]
+                volume, stop, pos.wicked_inv)]
 
         events: list[ExitEvent] = []
         # 2. partial bank at the first liquidity pool
         if not pos.partial_done and pos.partial_price is not None:
-            crossed = h >= pos.partial_price if d == 1 else l <= pos.partial_price
+            crossed = h >= pos.partial_price if d == 1 \
+                else l <= pos.partial_price
             if crossed:
-                frac = _fin(ex.partial_frac)
+                frac = _fin(getattr(ex, "partial_frac", None))
                 vol = (min(max(frac, 0.0), 1.0)
-                       if frac is not None else 0.0) * pos.orig_volume
-                vol = min(vol, pos.volume)
-                if vol > 0:
+                       if frac is not None else 0.0) * orig
+                vol = min(vol, volume)
+                if vol > 0 and math.isfinite(vol):
                     # Zero-volume partial (frac 0/junk) banks
                     # nothing — never emit it or burn the one
                     # partial slot on it (mgmt2 lane).
@@ -228,34 +338,42 @@ class ExitStepper:
                         pos.partial_price, pos.wicked_inv))
         # 3. trailing update from THIS bar's excursion (active next bar)
         fav = h if d == 1 else l
-        pos.best_r = max(pos.best_r, d * (fav - pos.entry_price) / pos.risk_price)
-        if pos.best_r >= ex.trail_trigger_r:
-            lvl = pos.entry_price + d * (pos.best_r - ex.trail_dist_r) * pos.risk_price
-            if pos.trail_level is None \
-                    or (d == 1 and lvl > pos.trail_level) \
-                    or (d == -1 and lvl < pos.trail_level):
+        excursion = _fin(d * (fav - entry) / risk)
+        if excursion is not None:
+            pos.best_r = min(max(pos.best_r, excursion), 1e6)
+        trigger = _cfg_num(ex, "trail_trigger_r", 1.5, lo=0.0)
+        if pos.best_r >= trigger:
+            dist = _cfg_num(ex, "trail_dist_r", 1.0, lo=0.0)
+            lvl = _pos_fin(entry + d * (pos.best_r - dist) * risk)
+            if lvl is not None and (pos.trail_level is None
+                                    or (d == 1 and lvl > pos.trail_level)
+                                    or (d == -1
+                                        and lvl < pos.trail_level)):
                 pos.trail_level = lvl
         # 4. time stop: horizon bars after the SIGNAL bar (backtest parity)
         pos.bars_held += 1
-        horizon = ex.horizon if isinstance(ex.horizon, int) \
-            and not isinstance(ex.horizon, bool) and ex.horizon >= 1 \
-            else 72
-        idx = bar_index if isinstance(bar_index, int) \
-            and not isinstance(bar_index, bool) else pos.signal_bar
-        if max(idx - pos.signal_bar,
-               pos.bars_held) >= horizon:
+        horizon = _integral(getattr(ex, "horizon", None))
+        if horizon is None or horizon < 1:
+            horizon = 72
+        idx = _integral(bar_index)
+        age = pos.bars_held
+        if idx is not None and signal_bar is not None:
+            age = max(idx - signal_bar, pos.bars_held)
+        if age >= horizon:
             pos.closed = True
-            events.append(ExitEvent("close", "timeout", pos.volume, None,
+            events.append(ExitEvent("close", "timeout", volume, None,
                                     pos.wicked_inv))
         return events
 
     @staticmethod
     def apply(pos: TrackedPosition, event: ExitEvent) -> None:
         """Reduce the tracked volume after an event was executed."""
-        if event.kind == "partial":
-            vol = _pos_fin(event.volume)
-            if vol is None:
+        kind = getattr(event, "kind", None)
+        if kind == "partial":
+            vol = _pos_fin(getattr(event, "volume", None))
+            current = _pos_fin(getattr(pos, "volume", None))
+            if vol is None or current is None:
                 return
-            pos.volume = max(0.0, pos.volume - min(vol, pos.volume))
-        elif event.kind == "close":
+            pos.volume = max(0.0, current - min(vol, current))
+        elif kind == "close":
             pos.volume = 0.0

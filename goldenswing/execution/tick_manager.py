@@ -56,7 +56,34 @@ from dataclasses import dataclass, field
 
 from ..backtest.harness import ExitConfig
 from .executor import OrderRequest
-from .manager import ExitStepper, TrackedPosition, _fin, _pos_fin
+from .manager import (
+    ExitStepper,
+    TrackedPosition,
+    _cfg_num,
+    _clean_targets,
+    _direction,
+    _fin,
+    _integral,
+    _pos_fin,
+)
+
+
+def _ticket(value) -> int | None:
+    """Integral positive ticket or None (True used to hit ticket 1)."""
+    out = _integral(value)
+    return out if out is not None and out > 0 else None
+
+
+def _flag(value, default: bool = True) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _playbooks(value) -> tuple:
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, (list, tuple)):
+        return tuple(x for x in value if isinstance(x, str))
+    return ()
 
 
 def _clean_tiers(raw) -> tuple:
@@ -473,8 +500,12 @@ class _TickState:
 
     @property
     def effective_stop(self) -> float:
-        if self.broker_sl is not None:
-            return self.broker_sl
+        # A broker_sl mutated to NaN/True/str is absent, never a
+        # fabricated stop or a crash: the structural/trail stop
+        # governs (exec3 audit — the safety net must survive).
+        broker = _pos_fin(self.broker_sl)
+        if broker is not None:
+            return broker
         return self.pos.active_stop
 
 
@@ -501,9 +532,9 @@ def sl_level_valid(direction: int, level: float, bid: float, ask: float,
         _fin(margin)
     if None in (lvl, b, a, m) or m < 0:
         return False
-    if direction == 1:
+    if _direction(direction) == 1:
         return lvl <= b - m
-    if direction == -1:
+    if _direction(direction) == -1:
         return lvl >= a + m
     return False
 
@@ -520,6 +551,10 @@ class TickManager:
         self._stepper = ExitStepper(self.exits)
         self._states: dict[int, _TickState] = {}
 
+    def _state(self, ticket) -> _TickState | None:
+        tkt = _ticket(ticket)
+        return self._states.get(tkt) if tkt is not None else None
+
     # ------------------------------------------------------------ lifecycle
     @staticmethod
     def planned_stop(request: OrderRequest,
@@ -532,11 +567,19 @@ class TickManager:
         invalidation would trade a tighter stop than was measured.
         """
         ex = exits if isinstance(exits, ExitConfig) else ExitConfig()
-        d = request.direction if request.direction in (1, -1) else 0
-        atr = _pos_fin(request.atr) or 0.0
-        buffer = (_pos_fin(ex.stop_buffer_atr) or 0.0) * atr
-        sl = _fin(request.stop_loss)
-        return float(sl - d * buffer) if sl is not None else 0.0
+        d = _direction(getattr(request, "direction", None))
+        sl = _pos_fin(getattr(request, "stop_loss", None))
+        if d is None or sl is None:
+            return 0.0
+        atr = _pos_fin(getattr(request, "atr", None)) or 0.0
+        buffer = _cfg_num(ex, "stop_buffer_atr", 0.0, lo=0.0) * atr
+        if not math.isfinite(buffer):
+            return 0.0
+        # Overflow geometry (atr 1e308, huge buffer) produced a
+        # negative / -inf "placeable" SL; 0.0 is the documented
+        # non-placeable sentinel.
+        out = _pos_fin(sl - d * buffer)
+        return out if out is not None else 0.0
 
     def open(self, *, ticket: int, request: OrderRequest,
              fill_price: float, entry_bar: int,
@@ -576,52 +619,82 @@ class TickManager:
         ``TickConfig.profit_lock_zone_buffer_r``).  A (0.0, 0.0)
         / empty / degenerate zone means "unknown" — no cap.
         """
+        tkt = _ticket(ticket)
+        if tkt is not None and tkt in self._states:
+            # Duplicate ticket: refuse — silently overwriting the
+            # live management state orphaned the first position.
+            return self._states[tkt].pos
         pos = self._stepper.open(ticket=ticket, request=request,
                                  fill_price=fill_price,
                                  entry_bar=entry_bar)
+        d = _direction(getattr(request, "direction", None))
+        volume = _pos_fin(getattr(request, "volume", None))
+        if tkt is None or d is None or volume is None:
+            # No honest identity/direction/size to manage: the
+            # degenerate-marked position is returned unbooked.
+            return pos
+        broker = _pos_fin(broker_sl)
+        if pos.closed:
+            # Degenerate geometry (fill through the stop, NaN
+            # fill): the broker position is real, so book the
+            # safety net — broker-stop stop_hit and set_protection
+            # still govern it; R-rules stay off (risk basis 0).
+            fill = _pos_fin(fill_price)
+            stop_loss = _pos_fin(getattr(request, "stop_loss", None))
+            pos.closed = False
+            pos.direction = d
+            pos.volume = pos.orig_volume = volume
+            pos.entry_price = fill if fill is not None else 0.0
+            pos.invalidation = stop_loss if stop_loss is not None \
+                else pos.entry_price
+            pos.stop0 = broker if broker is not None \
+                else (stop_loss if stop_loss is not None
+                      else pos.entry_price)
+            pos.risk_price = 0.0
+            pos.no_partial = True
+            pos.partial_done = True
+        if broker is None:
+            broker = _pos_fin(pos.stop0)
         pos.is_scalp = getattr(request, "is_scalp", False) is True
         opened = _pos_fin(now)
         pos.opened_at = opened if opened is not None else time.time()
-        broker = _pos_fin(broker_sl)
-        if broker is None:
-            broker = _pos_fin(pos.stop0)
         # Step 18: the declared management horizon + policy ride
         # onto the position — the close record names them, and
         # the policy id must agree with the playbook-derived
         # resolution (asserted in the step-18 acceptance tests).
-        pos.management_horizon = str(management_horizon or "")
-        pos.management_policy_id = str(management_policy_id or "")
+        pos.management_horizon = management_horizon \
+            if isinstance(management_horizon, str) else ""
+        pos.management_policy_id = management_policy_id \
+            if isinstance(management_policy_id, str) else ""
         zone = None
-        if entry_zone:
-            try:
-                _zlo, _zhi = float(entry_zone[0]), float(entry_zone[1])
-            except (TypeError, ValueError, IndexError):
-                _zlo = _zhi = 0.0
-            if math.isfinite(_zhi) and _zhi > _zlo > 0.0:
+        if isinstance(entry_zone, (list, tuple)) and len(entry_zone) >= 2:
+            _zlo, _zhi = _pos_fin(entry_zone[0]), _pos_fin(entry_zone[1])
+            if _zlo is not None and _zhi is not None and _zhi > _zlo:
                 zone = (_zlo, _zhi)
+        alert_id = getattr(request, "alert_id", "")
+        req_playbook = getattr(request, "playbook", "")
         _st = _TickState(
             pos=pos, broker_sl=broker,
-            playbook=str(playbook), entry_zone=zone,
+            playbook=playbook if isinstance(playbook, str) else "",
+            entry_zone=zone,
             ladder_tiers=(_clean_tiers(ladder_tiers)
                           or (((1e18, 0.0),) if ladder_tiers else ())),
-            layers=[Layer(entry=float(fill_price)
-                          if _fin(fill_price) is not None else 0.0,
-                          volume=float(request.volume)
-                          if _fin(request.volume) is not None else 0.0,
+            layers=[Layer(entry=_pos_fin(fill_price) or 0.0,
+                          volume=volume,
                           sl=broker if broker is not None
-                          else float(pos.stop0)
-                          if _fin(pos.stop0) is not None else 0.0,
-                          alert_id=request.alert_id,
-                          playbook=getattr(request, "playbook", ""))])
+                          else (_pos_fin(pos.stop0) or 0.0),
+                          alert_id=alert_id
+                          if isinstance(alert_id, str) else "",
+                          playbook=req_playbook
+                          if isinstance(req_playbook, str) else "")])
         _st.events.append({
             "kind": "open", "ts": float(pos.opened_at),
-            "price": float(fill_price)
-            if _fin(fill_price) is not None else 0.0,
+            "price": _pos_fin(fill_price) or 0.0,
             "broker_sl": broker})
-        self._states[ticket] = _st
+        self._states[tkt] = _st
         if narrative_plan is not None:
             self.attach_narrative_plan(
-                ticket, narrative_plan, atr=narrative_atr,
+                tkt, narrative_plan, atr=narrative_atr,
                 choch_extreme=narrative_choch_extreme,
                 fvg=narrative_fvg)
         return pos
@@ -643,7 +716,7 @@ class TickManager:
         are the invalidation context (see
         :meth:`check_narrative_invalidation`).
         """
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None:
             return False
         if not isinstance(plan, dict):
@@ -658,7 +731,7 @@ class TickManager:
     def narrative_plan(self, ticket: int) -> dict | None:
         """The narrative management plan attached to a position
         (copy), or None when the position runs on TickConfig."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         return dict(st.narrative_plan) \
             if st is not None and st.narrative_plan is not None else None
 
@@ -666,7 +739,7 @@ class TickManager:
         """Slice S1: the declared ladder's partial tiers for a
         position (``(trigger_R, fraction)`` pairs, TP1/TP2),
         or () when the position carries no declared ladder."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None:
             return ()
         return tuple(getattr(st, "ladder_tiers", None) or ())
@@ -679,16 +752,16 @@ class TickManager:
         ordinary candidate path — this only records the earning,
         so /status and the journal can say WHY.  False when the
         ticket is unknown or breakeven already happened."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None or st.breakeven_done:
             return False
         if not st.be_earned:
             st.be_earned = True
-            st.be_earned_by = str(via)
+            st.be_earned_by = via if isinstance(via, str) else ""
         return True
 
     def be_state(self, ticket: int) -> dict:
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None:
             return {}
         return {"earned": bool(st.be_earned),
@@ -704,16 +777,16 @@ class TickManager:
         path — this only records the earning, so /status and
         the journal can say WHY.  False when the ticket is
         unknown or the lock already happened."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None or st.pos.profit_lock_done:
             return False
         if not st.pl_earned:
             st.pl_earned = True
-            st.pl_earned_by = str(via)
+            st.pl_earned_by = via if isinstance(via, str) else ""
         return True
 
     def pl_state(self, ticket: int) -> dict:
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None:
             return {}
         return {"earned": bool(st.pl_earned),
@@ -725,7 +798,7 @@ class TickManager:
         ("profit_lock" / "trail" / "breakeven" / "chandelier");
         "" when the stop never moved (the placement stop is
         still the stop) or the ticket is unknown."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         return st.last_sl_reason if st is not None else ""
 
     def profit_lock_state(self, ticket: int) -> dict:
@@ -733,7 +806,7 @@ class TickManager:
         {"done", "zone_cap"} — zone_cap is the last zone-cap
         decision (raw vs capped level, the zone, whether the
         cap suppressed the lock this evaluation) or None."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None:
             return {}
         return {"done": bool(st.pos.profit_lock_done),
@@ -747,7 +820,7 @@ class TickManager:
         ticket is not tracked.  Read-only view for the runner's
         sleeve accounting (zone-consumption checks when a second
         position stacks onto the same parent thesis)."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         return st.entry_zone if st is not None else None
 
     def book_external_partial(self, ticket: int,
@@ -760,11 +833,13 @@ class TickManager:
         leg's P&L is recorded separately via :meth:`bank_leg`
         (the runner owns pricing/specs, this class owns state).
         """
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         vol = _pos_fin(volume)
-        if st is None or st.pos.closed or vol is None:
+        current = _pos_fin(st.pos.volume) if st is not None else None
+        if st is None or st.pos.closed or vol is None \
+                or current is None:
             return False
-        st.pos.volume = max(0.0, st.pos.volume - min(vol, st.pos.volume))
+        st.pos.volume = max(0.0, current - min(vol, current))
         if st.pos.volume <= 0:
             st.pos.closed = True
         return True
@@ -779,12 +854,19 @@ class TickManager:
         remainder) and the volume-weighted total R.  False when
         the ticket is unknown or the position is closed — a leg
         on a dead position is never recorded."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         vol, px = _pos_fin(volume), _pos_fin(price)
         ent, stp = _pos_fin(entry), _pos_fin(stop)
         if st is None or st.pos.closed or None in (vol, px, ent, stp):
             return False
         pnl = _fin(pnl_money)  # inf/NaN money = unknown, never summed
+        if not isinstance(st.pos.banked_legs, list):
+            st.pos.banked_legs = []
+        if not isinstance(st.events, list):
+            st.events = []
+        if _fin(st.pos.banked_pnl) is None \
+                and st.pos.banked_pnl is not None:
+            st.pos.banked_pnl = None  # corrupt total = unknown
         st.pos.banked_legs.append({
             "volume": vol, "price": px, "entry": ent, "stop": stp,
             "pnl": pnl})
@@ -810,14 +892,14 @@ class TickManager:
         attached or no CHoCH extreme was recorded.  Query only:
         the runner decides the exit — this never closes anything.
         """
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None or st.narrative_plan is None:
             return False
         choch = _pos_fin(st.narrative_context.get("choch_extreme"))
         price = _pos_fin(price)
         if choch is None or price is None:
             return False
-        d = st.pos.direction
+        d = _direction(st.pos.direction)
         through = (d == 1 and price < choch) or \
             (d == -1 and price > choch)
         if not through:
@@ -871,39 +953,47 @@ class TickManager:
         # geometry is absent, never coerced — float(None) used to
         # raise TypeError past reconcile's ValueError journal-and-
         # skip, and bool volume/direction tracked as 1.
+        tkt = _ticket(ticket)
+        if tkt is not None and tkt in self._states:
+            # Duplicate ticket: refuse, never overwrite live
+            # management with a second adoption.
+            return self._states[tkt].pos
         vol, entry = _pos_fin(volume), _pos_fin(entry_price)
-        if isinstance(direction, bool) or direction not in (1, -1) \
-                or isinstance(volume, (bool, str)) or vol is None \
-                or isinstance(entry_price, (bool, str)) \
-                or entry is None:
+        bar = -1 if entry_bar is None else _integral(entry_bar)
+        if tkt is None or _direction(direction) is None \
+                or vol is None or entry is None \
+                or not isinstance(symbol, str) or not symbol.strip() \
+                or bar is None or bar < -1:
+            # entry_bar inf used to raise OverflowError past the
+            # ValueError journal-and-skip contract; str/True were
+            # coerced into a fabricated age.
             raise ValueError(
                 f"degenerate adopted position ticket {ticket}: "
                 f"direction={direction} volume={volume} "
-                f"entry={entry_price}")
+                f"entry={entry_price} entry_bar={entry_bar}")
         volume, entry_price = vol, entry
         # Junk SL/TP is no stop/target at all, never a crash.
-        sl = _pos_fin(sl) if not isinstance(sl, (bool, str)) else None
-        tp = _pos_fin(tp) if not isinstance(tp, (bool, str)) else None
+        sl = _pos_fin(sl)
+        tp = _pos_fin(tp)
         targets: tuple[float, ...] = ()
         if tp is not None and direction * (tp - entry_price) > 0:
             targets = (tp,)
-        bar = int(entry_bar) if entry_bar is not None else -1
+        alert_id = alert_id if isinstance(alert_id, str) else ""
+        playbook = playbook if isinstance(playbook, str) else ""
         pos = TrackedPosition(
-            ticket=ticket, symbol=symbol, direction=direction,
+            ticket=tkt, symbol=symbol, direction=direction,
             volume=volume, orig_volume=volume, entry_price=entry_price,
             signal_bar=bar, entry_bar=bar,
-            invalidation=float(sl) if sl is not None else entry_price,
-            stop0=float(sl) if sl is not None else entry_price,
+            invalidation=sl if sl is not None else entry_price,
+            stop0=sl if sl is not None else entry_price,
             risk_price=abs(entry_price - sl) if sl is not None else 0.0,
             alert_id=alert_id, targets=targets, partial_price=None,
             partial_done=True, no_partial=True)
-        self._states[ticket] = _TickState(
-            pos=pos, broker_sl=float(sl) if sl is not None else None,
-            playbook=str(playbook or ""),
-            layers=[Layer(entry=float(entry_price), volume=float(volume),
-                          sl=float(sl) if sl is not None else entry_price,
-                          alert_id=alert_id,
-                          playbook=str(playbook or ""))])
+        self._states[tkt] = _TickState(
+            pos=pos, broker_sl=sl, playbook=playbook,
+            layers=[Layer(entry=entry_price, volume=volume,
+                          sl=sl if sl is not None else entry_price,
+                          alert_id=alert_id, playbook=playbook)])
         return pos
 
     def set_protection(self, ticket: int, *, sl: float,
@@ -915,28 +1005,47 @@ class TickManager:
         modify — never optimistically.  An existing stop is never
         widened here: a proposed SL further from entry than the
         current broker SL is refused."""
-        st = self._states.get(ticket)
-        if st is None or not math.isfinite(float(sl)) \
-                or float(sl) <= 0:
+        st = self._state(ticket)
+        new_sl = _pos_fin(sl)
+        new_tp = _pos_fin(tp) if tp is not None else None
+        if st is None or new_sl is None \
+                or (tp is not None and new_tp is None):
+            # sl None raised TypeError, sl True booked a 1.0 stop
+            # on a naked-recorded position, str was coerced.
             return False
         pos = st.pos
-        # Direction-aware never-widen (mgmt2 lane): the old
-        # abs-distance-from-entry check let a profit-locked long
-        # stop at 105 (entry 100) be "protected" down to 96.
-        if st.broker_sl is not None and (
-                (pos.direction == 1 and float(sl) < st.broker_sl)
-                or (pos.direction == -1 and float(sl) > st.broker_sl)):
+        d = _direction(pos.direction)
+        entry = _pos_fin(pos.entry_price)
+        if d is None or entry is None or pos.closed:
             return False
-        pos.invalidation = float(sl)
-        pos.stop0 = float(sl)
-        pos.risk_price = abs(float(pos.entry_price) - float(sl))
-        st.broker_sl = float(sl)
-        for layer in st.layers:
-            layer.sl = float(sl)
-        if tp is not None and math.isfinite(float(tp)) \
-                and float(tp) > 0 and int(pos.direction) * (
-                float(tp) - float(pos.entry_price)) > 0:
-            pos.targets = (float(tp),)
+        # Never widen against the EFFECTIVE stop (broker, trail,
+        # or structural): a profit-locked 105 with the broker
+        # record externally removed still refuses 96 — the old
+        # broker_sl-only check rewrote the risk basis.  A naked
+        # adoption (no broker stop, no trail, stop0 == entry
+        # placeholder, risk 0) has no current stop to widen.
+        broker = _pos_fin(st.broker_sl)
+        trail = _pos_fin(pos.trail_level)
+        stop0 = _pos_fin(pos.stop0)
+        risk = _pos_fin(pos.risk_price)
+        current = broker if broker is not None else trail
+        if current is None and stop0 is not None and (
+                risk is not None or stop0 != entry):
+            current = stop0
+        if current is not None and (
+                (d == 1 and new_sl < current)
+                or (d == -1 and new_sl > current)):
+            return False
+        pos.invalidation = new_sl
+        pos.stop0 = new_sl
+        pos.risk_price = abs(entry - new_sl)
+        st.broker_sl = new_sl
+        if isinstance(st.layers, list):
+            for layer in st.layers:
+                if isinstance(layer, Layer):
+                    layer.sl = new_sl
+        if new_tp is not None and d * (new_tp - entry) > 0:
+            pos.targets = (new_tp,)
         return True
 
     def remove(self, ticket: int) -> None:
@@ -951,7 +1060,7 @@ class TickManager:
         broker_closed close on its normal cadence — only further
         management actions stop.
         """
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None or st.sl_gone:
             return False
         st.sl_gone = True
@@ -963,22 +1072,28 @@ class TickManager:
         (reason, level) window is exhausted and the level is
         blocked until the runner re-opens the window (quote went
         side-invalid) or a success clears it."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         lvl = _pos_fin(level)
         if st is None or lvl is None:
             return False
-        key = (str(reason), lvl)
-        st.sl_failures[key] = int(st.sl_failures.get(key, 0)) + 1
+        if not isinstance(st.sl_failures, dict):
+            st.sl_failures = {}
+        key = (reason if isinstance(reason, str) else "", lvl)
+        count = _integral(st.sl_failures.get(key))
+        st.sl_failures[key] = (count if count is not None
+                               and count >= 0 else 0) + 1
         return st.sl_failures[key] >= SL_MAX_FAILURES_PER_WINDOW
 
     def _sl_blocked(self, ticket: int, reason: str,
                     level: float) -> bool:
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         lvl = _pos_fin(level)
-        if st is None or lvl is None:
+        if st is None or lvl is None \
+                or not isinstance(st.sl_failures, dict):
             return False
-        return int(st.sl_failures.get((str(reason), lvl), 0)) \
-            >= SL_MAX_FAILURES_PER_WINDOW
+        count = _integral(st.sl_failures.get(
+            (reason if isinstance(reason, str) else "", lvl)))
+        return count is not None and count >= SL_MAX_FAILURES_PER_WINDOW
 
     def sl_blocked(self, ticket: int, reason: str,
                    level: float) -> bool:
@@ -991,16 +1106,18 @@ class TickManager:
         """Close the failure window for (reason, level): the quote
         went side-invalid, so the next side-valid window starts
         with a fresh failure budget."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         lvl = _pos_fin(level)
-        if st is not None and lvl is not None:
-            st.sl_failures.pop((str(reason), lvl), None)
+        if st is not None and lvl is not None \
+                and isinstance(st.sl_failures, dict):
+            st.sl_failures.pop(
+                (reason if isinstance(reason, str) else "", lvl), None)
 
     def tickets(self) -> list[int]:
         return list(self._states)
 
     def position(self, ticket: int) -> TrackedPosition | None:
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         return st.pos if st is not None else None
 
     def lifecycle_events(self, ticket: int) -> list[dict]:
@@ -1009,16 +1126,19 @@ class TickManager:
         booking seams. Empty for an unknown ticket — the chart
         layer treats that as "no lifecycle recorded", never as
         license to reconstruct one from prices."""
-        st = self._states.get(ticket)
-        if st is None:
+        st = self._state(ticket)
+        if st is None or not isinstance(st.events, list):
             return []
-        return [dict(ev) for ev in st.events]
+        return [dict(ev) for ev in st.events if isinstance(ev, dict)]
 
     def effective_stop(self, ticket: int) -> float | None:
         """SL actually governing the position (broker SL if moved,
         else the stepper's active stop).  None when untracked."""
-        st = self._states.get(ticket)
-        return st.effective_stop if st is not None else None
+        st = self._state(ticket)
+        if st is None:
+            return None
+        eff = _pos_fin(st.effective_stop)
+        return eff
 
     def is_fixed_bracket(self, ticket: int) -> bool:
         """Step 13: True when this position's playbook rides a
@@ -1026,9 +1146,9 @@ class TickManager:
         paths that move stops outside ``on_tick`` (news pre-print
         breakeven, layer-fill rolls) consult this BEFORE touching
         the broker stop."""
-        st = self._states.get(ticket)
-        return st is not None and \
-            st.playbook in self.tick_cfg.fixed_bracket_playbooks
+        st = self._state(ticket)
+        return st is not None and st.playbook in _playbooks(
+            getattr(self.tick_cfg, "fixed_bracket_playbooks", ()))
 
     def note_external_stop(self, ticket: int,
                            level: float | None) -> bool:
@@ -1045,7 +1165,7 @@ class TickManager:
         name a later stop exit "external" — the truthful label
         for a stop whose last move was not the engine's.
         Returns False when the ticket is untracked."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None:
             return False
         lvl = _pos_fin(level)
@@ -1056,6 +1176,8 @@ class TickManager:
         st.broker_sl = lvl
         st.last_sl_reason = "external"
         if lvl is not None:
+            if not isinstance(st.events, list):
+                st.events = []
             st.events.append({
                 "kind": "sl", "ts": time.time(),
                 "level": lvl, "reason": "external"})
@@ -1065,8 +1187,9 @@ class TickManager:
     def layers(self, ticket: int) -> list[Layer]:
         """Entry legs of a position (base first).  Copy — mutate via
         add_layer / apply only."""
-        st = self._states.get(ticket)
-        return list(st.layers) if st is not None else []
+        st = self._state(ticket)
+        return list(st.layers) if st is not None \
+            and isinstance(st.layers, list) else []
 
     def add_layer(self, ticket: int, *, entry: float, volume: float,
                   sl: float, alert_id: str = "",
@@ -1074,31 +1197,47 @@ class TickManager:
         """Append an added layer after its fill.  The position's
         tracked volume grows by the layer; management (breakeven /
         trail / partial) keeps keying off the BASE entry + risk."""
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         ent, vol, stop = _pos_fin(entry), _pos_fin(volume), _pos_fin(sl)
+        d = _direction(st.pos.direction) if st is not None else None
+        current = _pos_fin(st.pos.volume) if st is not None else None
+        orig = _pos_fin(st.pos.orig_volume) if st is not None else None
         if st is None or st.pos.closed or None in (ent, vol, stop) \
-                or st.pos.direction not in (1, -1) \
-                or st.pos.direction * (ent - stop) <= 0:
+                or d is None or current is None or orig is None \
+                or not isinstance(st.layers, list) \
+                or d * (ent - stop) <= 0 \
+                or not math.isfinite(current + vol) \
+                or not math.isfinite(orig + vol):
             # Degenerate layer (negative/NaN volume poisoned the
             # tracked volume; wrong-side SL layer-stopped on the
-            # next tick) never joins the position.
+            # next tick; overflow to inf volume made on_tick
+            # return [] through the stop) never joins.
             return None
         layer = Layer(entry=ent, volume=vol, sl=stop,
-                      alert_id=alert_id, playbook=playbook)
+                      alert_id=alert_id if isinstance(alert_id, str)
+                      else "",
+                      playbook=playbook if isinstance(playbook, str)
+                      else "")
         st.layers.append(layer)
-        st.pos.volume += vol
-        st.pos.orig_volume += vol
+        st.pos.volume = current + vol
+        st.pos.orig_volume = orig + vol
         return layer
 
     def close_top_layer(self, ticket: int) -> TickAction | None:
         """Manual trim: close the most recent added layer early while
         the base rides.  Returns the action for the caller to execute
         (``apply`` commits it).  None when there is no added layer."""
-        st = self._states.get(ticket)
-        if st is None or st.pos.closed or len(st.layers) <= 1:
+        st = self._state(ticket)
+        if st is None or st.pos.closed \
+                or not isinstance(st.layers, list) \
+                or len(st.layers) <= 1:
             return None
         top = st.layers[-1]
-        return TickAction("trim", level=top.sl, volume=top.volume,
+        vol = _pos_fin(getattr(top, "volume", None))
+        lvl = _pos_fin(getattr(top, "sl", None))
+        if vol is None or lvl is None:
+            return None
+        return TickAction("trim", level=lvl, volume=vol,
                           reason="trim")
 
     # ------------------------------------------------------------ per tick
@@ -1112,39 +1251,63 @@ class TickManager:
         candidate (breakeven / profit-lock / R-trail / Chandelier)
         that improves on the current stop.
         """
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None:
             return []
         pos = st.pos
         price = _pos_fin(price)
-        if price is None or pos.closed or st.sl_gone \
-                or pos.direction not in (1, -1) \
-                or _pos_fin(pos.entry_price) is None \
-                or _pos_fin(pos.volume) is None \
-                or _pos_fin(pos.orig_volume) is None \
-                or _fin(pos.invalidation) is None \
-                or _pos_fin(st.effective_stop) is None:
-            # Corrupt tick / degenerate tracked geometry = absent
-            # read: no stop, partial, or SL move is fabricated
-            # from it (inf price trailed the SL to inf; NaN volume
-            # still emitted profit-lock modifies).
+        d = _direction(getattr(pos, "direction", None))
+        if price is None or pos.closed or st.sl_gone or d is None:
             return []
-        if _pos_fin(pos.risk_price) is None:
-            # Zero/unknown risk basis (adopted naked, or adopted
-            # with SL exactly at entry): R-rules cannot run, but
-            # a REAL broker stop still safety-nets.  A naked
-            # position (broker_sl None) never fabricates a
-            # stop_hit at the entry placeholder — the protection
-            # lane owns placing its geometry (mgmt2 lane).
-            bsl = _pos_fin(st.broker_sl)
-            if bsl is not None and (
-                    (pos.direction == 1 and price <= bsl)
-                    or (pos.direction == -1 and price >= bsl)):
-                return [TickAction("stop_hit", level=bsl,
-                                    volume=pos.volume, reason="stop")]
+        # Broker-stop safety net FIRST (exec3 audit): guard
+        # ordering used to lose it — entry NaN with broker_sl
+        # 89.5 and tick 80 returned [] through the stop, and a
+        # str broker_sl raised.  A junk broker_sl is absent; the
+        # structural stop below still nets.
+        broker = _pos_fin(st.broker_sl)
+        net_volume = _pos_fin(pos.volume) or 0.0
+        if broker is not None and ((d == 1 and price <= broker)
+                                   or (d == -1 and price >= broker)):
+            return [TickAction("stop_hit", level=broker,
+                                volume=net_volume, reason="stop")]
+        entry = _pos_fin(pos.entry_price)
+        volume = _pos_fin(pos.volume)
+        orig = _pos_fin(pos.orig_volume)
+        invalidation = _pos_fin(pos.invalidation)
+        stop = _pos_fin(st.effective_stop)
+        if None in (entry, volume, orig, invalidation, stop):
+            # Degenerate tracked geometry = absent read beyond
+            # the safety net: no partial/SL move is fabricated.
             return []
-        d = pos.direction
+        risk = _pos_fin(pos.risk_price)
+        if risk is None:
+            # Zero/unknown risk basis (adopted naked, or SL
+            # exactly at entry): R-rules cannot run and a naked
+            # position never fabricates a stop_hit at the entry
+            # placeholder — the protection lane owns placing its
+            # geometry (mgmt2 lane).  The broker net above has
+            # already had its chance.
+            return []
+        # Clean corrupt excursion/state fields before any use:
+        # best_r=inf fabricated a partial + profit-lock, worst_r
+        # =inf panicked, str fields raised TypeError, best_r=NaN
+        # disabled tiers forever.  Junk reads as absent/0.
+        best_r = _fin(pos.best_r)
+        pos.best_r = best_r if best_r is not None and best_r > 0 else 0.0
+        worst_r = _fin(pos.worst_r)
+        pos.worst_r = worst_r if worst_r is not None \
+            and worst_r > 0 else 0.0
+        atr = _fin(pos.atr)
+        pos.atr = atr if atr is not None and atr > 0 else 0.0
+        pos.targets = _clean_targets(pos.targets)
+        pos.partial_price = _pos_fin(pos.partial_price)
+        pos.trail_level = _pos_fin(pos.trail_level)
+        pos.entry_price, pos.volume, pos.orig_volume = entry, volume, orig
+        pos.invalidation, pos.risk_price = invalidation, risk
+        tiers_done = _integral(pos.tiers_done)
+        tiers_blocked = tiers_done is None or tiers_done < 0
         ex = self.exits
+        tcfg = self.tick_cfg
 
         # Failure windows are runs of side-valid ticks: a tick
         # whose mid price puts a failed level back on the wrong
@@ -1156,59 +1319,79 @@ class TickManager:
         # proxy here: level above mid is certainly above bid for
         # a long; the runner's margin-precise check still gates
         # every actual submission.)
-        for _key in list(st.sl_failures):
-            _rsn, _lvl = _key
-            if (d == 1 and _lvl > price) or (d == -1 and _lvl < price):
-                st.sl_failures.pop(_key, None)
+        if isinstance(st.sl_failures, dict):
+            for _key in list(st.sl_failures):
+                if not (isinstance(_key, tuple) and len(_key) == 2
+                        and _pos_fin(_key[1]) is not None):
+                    st.sl_failures.pop(_key, None)
+                    continue
+                _lvl = _key[1]
+                if (d == 1 and _lvl > price) or \
+                        (d == -1 and _lvl < price):
+                    st.sl_failures.pop(_key, None)
+        else:
+            st.sl_failures = {}
 
         # Wicked invalidation (observation only, never a close).
-        if (d == 1 and price < pos.invalidation) or \
-                (d == -1 and price > pos.invalidation):
+        if (d == 1 and price < invalidation) or \
+                (d == -1 and price > invalidation):
             pos.wicked_inv = True
 
-        # 1. Stop: the broker's own SL is primary; this action is the
-        #    bookkeeping + safety-net path (close if still open).
-        stop = st.effective_stop
+        # 1. Stop: the effective (broker/trail/structural) stop.
+        #    The broker leg already netted above; this catches a
+        #    trail/structural stop when the broker record is
+        #    absent or junk.
         if (d == 1 and price <= stop) or (d == -1 and price >= stop):
-            return [TickAction("stop_hit", level=stop, volume=pos.volume,
+            return [TickAction("stop_hit", level=stop, volume=volume,
                                 reason="stop")]
 
         # 1a. Panic: adverse excursion since entry past the panic
         #     threshold — close the whole position NOW, before any
         #     partial or layer stop.  A crossed stop above already
         #     returned, so panic never mislabels a stop hit.
-        pos.worst_r = max(pos.worst_r,
-                          -d * (price - pos.entry_price) / pos.risk_price)
-        tcfg = self.tick_cfg
-        if tcfg.panic_enabled and pos.atr > 0:
-            adverse = pos.worst_r * pos.risk_price
-            severity = adverse / (tcfg.panic_mult * pos.atr)
-            if severity > tcfg.panic_severity:
+        adverse_r = _fin(-d * (price - entry) / risk)
+        if adverse_r is not None:
+            pos.worst_r = min(max(pos.worst_r, adverse_r), 1e6)
+        panic_mult = _cfg_num(tcfg, "panic_mult", 3.0)
+        panic_severity = _cfg_num(tcfg, "panic_severity", 1.5)
+        if _flag(getattr(tcfg, "panic_enabled", True)) \
+                and pos.atr > 0 and panic_mult > 0 \
+                and panic_severity > 0:
+            severity = (pos.worst_r * risk) / (panic_mult * pos.atr)
+            if math.isfinite(severity) and severity > panic_severity:
                 return [TickAction("panic", level=price,
-                                   volume=pos.volume, reason="panic")]
+                                   volume=volume, reason="panic")]
 
         # 1b. Scalp holding cap: wall-clock hold past the cap closes
         #     the whole position.  Panic (above) wins on a tie —
         #     an emergency close outranks a time exit.
-        if pos.is_scalp and _pos_fin(pos.opened_at) is not None:
+        if pos.is_scalp is True and _pos_fin(pos.opened_at) is not None:
             now_ts = _pos_fin(now)
             if now_ts is None:
                 now_ts = time.time()
-            if now_ts - pos.opened_at >= tcfg.scalp_cap_minutes * 60.0:
+            cap = _cfg_num(tcfg, "scalp_cap_minutes", 15.0)
+            if cap > 0 and now_ts - pos.opened_at >= cap * 60.0:
                 return [TickAction("scalp_cap", level=price,
-                                   volume=pos.volume,
+                                   volume=volume,
                                    reason="scalp_cap")]
 
         actions: list[TickAction] = []
         # 1b. Added-layer stops (engine-side): an added layer whose
         # own SL is crossed closes alone — the base layer rides.
         # The base layer's stop is the broker SL (handled above).
-        for layer in st.layers[1:]:
-            hit = (d == 1 and price <= layer.sl) or \
-                (d == -1 and price >= layer.sl)
+        # A corrupt layer (str/NaN sl or volume) is skipped, never
+        # a crash or a fabricated close volume.
+        layers = st.layers if isinstance(st.layers, list) else []
+        for layer in layers[1:]:
+            layer_sl = _pos_fin(getattr(layer, "sl", None))
+            layer_vol = _pos_fin(getattr(layer, "volume", None))
+            if layer_sl is None or layer_vol is None:
+                continue
+            hit = (d == 1 and price <= layer_sl) or \
+                (d == -1 and price >= layer_sl)
             if hit:
                 actions.append(TickAction(
-                    "layer_stop", level=layer.sl, volume=layer.volume,
+                    "layer_stop", level=layer_sl, volume=layer_vol,
                     reason="layer_stop"))
         if actions:
             return actions
@@ -1217,8 +1400,9 @@ class TickManager:
         #    evaluated BEFORE partials/SL moves so a tier, the
         #    profit-lock, and the Chandelier all see this tick's
         #    excursion (a gap tick must not leave them a tick late).
-        pos.best_r = max(pos.best_r,
-                         d * (price - pos.entry_price) / pos.risk_price)
+        excursion = _fin(d * (price - entry) / risk)
+        if excursion is not None:
+            pos.best_r = min(max(pos.best_r, excursion), 1e6)
 
         # 2. Partial bank: a narrative plan owns partials (its TP
         #    ladder); otherwise the DECLARED ladder owns them
@@ -1227,37 +1411,42 @@ class TickManager:
         #    when configured and the position is big enough, else
         #    the legacy single pool partial.  A plan with no usable
         #    TPs falls back to the TickConfig tiers.
-        plan = st.narrative_plan
+        plan = st.narrative_plan \
+            if isinstance(st.narrative_plan, dict) else None
+        ladder_owns = bool(getattr(st, "ladder_tiers", None))
         if plan is not None:
             tiers = self._narrative_tiers(plan) \
-                or self.tick_cfg.partial_tiers
-        elif getattr(st, "ladder_tiers", None):
-            tiers = tuple(st.ladder_tiers)
+                or _clean_tiers(getattr(tcfg, "partial_tiers", ()))
+        elif ladder_owns:
+            tiers = _clean_tiers(st.ladder_tiers)
         else:
-            tiers = self.tick_cfg.partial_tiers
-        if tiers and not pos.no_partial \
-                and pos.orig_volume >= self.tick_cfg.tier_min_volume:
-            if pos.tiers_done < len(tiers):
-                trig_r, frac = tiers[pos.tiers_done]
+            tiers = _clean_tiers(getattr(tcfg, "partial_tiers", ()))
+        tier_min = _cfg_num(tcfg, "tier_min_volume", 0.03, lo=0.0)
+        if (tiers or ladder_owns) and not pos.no_partial \
+                and orig >= tier_min:
+            # Corrupt tiers_done (-1 fired the LAST tier first,
+            # 0.5/str raised) blocks tier partials rather than
+            # resetting to 0 and re-banking a fired tier.
+            if not tiers_blocked and tiers_done < len(tiers):
+                trig_r, frac = tiers[tiers_done]
                 if pos.best_r >= trig_r:
-                    vol = min(frac * pos.orig_volume, pos.volume)
-                    if vol > 0:
+                    vol = min(frac * orig, volume)
+                    level = _pos_fin(entry + d * trig_r * risk)
+                    if vol > 0 and math.isfinite(vol) \
+                            and level is not None:
                         actions.append(TickAction(
-                            "partial",
-                            level=pos.entry_price + d * trig_r
-                            * pos.risk_price,
-                            volume=vol,
-                            reason=f"partial_tier_{pos.tiers_done + 1}"))
+                            "partial", level=level, volume=vol,
+                            reason=f"partial_tier_{tiers_done + 1}"))
         elif not pos.no_partial and not pos.partial_done \
                 and pos.partial_price is not None:
             crossed = price >= pos.partial_price if d == 1 \
                 else price <= pos.partial_price
             if crossed:
-                frac = _fin(ex.partial_frac)
+                frac = _fin(getattr(ex, "partial_frac", None))
                 vol = min((min(max(frac, 0.0), 1.0)
                            if frac is not None else 0.0)
-                          * pos.orig_volume, pos.volume)
-                if vol > 0:
+                          * orig, volume)
+                if vol > 0 and math.isfinite(vol):
                     actions.append(TickAction(
                         "partial", level=pos.partial_price,
                         volume=vol, reason="partial"))
@@ -1266,7 +1455,8 @@ class TickManager:
         #    candidates at all — the placement bracket is the whole
         #    exit policy.  Partial actions computed above still
         #    stand (they close volume; they never move the stop).
-        if st.playbook in tcfg.fixed_bracket_playbooks:
+        if st.playbook in _playbooks(
+                getattr(tcfg, "fixed_bracket_playbooks", ())):
             return actions
 
         # 4/5. SL-tightening candidates — at most ONE SL move per
@@ -1298,21 +1488,21 @@ class TickManager:
             # TP1) or the backstop excursion does.  "touch" (late
             # profile): the threshold arms it, as before.
             if str(plan.get("be_mode", "touch")) == "earned":
-                backstop = _fin(plan.get(
-                    "be_backstop_r", tcfg.breakeven_backstop_r))
+                backstop = _fin(plan.get("be_backstop_r"))
                 backstop = backstop if backstop is not None \
-                    and backstop >= 0 else tcfg.breakeven_backstop_r
+                    and backstop >= 0 else _cfg_num(
+                        tcfg, "breakeven_backstop_r", 2.0, lo=0.0)
                 be_armed = st.be_earned or pos.best_r >= backstop
             else:
                 be_armed = pos.best_r >= be_trig
             if not st.breakeven_done and be_armed:
                 candidates.append((pos.entry_price, "breakeven"))
-            if st.narrative_atr > 0:
-                best_price = pos.entry_price + d * pos.best_r \
-                    * pos.risk_price
+            narrative_atr = _pos_fin(st.narrative_atr) or 0.0
+            if narrative_atr > 0:
+                best_price = entry + d * pos.best_r * risk
                 step = _fin(plan.get("trail_step_atr", 0.5))
                 step = step if step is not None and step >= 0 else 0.5
-                cand = best_price - d * step * st.narrative_atr
+                cand = best_price - d * step * narrative_atr
                 cap = _pos_fin(plan.get("trail_cap_price"))
                 if cap is not None:
                     if d == 1 and cap >= stop:
@@ -1321,18 +1511,21 @@ class TickManager:
                         cand = max(cand, cap)
                 candidates.append((cand, "trail"))
         else:
-            if not pos.profit_lock_done and tcfg.profit_lock_enabled:
+            if not pos.profit_lock_done and _flag(
+                    getattr(tcfg, "profit_lock_enabled", True)):
                 tp = pos.targets[0] if pos.targets else None
-                target_dist = abs(tp - pos.entry_price) \
-                    if tp is not None else 2.0 * pos.risk_price
+                target_dist = d * (tp - entry) \
+                    if tp is not None and d * (tp - entry) > 0 \
+                    else 2.0 * risk
                 # Favourable progress ONLY: the old abs() armed
                 # profit_lock on adverse excursion too (a long
                 # falling away from its target counted as "progress"
                 # toward it) — the move then fired while the trade
                 # was underwater.
-                progress = d * (price - pos.entry_price) / target_dist \
+                progress = d * (price - entry) / target_dist \
                     if target_dist > 0 else 0.0
-                if st.playbook in tcfg.profit_lock_earned_playbooks:
+                if st.playbook in _playbooks(getattr(
+                        tcfg, "profit_lock_earned_playbooks", ())):
                     # EARNED lock (P3 mirror): the +1R touch alone
                     # does NOT arm it — an acceptance close beyond
                     # TP1 (mark_pl_earned, fed by the runner's
@@ -1341,26 +1534,30 @@ class TickManager:
                     # the tick it first holds, so the record names
                     # it even when a tighter candidate (trail /
                     # chandelier) wins that tick's modify.
-                    if not st.pl_earned \
-                            and pos.best_r \
-                            >= tcfg.profit_lock_backstop_r:
+                    if not st.pl_earned and pos.best_r >= _cfg_num(
+                            tcfg, "profit_lock_backstop_r", 2.0, lo=0.0):
                         st.pl_earned = True
                         st.pl_earned_by = (
                             f"backstop (best_r {pos.best_r:.2f}R)")
                     lock_armed = st.pl_earned
                 else:
                     lock_armed = \
-                        pos.best_r >= tcfg.profit_lock_trigger_r \
-                        or (progress >= tcfg.profit_lock_progress
-                            and st.playbook not in
-                            tcfg.profit_lock_progress_excluded_playbooks)
+                        pos.best_r >= _cfg_num(
+                            tcfg, "profit_lock_trigger_r", 1.0, lo=0.0) \
+                        or (progress >= _cfg_num(
+                                tcfg, "profit_lock_progress", 0.50, lo=0.0)
+                            and st.playbook not in _playbooks(getattr(
+                                tcfg,
+                                "profit_lock_progress_excluded_playbooks",
+                                ())))
                 if lock_armed:
                     lock_dist = max(
-                        tcfg.profit_lock_fraction_of_risk
-                        * pos.risk_price,
-                        tcfg.profit_lock_atr_mult * pos.atr
+                        _cfg_num(tcfg, "profit_lock_fraction_of_risk",
+                                 0.50, lo=0.0) * risk,
+                        _cfg_num(tcfg, "profit_lock_atr_mult", 0.75,
+                                 lo=0.0) * pos.atr
                         if pos.atr > 0 else 0.0)
-                    lock_level = pos.entry_price + d * lock_dist
+                    lock_level = entry + d * lock_dist
                     # Structure floor (2026-11-05): a zone-born
                     # position's lock may not sit within the buffer
                     # of its entry zone's far edge — ticket
@@ -1374,10 +1571,15 @@ class TickManager:
                     # way — the runner journals capped/held locks
                     # from profit_lock_state().
                     st.profit_lock_zone_cap = None
-                    if st.entry_zone is not None:
-                        zlo, zhi = st.entry_zone
-                        buffer = tcfg.profit_lock_zone_buffer_r \
-                            * pos.risk_price
+                    zone = st.entry_zone if isinstance(
+                        st.entry_zone, (list, tuple)) \
+                        and len(st.entry_zone) >= 2 else None
+                    zlo = _pos_fin(zone[0]) if zone else None
+                    zhi = _pos_fin(zone[1]) if zone else None
+                    if zlo is not None and zhi is not None and zhi > zlo:
+                        buffer = _cfg_num(
+                            tcfg, "profit_lock_zone_buffer_r", 0.05,
+                            lo=0.0) * risk
                         cap = zhi - buffer if d == 1 else zlo + buffer
                         if (d == 1 and lock_level > cap) or \
                                 (d == -1 and lock_level < cap):
@@ -1395,26 +1597,30 @@ class TickManager:
             # the stop (F13); an earning event or the backstop
             # excursion does.  Touch mode keeps the legacy rule
             # (default TickConfig — the runner opts into earned).
-            if tcfg.breakeven_mode == "earned":
-                be_armed = st.be_earned or \
-                    pos.best_r >= tcfg.breakeven_backstop_r
+            if getattr(tcfg, "breakeven_mode", "touch") == "earned":
+                be_armed = st.be_earned or pos.best_r >= _cfg_num(
+                    tcfg, "breakeven_backstop_r", 2.0, lo=0.0)
             else:
-                be_armed = pos.best_r >= tcfg.breakeven_trigger_r
+                be_armed = pos.best_r >= _cfg_num(
+                    tcfg, "breakeven_trigger_r", 1.0, lo=0.0)
             if not st.breakeven_done and be_armed:
                 candidates.append((
-                    pos.entry_price + d * tcfg.breakeven_offset_r
-                    * pos.risk_price, "breakeven"))
-            if pos.best_r >= ex.trail_trigger_r:
+                    entry + d * _cfg_num(
+                        tcfg, "breakeven_offset_r", 0.0) * risk,
+                    "breakeven"))
+            if pos.best_r >= _cfg_num(ex, "trail_trigger_r", 1.5,
+                                      lo=0.0):
                 candidates.append((
-                    pos.entry_price + d * (
-                        pos.best_r - ex.trail_dist_r) * pos.risk_price,
+                    entry + d * (pos.best_r - _cfg_num(
+                        ex, "trail_dist_r", 1.0, lo=0.0)) * risk,
                     "trail"))
-            if tcfg.chandelier_enabled and pos.atr > 0 \
-                    and pos.best_r >= tcfg.chandelier_activation_r:
-                best_price = pos.entry_price + d * pos.best_r \
-                    * pos.risk_price
+            if _flag(getattr(tcfg, "chandelier_enabled", True)) \
+                    and pos.atr > 0 and pos.best_r >= _cfg_num(
+                        tcfg, "chandelier_activation_r", 1.5, lo=0.0):
+                best_price = entry + d * pos.best_r * risk
                 candidates.append((
-                    best_price - d * tcfg.chandelier_atr_mult
+                    best_price - d * _cfg_num(
+                        tcfg, "chandelier_atr_mult", 3.0, lo=0.0)
                     * pos.atr, "chandelier"))
         tighter = [(lvl, rsn) for lvl, rsn in candidates
                    if _pos_fin(lvl) is not None
@@ -1433,50 +1639,69 @@ class TickManager:
         return actions
 
     def apply(self, ticket: int, action: TickAction) -> None:
-        """Commit an action after the executor reported success."""
-        st = self._states.get(ticket)
+        """Commit an action after the executor reported success.
+
+        Validate EVERYTHING before any mutation (exec3 audit):
+        a partial with str volume/level used to raise after the
+        tier one-shot was burned, a modify at exactly the current
+        stop burned profit_lock/breakeven, and a modify on a
+        closed position moved its broker_sl.  Closed is a no-op;
+        only a STRICT tighten books a modify or its one-shots.
+        """
+        st = self._state(ticket)
         if st is None:
             return
         pos = st.pos
-        if action.kind == "modify_sl" and _pos_fin(action.level) is not None \
-                and pos.direction in (1, -1) \
-                and _pos_fin(st.effective_stop) is not None \
-                and ((pos.direction == 1
-                      and action.level >= st.effective_stop)
-                     or (pos.direction == -1
-                         and action.level <= st.effective_stop)):
-            if st.playbook in self.tick_cfg.fixed_bracket_playbooks:
+        if pos.closed:
+            return
+        kind = getattr(action, "kind", None)
+        reason = getattr(action, "reason", "")
+        reason = reason if isinstance(reason, str) else ""
+        if kind == "modify_sl":
+            level = _pos_fin(getattr(action, "level", None))
+            d = _direction(pos.direction)
+            stop = _pos_fin(st.effective_stop)
+            if level is None or d is None or stop is None:
+                return
+            if not ((d == 1 and level > stop)
+                    or (d == -1 and level < stop)):
+                return
+            if st.playbook in _playbooks(getattr(
+                    self.tick_cfg, "fixed_bracket_playbooks", ())):
                 # Step 13 defense in depth: a fixed-bracket position's
                 # stop is never booked as moved, whatever path built
                 # the action.  (Decision points gate before the
                 # broker is touched; this keeps the book honest if
                 # one is ever missed.)
                 return
-            st.broker_sl = float(action.level)
+            if not isinstance(st.events, list):
+                st.events = []
+            if not isinstance(st.sl_failures, dict):
+                st.sl_failures = {}
+            st.broker_sl = level
             st.events.append({
                 "kind": "sl", "ts": time.time(),
-                "level": float(action.level),
-                "reason": str(action.reason)})
+                "level": level, "reason": reason})
             # The close classifier names the exit from the LAST
             # mechanism that actually moved the stop — recorded
             # here, at the one seam every modify path books
             # through, never inferred from price geometry later.
-            st.last_sl_reason = str(action.reason)
+            st.last_sl_reason = reason
             # A success closes the failure window for this level:
             # the next candidate (if any) starts with a fresh budget.
-            st.sl_failures.pop((str(action.reason), float(action.level)),
-                               None)
-            if action.reason == "breakeven":
+            st.sl_failures.pop((reason, level), None)
+            if reason == "breakeven":
                 st.breakeven_done = True
                 if not st.be_earned:
                     # Fired on the backstop (or legacy touch): the
                     # record says so — earned stays distinguishable
                     # from touched in the journal/status.
                     st.be_earned_by = st.be_earned_by or "backstop"
-            if action.reason == "profit_lock":
+            if reason == "profit_lock":
                 pos.profit_lock_done = True
-                if not st.pl_earned and st.playbook in \
-                        self.tick_cfg.profit_lock_earned_playbooks:
+                if not st.pl_earned and st.playbook in _playbooks(
+                        getattr(self.tick_cfg,
+                                "profit_lock_earned_playbooks", ())):
                     # Fired on the backstop excursion (the in-tick
                     # stamp normally precedes it): the record says
                     # so — earned-by-backstop stays distinguishable
@@ -1484,53 +1709,77 @@ class TickManager:
                     st.pl_earned_by = st.pl_earned_by or "backstop"
             # Keep the stepper's trail level in sync so active_stop
             # never disagrees with the broker SL on the next tick.
-            if pos.trail_level is None or \
-                    (pos.direction == 1 and action.level > pos.trail_level) or \
-                    (pos.direction == -1 and action.level < pos.trail_level):
-                pos.trail_level = float(action.level)
-        elif action.kind == "partial" \
-                and _pos_fin(action.volume) is not None \
-                and _pos_fin(pos.volume) is not None:
-            if str(action.reason).startswith("partial_tier_"):
-                pos.tiers_done += 1
+            trail = _pos_fin(pos.trail_level)
+            if trail is None or (d == 1 and level > trail) \
+                    or (d == -1 and level < trail):
+                pos.trail_level = level
+        elif kind == "partial":
+            vol = _pos_fin(getattr(action, "volume", None))
+            level = getattr(action, "level", None)
+            current = _pos_fin(pos.volume)
+            if vol is None or current is None \
+                    or (level is not None
+                        and _pos_fin(level) is None):
+                return
+            if reason.startswith("partial_tier_"):
+                tier_no = _integral(
+                    int(reason.rsplit("_", 1)[-1])
+                    if reason.rsplit("_", 1)[-1].isdigit() else None)
+                done = _integral(pos.tiers_done)
+                base = done if done is not None and done >= 0 else 0
+                pos.tiers_done = max(base + 1, tier_no or 0)
             pos.partial_done = True
             # P3/S9: banking TP1 EARNS breakeven (the desk's rule:
             # once the first bank is in, the rest rides free).
             if not st.be_earned:
                 st.be_earned = True
                 st.be_earned_by = "tp1_banked"
-            pos.volume = max(
-                0.0, pos.volume - min(action.volume, pos.volume))
+            pos.volume = max(0.0, current - min(vol, current))
             if pos.volume <= 0:
                 pos.closed = True
-        elif action.kind == "layer_stop":
+        elif kind == "layer_stop":
             # Drop the layer whose SL was crossed (match on volume —
             # a layer is uniquely identified by (volume, sl) within
             # a position; the base layer is never emitted here).
-            matched = None
+            act_vol = _pos_fin(getattr(action, "volume", None))
+            act_level = getattr(action, "level", None)
+            current = _pos_fin(pos.volume)
+            if act_vol is None or current is None \
+                    or (act_level is not None
+                        and _pos_fin(act_level) is None) \
+                    or not isinstance(st.layers, list):
+                return
+            matched_index = None
+            matched_vol = None
             for i, layer in enumerate(st.layers[1:], start=1):
-                if layer.volume == action.volume \
-                        and (action.level is None
-                             or layer.sl == action.level):
-                    matched = st.layers.pop(i)
+                layer_vol = _pos_fin(getattr(layer, "volume", None))
+                layer_sl = _pos_fin(getattr(layer, "sl", None))
+                if layer_vol == act_vol and (
+                        act_level is None or layer_sl == act_level):
+                    matched_index, matched_vol = i, layer_vol
                     break
-            if matched is None:
+            if matched_index is None:
                 # No such layer: booking the volume anyway shrank
                 # the position on a forged/stale action.
                 return
-            pos.volume = max(0.0, pos.volume - matched.volume)
+            st.layers.pop(matched_index)
+            pos.volume = max(0.0, current - matched_vol)
             if pos.volume <= 0:
                 pos.closed = True
-        elif action.kind == "trim":
+        elif kind == "trim":
             # Manual trim: drop the top (most recent) added layer
             # and book ITS volume, never the action's claim.
-            if len(st.layers) <= 1:
+            if not isinstance(st.layers, list) or len(st.layers) <= 1:
                 return
-            top = st.layers.pop()
-            pos.volume = max(0.0, pos.volume - top.volume)
+            top_vol = _pos_fin(getattr(st.layers[-1], "volume", None))
+            current = _pos_fin(pos.volume)
+            if top_vol is None or current is None:
+                return
+            st.layers.pop()
+            pos.volume = max(0.0, current - top_vol)
             if pos.volume <= 0:
                 pos.closed = True
-        elif action.kind in ("stop_hit", "timeout", "panic", "scalp_cap"):
+        elif kind in ("stop_hit", "timeout", "panic", "scalp_cap"):
             pos.closed = True
 
     # ----------------------------------------------------------- bar close
@@ -1546,36 +1795,48 @@ class TickManager:
         when the configured ``time_exit_bars`` map has an entry for
         it, that horizon replaces the fixed one.
         """
-        st = self._states.get(ticket)
+        st = self._state(ticket)
         if st is None:
             return []
         pos = st.pos
-        if pos.closed or _pos_fin(pos.volume) is None:
+        volume = _pos_fin(pos.volume)
+        if pos.closed or volume is None:
             return []
-        horizon = self.exits.horizon if isinstance(
-            self.exits.horizon, int) and not isinstance(
-            self.exits.horizon, bool) and self.exits.horizon >= 1 else 72
+        horizon = _integral(getattr(self.exits, "horizon", None))
+        if horizon is None or horizon < 1:
+            horizon = 72
         # A narrative plan owns the time-stop: its time_stop_h1
         # (tier- and ATR-scaled at fill) replaces both the fixed
         # horizon and the regime-structure map for this position.
-        if st.narrative_plan is not None:
-            ts = st.narrative_plan.get("time_stop_h1")
-            if isinstance(ts, int) and not isinstance(ts, bool) \
-                    and ts >= 1:
+        plan = st.narrative_plan \
+            if isinstance(st.narrative_plan, dict) else None
+        if plan is not None:
+            ts = _integral(plan.get("time_stop_h1"))
+            if ts is not None and ts >= 1:
                 horizon = ts
         else:
-            time_map = self.tick_cfg.time_exit_bars
-            if time_map and regime_structure is not None:
-                horizon = time_map.get(regime_structure, horizon)
-        pos.bars_held += 1
-        # signal_bar -1 = age unknown (adopted at restart): the
-        # horizon counts closes since adoption, never an index
-        # difference against a fabricated origin.
-        idx = bar_index if isinstance(bar_index, int) \
-            and not isinstance(bar_index, bool) else pos.signal_bar
-        age = pos.bars_held if pos.signal_bar < 0 else max(
-            idx - pos.signal_bar, pos.bars_held)
+            time_map = getattr(self.tick_cfg, "time_exit_bars", None)
+            # An unhashable regime (list/dict) raised TypeError on
+            # the map lookup; only a string structure can match.
+            if isinstance(time_map, dict) \
+                    and isinstance(regime_structure, str):
+                mapped = _integral(time_map.get(regime_structure))
+                if mapped is not None and mapped >= 1:
+                    horizon = mapped
+        bars_held = _integral(pos.bars_held)
+        pos.bars_held = (bars_held if bars_held is not None
+                         and bars_held >= 0 else 0) + 1
+        # signal_bar -1/junk = age unknown (adopted at restart,
+        # or corrupt — NaN/str used to kill/raise the time stop):
+        # the horizon counts closes since adoption, never an
+        # index difference against a fabricated origin.
+        signal_bar = _integral(pos.signal_bar)
+        idx = _integral(bar_index)
+        if signal_bar is None or signal_bar < 0 or idx is None:
+            age = pos.bars_held
+        else:
+            age = max(idx - signal_bar, pos.bars_held)
         if age >= horizon:
-            return [TickAction("timeout", level=None, volume=pos.volume,
+            return [TickAction("timeout", level=None, volume=volume,
                                reason="timeout")]
         return []

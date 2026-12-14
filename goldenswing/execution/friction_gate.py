@@ -114,14 +114,34 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
             detail="friction gate: stop distance is zero "
                    f"(entry {entry_f}, stop {stop_f}) — no risk "
                    "distance to measure friction against, no order")
-    spread = _finite(spread_price)
-    spread_src = "price"
-    if spread is None:
+    # Supplied-but-unreadable is NOT absent (exec3): a NaN/inf/str
+    # spread_price previously fell through to the points fallback
+    # and passed on a stale points column.  The points path is
+    # used only when no price spread was supplied at all (None).
+    if spread_price is not None:
+        spread = _finite(spread_price)
+        spread_src = "price"
+        if spread is None:
+            return FrictionAssessment(
+                refused=True, stop_distance=stop_distance,
+                detail="friction gate: supplied spread_price not "
+                       f"measurable ({spread_price!r}) — fail "
+                       "closed, no order, no points fallback")
+    else:
         pts = _finite(spread_points)
         pt = _finite(point)
         if pts is not None and pt is not None and pt > 0:
             spread = pts * pt
             spread_src = f"points {pts:g} x point {pt:g}"
+            if not math.isfinite(spread):
+                # points x point overflowed (1e308 x 1e308): the
+                # assessment fields are journaled — finite or
+                # absent, never inf (exec3).
+                return FrictionAssessment(
+                    refused=True, stop_distance=stop_distance,
+                    detail="friction gate: spread overflow "
+                           f"(points {pts:g} x point {pt:g}) — "
+                           "fail closed, no order")
         else:
             return FrictionAssessment(
                 refused=True, stop_distance=stop_distance,
@@ -140,13 +160,18 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
             detail=f"friction gate: non-positive spread ({spread}) "
                    "— crossed/invalid/unmeasured quote, no order")
     ratio = spread / stop_distance
-    if ratio > FRICTION_RATIO_LIMIT:
+    if not math.isfinite(ratio) or ratio > FRICTION_RATIO_LIMIT:
+        # Ratio overflow (huge spread, denormal stop distance):
+        # refused, with ratio absent — journaled fields are
+        # finite or None, never inf (exec3).
         return FrictionAssessment(
             refused=True, spread_price=spread,
-            stop_distance=stop_distance, ratio=ratio,
+            stop_distance=stop_distance,
+            ratio=ratio if math.isfinite(ratio) else None,
             detail=f"friction gate: spread {spread:.2f} "
                    f"({spread_src}) / stop distance "
-                   f"{stop_distance:.2f} = {ratio:.3f} > "
+                   f"{stop_distance:.2f} = "
+                   f"{ratio:.3f} > "
                    f"{FRICTION_RATIO_LIMIT:.2f} — entry refused, "
                    "setup stays alive for reevaluation")
     return FrictionAssessment(

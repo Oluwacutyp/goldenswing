@@ -94,8 +94,10 @@ def test_gate_degenerate_config_and_clock():
 
 def test_session_friday_fingerprint_degenerate():
     fri = datetime(2026, 12, 18, 21, 0, tzinfo=timezone.utc)
-    assert session_multiplier(fri, {"off": NAN}) == 1.0
-    assert session_multiplier(fri, {"off": -2}) == 1.0
+    # exec3: junk for a known session falls back to its default
+    # derate (off=0.7), never 1.0 oversize.
+    assert session_multiplier(fri, {"off": NAN}) == 0.7
+    assert session_multiplier(fri, {"off": -2}) == 0.7
     assert is_friday_close(fri, NAN) is True   # default hour 20
     assert is_friday_close(fri, -1) is True
     assert signal_fingerprint("pb", 1, NAN, INF) \

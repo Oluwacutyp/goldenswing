@@ -233,6 +233,18 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     eff_min = quantize_down(cons.min_volume, cons.step)
     if eff_min < cons.min_volume:
         eff_min += cons.step
+    # The floor itself must fit the broker ceilings: min 0.01 /
+    # max 0.03 / step 0.05 floored UP to 0.05 past VOLUME_MAX, and
+    # min 0.015 / step 0.01 / limit 0.019 floored to 0.02 past
+    # VOLUME_LIMIT (exec3 lane).  A minimum the broker ceilings
+    # cannot fit is a broker constraint — decline, never emit.
+    if eff_min > cons.max_volume:
+        return SizingResult("decline_nonpositive", None, raw,
+                            risk_money, zero, risk_money)
+    if cons.limit is not None and cons.limit > 0 \
+            and eff_min > cons.limit - open_vol:
+        return SizingResult("decline_volume_limit", None, raw,
+                            risk_money, zero, risk_money)
     if lots < eff_min:
         # Min floor (2026-10-24 ruling): trade the minimum, flag it.
         realized = eff_min * ticks * tick_value
@@ -284,7 +296,9 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             return default
         try:
             out = float(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # float(10**400) raises OverflowError — a huge-int
+            # cap/floor is degenerate input, same as inf (exec3).
             return default
         return out if math.isfinite(out) else default
     floor = _param(floor, 0.005)
@@ -312,7 +326,9 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                     raw_r, (int, float, Decimal)):
                 raise TypeError("r_net not numeric")
             value = float(raw_r)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
+            # r_net=10**400: float() overflows — skipped like any
+            # other unreadable row, never raised (exec3).
             skipped += 1
             continue
         if not math.isfinite(value):
@@ -351,8 +367,34 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
         full = None
         b = 0.0
     else:
-        b = (sum(wins) / len(wins)) / (sum(losses) / len(losses))
-        full = p - q / b
+        # Log-means: sum() of 1e308-magnitude R values overflows
+        # to inf (inf/inf made payoff/full_kelly NaN evidence),
+        # and plain means underflow to 0 on denormal populations
+        # (exec3).  The payoff ratio is exp(log-mean difference),
+        # computed without ever materialising an overflowing mean.
+        def _log_mean(vals):
+            peak = max(vals)
+            return math.log(peak) + math.log(
+                sum((v / peak) / len(vals) for v in vals))
+        log_b = _log_mean(wins) - _log_mean(losses)
+        b = math.exp(log_b) if log_b < 709.0 else math.inf
+        if not math.isfinite(b):
+            # Payoff overflowed (huge wins, denormal losses):
+            # b is unbounded, f* -> p, payoff undefined (None) —
+            # never an inf in journaled evidence.
+            b = None
+            full = p
+        elif b <= 0:
+            # Payoff underflowed to 0 (tiny wins, 1e308 losses):
+            # q/b divided by zero.  Kelly is deeply negative;
+            # fraction floors, full_kelly undefined (None).
+            full = None
+        else:
+            full = p - q / b
+    if full is not None and not math.isfinite(full):
+        full = None
+    if b is not None and not math.isfinite(b):
+        b = None
     from ..finite import clamp_finite
     fraction = clamp_finite(kelly_mult * full, floor, cap, floor) \
         if full is not None else float(floor)

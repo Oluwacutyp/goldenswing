@@ -16,7 +16,9 @@ as one everywhere it surfaces.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from dataclasses import fields as _dc_fields
 
 from ..backtest.harness import COST_PER_OZ, ExitConfig
 from .executor import (
@@ -28,7 +30,16 @@ from .executor import (
     _finite_positive,
     validate_order_request,
 )
-from .manager import ExitEvent, ExitStepper, TrackedPosition
+from .manager import (
+    ExitEvent,
+    ExitStepper,
+    TrackedPosition,
+    _clean_targets,
+    _direction,
+    _fin,
+    _integral,
+    _pos_fin,
+)
 from .risk import SymbolSpec, gold_spec
 
 
@@ -58,15 +69,46 @@ class _Meta:
     final_reason: str = ""
 
 
+def _ticket(value) -> int | None:
+    """Integral positive ticket or None (True used to hit ticket 1)."""
+    out = _integral(value)
+    return out if out is not None and out > 0 else None
+
+
+def _valid_bar(bar) -> tuple[int, float, float, float, float] | None:
+    """(index, open, high, low, close) for a sane bar, else None.
+
+    A corrupt bar is ABSENT (exec3 audit): a NaN bar used to fill
+    at NaN and poison the balance forever, a crossed/negative/inf
+    bar filled at fabricated prices, a missing key / string open /
+    NaN index raised mid-pump after earlier fills had booked.
+    """
+    if not isinstance(bar, dict):
+        return None
+    idx = _integral(bar.get("index"))
+    o, h, l, c = (_pos_fin(bar.get(k))
+                  for k in ("open", "high", "low", "close"))
+    if idx is None or None in (o, h, l, c) or h < l:
+        return None
+    return idx, o, h, l, c
+
+
 class PaperExecutor(Executor):
     def __init__(self, spec: SymbolSpec | None = None, *,
                  balance: float = 10_000.0,
                  spread_cost: float = COST_PER_OZ,
                  exits: ExitConfig | None = None,
                  on_close=None, on_fill=None):
-        self._spec = spec or gold_spec()
-        self._balance = float(balance)
-        self._half_spread = float(spread_cost) / 2.0
+        self._spec = spec if isinstance(spec, SymbolSpec) else gold_spec()
+        # Junk constructor money/spread reads as the standing
+        # default, never NaN equity or a fabricated edge (a
+        # negative spread paid the trader to enter).
+        bal = _fin(balance)
+        self._balance = bal if bal is not None else 10_000.0
+        spread = _fin(spread_cost)
+        if spread is None:
+            spread = COST_PER_OZ
+        self._half_spread = max(spread, 0.0) / 2.0
         self._stepper = ExitStepper(exits)
         self.on_close = on_close      # callable(CloseRecord) | None
         self.on_fill = on_fill        # callable(Position) | None
@@ -77,24 +119,67 @@ class PaperExecutor(Executor):
         self._meta: dict[int, _Meta] = {}
         self._last_close: dict[str, float] = {}
         self.closed: list[CloseRecord] = []
+        self._callback_errors: list[Exception] = []
 
     # ------------------------------------------------------------ helpers
     def _money(self, distance: float, volume: float) -> float:
-        return self._spec.money_for_move(distance, volume)
+        dist, vol = _fin(distance), _pos_fin(volume)
+        if dist is None or vol is None:
+            return 0.0
+        out = _fin(self._spec.money_for_move(abs(dist), vol))
+        return out if out is not None else 0.0
+
+    def _pnl(self, direction: int, entry: float, price: float,
+             volume: float) -> float | None:
+        dist = _fin((price - entry) * direction)
+        if dist is None:
+            return None
+        money = self._money(dist, volume)
+        return money if dist >= 0 else -money
 
     def _exit_price(self, raw: float, direction: int) -> float:
         return raw - direction * self._half_spread
 
+    def _fire(self, callback, arg) -> None:
+        """Invoke a user callback without letting its failure
+        corrupt the pump: pending work is already consumed, the
+        rest of the bar still processes, and the first error
+        re-raises from advance() once state is consistent (an
+        on_fill raise used to double-fill on the next bar)."""
+        if callback is None:
+            return
+        try:
+            callback(arg)
+        except Exception as exc:  # noqa: BLE001 - re-raised by advance()
+            self._callback_errors.append(exc)
+
+    def _meta_for(self, ticket: int) -> _Meta:
+        meta = self._meta.get(ticket)
+        if meta is None:
+            meta = self._meta[ticket] = _Meta()
+        return meta
+
     # -------------------------------------------------------- Executor API
     def account_state(self) -> AccountState:
+        balance = _fin(self._balance)
+        balance = balance if balance is not None else 0.0
         floating = 0.0
-        for ticket, pos in self._tracked.items():
-            last = self._last_close.get(pos.symbol, pos.entry_price)
-            floating += pos.direction * (last - pos.entry_price) \
-                / self._spec.tick_size * self._spec.tick_value * pos.volume
-        return AccountState(balance=self._balance,
-                            equity=self._balance + floating,
-                            free_margin=self._balance + floating)
+        for pos in self._tracked.values():
+            d = _direction(getattr(pos, "direction", None))
+            entry = _pos_fin(getattr(pos, "entry_price", None))
+            volume = _pos_fin(getattr(pos, "volume", None))
+            if d is None or entry is None or volume is None:
+                continue
+            last = _pos_fin(self._last_close.get(
+                getattr(pos, "symbol", ""), entry)) or entry
+            pnl = self._pnl(d, entry, last, volume)
+            if pnl is not None:
+                floating += pnl
+        equity = balance + floating
+        if not math.isfinite(equity):
+            equity = balance
+        return AccountState(balance=balance, equity=equity,
+                            free_margin=equity)
 
     def symbol_spec(self, symbol: str) -> SymbolSpec:
         if symbol != self._spec.name:
@@ -107,58 +192,113 @@ class PaperExecutor(Executor):
         for ticket, pos in self._tracked.items():
             if symbol is not None and pos.symbol != symbol:
                 continue
-            meta = self._meta[ticket]
+            meta = self._meta.get(ticket) or _Meta()
+            entry = _pos_fin(getattr(pos, "entry_price", None)) or 0.0
+            volume = _pos_fin(getattr(pos, "volume", None)) or 0.0
+            stop = pos.active_stop
             out.append(Position(
-                ticket=ticket, symbol=pos.symbol, direction=pos.direction,
-                volume=pos.volume, entry_price=pos.entry_price,
-                sl=pos.active_stop, magic=meta.magic,
+                ticket=ticket, symbol=pos.symbol,
+                direction=_direction(pos.direction) or 0,
+                volume=volume, entry_price=entry,
+                sl=stop, magic=meta.magic,
                 alert_id=meta.alert_id, open_time=meta.open_time,
-                risk_money=self._money(abs(pos.entry_price - pos.active_stop),
-                                       pos.volume)))
+                risk_money=self._money(abs(entry - stop), volume)))
         return out
 
     def place_order(self, request: OrderRequest) -> OrderResult:
+        if not isinstance(request, OrderRequest):
+            return OrderResult(False, message="not an OrderRequest",
+                               reason_code="order.invalid_request")
         refusal = validate_order_request(request)
         if refusal is not None:
             return refusal
-        if request.entry_ref and \
-                (request.entry_ref - request.stop_loss) * request.direction <= 0:
+        entry_ref = _pos_fin(request.entry_ref)
+        if entry_ref is not None and \
+                (entry_ref - request.stop_loss) * request.direction <= 0:
             return OrderResult(
                 False, message="stop is on the wrong side of the entry "
                                "reference — no honest size exists")
-        ticket = self._next_ticket
-        self._next_ticket += 1
-        request = OrderRequest(**{**request.__dict__})  # copy; caller keeps theirs
+        ticket = _ticket(self._next_ticket) or 1
+        taken = set(self._tracked) | {t for t, _ in self._pending_orders}
+        while ticket in taken:
+            ticket += 1
+        self._next_ticket = ticket + 1
+        # Copy; caller keeps theirs (targets list copied too, so a
+        # later caller mutation cannot rewrite the pending order).
+        request = OrderRequest(**{**request.__dict__,
+                                  "targets": list(request.targets or [])})
         self._pending_orders.append((ticket, request))
         return OrderResult(True, ticket=ticket, volume=request.volume,
                            message="queued — fills at next bar open (paper)")
 
     def modify_sl(self, ticket: int, sl: float,
                   tp: float | None = None) -> OrderResult:
-        if not _finite_positive(sl):
+        tkt = _ticket(ticket)
+        if tkt is None or not _finite_positive(sl):
             return OrderResult(
-                False, ticket=ticket,
+                False, ticket=tkt,
                 message=f"modify_sl refused: sl {sl!r} is not a "
                         f"finite positive price",
                 reason_code="order.invalid_stops")
-        pos = self._tracked.get(ticket)
+        if tp is not None and not _finite_positive(tp):
+            return OrderResult(
+                False, ticket=tkt,
+                message=f"modify_sl refused: tp {tp!r} is not a "
+                        f"finite positive price",
+                reason_code="order.invalid_stops")
+        pos = self._tracked.get(tkt)
         if pos is None:
-            return OrderResult(False, message=f"no open position {ticket}")
-        pos.stop0 = float(sl)   # manual stop replaces the structural one
-        return OrderResult(True, ticket=ticket, message="stop updated (paper)")
+            return OrderResult(False, message=f"no open position {tkt}")
+        d = _direction(pos.direction)
+        entry = _pos_fin(pos.entry_price)
+        if d is None or entry is None or pos.closed:
+            return OrderResult(False, ticket=tkt,
+                               message="position geometry is degenerate")
+        new_sl = float(sl)
+        # Never widen against the ACTIVE stop (trail included):
+        # 89.5 -> 50 rewrote risk 107 -> 502, and 95 under a 105
+        # trail returned ok while the stop never moved (a lie).
+        active = pos.active_stop
+        if active > 0 and ((d == 1 and new_sl < active)
+                           or (d == -1 and new_sl > active)):
+            return OrderResult(
+                False, ticket=tkt,
+                message=f"modify_sl refused: {new_sl} widens the "
+                        f"active stop {active}",
+                reason_code="order.invalid_stops")
+        # Wrong side of the market: a long stop at/above the last
+        # close (entry when no close is known) is not protection.
+        ref = _pos_fin(self._last_close.get(pos.symbol)) or entry
+        if (d == 1 and new_sl >= ref) or (d == -1 and new_sl <= ref):
+            return OrderResult(
+                False, ticket=tkt,
+                message=f"modify_sl refused: {new_sl} is on the "
+                        f"wrong side of {ref}",
+                reason_code="order.invalid_stops")
+        if tp is not None and (float(tp) - ref) * d <= 0:
+            return OrderResult(
+                False, ticket=tkt,
+                message=f"modify_sl refused: tp {tp} is on the "
+                        f"wrong side of {ref}",
+                reason_code="order.invalid_stops")
+        pos.stop0 = new_sl   # manual stop replaces the structural one
+        return OrderResult(True, ticket=tkt,
+                           message="stop updated (paper)")
 
     def close_position(self, ticket: int,
                        volume: float | None = None) -> OrderResult:
+        tkt = _ticket(ticket)
         if volume is not None and not _finite_positive(volume):
             return OrderResult(
-                False, ticket=ticket,
+                False, ticket=tkt,
                 message=f"close volume {volume!r} is not a finite "
                         f"positive lot size",
                 reason_code="order.invalid_close_volume")
-        if ticket not in self._tracked:
+        if tkt is None or tkt not in self._tracked:
             return OrderResult(False, message=f"no open position {ticket}")
-        self._pending_closes.append((ticket, volume))
-        return OrderResult(True, ticket=ticket,
+        self._pending_closes.append(
+            (tkt, float(volume) if volume is not None else None))
+        return OrderResult(True, ticket=tkt,
                            message="queued — closes at next bar open (paper)")
 
     def close_all(self, symbol: str | None = None) -> list[OrderResult]:
@@ -170,101 +310,184 @@ class PaperExecutor(Executor):
         """Feed one bar: fill pending orders at its open, execute
         pending closes at its open, then manage every open position
         through the bar.  Returns event dicts (fills/partials/closes).
+        A corrupt bar is absent: no fills, closes, or last_close.
         """
-        idx = int(bar["index"])
-        o, h, l, c = (float(bar[k]) for k in ("open", "high", "low", "close"))
+        valid = _valid_bar(bar)
+        if valid is None:
+            return []
+        idx, o, _h, _l, c = valid
         self._last_close[self._spec.name] = c
         events: list[dict] = []
 
+        # Consume pending work BEFORE any callback can raise, so
+        # a callback failure never replays a fill/close next bar.
+        pending_closes, self._pending_closes = self._pending_closes, []
+        pending_orders, self._pending_orders = self._pending_orders, []
+
         # 1. manual closes at the open
-        for ticket, volume in self._pending_closes:
+        for ticket, volume in pending_closes:
             pos = self._tracked.get(ticket)
             if pos is None:
                 continue
-            raw = o
-            self._close_volume(pos, volume, self._exit_price(raw, pos.direction),
-                               "manual", idx, events)
-        self._pending_closes.clear()
+            self._close_volume(
+                pos, volume,
+                self._exit_price(o, _direction(pos.direction) or 1),
+                "manual", idx, events)
 
         # 2. pending orders fill at the open
-        for ticket, req in self._pending_orders:
-            fill = o + req.direction * self._half_spread
-            pos = self._stepper.open(ticket=ticket, request=req,
-                                     fill_price=fill, entry_bar=idx)
-            self._tracked[ticket] = pos
-            self._meta[ticket] = _Meta(
-                alert_id=req.alert_id, magic=req.magic, open_time=bar.get("time"),
-                initial_risk_money=self._money(pos.risk_price, pos.volume))
-            events.append({"kind": "fill", "ticket": ticket,
-                           "price": fill, "volume": pos.volume})
-            if self.on_fill is not None:
-                self.on_fill([p for p in self.positions()
-                              if p.ticket == ticket][0])
-        self._pending_orders.clear()
+        for ticket, req in pending_orders:
+            self._fill(ticket, req, bar, idx, o, events)
 
         # 3. manage open positions through this bar
         for ticket in list(self._tracked):
-            pos = self._tracked[ticket]
+            pos = self._tracked.get(ticket)
+            if pos is None:
+                continue
             for ev in self._stepper.step(pos, bar, idx):
+                if ticket not in self._tracked:
+                    break
                 self._price_event(pos, ev, bar, events)
+        if self._callback_errors:
+            errors, self._callback_errors = self._callback_errors, []
+            raise errors[0]
         return events
+
+    def _fill(self, ticket: int, req: OrderRequest, bar: dict,
+              idx: int, o: float, events: list[dict]) -> None:
+        # Re-validate at fill: a pending request mutated (or
+        # imported) into junk never books.
+        if not isinstance(req, OrderRequest) \
+                or validate_order_request(req) is not None \
+                or ticket in self._tracked:
+            return
+        d = req.direction
+        fill = _pos_fin(o + d * self._half_spread)
+        if fill is None:
+            return
+        pos = self._stepper.open(ticket=ticket, request=req,
+                                 fill_price=fill, entry_bar=idx)
+        events.append({"kind": "fill", "ticket": ticket,
+                       "price": fill, "volume": float(req.volume)})
+        if pos.closed:
+            # Fill through the stop (or degenerate geometry): the
+            # position is unmanageable — close it immediately at
+            # the fill instead of booking it naked forever.
+            exit_price = self._exit_price(fill, d)
+            pnl = self._pnl(d, fill, exit_price, float(req.volume))
+            pnl = pnl if pnl is not None else 0.0
+            self._balance = (_fin(self._balance) or 0.0) + pnl
+            risk_money = self._money(abs(fill - req.stop_loss),
+                                     float(req.volume))
+            record = CloseRecord(
+                ticket=ticket, alert_id=req.alert_id,
+                symbol=req.symbol, direction=d, entry_price=fill,
+                exit_price=exit_price, reason="stop", pnl_money=pnl,
+                r_net=(pnl / risk_money if risk_money > 0 else 0.0),
+                hold_bars=idx - req.bar_index, partial_taken=False,
+                wicked_inv=True)
+            self.closed.append(record)
+            events.append({"kind": "close", "ticket": ticket,
+                           "price": exit_price,
+                           "volume": float(req.volume), "pnl": pnl,
+                           "reason": "stop"})
+            self._fire(self.on_close, record)
+            return
+        self._tracked[ticket] = pos
+        self._meta[ticket] = _Meta(
+            alert_id=req.alert_id, magic=req.magic,
+            open_time=bar.get("time"),
+            initial_risk_money=self._money(pos.risk_price, pos.volume))
+        filled = [p for p in self.positions() if p.ticket == ticket]
+        if filled:
+            self._fire(self.on_fill, filled[0])
 
     # ------------------------------------------------------------- pricing
     def _price_event(self, pos: TrackedPosition, ev: ExitEvent,
                      bar: dict, events: list[dict]) -> None:
-        d = pos.direction
-        o = float(bar["open"])
+        valid = _valid_bar(bar)
+        if valid is None:
+            return
+        idx, o, _h, _l, c = valid
+        d = _direction(pos.direction)
+        entry = _pos_fin(pos.entry_price)
+        volume = _pos_fin(ev.volume)
+        if d is None or entry is None or volume is None:
+            return
         if ev.kind == "partial":
-            raw = ev.level
-            if (d == 1 and o > ev.level) or (d == -1 and o < ev.level):
+            level = _pos_fin(ev.level)
+            if level is None:
+                return
+            raw = level
+            if (d == 1 and o > level) or (d == -1 and o < level):
                 raw = o                      # gapped through: take the open
             price = self._exit_price(raw, d)
-            pnl = d * (price - pos.entry_price) \
-                / self._spec.tick_size * self._spec.tick_value * ev.volume
-            self._meta[pos.ticket].banked_pnl += pnl
-            self._balance += pnl
+            pnl = self._pnl(d, entry, price, volume)
+            if pnl is None:
+                return
+            meta = self._meta_for(pos.ticket)
+            meta.banked_pnl = (_fin(meta.banked_pnl) or 0.0) + pnl
+            self._balance = (_fin(self._balance) or 0.0) + pnl
             self._stepper.apply(pos, ev)
             events.append({"kind": "partial", "ticket": pos.ticket,
-                           "price": price, "volume": ev.volume, "pnl": pnl})
+                           "price": price, "volume": volume, "pnl": pnl})
             return
         # close
         if ev.level is None:
-            raw = float(bar["close"])        # timeout: the bar's close
+            raw = c                          # timeout: the bar's close
         else:
-            raw = ev.level
-            if (d == 1 and o < ev.level) or (d == -1 and o > ev.level):
+            level = _pos_fin(ev.level)
+            if level is None:
+                return
+            raw = level
+            if (d == 1 and o < level) or (d == -1 and o > level):
                 raw = o                      # gapped through the stop
         price = self._exit_price(raw, d)
-        self._close_volume(pos, None, price, ev.reason, int(bar["index"]),
+        self._close_volume(pos, None, price, ev.reason, idx,
                            events, wicked=ev.wicked_inv)
 
     def _close_volume(self, pos: TrackedPosition, volume: float | None,
                       price: float, reason: str, bar_index: int,
                       events: list[dict], wicked: bool = False) -> None:
-        meta = self._meta[pos.ticket]
-        vol = pos.volume if volume is None else min(volume, pos.volume)
-        pnl = pos.direction * (price - pos.entry_price) \
-            / self._spec.tick_size * self._spec.tick_value * vol
-        self._balance += pnl
-        pos.volume -= vol
-        events.append({"kind": "close", "ticket": pos.ticket, "price": price,
+        d = _direction(pos.direction)
+        entry = _pos_fin(pos.entry_price)
+        current = _pos_fin(pos.volume)
+        px = _fin(price)
+        if d is None or entry is None or current is None or px is None:
+            return
+        if volume is None:
+            vol = current
+        else:
+            want = _pos_fin(volume)
+            if want is None:
+                return
+            vol = min(want, current)
+        pnl = self._pnl(d, entry, px, vol)
+        if pnl is None:
+            return
+        meta = self._meta_for(pos.ticket)
+        self._balance = (_fin(self._balance) or 0.0) + pnl
+        pos.volume = max(0.0, current - vol)
+        events.append({"kind": "close", "ticket": pos.ticket, "price": px,
                        "volume": vol, "pnl": pnl, "reason": reason})
         if pos.volume > 1e-9:
             return                          # partial manual close: still open
-        total_pnl = meta.banked_pnl + pnl
+        banked = _fin(meta.banked_pnl) or 0.0
+        total_pnl = banked + pnl
+        initial = _fin(meta.initial_risk_money) or 0.0
+        signal_bar = _integral(pos.signal_bar)
         record = CloseRecord(
             ticket=pos.ticket, alert_id=meta.alert_id, symbol=pos.symbol,
-            direction=pos.direction, entry_price=pos.entry_price,
-            exit_price=price, reason=reason, pnl_money=total_pnl,
-            r_net=(total_pnl / meta.initial_risk_money
-                   if meta.initial_risk_money > 0 else 0.0),
-            hold_bars=bar_index - pos.signal_bar,
-            partial_taken=pos.partial_done, wicked_inv=pos.wicked_inv or wicked)
+            direction=d, entry_price=entry,
+            exit_price=px, reason=reason, pnl_money=total_pnl,
+            r_net=(total_pnl / initial if initial > 0 else 0.0),
+            hold_bars=(bar_index - signal_bar
+                       if signal_bar is not None else 0),
+            partial_taken=bool(pos.partial_done),
+            wicked_inv=bool(pos.wicked_inv or wicked))
         self.closed.append(record)
-        del self._tracked[pos.ticket]
-        del self._meta[pos.ticket]
-        if self.on_close is not None:
-            self.on_close(record)
+        self._tracked.pop(pos.ticket, None)
+        self._meta.pop(pos.ticket, None)
+        self._fire(self.on_close, record)
 
     # ------------------------------------------------------- persistence
     def export_state(self) -> dict:
@@ -304,25 +527,155 @@ class PaperExecutor(Executor):
         }
 
     def import_state(self, state: dict | None) -> None:
-        """Restore a snapshot from :meth:`export_state` (cron resume)."""
-        if not state:
+        """Restore a snapshot from :meth:`export_state` (cron resume).
+
+        Every field is validated/sanitized (exec3 audit): corrupt
+        entries are skipped with the rest intact, extra fields are
+        ignored, missing meta is rebuilt, and the ticket counter
+        can never collide with a live/pending ticket.  A non-dict
+        state changes nothing.
+        """
+        if not state or not isinstance(state, dict):
             return
-        tracked, meta = {}, {}
-        for t, pos in (state.get("tracked") or {}).items():
-            tracked[int(t)] = TrackedPosition(**pos)
-        for t, m in (state.get("meta") or {}).items():
-            meta[int(t)] = _Meta(**m)
+        tracked: dict[int, TrackedPosition] = {}
+        raw_tracked = state.get("tracked")
+        if isinstance(raw_tracked, dict):
+            for key, raw in raw_tracked.items():
+                tkt = _ticket(_integral(key) if not isinstance(key, str)
+                              else _parse_ticket_key(key))
+                pos = self._sanitize_tracked(tkt, raw) \
+                    if tkt is not None else None
+                if pos is not None:
+                    tracked[tkt] = pos
+        meta: dict[int, _Meta] = {}
+        raw_meta = state.get("meta")
+        if isinstance(raw_meta, dict):
+            for key, raw in raw_meta.items():
+                tkt = _parse_ticket_key(key) if isinstance(key, str) \
+                    else _ticket(key)
+                if tkt is not None and tkt in tracked \
+                        and isinstance(raw, dict):
+                    meta[tkt] = _sanitize_meta(raw)
+        for tkt in tracked:
+            meta.setdefault(tkt, _Meta())
+
+        pending_orders: list[tuple[int, OrderRequest]] = []
+        raw_orders = state.get("pending_orders")
+        if isinstance(raw_orders, (list, tuple)):
+            for item in raw_orders:
+                parsed = _sanitize_pending_order(item)
+                if parsed is None:
+                    continue
+                tkt, request = parsed
+                if tkt in tracked or any(t == tkt
+                                         for t, _ in pending_orders):
+                    continue
+                pending_orders.append((tkt, request))
+
+        pending_closes: list[tuple[int, float | None]] = []
+        raw_closes = state.get("pending_closes")
+        if isinstance(raw_closes, (list, tuple)):
+            for item in raw_closes:
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    continue
+                tkt = _ticket(item[0])
+                volume = item[1]
+                if tkt is None or tkt not in tracked:
+                    continue
+                if volume is not None:
+                    volume = _pos_fin(volume)
+                    if volume is None:
+                        # Negative/NaN/str close volume grew the
+                        # position and credited the balance.
+                        continue
+                pending_closes.append((tkt, volume))
+
+        balance = _fin(state.get("balance"))
+        if balance is not None:
+            self._balance = balance
         self._tracked = tracked
         self._meta = meta
-        self._balance = float(state.get("balance", self._balance))
-        self._next_ticket = int(state.get("next_ticket",
-                                          self._next_ticket))
-        self._pending_orders = [
-            (int(t), OrderRequest(**req))
-            for t, req in (state.get("pending_orders") or [])]
-        self._pending_closes = [
-            (int(t), v) for t, v in (state.get("pending_closes") or [])]
-        self._last_close = dict(state.get("last_close") or {})
+        self._pending_orders = pending_orders
+        self._pending_closes = pending_closes
+        last_close: dict[str, float] = {}
+        raw_last = state.get("last_close")
+        if isinstance(raw_last, dict):
+            for symbol, value in raw_last.items():
+                px = _pos_fin(value)
+                if isinstance(symbol, str) and px is not None:
+                    last_close[symbol] = px
+        self._last_close = last_close
+        existing = list(tracked) + [t for t, _ in pending_orders]
+        next_ticket = _ticket(state.get("next_ticket")) or 1
+        if existing:
+            next_ticket = max(next_ticket, max(existing) + 1)
+        self._next_ticket = next_ticket
+
+    def _sanitize_tracked(self, tkt: int, raw) -> TrackedPosition | None:
+        if not isinstance(raw, dict):
+            return None
+        d = _direction(raw.get("direction"))
+        volume = _pos_fin(raw.get("volume"))
+        orig = _pos_fin(raw.get("orig_volume")) or volume
+        entry = _pos_fin(raw.get("entry_price"))
+        invalidation = _pos_fin(raw.get("invalidation"))
+        stop0 = _pos_fin(raw.get("stop0"))
+        if d is None or None in (volume, orig, entry, invalidation,
+                                 stop0):
+            return None
+        risk = _pos_fin(raw.get("risk_price"))
+        if risk is None:
+            risk = _pos_fin(abs(entry - stop0))
+            if risk is None:
+                return None
+        symbol = raw.get("symbol")
+        if not isinstance(symbol, str) or not symbol.strip():
+            symbol = self._spec.name
+        signal_bar = _integral(raw.get("signal_bar"))
+        entry_bar = _integral(raw.get("entry_bar"))
+        bars_held = _integral(raw.get("bars_held"))
+        tiers_done = _integral(raw.get("tiers_done"))
+        best_r = _fin(raw.get("best_r"))
+        worst_r = _fin(raw.get("worst_r"))
+        atr = _fin(raw.get("atr"))
+        banked = raw.get("banked_pnl", 0.0)
+        legs = raw.get("banked_legs")
+        alert_id = raw.get("alert_id")
+        opened_at = _pos_fin(raw.get("opened_at"))
+        return TrackedPosition(
+            ticket=tkt, symbol=symbol, direction=d,
+            volume=volume, orig_volume=max(orig, volume),
+            entry_price=entry,
+            signal_bar=signal_bar if signal_bar is not None else 0,
+            entry_bar=entry_bar if entry_bar is not None
+            else (signal_bar or 0),
+            invalidation=invalidation, stop0=stop0, risk_price=risk,
+            alert_id=alert_id if isinstance(alert_id, str) else "",
+            targets=_clean_targets(raw.get("targets")),
+            partial_price=_pos_fin(raw.get("partial_price")),
+            partial_done=raw.get("partial_done") is True,
+            best_r=best_r if best_r is not None and best_r > 0 else 0.0,
+            trail_level=_pos_fin(raw.get("trail_level")),
+            wicked_inv=raw.get("wicked_inv") is True,
+            closed=False,
+            atr=atr if atr is not None and atr > 0 else 0.0,
+            no_partial=raw.get("no_partial") is True,
+            tiers_done=tiers_done if tiers_done is not None
+            and tiers_done >= 0 else 0,
+            bars_held=bars_held if bars_held is not None
+            and bars_held >= 0 else 0,
+            worst_r=worst_r if worst_r is not None and worst_r > 0
+            else 0.0,
+            is_scalp=raw.get("is_scalp") is True,
+            opened_at=opened_at,
+            profit_lock_done=raw.get("profit_lock_done") is True,
+            banked_pnl=_fin(banked),
+            banked_legs=[leg for leg in legs if isinstance(leg, dict)]
+            if isinstance(legs, list) else [],
+            management_horizon=raw.get("management_horizon")
+            if isinstance(raw.get("management_horizon"), str) else "",
+            management_policy_id=raw.get("management_policy_id")
+            if isinstance(raw.get("management_policy_id"), str) else "")
 
     def shift_bar_indices(self, delta: int) -> None:
         """Shift positional bar indices by ``delta`` (buffer rebase).
@@ -330,11 +683,69 @@ class PaperExecutor(Executor):
         The exit stepper's time-stop counts bars positionally; when the
         bar buffer is rebased (old bars dropped), every stored index
         moves by the same delta so hold-time arithmetic is preserved.
+        A junk delta (str/NaN/bool/non-integral) is a no-op — NaN
+        used to kill the time stop silently.
         """
-        if not delta:
+        shift = _integral(delta)
+        if not shift:
             return
         for pos in self._tracked.values():
-            pos.signal_bar += delta
-            pos.entry_bar += delta
+            for name in ("signal_bar", "entry_bar"):
+                current = _integral(getattr(pos, name, None))
+                if current is not None:
+                    setattr(pos, name, current + shift)
         for _t, req in self._pending_orders:
-            req.bar_index += delta
+            current = _integral(getattr(req, "bar_index", None))
+            if current is not None:
+                req.bar_index = current + shift
+
+
+def _parse_ticket_key(key) -> int | None:
+    """JSON object keys arrive as digit strings; anything else is
+    not a ticket (\"1.5\"/\"x\"/\"-3\" never parse into one)."""
+    if isinstance(key, str) and key.isdigit():
+        return _ticket(int(key))
+    return _ticket(key)
+
+
+def _sanitize_meta(raw: dict) -> _Meta:
+    alert_id = raw.get("alert_id")
+    magic = _integral(raw.get("magic"))
+    banked = _fin(raw.get("banked_pnl"))
+    initial = _fin(raw.get("initial_risk_money"))
+    final_reason = raw.get("final_reason")
+    open_time = raw.get("open_time")
+    return _Meta(
+        alert_id=alert_id if isinstance(alert_id, str) else "",
+        magic=magic if magic is not None and magic >= 0 else 0,
+        open_time=open_time if isinstance(open_time, (str, int, float))
+        and not isinstance(open_time, bool) else None,
+        banked_pnl=banked if banked is not None else 0.0,
+        initial_risk_money=initial if initial is not None
+        and initial > 0 else 0.0,
+        final_reason=final_reason if isinstance(final_reason, str)
+        else "")
+
+
+def _sanitize_pending_order(item) -> tuple[int, OrderRequest] | None:
+    if not isinstance(item, (list, tuple)) or len(item) != 2:
+        return None
+    tkt = _ticket(item[0])
+    raw = item[1]
+    if tkt is None or not isinstance(raw, dict):
+        return None
+    known = {f.name for f in _dc_fields(OrderRequest)}
+    kwargs = {k: v for k, v in raw.items() if k in known}
+    if not {"symbol", "direction", "volume", "stop_loss"} <= set(kwargs):
+        return None
+    try:
+        request = OrderRequest(**kwargs)
+    except TypeError:
+        return None
+    if validate_order_request(request) is not None:
+        return None
+    entry_ref = _pos_fin(request.entry_ref)
+    if entry_ref is not None and \
+            (entry_ref - request.stop_loss) * request.direction <= 0:
+        return None
+    return tkt, request
