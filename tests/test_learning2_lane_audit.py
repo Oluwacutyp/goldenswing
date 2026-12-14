@@ -82,7 +82,7 @@ def test_learning_bool_is_not_money():
          "pnl_money": True}])
     row = book.rows[0]
     assert row["direction"] == 0 and row["score"] == 0.0
-    assert row["r_net"] == 0.0 and row["pnl_money"] is None
+    assert row["r_net"] is None and row["pnl_money"] is None
 
 
 def test_calibration_validation_total():

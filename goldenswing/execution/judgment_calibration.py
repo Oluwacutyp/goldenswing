@@ -187,12 +187,12 @@ def classify_outcome(realized_r) -> str | None:
     """The forward outcome's scenario class, or None when the
     pair carries no classable R (pending / direction-only /
     degenerate-excluded)."""
-    if realized_r is None or isinstance(realized_r, bool):
+    # Exact numerics only: a string is not an R a journal ever
+    # wrote, and coercing it fabricates a classable outcome.
+    if isinstance(realized_r, bool) or not isinstance(
+            realized_r, (int, float)):
         return None
-    try:
-        r = float(realized_r)
-    except (TypeError, ValueError):
-        return None
+    r = float(realized_r)
     if not math.isfinite(r):
         return None
     if r >= OUTCOME_BAND_R:

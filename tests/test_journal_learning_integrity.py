@@ -93,7 +93,7 @@ def test_performance_book_first_open_wins_and_missing_r():
     book = PerformanceBook(iter(recs))
     assert len(book.rows) == 1
     assert book.rows[0]["playbook"] == "first"
-    assert book.rows[0]["r_net"] == 0.0
+    assert book.rows[0]["r_net"] is None  # unknown R, never fabricated 0R
     assert book.duplicate_opens == 1
 
 

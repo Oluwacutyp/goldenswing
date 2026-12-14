@@ -150,6 +150,18 @@ def pnl_or_none(value) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def r_or_none(value) -> float | None:
+    """A journal r_net as R-or-unknown, same honesty as
+    :func:`pnl_or_none`: unknown R is NEVER coerced to a
+    fabricated 0R (which read as a breakeven loss in stats,
+    diluted Kelly's population, and labelled training rows
+    as losers).  Exact numerics only."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) else None
+
+
 def known_pnl(rows, key="pnl_money") -> tuple[float, int]:
     """(sum of KNOWN pnl, count of unknown) over trade rows.
     Unknown money is excluded from the sum and counted, so every
@@ -965,24 +977,34 @@ class TradeJournal:
 def _stats(rows: list[dict]) -> dict:
     n = len(rows)
     if n == 0:
-        return {"trades": 0, "win_rate": 0.0, "total_r": 0.0, "avg_r": 0.0,
-                "pf": 0.0, "total_pnl": 0.0, "pnl_unknown": 0}
-    rs = [_to_float(r.get("r_net")) if isinstance(r, dict)
-          else 0.0 for r in rows]
+        return {"trades": 0, "win_rate": None, "total_r": 0.0,
+                "avg_r": None, "pf": None, "total_pnl": 0.0,
+                "pnl_unknown": 0, "r_unknown": 0}
+    # Unknown R excluded and counted (reporting._stats shape):
+    # win rate / avg R / pf over KNOWN R only, undefined (None)
+    # when nothing is known — never fabricated 0% / pf=inf.
+    rs = [v for v in (r_or_none(r.get("r_net"))
+                      if isinstance(r, dict) else None
+                      for r in rows) if v is not None]
     wins = [r for r in rs if r > 0]
-    losses = [r for r in rs if r <= 0]
     gross_win = sum(wins)
-    gross_loss = abs(sum(losses))
+    gross_loss = abs(sum(r for r in rs if r <= 0))
     total_pnl, pnl_unknown = known_pnl(rows)
+    if gross_loss > 0:
+        pf: float | None = float(gross_win / gross_loss)
+    elif gross_win > 0:
+        pf = float("inf")  # wins, no losses: unbounded
+    else:
+        pf = None  # no wins, no losses: undefined
     return {
         "trades": n,
-        "win_rate": 100.0 * len(wins) / n,
+        "win_rate": 100.0 * len(wins) / len(rs) if rs else None,
         "total_r": float(sum(rs)),
-        "avg_r": float(sum(rs) / n),
-        "pf": float(gross_win / gross_loss) if gross_loss > 0
-              else float("inf"),
+        "avg_r": float(sum(rs) / len(rs)) if rs else None,
+        "pf": pf,
         "total_pnl": float(total_pnl),
         "pnl_unknown": pnl_unknown,
+        "r_unknown": n - len(rs),
     }
 
 
@@ -1020,7 +1042,7 @@ class PerformanceBook:
                                   o.get("direction"), bool)
                               else 0),
                 "score": _to_float(o.get("score")),
-                "r_net": _to_float(r.get("r_net")),
+                "r_net": r_or_none(r.get("r_net")),
                 "pnl_money": pnl_or_none(r.get("pnl_money")),
                 "reason": r.get("reason", ""),
                 "hold_bars": _to_int(r.get("hold_bars")),
@@ -1062,6 +1084,11 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     path = Path(path)
     lines = []
     for row in book.rows:
+        if row["r_net"] is None:
+            # Unknown outcome: no label exists.  Exporting it
+            # as label 0 / r 0.0 fabricates a losing example
+            # the retrain then learns from.
+            continue
         o = opens.get(_identity_key(row["alert_id"]), {})
         features = o.get("features")
         features = dict(features) if isinstance(features, dict) \
