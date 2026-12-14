@@ -171,7 +171,8 @@ def align_peer_close(gold_index: pd.DatetimeIndex,
     arrive in any order."""
     n = len(gold_index)
     out = np.full(n, np.nan)
-    if peer is None or len(peer) == 0 or "close" not in peer.columns:
+    if not isinstance(peer, pd.DataFrame) or len(peer) == 0 \
+            or "close" not in peer.columns:
         return out
     p_index = _utc_index(peer.index)
     g_index = _utc_index(gold_index)

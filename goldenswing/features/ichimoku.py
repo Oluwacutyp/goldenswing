@@ -23,8 +23,21 @@ from .config import FeatureConfig
 from .state import IchimokuState
 
 
+def _avg2(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """(a + b) / 2 without overflow: finite 1e308-scale inputs sum
+    to inf, fabricating an infinite midpoint/cloud.  The halved
+    form only replaces overflowed entries, so ordinary values are
+    byte-identical."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        mid = 0.5 * (a + b)
+        over = np.isinf(mid) & np.isfinite(a) & np.isfinite(b)
+        if over.any():
+            mid = np.where(over, 0.5 * a + 0.5 * b, mid)
+    return mid
+
+
 def _midpoint(high: np.ndarray, low: np.ndarray, period: int) -> np.ndarray:
-    return 0.5 * (rolling_max(high, period) + rolling_min(low, period))
+    return _avg2(rolling_max(high, period), rolling_min(low, period))
 
 
 def _d1_cloud_loop(df: pd.DataFrame, cfg: FeatureConfig,
@@ -57,7 +70,7 @@ def _d1_cloud_loop(df: pd.DataFrame, cfg: FeatureConfig,
     lo = sub["low"].to_numpy(dtype=float)
     tenkan = _midpoint(hi, lo, cfg.tenkan_period)
     kijun = _midpoint(hi, lo, cfg.kijun_period)
-    span_a = 0.5 * (tenkan + kijun)
+    span_a = _avg2(tenkan, kijun)
     span_b = _midpoint(hi, lo, cfg.senkou_b_period)
     disp = cfg.displacement
     tops, bots, bulls = [], [], []
@@ -105,7 +118,7 @@ def _compute_loop(df: pd.DataFrame, states, cfg: FeatureConfig,
     tenkan = _midpoint(high, low, cfg.tenkan_period)
     kijun = _midpoint(high, low, cfg.kijun_period)
     span_b_raw = _midpoint(high, low, cfg.senkou_b_period)
-    span_a_raw = 0.5 * (tenkan + kijun)
+    span_a_raw = _avg2(tenkan, kijun)
     d = cfg.displacement
 
     out: list[IchimokuState] = []
@@ -212,7 +225,7 @@ def _d1_cloud(df: pd.DataFrame, cfg: FeatureConfig,
     lo = sub["low"].to_numpy(dtype=float)
     tenkan = _midpoint(hi, lo, cfg.tenkan_period)
     kijun = _midpoint(hi, lo, cfg.kijun_period)
-    span_a = 0.5 * (tenkan + kijun)
+    span_a = _avg2(tenkan, kijun)
     span_b = _midpoint(hi, lo, sbp)
     src = np.arange(len(sub)) - disp
     valid = src >= sbp - 1
@@ -258,7 +271,7 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
     tenkan = _midpoint(high, low, cfg.tenkan_period)
     kijun = _midpoint(high, low, cfg.kijun_period)
     span_b_raw = _midpoint(high, low, sbp)
-    span_a_raw = 0.5 * (tenkan + kijun)
+    span_a_raw = _avg2(tenkan, kijun)
     if n == 0:
         return []
     src = np.arange(n) - d

@@ -146,8 +146,22 @@ def read_and_featurize(df: pd.DataFrame, peers: dict | None = None,
     (2026-12-08: the startup path prints the slowest families so a
     slow featurization names itself instead of looking like a hang).
     Callers that pass nothing are unaffected."""
+    if not isinstance(df.index, pd.DatetimeIndex):
+        # Undated frame is absent data (reader returns [] for a
+        # RangeIndex but raises on a string index) — fail closed.
+        return []
     states = MarketReader().read(df)
     engine = FeatureEngine(feature_config)
+    if len(states) != len(df):
+        # Reader contract: corrupt/duplicate/undated frames yield
+        # fewer states than bars (absent data).  Featurize must
+        # fail closed with absent FeatureSets, never crash the
+        # live scan on alignment.
+        for s in states:
+            s.features = FeatureSet(index=s.index)
+        if timings is not None:
+            timings.update(engine.last_family_seconds)
+        return states
     engine.attach(df, states, peers)
     if timings is not None:
         timings.update(engine.last_family_seconds)
