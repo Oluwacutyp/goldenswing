@@ -468,17 +468,28 @@ class RiskPool:
         (net of the friction reserve).  Tightening only — a stop
         that would WIDEN the layer's risk raises."""
         layer = self._layers[str(layer_id)]
-        if not D(new_stop).is_finite():
-            raise ValueError(f"non-finite stop for layer {layer_id}")
+        new_stop_d = D(new_stop)
+        if new_stop_d <= 0:
+            # A zero/negative stop is not a price: for a short it
+            # read as risk fully released and refunded the pool
+            # (risk/sizing lane 2026-12-13).  authorize() already
+            # required stop > 0; the move must too.
+            raise ValueError(
+                f"non-positive stop for layer {layer_id}: {new_stop}")
         old = layer.accounted
         old_stop = layer.stop
-        layer.stop = D(new_stop)
+        old_raw = layer.raw_risk()
+        layer.stop = new_stop_d
         new_risk = layer.raw_risk()
-        if new_risk > old:
+        if new_risk > old_raw:
+            # Tightening only, measured on RAW risk: comparing
+            # against accounted (which carries the friction
+            # reserve) let a breakeven stop widen back inside
+            # the reserve (risk/sizing lane 2026-12-13).
             layer.stop = old_stop
             raise ValueError(
                 f"stop move widens risk for layer {layer_id}: "
-                f"{old} -> {new_risk}")
+                f"{old_raw} -> {new_risk}")
         layer.accounted = new_risk + self.friction_frac * (old - new_risk)
         return old - layer.accounted
 

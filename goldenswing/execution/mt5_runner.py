@@ -20726,8 +20726,22 @@ class MT5Runner:
         by the callers that size orders.
         """
         _playbook = playbook or "hot_scalp"
-        _cap = float(cap) if cap is not None \
-            else float(self.cfg.risk_pct)
+        # The account cap is the ceiling for EVERY population: a
+        # signal-carried risk_cap (live_context) larger than
+        # cfg.risk_pct previously sized past the account cap
+        # (cap=0.50 -> fraction 0.25 on a 0.02 account), and a
+        # junk/negative cap produced a negative fraction
+        # (risk/sizing lane 2026-12-13).  Junk cap = account cap.
+        def _sane_cap(v):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            f = float(v)
+            return f if math.isfinite(f) and f > 0 else None
+        _account_cap = _sane_cap(getattr(self.cfg, "risk_pct", None)) \
+            or 0.02
+        _cap = _sane_cap(cap) if cap is not None else None
+        _cap = min(_cap, _account_cap) if _cap is not None \
+            else _account_cap
         try:
             rows = [r for r in self.journal.performance().rows
                     if r.get("playbook") == _playbook]
@@ -24340,25 +24354,66 @@ class MT5Runner:
         pre-check so both read the SAME book state."""
         open_risk = 0.0
         unstopped = 0
+
+        def _pos_num(v):
+            # Finite positive real or None: NaN risk_price/entry/
+            # volume previously read as ZERO exposure (every NaN
+            # comparison False, money_for_move 0.0) — an unreadable
+            # held position must count unstopped, never free
+            # (risk/sizing lane 2026-12-13).
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            f = float(v)
+            return f if math.isfinite(f) and f > 0 else None
+
         for ticket in self.tick_manager.tickets():
             pos = self.tick_manager.position(ticket)
             if pos is None:
                 continue
             # risk_price <= 0 = no measurable stop (e.g. adopted
             # without an SL): exposure unknowable, counts unstopped.
-            if pos.risk_price <= 0:
+            risk_price = _pos_num(getattr(pos, "risk_price", None))
+            entry = _pos_num(getattr(pos, "entry_price", None))
+            volume = _pos_num(getattr(pos, "volume", None))
+            if risk_price is None or entry is None or volume is None:
                 unstopped += 1
             else:
                 open_risk += spec.money_for_move(
-                    abs(pos.entry_price - pos.risk_price), pos.volume)
+                    abs(entry - risk_price), volume)
         for pos in getattr(self, "_foreign_positions", []) or []:
-            sl = getattr(pos, "sl", None)
-            if not (sl and float(sl) > 0):
+            # Adopted/foreign exposure counts in full: a junk SL
+            # raised ValueError out of the guard path, and a
+            # stopped foreign position on ANOTHER symbol counted
+            # neither risk money nor a slot (risk/sizing lane
+            # 2026-12-13).  Other-symbol risk books through that
+            # symbol's own spec; unreadable spec = unstopped.
+            sl = _pos_num(getattr(pos, "sl", None))
+            entry = _pos_num(getattr(pos, "entry_price", None))
+            volume = _pos_num(getattr(pos, "volume", None))
+            if sl is None or entry is None or volume is None:
                 unstopped += 1
-            elif getattr(pos, "symbol", None) == self.cfg.symbol:
+                continue
+            symbol = getattr(pos, "symbol", None)
+            if symbol == self.cfg.symbol:
                 open_risk += spec.money_for_move(
-                    abs(float(pos.entry_price) - float(sl)),
-                    float(pos.volume))
+                    abs(entry - sl), volume)
+                continue
+            try:
+                foreign_spec = self.executor.symbol_spec(symbol)
+                money = foreign_spec.money_for_move(
+                    abs(entry - sl), volume)
+            except Exception:  # noqa: BLE001 - unreadable foreign
+                # exposure is unstopped, never zero, never a crash
+                unstopped += 1
+                continue
+            if _pos_num(getattr(foreign_spec, "tick_value", None)) \
+                    and _pos_num(getattr(foreign_spec, "tick_size",
+                                         None)):
+                # money == 0 with a sound spec is honest (stop
+                # at entry); a degenerate spec is unreadable.
+                open_risk += money
+            else:
+                unstopped += 1
         return open_risk, unstopped
 
     def _open_slot_count(self) -> int:
@@ -24368,12 +24423,13 @@ class MT5Runner:
         parent position and counts no slot of its own.  (Rebuild
         2026-11-28: the structural one-position rule is gone;
         this count is what RiskGuards enforces instead.)"""
+        # Foreign positions count a slot on ANY symbol: the cap
+        # is account exposure, and an other-symbol manual trade
+        # previously rode free of it (risk/sizing lane).
         return len(self.tick_manager.tickets()) + sum(
             1 for s in self._pending_orders.values()
-            if not getattr(s, "is_layer", False)) + sum(
-            1 for pos in getattr(self, "_foreign_positions", [])
-            or [] if getattr(pos, "symbol", None)
-            == self.cfg.symbol)
+            if not getattr(s, "is_layer", False)) + len(
+            getattr(self, "_foreign_positions", []) or [])
 
     def _check_risk_guards(self, pb, sig, lots: float, stop0: float,
                            acct: dict, is_layer: bool = False) -> bool:

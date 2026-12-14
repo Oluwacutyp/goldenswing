@@ -67,10 +67,17 @@ class FrictionAssessment:
 
 
 def _finite(value) -> float | None:
-    """float(value) when it is a real, finite number, else None."""
+    """float(value) when it is a real, finite number, else None.
+
+    Bool is not a price (True == 1.0 minted a 1.0 entry) and a
+    numeric string is a corrupt shape, not a producer price —
+    same contract as geometry_floor._finite (risk/sizing lane
+    2026-12-13: entry=True/stop=0.5/spread=0.01 passed the gate)."""
+    if isinstance(value, (bool, str, bytes)):
+        return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
 
@@ -93,7 +100,8 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
     """
     entry_f = _finite(entry)
     stop_f = _finite(stop)
-    if entry_f is None or stop_f is None:
+    if entry_f is None or stop_f is None \
+            or entry_f <= 0 or stop_f <= 0:
         return FrictionAssessment(
             refused=True,
             detail="friction gate: entry/stop not measurable "
@@ -121,12 +129,16 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
                        f"(spread_price={spread_price!r}, "
                        f"spread_points={spread_points!r}, "
                        f"point={point!r}) — fail closed, no order")
-    if spread < 0:
+    if spread <= 0:
+        # Zero spread is not a measured cost — it is a stale or
+        # locked quote (or a points column that never filled);
+        # reading it as ratio 0.0 passed every entry free
+        # (risk/sizing lane 2026-12-13).
         return FrictionAssessment(
             refused=True, stop_distance=stop_distance,
             spread_price=spread,
-            detail=f"friction gate: negative spread ({spread}) "
-                   "— crossed/invalid quote, no order")
+            detail=f"friction gate: non-positive spread ({spread}) "
+                   "— crossed/invalid/unmeasured quote, no order")
     ratio = spread / stop_distance
     if ratio > FRICTION_RATIO_LIMIT:
         return FrictionAssessment(
