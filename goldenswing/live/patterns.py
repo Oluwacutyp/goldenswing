@@ -68,6 +68,41 @@ def _absent(reason: str) -> dict:
 def _swings(df: pd.DataFrame, n: int = SWING_N):
     return find_swings(_arr(df, "high"), _arr(df, "low"), n)
 
+def _lookback_ok(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) \
+        and 1 <= v <= 10000
+
+
+def _sound_ohlc(df) -> bool:
+    """Real numeric, finite, positive, possible bars only.
+
+    String prices coerced, complex discarded its imaginary
+    part, a NaN close read as discount/longs, and an
+    impossible close outside [low, high] fabricated the
+    premium/OTE read (census3).  Corrupt is absent."""
+    if not isinstance(df, pd.DataFrame) or len(df) == 0:
+        return False
+    cols = list(df.columns)
+    if any(cols.count(c) != 1
+           for c in ("open", "high", "low", "close")):
+        return False
+    arrs = {}
+    for c in ("open", "high", "low", "close"):
+        dtype = df[c].dtype
+        if not pd.api.types.is_numeric_dtype(dtype) \
+                or pd.api.types.is_bool_dtype(dtype) \
+                or pd.api.types.is_complex_dtype(dtype):
+            return False
+        arrs[c] = df[c].to_numpy(dtype=float)
+    o, h, l, c = (arrs[k] for k in ("open", "high", "low", "close"))
+    tol = 1e-6 * np.maximum(h, 1.0)
+    return bool(np.all(
+        np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
+        & np.isfinite(c) & (o > 0) & (h > 0) & (l > 0)
+        & (c > 0) & (h >= l) & (h <= 1e12)
+        & (o >= l - tol) & (o <= h + tol)
+        & (c >= l - tol) & (c <= h + tol)))
+
 
 # ---------------------------------------------------------------- structure
 
@@ -246,7 +281,8 @@ def order_blocks(df: pd.DataFrame, *, lookback: int = 60) -> list[dict]:
     (newest first); mitigation = a later close inside the band
     that then pushes 0.5 ATR beyond it.
     """
-    if df is None or len(df) < 25:
+    if not _lookback_ok(lookback) or df is None \
+            or len(df) < 25 or not _sound_ohlc(df):
         return []
     sub = df.tail(lookback)
     o, h, l, c = (_arr(sub, k) for k in ("open", "high", "low", "close"))
@@ -608,7 +644,8 @@ def premium_discount(df: pd.DataFrame, *, lookback: int = 120) -> dict:
     longs only.  OTE = 62-79% Fibonacci retracement of the last
     displacement leg — the optimal trade entry on the retrace.
     """
-    if df is None or len(df) < 10:
+    if not _lookback_ok(lookback) or df is None \
+            or len(df) < 10 or not _sound_ohlc(df):
         return {"eq": None, "detail": "not enough bars"}
     sub = df.tail(lookback)
     hi, lo = float(sub["high"].max()), float(sub["low"].min())

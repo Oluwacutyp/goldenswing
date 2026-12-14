@@ -119,7 +119,21 @@ def _fin(v):
 
 def _pos(v):
     f = _fin(v)
-    return f if f is not None and f > 0 else None
+    return f if f is not None and 0 < f <= 1e15 else None
+
+
+def _evidence_items(evidence) -> list:
+    """Evidence as a bounded list.  A generator is a real
+    snapshot shape — silently dropping it kept a setup alive
+    through a force-kill reading (census3).  Strings/dicts
+    are not evidence; the cap bounds a runaway iterable."""
+    if isinstance(evidence, (str, bytes, dict)) \
+            or evidence is None:
+        return []
+    try:
+        return list(evidence)[:10000]
+    except TypeError:
+        return []
 
 
 def _dir(v):
@@ -131,7 +145,7 @@ def _count(v):
     """Exact non-negative count or None (1.9/True/"3" refuse)."""
     if isinstance(v, bool) or not isinstance(v, int):
         return None
-    return v if v >= 0 else None
+    return v if 0 <= v <= 10 ** 9 else None
 
 
 def _atr(ctx):
@@ -286,10 +300,11 @@ class EvidenceWeights:
         # One producer, one voice per outcome: duplicate
         # readings of the same name average into a single
         # step, so the journaled delta is the delta applied.
-        if not isinstance(evidence, (list, tuple)):
+        items = _evidence_items(evidence)
+        if not items:
             return {}
         by_name: dict[str, list[float]] = {}
-        for ev in evidence:
+        for ev in items:
             name = getattr(ev, "name", None)
             if not isinstance(name, str) or name == "age":
                 continue  # time never learns a voice
@@ -316,8 +331,9 @@ class EvidenceWeights:
         # in-memory dict must not write NaN/extremes to disk
         # for the next restart to inherit.
         return {
-            "weights": {str(k): self.weight(str(k))
-                        for k in self.weights},
+            "weights": {k: self.weight(k)
+                        for k in self.weights
+                        if isinstance(k, str) and k},
             "outcomes": _count(self.outcomes) or 0}
 
     @classmethod
@@ -333,11 +349,14 @@ class EvidenceWeights:
         w = dict(DEFAULT_WEIGHTS)
         raw = d.get("weights")
         if isinstance(raw, dict):
-            for k, v in raw.items():
+            for k, v in list(raw.items())[:1000]:
+                if not isinstance(k, str) or not k \
+                        or len(k) > 128:
+                    continue
                 fv = _fin(v)
                 if fv is None:
                     continue  # keep default; NaN is not dominance
-                w[str(k)] = (0.0 if str(k) == "age" else
+                w[k] = (0.0 if k == "age" else
                              max(WEIGHT_MIN,
                                  min(WEIGHT_MAX, fv)))
         outcomes = d.get("outcomes")
@@ -419,6 +438,20 @@ class Verdict:
     movers: list          # [{name, value, weight, contribution, detail}]
     evidence: list        # the Evidence snapshot judged
     detail: str
+
+    def __post_init__(self) -> None:
+        conv = _fin(self.conviction)
+        self.conviction = (max(0.0, min(1.0, conv))
+                           if conv is not None else 0.0)
+        # Alive is derived, never asserted over a corrupt
+        # conviction (NaN + alive=True journaled a keep).
+        self.alive = self.conviction >= KILL_CONVICTION
+        if not isinstance(self.movers, (list, tuple)):
+            self.movers = []
+        if not isinstance(self.evidence, (list, tuple)):
+            self.evidence = []
+        if not isinstance(self.detail, str):
+            self.detail = ""
 
     def _sound_movers(self) -> list:
         out = []
@@ -504,8 +537,7 @@ def rejudge(state: ValidityState, evidence: list,
     if not isinstance(state, ValidityState):
         state = ValidityState()
     by_name: dict[str, list] = {}
-    for ev in evidence if isinstance(
-            evidence, (list, tuple)) else []:
+    for ev in _evidence_items(evidence):
         if isinstance(ev, Evidence):
             by_name.setdefault(ev.name, []).append(ev)
     # Value averages (one voice); force takes the strongest
@@ -612,8 +644,8 @@ def gather_evidence(ctx: dict) -> list:
         if isinstance(ev, Evidence):
             out.append(ev)
     extra = ctx.get("extra")
-    if isinstance(extra, (list, tuple)):
-        out.extend(e for e in extra if isinstance(e, Evidence))
+    out.extend(e for e in _evidence_items(extra)
+               if isinstance(e, Evidence))
     return out
 
 

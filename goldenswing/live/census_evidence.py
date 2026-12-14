@@ -67,13 +67,22 @@ _EVIDENCE_WINDOW = 600
 def _num(v):
     """JSON-safe float or None.  Bool/string are corrupt, never
     coerced into a recorded number; NaN/inf collapse to None."""
-    if isinstance(v, (bool, str, bytes)):
+    if isinstance(v, (bool, str, bytes, complex)) \
+            or type(v).__name__ == "bool_":
         return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return f if np.isfinite(f) else None
+    return f if np.isfinite(f) and abs(f) <= 1e15 else None
+
+
+def _bounded(v, lo, hi):
+    f = _num(v)
+    if f is None or f < lo or (hi is not None and f > hi) \
+            or (hi is None and f == lo):
+        return None
+    return f
 
 
 def _exact_int(v, allowed=None):
@@ -86,6 +95,8 @@ def _exact_int(v, allowed=None):
             and float(v).is_integer()):
         out = int(v)
     else:
+        return None
+    if abs(out) > 10 ** 9:
         return None
     if allowed is not None and out not in allowed:
         return None
@@ -117,14 +128,23 @@ def _sound_frame(frame):
         return None
     out = frame[~frame.index.duplicated(keep="last")].copy()
     for c in ("open", "high", "low", "close"):
-        if out[c].dtype == bool:
+        dtype = out[c].dtype
+        # String prices coerced and complex prices silently
+        # discarded their imaginary part into recorded reads;
+        # only real numeric dtypes are bars.
+        if not pd.api.types.is_numeric_dtype(dtype) \
+                or pd.api.types.is_bool_dtype(dtype) \
+                or pd.api.types.is_complex_dtype(dtype):
             return None
         out[c] = pd.to_numeric(out[c], errors="coerce")
     o, h, l, c = (out[k].to_numpy(dtype=float)
                   for k in ("open", "high", "low", "close"))
+    tol = 1e-6 * np.maximum(h, 1.0)
     sound = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
              & np.isfinite(c) & (o > 0) & (h > 0) & (l > 0)
-             & (c > 0) & (h >= l))
+             & (c > 0) & (h >= l) & (h <= 1e12)
+             & (o >= l - tol) & (o <= h + tol)
+             & (c >= l - tol) & (c <= h + tol))
     if sound.sum() < 2:
         return None
     if not sound.all():
@@ -223,14 +243,22 @@ def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
     if not isinstance(ote, dict):
         ote = {}
     zone = pd_read.get("zone")
+    range_high = _num(pd_read.get("range_high"))
+    range_low = _num(pd_read.get("range_low"))
+    ote_low, ote_high = _num(ote.get("low")), _num(ote.get("high"))
+    if range_high is None or range_low is None \
+            or not range_low <= eq <= range_high \
+            or (ote_low is not None and ote_high is not None
+                and ote_low > ote_high):
+        return _unavailable("premium_discount produced no read")
     return {
         "status": "recorded",
         "zone": zone if zone in ("premium", "discount") else None,
         "eq": eq,
-        "range_high": _num(pd_read.get("range_high")),
-        "range_low": _num(pd_read.get("range_low")),
-        "ote_low": _num(ote.get("low")),
-        "ote_high": _num(ote.get("high")),
+        "range_high": range_high,
+        "range_low": range_low,
+        "ote_low": ote_low,
+        "ote_high": ote_high,
         "ote_50": _num(pd_read.get("ote_50")),
         "allowed_direction": _exact_int(
             pd_read.get("allowed_direction"), allowed=(-1, 1)),
@@ -257,7 +285,14 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
     def _snap(blocks) -> dict:
         if not isinstance(blocks, (list, tuple)):
             return _unavailable("block detector produced no read")
-        valid = [b for b in blocks if isinstance(b, dict)]
+        valid = []
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            top, bottom = _num(b.get("top")), _num(b.get("bottom"))
+            if top is None or bottom is None or top < bottom:
+                continue
+            valid.append(b)
         return {"status": "recorded", "count": len(valid),
                 "freshest": [_block_dict(b, frame)
                              for b in valid[:_MAX_BLOCKS]]}
@@ -296,9 +331,11 @@ def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
                 "trend": _exact_int(getattr(p, "trend", None),
                                     allowed=(-1, 0, 1))
                 if available else None,
-                "percentile": _num(getattr(p, "percentile", None))
+                "percentile": _bounded(
+                    getattr(p, "percentile", None), 0.0, 100.0)
                 if available else None,
-                "ratio": _num(getattr(p, "ratio", None))
+                "ratio": _bounded(
+                    getattr(p, "ratio", None), 0.0, None)
                 if available else None}
 
     out = {"frame": "H1",
@@ -356,7 +393,14 @@ def _taxonomy(frame) -> list:
                                allowed=(-1, 0, 1))
         if name is None or direction is None:
             continue
-        out.append({**hit, "name": name, "direction": direction})
+        # Only the producer's own fields ride the record; a
+        # junk extra field (inf/object) must not leak into
+        # the journaled snapshot.
+        out.append({
+            "name": name, "direction": direction,
+            "bar_index": _exact_int(hit.get("bar_index")),
+            "bar_ts": _str_or_none(hit.get("bar_ts")),
+            "bars_ago": _exact_int(hit.get("bars_ago"))})
     return out
 
 

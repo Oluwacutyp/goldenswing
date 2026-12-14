@@ -16,7 +16,7 @@ def _market_frame(n=50):
     high[24], low[24] = 101.1, 100.6
     open_[25], close[25] = 100.8, 102.5
     high[25], low[25] = 102.7, 100.7
-    high[33] = 101.0
+    open_[33], close[33], high[33], low[33] = 100.8, 100.9, 101.0, 100.7
     open_[35], low[35], close[35], high[35] = 102.0, 102.0, 102.5, 102.7
     # Make the last bar a sell-side sweep followed by a close back above level.
     open_[-1], high[-1], low[-1], close[-1] = 100.2, 100.5, 98.5, 100.3

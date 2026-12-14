@@ -352,15 +352,24 @@ def detect_named_patterns(df: pd.DataFrame, *,
     the live path).  Each entry: name, direction, the
     completing bar's positional index + timestamp, and its age
     in bars relative to the frame's last bar.  Oldest first."""
-    if df is None or len(df) < 2:
+    if not isinstance(df, pd.DataFrame) or len(df) < 2:
         return []
-    try:
-        window = int(window)
-    except (TypeError, ValueError):
+    # Exact window only: "10"/True/10.9 are corrupt config,
+    # never coerced into a lookback (census3).
+    if not isinstance(window, int) \
+            or isinstance(window, bool) \
+            or not 1 <= window <= 10000:
         return []
-    if window <= 0 or not {"open", "high", "low", "close"} \
-            <= set(df.columns):
+    cols = list(df.columns)
+    if any(cols.count(c) != 1
+           for c in ("open", "high", "low", "close")):
         return []
+    for c in ("open", "high", "low", "close"):
+        dtype = df[c].dtype
+        if not pd.api.types.is_numeric_dtype(dtype) \
+                or pd.api.types.is_bool_dtype(dtype) \
+                or pd.api.types.is_complex_dtype(dtype):
+            return []
     try:
         o = df["open"].to_numpy(dtype=float)
         h = df["high"].to_numpy(dtype=float)
@@ -368,6 +377,14 @@ def detect_named_patterns(df: pd.DataFrame, *,
         c = df["close"].to_numpy(dtype=float)
         atr_s = _atr_series(df).to_numpy(dtype=float)
     except (TypeError, ValueError, KeyError):
+        return []
+    tol = 1e-6 * np.maximum(h, 1.0)
+    if not np.all(np.isfinite(o) & np.isfinite(h)
+                  & np.isfinite(l) & np.isfinite(c)
+                  & (o > 0) & (h > 0) & (l > 0) & (c > 0)
+                  & (h >= l) & (h <= 1e12)
+                  & (o >= l - tol) & (o <= h + tol)
+                  & (c >= l - tol) & (c <= h + tol)):
         return []
     n = len(df)
     out: list[dict] = []

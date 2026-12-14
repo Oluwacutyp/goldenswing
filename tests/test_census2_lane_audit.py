@@ -76,6 +76,7 @@ def test_premium_discount_junk_returns(monkeypatch):
     monkeypatch.setattr(
         ce._live_patterns, "premium_discount",
         lambda f: {"eq": 100.0, "ote": "junk",
+                   "range_high": 101.0, "range_low": 99.0,
                    "zone": "premium",
                    "allowed_direction": "false"})
     out = ce.premium_discount_snapshot(_frame())
@@ -90,10 +91,10 @@ def test_blocks_junk_rows(monkeypatch):
         lambda f: ["junk", {"bar_index": "x", "top": True,
                             "direction": 5}])
     breakers, _ = ce.blocks_snapshot(_frame())
-    assert breakers["count"] == 1
-    row = breakers["freshest"][0]
-    assert row["bar_ts"] is None and row["top"] is None
-    assert row["direction"] is None
+    # census3: a block with no sound top/bottom is absent,
+    # never a counted freshest row.
+    assert breakers["count"] == 0
+    assert breakers["freshest"] == []
 
 
 def test_num_and_exact_int_refuse_bool_string():
