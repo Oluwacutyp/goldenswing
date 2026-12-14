@@ -93,8 +93,12 @@ def test_fill_below_floor_is_high_risk():
 
 def test_tp1_below_floor_is_high_risk():
     from goldenswing.execution.consolidated_desk import classify_trade_risk
-    # TP1 4206.0 on a 5.0 stop = 1.2R
-    risk = classify_trade_risk(_proposal(tp1=4206.0))
+    # TP1 4206.0 on a 5.0 stop = 1.2R and no further rung
+    # clears (tp2 removed): the planned geometry is below
+    # floor.  With a clearing TP2 the order path plans
+    # further and the desk shares that verdict (rfloor lane
+    # 2026-12-14).
+    risk = classify_trade_risk(_proposal(tp1=4206.0, tp2=None))
     assert risk.risk_class == "HIGH"
 
 

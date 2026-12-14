@@ -24873,6 +24873,103 @@ class MT5Runner:
         # "live" / "closed_expected" are not feed failures.
         return False, ""
 
+    def _r_floor_extension_levels(self, pb, sig) -> list:
+        """Real levels beyond the declared targets for the
+        r_floor extension (owner live 2026-12-14: census
+        head_shoulders target 3659.45 sat on the same card
+        while the order refused at 1.47R).  Sources, each
+        named: census chart-pattern targets/necklines,
+        premium/discount range extremes, breaker/mitigation
+        block edges, active structural zones ahead, the
+        opposing zone.  Never invented; corrupt entries are
+        dropped by assess_r_floor's own validation.  Called
+        only on an r_floor refusal, so the census read costs
+        nothing on the normal path."""
+        out: list = []
+        try:
+            direction = int(sig.direction)
+        except Exception:  # noqa: BLE001 — no direction, no levels
+            return out
+        # Census on the playbook's own timeframe when named.
+        tf = None
+        lc = getattr(sig, "live_context", None) or {}
+        if isinstance(lc, dict):
+            tf = lc.get("tf") or lc.get("timeframe")
+        if not tf:
+            name = str(getattr(pb, "name", "") or "").lower()
+            for suffix, label in (("_m1", "M1"), ("_m5", "M5"),
+                                  ("_m15", "M15"),
+                                  ("_m30", "M30"),
+                                  ("_h1", "H1"), ("_h4", "H4"),
+                                  ("_d1", "D1")):
+                if name.endswith(suffix):
+                    tf = label
+                    break
+        try:
+            census = self._census_for_record(
+                intended_tf=tf or "H1",
+                actual_input_tf=tf, source="live_close") or {}
+        except Exception:  # noqa: BLE001 — absent census, zones still read
+            census = {}
+        patterns = (census.get("chart_patterns") or {})
+        if isinstance(patterns, dict):
+            rows = list(patterns.get("active") or [])
+            if isinstance(patterns.get("event"), dict):
+                rows.append(patterns["event"])
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                kind = str(row.get("kind") or "pattern")
+                status = str(row.get("status") or "")
+                if row.get("direction") in (direction, None):
+                    out.append((row.get("target"),
+                                f"census {kind} target"
+                                + (f" ({status})" if status
+                                   else "")))
+                out.append((row.get("neckline"),
+                            f"census {kind} neckline"))
+        pd_read = census.get("premium_discount") or {}
+        if isinstance(pd_read, dict):
+            for key in ("range_low", "range_high", "eq",
+                        "ote_low", "ote_high"):
+                out.append((pd_read.get(key),
+                            f"census premium/discount {key}"))
+        for family in ("breaker_blocks", "mitigation_blocks"):
+            section = census.get(family) or {}
+            if not isinstance(section, dict):
+                continue
+            for block in section.get("freshest") or []:
+                if not isinstance(block, dict):
+                    continue
+                for key in ("level", "top", "bottom"):
+                    out.append((block.get(key),
+                                f"census {family} {key}"))
+        try:
+            for zone in self._zone_dicts():
+                if zone.get("status", "active") != "active":
+                    continue
+                label = (f"structural zone "
+                         f"{zone.get('tf') or ''} "
+                         f"{zone.get('side') or ''}").strip()
+                out.append((zone.get("proximal")
+                            or zone.get("level"), label))
+        except Exception as exc:  # noqa: BLE001 — named, census levels stand
+            self._swallow_note(
+                'rfloor_zones',
+                'r_floor extension zone read (census levels '
+                'still offered)', exc)
+        try:
+            opp = self._opposing_dict(direction)
+            if opp:
+                out.append((opp.get("level"),
+                            "opposing structural zone"))
+        except Exception as exc:  # noqa: BLE001 — named, other sources stand
+            self._swallow_note(
+                'rfloor_opposing',
+                'r_floor extension opposing-zone read (other '
+                'levels still offered)', exc)
+        return out[:64]
+
     def _desk_evaluate_order(self, pb, sig, *, verdict=None,
                              score=None, signal_ctx=None):
         """Consolidated-desk evaluation for one order attempt.
@@ -25007,9 +25104,38 @@ class MT5Runner:
                 _risk_dist = abs(entry - stop)
                 if _samples and targets and _risk_dist > 0:
                     _med_spread = _samples[len(_samples) // 2]
-                    _attainable = (
-                        (float(targets[0]) - entry) * direction
-                        - _med_spread) / _risk_dist
+                    # Shared geometry verdict: the order path
+                    # plans to the first target clearing the
+                    # 1.50R floor (plan_further / extension),
+                    # so the desk's attainable R reads that
+                    # planned target, not a sub-floor TP1 the
+                    # trade will not plan to.
+                    _rs = [((float(t) - entry) * direction
+                            - _med_spread) / _risk_dist
+                           for t in targets]
+                    _attainable = next(
+                        (r for r in _rs if r >= 1.50), None)
+                    if _attainable is None:
+                        # Same extension map the order path
+                        # exhausts before refusing: if a real
+                        # level beyond clears, the desk reads
+                        # the planned geometry, not the
+                        # sub-floor first target.
+                        for _lvl, _src in \
+                                self._r_floor_extension_levels(
+                                    pb, sig):
+                            try:
+                                _r = ((float(_lvl) - entry)
+                                      * direction
+                                      - _med_spread) / _risk_dist
+                            except (TypeError, ValueError):
+                                continue
+                            if _r >= 1.50 and (
+                                    _attainable is None
+                                    or _r < _attainable):
+                                _attainable = _r
+                    if _attainable is None:
+                        _attainable = _rs[0]
             except Exception:  # noqa: BLE001 — unmeasured stays None
                 _attainable = None
             proposal = DeskProposal(
@@ -25865,6 +25991,38 @@ class MT5Runner:
                 entry_fill=_fill, stop=float(sig.invalidation),
                 direction=int(sig.direction), targets=_targets,
                 spread=_spread)
+            if _rf["decision"] == "refuse" \
+                    and _rf.get("first_target") is not None:
+                # Extension before refusal (owner live
+                # 2026-12-14): real structure/census/zone
+                # levels beyond the first target get their
+                # chance to clear the floor — the desk
+                # proposed this candidate, so the order path
+                # must exhaust the real level map before
+                # refusing what the desk proposed.
+                _ext = self._r_floor_extension_levels(pb, sig)
+                if _ext:
+                    _rf2 = _assess_r_floor(
+                        entry_fill=_fill,
+                        stop=float(sig.invalidation),
+                        direction=int(sig.direction),
+                        targets=_targets, spread=_spread,
+                        extension_levels=_ext)
+                    if _rf2["decision"] == "plan_further":
+                        _rf = _rf2
+                        stats["r_floor_extended"] = stats.get(
+                            "r_floor_extended", 0) + 1
+                        self.journal.log_note(
+                            f"mt5: r_floor extended {pb.name}: "
+                            f"{_rf['reason']}")
+                        if signal_ctx is not None:
+                            signal_ctx["r_floor_extension"] = {
+                                "planned_target":
+                                    _rf["planned_target"],
+                                "planned_net_r":
+                                    _rf["planned_net_r"],
+                                "source":
+                                    _rf.get("extension_source")}
             if _rf["decision"] == "refuse":
                 stats["gate_r_floor"] = stats.get(
                     "gate_r_floor", 0) + 1
@@ -25880,9 +26038,21 @@ class MT5Runner:
                 return
             if _rf["decision"] == "plan_further":
                 _planned = float(_rf["planned_target"])
-                _targets = [_planned] + [
+                _beyond = [
                     t for t in _targets
                     if (t - _planned) * int(sig.direction) > 0]
+                if _rf.get("extension_source"):
+                    # Ladder rungs sit >= 1.0R apart: a
+                    # declared target closer than one risk
+                    # multiple past the extension level is the
+                    # same level re-priced, not a new rung.
+                    _risk_dist = abs(
+                        _fill - float(sig.invalidation))
+                    _beyond = [
+                        t for t in _beyond
+                        if _risk_dist > 0 and abs(
+                            t - _planned) >= _risk_dist]
+                _targets = [_planned] + _beyond
                 stats["r_floor_replanned"] = stats.get(
                     "r_floor_replanned", 0) + 1
                 self.journal.log_note(

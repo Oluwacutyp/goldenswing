@@ -286,6 +286,32 @@ class DeskProposal:
         r = gain / dist
         return r if math.isfinite(r) and r <= _R_MAX else 0.0
 
+    def planned_r(self) -> float | None:
+        """The R the trade actually plans to: the furthest
+        sound rung.  The order path's r_floor gate plans
+        further when TP1 is sub-floor but a later rung clears
+        (shared_mechanisms plan_further / extension) — the
+        desk must read the same geometry verdict, not flag
+        tp1_below_floor on a ladder that plans past it
+        (owner live 2026-12-14: desk proposed, order path
+        refused, neither shared the other's geometry)."""
+        best = None
+        for v in (self.tp1, self.tp2, self.tp3):
+            if v is None or _pos(v) is None:
+                continue
+            if _fin(self.direction) not in (1.0, -1.0):
+                return 0.0
+            gain = (float(v) - float(self.entry)) \
+                * self.direction
+            dist = self.risk_distance
+            if dist <= 0 or gain <= 0 \
+                    or not math.isfinite(gain):
+                continue
+            r = gain / dist
+            if math.isfinite(r) and r <= _R_MAX:
+                best = r if best is None else max(best, r)
+        return best
+
     def degenerate_reason(self) -> str:
         """Why this proposal cannot be traded at all ('' = sound).
         Non-finite geometry compared False against every floor, so
@@ -368,7 +394,9 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
     if proposal.degenerate_reason():
         high.append("degenerate_geometry")
     _tp1_r = proposal.tp1_r()
-    if _tp1_r is not None and _tp1_r < R_FLOOR:
+    _planned_r = proposal.planned_r()
+    if _tp1_r is not None and _tp1_r < R_FLOOR and (
+            _planned_r is None or _planned_r < R_FLOOR):
         high.append("tp1_below_floor")
     # MEDIUM factors (each grounded — see module docstring).
     if proposal.in_killzone is not True:

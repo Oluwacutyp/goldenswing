@@ -66,6 +66,14 @@ LADDER_FRACTIONS = (0.50, 0.25, 0.25)
 #: multiples apart (hot_scalp ``min_ladder_step_r``).
 LADDER_MIN_STEP_R = 1.0
 
+#: Extension rescues only a MARGINAL floor miss: the first
+#: target must already pay within 0.25R of the floor (owner
+#: live 2026-12-14: 1.47R vs 1.50R).  A setup whose own
+#: target pays 0.94R (ticket 646323819) is not a near-miss —
+#: its thesis target does not pay, and planning it to an
+#: unrelated level would trade a different setup.
+EXTENSION_MIN_FIRST_R = R_FLOOR - 0.25
+
 
 def _num(value) -> float | None:
     """Finite real number or None.  Bool is not a price and a
@@ -123,9 +131,42 @@ def _net_r(*, attainable: float, stop: float, target: float,
     return net if math.isfinite(net) else 0.0
 
 
+def _extension_levels(values) -> list[tuple[float, str]]:
+    """Real levels beyond the declared targets, with provenance.
+
+    Each entry is ``(price, source)`` or a dict carrying
+    ``level``/``target``/``price`` + ``source``.  Corrupt
+    entries are dropped, never coerced: a string price, a bool,
+    NaN — none is a real level, and an invented extension
+    would trade geometry nobody measured.  A level without a
+    named source is dropped too: provenance is the point."""
+    if values is None or isinstance(values, (str, bytes, dict)):
+        return []
+    try:
+        seq = list(values)
+    except TypeError:
+        return []
+    out: list[tuple[float, str]] = []
+    for item in seq:
+        if isinstance(item, dict):
+            price = _price(item.get("level", item.get(
+                "target", item.get("price"))))
+            source = item.get("source")
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            price, source = _price(item[0]), item[1]
+        else:
+            continue
+        if price is None or not isinstance(source, str) \
+                or not source.strip():
+            continue
+        out.append((price, source.strip()))
+    return out
+
+
 def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                    targets, spread: float = 0.0,
-                   floor: float = R_FLOOR) -> dict:
+                   floor: float = R_FLOOR,
+                   extension_levels=()) -> dict:
     """The shared R-floor gate, on the ACTUAL fill.
 
     ``entry_fill`` is the fill reference price (the tick mid
@@ -149,6 +190,16 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
       first clearing target — the trade plans to it, not to the
       sub-floor first target);
     - ``"refuse"`` — no target ahead clears the floor;
+    ``extension_levels`` are real measured levels beyond the
+    declared targets (structure / census pattern targets /
+    zone levels, each with its source named — owner live
+    2026-12-14: first target 3664.44 paid 1.47R and refused
+    while the same card's census head_shoulders target
+    3659.45 sat unused).  When no declared target clears,
+    the nearest extension level beyond the first target that
+    clears the floor becomes the planned target
+    (``plan_further`` with ``extension_source`` named) —
+    the floor itself never moves, and no level is invented;
     - ``"unassessed"`` — no target lies ahead at all, so the
       floor cannot be measured (the caller journals it and
       proceeds — the family slices close this by declaring
@@ -229,12 +280,38 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                               f"{floor_f:.2f}R — planning to "
                               f"the further target {t:.2f} "
                               f"({net_r:.2f}R net) instead"}
+    # No declared target clears: extend to the nearest REAL
+    # level beyond the first target that does (owner live
+    # 2026-12-14).  The sub-floor first target is dropped as
+    # the planned rung exactly as in plan_further above, so
+    # ladder spacing is measured from the planned target.
+    extensions = sorted(
+        ((p, s) for p, s in _extension_levels(extension_levels)
+         if (p - first) * d > 0),
+        key=lambda ps: (ps[0] - attainable) * d) \
+        if first_r >= EXTENSION_MIN_FIRST_R else []
+    for price, source in extensions:
+        net_r = _net_r(attainable=attainable, stop=stop_f,
+                       target=price, direction=d, spread=spread_f)
+        if net_r >= floor_f:
+            return {"decision": "plan_further",
+                    "first_target": first, "first_net_r": first_r,
+                    "planned_target": price,
+                    "planned_net_r": net_r,
+                    "extension_source": source,
+                    "reason": f"r_floor: first target {first:.2f} "
+                              f"pays {first_r:.2f}R net < "
+                              f"{floor_f:.2f}R — extending to "
+                              f"the real level {price:.2f} "
+                              f"({source}, {net_r:.2f}R net) "
+                              f"instead of refusing"}
     return {"decision": "refuse", "first_target": first,
             "first_net_r": first_r, "planned_target": None,
             "planned_net_r": 0.0,
             "reason": f"r_floor: first target {first:.2f} pays "
                       f"{first_r:.2f}R net < {floor_f:.2f}R "
-                      f"and no further target clears the floor — "
+                      f"and no further target or real extension "
+                      f"level clears the floor — "
                       f"no trade at this target ({R_FLOOR_NOTE})"}
 
 
