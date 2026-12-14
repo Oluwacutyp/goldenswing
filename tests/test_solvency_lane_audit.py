@@ -174,7 +174,8 @@ def test_order_comment_sanitized_at_send_boundary():
                 FakeMT5.TRADE_ACTION_PENDING
             return NS(retcode=10008 if placed else 10009,
                       comment="done", order=4242,
-                      deal=4242, price=3733.88, volume=0.01)
+                      deal=4242, price=request.get("price", 3733.88),
+                      volume=request.get("volume", 0.01))
 
         def last_error(self):
             return getattr(self, "_last_error", (0, "ok"))

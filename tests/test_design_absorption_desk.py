@@ -172,7 +172,9 @@ def _today_journal(tmp_path):
     # NOTE: timezone.utc, NOT datetime.UTC — this file imports
     # the datetime CLASS, and the UTC alias lives on the
     # datetime MODULE, not the class.
-    today = datetime.now(timezone.utc).date().isoformat()
+    from goldenswing.live.market_hours import trading_day
+    today = (trading_day()
+             or datetime.now(timezone.utc).date()).isoformat()
     journal = TradeJournal(tmp_path / "today.jsonl")
     journal.append({"type": "open", "alert_id": "t1",
                     "instrument": "XAUUSD", "playbook": "fvg_limit",
@@ -228,8 +230,9 @@ def test_desk_handler_stale_guard_day_drops_drawdown(tmp_path):
     ctx = CommandContext(journal=journal, mt5_control=stale,
                          live_positions=[])
     res = MT5_COMMANDS["/desk"][1](ctx, [])
+    from goldenswing.live.market_hours import trading_day
     expect = render_desk_card(daily_recap_image_stats(
-        journal, datetime.now(timezone.utc).date(),
+        journal, trading_day() or datetime.now(timezone.utc).date(),
         vitals=dict(vitals, drawdown_pct=None), open_count=0))
     assert res.photo == expect
     fresh = _Ctrl(vitals=vitals, guard_day=today)

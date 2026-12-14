@@ -34,7 +34,7 @@ import pytest
 from goldenswing.execution.executor import OrderResult
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.execution.risk import gold_spec
-from goldenswing.live.market_hours import xauusd_market_open
+from goldenswing.live.market_hours import trading_day, xauusd_market_open
 from goldenswing.live.news import NewsCalendar, NewsExecution
 
 # --- the card ------------------------------------------------------
@@ -198,7 +198,7 @@ def _halted_state():
     belongs to its day and the day roll clears it (owner
     correction 2026-11-09), so a fixed 2026-12-04 state stops
     being halted the next morning."""
-    today = datetime.now(timezone.utc).date()
+    today = trading_day() or datetime.now(timezone.utc).date()
     return {"day": today.isoformat(), "day_start_balance": 59.28,
             "day_realized": 0.0,
             "week": today.strftime("%G-W%V"),

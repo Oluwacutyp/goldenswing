@@ -27419,7 +27419,7 @@ class MT5Runner:
         try:
             v = float(value)
         except (TypeError, ValueError, OverflowError):
-            return None
+            return None  # unconvertible level is absent, never 0
         return v if math.isfinite(v) and 0 < v <= 1e7 else None
 
     def _position_needs_protection(self, pos) -> bool:
