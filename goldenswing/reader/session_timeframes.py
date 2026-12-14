@@ -297,8 +297,20 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
     kept here so the reader/features layer needs no live import.
     NaT stays NaT."""
     idx = index
+    if isinstance(idx, pd.Series):
+        idx = pd.DatetimeIndex(idx)
     if not isinstance(idx, pd.DatetimeIndex):
-        idx = pd.to_datetime(idx, utc=True)
+        # Junk clock is absent: a scalar / string / number has no
+        # bars (an int read as epoch-ns fabricated 1970); a
+        # list-like coerces with unparseable entries as NaT.
+        if idx is None or isinstance(idx, (str, bytes, int, float)):
+            return pd.DatetimeIndex([])
+        try:
+            idx = pd.to_datetime(idx, utc=True, errors="coerce")
+        except (TypeError, ValueError):
+            return pd.DatetimeIndex([])
+        if not isinstance(idx, pd.DatetimeIndex):
+            return pd.DatetimeIndex([])
     if idx.tz is None:
         idx = idx.tz_localize(UTC)
     return (idx.tz_convert(NEW_YORK) + pd.Timedelta(hours=6)) \
@@ -321,7 +333,22 @@ def trading_day_ids(index) -> np.ndarray:
 def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
     """Instant (int64 ns UTC) a trading day completes: 17:00 ET
     on its key date (the daily close; reopen is 18:00)."""
+    if isinstance(keys, pd.Series):
+        keys = pd.DatetimeIndex(keys)
+    if not isinstance(keys, pd.DatetimeIndex):
+        if keys is None or isinstance(keys, (str, bytes, int, float)):
+            return np.empty(0, dtype=np.int64)
+        try:
+            keys = pd.to_datetime(keys, errors="coerce")
+        except (TypeError, ValueError):
+            return np.empty(0, dtype=np.int64)
+        if not isinstance(keys, pd.DatetimeIndex):
+            return np.empty(0, dtype=np.int64)
     close_wall = keys + pd.Timedelta(hours=17)
+    if close_wall.tz is not None:
+        # Already-aware keys: the wall date is the NY date.
+        close_wall = close_wall.tz_convert(NEW_YORK).tz_localize(None) \
+            + pd.Timedelta(hours=17)
     return close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8
 
 

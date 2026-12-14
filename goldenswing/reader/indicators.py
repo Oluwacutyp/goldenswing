@@ -11,7 +11,14 @@ def _column(df, name: str) -> pd.Series:
     if not isinstance(df, pd.DataFrame) or name not in df.columns:
         idx = df.index if isinstance(df, pd.DataFrame) else None
         return pd.Series(np.nan, index=idx, dtype=float)
-    return pd.to_numeric(df[name], errors="coerce").astype(float)
+    col = df[name]
+    # Duplicate column (ambiguous) / bool / complex / timedelta /
+    # datetime dtype is absent — to_numeric would crash on the
+    # duplicate and fabricate prices from the rest (True -> 1.0,
+    # complex discards its imaginary part, timedelta -> seconds).
+    if not isinstance(col, pd.Series) or col.dtype.kind in "bcmM":
+        return pd.Series(np.nan, index=df.index, dtype=float)
+    return pd.to_numeric(col, errors="coerce").astype(float)
 
 
 def _period(period, default: int) -> int:
@@ -68,6 +75,8 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
         values = np.asarray(values, dtype=float)
     except (TypeError, ValueError):
         return np.full(0, np.nan)
+    if values.ndim != 1:  # scalar / matrix / None is absent
+        return np.full(0, np.nan)
     n = len(values)
     out = np.full(n, np.nan)
     if n == 0:
@@ -91,8 +100,13 @@ def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
         values = np.asarray(values, dtype=float)
     except (TypeError, ValueError):
         return np.full(0, 50.0)
-    window = _period(window, 252)
+    if values.ndim != 1:  # scalar / matrix / None is absent
+        return np.full(0, 50.0)
     n = len(values)
+    # Window past the frame is exactly window == n (trailing
+    # all-history); clamping also stops a huge configured
+    # window allocating window-sized padding (OOM).
+    window = min(_period(window, 252), max(n, 1))
     out = np.full(n, 50.0)
     if n == 0:
         return out
@@ -127,7 +141,7 @@ def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
         a = np.asarray(atr_s, dtype=float)
     except (TypeError, ValueError):
         return np.full(len(body), np.nan)
-    if len(a) != len(body):
+    if a.ndim != 1 or len(a) != len(body):
         return np.full(len(body), np.nan)
     a = np.where(np.isfinite(a) & (a > 0), a, np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):

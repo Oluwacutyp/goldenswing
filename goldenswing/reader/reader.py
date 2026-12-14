@@ -106,14 +106,17 @@ class ReaderConfig:
         false forever.  Clean configs pass through unchanged."""
         d = ReaderConfig()
 
-        def _int(v, default, lo):
+        def _int(v, default, lo, hi=10_000_000):
             if isinstance(v, bool):
                 return default
             try:
                 iv = int(v)
             except (TypeError, ValueError, OverflowError):
                 return default
-            return iv if iv >= lo else default
+            # Cap: a huge window/period allocated frame-sized
+            # padding per unit (atr_pct_window=1e9 OOM-killed
+            # the reader); caps sit far past any real frame.
+            return min(iv, hi) if iv >= lo else default
 
         def _float(v, default, lo):
             if isinstance(v, bool):
@@ -126,22 +129,22 @@ class ReaderConfig:
 
         return replace(
             self,
-            fractal_n=_int(self.fractal_n, d.fractal_n, 1),
-            atr_period=_int(self.atr_period, d.atr_period, 1),
-            atr_pct_window=_int(self.atr_pct_window, d.atr_pct_window, 1),
-            range_lookback=_int(self.range_lookback, d.range_lookback, 1),
+            fractal_n=_int(self.fractal_n, d.fractal_n, 1, 1000),
+            atr_period=_int(self.atr_period, d.atr_period, 1, 100_000),
+            atr_pct_window=_int(self.atr_pct_window, d.atr_pct_window, 1, 1_000_000),
+            range_lookback=_int(self.range_lookback, d.range_lookback, 1, 1_000_000),
             displacement_min=_float(self.displacement_min,
                                     d.displacement_min, 0.0),
-            ob_search=_int(self.ob_search, d.ob_search, 0),
+            ob_search=_int(self.ob_search, d.ob_search, 0, 100_000),
             pool_merge_tol_atr=_float(self.pool_merge_tol_atr,
                                       d.pool_merge_tol_atr, 0.0),
             max_level_age=_int(self.max_level_age, d.max_level_age, 0),
             max_pool_age=_int(self.max_pool_age, d.max_pool_age, 0),
             disp_body_atr=_float(self.disp_body_atr, d.disp_body_atr, 0.0),
-            daily_fractal_n=_int(self.daily_fractal_n, d.daily_fractal_n, 1),
+            daily_fractal_n=_int(self.daily_fractal_n, d.daily_fractal_n, 1, 1000),
             daily_ema_period=_int(self.daily_ema_period,
-                                  d.daily_ema_period, 1),
-            daily_min_days=_int(self.daily_min_days, d.daily_min_days, 0),
+                                  d.daily_ema_period, 1, 100_000),
+            daily_min_days=_int(self.daily_min_days, d.daily_min_days, 0, 100_000),
             flip_max_age=_int(self.flip_max_age, d.flip_max_age, 0),
         )
 
@@ -180,6 +183,12 @@ class MarketReader:
             return []
         if any(c not in df.columns
                for c in ("open", "high", "low", "close")):
+            return []
+        if df.columns.duplicated().any() and any(
+                list(df.columns).count(c) > 1
+                for c in ("open", "high", "low", "close")):
+            # Duplicate OHLC column is ambiguous — absent,
+            # never a crash in _col / a guessed series.
             return []
         index = df.index
         if isinstance(index, pd.DatetimeIndex):
@@ -228,8 +237,13 @@ class MarketReader:
             s = df[name]
             # Numeric dtypes convert identically without the
             # to_numeric scan (perf3); anything else coerces.
+            if isinstance(s, pd.Series) and s.dtype.kind in "bcmM":
+                # bool/complex/timedelta/datetime prices are
+                # absent — coercion fabricated 1.0 / real part /
+                # seconds as prices.
+                return np.full(len(df), np.nan)
             if isinstance(s, pd.Series) \
-                    and s.dtype.kind in "fiub":
+                    and s.dtype.kind in "fiu":
                 return s.to_numpy(dtype=float)
             return pd.to_numeric(s, errors="coerce") \
                 .to_numpy(dtype=float)
@@ -640,9 +654,13 @@ class MarketReader:
         ``bar_day`` is the NY trading-day key (18:00 ET reopen)
         per bar — the real session candle, not a UTC fragment.
         """
-        if len(df) == 0:
+        if not isinstance(df, pd.DataFrame) or len(df) == 0 \
+                or bar_day is None or len(bar_day) != len(df) \
+                or any(c not in df.columns
+                       for c in ("open", "high", "low", "close")):
             return {}
-        cfg = cfg.sanitized()
+        cfg = cfg.sanitized() if isinstance(cfg, ReaderConfig) \
+            else ReaderConfig()
         # Last VALID close of the day: a corrupt final bar (NaN
         # after the seam) must not erase the day's close / EMA
         # tilt.  max/min already skip NaN; all-corrupt day = NaN.
@@ -745,13 +763,27 @@ class MarketReader:
         # external callers omit it and get the same sanitize.
         if cfg is None:
             cfg = self.cfg.sanitized()
+        swing_highs = swing_highs or []
+        swing_lows = swing_lows or []
+        pools = pools or []
+        fvgs = fvgs or []
+        obs = obs or []
+        if not (isinstance(atr_pct, (int, float))
+                and math.isfinite(atr_pct)):
+            atr_pct = 50.0  # absent reads neutral, never NaN state
         # Perf6: one partition pass over pools (order preserved,
         # so nsmallest/nlargest tie order is identical), instead
         # of two generator scans feeding the sort.
         _above_c: list = []
         _below_c: list = []
         for p in pools:
-            if p.swept_at is None and p.cleared_at is None:
+            if getattr(p, "swept_at", None) is None \
+                    and getattr(p, "cleared_at", None) is None \
+                    and isinstance(getattr(p, "price", None),
+                                   (int, float)) \
+                    and math.isfinite(p.price) \
+                    and isinstance(close, (int, float)) \
+                    and math.isfinite(close):
                 if p.price > close:
                     _above_c.append(p)
                 elif p.price < close:

@@ -58,7 +58,7 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
 def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
     names: list[str] = []
     kzs: list[bool] = []
-    if index is None:
+    if index is None or isinstance(index, (str, bytes)):
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
         # Vectorised hour buckets (perf3): session_of's exact
@@ -82,7 +82,11 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
             | ((hours >= 12) & (hours < 15))
         kz = kz & ~nat
         return names_arr.tolist(), kz.tolist()
-    for ts in index:
+    try:
+        iterator = iter(index)
+    except TypeError:
+        return names, kzs
+    for ts in iterator:
         n, k = session_of(ts)
         names.append(n)
         kzs.append(k)

@@ -206,15 +206,19 @@ class MarketState:
 
         if direction not in (1, -1) or isinstance(direction, bool):
             return None
-        if not (isinstance(self.close, (int, float))
+        if isinstance(self.close, bool) or not (
+                isinstance(self.close, (int, float))
                 and math.isfinite(self.close)):
             return None
         best: FairValueGap | None = None
         best_dist = float("inf")
-        for g in self.active_fvgs:
-            if g.direction != direction:
+        for g in self.active_fvgs or []:
+            if getattr(g, "direction", None) != direction:
                 continue
-            if not (math.isfinite(g.top) and math.isfinite(g.bottom)
+            if not (isinstance(g.top, (int, float))
+                    and isinstance(g.bottom, (int, float))
+                    and math.isfinite(g.top)
+                    and math.isfinite(g.bottom)
                     and g.top >= g.bottom):
                 continue
             if self.close > g.top:
@@ -232,15 +236,19 @@ class MarketState:
 
         if direction not in (1, -1) or isinstance(direction, bool):
             return None
-        if not (isinstance(self.close, (int, float))
+        if isinstance(self.close, bool) or not (
+                isinstance(self.close, (int, float))
                 and math.isfinite(self.close)):
             return None
         best: OrderBlock | None = None
         best_dist = float("inf")
-        for ob in self.active_obs:
-            if ob.direction != direction:
+        for ob in self.active_obs or []:
+            if getattr(ob, "direction", None) != direction:
                 continue
-            if not (math.isfinite(ob.top) and math.isfinite(ob.bottom)
+            if not (isinstance(ob.top, (int, float))
+                    and isinstance(ob.bottom, (int, float))
+                    and math.isfinite(ob.top)
+                    and math.isfinite(ob.bottom)
                     and ob.top >= ob.bottom):
                 continue
             if self.close > ob.top:
