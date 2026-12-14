@@ -26015,12 +26015,15 @@ class MT5Runner:
         if _intent is None and not is_layer:
             _intent = (getattr(sig, "execution_intent", None)
                        or execution_intent_for(pb.name, sig))
+        _spec = _spec_for(pb.name) if not is_layer else None
         kind, level, reason = select_order_type(
             direction=int(sig.direction), price=price,
             entry_ref=float(sig.entry_ref),
             zone=(verdict or {}).get("zone"), atr=float(sig.atr),
             urgency=_urgency, profile=_profile,
-            intent_family=(_intent or {}).get("family"))
+            intent_family=(_intent or {}).get("family"),
+            chase_skip_atr=float(
+                getattr(_spec, "chase_skip_atr", 0.0) or 0.0))
         if _intent is not None:
             self.journal.log_note(
                 f"mt5: execution intent {pb.name}: "

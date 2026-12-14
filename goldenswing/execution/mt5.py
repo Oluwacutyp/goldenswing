@@ -337,7 +337,8 @@ def select_order_type(*, direction: int, price: float,
                       atr: float = 0.0,
                       urgency: float | None = None,
                       profile: dict | None = None,
-                      intent_family: str | None = None
+                      intent_family: str | None = None,
+                      chase_skip_atr: float = 0.0
                       ) -> tuple[str, float, str]:
     """Setup-dependent order selection — the real-trader entry rule.
 
@@ -425,6 +426,28 @@ def select_order_type(*, direction: int, price: float,
             return ("invalid", 0.0,
                     f"zone failed: price {price:.2f} above POI "
                     f"top {top:.2f} (short)")
+    # QM chase adverse selection (qmchase measurement 2026-12-14,
+    # Dec-11 export, current geometry admission): QM candidates
+    # whose close already ran 0-0.25xATR past entry_ref rested a
+    # limit that filled on the immediate return against the
+    # displacement — bucket mean -0.294R placed (n=338); skipping
+    # the bucket took QM -0.018R -> +0.054R per candidate, both
+    # halves positive, beating bucket-market (+0.004R) and every
+    # chase cap. Beyond 0.25xATR the retest limit is a genuine
+    # return after displacement (+0.055R/+0.048R buckets) and
+    # stays. Declared per playbook (PlaybookSpec.chase_skip_atr);
+    # 0 disables. Limit thesis only — market thesis has its cap.
+    if intent_family != "market" \
+            and _finite_positive(chase_skip_atr) \
+            and _finite_positive(atr):
+        _chase = direction * (float(price) - float(entry_ref))
+        if 0.0 < _chase <= float(chase_skip_atr) * float(atr):
+            return ("invalid", 0.0,
+                    (f"chase skip: price {price:.2f} already "
+                     f"{_chase:.2f} past entry {entry_ref:.2f} "
+                     f"(0-{float(chase_skip_atr):.2f} ATR adverse-"
+                     "selection bucket, qmchase measured) — no "
+                     "order, never rest a limit into the return"))
     if abs(float(price) - float(entry_ref)) <= tol:
         # At-or-better: market (a better fill than POI is not
         # chasing).  Past POI on the wrong side: the move already

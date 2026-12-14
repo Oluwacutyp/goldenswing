@@ -331,6 +331,12 @@ class PlaybookSpec:
     #: which declares "market" below (its definition enters on the
     #: reclaim bar's close).
     entry_thesis: str = "limit"
+    #: QM chase adverse-selection skip (qmchase 2026-12-14):
+    #: >0 = refuse admission when price already ran
+    #: 0..chase_skip_atr xATR past entry_ref (the at-level
+    #: wrong-side bucket whose resting limit fills on the
+    #: immediate return). QM family declares 0.25; 0 disables.
+    chase_skip_atr: float = 0.0
     #: Step 16 (owner rulings 2026-10-30 §3): the playbook's declared
     #: FLIP PREMISE — the premise, in the playbook's own words, that
     #: an asymmetry structure flip (a close through the last
@@ -449,6 +455,12 @@ class PlaybookSpec:
                 or self.validity_bars <= 0:
             raise ValueError(
                 f"{self.name}: validity_bars must be a positive int")
+        if isinstance(self.chase_skip_atr, bool) \
+                or not isinstance(self.chase_skip_atr, (int, float)) \
+                or not (0.0 <= float(self.chase_skip_atr) <= 2.0):
+            raise ValueError(
+                f"{self.name}: chase_skip_atr "
+                f"{self.chase_skip_atr!r}")
         if self.entry_thesis not in ("limit", "market"):
             raise ValueError(
                 f"{self.name}: entry_thesis {self.entry_thesis!r}")
@@ -518,7 +530,7 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  chart_studies=("atr_band",), reversal=True),
     PlaybookSpec("range_qm", RangeQMPlaybook,
                  "H4", ROUTE_RANGE_H4_H1, refinement_tf="H1", trigger_tf="H1",
-                 chart_studies=("atr_band",), reversal=True),
+                 chart_studies=("atr_band",), reversal=True, chase_skip_atr=0.25),
     PlaybookSpec("range_mean_reversion", RangeMeanReversionPlaybook,
                  "H4", ROUTE_RANGE_H4_H1, refinement_tf="H1", trigger_tf="H1",
                  chart_studies=("atr_band",), reversal=True),
@@ -675,23 +687,23 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # their own frames (M5 closes / D1 closes).  They are NOT in
     # the H1 roster — feeding them H1 bars was the qm_m5 defect.
     PlaybookSpec("qm_m5", QMM5Playbook, "M5", ROUTE_NATIVE,
-                 management_horizon="scalp", reversal=True),
+                 management_horizon="scalp", reversal=True, chase_skip_atr=0.25),
     # Consolidated desk (owner order 2026-12-11): the reference
     # bot's QM M15, M15 QM Daily and Levels H4 SUP Buy M15.  All
     # LIVE on the demo (no-shadow order 2026-12-10) — unmeasured,
     # forward live-demo performance is the measurement.
     PlaybookSpec("qm_m15", QMM15Playbook, "M15", ROUTE_NATIVE,
-                 management_horizon="scalp", reversal=True),
+                 management_horizon="scalp", reversal=True, chase_skip_atr=0.25),
     PlaybookSpec("qm_m15_daily", QMM15DailyPlaybook, "M15",
                  ROUTE_NATIVE, management_horizon="intraday",
-                 reversal=True),
+                 reversal=True, chase_skip_atr=0.25),
     PlaybookSpec("levels_h4_sup_buy", LevelsH4SupBuyPlaybook,
                  "H4", ROUTE_NATIVE, trigger_tf="M15",
                  management_horizon="intraday", reversal=True),
     PlaybookSpec("qm_d1", QMD1Playbook, "D1", ROUTE_NATIVE,
-                 management_horizon="swing", reversal=True),
+                 management_horizon="swing", reversal=True, chase_skip_atr=0.25),
     PlaybookSpec("levels_qm", LevelsQMPlaybook, "M15", ROUTE_NATIVE,
-                 management_horizon="intraday", reversal=True),
+                 management_horizon="intraday", reversal=True, chase_skip_atr=0.25),
     # FvgGold entry shape on M15 (adopted 2026-12-11, A/B
     # gs-fvg-ab-verify): FVG limit at the gap edge, stop beyond
     # the same edge, 1.5R target, BE at +0.5 ATR, pending expiry
@@ -867,13 +879,13 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     # exp above base. Registry 109 -> 112.
     PlaybookSpec("qm_m5_hier", QmM5HierPlaybook,
                  "M5", ROUTE_NATIVE,
-                 management_horizon="scalp", reversal=True),
+                 management_horizon="scalp", reversal=True, chase_skip_atr=0.25),
     PlaybookSpec("qm_m15_hier", QmM15HierPlaybook,
                  "M15", ROUTE_NATIVE,
-                 management_horizon="scalp", reversal=True),
+                 management_horizon="scalp", reversal=True, chase_skip_atr=0.25),
     PlaybookSpec("qm_m15_daily_hier", QmM15DailyHierPlaybook,
                  "M15", ROUTE_NATIVE,
-                 management_horizon="intraday", reversal=True),
+                 management_horizon="intraday", reversal=True, chase_skip_atr=0.25),
     # Weakest lane 2026-12-12: fvg_limit earns only on H4
     # (+0.077R n=79 halves +0.006/+0.147 gate-passing;
     # H1/M15 negative).  Registry 64 -> 65.
@@ -910,7 +922,7 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  management_horizon="intraday"),
     PlaybookSpec("qm_m5_hier_m1", QmM5HierM1Playbook,
                  "M5", ROUTE_NATIVE,
-                 management_horizon="intraday"),
+                 management_horizon="intraday", chase_skip_atr=0.25),
     PlaybookSpec("owner_shape_ha_hier",
                  OwnerShapeHaHierPlaybook,
                  "M5", ROUTE_NATIVE,
