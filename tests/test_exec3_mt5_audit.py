@@ -59,7 +59,7 @@ def _scripted(fake, res):
 def _pos(**kw):
     base = {"ticket": 5001, "symbol": "XAUUSD", "type": 0, "volume": 0.10,
                 "price_open": 2000.30, "sl": 1990.0, "tp": 2020.0,
-                "magic": 260101, "comment": "GS:T1", "time": 1700000000}
+                "magic": 260101, "comment": "GS_T1", "time": 1700000000}
     base.update(kw)
     return NS(**base)
 
@@ -67,7 +67,7 @@ def _pos(**kw):
 def _pend(**kw):
     base = {"ticket": 6001, "symbol": "XAUUSD", "type": 2,
                 "price_open": 1995.0, "volume_current": 0.10,
-                "sl": 1985.0, "tp": 2020.0, "magic": 260101, "comment": "GS:T1"}
+                "sl": 1985.0, "tp": 2020.0, "magic": 260101, "comment": "GS_T1"}
     base.update(kw)
     return NS(**base)
 
@@ -706,7 +706,7 @@ def _deal_req(**kw):
     base = {"action": FakeMT5.TRADE_ACTION_DEAL, "symbol": "XAUUSD",
                 "volume": 0.10, "type": FakeMT5.ORDER_TYPE_BUY,
                 "price": 2000.30, "sl": 1990.0, "tp": 2020.0, "deviation": 20,
-                "magic": 260101, "comment": "GS:T1",
+                "magic": 260101, "comment": "GS_T1",
                 "type_time": FakeMT5.ORDER_TIME_GTC,
                 "type_filling": FakeMT5.ORDER_FILLING_IOC}
     base.update(kw)

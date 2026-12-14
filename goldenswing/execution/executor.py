@@ -254,7 +254,7 @@ class PendingOrder:
     price (the POI entry level).  A pending order is NOT a position:
     it has no entry price and no P&L until it fills, at which point
     the broker turns it into a position carrying the same
-    ``alert_id`` (via the ``GS:<alert_id>`` comment)."""
+    ``alert_id`` (via the ``GS_<identity>`` comment)."""
 
     ticket: int
     symbol: str

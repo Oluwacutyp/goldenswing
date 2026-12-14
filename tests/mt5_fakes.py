@@ -239,7 +239,7 @@ class FakeMT5:
     def fill_pending(self, ticket, price):
         """Simulate the broker filling a pending order: the order
         leaves orders_get and a position with the same comment
-        (GS:<alert_id>) appears — exactly what the runner's
+        (GS_<identity>) appears — exactly what the runner's
         reconcile uses to recognise a fill.  Returns True on fill."""
         for o in list(self.orders_store):
             if o.ticket == ticket:
@@ -271,7 +271,9 @@ class FakeMT5:
         "action", "symbol", "volume", "type", "price", "stoplimit",
         "sl", "tp", "deviation", "magic", "comment", "type_time",
         "type_filling", "position", "order", "expiration"})
-    _COMMENT_RE = re.compile(r"^[A-Za-z0-9_:\-]{0,31}$")
+    # Strictest terminal-safe shape (2026-12-14 live:
+    # 31-char colon/hyphen comment rejected).
+    _COMMENT_RE = re.compile(r"^[A-Za-z0-9_]{0,24}$")
 
     @staticmethod
     def _is_int(v):

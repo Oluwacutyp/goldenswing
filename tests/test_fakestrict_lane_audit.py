@@ -25,7 +25,7 @@ def _deal(**kw):
         "tp": 2030.00,
         "deviation": 20,
         "magic": 260101,
-        "comment": "GS:T1",
+        "comment": "GS_T1",
         "type_time": FakeMT5.ORDER_TIME_GTC,
         "type_filling": FakeMT5.ORDER_FILLING_IOC,
     }
@@ -59,7 +59,8 @@ def test_valid_deal_and_pending_still_accepted():
 @pytest.mark.parametrize("comment", [
     "MT5-qm_m5_hier-2026-12-13 23:25:00+00:00",  # live root cause
     "has space", "plus+sign", "dot.name", "slash/name",
-    "x" * 32, 123, None, "emoji-\U0001f7e2",
+    "x" * 25, 123, None, "emoji-\U0001f7e2",
+    "GS:MT5-bpr_hier_m1-2026-12-14-1",  # 2026-12-14 live root
 ])
 def test_invalid_comment_refused_like_terminal(comment):
     _assert_invalid(FakeMT5(), _deal(comment=comment), "comment")
@@ -67,7 +68,7 @@ def test_invalid_comment_refused_like_terminal(comment):
 
 def test_comment_at_limit_accepted():
     fake = FakeMT5()
-    assert fake.order_send(_deal(comment="A" * 31)) is not None
+    assert fake.order_send(_deal(comment="A" * 24)) is not None
 
 
 @pytest.mark.parametrize("filling", [
@@ -182,7 +183,7 @@ def _seed_position(fake):
     fake.positions_store.append(SimpleNamespace(
         ticket=777, symbol="XAUUSD", type=FakeMT5.POSITION_TYPE_BUY,
         volume=0.10, price_open=2000.30, sl=1990.0, tp=2030.0,
-        magic=260101, comment="GS:T1", time=0))
+        magic=260101, comment="GS_T1", time=0))
 
 
 def test_modify_sltp_validated():

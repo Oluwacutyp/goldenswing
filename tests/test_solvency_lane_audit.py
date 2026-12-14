@@ -153,7 +153,7 @@ def test_order_comment_sanitized_at_send_boundary():
     # Live root cause 2026-12-13: qm_m5_hier order_send returned
     # None, last_error (-2, 'Invalid "comment" argument') — the
     # alert_id carries a timestamp with spaces/colons/plus.
-    # Fake MT5 enforcing MT5 comment rules (<=31, restricted
+    # Fake MT5 enforcing MT5 comment rules (<=24, strict
     # charset) on market, pending and close sends.
     import re
     from types import SimpleNamespace as NS
@@ -166,10 +166,14 @@ def test_order_comment_sanitized_at_send_boundary():
     class CommentStrictMT5(FakeMT5):
         def order_send(self, request):
             comment = request.get("comment", "")
-            if not re.fullmatch(r"[A-Za-z0-9_:\-]{0,31}", comment):
+            if not re.fullmatch(r"[A-Za-z0-9_]{0,24}", comment):
                 self._last_error = (-2, 'Invalid "comment" argument')
                 return None
-            return NS(retcode=10009, comment="done", order=4242,
+            # Pending rests (10008 PLACED); market fills (10009).
+            placed = request.get("action") == \
+                FakeMT5.TRADE_ACTION_PENDING
+            return NS(retcode=10008 if placed else 10009,
+                      comment="done", order=4242,
                       deal=4242, price=3733.88, volume=0.01)
 
         def last_error(self):

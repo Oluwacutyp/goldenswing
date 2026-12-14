@@ -122,26 +122,42 @@ _RETCODE_TO_REASON = {
 }
 
 
-def safe_order_comment(raw) -> str:
-    """MT5 comment, guaranteed valid: <=31 chars, restricted
-    charset [A-Za-z0-9_:-].
+#: Strictest terminal-safe comment shape.  Live root cause
+#: 2026-12-14: 'GS:MT5-bpr_hier_m1-2026-12-14-1' (31 chars,
+#: colon+hyphens) was rejected (-2, 'Invalid "comment" argument')
+#: even though the prior sanitizer allowed [A-Za-z0-9_:-] <=31 —
+#: the colon and/or the length is beyond this terminal.  Only
+#: alphanumerics+underscore, <=24, ever reaches order_send now.
+_COMMENT_MAX = 24
 
-    Live root cause 2026-12-13: alert_ids carry bar timestamps
-    ("MT5-qm_m5_hier-2026-12-13 23:25:00+00:00"); the comment
-    built from one contains spaces/colons/plus and order_send
-    returns None with last_error (-2, 'Invalid "comment"
-    argument') — every such order died as order.unknown_broker
-    before reaching the broker.  Sanitizing is deterministic
-    (invalid char -> '-'), so playbook identity stays
-    recoverable from the comment prefix and the journal holds
-    the full alert_id mapping."""
+
+def safe_order_comment(raw) -> str:
+    """MT5 comment, strictest terminal-safe shape: <=24 chars,
+    [A-Za-z0-9_] only, deterministic.
+
+    'GS:MT5-bpr_hier_m1-2026-12-14-1' -> 'GS_bpr_hier_m1_2_<hash6>':
+    invalid chars become '_', the redundant MT5_ infix drops so
+    the playbook name survives whole, and an over-long identity
+    keeps a 17-char prefix plus a 6-char hash of the full raw
+    text (distinct alert_ids stay distinct; the journal holds
+    the full alert_id mapping)."""
     # A non-string comment (bytes/dict/…) is a corrupt shape, not
     # text to stringify into the broker request.
-    text = raw if isinstance(raw, str) and raw else "GS"
+    if not isinstance(raw, str) or not raw:
+        return "GS"
     cleaned = "".join(
-        ch if ch.isascii() and (ch.isalnum() or ch in "_:-")
-        else "-" for ch in text)
-    return cleaned[:31] or "GS"
+        ch if ch.isascii() and (ch.isalnum() or ch == "_")
+        else "_" for ch in raw)
+    while "__" in cleaned:
+        cleaned = cleaned.replace("__", "_")
+    cleaned = cleaned.strip("_") or "GS"
+    if cleaned.startswith("GS_MT5_"):
+        cleaned = "GS_" + cleaned[len("GS_MT5_"):]
+    if len(cleaned) <= _COMMENT_MAX:
+        return cleaned
+    import hashlib
+    digest = hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
+    return f"{cleaned[:17].rstrip('_')}_{digest[:6]}"
 
 
 def broker_reason_code(retcode) -> str:
@@ -217,12 +233,27 @@ def _symbol_of(value) -> str | None:
 
 
 def _alert_id_of(comment) -> str:
-    """GS:<alert_id> identity from a broker comment.  A non-string
-    comment (bytes) loses identity — the row is kept, the identity
-    is absent, never decoded/stringified into a guess."""
-    if isinstance(comment, str) and comment.startswith("GS:"):
+    """GS_<identity> (legacy GS:<alert_id>) from a broker comment.
+    A non-string comment (bytes) loses identity — the row is kept,
+    the identity is absent, never decoded/stringified into a
+    guess."""
+    if isinstance(comment, str) and comment[:3] in ("GS:", "GS_"):
         return comment[3:]
     return ""
+
+
+def _invalid_comment_error(mt5) -> str | None:
+    """The terminal's invalid-comment last_error text, else None.
+    Total: a raising/missing last_error is not evidence."""
+    try:
+        err = mt5.last_error()
+    except Exception:  # noqa: BLE001 — diagnostic only
+        return None
+    if isinstance(err, (tuple, list)) and len(err) >= 2 \
+            and isinstance(err[1], str) \
+            and 'Invalid "comment" argument' in err[1]:
+        return str(err)
+    return None
 
 
 def _res_comment(res) -> str:
@@ -916,6 +947,34 @@ class MT5Executor(Executor):
                     else "order.invalid_price")
         return None
 
+    def _order_send(self, mt5, request: dict):
+        """(res, note, exc): one order_send, plus the comment
+        retry.  If the terminal rejects the comment itself
+        (None + (-2, 'Invalid "comment" argument') — a LOCAL
+        validation failure, the order definitively did not
+        execute), resend ONCE with the minimal comment 'GS' so a
+        comment shape never kills a qualified trade again
+        (2026-12-14 bpr_hier_m1).  The note rides the result
+        message into the journal.  Any other None/raise is an
+        unknown outcome and is NEVER resent."""
+        try:
+            res = mt5.order_send(request)
+        except Exception as exc:  # noqa: BLE001 — caller shapes it
+            return None, "", exc
+        if _retcode_of(res) is not None:
+            return res, "", None
+        err = _invalid_comment_error(mt5)
+        comment = request.get("comment")
+        if err is None or comment in (None, "GS"):
+            return res, "", None
+        try:
+            res = mt5.order_send(dict(request, comment="GS"))
+        except Exception as exc:  # noqa: BLE001
+            return None, (f"comment {comment!r} rejected "
+                          f"({err}); retry with 'GS' raised"), exc
+        return res, (f"comment {comment!r} rejected ({err}); "
+                     f"resent once with minimal comment 'GS'"), None
+
     def _send_with_fillings(self, base: dict) -> OrderResult:
         """Market DEAL send (open or close) with filling retries.
         Accepted retcodes are DEAL's own {10009, 10010}: PLACED
@@ -935,9 +994,9 @@ class MT5Executor(Executor):
         last: OrderResult | None = None
         for filling in self._filling_modes(base["symbol"]):
             request = dict(base, type_filling=filling)
-            try:
-                res = mt5.order_send(request)
-            except Exception as exc:  # noqa: BLE001 — outcome
+            res, note, exc = self._order_send(mt5, request)
+            suffix = f" | {note}" if note else ""
+            if exc is not None:  # outcome
                 # UNKNOWN: the send may have executed before the
                 # failure.  Never raise into a caller retry and
                 # never resend; reconcile against positions.
@@ -945,7 +1004,7 @@ class MT5Executor(Executor):
                     False, message=f"order_send raised "
                                   f"{type(exc).__name__}: {exc} — "
                                   f"outcome unknown, reconcile "
-                                  f"against positions",
+                                  f"against positions{suffix}",
                     reason_code="order.unknown_broker")
             retcode = _retcode_of(res)
             if retcode is None:
@@ -957,7 +1016,8 @@ class MT5Executor(Executor):
                     False, message=f"order_send returned no sane "
                                   f"retcode ({getattr(res, 'retcode', None)!r}): "
                                   f"last_error={_last_error(mt5)} "
-                                  f"request={request} result={res!r}",
+                                  f"request={request} result={res!r}"
+                                  f"{suffix}",
                     reason_code="order.unknown_broker")
             if retcode in _DONE_DEAL:
                 order_raw = getattr(res, "order", None)
@@ -985,24 +1045,26 @@ class MT5Executor(Executor):
                                 f"volume {getattr(res, 'volume', None)!r} "
                                 f"vs requested {requested!r}) — "
                                 f"outcome unknown, reconcile "
-                                f"against positions",
+                                f"against positions{suffix}",
                         retcode=retcode,
                         reason_code="order.unknown_broker")
                 return OrderResult(
                     True, ticket=ticket, price=price, volume=volume,
-                    message=_res_comment(res) or "done",
+                    message=(_res_comment(res) or "done") + suffix,
                     retcode=retcode)
             if retcode in _DONE_PENDING:
                 return OrderResult(
                     False, ticket=_ticket_of(getattr(res, "order", None)),
                     message=f"retcode {retcode} (placed) on a "
                             f"market DEAL — outcome unknown, "
-                            f"reconcile against positions/orders",
+                            f"reconcile against positions/orders"
+                            f"{suffix}",
                     retcode=retcode,
                     reason_code="order.unknown_broker")
             last = OrderResult(
                 False, price=_num_or_zero(getattr(res, "price", None)),
-                message=f"retcode {retcode}: {_res_comment(res)}",
+                message=f"retcode {retcode}: {_res_comment(res)}"
+                        f"{suffix}",
                 retcode=retcode,
                 reason_code=broker_reason_code(retcode))
             if retcode not in _RETRY_FILLING:
@@ -1147,7 +1209,7 @@ class MT5Executor(Executor):
         if refusal is not None:
             return refusal
         comment = (f"GS:{request.alert_id}" if request.alert_id
-                   else "GS")[:31]
+                   else "GS")
         base = {
             "action": self._const(mt5, "TRADE_ACTION_DEAL"),
             "symbol": symbol,
@@ -1254,7 +1316,7 @@ class MT5Executor(Executor):
             (-1, "stop"): self._const(mt5, "ORDER_TYPE_SELL_STOP"),
         }[(1 if request.direction > 0 else -1, kind)]
         comment = (f"GS:{request.alert_id}" if request.alert_id
-                   else "GS")[:31]
+                   else "GS")
         base = {
             "action": self._const(mt5, "TRADE_ACTION_PENDING"),
             "symbol": symbol,
@@ -1274,14 +1336,14 @@ class MT5Executor(Executor):
             # order.unknown_broker (qm_m5 live case 2026-12-13).
             "type_filling": self._const(mt5, "ORDER_FILLING_RETURN"),
         }
-        try:
-            res = mt5.order_send(base)
-        except Exception as exc:  # noqa: BLE001 — unknown outcome
+        res, note, exc = self._order_send(mt5, base)
+        suffix = f" | {note}" if note else ""
+        if exc is not None:  # unknown outcome
             return OrderResult(
                 False, message=f"order_send raised "
                                f"{type(exc).__name__}: {exc} — "
                                f"outcome unknown, reconcile "
-                               f"against orders_get",
+                               f"against orders_get{suffix}",
                 reason_code="order.unknown_broker")
         retcode = _retcode_of(res)
         if retcode is None:
@@ -1289,7 +1351,8 @@ class MT5Executor(Executor):
                 False, message=f"order_send returned no sane "
                                f"retcode ({getattr(res, 'retcode', None)!r}): "
                                f"last_error={_last_error(mt5)} "
-                               f"request={base} result={res!r}",
+                               f"request={base} result={res!r}"
+                               f"{suffix}",
                 reason_code="order.unknown_broker")
         if retcode in _DONE_PENDING:
             ticket = _ticket_of(getattr(res, "order", None))
@@ -1304,7 +1367,7 @@ class MT5Executor(Executor):
             return OrderResult(
                 True, ticket=ticket,
                 price=price, volume=float(request.volume),
-                message=_res_comment(res) or "placed",
+                message=(_res_comment(res) or "placed") + suffix,
                 retcode=retcode)
         if retcode in _DONE_DEAL:
             # DONE on a pending means it FILLED, not that it is
@@ -1315,12 +1378,13 @@ class MT5Executor(Executor):
                 price=price,
                 message=f"retcode {retcode} (done) on a pending "
                         f"order — filled-unknown, reconcile "
-                        f"against positions",
+                        f"against positions{suffix}",
                 retcode=retcode,
                 reason_code="order.unknown_broker")
         return OrderResult(
             False, price=price,
-            message=f"retcode {retcode}: {_res_comment(res)}",
+            message=f"retcode {retcode}: {_res_comment(res)}"
+                    f"{suffix}",
             retcode=retcode,
             reason_code=broker_reason_code(retcode))
 
@@ -1440,16 +1504,15 @@ class MT5Executor(Executor):
                                f"{ticket!r} is not a positive integer",
                 reason_code="order.invalid_request")
         mt5 = self._lib()
-        try:
-            res = mt5.order_send({
-                "action": self._const(mt5, "TRADE_ACTION_REMOVE"),
-                "order": ticket_i})
-        except Exception as exc:  # noqa: BLE001 — unknown outcome;
-            # the caller reconciles fill-vs-cancel either way.
+        res, note, exc = self._order_send(mt5, {
+            "action": self._const(mt5, "TRADE_ACTION_REMOVE"),
+            "order": ticket_i})
+        suffix = f" | {note}" if note else ""
+        if exc is not None:  # unknown outcome; caller reconciles
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"cancel send raised "
-                        f"{type(exc).__name__}: {exc}",
+                        f"{type(exc).__name__}: {exc}{suffix}",
                 reason_code="order.unknown_broker")
         retcode = _retcode_of(res)
         if retcode is None:
@@ -1457,11 +1520,12 @@ class MT5Executor(Executor):
                 False, ticket=ticket_i,
                 message=f"order_send returned no sane retcode "
                         f"({getattr(res, 'retcode', None)!r}): "
-                        f"{_last_error(mt5)}",
+                        f"{_last_error(mt5)}{suffix}",
                 reason_code="order.unknown_broker")
         if retcode in _DONE_REMOVE:
             return OrderResult(True, ticket=ticket_i,
-                               message=_res_comment(res) or "removed",
+                               message=(_res_comment(res)
+                                        or "removed") + suffix,
                                retcode=retcode)
         if retcode in _DONE_PENDING + _DONE_DEAL:
             return OrderResult(
@@ -1564,19 +1628,19 @@ class MT5Executor(Executor):
                             f"{float(request['tp']):.2f} not on "
                             f"the profit side of entry {entry:.2f}",
                     reason_code="order.invalid_stops")
-        try:
-            res = mt5.order_send(request)
-        except Exception as exc:  # noqa: BLE001 — unknown outcome
+        res, note, exc = self._order_send(mt5, request)
+        suffix = f" | {note}" if note else ""
+        if exc is not None:  # unknown outcome
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify send raised "
-                        f"{type(exc).__name__}: {exc}",
+                        f"{type(exc).__name__}: {exc}{suffix}",
                 reason_code="order.unknown_broker")
         retcode = _retcode_of(res)
         if retcode in _DONE_SLTP:
             return OrderResult(
                 True, ticket=ticket_i,
-                message=_res_comment(res) or "done",
+                message=(_res_comment(res) or "done") + suffix,
                 retcode=retcode)
         if retcode is not None \
                 and retcode in _DONE_PENDING + _DONE_DEAL:
@@ -1590,7 +1654,8 @@ class MT5Executor(Executor):
         return OrderResult(
             False, ticket=ticket_i,
             message=f"modify failed: "
-                    f"{_last_error(mt5) if retcode is None else _res_comment(res)}",
+                    f"{_last_error(mt5) if retcode is None else _res_comment(res)}"
+                    f"{suffix}",
             retcode=retcode,
             reason_code=broker_reason_code(retcode))
 

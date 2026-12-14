@@ -11248,12 +11248,18 @@ class MT5Runner:
         (``MT5-<pb>-2026-12-12 10:00:00+00:00``) contain dashes,
         so splitting on the last dash invents a playbook that
         does not exist (resume lane)."""
-        if not alert_id or not alert_id.startswith("MT5-"):
+        if not alert_id:
             return ""
         from .playbook_registry import PLAYBOOK_NAMES
-        rest = alert_id[4:]
+        if alert_id.startswith("MT5-"):
+            rest = alert_id[4:]
+            hits = [n for n in PLAYBOOK_NAMES
+                    if rest == n or rest.startswith(n + "-")]
+            return max(hits, key=len) if hits else ""
+        # Broker-comment identity (GS_<playbook>_..._hash, the
+        # strict <=24 comment shape): playbook name leads.
         hits = [n for n in PLAYBOOK_NAMES
-                if rest == n or rest.startswith(n + "-")]
+                if alert_id == n or alert_id.startswith(n + "_")]
         return max(hits, key=len) if hits else ""
 
     @staticmethod

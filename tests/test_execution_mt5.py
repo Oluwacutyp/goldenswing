@@ -82,7 +82,7 @@ def test_place_order_request_shape_and_filling_fallback():
     assert req["type"] == FakeMT5.ORDER_TYPE_BUY
     assert req["price"] == pytest.approx(2000.30)         # the ASK
     assert req["sl"] == pytest.approx(1990.0)
-    assert req["comment"] == "GS:T1"
+    assert req["comment"] == "GS_T1"
     assert req["magic"] == 260101
 
 
