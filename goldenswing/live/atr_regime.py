@@ -177,8 +177,20 @@ def remaining_time_stop(elapsed_h1: int, new_total_h1: int) -> int:
     """Remaining time-stop after an in-trade ATR jump: max(1,
     new_total - elapsed).  0 means the stop already passed
     the new total -> exit at the next tick."""
-    elapsed_h1 = finite_or(elapsed_h1, float("inf")) \
-        if not isinstance(elapsed_h1, bool) else float("inf")
+    # Unmeasured elapsed is not zero elapsed: finite_or's inf
+    # default is itself non-finite and collapses to 0.0, which
+    # handed back the full stop (battery13).  Corrupt elapsed
+    # means the stop is treated as already passed.
+    import math
+    if isinstance(elapsed_h1, bool) \
+            or not isinstance(elapsed_h1, (int, float)):
+        return 0
+    try:
+        elapsed_h1 = float(elapsed_h1)
+    except OverflowError:
+        return 0
+    if not math.isfinite(elapsed_h1):
+        return 0
     new_total_h1 = finite_or(new_total_h1, 0) \
         if not isinstance(new_total_h1, bool) else 0
     elapsed_h1 = max(elapsed_h1, 0.0)

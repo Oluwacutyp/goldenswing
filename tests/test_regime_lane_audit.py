@@ -144,4 +144,7 @@ def test_session_multiplier_capped_and_typed():
     now = datetime(2026, 12, 11, 15, tzinfo=timezone.utc)
     assert session_multiplier(now, {"overlap": 100.0}) == 2.0
     assert session_multiplier(now, "nope") == 1.2
-    assert session_multiplier(now, {"overlap": NAN}) == 1.0
+    # exec3: supplied-but-unreadable multiplier falls back to
+    # the session default (overlap 1.2), never 1.0 — junk for
+    # "off" reading 1.0 oversized against the 0.7 default.
+    assert session_multiplier(now, {"overlap": NAN}) == 1.2

@@ -214,7 +214,10 @@ def test_except_return_census():
     # 165 on 55a2933 (battery8, census red on pristine): lanes
     # since 52d5872 added one net ending handler, reasoned/
     # surfacing asserted below.
-    assert len(ending) == 165
+    # 167 on dac0b8c (battery13, census red on pristine):
+    # lanes since battery8 added two net ending handlers,
+    # reasoned/surfacing asserted below.
+    assert len(ending) == 167
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -238,7 +241,10 @@ def test_except_return_census():
     # 59 on 39b0622 (battery6): one net single-statement handler
     # added since battery2, reasoned in place (asserted below).
     # 61 on 52d5872: adoption+solvency added two reasoned singles.
-    assert len(single) == 61
+    # 63 on dac0b8c (battery13): the two net ending handlers
+    # above are single-statement, reasoned in place (asserted
+    # below).
+    assert len(single) == 63
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

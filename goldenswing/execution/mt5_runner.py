@@ -25134,7 +25134,11 @@ class MT5Runner:
                                 _r = ((float(_lvl) - entry)
                                       * direction
                                       - _med_spread) / _risk_dist
-                            except (TypeError, ValueError):
+                            except (TypeError, ValueError,
+                                    OverflowError):
+                                # Corrupt extension level is
+                                # absent evidence — skip it,
+                                # never abandon the map.
                                 continue
                             if _r >= 1.50 and (
                                     _attainable is None

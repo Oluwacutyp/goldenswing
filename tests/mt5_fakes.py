@@ -170,9 +170,14 @@ class FakeMT5:
                                time_msc=t * 1000)
 
     def copy_ticks_range(self, symbol, start, end, flags):
-        import datetime as _dt
-        start_ts = int(start.timestamp()) if hasattr(start, "timestamp") \
-            else int(start)
+        import math
+        # Real terminal rows sit inside [start, end): truncating
+        # a fractional start put row 0 before the window, and
+        # the export's [start, end) filter dropped it
+        # (battery13).  First row is the first whole second
+        # at/after start.
+        start_ts = math.ceil(start.timestamp()) \
+            if hasattr(start, "timestamp") else int(start)
         rows = []
         for i in range(3):
             t = start_ts + i

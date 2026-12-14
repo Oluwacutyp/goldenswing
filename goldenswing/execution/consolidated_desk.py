@@ -295,6 +295,11 @@ class DeskProposal:
         tp1_below_floor on a ladder that plans past it
         (owner live 2026-12-14: desk proposed, order path
         refused, neither shared the other's geometry)."""
+        # Huge-int entry/stop: _pos refuses them, but float()
+        # below raised OverflowError before the gain check
+        # (battery13, intel3 huge-proposal audit).
+        if _pos(self.entry) is None or _pos(self.stop) is None:
+            return 0.0
         best = None
         for v in (self.tp1, self.tp2, self.tp3):
             if v is None or _pos(v) is None:

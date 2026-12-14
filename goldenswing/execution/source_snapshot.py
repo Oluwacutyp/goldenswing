@@ -62,7 +62,13 @@ def capture_source_snapshot(repo_root: str | Path | None = None,
         head = _git_out(["rev-parse", "--short", "HEAD"], root,
                         timeout)
         commit = (head or "").strip()
-    status = _git_out(["status", "--porcelain"], root, timeout)
+    # Status gets a floor: on a loaded box `git status` over
+    # this tree takes >3s, and the 3s cap journaled
+    # dirty_tree=None — provenance unnamed exactly when the
+    # box was busy (battery13).  Cached once per runner, so
+    # the floor costs startup seconds only when git is slow.
+    status = _git_out(["status", "--porcelain"], root,
+                      max(timeout, 15.0))
     dirty: bool | None = None
     if status is not None:
         dirty = bool(status.strip())
