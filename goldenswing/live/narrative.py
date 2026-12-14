@@ -565,6 +565,21 @@ def advance(state: NarrativeState, frames: dict,
     # transition (measured 2026-12-12, funnel lane: ~2.1s per
     # _major_zones call on the export frames, up to 8 calls per
     # advance — the batch chain scan could not finish a year).
+    # Idempotence per bar: a duplicate refresh (restart replay,
+    # retry, older snapshot) must not recount the bar —
+    # bars_in_state is the STATE 6 elapsed-H1 clock, so a
+    # recount fabricates time-stop age and regresses
+    # last_bar_ts.  EXIT is exempt: its terminal re-scan is
+    # the documented next-advance behaviour.
+    if state.state != EXIT and state.last_bar_ts:
+        _tf, _entry = _entry_frame(_frames_for(frames))
+        if _entry is not None and len(_entry):
+            _new = pd.to_datetime(_entry.index[-1], errors="coerce",
+                                  utc=True)
+            _old = pd.to_datetime(state.last_bar_ts, errors="coerce",
+                                  utc=True)
+            if pd.notna(_new) and pd.notna(_old) and _new <= _old:
+                return state
     zones = _major_zones(_frames_for(frames))
     for _ in range(8):
         before = state.state

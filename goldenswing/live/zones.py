@@ -638,7 +638,10 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     # Degenerate geometry earns nothing: a non-finite level/ATR
     # zone is corrupt, never MAJOR by TF weight alone (legacy
     # atr == 0 rows keep the 1.0 ruler fallback).
-    if not _finite(zone.level) or not _finite(zone.atr):
+    if not _finite(zone.level) or not _finite(zone.atr) \
+            or not _finite(zone.top) or not _finite(zone.bottom) \
+            or zone.top < zone.bottom \
+            or not zone.bottom <= zone.level <= zone.top:
         zone.confluence = zone.liquidity = zone.round_number = False
         return 0.0, "noise"
     if not _finite(age_d1):
