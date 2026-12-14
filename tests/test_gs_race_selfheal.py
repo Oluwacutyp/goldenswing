@@ -104,6 +104,13 @@ def test_text_status_in_group_chat_is_answered(tmp_path):
     # Owner gate (telegram lane): group text commands require the
     # configured owner user id, same as callback taps.
     _poll_group(runner, api, owner_id=OWNER_INT)
+    # Dispatch runs on a worker thread (ack after 0.25s, result
+    # delivered by the worker): under battery load the reply can
+    # land after the poll returns — wait for delivery, bounded.
+    deadline = time.monotonic() + 30.0
+    while not runner.senders[0].texts \
+            and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert runner.senders[0].texts
     assert "MT5 ENGINE STATUS" in runner.senders[0].texts[0]
 
