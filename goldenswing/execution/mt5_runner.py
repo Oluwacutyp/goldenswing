@@ -26960,7 +26960,7 @@ class MT5Runner:
         try:
             v = float(value)
         except (TypeError, ValueError):
-            return None
+            return None  # unparseable level = missing, never fabricated
         return v if math.isfinite(v) and v > 0 else None
 
     def _position_needs_protection(self, pos) -> bool:
