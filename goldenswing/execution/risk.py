@@ -769,12 +769,18 @@ class RiskGuards:
         # recovered a latch while floating loss latched it —
         # asymmetric and wrong (owner live 2026-12-14).
         current = balance if equity is None else equity
-        self._observe(current)
+        # Balance-only callers (paper/confluence book) may LATCH on
+        # a realised breach, but their simulated balance is not
+        # live equity evidence and must never CLEAR a latch or
+        # overwrite last_equity: recovery clears only on supplied
+        # equity (owner live 2026-12-14; confluence start_balance
+        # fabricated a recovery from a halted 8400 to 10000).
+        self._observe(current, record_equity=equity is not None)
         reason = self._drawdown_reason(current)
         if reason:
             self._latch([reason], ["drawdown"])
             self._save()
-        else:
+        elif equity is not None:
             self._maybe_clear_recovery(current)
         if st["halted"]:
             return GuardDecision(False, self.halt_detail(current))
@@ -837,10 +843,11 @@ class RiskGuards:
         limit = self._cfg().max_drawdown_pct
         return max(0.0, limit - 0.05) if limit else 0.0
 
-    def _observe(self, current: float) -> float | None:
+    def _observe(self, current: float,
+                 record_equity: bool = True) -> float | None:
         """Record last equity + peak drawdown; return current dd."""
         st = self._state
-        if _finite_num(current) and current > 0:
+        if record_equity and _finite_num(current) and current > 0:
             st["last_equity"] = float(current)
         start = st["day_start_balance"]
         if _finite_num(start) and start > 0 and _finite_num(current):

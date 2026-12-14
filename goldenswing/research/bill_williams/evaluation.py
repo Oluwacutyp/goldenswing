@@ -37,6 +37,8 @@ evaluation, outside this program.
 """
 from __future__ import annotations
 
+import math
+import numbers
 import statistics
 
 __all__ = [
@@ -78,6 +80,26 @@ _WINDOW_BASIS = (
     "bar), simulated identically.")
 
 
+_VARIANTS = frozenset({"full", "no_aoac", "no_teeth", "no_alligator"})
+#: Mirrors strategy.DEGENERATE_R without importing the strategy
+#: (evaluation reads journal records, not live objects).
+_DEGENERATE_R = 20.0
+
+
+def _finite(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _exact_int(value):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Integral):
+        return None
+    return int(value)
+
+
 def _arm_stats(rs: list[float]) -> dict:
     n = len(rs)
     hits = sum(1 for r in rs if r > 0)
@@ -87,50 +109,98 @@ def _arm_stats(rs: list[float]) -> dict:
                          if n else None)}
 
 
+def _signal_identity(rec: dict):
+    """Uniqueness key for one signal record, or None for a
+    legacy record without identity fields.  Identified
+    duplicates count once however often journaled; legacy
+    records cannot be proven duplicates and count as-is."""
+    variant = rec.get("variant")
+    arm = rec.get("arm")
+    direction = _exact_int(rec.get("direction"))
+    entry_bar = _exact_int(rec.get("entry_bar"))
+    fractal = rec.get("fractal")
+    if variant not in _VARIANTS or arm not in ("take", "abstain") \
+            or direction not in (1, -1) \
+            or entry_bar is None or entry_bar < 0 \
+            or not isinstance(fractal, dict):
+        return None
+    center = _exact_int(fractal.get("center"))
+    confirmed = _exact_int(fractal.get("confirmed_at"))
+    price = _finite(fractal.get("price"))
+    if center is None or center < 0 or confirmed is None \
+            or confirmed != center + 2 or price is None or price <= 0:
+        return None
+    return (variant, arm, direction, entry_bar, center, price)
+
+
 def _fold(signals: list[dict]) -> dict:
     """Fold bw_signal records into per-variant stats,
-    the full rule's two arms, and the lift cells."""
+    the full rule's two arms, and the lift cells.  Corrupt
+    records (NaN/inf/1e308/bool/str R, junk outcome flags,
+    unknown variant/arm, duplicates) are degenerate-excluded,
+    never promotion evidence."""
     variants: dict[str, dict] = {}
     arms = {"take": [], "abstain": []}
-    counts = {"signals": 0, "no_stop": 0, "degenerate": 0}
+    counts = {"signals": 0, "no_stop": 0, "degenerate": 0,
+              "duplicates": 0}
     lift = {"gator_eating": [], "gator_other": [],
             "mfi_green": [], "mfi_fake": [], "mfi_other": []}
+    seen: set = set()
     for rec in signals:
-        oc = rec.get("outcome") or {}
-        variant = rec.get("variant") or "full"
+        if not isinstance(rec, dict):
+            counts["degenerate"] += 1
+            continue
+        identity = _signal_identity(rec)
+        variant = rec.get("variant") \
+            if rec.get("variant") in _VARIANTS else "full"
         slot = variants.setdefault(
             variant, {"r": [], "no_stop": 0, "degenerate": 0,
                       "signals": 0})
+        if identity is not None and identity in seen:
+            counts["duplicates"] += 1
+            continue
+        if identity is not None:
+            seen.add(identity)
         slot["signals"] += 1
         counts["signals"] += 1
-        if oc.get("no_stop"):
+        oc = rec.get("outcome")
+        if rec.get("variant") not in _VARIANTS \
+                or rec.get("arm") not in ("take", "abstain") \
+                or not isinstance(oc, dict) \
+                or not all(isinstance(oc.get(k), bool)
+                           for k in ("paired", "no_stop",
+                                     "degenerate")):
+            slot["degenerate"] += 1
+            counts["degenerate"] += 1
+            continue
+        if oc["no_stop"] and not oc["paired"] \
+                and not oc["degenerate"]:
             slot["no_stop"] += 1
             counts["no_stop"] += 1
             continue
-        if oc.get("degenerate") or not oc.get("paired"):
+        r = _finite(oc.get("r"))
+        if oc["degenerate"] or not oc["paired"] or oc["no_stop"] \
+                or r is None or abs(r) >= _DEGENERATE_R:
             slot["degenerate"] += 1
             counts["degenerate"] += 1
             continue
-        r = oc.get("r")
-        if r is None:
-            slot["degenerate"] += 1
-            counts["degenerate"] += 1
-            continue
-        slot["r"].append(float(r))
+        slot["r"].append(r)
         if variant == "full":
-            arm = rec.get("arm") or "take"
+            arm = rec.get("arm")
             if arm in arms:
-                arms[arm].append(float(r))
+                arms[arm].append(r)
             if arm == "take":
-                read = rec.get("read") or {}
+                read = rec.get("read")
+                if not isinstance(read, dict):
+                    read = {}
                 key = "gator_eating" \
                     if read.get("gator_phase") == "eating" \
                     else "gator_other"
-                lift[key].append(float(r))
-                mfi = read.get("mfi_class")
+                lift[key].append(r)
                 key = {"green": "mfi_green",
-                       "fake": "mfi_fake"}.get(mfi, "mfi_other")
-                lift[key].append(float(r))
+                       "fake": "mfi_fake"}.get(
+                           read.get("mfi_class"), "mfi_other")
+                lift[key].append(r)
     return {"variants": variants, "arms": arms,
             "counts": counts, "lift": lift}
 
@@ -184,14 +254,19 @@ def _verdict(take: dict, abstain: dict) -> tuple[str, str]:
 def evaluate_records(records: list[dict]) -> dict:
     """One evaluation snapshot over a record list (the
     family's journal stream, or any slice of it)."""
+    if not isinstance(records, (list, tuple)):
+        records = []
     signals = [r for r in records
-               if r.get("type") == "bw_signal"]
+               if isinstance(r, dict)
+               and r.get("type") == "bw_signal"]
     folded = _fold(signals)
     take = _arm_stats(folded["arms"]["take"])
     abstain = _arm_stats(folded["arms"]["abstain"])
     verdict, reason = _verdict(take, abstain)
     variants = {}
     for name, slot in sorted(folded["variants"].items()):
+        if slot["signals"] == 0:
+            continue
         st = _arm_stats(slot["r"])
         st.update({"signals": slot["signals"],
                    "no_stop": slot["no_stop"],
@@ -218,11 +293,25 @@ def evaluate_records(records: list[dict]) -> dict:
 
 
 def _r(v) -> str:
-    return "—" if v is None else f"{float(v):+.2f}R"
+    fv = _finite(v)
+    return "—" if fv is None else f"{fv:+.2f}R"
 
 
 def _pct(v) -> str:
-    return "—" if v is None else f"{float(v):.0%}"
+    fv = _finite(v)
+    if fv is None or not 0.0 <= fv <= 1.0:
+        return "—"
+    return f"{fv:.0%}"
+
+
+def _count(v) -> int:
+    iv = _exact_int(v)
+    return iv if iv is not None and iv >= 0 else 0
+
+
+def _section(snap: dict, key: str) -> dict:
+    value = snap.get(key)
+    return value if isinstance(value, dict) else {}
 
 
 _VERDICT_PLAIN = {
@@ -238,40 +327,46 @@ def render_lines(snapshot: dict) -> list[str]:
     table, the confirmation lifts, and the provenance
     caveats (one evaluator voice, the family's own
     journal)."""
-    snap = snapshot or {}
+    snap = snapshot if isinstance(snapshot, dict) else {}
     if not snap:
         return ["bill williams research (Pass 8): no "
                 "evaluation has run yet — verdicts land "
                 "here once the research journal is graded"]
     lines = [
         f"bill williams research (Pass 8): "
-        f"{_VERDICT_PLAIN.get(snap.get('verdict'), snap.get('verdict'))}"
-        f" — {snap.get('verdict_reason') or ''}",
-        f"  takes median {_r(snap.get('take', {}).get('median_r'))}"
-        f" (hit {_pct(snap.get('take', {}).get('hit_rate'))}, "
-        f"{snap.get('take', {}).get('paired', 0)} paired) vs "
+        f"{_VERDICT_PLAIN.get(snap.get('verdict'), snap.get('verdict') if isinstance(snap.get('verdict'), str) else 'unknown')}"
+        f" — {snap.get('verdict_reason') if isinstance(snap.get('verdict_reason'), str) else ''}",
+        f"  takes median {_r(_section(snap, 'take').get('median_r'))}"
+        f" (hit {_pct(_section(snap, 'take').get('hit_rate'))}, "
+        f"{_count(_section(snap, 'take').get('paired'))} paired) vs "
         f"AO/AC-rejected abstains median "
-        f"{_r(snap.get('abstain', {}).get('median_r'))}"
-        f" (hit {_pct(snap.get('abstain', {}).get('hit_rate'))}, "
-        f"{snap.get('abstain', {}).get('paired', 0)} paired)"
+        f"{_r(_section(snap, 'abstain').get('median_r'))}"
+        f" (hit {_pct(_section(snap, 'abstain').get('hit_rate'))}, "
+        f"{_count(_section(snap, 'abstain').get('paired'))} paired)"
         f" · floor {MIN_PAIRED} per arm"
-        f" · {snap.get('counts', {}).get('no_stop', 0)} no-stop"
-        f" · {snap.get('counts', {}).get('degenerate', 0)}"
+        f" · {_count(_section(snap, 'counts').get('no_stop'))} no-stop"
+        f" · {_count(_section(snap, 'counts').get('degenerate'))}"
         f" degenerate excluded",
         "  ablation (same history, one organ removed):",
     ]
-    for name, st in (snap.get("variants") or {}).items():
+    variants = snap.get("variants")
+    for name, st in (variants.items()
+                     if isinstance(variants, dict) else []):
+        if not isinstance(st, dict) or not isinstance(name, str):
+            continue
         lines.append(
             f"    {name}: median {_r(st.get('median_r'))}"
             f" (hit {_pct(st.get('hit_rate'))}, "
-            f"{st.get('paired', 0)} paired of "
-            f"{st.get('signals', 0)} signals)")
-    lift = snap.get("confirmation_lift") or {}
+            f"{_count(st.get('paired'))} paired of "
+            f"{_count(st.get('signals'))} signals)")
+    lift = _section(snap, "confirmation_lift")
     def _lift_line(label, key):
-        st = lift.get(key) or {}
-        tail = " (thin — not a lift)" if st.get("thin") else ""
+        st = lift.get(key)
+        if not isinstance(st, dict):
+            st = {}
+        tail = " (thin — not a lift)" if st.get("thin") is True else ""
         return (f"    {label}: median {_r(st.get('median_r'))}"
-                f" over {st.get('paired', 0)} paired{tail}")
+                f" over {_count(st.get('paired'))} paired{tail}")
     lines.append("  confirmation lift (full rule's takes):")
     lines.append(_lift_line("gator eating at entry", "gator_eating"))
     lines.append(_lift_line("gator other at entry", "gator_other"))

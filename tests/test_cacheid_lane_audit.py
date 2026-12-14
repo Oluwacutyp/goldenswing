@@ -55,8 +55,13 @@ def test_market_states_revised_interior_refeaturizes(monkeypatch):
     # old key served a's states for b.
     b = ip.market_states_for("H1", _frame(interior=50.0))
     assert b is not a and calls == [100.0, 150.0]
-    # Identical content still hits (one featurization shared).
-    assert ip.market_states_for("H1", _frame()) is a
+    # Identical content still hits (one featurization shared) —
+    # but returns a COPY: mutating it must not poison the cache
+    # (intel3 probe: clearing the returned list emptied it).
+    again = ip.market_states_for("H1", _frame())
+    assert again == a and again is not a and calls == [100.0, 150.0]
+    again.clear()
+    assert ip.market_states_for("H1", _frame()) == a
     # Bounded: one entry per close must not pile forever.
     for i in range(20):
         ip.market_states_for(

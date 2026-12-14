@@ -23,8 +23,10 @@ day can only ever produce one draft.
 from __future__ import annotations
 
 import json
+import math
+import re
 import zipfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .bundle import (BUNDLE_MANIFEST_NAME, bundle_manifest_bytes,
@@ -41,9 +43,45 @@ DESK_CAPTION_MEMBER = "caption.txt"
 DESK_FAMILY_MEMBER = "manifest.json"
 
 
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _valid_day(day) -> str:
+    """A real YYYY-MM-DD day or a named refusal: None/traversal/
+    long junk days wrote outside out_dir or crashed on the
+    filesystem — the day is an identity, never a path."""
+    if not isinstance(day, str) or not _DAY_RE.match(day):
+        raise ValueError(f"desk bundle day {day!r} is not YYYY-MM-DD")
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise ValueError(
+            f"desk bundle day {day!r} is not a real date") from None
+    return day
+
+
 def desk_bundle_name(day: str) -> str:
     """The one filename a day's desk bundle ever has."""
-    return f"goldenswing-desk-{day}.zip"
+    return f"goldenswing-desk-{_valid_day(day)}.zip"
+
+
+def _stat_num(v):
+    """Exact finite stat or None: str/bytes/NaN/inf/10**400 are
+    absent, never strict-JSON poison (bare NaN/Infinity)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) and abs(f) <= 1e15 else None
+
+
+def _stat_count(v):
+    f = _stat_num(v)
+    if f is None or f < 0 or f > 1_000_000 or f != int(f):
+        return None
+    return int(f)
 
 
 def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
@@ -56,35 +94,64 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     manifest (day, caption, the card's headline numbers), then
     the contract manifest LAST — the order Devon's verify_bundle
     contract requires (every other member recorded in it).
-    """
+
+    Inputs are validated before anything is written: png must be
+    real bytes (int 5 packed five zero bytes, str crashed),
+    caption a string, stats a dict of exact finite numbers
+    (halted="false" read as halted), day a real date inside
+    out_dir."""
+    day = _valid_day(day)
+    if not isinstance(png, (bytes, bytearray, memoryview)) \
+            or not bytes(png):
+        raise ValueError("desk bundle png is not non-empty bytes")
+    png = bytes(png)
+    if not isinstance(caption, str):
+        raise TypeError("desk bundle caption is not a string")
+    if stats is not None and not isinstance(stats, dict):
+        raise TypeError("desk bundle stats is not a dict")
+    if not isinstance(out_dir, (str, Path)) or not str(out_dir).strip():
+        raise ValueError(f"desk bundle out_dir {out_dir!r} unusable")
     out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(
+            f"desk bundle out_dir {out_dir} unusable: {exc}") from exc
+    if not out_dir.is_dir():
+        raise ValueError(f"desk bundle out_dir {out_dir} not a directory")
     zip_path = out_dir / desk_bundle_name(day)
     stats = dict(stats or {})
+    win_rate = _stat_num(stats.get("win_rate"))
+    if win_rate is not None and not 0.0 <= win_rate <= 100.0:
+        win_rate = None
+    currency = stats.get("currency")
     family = {
         "bundle": "goldenswing desk card",
-        "day": str(day),
+        "day": day,
         "exported_utc": datetime.now(timezone.utc).isoformat(),
-        "caption": str(caption),
+        "caption": caption,
         "stats": {
-            "pnl": stats.get("pnl"),
-            "currency": stats.get("currency"),
-            "trades": stats.get("trades"),
-            "win_rate": stats.get("win_rate"),
-            "equity": stats.get("equity"),
-            "halted": bool(stats.get("halted") or False),
+            "pnl": _stat_num(stats.get("pnl")),
+            "currency": (currency[:16]
+                         if isinstance(currency, str)
+                         and currency.strip() else None),
+            "trades": _stat_count(stats.get("trades")),
+            "win_rate": win_rate,
+            "equity": _stat_num(stats.get("equity")),
+            "halted": stats.get("halted") is True,
         },
     }
-    caption_bytes = str(caption).encode("utf-8")
+    caption_bytes = caption.encode("utf-8")
     family_bytes = json.dumps(
-        family, indent=2, ensure_ascii=False).encode("utf-8")
+        family, indent=2, ensure_ascii=False,
+        allow_nan=False).encode("utf-8")
     members = [
-        bytes_member(DESK_PNG_MEMBER, bytes(png)),
+        bytes_member(DESK_PNG_MEMBER, png),
         bytes_member(DESK_CAPTION_MEMBER, caption_bytes),
         bytes_member(DESK_FAMILY_MEMBER, family_bytes),
     ]
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(DESK_PNG_MEMBER, bytes(png))
+        zf.writestr(DESK_PNG_MEMBER, png)
         zf.writestr(DESK_CAPTION_MEMBER, caption_bytes)
         zf.writestr(DESK_FAMILY_MEMBER, family_bytes)
         zf.writestr(BUNDLE_MANIFEST_NAME, bundle_manifest_bytes(

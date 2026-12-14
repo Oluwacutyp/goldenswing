@@ -41,6 +41,9 @@ Before the lines can be read at all the state is
 """
 from __future__ import annotations
 
+import math
+import numbers
+
 import numpy as np
 import pandas as pd
 
@@ -91,16 +94,80 @@ VOLUME_CAVEAT_TICK = (
     "readings carry that provenance, never traded volume")
 
 
+def _exact_int(value):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Integral):
+        return None
+    return int(value)
+
+
+def _finite(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _validate_frame(frame) -> dict:
+    """Exact bar frame or ValueError: duplicate columns,
+    bool/str/inf/NaN prices, high<low, negative volume all
+    fabricated Williams reads before this check."""
+    if not isinstance(frame, pd.DataFrame):
+        raise ValueError("frame must be a DataFrame")  # noqa: TRY004 - domain validation
+    if frame.columns.duplicated().any():
+        raise ValueError("frame has duplicate columns")
+    arrays = {}
+    for col in ("high", "low", "close"):
+        if col not in frame.columns:
+            raise ValueError(f"frame missing column {col!r}")
+        series = frame[col]
+        if series.dtype == bool \
+                or not pd.api.types.is_numeric_dtype(series):
+            raise ValueError(
+                f"frame column {col!r} must be numeric, got "
+                f"dtype {series.dtype}")
+        arr = series.to_numpy(dtype=float)
+        # Finite only: Williams math is level-agnostic
+        # (synthetic median ramps start at 0); NaN/inf is
+        # the corrupt read that fabricated paired outcomes.
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"frame {col} must be finite")
+        arrays[col] = arr
+    if np.any(arrays["high"] < arrays["low"]):
+        raise ValueError("frame high < low")
+    if "volume" in frame.columns:
+        series = frame["volume"]
+        if series.dtype == bool \
+                or not pd.api.types.is_numeric_dtype(series):
+            raise ValueError("frame volume must be numeric")
+        vol = series.to_numpy(dtype=float)
+        if np.any(np.isinf(vol)) or np.any(vol[~np.isnan(vol)] < 0):
+            raise ValueError("frame volume must be >= 0 or absent")
+        arrays["volume"] = vol
+    return arrays
+
+
 def smma(values: np.ndarray, period: int) -> np.ndarray:
     """Smoothed MA via the reader's EMA machinery
     (alpha = 1/period, adjust=False — the Wilder/SMMA
-    recursion, the repo's one smoothing organ)."""
-    return _ind.ema(np.asarray(values, dtype=float), period)
+    recursion, the repo's one smoothing organ).  Period is
+    exact: 0/-1/True divided by zero / fabricated lines."""
+    period_i = _exact_int(period)
+    if period_i is None or period_i < 1:
+        raise ValueError(f"period must be an int >= 1, got {period!r}")
+    arr = np.asarray(values, dtype=float)
+    if arr.dtype == object or arr.ndim != 1:
+        raise ValueError("values must be a 1-D numeric series")
+    return _ind.ema(arr, period_i)
 
 
 def _sma(values: np.ndarray, period: int) -> np.ndarray:
     """Plain SMA, NaN until ``period`` values exist
     (Williams' AO is defined on simple averages)."""
+    period_i = _exact_int(period)
+    if period_i is None or period_i < 1:
+        raise ValueError(f"period must be an int >= 1, got {period!r}")
+    period = period_i
     s = pd.Series(np.asarray(values, dtype=float))
     return s.rolling(period, min_periods=period).mean() \
         .to_numpy(dtype=float)
@@ -125,9 +192,8 @@ class FractalSeries:
     """
 
     def __init__(self, frame: pd.DataFrame):
-        highs, lows = find_swings(
-            frame["high"].to_numpy(dtype=float),
-            frame["low"].to_numpy(dtype=float), 2)
+        arrays = _validate_frame(frame)
+        highs, lows = find_swings(arrays["high"], arrays["low"], 2)
         self.up = [{"center": int(p), "price": float(v),
                     "confirmed_at": int(p) + 2}
                    for p, v in highs]
@@ -140,6 +206,14 @@ class FractalSeries:
         −1 down) CONFIRMED by bar ``j`` — or None.
         A fractal whose right side has not closed by
         ``j`` is not returned: it is not yet a fact."""
+        # Junk direction defaulted to DOWN before; junk bar
+        # read future fractals.  Both read as absent now.
+        if direction not in (1, -1) or isinstance(direction, bool):
+            return None
+        j_i = _exact_int(j)
+        if j_i is None or j_i < 0:
+            return None
+        j = j_i
         src = self.up if direction > 0 else self.down
         out = None
         for f in src:
@@ -152,6 +226,10 @@ class FractalSeries:
     def confirmed_at_bar(self, j: int) -> list[dict]:
         """Fractals whose confirmation bar IS ``j``
         (each with its ``direction`` attached)."""
+        j_i = _exact_int(j)
+        if j_i is None or j_i < 0:
+            return []
+        j = j_i
         out = []
         for d, src in ((1, self.up), (-1, self.down)):
             for f in src:
@@ -167,11 +245,11 @@ class PreparedWilliams:
     read taken on the frame truncated at ``j``."""
 
     def __init__(self, frame: pd.DataFrame):
+        arrays = _validate_frame(frame)
         self.frame = frame
         self.n = len(frame)
-        self.h = frame["high"].to_numpy(dtype=float)
-        self.l = frame["low"].to_numpy(dtype=float)
-        self.c = frame["close"].to_numpy(dtype=float)
+        self.h, self.l, self.c = (arrays["high"], arrays["low"],
+                                  arrays["close"])
         median = (self.h + self.l) / 2.0
         self._jaw_raw = smma(median, JAW_PERIOD)
         self._teeth_raw = smma(median, TEETH_PERIOD)
@@ -183,7 +261,7 @@ class PreparedWilliams:
         self._ac = self._ao - _sma(self._ao, AC_PERIOD)
         # Volume / BW-MFI.
         if "volume" in frame.columns:
-            self._vol = frame["volume"].to_numpy(dtype=float)
+            self._vol = arrays["volume"]
             self.volume_basis = VOLUME_BASIS_TICK
         else:
             self._vol = None
@@ -196,9 +274,16 @@ class PreparedWilliams:
 
     # -- raw line reads --------------------------------
 
+    def _valid_j(self, j) -> int | None:
+        j_i = _exact_int(j)
+        return j_i if j_i is not None and 0 <= j_i < self.n else None
+
     def _line(self, raw: np.ndarray, shift: int,
               j: int) -> float | None:
-        k = j - shift
+        j_i = self._valid_j(j)
+        if j_i is None:
+            return None
+        k = j_i - shift
         if k < 0 or k >= self.n:
             return None
         v = float(raw[k])
@@ -239,7 +324,8 @@ class PreparedWilliams:
         intertwined), the lines, the mouth spread and
         its change, and the close's distance beyond the
         lips in the order's direction."""
-        lines = self.lines_at(j)
+        j = self._valid_j(j)
+        lines = self.lines_at(j) if j is not None else None
         if lines is None:
             return {"state": "unformed", "direction": 0,
                     "jaw": None, "teeth": None, "lips": None,
@@ -274,7 +360,10 @@ class PreparedWilliams:
     # -- AO / AC ----------------------------------------
 
     def _osc_at(self, series: np.ndarray, j: int) -> dict:
-        v = float(series[j]) if 0 <= j < self.n else None
+        j = self._valid_j(j)
+        if j is None:
+            return {"value": None, "sign": None, "rising": None}
+        v = float(series[j])
         if v is not None and not np.isfinite(v):
             v = None
         prev = None
@@ -330,6 +419,9 @@ class PreparedWilliams:
         return phases
 
     def gator_at(self, j: int) -> dict:
+        j = self._valid_j(j)
+        if j is None:
+            return {"upper": None, "lower": None, "phase": None}
         dist = self._gator_distances(j)
         if dist is None:
             return {"upper": None, "lower": None,
@@ -346,8 +438,10 @@ class PreparedWilliams:
         rng = self.h - self.l
         for j in range(self.n):
             v = self._vol[j]
-            if np.isfinite(v) and v > 0:
-                out[j] = rng[j] / v
+            if np.isfinite(v) and v > 0 and np.isfinite(rng[j]) \
+                    and rng[j] >= 0:
+                value = rng[j] / v
+                out[j] = value if np.isfinite(value) else np.nan
         return out
 
     def mfi_at(self, j: int) -> dict:
@@ -360,7 +454,8 @@ class PreparedWilliams:
                 "volume_caveat": VOLUME_CAVEAT_TICK
                 if self.volume_basis == VOLUME_BASIS_TICK
                 else None}
-        if self._vol is None or not (0 <= j < self.n):
+        j = self._valid_j(j)
+        if self._vol is None or j is None:
             return base
         v = float(self._mfi[j])
         if not np.isfinite(v):
@@ -395,12 +490,18 @@ def annotate(prep: PreparedWilliams, j: int, *,
     envelope).  Pure: the same (prep, j) always yields
     the same read, on the full frame or any truncation
     that still contains bar ``j``."""
-    frame = prep.frame
+    if not isinstance(prep, PreparedWilliams):
+        raise ValueError("prep must be PreparedWilliams")  # noqa: TRY004 - domain validation
+    if not isinstance(timeframe, str) or not timeframe:
+        raise ValueError("timeframe must be a non-empty string")
+    j_valid = prep._valid_j(j)
     ts = None
-    try:
-        ts = str(frame.index[j])
-    except Exception:
-        ts = None
+    if j_valid is not None:
+        try:
+            ts = str(prep.frame.index[j_valid])
+        except Exception:  # noqa: BLE001
+            ts = None
+    j = j_valid
     return {
         "timeframe": timeframe,
         "bar": j,

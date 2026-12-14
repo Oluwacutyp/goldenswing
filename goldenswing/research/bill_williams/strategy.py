@@ -52,7 +52,8 @@ degenerate: counted, excluded from the arms.
 """
 from __future__ import annotations
 
-import numpy as np
+import math
+import numbers
 
 from .indicators import PreparedWilliams
 
@@ -90,10 +91,28 @@ VARIANTS: dict[str, dict] = {
 
 
 def _ts(frame, k) -> str | None:
-    try:
-        return str(frame.index[k])
-    except Exception:
+    if isinstance(k, bool) or not isinstance(k, numbers.Integral) \
+            or not 0 <= int(k) < len(frame):
         return None
+    try:
+        return str(frame.index[int(k)])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _finite(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _price_at(arr, j) -> float | None:
+    try:
+        value = _finite(arr[j])
+    except Exception:  # noqa: BLE001
+        return None
+    return value if value is not None and value > 0 else None
 
 
 def scan_events(prep: PreparedWilliams) -> list[dict]:
@@ -105,23 +124,40 @@ def scan_events(prep: PreparedWilliams) -> list[dict]:
     ``expired`` — the window closed unbroken), and the
     gate reads AT the break bar.  Variant filtering is
     a pure function of these records."""
+    if not isinstance(prep, PreparedWilliams):
+        return []
     events: list[dict] = []
     fr = prep.fractals
     for d, src in ((1, fr.up), (-1, fr.down)):
         for f in src:
-            c = f["confirmed_at"]
-            level = f["price"]
+            if not isinstance(f, dict):
+                continue
+            c = f.get("confirmed_at")
+            level = _finite(f.get("price"))
+            center = f.get("center")
+            if isinstance(c, bool) \
+                    or not isinstance(c, numbers.Integral) \
+                    or isinstance(center, bool) \
+                    or not isinstance(center, numbers.Integral) \
+                    or int(c) != int(center) + 2 \
+                    or not 0 <= int(c) < prep.n \
+                    or level is None or level <= 0:
+                continue
+            c = int(c)
             break_bar = None
             died = False
             j = c
             last = min(c + BREAK_WINDOW_BARS, prep.n - 1)
             while j <= last:
+                close = _price_at(prep.c, j)
+                if close is None:
+                    break
                 lines = prep.lines_at(j)
                 if lines is not None and \
-                        (prep.c[j] - lines["lips"]) * d < 0:
+                        (close - lines["lips"]) * d < 0:
                     died = True
                     break
-                if (prep.c[j] - level) * d > 0:
+                if (close - level) * d > 0:
                     break_bar = j
                     break
                 j += 1
@@ -159,7 +195,17 @@ def scan_events(prep: PreparedWilliams) -> list[dict]:
 
 
 def _passes(ev: dict, gates: dict) -> bool:
-    g = ev["gates"]
+    if not isinstance(ev, dict) or not isinstance(gates, dict):
+        return False
+    g = ev.get("gates")
+    if not isinstance(g, dict):
+        return False
+    for key in ("alligator_direction", "teeth", "aoac"):
+        if not isinstance(g.get(key), bool):
+            return False
+    for key in ("alligator", "teeth", "aoac"):
+        if not isinstance(gates.get(key), bool):
+            return False
     return not (
         (gates["alligator"] and not g["alligator_direction"])
         or (gates["teeth"] and not g["teeth"])
@@ -172,44 +218,69 @@ def simulate(prep: PreparedWilliams, entry_bar: int,
     strategy's invalidation.  Returns the outcome
     block: paired False (with the reason) when no stop
     was definable or the outcome is degenerate."""
-    entry = float(prep.c[entry_bar])
+    degenerate = {"paired": False, "no_stop": False,
+                  "degenerate": True, "r": None}
+    if not isinstance(prep, PreparedWilliams) \
+            or direction not in (1, -1) \
+            or isinstance(direction, bool) \
+            or isinstance(entry_bar, bool) \
+            or not isinstance(entry_bar, numbers.Integral) \
+            or not 0 <= int(entry_bar) < prep.n:
+        return degenerate
+    entry_bar = int(entry_bar)
+    entry = _price_at(prep.c, entry_bar)
+    if entry is None:
+        return degenerate
     opp = prep.fractals.known_at(entry_bar, -direction)
     if opp is None:
         return {"paired": False, "no_stop": True,
                 "degenerate": False, "r": None}
-    stop = float(opp["price"])
+    stop = _finite(opp.get("price")) if isinstance(opp, dict) else None
+    if stop is None or stop <= 0:
+        return degenerate
     stop_initial = stop
     risk = (entry - stop) * direction
-    if not np.isfinite(risk) or risk <= 0:
+    if not math.isfinite(risk) or risk <= 0:
         return {"paired": False, "no_stop": False,
                 "degenerate": True, "r": None,
                 "stop_initial": stop_initial}
     last = min(entry_bar + MAX_HOLD_BARS, prep.n - 1)
     exit_bar = last
-    exit_price = float(prep.c[last])
+    exit_price = _price_at(prep.c, last)
+    if exit_price is None:
+        return degenerate
     reason = "horizon" if last == entry_bar + MAX_HOLD_BARS \
         else "end_of_data"
     j = entry_bar + 1
     while j <= last:
         new_opp = prep.fractals.known_at(j, -direction)
-        if new_opp is not None:
-            cand = float(new_opp["price"])
-            if (cand - stop) * direction > 0:
+        if isinstance(new_opp, dict):
+            cand = _finite(new_opp.get("price"))
+            if cand is not None and cand > 0 \
+                    and (cand - stop) * direction > 0:
                 stop = cand
         # Stop touch: a long is stopped by the bar's LOW
         # reaching the stop, a short by the bar's HIGH.
-        touch = prep.l[j] if direction > 0 else prep.h[j]
+        touch = _price_at(prep.l if direction > 0 else prep.h, j)
+        if touch is None:
+            return degenerate
         if (touch - stop) * direction <= 0:
             exit_bar, exit_price, reason = j, stop, "stop"
             break
         lines = prep.lines_at(j)
+        close = _price_at(prep.c, j)
+        if close is None:
+            return degenerate
         if lines is not None and \
-                (prep.c[j] - lines["lips"]) * direction < 0:
-            exit_bar, exit_price, reason = \
-                j, float(prep.c[j]), "lips_cross"
+                (close - lines["lips"]) * direction < 0:
+            exit_bar, exit_price, reason = j, close, "lips_cross"
             break
         j += 1
     r = direction * (exit_price - entry) / risk
+    if not math.isfinite(r):
+        return {"paired": False, "no_stop": False,
+                "degenerate": True, "r": None,
+                "stop_initial": stop_initial}
     degenerate = abs(r) >= DEGENERATE_R
     return {"paired": not degenerate,
             "no_stop": False, "degenerate": degenerate,
@@ -245,6 +316,8 @@ def run_strategy(prep: PreparedWilliams) -> dict:
     Returns ``{variant: [signals], ..., "abstains":
     [signals]}`` — abstains are the AO/AC-rejected
     candidates (variant "full", arm "abstain")."""
+    if not isinstance(prep, PreparedWilliams):
+        return {**{name: [] for name in VARIANTS}, "abstains": []}
     events = scan_events(prep)
     out: dict[str, list] = {}
     for name, gates in VARIANTS.items():

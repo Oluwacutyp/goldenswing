@@ -25,7 +25,14 @@ from __future__ import annotations
 
 import pandas as pd
 
-from .data import TF_MINUTES, feed_snapshot_id, sound_bars, to_utc
+from .data import (
+    closed_bars,
+    feed_snapshot_id,
+    finite_number,
+    is_stale,
+    to_utc,
+    valid_tf,
+)
 
 
 def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
@@ -43,34 +50,60 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
 
     as_of = to_utc(as_of)
     per_tf: dict[str, dict] = {}
-    for tf, frame in (frames or {}).items():
-        frame = sound_bars(frame)
-        minutes = TF_MINUTES.get(tf)
-        if minutes is not None and len(frame):
-            frame = frame[frame.index
-                          + pd.Timedelta(minutes=minutes) <= as_of]
-        series = atr_series(frame).dropna()  # Wilder, current + baseline (one ruler)
-        baseline = (float(series.tail(100).median())
-                    if len(series) else 0.0)
-        atr = float(series.iloc[-1]) if len(series) else 0.0
+    if not isinstance(frames, dict):
+        frames = {}
+    for tf, raw in frames.items():
+        # Unknown TF is absent — it never disables the closed-bar
+        # filter and reads future bars.
+        if not valid_tf(tf):
+            continue
+        frame = closed_bars(raw, tf, as_of)
+        absent = {"volatility": {"atr": 0.0, "atr_ratio": None,
+                                 "atr_state": None},
+                  "structure_phase": None}
+        if not len(frame):
+            per_tf[tf] = {**absent, "data_quality": "missing"}
+            continue
+        if is_stale(frame.index[-1], tf, as_of):
+            per_tf[tf] = {**absent, "data_quality": "stale"}
+            continue
+        try:
+            series = atr_series(frame).dropna()
+            # Inf ATR (huge finite ranges) is absent, never
+            # "contracting" via an inf/inf ratio.
+            series = series[series.map(
+                lambda v: finite_number(v) is not None)]
+            baseline = (finite_number(series.tail(100).median())
+                        if len(series) else None)
+            atr = finite_number(series.iloc[-1]) if len(series) else None
+        except Exception:  # noqa: BLE001 - absent read, not a crash
+            baseline = atr = None
         atr_state = None
         ratio = None
-        if baseline > 0:
+        if baseline is not None and baseline > 0 and atr is not None:
             verdict = atr_regime(atr, baseline)
-            ratio = verdict.get("ratio")
+            ratio = finite_number(verdict.get("ratio")) \
+                if isinstance(verdict, dict) else None
             if ratio is not None and ratio < ATR_CONTRACTING:
                 atr_state = "contracting"
+            elif ratio is not None:
+                regime = verdict.get("regime")
+                atr_state = (regime.lower() if isinstance(regime, str)
+                             and regime else None)
             else:
-                atr_state = (str(verdict.get("regime") or "").lower()
-                             or None)
+                atr = None
         try:
             phase = classify_regime(frame).structure
         except Exception:  # noqa: BLE001 - absent read, not a crash
             phase = None
+        if phase not in ("uptrend", "downtrend", "range", "unclear"):
+            phase = None
         per_tf[tf] = {
-            "volatility": {"atr": atr, "atr_ratio": ratio,
+            "volatility": {"atr": atr if atr is not None else 0.0,
+                           "atr_ratio": ratio,
                            "atr_state": atr_state},
             "structure_phase": phase,
+            "data_quality": "ok",
         }
     return {"situation_id": feed_snapshot_id(as_of),
             "created_at": as_of.isoformat(), "per_tf": per_tf}

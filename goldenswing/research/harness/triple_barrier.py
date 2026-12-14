@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from ...live.atr import atr_series
-from .samples import GS_EXPORT_MEDIAN_SPREAD_USD
+from .samples import GS_EXPORT_MEDIAN_SPREAD_USD, exact_int, finite_number
 
 LABEL_NO_TRADE = "NO_TRADE"
 LABEL_BUY = "BUY"
@@ -45,23 +45,31 @@ class TripleBarrierConfig:
     min_valid_atr: float = 0.20
     time_expiry_min_atr: float = 0.50  # net move needed at expiry
 
+    def __post_init__(self) -> None:
+        self.validate()
+
     def validate(self) -> None:
-        if self.take_profit_atr_mult <= 0:
-            raise ValueError("take_profit_atr_mult must be positive")
-        if self.stop_loss_atr_mult <= 0:
-            raise ValueError("stop_loss_atr_mult must be positive")
-        if self.max_holding_bars < 1:
-            raise ValueError("max_holding_bars must be >= 1")
-        if self.friction_usd < 0:
-            raise ValueError("friction_usd cannot be negative")
-        if self.embargo_bars < 0:
-            raise ValueError("embargo_bars cannot be negative")
-        if self.no_trade_stride_bars < 1:
-            raise ValueError("no_trade_stride_bars must be >= 1")
-        if not (0.0 < self.max_allowed_mae_ratio <= 1.0):
+        # Exact types: NaN/inf/str/bool config minted labels
+        # (every NaN comparison False = feasible).
+        for name in ("take_profit_atr_mult", "stop_loss_atr_mult"):
+            v = finite_number(getattr(self, name))
+            if v is None or v <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        for name, lo in (("max_holding_bars", 1), ("embargo_bars", 0),
+                         ("no_trade_stride_bars", 1)):
+            v = exact_int(getattr(self, name))
+            if v is None or v < lo:
+                raise ValueError(f"{name} must be an int >= {lo}")
+        friction = finite_number(self.friction_usd)
+        if friction is None or friction < 0:
+            raise ValueError("friction_usd must be finite and >= 0")
+        mae = finite_number(self.max_allowed_mae_ratio)
+        if mae is None or not (0.0 < mae <= 1.0):
             raise ValueError("max_allowed_mae_ratio must be in (0, 1]")
-        if self.min_valid_atr < 0:
-            raise ValueError("min_valid_atr cannot be negative")
+        for name in ("min_valid_atr", "time_expiry_min_atr"):
+            v = finite_number(getattr(self, name))
+            if v is None or v < 0:
+                raise ValueError(f"{name} must be finite and >= 0")
 
 
 @dataclass(frozen=True)
@@ -78,10 +86,32 @@ class TripleBarrierMetrics:
     dual_hit_count: int
     win_rate: float
     r_expectancy: float
-    profit_factor: float
+    profit_factor: float | None  # None = no losses
     avg_holding_bars: float
     pathology_detected: bool
     pathology_reason: str = ""
+
+    def __post_init__(self) -> None:
+        for name in ("total_bars", "evaluated_samples",
+                     "purged_samples", "buy_count", "sell_count",
+                     "no_trade_count", "tp_hit_count", "sl_hit_count",
+                     "time_expiry_count", "dual_hit_count"):
+            v = exact_int(getattr(self, name))
+            if v is None or v < 0:
+                raise ValueError(f"metrics {name} corrupt")
+        for name in ("win_rate", "r_expectancy", "avg_holding_bars"):
+            if finite_number(getattr(self, name)) is None:
+                raise ValueError(f"metrics {name} not finite exact")
+        if not 0.0 <= float(self.win_rate) <= 1.0 \
+                or float(self.avg_holding_bars) < 0:
+            raise ValueError("metrics win_rate/avg_holding corrupt")
+        if self.profit_factor is not None:
+            pf = finite_number(self.profit_factor)
+            if pf is None or pf < 0:
+                raise ValueError("profit_factor finite >= 0 or None")
+        if not isinstance(self.pathology_detected, bool) \
+                or not isinstance(self.pathology_reason, str):
+            raise ValueError("metrics pathology fields corrupt")  # noqa: TRY004 - domain validation
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -93,10 +123,49 @@ class TripleBarrierMetrics:
                 f"tp={self.tp_hit_count} sl={self.sl_hit_count} "
                 f"time={self.time_expiry_count} dual={self.dual_hit_count} "
                 f"win={self.win_rate:.1%} exp={self.r_expectancy:+.3f}R "
-                f"PF={self.profit_factor:.2f} "
+                f"PF={'n/a' if self.profit_factor is None else format(float(self.profit_factor), '.2f')} "
                 f"avg_hold={self.avg_holding_bars:.1f} bars"
                 + (f" PATHOLOGY: {self.pathology_reason}"
                    if self.pathology_detected else ""))
+
+
+def _numeric_column(bars: pd.DataFrame, col: str) -> np.ndarray:
+    series = bars[col]
+    if series.dtype == bool or not pd.api.types.is_numeric_dtype(series):
+        raise ValueError(f"bars column {col!r} must be numeric, "
+                         f"got dtype {series.dtype}")
+    return series.to_numpy(dtype=float)
+
+
+def _validate_bars(bars) -> None:
+    if not isinstance(bars, pd.DataFrame):
+        raise ValueError("bars must be a DataFrame")  # noqa: TRY004 - domain validation
+    if bars.columns.duplicated().any():
+        raise ValueError("bars has duplicate columns")
+    for col in ("high", "low", "close"):
+        if col not in bars.columns:
+            raise ValueError(f"bars missing required column {col!r}")
+    highs = _numeric_column(bars, "high")
+    lows = _numeric_column(bars, "low")
+    closes = _numeric_column(bars, "close")
+    for name, arr in (("high", highs), ("low", lows),
+                      ("close", closes)):
+        if not np.all(np.isfinite(arr)) or np.any(arr <= 0):
+            raise ValueError(
+                f"bars {name} must be finite positive prices")
+    if np.any(highs < lows):
+        raise ValueError("bars high < low")
+    if "atr" in bars.columns:
+        atrs = _numeric_column(bars, "atr")
+        if np.any(np.isinf(atrs)):
+            raise ValueError("bars atr contains inf")
+    if "spread_usd" in bars.columns:
+        spreads = _numeric_column(bars, "spread_usd")
+        # Negative spread inverted ask/bid entries; inf/NaN
+        # spread is corrupt, never a silent fallback.
+        if not np.all(np.isfinite(spreads)) or np.any(spreads < 0):
+            raise ValueError(
+                "bars spread_usd must be finite and >= 0")
 
 
 class TripleBarrierLabeler:
@@ -110,22 +179,27 @@ class TripleBarrierLabeler:
     """
 
     def __init__(self, config: TripleBarrierConfig | None = None) -> None:
-        self.config = config or TripleBarrierConfig()
+        if config is not None \
+                and not isinstance(config, TripleBarrierConfig):
+            raise ValueError(
+                f"config must be TripleBarrierConfig, got "
+                f"{type(config).__name__}")
+        self.config = config if config is not None \
+            else TripleBarrierConfig()
         self.config.validate()
 
     def label_bars(self, bars: pd.DataFrame) -> pd.DataFrame:
+        self.config.validate()
+        _validate_bars(bars)
         cfg = self.config
-        for col in ("high", "low", "close"):
-            if col not in bars.columns:
-                raise ValueError(f"bars missing required column {col!r}")
-        highs = bars["high"].to_numpy(dtype=float)
-        lows = bars["low"].to_numpy(dtype=float)
-        closes = bars["close"].to_numpy(dtype=float)
-        atrs = (bars["atr"].to_numpy(dtype=float) if "atr" in bars.columns
+        highs = _numeric_column(bars, "high")
+        lows = _numeric_column(bars, "low")
+        closes = _numeric_column(bars, "close")
+        atrs = (_numeric_column(bars, "atr") if "atr" in bars.columns
                 else atr_series(highs, lows, closes))
-        spreads = (bars["spread_usd"].to_numpy(dtype=float)
+        spreads = (_numeric_column(bars, "spread_usd")
                    if "spread_usd" in bars.columns
-                   else np.full(len(bars), cfg.friction_usd))
+                   else np.full(len(bars), float(cfg.friction_usd)))
         n = len(bars)
         labels = np.full(n, LABEL_NO_TRADE, dtype=object)
         evaluated = np.zeros(n, dtype=bool)
@@ -141,9 +215,8 @@ class TripleBarrierLabeler:
                 reasons[i] = "INVALID_ATR"
                 i += 1
                 continue
-            entry_spread = spreads[i] if np.isfinite(spreads[i]) \
-                else cfg.friction_usd
-            friction = max(cfg.friction_usd, entry_spread)
+            entry_spread = float(spreads[i])
+            friction = max(float(cfg.friction_usd), entry_spread)
             half = entry_spread / 2.0
             buy_entry = closes[i] + half     # buy at ask
             sell_entry = closes[i] - half    # sell at bid
@@ -162,9 +235,7 @@ class TripleBarrierLabeler:
             exit_step, r = horizon, 0.0
             for step in range(horizon):
                 h, lo = highs[i + 1 + step], lows[i + 1 + step]
-                step_spread = spreads[i + 1 + step]
-                if not np.isfinite(step_spread):
-                    step_spread = entry_spread
+                step_spread = float(spreads[i + 1 + step])
                 buy_tp = h >= buy_entry + tp_dist
                 buy_sl = lo <= buy_entry - sl_dist
                 sell_tp = (lo + step_spread) <= sell_entry - tp_dist
@@ -203,8 +274,9 @@ class TripleBarrierLabeler:
                     label, reason = LABEL_SELL, "TIME_EXPIRY_SELL"
                     r = net_sell / sl_dist
                 else:
-                    best = max(net_buy, net_sell)
-                    r = best / sl_dist if best > 0 else 0.0
+                    # NO_TRADE realized R is 0, never the
+                    # hindsight best direction's profit.
+                    r = 0.0
             labels[i], reasons[i] = label, reason
             holding[i], realized[i] = exit_step, r
             advance = (exit_step + cfg.embargo_bars if label != LABEL_NO_TRADE
@@ -221,7 +293,57 @@ class TripleBarrierLabeler:
         return out
 
     def compute_metrics(self, labeled: pd.DataFrame) -> TripleBarrierMetrics:
+        """Metrics over a labeled frame.  Corrupt/forged values
+        (inf/NaN realized_r, junk labels, bool masks forged as
+        ints) read as PATHOLOGY with finite metrics — never a
+        clean bill, never inf PF, never NO_TRADE wins."""
+        if not isinstance(labeled, pd.DataFrame):
+            raise ValueError("labeled must be a DataFrame")  # noqa: TRY004 - domain validation
+        if labeled.columns.duplicated().any():
+            raise ValueError("labeled has duplicate columns")
+        for col in ("label", "is_eval_sample", "is_purged",
+                    "exit_reason", "holding_bars", "realized_r"):
+            if col not in labeled.columns:
+                raise ValueError(f"labeled missing column {col!r}")
         n = len(labeled)
+        corrupt: list[str] = []
+        for col in ("is_eval_sample", "is_purged"):
+            if labeled[col].dtype != bool:
+                corrupt.append(f"{col} is not a bool mask")
+        labels = labeled["label"].tolist()
+        if not all(isinstance(v, str)
+                   and v in (LABEL_BUY, LABEL_SELL, LABEL_NO_TRADE)
+                   for v in labels):
+            corrupt.append("label outside BUY/SELL/NO_TRADE")
+        reasons_all = labeled["exit_reason"].tolist()
+        if not all(isinstance(v, str) and v for v in reasons_all):
+            corrupt.append("exit_reason corrupt")
+        r_all = labeled["realized_r"]
+        if r_all.dtype == bool \
+                or not pd.api.types.is_numeric_dtype(r_all) \
+                or not np.all(np.isfinite(
+                    r_all.to_numpy(dtype=float))):
+            corrupt.append("realized_r not finite numeric")
+        holding_all = labeled["holding_bars"]
+        if holding_all.dtype == bool \
+                or not pd.api.types.is_numeric_dtype(holding_all) \
+                or not np.all(np.isfinite(
+                    holding_all.to_numpy(dtype=float))) \
+                or np.any(holding_all.to_numpy(dtype=float) < 0) \
+                or np.any(holding_all.to_numpy(dtype=float)
+                          != np.floor(
+                              holding_all.to_numpy(dtype=float))):
+            corrupt.append("holding_bars corrupt")
+        if corrupt:
+            return TripleBarrierMetrics(
+                total_bars=n, evaluated_samples=0, purged_samples=0,
+                buy_count=0, sell_count=0, no_trade_count=0,
+                tp_hit_count=0, sl_hit_count=0, time_expiry_count=0,
+                dual_hit_count=0, win_rate=0.0, r_expectancy=0.0,
+                profit_factor=None, avg_holding_bars=0.0,
+                pathology_detected=True,
+                pathology_reason="corrupt labeled frame: "
+                + "; ".join(corrupt))
         ev = labeled[labeled["is_eval_sample"]]
         n_eval = len(ev)
         buy = int((ev["label"] == LABEL_BUY).sum())
@@ -229,9 +351,16 @@ class TripleBarrierLabeler:
         no_trade = int((ev["label"] == LABEL_NO_TRADE).sum())
         reasons = ev["exit_reason"]
         r = ev["realized_r"].to_numpy(dtype=float)
-        wins, losses = r[r > 0], r[r < 0]
-        pf = (wins.sum() / abs(losses.sum())) if len(losses) and losses.sum() \
-            else (float("inf") if len(wins) else 0.0)
+        directional = ev["label"].isin([LABEL_BUY, LABEL_SELL]) \
+            .to_numpy()
+        # Wins are directional only: a NO_TRADE row's R (cost
+        # or forged profit) is never a win.
+        wins = r[directional & (r > 0)]
+        losses = r[r < 0]
+        pf = (float(wins.sum()) / abs(float(losses.sum()))) \
+            if len(losses) and losses.sum() else None
+        if pf is not None and not np.isfinite(pf):
+            pf = None
         pathology, why = False, ""
         if n_eval == 0:
             pathology, why = True, "zero evaluated samples"
@@ -239,16 +368,24 @@ class TripleBarrierLabeler:
             pathology, why = True, "zero BUY labels"
         elif sell == 0:
             pathology, why = True, "zero SELL labels"
+        expectancy = float(r.mean()) if n_eval else 0.0
+        if not np.isfinite(expectancy):
+            pathology, why = True, "r expectancy not finite"
+            expectancy = 0.0
+        n_dir = int(directional.sum())
         return TripleBarrierMetrics(
             total_bars=n, evaluated_samples=n_eval,
             purged_samples=int(labeled["is_purged"].sum()),
             buy_count=buy, sell_count=sell, no_trade_count=no_trade,
-            tp_hit_count=int(reasons.isin(["BUY_TP_HIT", "SELL_TP_HIT"]).sum()),
+            tp_hit_count=int(reasons.isin(
+                ["BUY_TP_HIT", "SELL_TP_HIT"]).sum()),
             sl_hit_count=int((reasons == "SL_HIT").sum()),
-            time_expiry_count=int(reasons.str.startswith("TIME_EXPIRY").sum()),
+            time_expiry_count=int(
+                reasons.str.startswith("TIME_EXPIRY").sum()),
             dual_hit_count=int((reasons == "DUAL_HIT_NEUTRALIZED").sum()),
-            win_rate=float(len(wins) / n_eval) if n_eval else 0.0,
-            r_expectancy=float(r.mean()) if n_eval else 0.0,
-            profit_factor=float(pf),
-            avg_holding_bars=float(ev["holding_bars"].mean()) if n_eval else 0.0,
+            win_rate=float(len(wins) / n_dir) if n_dir else 0.0,
+            r_expectancy=expectancy,
+            profit_factor=pf,
+            avg_holding_bars=float(ev["holding_bars"].mean())
+            if n_eval else 0.0,
             pathology_detected=pathology, pathology_reason=why)

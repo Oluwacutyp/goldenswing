@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .data import valid_tf
+
 
 @dataclass(frozen=True)
 class TimeframeRoleMap:
@@ -33,6 +35,27 @@ class TimeframeRoleMap:
     management_tf: str
     invalidation_tf: str
     expected_horizon: str
+
+    def __post_init__(self):
+        # Exact clocks only: a list/W1 entry_tf crashed or silently
+        # disabled closed-bar filtering downstream.
+        for name in ("context_tf", "formation_tf", "trigger_tf",
+                     "entry_tf", "management_tf"):
+            if not valid_tf(getattr(self, name)):
+                raise ValueError(
+                    f"role map {name} must be a known timeframe, "
+                    f"got {getattr(self, name)!r}")
+        if self.refinement_tf is not None \
+                and not valid_tf(self.refinement_tf):
+            raise ValueError(
+                f"role map refinement_tf {self.refinement_tf!r}")
+        inv = self.invalidation_tf
+        if not isinstance(inv, str) or not inv or not all(
+                valid_tf(p.strip()) for p in inv.split(",")):
+            raise ValueError(f"role map invalidation_tf {inv!r}")
+        if not isinstance(self.expected_horizon, str) \
+                or not self.expected_horizon.strip():
+            raise ValueError("role map expected_horizon must be text")
 
     def as_dict(self) -> dict:
         return {

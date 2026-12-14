@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from .samples import TradeSample
+from .samples import TradeSample, exact_int, finite_number, validate_samples
 
 DEFAULT_VALIDATION_FRAC = 0.2
 DEFAULT_OOS_FRAC = 0.2
@@ -60,17 +60,31 @@ class WalkForwardFoldSplit:
 
 
 def _check_guards(purge_seconds: float, embargo_seconds: float,
-                  where: str) -> None:
-    if purge_seconds < 0:
+                  where: str) -> tuple[float, float]:
+    # NaN purge/embargo disabled the guard silently (every
+    # comparison False); inf overflowed downstream.  Exact
+    # finite >= 0 only; explicit 0.0 stays the opt-out.
+    out = []
+    for name, value in (("purge_seconds", purge_seconds),
+                        ("embargo_seconds", embargo_seconds)):
+        v = finite_number(value)
+        if v is None or v < 0:
+            raise ValueError(
+                f"{where}: {name}={value!r} is not finite and "
+                ">= 0 — it would silently disable the leakage "
+                "guard; pass 0.0 explicitly to opt out")
+        out.append(v)
+    return out[0], out[1]
+
+
+def _check_fracs(val_frac, oos_frac) -> tuple[float, float]:
+    val, oos = finite_number(val_frac), finite_number(oos_frac)
+    if val is None or oos is None or not (0.0 <= val < 1.0) \
+            or not (0.0 <= oos < 1.0) or val + oos >= 1.0:
         raise ValueError(
-            f"{where}: negative purge_seconds={purge_seconds} would "
-            "silently disable the leakage guard; pass 0.0 explicitly "
-            "to opt out")
-    if embargo_seconds < 0:
-        raise ValueError(
-            f"{where}: negative embargo_seconds={embargo_seconds} would "
-            "silently disable the leakage guard; pass 0.0 explicitly "
-            "to opt out")
+            f"val_frac/oos_frac must be finite, each in [0, 1), "
+            f"summing < 1; got val={val_frac!r} oos={oos_frac!r}")
+    return val, oos
 
 
 def _sorted(samples: list[TradeSample]) -> list[TradeSample]:
@@ -118,8 +132,10 @@ def split_temporal(samples: list[TradeSample],
     hardcoded dates.  Validation is the ``val_frac`` of what remains
     after the OOS tail (Nexus ``_index_split_boundaries`` shape).
     """
-    _check_guards(purge_seconds, embargo_seconds, "split_temporal")
-    ordered = _sorted(list(samples))
+    purge_seconds, embargo_seconds = _check_guards(
+        purge_seconds, embargo_seconds, "split_temporal")
+    val_frac, oos_frac = _check_fracs(val_frac, oos_frac)
+    ordered = _sorted(validate_samples(samples))
     n = len(ordered)
     if n == 0:
         z = datetime.min
@@ -167,8 +183,13 @@ def walk_forward_folds(samples: list[TradeSample], n_splits: int = 3,
     Returns [] when the population cannot support the fold count
     (block < 3) — callers must report insufficiency, never a pass.
     """
-    _check_guards(purge_seconds, embargo_seconds, "walk_forward_folds")
-    ordered = _sorted(list(samples))
+    purge_seconds, embargo_seconds = _check_guards(
+        purge_seconds, embargo_seconds, "walk_forward_folds")
+    n_splits_i = exact_int(n_splits)
+    if n_splits_i is None or n_splits_i < 1:
+        raise ValueError(f"n_splits must be an int >= 1, got {n_splits!r}")
+    n_splits = n_splits_i
+    ordered = _sorted(validate_samples(samples))
     n = len(ordered)
     block = max(1, n // (n_splits + 2))
     if block < 3 or n < (n_splits + 2) * 3:
@@ -213,6 +234,7 @@ def walk_forward_folds(samples: list[TradeSample], n_splits: int = 3,
 def horizon_seconds(samples: list[TradeSample]) -> float:
     """Longest decision->outcome horizon in the population — the
     purge window a caller should use if it wants full separation."""
+    samples = validate_samples(samples)
     if not samples:
         return 0.0
     return max((s.outcome_ts - s.decision_ts).total_seconds()
@@ -220,4 +242,13 @@ def horizon_seconds(samples: list[TradeSample]) -> float:
 
 
 def embargo_delta(embargo_seconds: float) -> timedelta:
-    return timedelta(seconds=embargo_seconds)
+    v = finite_number(embargo_seconds)
+    if v is None or v < 0:
+        raise ValueError(
+            f"embargo_seconds must be finite and >= 0, got "
+            f"{embargo_seconds!r}")
+    try:
+        return timedelta(seconds=v)
+    except OverflowError:
+        raise ValueError(
+            f"embargo_seconds={embargo_seconds!r} overflows") from None

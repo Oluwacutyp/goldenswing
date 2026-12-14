@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 
 from ...live.atr import atr_series
+from .samples import exact_int
 
 SWING_N = 3               # fractal confirm window (GS QM convention)
 POOL_LOOKBACK = 20        # confirmed swings kept as liquidity pools
@@ -47,14 +48,38 @@ def _is_swing_low(lows: np.ndarray, i: int, n: int) -> bool:
 
 
 def smc_features(bars: pd.DataFrame, swing_n: int = SWING_N) -> pd.DataFrame:
-    """Causal SMC features, one row per bar (row t reads bars <= t)."""
+    """Causal SMC features, one row per bar (row t reads bars <= t).
+
+    swing_n is exact: 0/-1/True fabricated pivots (a 0 window
+    "confirms" every bar, a negative one reads the future).
+    Corrupt frames (bool/str/inf prices, high<low, duplicate
+    columns) raise instead of minting features."""
+    swing = exact_int(swing_n)
+    if swing is None or swing < 1:
+        raise ValueError(f"swing_n must be an int >= 1, got {swing_n!r}")
+    swing_n = swing
+    if not isinstance(bars, pd.DataFrame):
+        raise ValueError("bars must be a DataFrame")  # noqa: TRY004 - domain validation
+    if bars.columns.duplicated().any():
+        raise ValueError("bars has duplicate columns")
+    arrays = {}
     for col in ("open", "high", "low", "close"):
         if col not in bars.columns:
             raise ValueError(f"bars missing required column {col!r}")
-    o = bars["open"].to_numpy(dtype=float)
-    h = bars["high"].to_numpy(dtype=float)
-    lo = bars["low"].to_numpy(dtype=float)
-    c = bars["close"].to_numpy(dtype=float)
+        series = bars[col]
+        if series.dtype == bool \
+                or not pd.api.types.is_numeric_dtype(series):
+            raise ValueError(
+                f"bars column {col!r} must be numeric, got "
+                f"dtype {series.dtype}")
+        arr = series.to_numpy(dtype=float)
+        if not np.all(np.isfinite(arr)) or np.any(arr <= 0):
+            raise ValueError(f"bars {col} must be finite positive")
+        arrays[col] = arr
+    if np.any(arrays["high"] < arrays["low"]):
+        raise ValueError("bars high < low")
+    o, h, lo, c = (arrays["open"], arrays["high"], arrays["low"],
+                   arrays["close"])
     n = len(bars)
     atr = atr_series(h, lo, c)
     out = {col: np.full(n, np.nan) for col in FEATURE_COLUMNS}
@@ -71,8 +96,8 @@ def smc_features(bars: pd.DataFrame, swing_n: int = SWING_N) -> pd.DataFrame:
             if _is_swing_low(lo, i, swing_n):
                 swing_lows.append(float(lo[i]))
         a = atr[t]
-        out["atr"][t] = a
-        if a <= 0:
+        out["atr"][t] = a if np.isfinite(a) else np.nan
+        if not np.isfinite(a) or a <= 0:
             continue
         out["body_atr"][t] = abs(c[t] - o[t]) / a
         out["range_atr"][t] = (h[t] - lo[t]) / a

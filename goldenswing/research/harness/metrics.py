@@ -8,9 +8,17 @@ friction — there is no gross path in this module.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
-from .samples import ExecutionAssumptions, TradeSample
+from .samples import (
+    ExecutionAssumptions,
+    TradeSample,
+    exact_int,
+    finite_number,
+    validate_assumptions,
+    validate_samples,
+)
 
 
 @dataclass(frozen=True)
@@ -20,14 +28,33 @@ class BacktestMetrics:
     win_rate: float
     total_r: float
     expectancy_r: float
-    profit_factor: float
+    profit_factor: float | None  # None = no losses (undefined)
     max_drawdown_r: float
     gross_total_r: float
     friction_r: float          # total R paid to friction
 
+    def __post_init__(self) -> None:
+        n, wins = exact_int(self.n), exact_int(self.wins)
+        if n is None or wins is None or n < 0 or not 0 <= wins <= n:
+            raise ValueError("metrics counts corrupt")
+        for name in ("win_rate", "total_r", "expectancy_r",
+                     "max_drawdown_r", "gross_total_r", "friction_r"):
+            if finite_number(getattr(self, name)) is None:
+                raise ValueError(f"metrics {name} is not finite exact")
+        if not 0.0 <= float(self.win_rate) <= 1.0 \
+                or float(self.max_drawdown_r) < 0 \
+                or float(self.friction_r) < 0:
+            raise ValueError("metrics rates/drawdown/friction corrupt")
+        if self.profit_factor is not None:
+            pf = finite_number(self.profit_factor)
+            if pf is None or pf < 0:
+                raise ValueError("profit_factor must be finite >= 0 or None")
+
     def summary(self) -> str:
+        pf = "n/a" if self.profit_factor is None \
+            else f"{float(self.profit_factor):.2f}"
         return (f"n={self.n} win={self.win_rate:.1%} "
-                f"total={self.total_r:+.2f}R PF={self.profit_factor:.2f} "
+                f"total={self.total_r:+.2f}R PF={pf} "
                 f"exp={self.expectancy_r:+.3f}R "
                 f"maxDD={self.max_drawdown_r:.2f}R "
                 f"(gross {self.gross_total_r:+.2f}R, "
@@ -36,28 +63,39 @@ class BacktestMetrics:
 
 def compute_backtest(samples: list[TradeSample],
                      assumptions: ExecutionAssumptions) -> BacktestMetrics:
+    samples = validate_samples(samples)
+    validate_assumptions(assumptions)
     ordered = sorted(samples, key=lambda s: (s.decision_ts, s.sample_id))
     net = [s.r_net(assumptions) for s in ordered]
-    gross = [s.r_gross for s in ordered]
+    gross = [float(s.r_gross) for s in ordered]
     n = len(net)
     if n == 0:
-        return BacktestMetrics(0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        return BacktestMetrics(0, 0, 0.0, 0.0, 0.0, None, 0.0, 0.0, 0.0)
     wins = sum(1 for r in net if r > 0)
     gross_win = sum(r for r in net if r > 0)
     gross_loss = abs(sum(r for r in net if r < 0))
-    pf = (gross_win / gross_loss) if gross_loss > 0 else (
-        float("inf") if gross_win > 0 else 0.0)
+    # No losses: PF is undefined/absent, never inf.
+    pf = (gross_win / gross_loss) if gross_loss > 0 else None
     equity = peak = max_dd = 0.0
     for r in net:
         equity += r
         peak = max(peak, equity)
         max_dd = max(max_dd, peak - equity)
-    total = sum(net)
+    total, gross_total = sum(net), sum(gross)
+    friction = gross_total - total
+    values = (total, gross_total, friction, max_dd, gross_win,
+              gross_loss)
+    if not all(math.isfinite(v) for v in values) \
+            or (pf is not None and not math.isfinite(pf)) \
+            or friction < 0:
+        raise ValueError(
+            "backtest metrics overflowed to non-finite — refusing "
+            "to report inf/NaN totals")
     return BacktestMetrics(
         n=n, wins=wins, win_rate=wins / n, total_r=total,
         expectancy_r=total / n, profit_factor=pf,
-        max_drawdown_r=max_dd, gross_total_r=sum(gross),
-        friction_r=sum(gross) - total)
+        max_drawdown_r=max_dd, gross_total_r=gross_total,
+        friction_r=friction)
 
 
 def compute_relative_degradation(reference_exp: float,
@@ -68,6 +106,14 @@ def compute_relative_degradation(reference_exp: float,
     A non-positive reference has nothing to degrade from: returns
     0.0 when later is no worse, 1.0 when it is.
     """
-    if reference_exp <= 0:
-        return 0.0 if later_exp >= reference_exp else 1.0
-    return (reference_exp - later_exp) / reference_exp
+    ref, later = finite_number(reference_exp), finite_number(later_exp)
+    if ref is None or later is None:
+        raise ValueError(
+            f"degradation inputs must be finite exact, got "
+            f"{reference_exp!r} -> {later_exp!r}")
+    if ref <= 0:
+        return 0.0 if later >= ref else 1.0
+    out = (ref - later) / ref
+    if not math.isfinite(out):
+        raise ValueError("degradation overflowed to non-finite")
+    return out

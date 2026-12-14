@@ -12,11 +12,11 @@ The setup carries its own immutable timeframe-role map (see
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
 import pandas as pd
 
+from .data import exact_int, finite_number, to_utc
 from .roles import TimeframeRoleMap
 
 LIFECYCLE = (
@@ -41,6 +41,80 @@ _AFTER = {
 }
 
 
+def _validate_geometry(direction, entry, stop, targets):
+    """Exact setup geometry -> (direction, entry, stop, targets
+    nearest-first).  Float/Decimal direction, huge ints, junk
+    containers (None/generator/dict targets) are refused, never
+    iterated into fabricated prices."""
+    d = exact_int(direction, -1, 1)
+    if d not in (1, -1):
+        raise ValueError("setup direction must be exactly +1/-1")
+    e, st = finite_number(entry), finite_number(stop)
+    if e is None or e <= 0:
+        raise ValueError("setup entry must be finite positive")
+    if st is None or st <= 0:
+        raise ValueError("setup stop must be finite positive")
+    if (st - e) * d >= 0:
+        raise ValueError("setup stop must sit on the loss side")
+    if not isinstance(targets, (list, tuple)):
+        raise ValueError("setup targets must be a list")  # noqa: TRY004 - named refusal, not TypeError
+    ts = []
+    for t in targets:
+        ft = finite_number(t)
+        if ft is None or ft <= 0 or (ft - e) * d <= 0:
+            raise ValueError(
+                "setup targets must be finite, positive, ahead")
+        ts.append(ft)
+    if len(set(ts)) != len(ts):
+        raise ValueError("setup targets must not repeat")
+    ts.sort(reverse=d < 0)  # nearest first, either direction
+    return d, e, st, ts
+
+
+def validate_setup(setup) -> None:
+    """Re-validate a Setup's fields (post-construction mutation is
+    forgery, not a new setup).  Raises ValueError named."""
+    if not isinstance(setup, Setup):
+        raise ValueError(f"not a Setup: {type(setup).__name__}")  # noqa: TRY004 - named refusal, not TypeError
+    for name in ("setup_id", "playbook", "playbook_version"):
+        v = getattr(setup, name)
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"setup {name} must be non-empty text")
+    _validate_geometry(setup.direction, setup.entry, setup.stop,
+                       setup.targets)
+    if not isinstance(setup.role_map, TimeframeRoleMap):
+        raise ValueError("setup role_map must be a TimeframeRoleMap")  # noqa: TRY004 - named refusal, not TypeError
+    # Role map fields may have been forged past frozen=True.
+    TimeframeRoleMap(**setup.role_map.as_dict())
+    formed = to_utc(setup.formed_ts)
+    if setup.state not in LIFECYCLE:
+        raise ValueError(f"unknown lifecycle state {setup.state!r}")
+    if not isinstance(setup.history, list) or not setup.history:
+        raise ValueError("setup history must be a non-empty list")
+    prev_state = None
+    for i, h in enumerate(setup.history):
+        if not isinstance(h, dict) or set(h) != {"state", "ts",
+                                                 "reason"}:
+            raise ValueError(f"setup history[{i}] is malformed")
+        if h["state"] not in LIFECYCLE or not isinstance(
+                h["reason"], str) or not h["reason"].strip():
+            raise ValueError(f"setup history[{i}] is malformed")
+        ts = to_utc(h["ts"])
+        if ts < formed:
+            raise ValueError("setup history ts precedes formation")
+        if i == 0 and (h["state"] != "observed" or ts != formed):
+            raise ValueError("setup history must start observed "
+                             "at formation")
+        if prev_state is not None and h["state"] not in _AFTER.get(
+                prev_state, ()):
+            raise ValueError(
+                f"illegal transition {prev_state!r} -> "
+                f"{h['state']!r} in history")
+        prev_state = h["state"]
+    if prev_state != setup.state:
+        raise ValueError("setup state does not match its history")
+
+
 @dataclass
 class Setup:
     """One strategy opportunity with its own role map and lifecycle."""
@@ -57,49 +131,57 @@ class Setup:
     history: list = field(default_factory=list)
 
     def __post_init__(self):
-        if self.direction not in (1, -1) \
-                or isinstance(self.direction, bool):
-            raise ValueError("setup direction must be exactly +1/-1")
-        for name, v in (("entry", self.entry), ("stop", self.stop)):
-            if not isinstance(v, (int, float)) \
-                    or isinstance(v, bool) or not math.isfinite(v) \
-                    or v <= 0:
-                raise ValueError(f"setup {name} must be finite positive")
-        if (self.stop - self.entry) * self.direction >= 0:
-            raise ValueError("setup stop must sit on the loss side")
-        for t in self.targets or []:
-            if not isinstance(t, (int, float)) \
-                    or isinstance(t, bool) or not math.isfinite(t) \
-                    or t <= 0 or (t - self.entry) * self.direction <= 0:
-                raise ValueError(
-                    "setup targets must be finite, positive, ahead")
-        if self.state not in LIFECYCLE:
-            raise ValueError(f"unknown lifecycle state {self.state!r}")
+        # A setup is born observed; a filled/closed initial state
+        # (or junk history) is forgery, not a lifecycle.
+        if self.state != "observed":
+            raise ValueError(
+                f"setup initial state must be 'observed', "
+                f"got {self.state!r}")
+        if not isinstance(self.history, list):
+            raise ValueError("setup history must be a list")  # noqa: TRY004 - named refusal, not TypeError
+        (self.direction, self.entry, self.stop,
+         self.targets) = _validate_geometry(
+            self.direction, self.entry, self.stop, self.targets)
+        self.formed_ts = to_utc(self.formed_ts)
         if not self.history:
-            self.history.append({
+            self.history = [{
                 "state": "observed",
-                "ts": pd.Timestamp(self.formed_ts).isoformat(),
+                "ts": self.formed_ts.isoformat(),
                 "reason": "setup observed",
-            })
+            }]
+        validate_setup(self)
 
     def transition(self, new_state: str, reason: str,
                    ts: pd.Timestamp | None = None) -> None:
         """Move to ``new_state`` with an explicit reason.  Illegal
-        transitions raise — the lifecycle is auditable, not freeform."""
-        if new_state not in LIFECYCLE:
+        transitions raise — the lifecycle is auditable, not
+        freeform.  Atomic: everything is validated before any
+        mutation, so a junk ts cannot half-move the setup."""
+        validate_setup(self)
+        if not isinstance(new_state, str) \
+                or new_state not in LIFECYCLE:
             raise ValueError(f"unknown lifecycle state {new_state!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("transition reason must be non-empty text")
         allowed = _AFTER.get(self.state, ())
         if new_state not in allowed:
             raise ValueError(
                 f"illegal transition {self.state!r} -> {new_state!r}")
+        when = self.formed_ts if ts is None else to_utc(ts)
+        # Event time, not recording time: a fill bar can precede
+        # the as_of at which the candidate was recorded.  Only
+        # pre-formation is impossible.
+        if when < self.formed_ts:
+            raise ValueError(
+                f"transition ts {when} precedes formation "
+                f"{self.formed_ts}")
+        entry = {"state": new_state, "ts": when.isoformat(),
+                 "reason": reason}
+        self.history.append(entry)
         self.state = new_state
-        self.history.append({
-            "state": new_state,
-            "ts": pd.Timestamp(ts or self.formed_ts).isoformat(),
-            "reason": reason,
-        })
 
     def as_dict(self) -> dict:
+        validate_setup(self)
         return {
             "setup_id": self.setup_id,
             "playbook": self.playbook,
@@ -109,7 +191,7 @@ class Setup:
             "stop": self.stop,
             "targets": list(self.targets),
             "role_map": self.role_map.as_dict(),
-            "formed_ts": pd.Timestamp(self.formed_ts).isoformat(),
+            "formed_ts": to_utc(self.formed_ts).isoformat(),
             "state": self.state,
-            "history": list(self.history),
+            "history": [dict(h) for h in self.history],
         }

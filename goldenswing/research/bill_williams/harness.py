@@ -38,9 +38,12 @@ __all__ = ["drive_history"]
 
 
 def _ts(frame, k) -> str | None:
+    if isinstance(k, bool) or not isinstance(k, int) \
+            or not 0 <= k < len(frame):
+        return None
     try:
         return str(frame.index[k])
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -52,6 +55,11 @@ def drive_history(frame: pd.DataFrame, *, timeframe: str,
     ``journal.append_records``); the snapshot is the
     same dict the trailing ``bw_evaluation`` record
     carries."""
+    if not isinstance(timeframe, str) or not timeframe:
+        raise ValueError("timeframe must be a non-empty string")
+    if situation_id is not None \
+            and not isinstance(situation_id, str):
+        raise ValueError("situation_id must be a string or None")
     prep = PreparedWilliams(frame)
     records: list[dict] = []
 

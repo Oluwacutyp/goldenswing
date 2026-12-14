@@ -782,23 +782,23 @@ def stamp(png: bytes, rung: str | None) -> bytes:
 
 # ---------------------------------------------------------------- bento
 def _bento_fin(x):
-    if isinstance(x, bool) or x is None:
+    # Exact finite measurement: str/bytes/bool/NaN/inf, 10**400
+    # (float() OverflowError) and absurd magnitudes (1e308 ->
+    # 309-digit card numbers) are unavailable, never rendered.
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except OverflowError:
         return None
-    return v if math.isfinite(v) else None
+    return v if math.isfinite(v) and abs(v) <= 1e15 else None
 
 
 def _bento_count(x):
-    if isinstance(x, bool):
+    v = _bento_fin(x)
+    if v is None or v < 0 or v > 1_000_000_000 or v != int(v):
         return None
-    try:
-        v = int(x)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return v if v == x and v >= 0 else None
+    return int(v)
 
 
 def build_bento_model(stats: dict, *, kind: str,

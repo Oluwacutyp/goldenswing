@@ -77,26 +77,37 @@ text-transform:uppercase}
 """
 
 
-def _num(value, default=0.0) -> float:
-    """Finite float or the default: NaN is absent, never a verdict."""
-    if isinstance(value, bool):
+def _num(value, default=0.0):
+    """Exact finite float or the default: str/bytes/bool/NaN/inf,
+    10**400 and absurd magnitudes (expectancy -1e308 rendered
+    309 digits) are absent, never a verdict."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
         return default
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except OverflowError:
         return default
-    return v if math.isfinite(v) else default
-
-
-def _count(value) -> int:
-    return max(0, int(_num(value)))
+    return v if math.isfinite(v) and abs(v) <= 1e15 else default
 
 
 def _count_or_none(value) -> int | None:
-    """Count or None: a NaN/absent KPI is unknown, never 0
-    dressed as a measured zero (desk2 lane)."""
+    """Exact count or None: absent/NaN/str/2.9/negative/huge is
+    unknown, never 0 or a truncation dressed as measured."""
     v = _num(value, None)
-    return None if v is None else max(0, int(v))
+    if v is None or v < 0 or v > 1_000_000_000 or v != int(v):
+        return None
+    return int(v)
+
+
+def _count(value) -> int:
+    return _count_or_none(value) or 0
+
+
+def _rate(value):
+    """A 0..1 rate or None: 500%/-100% are corrupt, not fact."""
+    v = _num(value, None)
+    return v if v is not None and 0.0 <= v <= 1.0 else None
 
 
 def _cls(v: float) -> str:
@@ -106,16 +117,18 @@ def _cls(v: float) -> str:
 def _split_table(title: str, split) -> str:
     if not isinstance(split, dict):
         return ""
-    rows = [(k, v) for k, v in sorted(split.items(), key=lambda kv: str(kv[0]))
-            if isinstance(v, dict) and _count(v.get("closed"))]
+    rows = [(k, v) for k, v in sorted(
+        split.items(), key=lambda kv: str(kv[0])[:128])
+        if isinstance(v, dict) and _count_or_none(v.get("closed"))]
+    rows = rows[:500]  # flood bound on rendered labels
     if not rows:
         return ""
     def _row(k, v):
         exp = _num(v.get("expectancy"), None)
-        win = _num(v.get("win_rate"), None)
+        win = _rate(v.get("win_rate"))
         return (
-            f"<tr><td>{html.escape(str(k))}</td>"
-            f"<td>{_count(v.get('closed'))}</td>"
+            f"<tr><td>{html.escape(str(k)[:128])}</td>"
+            f"<td>{_count_or_none(v.get('closed'))}</td>"
             f"<td class='{_cls(exp or 0.0)}'>"
             f"{'—' if exp is None else f'{exp:+.3f}R'}</td>"
             f"<td>{'—' if win is None else f'{win:.0%}'}</td></tr>")
@@ -126,13 +139,40 @@ def _split_table(title: str, split) -> str:
             f"</tr>{body}</table>")
 
 
+def _payload(obj, depth=0):
+    """Bounded strict-JSON payload: huge ints/strings/labels
+    flood-capped before embedding."""
+    if depth > 8:
+        return None
+    if isinstance(obj, bool) or obj is None:
+        return obj
+    if isinstance(obj, int):
+        return obj if abs(obj) <= 10 ** 15 else None
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) and abs(obj) <= 1e15 else None
+    if isinstance(obj, str):
+        return obj[:512]
+    if isinstance(obj, dict):
+        return {str(k)[:128]: _payload(v, depth + 1)
+                for k, v in list(obj.items())[:1000]}
+    if isinstance(obj, (list, tuple)):
+        return [_payload(v, depth + 1) for v in obj[:1000]]
+    return None
+
+
 def render_desk_web(stats: dict, *, day: str = "") -> str:
     """One self-contained HTML page from the desk ledger stats."""
     if not isinstance(stats, dict):
         stats = {}
-    closed = _count(stats.get("closed"))
+    closed = _count_or_none(stats.get("closed"))
     exp = _num(stats.get("expectancy"), None)
-    if closed and exp is not None:
+    if closed is None and stats:
+        # Partial stats with no readable closed count: unknown,
+        # never 0.  (No stats at all is the empty-desk state;
+        # its Closed KPI still dashes below.)
+        verdict = "Closed trades unknown — desk is measuring"
+        vcls = ""
+    elif closed and exp is not None:
         verdict = (f"Desk expectancy {exp:+.3f}R "
                    f"over {closed} closed")
         vcls = _cls(exp)
@@ -149,12 +189,12 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         v = _count_or_none(stats.get(key))
         return "—" if v is None else f"{v}"
 
-    part = _num(stats.get("participation_rate"), None)
+    part = _rate(stats.get("participation_rate"))
     kpis = [
         ("Evaluated", _kpi_count("evaluated")),
         ("Proposed", _kpi_count("proposed")),
         ("Participation", "—" if part is None else f"{part:.0%}"),
-        ("Closed", f"{closed}"),
+        ("Closed", "—" if closed is None else f"{closed}"),
         ("Missed", _kpi_count("missed")),
         ("Justified", _kpi_count("justified")),
     ]
@@ -167,8 +207,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                      stats.get("by_risk_class") or {})
         + _split_table("Expectancy by playbook",
                        stats.get("by_playbook") or {}))
-    payload = html.escape(dumps_strict(stats, sort_keys=True))
-    day_line = f" · {html.escape(str(day))}" if day else ""
+    payload = html.escape(dumps_strict(
+        _payload(stats), sort_keys=True))
+    day_line = (f" · {html.escape(str(day)[:64])}"
+                if day else "")
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

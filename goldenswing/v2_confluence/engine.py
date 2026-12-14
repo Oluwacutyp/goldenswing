@@ -21,13 +21,18 @@ A zone needs at least 2 independent factors to be high-quality.
 from __future__ import annotations
 
 import math
+import numbers
+import re
 from dataclasses import dataclass, field, replace
 
 _CATEGORIES = ("structure", "fib", "vp", "fvg")
 
 
 def _finite(value):
-    if isinstance(value, bool):
+    """Finite exact number or None; str/bool never coerced
+    (Factor price "100" crashed sorted() before)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         out = float(value)
@@ -43,10 +48,10 @@ def _sound_factor(f) -> bool:
     return (isinstance(f, Factor)
             and f.category in _CATEGORIES
             and (_finite(f.price) or 0) > 0
-            and isinstance(f.anchor_idx, int)
+            and isinstance(f.anchor_idx, numbers.Integral)
             and not isinstance(f.anchor_idx, bool)
-            and f.anchor_idx >= -1
-            and isinstance(f.label, str) and bool(f.label))
+            and int(f.anchor_idx) >= -1
+            and isinstance(f.label, str) and bool(f.label.strip()))
 
 
 @dataclass
@@ -83,11 +88,11 @@ def cluster_threshold(atr: float, atr_ratio: float) -> float:
     if atr is None or atr <= 0:
         return 0.0
     ratio = _finite(atr_ratio)
-    if ratio is not None and ratio > 1.5:
-        return 0.8 * atr
-    if ratio is not None and ratio < 0.7:
-        return 0.3 * atr
-    return 0.5 * atr
+    if ratio is None or ratio < 0:
+        return 0.0
+    factor = 0.8 if ratio > 1.5 else (0.3 if ratio < 0.7 else 0.5)
+    thresh = factor * atr
+    return thresh if math.isfinite(thresh) else 0.0
 
 
 def dedupe_within_category(factors: list[Factor], atr: float,
@@ -95,21 +100,36 @@ def dedupe_within_category(factors: list[Factor], atr: float,
     """Cluster same-category factors by proximity. Keep the freshest per cluster.
 
     Two FVGs at the same price = one story. Two VP levels far apart = two stories.
+    Clustering is per category (a mixed list never merges
+    pillars) and anchored to each cluster's FIRST level:
+    comparing to the previous level chained 100/100.4/100.8
+    into one cluster at a 0.5 threshold — far levels are
+    different stories however many stepping stones sit between.
     """
     factors = [f for f in factors if _sound_factor(f)] \
         if isinstance(factors, (list, tuple)) else []
     if not factors:
         return []
+    # thresh == 0 (no usable ATR) clusters exact-equal levels
+    # only: proximity beyond identity is unmeasured.
     thresh = cluster_threshold(atr, atr_ratio)
-    sorted_f = sorted(factors, key=lambda f: f.price)
-    clusters: list[list[Factor]] = [[sorted_f[0]]]
-    for f in sorted_f[1:]:
-        if abs(f.price - clusters[-1][-1].price) <= thresh:
-            clusters[-1].append(f)
-        else:
-            clusters.append([f])
-    # Keep freshest anchor per cluster (highest anchor_idx)
-    return [max(c, key=lambda f: f.anchor_idx) for c in clusters]
+    out: list[Factor] = []
+    for category in _CATEGORIES:
+        group = sorted((f for f in factors
+                        if f.category == category),
+                       key=lambda f: float(f.price))
+        if not group:
+            continue
+        clusters: list[list[Factor]] = [[group[0]]]
+        for f in group[1:]:
+            if abs(float(f.price)
+                   - float(clusters[-1][0].price)) <= thresh:
+                clusters[-1].append(f)
+            else:
+                clusters.append([f])
+        out.extend(max(c, key=lambda f: int(f.anchor_idx))
+                   for c in clusters)
+    return out
 
 
 def dedupe_cross_category(factors: list[Factor]) -> tuple[list[Factor], list[str]]:
@@ -122,10 +142,19 @@ def dedupe_cross_category(factors: list[Factor]) -> tuple[list[Factor], list[str
     """
     factors = [f for f in factors if _sound_factor(f)] \
         if isinstance(factors, (list, tuple)) else []
+    # The same object listed twice is ONE factor; the id-drop
+    # below used to drop both copies.
+    seen: set[int] = set()
+    unique: list[Factor] = []
+    for f in factors:
+        if id(f) not in seen:
+            seen.add(id(f))
+            unique.append(f)
+    factors = unique
     by_bar: dict[int, list[Factor]] = {}
     for f in factors:
-        if f.anchor_idx >= 0:
-            by_bar.setdefault(f.anchor_idx, []).append(f)
+        if int(f.anchor_idx) >= 0:
+            by_bar.setdefault(int(f.anchor_idx), []).append(f)
     merged_notes = []
     drop = set()
     swaps: dict[int, Factor] = {}
@@ -150,6 +179,40 @@ def dedupe_cross_category(factors: list[Factor]) -> tuple[list[Factor], list[str
     return survivors, merged_notes
 
 
+def _tol(price: float, atr, tol_atr) -> float | None:
+    """Proximity tolerance, or None when unmeasured.  No ATR
+    (or a zero/negative tolerance) means proximity cannot be
+    judged — exact-price coincidence at atr=0 minted score.
+    An overflowing tolerance is corrupt, not infinite reach."""
+    atr = _finite(atr)
+    tol_atr = _finite(tol_atr)
+    if atr is None or atr <= 0 or tol_atr is None or tol_atr <= 0:
+        return None
+    tol = tol_atr * atr
+    if not math.isfinite(tol) or tol <= 0 \
+            or not math.isfinite(price + tol) \
+            or not math.isfinite(price - tol):
+        return None
+    return tol
+
+
+def _label_direction(category: str, label: str) -> int:
+    """Directional vote from EXACT label tokens: "unsupported"
+    is not support, "bullishness" is not bullish."""
+    tokens = [t for t in re.split(r"[^a-z]+", label.lower()) if t]
+    if category == "fvg":
+        if "bullish" in tokens and "bearish" not in tokens:
+            return 1
+        if "bearish" in tokens and "bullish" not in tokens:
+            return -1
+    if category == "structure":
+        if "support" in tokens and "resistance" not in tokens:
+            return 1
+        if "resistance" in tokens and "support" not in tokens:
+            return -1
+    return 0
+
+
 def score_confluence(
     price: float,
     structure: list[Factor] | None = None,
@@ -168,25 +231,29 @@ def score_confluence(
 
     Each category's factors are deduplicated within-category first.
     Cross-category factors survive unless they share a source bar.
+    A factor filed under the wrong category list does not count
+    (its pillar is what it IS, not where it was filed), and an
+    unmeasured ATR/tolerance scores nothing.
     """
     price = _finite(price)
     if price is None or price <= 0:
         return ConfluenceZone(top=0.0, bottom=0.0, mid=0.0,
                               score=0)
-    atr = _finite(atr)
-    tol_atr = _finite(tol_atr)
-    tol = (tol_atr * atr if atr is not None and atr > 0
-           and tol_atr is not None and tol_atr >= 0 else 0.0)
+    tol = _tol(price, atr, tol_atr)
+    if tol is None:
+        return ConfluenceZone(top=price, bottom=price, mid=price,
+                              score=0)
     all_factors: list[Factor] = []
-    for cat_factors in (structure, fib, vp, fvg):
+    for category, cat_factors in (("structure", structure),
+                                  ("fib", fib), ("vp", vp),
+                                  ("fvg", fvg)):
         if isinstance(cat_factors, (list, tuple)) and cat_factors:
-            # Proximity gate FIRST: only factors near the evaluation price
             near = [f for f in cat_factors
                     if _sound_factor(f)
-                    and abs(f.price - price) <= tol]
+                    and f.category == category
+                    and abs(float(f.price) - price) <= tol]
             all_factors.extend(
-                dedupe_within_category(near, atr, atr_ratio)
-            )
+                dedupe_within_category(near, atr, atr_ratio))
 
     survivors, merged_notes = dedupe_cross_category(all_factors)
 
@@ -194,24 +261,18 @@ def score_confluence(
         return ConfluenceZone(top=price + tol, bottom=price - tol,
                               mid=price, score=0)
 
-    mid = price  # zone is centered on the evaluation price
-
-    # Net direction: majority of directional factors
-    dir_votes = sum(
-        1 for f in survivors
-        if (f.category == "fvg" and "bullish" in f.label)
-        or (f.category == "structure" and "support" in f.label)
-    ) - sum(
-        1 for f in survivors
-        if (f.category == "fvg" and "bearish" in f.label)
-        or (f.category == "structure" and "resistance" in f.label)
-    )
-    direction = 1 if dir_votes > 0 else (-1 if dir_votes < 0 else 0)
+    direction = 0
+    votes = sum(_label_direction(f.category, f.label)
+                for f in survivors)
+    if votes > 0:
+        direction = 1
+    elif votes < 0:
+        direction = -1
 
     return ConfluenceZone(
-        top=mid + tol,
-        bottom=mid - tol,
-        mid=mid,
+        top=price + tol,
+        bottom=price - tol,
+        mid=price,
         # Score is independent PILLARS (0-4), not raw factor
         # count: two clusters of one category are one pillar.
         score=len({f.category for f in survivors}),
@@ -223,22 +284,46 @@ def score_confluence(
 
 def is_high_quality(zone: ConfluenceZone, min_factors: int = 2) -> bool:
     """Check if a zone meets the minimum confluence threshold.
-    A degenerate minimum never makes an empty zone quality."""
+    A degenerate minimum never makes an empty zone quality,
+    and a forged zone (score 999, inf bounds, score beyond
+    its own factor list) is never quality."""
     if not isinstance(zone, ConfluenceZone):
         return False
     if isinstance(min_factors, bool) \
-            or not isinstance(min_factors, int) \
-            or min_factors < 1:
+            or not isinstance(min_factors, numbers.Integral) \
+            or not 1 <= int(min_factors) <= len(_CATEGORIES):
         return False
     score = zone.score
-    return (isinstance(score, int)
-            and not isinstance(score, bool)
-            and score >= min_factors)
+    if isinstance(score, bool) \
+            or not isinstance(score, numbers.Integral) \
+            or not 0 <= int(score) <= len(_CATEGORIES):
+        return False
+    top, bottom, mid = (_finite(zone.top), _finite(zone.bottom),
+                        _finite(zone.mid))
+    if top is None or bottom is None or mid is None \
+            or not (0 < bottom <= mid <= top):
+        return False
+    if zone.direction not in (-1, 0, 1) \
+            or isinstance(zone.direction, bool):
+        return False
+    if not isinstance(zone.factors, (list, tuple)) \
+            or not all(isinstance(f, str) and f
+                       for f in zone.factors) \
+            or int(score) > len(zone.factors):
+        return False
+    return int(score) >= int(min_factors)
 
 
 # ---------------------------------------------------------------------------
 # Legacy single-call API (kept for backward compat with existing scripts)
 # ---------------------------------------------------------------------------
+
+_STRUCTURE_LABELS = frozenset({
+    "sr_flip", "swing_high", "swing_low", "order_block",
+    "support", "resistance", "bullish_ob", "bearish_ob",
+    "demand", "supply"})
+_VP_LABELS = frozenset({"POC", "HVN", "VAH", "VAL", "LVN"})
+
 
 def score_zone(price: float, atr: float,
                structure_levels: list[tuple[float, str]] | None = None,
@@ -249,15 +334,17 @@ def score_zone(price: float, atr: float,
 
     NOTE: without anchor indices, cross-category same-bar merging cannot
     apply. Prefer score_confluence with Factor objects for live use.
+    Labels/ratios are exact: a fib ratio of 999, a VP level of
+    "anything", or atr=0 proximity mints nothing.
     """
     price = _finite(price)
     if price is None or price <= 0:
         return ConfluenceZone(top=0.0, bottom=0.0, mid=0.0,
                               score=0)
-    atr = _finite(atr)
-    tol_atr = _finite(tol_atr)
-    tol = (tol_atr * atr if atr is not None and atr > 0
-           and tol_atr is not None and tol_atr >= 0 else 0.0)
+    tol = _tol(price, atr, tol_atr)
+    if tol is None:
+        return ConfluenceZone(top=price, bottom=price, mid=price,
+                              score=0)
     factors = []
 
     if isinstance(structure_levels, (list, tuple)):
@@ -266,8 +353,9 @@ def score_zone(price: float, atr: float,
                     and len(item) == 2):
                 continue
             lp, label = item
-            if (_finite(lp) or 0) > 0 \
-                    and isinstance(label, str) \
+            lp = _finite(lp)
+            if lp is not None and lp > 0 \
+                    and label in _STRUCTURE_LABELS \
                     and abs(lp - price) <= tol:
                 factors.append(f"structure:{label}")
                 break
@@ -278,15 +366,16 @@ def score_zone(price: float, atr: float,
                     and len(item) == 2):
                 continue
             lp, ratio = item
-            if (_finite(lp) or 0) > 0 \
-                    and _finite(ratio) is not None \
+            lp, ratio = _finite(lp), _finite(ratio)
+            if lp is not None and lp > 0 \
+                    and ratio is not None and 0.0 < ratio <= 1.0 \
                     and abs(lp - price) <= tol:
                 factors.append(f"fib:{ratio}")
                 break
 
     if isinstance(vp_levels, (list, tuple)):
         for vpl in vp_levels:
-            if isinstance(vpl, str) and vpl:
+            if vpl in _VP_LABELS:
                 factors.append(f"vp:{vpl}")
                 break
 

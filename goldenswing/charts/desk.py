@@ -88,19 +88,22 @@ _SESSION_WORDS = {
 
 
 def _fin(x):
-    if isinstance(x, bool) or x is None:
+    """Exact finite measurement or None: str/bytes/bool/NaN/inf
+    and 10**400 are absent, never a rendered price; absurd
+    magnitudes (1e308) are corrupt, not a 309-digit ticker."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except OverflowError:
         return None
-    return v if math.isfinite(v) else None
+    return v if math.isfinite(v) and abs(v) <= 1e15 else None
 
 
 def _age_words(age) -> str:
     """A tick age in words: seconds, then minutes, then hours."""
     secs = _fin(age)
-    if secs is None or secs < 0:
+    if secs is None or secs < 0 or secs > 10 * 365.25 * 86400:
         return "age unknown"
     if secs < 90:
         return f"{secs:.0f}s ago"
@@ -127,14 +130,17 @@ def ticker_line(ticker: dict) -> str:
     if not isinstance(ticker, dict):
         ticker = {}
     parts: list[str] = []
-    symbol = ticker.get("symbol") \
-        if isinstance(ticker.get("symbol"), str) \
-        and ticker.get("symbol") else "XAUUSD"
+    _sym = ticker.get("symbol")
+    symbol = (" ".join(_sym.split())[:24]
+              if isinstance(_sym, str) and _sym.strip()
+              else "XAUUSD")
     price = _fin(ticker.get("price"))
     if price is not None and price <= 0:
         price = None
     state = ticker.get("tick_state") \
-        if isinstance(ticker.get("tick_state"), str) else "no_ticks"
+        if ticker.get("tick_state") in (
+            "live", "stale", "no_ticks", "closed_expected") \
+        else "unknown"
     age = ticker.get("tick_age_s")
     if price is None:
         reason = ("market closed — no tick yet"
@@ -147,14 +153,19 @@ def ticker_line(ticker: dict) -> str:
         elif state == "closed_expected":
             seg = seg + (f" (market closed — last tick "
                          f"{_age_words(age)})")
+        elif state != "live":
+            # Unknown/no-tick freshness is never dressed as live.
+            seg = seg + (f" (freshness unknown — last tick "
+                         f"{_age_words(age)})")
         parts.append(seg)
     dxy = _fin(ticker.get("dxy"))
     if dxy is not None and dxy > 0:
         parts.append(f"DXY {dxy:,.2f}")
     else:
-        status = ticker.get("dxy_status") \
-            if isinstance(ticker.get("dxy_status"), str) \
-            and ticker.get("dxy_status") else "unavailable"
+        _st = ticker.get("dxy_status")
+        status = (" ".join(_st.split())[:64]
+                  if isinstance(_st, str) and _st.strip()
+                  else "unavailable")
         if status.startswith("fetch failed"):
             status = "feed fetch failed"
         parts.append("DXY — " + status)
@@ -449,14 +460,17 @@ def render_desk_card_cached(stats: dict) -> bytes:
     if not isinstance(stats, dict):
         stats = {}
     from .safe_json import sanitize as sanitize_finite
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            sanitize_finite(stats), sort_keys=True,
-            # Type-tagged: str() alone lets distinct objects
-            # collide into one fingerprint.
-            default=lambda o: {"__type__": type(o).__name__,
-                               "__str__": str(o)}).encode(
-            "utf-8")).hexdigest()
+    try:
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                sanitize_finite(stats), sort_keys=True,
+                # Type-tagged: str() alone lets distinct objects
+                # collide into one fingerprint.
+                default=lambda o: {"__type__": type(o).__name__,
+                                   "__str__": str(o)[:256]}).encode(
+                "utf-8")).hexdigest()
+    except (TypeError, ValueError, OverflowError):
+        return render_desk_card(stats)  # unfingerprintable: no cache
     if _DESK_CARD_CACHE["fingerprint"] == fingerprint \
             and _DESK_CARD_CACHE["png"] is not None:
         return _DESK_CARD_CACHE["png"]

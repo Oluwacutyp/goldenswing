@@ -24,6 +24,8 @@ record lists every setup with its outcome and R.  The lead page
 from __future__ import annotations
 
 import copy
+import html as _html
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,12 +40,21 @@ from .charts import (
     render_chart_html,
     visual_qa,
 )
-from .data import NINE_TFS, TF_MINUTES, feed_snapshot_id, sound_bars, to_utc
+from .data import (
+    NINE_TFS,
+    TF_MINUTES,
+    closed_bars,
+    exact_int,
+    feed_snapshot_id,
+    finite_number,
+    to_utc,
+    valid_tf,
+)
 from .relationships import explain_relationships
 from .roles import TimeframeRoleMap
-from .setup import Setup
+from .setup import Setup, validate_setup
 from .simulate import SimulatedOutcome, simulate_setup
-from .timeframe import get_timeframe_snapshot
+from .timeframe import TimeframeState, get_timeframe_snapshot
 
 # The nine slice timeframes, ladder order (top first).
 SLICE_TFS = NINE_TFS
@@ -63,7 +74,15 @@ class Thesis:
     confirms: str
     invalidates: str
 
+    def __post_init__(self):
+        for name in ("formed", "triggered", "confirms",
+                     "invalidates"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"thesis {name} must be text")  # noqa: TRY004 - named refusal, not TypeError
+
     def as_dict(self) -> dict:
+        Thesis(self.formed, self.triggered, self.confirms,
+               self.invalidates)
         return {"formed": self.formed, "triggered": self.triggered,
                 "confirms": self.confirms,
                 "invalidates": self.invalidates}
@@ -90,17 +109,22 @@ class Bundle:
 
     def run_record(self) -> dict:
         """The whole run, reproducible from data source + as_of."""
+        if not isinstance(self.states, dict) \
+                or not isinstance(self.charts, dict):
+            raise ValueError("bundle states/charts must be dicts")  # noqa: TRY004 - named refusal, not TypeError
         return {
             "symbol": self.symbol,
-            "as_of": pd.Timestamp(self.as_of).isoformat(),
+            "as_of": to_utc(self.as_of).isoformat(),
             "feed_snapshot_id": self.feed_snapshot_id,
             "strategy_version": self.strategy_version,
             "timeframes": {
                 tf: {
                     "structure": st.structure, "regime": st.regime,
-                    "atr": round(st.atr, 3),
-                    "last_close": st.last_close,
-                    "last_close_ts": pd.Timestamp(
+                    "atr": (round(finite_number(st.atr), 3)
+                            if finite_number(st.atr) is not None
+                            else None),
+                    "last_close": finite_number(st.last_close),
+                    "last_close_ts": to_utc(
                         st.last_close_ts).isoformat(),
                     "source": st.source,
                     "provenance": st.provenance,
@@ -133,21 +157,42 @@ def _find_qm_setup(m5_frame: pd.DataFrame, as_of: pd.Timestamp) -> Setup:
 
     from .playbooks import role_map_for
 
+    as_of = to_utc(as_of)
+    # Closed M5 bars only: a forming/future touch is lookahead.
+    m5_frame = closed_bars(m5_frame, "M5", as_of)
+    if not len(m5_frame):
+        raise ValueError("no closed M5 bars at or before as_of")
     pb = QMM5Playbook()
     ctx = EngineContext(df=m5_frame, states=[], years=1.0,
                         instrument="XAUUSD")
     cands = pb.candidates(ctx)
-    if not cands:
+    if not isinstance(cands, (list, tuple)) or not cands:
         raise ValueError("no QM M5 touch in the M5 frame")
-    # Latest touch at or before as_of.
-    cands = [c for c in cands
-             if m5_frame.index[c.signal_index] <= as_of]
+    def _idx(c):
+        return exact_int(getattr(c, "signal_index", None),
+                         0, len(m5_frame) - 1)
+    # Latest touch at or before as_of; junk/wrapped indexes absent.
+    cands = [c for c in cands if _idx(c) is not None
+             and m5_frame.index[_idx(c)] <= as_of]
     if not cands:
         raise ValueError("no QM M5 touch at or before as_of")
-    best = max(cands, key=lambda c: c.signal_index)
+    best = max(cands, key=_idx)
     sig = best.outcome.signal
-    touch_ts = m5_frame.index[sig.index]
-    direction = int(sig.direction)
+    sig_idx = exact_int(getattr(sig, "index", None),
+                        0, len(m5_frame) - 1)
+    if sig_idx is None:
+        raise ValueError("QM signal index is not an exact bar index")
+    touch_ts = m5_frame.index[sig_idx]
+    direction = exact_int(getattr(sig, "direction", None), -1, 1)
+    if direction not in (1, -1):
+        raise ValueError(f"QM signal direction {sig.direction!r}")
+    if not isinstance(sig.targets, (list, tuple)):
+        raise ValueError("QM signal targets must be a list")  # noqa: TRY004 - named refusal, not TypeError
+    def _price(v):
+        f = finite_number(v)
+        if f is None:
+            raise ValueError(f"QM signal price {v!r} not finite")
+        return f
     # The bundle's established map, from the one source of truth
     # (intelligence.playbooks.role_map_for) — the migration's qm_m5
     # map is the same object, so the two cannot drift.
@@ -156,8 +201,9 @@ def _find_qm_setup(m5_frame: pd.DataFrame, as_of: pd.Timestamp) -> Setup:
         setup_id=(f"qm_m5-{touch_ts.strftime('%Y%m%d-%H%M')}-"
                   f"{'long' if direction > 0 else 'short'}"),
         playbook="qm_m5", playbook_version=PLAYBOOK_VERSION,
-        direction=direction, entry=float(sig.entry_ref),
-        stop=float(sig.invalidation), targets=[float(t) for t in sig.targets],
+        direction=direction, entry=_price(sig.entry_ref),
+        stop=_price(sig.invalidation),
+        targets=[_price(t) for t in sig.targets],
         role_map=role_map, formed_ts=touch_ts)
     setup.transition("formed", "QM touch confirmed on M5", touch_ts)
     setup.transition("refined", "M15 structural context checked", touch_ts)
@@ -173,18 +219,20 @@ def _setup_overlays(setup: Setup) -> list[Overlay]:
     coordinates, sourced from the setup itself.  A setup with no
     targets carries no target overlay (the simulation then exits
     only on stop/expiry — see simulate.py)."""
+    validate_setup(setup)
     source = f"{setup.playbook} setup geometry"
-    ts = pd.Timestamp(setup.formed_ts)
+    ts = to_utc(setup.formed_ts)
     overlays = [
         Overlay(kind="entry", timestamp=ts, price=setup.entry,
                 label=f"entry {setup.entry:.2f}", source=source),
         Overlay(kind="stop", timestamp=ts, price=setup.stop,
                 label=f"stop {setup.stop:.2f}", source=source),
     ]
-    if setup.targets:
+    targets = sorted(setup.targets, reverse=setup.direction < 0)
+    if targets:
         overlays.append(Overlay(
-            kind="target", timestamp=ts, price=setup.targets[0],
-            label=f"target {setup.targets[0]:.2f}", source=source))
+            kind="target", timestamp=ts, price=targets[0],
+            label=f"target {targets[0]:.2f}", source=source))
     # The bundle's established touch label is "QM touch" for qm_m5;
     # every other playbook names itself.
     touch_label = ("QM touch" if setup.playbook == "qm_m5"
@@ -207,13 +255,25 @@ def _setup_charts(symbol: str, setup: Setup, as_of: pd.Timestamp,
     shaded zone (stop..target) instead.  On a tight chart the three
     separate lines are the honest view.  Setup overlays are drawn
     only on a chart whose visible range contains them."""
+    as_of = to_utc(as_of)
+    if not isinstance(frames, dict) or not isinstance(states, dict):
+        raise ValueError("setup charts need frames/states dicts")  # noqa: TRY004 - named refusal, not TypeError
+    missing = [tf for tf in SLICE_TFS
+               if tf not in frames or tf not in states]
+    if missing:
+        raise ValueError(f"setup charts missing timeframes {missing}")
     setup_overlays = _setup_overlays(setup)
+    targets = sorted(setup.targets, reverse=setup.direction < 0)
     # Span is direction-free: the distance between stop and target.
-    setup_span = (abs(setup.targets[0] - setup.stop)
-                  if setup.targets else None)
+    setup_span = (abs(targets[0] - setup.stop) if targets else None)
     charts = {}
     for tf in SLICE_TFS:
-        view = sound_bars(frames.get(tf)).tail(60)
+        if not isinstance(states[tf], TimeframeState):
+            raise ValueError(f"setup charts state {tf} is not a state")  # noqa: TRY004 - named refusal, not TypeError
+        # Keep-range from CLOSED bars only: the tail used to read
+        # future bars and keep overlays the closed chart could
+        # not contain (lookahead in the keep decision).
+        view = closed_bars(frames.get(tf), tf, as_of).tail(60)
         lo = float(view["low"].min()) if len(view) else 0.0
         hi = float(view["high"].max()) if len(view) else 0.0
         keep = [ov for ov in setup_overlays
@@ -227,10 +287,10 @@ def _setup_charts(symbol: str, setup: Setup, as_of: pd.Timestamp,
                                        "touch")]
             # The zone's bounds are ordered low..high: for a long
             # that is stop..target, for a short target..stop.
-            z_lo = min(setup.stop, setup.targets[0])
-            z_hi = max(setup.stop, setup.targets[0])
+            z_lo = min(setup.stop, targets[0])
+            z_hi = max(setup.stop, targets[0])
             keep.append(Overlay(
-                kind="zone", timestamp=pd.Timestamp(setup.formed_ts),
+                kind="zone", timestamp=to_utc(setup.formed_ts),
                 price=z_lo, price_end=z_hi,
                 label=(f"{setup.role_map.entry_tf} setup zone "
                        f"{z_lo:.2f}-{z_hi:.2f}"),
@@ -247,19 +307,27 @@ def _setup_thesis(setup: Setup, states: dict,
     the evaluation carried one; otherwise the formed line names the
     playbook, its formation clock, and its level from the setup's
     own facts — never invented."""
-    d1, h4, h2, h1, m30, m15, m5, m3 = (
-        states["D1"], states["H4"], states["H2"], states["H1"],
-        states["M30"], states["M15"], states["M5"], states["M3"])
+    validate_setup(setup)
+    if thesis_text is not None and not isinstance(thesis_text, str):
+        raise ValueError("thesis_text must be text or None")
+    if not isinstance(states, dict):
+        raise ValueError("setup thesis needs a states dict")  # noqa: TRY004 - named refusal, not TypeError
+    need = ("D1", "H4", "H2", "H1", "M30", "M15", "M5", "M3")
+    missing = [tf for tf in need
+               if not isinstance(states.get(tf), TimeframeState)]
+    if missing:
+        raise ValueError(f"setup thesis missing states {missing}")
+    d1, h4, h2, h1, m30, m15, m5, m3 = (states[tf] for tf in need)
     formed = thesis_text or (
         f"{setup.playbook} pattern formed on "
         f"{setup.role_map.formation_tf}: entry {setup.entry:.2f}, "
-        f"touch at {pd.Timestamp(setup.formed_ts).strftime('%H:%M')} UTC")
+        f"touch at {to_utc(setup.formed_ts).strftime('%H:%M')} UTC")
     return Thesis(
         formed=formed,
         triggered=(f"Price reached the {setup.playbook} level "
                    f"{setup.entry:.2f} on "
                    f"{setup.role_map.entry_tf} at "
-                   f"{pd.Timestamp(setup.formed_ts)}"),
+                   f"{to_utc(setup.formed_ts)}"),
         confirms=(f"D1 {d1.structure}/{d1.regime} context; H4 "
                   f"{h4.structure}/{h4.regime}; H2 {h2.structure}/"
                   f"{h2.regime}; H1 {h1.structure}/{h1.regime}; M30 "
@@ -277,6 +345,8 @@ def _forward_hours(entry_tf: str) -> float:
     simulation's max_bars), at least 8 hours.  An 8h window cannot
     observe a D1/H4 setup's exit, so the window scales with the
     entry clock instead of a flat 8h."""
+    if not valid_tf(entry_tf):
+        raise ValueError(f"unknown entry timeframe {entry_tf!r}")
     return max(8.0, TF_MINUTES[entry_tf] * 96 / 60.0)
 
 
@@ -299,15 +369,16 @@ def _simulate_and_walk(setup: Setup, as_of: pd.Timestamp,
         setup.transition("filled", f"simulated fill at {outcome.fill_price}",
                          outcome.fill_ts)
         setup.transition("managed", "simulated management", outcome.fill_ts)
+        exit_ts = outcome.exit_ts or as_of
         if outcome.exit == "target":
             setup.transition("closed", f"target hit at {outcome.exit_price}",
-                             outcome.exit_ts)
+                             exit_ts)
         elif outcome.exit == "stop":
             setup.transition("invalidated",
                              f"stop hit at {outcome.exit_price}",
-                             outcome.exit_ts)
+                             exit_ts)
         else:
-            setup.transition("expired", "horizon expired", outcome.exit_ts)
+            setup.transition("expired", "horizon expired", exit_ts)
     else:
         setup.transition("expired", "entry never reached", as_of)
     return outcome
@@ -339,40 +410,71 @@ def _build_setup_bundle(symbol: str, as_of: pd.Timestamp,
     return bundle
 
 
+def _esc(v) -> str:
+    return _html.escape("" if v is None else str(v), quote=True)
+
+
+def _fmt(v) -> str:
+    f = finite_number(v)
+    return f"{f:.2f}" if f is not None else "n/a"
+
+
 def _render_index(out_dir: Path, bundle: Bundle, results: dict,
                   setup_records: list[dict]) -> str:
     """The bundle index: every evaluated setup with its outcome and
     a link to its page, plus the playbooks that found no signal (or
     errored/blocked) with their reasons — the complete migration
-    record for this as_of, not just the setups."""
+    record for this as_of, not just the setups.  Every interpolated
+    value is escaped (symbol/playbook/reason/page are data, never
+    markup); junk records render as n/a, never crash."""
     from .charts import _CSS
+    if not isinstance(out_dir, (str, Path)) or not str(out_dir):
+        raise ValueError(f"out_dir must be a path: {out_dir!r}")
+    out_dir = Path(out_dir)
+    records = setup_records if isinstance(
+        setup_records, (list, tuple)) else []
     rows = []
-    for rec in setup_records:
-        out = rec["outcome"]
-        r_txt = (f"{out['r_net']:+.2f}R" if out["r_net"] is not None
-                 else "—")
-        rows.append(
-            f'<tr><td><a href="{rec["page"]}">{rec["playbook"]}</a></td>'
-            f'<td>{"LONG" if rec["direction"] > 0 else "SHORT"}</td>'
-            f'<td>{rec["entry"]:.2f}</td><td>{rec["stop"]:.2f}</td>'
-            f'<td>{", ".join(f"{t:.2f}" for t in rec["targets"]) or "—"}</td>'
-            f'<td>{rec["formed_ts"]}</td>'
-            f'<td>{"filled" if out["filled"] else "not filled"}'
-            f' · {out["exit"]} · {r_txt}</td></tr>')
-    other = []
-    for name in sorted(results):
-        r = results[name]
-        if r.status == "evaluated":
+    for rec in records:
+        if not isinstance(rec, dict):
             continue
-        other.append(
-            f'<tr><td>{name}</td><td>{r.status}</td>'
-            f'<td>{r.reason}</td></tr>')
+        out = rec.get("outcome") if isinstance(
+            rec.get("outcome"), dict) else {}
+        r = finite_number(out.get("r_net"))
+        r_txt = f"{r:+.2f}R" if r is not None else "—"
+        targets = rec.get("targets")
+        target_text = ", ".join(
+            _fmt(t) for t in targets) if isinstance(
+                targets, (list, tuple)) and targets else "—"
+        direction = rec.get("direction")
+        rows.append(
+            f'<tr><td><a href="{_esc(rec.get("page", ""))}">'
+            f'{_esc(rec.get("playbook", ""))}</a></td>'
+            f'<td>{"LONG" if direction == 1 else "SHORT" if direction == -1 else "n/a"}</td>'
+            f'<td>{_fmt(rec.get("entry"))}</td>'
+            f'<td>{_fmt(rec.get("stop"))}</td>'
+            f'<td>{target_text}</td>'
+            f'<td>{_esc(rec.get("formed_ts", ""))}</td>'
+            f'<td>{"filled" if out.get("filled") else "not filled"}'
+            f' · {_esc(out.get("exit", ""))} · {r_txt}</td></tr>')
+    other = []
+    if isinstance(results, dict):
+        for name in sorted(results, key=lambda n: str(n)):
+            r = results[name]
+            status = getattr(r, "status", None)
+            if status == "evaluated":
+                continue
+            other.append(
+                f'<tr><td>{_esc(name)}</td><td>{_esc(status)}</td>'
+                f'<td>{_esc(getattr(r, "reason", ""))}</td></tr>')
+    symbol = getattr(bundle, "symbol", "")
+    rel = getattr(bundle, "relationships", None)
+    lead = getattr(getattr(bundle, "setup", None), "playbook", "")
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GoldenSwing signal bundle — {bundle.symbol} as of {bundle.as_of} — all setups</title>
+<title>GoldenSwing signal bundle — {_esc(symbol)} as of {_esc(getattr(bundle, 'as_of', ''))} — all setups</title>
 <style>{_CSS}
 table {{ border-collapse: collapse; width: 100%; font-size: 13px; }}
 th, td {{ border: 1px solid #2a2e39; padding: 6px 8px; text-align: left; }}
@@ -382,13 +484,13 @@ a {{ color: #2962ff; }}
 </head>
 <body>
 <div class="page">
-<h1>GoldenSwing signal bundle — {bundle.symbol} — all setups</h1>
-<p class="sub">Decision instant {bundle.as_of} (UTC) &middot; feed snapshot
-<code>{bundle.feed_snapshot_id}</code> &middot; lead setup
-<a href="bundle.html">{bundle.setup.playbook}</a> &middot;
-{len(setup_records)} evaluated setups charted and simulated</p>
+<h1>GoldenSwing signal bundle — {_esc(symbol)} — all setups</h1>
+<p class="sub">Decision instant {_esc(getattr(bundle, 'as_of', ''))} (UTC) &middot; feed snapshot
+<code>{_esc(getattr(bundle, 'feed_snapshot_id', ''))}</code> &middot; lead setup
+<a href="bundle.html">{_esc(lead)}</a> &middot;
+{len(rows)} evaluated setups charted and simulated</p>
 <div class="meta"><b>How the timeframes relate:</b><br>
-{bundle.relationships.plain_language}</div>
+{_esc(getattr(rel, 'plain_language', ''))}</div>
 <h2>Evaluated setups</h2>
 <table>
 <tr><th>Playbook</th><th>Dir</th><th>Entry</th><th>Stop</th>
@@ -407,6 +509,7 @@ the same simulated execution. Times in UTC.</p>
 </body>
 </html>
 """
+    out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "index.html"
     path.write_text(html, encoding="utf-8")
     return str(path)
@@ -425,6 +528,23 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     them; when None, only the lead QM M5 bundle is built, as before.
     """
     as_of = to_utc(as_of)
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError(f"symbol must be non-empty text: {symbol!r}")
+    if not isinstance(frames, dict):
+        raise ValueError("bundle frames must be a dict of "  # noqa: TRY004 - named refusal, not TypeError
+                         "timeframe frames")
+    missing = [tf for tf in SLICE_TFS
+               if not isinstance(frames.get(tf), pd.DataFrame)]
+    if missing:
+        raise ValueError(f"bundle frames missing/invalid {missing}")
+    if results is not None and not isinstance(results, dict):
+        raise ValueError("bundle results must be a dict or None")
+    if out_dir is not None and (not isinstance(out_dir, (str, Path))
+                                or not str(out_dir)):
+        raise ValueError(f"out_dir must be a path: {out_dir!r}")
+    if m1_dir is not None and (not isinstance(m1_dir, (str, Path))
+                               or not str(m1_dir)):
+        raise ValueError(f"m1_dir must be a path: {m1_dir!r}")
     out_dir = Path(out_dir) if out_dir else Path.cwd() / "slice_bundle"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -440,9 +560,9 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     thesis = Thesis(
         formed=(f"QM pattern on M5: head, neckline break, retracement "
                 f"to the QM level {setup.entry:.2f}, touch at "
-                f"{pd.Timestamp(setup.formed_ts).strftime('%H:%M')} UTC"),
+                f"{to_utc(setup.formed_ts).strftime('%H:%M')} UTC"),
         triggered=(f"Price touched the QM level {setup.entry:.2f} on "
-                   f"M5 at {pd.Timestamp(setup.formed_ts)}; "
+                   f"M5 at {to_utc(setup.formed_ts)}; "
                    f"displacement through the neckline preceded it"),
         confirms=(f"D1 {d1.structure}/{d1.regime} context; H4 "
                   f"{h4.structure}/{h4.regime}; H2 {h2.structure}/"
@@ -485,10 +605,20 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     setup_records: list[dict] = []
     if results is not None:
         copy_library(out_dir)
-        for name in sorted(results):
+        for name in sorted(results, key=lambda n: str(n)):
             r = results[name]
-            if r.status != "evaluated" or r.setup is None:
+            if getattr(r, "status", None) != "evaluated" \
+                    or getattr(r, "setup", None) is None:
                 continue
+            # Page name is a file path: a junk playbook name must
+            # never traverse out of out_dir.
+            if not isinstance(name, str) or not re.fullmatch(
+                    r"[A-Za-z0-9_.-]+", name) or ".." in name:
+                raise ValueError(f"unsafe setup page name {name!r}")
+            validate_setup(r.setup)
+            thesis_text = getattr(r, "thesis", "")
+            if not isinstance(thesis_text, str):
+                raise ValueError(f"result thesis for {name} not text")  # noqa: TRY004 - named refusal, not TypeError
             # The page walks its setup's lifecycle (approved ->
             # filled -> closed/...); work on a copy so the caller's
             # results stay pristine and the bundle is rebuildable
@@ -496,7 +626,7 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
             s = copy.deepcopy(r.setup)
             sb = _build_setup_bundle(
                 symbol, as_of, frames, states, relationships, s,
-                _setup_thesis(s, states, r.thesis or None),
+                _setup_thesis(s, states, thesis_text or None),
                 bundle.feed_snapshot_id, s.playbook_version, m1_dir)
             page = f"setup_{name}.html"
             render_bundle_page(sb, str(out_dir / page))
@@ -504,7 +634,7 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
                 "playbook": name, "setup_id": s.setup_id,
                 "direction": s.direction, "entry": s.entry,
                 "stop": s.stop, "targets": list(s.targets),
-                "formed_ts": pd.Timestamp(s.formed_ts).isoformat(),
+                "formed_ts": to_utc(s.formed_ts).isoformat(),
                 "role_map": s.role_map.as_dict(),
                 "outcome": sb.outcome.as_dict(), "page": page})
         bundle.setups = setup_records
@@ -516,7 +646,7 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
         dumps_strict(record, indent=2, sort_keys=True), encoding="utf-8")
     (out_dir / "bundle.json").write_text(
         dumps_strict({
-            "symbol": symbol, "as_of": pd.Timestamp(as_of).isoformat(),
+            "symbol": symbol, "as_of": to_utc(as_of).isoformat(),
             "feed_snapshot_id": bundle.feed_snapshot_id,
             "strategy_version": PLAYBOOK_VERSION,
             "thesis": thesis.as_dict(),

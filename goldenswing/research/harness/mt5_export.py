@@ -18,28 +18,87 @@ second element — never silently zero-costed.
 """
 from __future__ import annotations
 
+import csv
+import math
+import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
-from .samples import XAUUSD_POINT_USD, TradeSample
+from .samples import XAUUSD_POINT_USD, TradeSample, exact_int, finite_number
+
+_TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_REQUIRED = ("time", "open", "high", "low", "close", "volume",
+             "real_volume", "spread")
 
 
 def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
-    """Load one timeframe CSV from an MT5 export directory."""
+    """Load one timeframe CSV from an MT5 export directory.
+
+    The timeframe is an exact token, never a glob ("*" read
+    whatever file sorted last); duplicate/non-monotonic
+    timestamps, negative/inf spread, and corrupt prices raise
+    instead of entering the harness as measured data."""
+    if not isinstance(timeframe, str) \
+            or not _TIMEFRAME_RE.match(timeframe):
+        raise ValueError(f"timeframe must be an exact token, got "
+                         f"{timeframe!r}")
+    if not isinstance(export_dir, (str, Path)):
+        raise ValueError("export_dir must be a path")  # noqa: TRY004 - domain validation
     export_dir = Path(export_dir)
-    matches = sorted(export_dir.glob(f"mt5-{timeframe}-*.csv"))
+    if not export_dir.is_dir():
+        raise FileNotFoundError(f"export dir {export_dir} not found")
+    matches = sorted(
+        f for f in export_dir.glob(f"mt5-{timeframe}-*.csv")
+        if f.is_file())
     if not matches:
         raise FileNotFoundError(
             f"no mt5-{timeframe}-*.csv in {export_dir}")
-    df = pd.read_csv(matches[-1], parse_dates=["time"])
+    path = matches[-1]
+    with path.open(newline="", encoding="utf-8") as fh:
+        header = next(csv.reader(fh), [])
+    if len(header) != len(set(header)):
+        raise ValueError(f"{path.name}: duplicate columns {header}")
+    missing = [c for c in _REQUIRED if c not in header]
+    if missing:
+        raise ValueError(f"{path.name}: missing columns {missing}")
+    df = pd.read_csv(path, parse_dates=["time"])
+    if df.empty:
+        raise ValueError(f"{path.name}: no bars")
+    times = pd.to_datetime(df["time"], utc=True, errors="coerce")
+    if times.isna().any():
+        raise ValueError(f"{path.name}: unparseable timestamps")
+    index = pd.DatetimeIndex(times)
+    if index.has_duplicates:
+        raise ValueError(f"{path.name}: duplicate timestamps")
+    if not index.is_monotonic_increasing:
+        raise ValueError(f"{path.name}: timestamps not increasing")
+    for col in ("open", "high", "low", "close", "volume",
+                "real_volume", "spread"):
+        series = df[col]
+        if series.dtype == bool \
+                or not pd.api.types.is_numeric_dtype(series):
+            raise ValueError(f"{path.name}: {col} must be numeric")
+        values = series.to_numpy(dtype=float)
+        if not np.all(np.isfinite(values)):
+            raise ValueError(f"{path.name}: {col} not finite")
+        if col in ("open", "high", "low", "close") \
+                and np.any(values <= 0):
+            raise ValueError(f"{path.name}: {col} must be positive")
+        if col in ("volume", "real_volume", "spread") \
+                and np.any(values < 0):
+            raise ValueError(f"{path.name}: {col} must be >= 0")
+    if np.any(df["high"].to_numpy(dtype=float)
+              < df["low"].to_numpy(dtype=float)):
+        raise ValueError(f"{path.name}: high < low")
     df = df.rename(columns={"volume": "tick_volume"})
-    df.index = pd.DatetimeIndex(df["time"]).tz_convert("UTC") \
-        if str(df["time"].dtype).endswith("tz]") else \
-        pd.to_datetime(df["time"], utc=True)
-    df = df.drop(columns=["time"]).sort_index()
+    df.index = index
+    df = df.drop(columns=["time"])
     df["spread_usd"] = df["spread"] * XAUUSD_POINT_USD
-    df.attrs["source"] = str(matches[-1])
+    if not np.all(np.isfinite(df["spread_usd"].to_numpy(dtype=float))):
+        raise ValueError(f"{path.name}: spread_usd not finite")
+    df.attrs["source"] = str(path)
     df.attrs["timeframe"] = timeframe
     return df
 
@@ -50,31 +109,73 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
 
     Returns ``(samples, skipped)``.  ``bars`` is the frame the
     candidates were scanned on (entry/exit indices address it).
-    """
+    Junk candidates are skipped and counted — one corrupt
+    candidate never aborts the batch, a negative index never
+    wraps to the last bar, and a negative measured spread
+    never fabricates a profitable r_net."""
+    if not isinstance(bars, pd.DataFrame) \
+            or not isinstance(bars.index, pd.DatetimeIndex) \
+            or bars.index.hasnans:
+        raise ValueError(
+            "bars must be a DataFrame with a valid DatetimeIndex")
+    if not isinstance(candidates, (list, tuple)):
+        raise ValueError("candidates must be a list")  # noqa: TRY004 - domain validation
     samples: list[TradeSample] = []
     skipped = 0
+    seen_ids: set[str] = set()
     has_spread = "spread_usd" in bars.columns
     for cand in candidates:
-        outcome = cand.outcome
-        sig = outcome.signal
-        risk = abs(float(sig.entry_ref) - float(sig.invalidation))
-        if risk <= 0 or outcome.entry_index >= len(bars) \
-                or outcome.exit_index >= len(bars):
+        try:
+            outcome = cand.outcome
+            sig = outcome.signal
+            entry_i = exact_int(outcome.entry_index)
+            exit_i = exact_int(outcome.exit_index)
+            direction = exact_int(sig.direction)
+            entry_ref = finite_number(sig.entry_ref)
+            invalidation = finite_number(sig.invalidation)
+            r_gross = finite_number(outcome.r_net)
+            playbook = cand.playbook
+            if entry_i is None or exit_i is None \
+                    or not (0 <= entry_i <= exit_i < len(bars)) \
+                    or direction not in (1, -1) \
+                    or entry_ref is None or entry_ref <= 0 \
+                    or invalidation is None or invalidation <= 0 \
+                    or r_gross is None \
+                    or not isinstance(playbook, str) or not playbook:
+                skipped += 1
+                continue
+            risk = abs(entry_ref - invalidation)
+            if risk <= 0 or not math.isfinite(risk):
+                skipped += 1
+                continue
+            spread = None
+            if has_spread:
+                spread = finite_number(
+                    bars["spread_usd"].iloc[entry_i])
+                if spread is None or spread < 0:
+                    skipped += 1
+                    continue
+            sample_id = f"{playbook}-{entry_i}"
+            if sample_id in seen_ids:
+                skipped += 1
+                continue
+            sample = TradeSample(
+                sample_id=sample_id,
+                playbook=playbook,
+                direction=direction,
+                decision_ts=bars.index[entry_i].to_pydatetime(),
+                outcome_ts=bars.index[exit_i].to_pydatetime(),
+                r_gross=r_gross,
+                risk_usd=risk,
+                entry_index=entry_i,
+                exit_index=exit_i,
+                exit_reason=outcome.exit_reason
+                if isinstance(outcome.exit_reason, str) else "",
+                spread_usd=spread)
+        except Exception:  # noqa: BLE001 - junk candidate = skip
             skipped += 1
             continue
-        spread = (float(bars["spread_usd"].iloc[outcome.entry_index])
-                  if has_spread else None)
-        samples.append(TradeSample(
-            sample_id=f"{cand.playbook}-{outcome.entry_index}",
-            playbook=cand.playbook,
-            direction=int(sig.direction),
-            decision_ts=bars.index[outcome.entry_index].to_pydatetime(),
-            outcome_ts=bars.index[outcome.exit_index].to_pydatetime(),
-            r_gross=float(outcome.r_net),   # playbook r_net is gross
-            risk_usd=risk,
-            entry_index=int(outcome.entry_index),
-            exit_index=int(outcome.exit_index),
-            exit_reason=str(outcome.exit_reason),
-            spread_usd=spread))
+        seen_ids.add(sample.sample_id)
+        samples.append(sample)
     samples.sort(key=lambda s: (s.decision_ts, s.sample_id))
     return samples, skipped

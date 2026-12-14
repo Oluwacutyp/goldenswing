@@ -21,7 +21,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .metrics import BacktestMetrics, compute_backtest, compute_relative_degradation
-from .samples import ExecutionAssumptions, TradeSample, ensure_not_zero_friction
+from .samples import (
+    ExecutionAssumptions,
+    TradeSample,
+    ensure_not_zero_friction,
+    exact_int,
+    finite_number,
+    validate_assumptions,
+    validate_samples,
+)
 from .splitting import (
     DEFAULT_EMBARGO_SECONDS,
     DEFAULT_PURGE_SECONDS,
@@ -105,14 +113,36 @@ class OOSResult:
 class WalkForwardEngine:
     def __init__(self, assumptions: ExecutionAssumptions,
                  min_pass_fraction: float = MIN_PASS_FRACTION) -> None:
+        validate_assumptions(assumptions)
         self.assumptions = assumptions
-        self.min_pass_fraction = float(min_pass_fraction)
+        self.min_pass_fraction = self._check_fraction(min_pass_fraction)
+
+    @staticmethod
+    def _check_fraction(value) -> float:
+        v = finite_number(value)
+        if v is None or not 0.0 < v <= 1.0:
+            raise ValueError(
+                f"min_pass_fraction must be finite in (0, 1], got "
+                f"{value!r}")
+        return v
 
     def validate(self, samples: list[TradeSample], playbook: str,
                  n_splits: int = 3,
                  purge_seconds: float = DEFAULT_PURGE_SECONDS,
                  embargo_seconds: float = DEFAULT_EMBARGO_SECONDS,
                  allow_zero_friction: bool = False) -> WalkForwardResult:
+        # Revalidate at use: mutated thresholds/assumptions
+        # must not wave losers through.
+        validate_assumptions(self.assumptions)
+        self.min_pass_fraction = self._check_fraction(
+            self.min_pass_fraction)
+        samples = validate_samples(samples)
+        if not isinstance(playbook, str) or not playbook:
+            raise ValueError("playbook must be a non-empty string")
+        n_splits_i = exact_int(n_splits)
+        if n_splits_i is None or n_splits_i < 1:
+            raise ValueError(f"n_splits must be int >= 1, got {n_splits!r}")
+        n_splits = n_splits_i
         ensure_not_zero_friction(self.assumptions,
                                 allow=allow_zero_friction,
                                 context="WalkForwardEngine.validate")
@@ -168,15 +198,38 @@ class OOSGate:
                  min_oos_expectancy_r: float =
                  MIN_ECONOMIC_OOS_EXPECTANCY_R,
                  max_degradation: float = MAX_OOS_DEGRADATION) -> None:
+        validate_assumptions(assumptions)
         self.assumptions = assumptions
-        self.min_oos_expectancy_r = float(min_oos_expectancy_r)
-        self.max_degradation = float(max_degradation)
+        self.min_oos_expectancy_r, self.max_degradation = \
+            self._check_thresholds(min_oos_expectancy_r, max_degradation)
+
+    @staticmethod
+    def _check_thresholds(min_oos, max_deg) -> tuple[float, float]:
+        # NaN thresholds made every comparison False, so the
+        # gate passed losers.  Exact finite only.
+        floor, cap = finite_number(min_oos), finite_number(max_deg)
+        if floor is None:
+            raise ValueError(
+                f"min_oos_expectancy_r must be finite exact, got "
+                f"{min_oos!r}")
+        if cap is None or cap < 0:
+            raise ValueError(
+                f"max_degradation must be finite and >= 0, got "
+                f"{max_deg!r}")
+        return floor, cap
 
     def evaluate(self, samples: list[TradeSample], playbook: str,
                  val_frac: float = 0.2, oos_frac: float = 0.2,
                  purge_seconds: float = DEFAULT_PURGE_SECONDS,
                  embargo_seconds: float = DEFAULT_EMBARGO_SECONDS,
                  allow_zero_friction: bool = False) -> OOSResult:
+        validate_assumptions(self.assumptions)
+        self.min_oos_expectancy_r, self.max_degradation = \
+            self._check_thresholds(self.min_oos_expectancy_r,
+                                   self.max_degradation)
+        samples = validate_samples(samples)
+        if not isinstance(playbook, str) or not playbook:
+            raise ValueError("playbook must be a non-empty string")
         ensure_not_zero_friction(self.assumptions,
                                 allow=allow_zero_friction,
                                 context="OOSGate.evaluate")

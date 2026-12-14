@@ -21,8 +21,50 @@ State is JSON-serializable so the live loop can persist it between ticks.
 """
 from __future__ import annotations
 
+import math
+import numbers
 from collections import deque
 from dataclasses import dataclass, field
+
+
+def _finite(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _exact_int(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        return None
+    return int(value)
+
+
+def _sound_zone(z) -> bool:
+    if not isinstance(z, FVGZone):
+        return False
+    top, bottom, mid = _finite(z.top), _finite(z.bottom), _finite(z.mid)
+    formed, anchor = _exact_int(z.formed_idx), _exact_int(z.anchor_idx)
+    if top is None or bottom is None or mid is None \
+            or formed is None or anchor is None:
+        return False
+    if not (top > bottom > 0 and formed >= 2
+            and anchor == formed - 1
+            and abs(mid - (top + bottom) / 2.0)
+            <= 1e-9 * max(1.0, top)):
+        return False
+    if z.direction not in (1, -1) or isinstance(z.direction, bool):
+        return False
+    if z.status not in ("ACTIVE", "MITIGATED", "FILLED"):
+        return False
+    if not isinstance(z.suspect, bool):
+        return False
+    mitigated = z.mitigated_idx
+    if z.status == "ACTIVE":
+        return mitigated is None
+    mitigated = _exact_int(mitigated)
+    return mitigated is not None and mitigated > formed
+
 
 
 @dataclass
@@ -53,9 +95,38 @@ class FVGZone:
 
     @classmethod
     def from_dict(cls, d: dict) -> "FVGZone":
-        # Old dicts predate "suspect" -> default False (backward compatible).
-        return cls(**{k: v for k, v in d.items()
-                      if k in cls.__dataclass_fields__})
+        """Restore a persisted zone, validated.  A forged
+        status/direction, top<bottom, NaN mid, or a missing
+        field is corrupt state and raises ValueError — it
+        never re-enters the tracker as an active zone.
+        Old dicts predate "suspect" -> default False."""
+        if not isinstance(d, dict):
+            raise ValueError(f"FVGZone state is not a dict: {d!r}")  # noqa: TRY004 - domain validation
+        required = ("top", "bottom", "mid", "direction",
+                    "formed_idx", "anchor_idx")
+        missing = [k for k in required if k not in d]
+        if missing:
+            raise ValueError(f"FVGZone state missing {missing}")
+        zone = cls(
+            top=d["top"], bottom=d["bottom"], mid=d["mid"],
+            direction=d["direction"], formed_idx=d["formed_idx"],
+            anchor_idx=d["anchor_idx"],
+            status=d.get("status", "ACTIVE"),
+            mitigated_idx=d.get("mitigated_idx"),
+            suspect=d.get("suspect", False))
+        # Normalize exact numerics (numpy scalars from a live
+        # round-trip) only after the soundness check.
+        if not _sound_zone(zone):
+            raise ValueError(f"corrupt FVGZone state: {d!r}")
+        zone.top, zone.bottom, zone.mid = (float(zone.top),
+                                           float(zone.bottom),
+                                           float(zone.mid))
+        zone.direction = int(zone.direction)
+        zone.formed_idx = int(zone.formed_idx)
+        zone.anchor_idx = int(zone.anchor_idx)
+        if zone.mitigated_idx is not None:
+            zone.mitigated_idx = int(zone.mitigated_idx)
+        return zone
 
 
 class FVGTracker:
@@ -72,7 +143,18 @@ class FVGTracker:
     """
 
     def __init__(self, max_age_bars: int = 100, keep_bars: int = 5):
-        self.max_age_bars = max_age_bars
+        max_age = _exact_int(max_age_bars)
+        keep = _exact_int(keep_bars)
+        if max_age is None or max_age < 0:
+            raise ValueError(
+                f"max_age_bars must be an int >= 0, got {max_age_bars!r}")
+        if keep is None or keep < 3:
+            # Detection needs 3 bars; keep_bars=2 silently
+            # never detected anything.
+            raise ValueError(
+                f"keep_bars must be an int >= 3, got {keep_bars!r}")
+        self.max_age_bars = max_age
+        keep_bars = keep
         # Rolling window of recent (high, low) — only 3 needed for detection,
         # a few extra for safety. Stores (idx, high, low).
         self._bars: deque[tuple[int, float, float]] = deque(maxlen=keep_bars)
@@ -97,14 +179,28 @@ class FVGTracker:
         recorded in state for audit. Callers must treat zones formed around
         a gap as suspect: prefer backfill (ordered re-feed, no flag needed).
         """
-        if idx <= self.last_idx:
+        idx_i = _exact_int(idx)
+        high_f, low_f = _finite(high), _finite(low)
+        if idx_i is None or idx_i < 0:
+            raise ValueError(f"bar idx must be an int >= 0, got {idx!r}")
+        if high_f is None or low_f is None or low_f <= 0 \
+                or high_f < low_f:
             raise ValueError(
-                f"Bars must arrive in order: got idx={idx}, last={self.last_idx}"
+                f"bar prices must be finite, positive, high>=low; "
+                f"got high={high!r} low={low!r}")
+        if not isinstance(gap_before, bool):
+            raise ValueError(  # noqa: TRY004 - domain validation
+                f"gap_before must be a bool, got {gap_before!r}")
+        if idx_i <= self.last_idx:
+            raise ValueError(
+                f"Bars must arrive in order: got idx={idx_i}, "
+                f"last={self.last_idx}"
             )
+        idx, high, low = idx_i, high_f, low_f
         if gap_before:
             self.gaps.append({"before_idx": idx, "after_last_idx": self.last_idx})
         self.last_idx = idx
-        self._bars.append((idx, float(high), float(low)))
+        self._bars.append((idx, high, low))
 
         new_zones: list[FVGZone] = []
 
@@ -120,12 +216,14 @@ class FVGTracker:
                     new_zones.append(zone)
 
         # Lifecycle update for all existing zones (skip the ones just formed)
-        self._update_lifecycle(float(high), float(low), idx)
+        self._update_lifecycle(high, low, idx)
 
         # Prune: drop filled zones older than max_age to bound memory
+        max_age = _exact_int(self.max_age_bars)
         self.zones = [
-            z for z in self.zones
-            if not (z.status == "FILLED" and idx - z.formed_idx > self.max_age_bars)
+            z for z in self.zones if _sound_zone(z)
+            and not (z.status == "FILLED" and max_age is not None
+                     and idx - int(z.formed_idx) > max_age)
         ]
         return new_zones
 
@@ -133,6 +231,13 @@ class FVGTracker:
     def _detect(h0: float, l0: float, h2: float, l2: float,
                 idx: int) -> FVGZone | None:
         """Pure 3-bar gap check. No state, no arrays — the mathematical core."""
+        vals = [_finite(v) for v in (h0, l0, h2, l2)]
+        if any(v is None or v <= 0 for v in vals) \
+                or _exact_int(idx) is None or idx < 2:
+            return None
+        h0, l0, h2, l2 = vals
+        if h0 < l0 or h2 < l2:
+            return None
         if l2 > h0:  # bullish
             return FVGZone(top=l2, bottom=h0, mid=(l2 + h0) / 2,
                            direction=1, formed_idx=idx, anchor_idx=idx - 1)
@@ -143,6 +248,8 @@ class FVGTracker:
 
     def _update_lifecycle(self, high: float, low: float, idx: int) -> None:
         for z in self.zones:
+            if not _sound_zone(z):
+                continue
             if z.status == "FILLED" or z.formed_idx >= idx:
                 continue
             # Any OBSERVED bar interacting with a suspect zone re-validates it:
@@ -177,26 +284,41 @@ class FVGTracker:
     def active(self, direction: int | None = None) -> list[FVGZone]:
         """Tradeable zones: ACTIVE or MITIGATED, fresh enough, optional direction.
         Suspect zones (unobserved gap interaction) are excluded until a fresh
-        observed bar re-validates them."""
+        observed bar re-validates them.  Forged/mutated zones and a
+        junk direction read as absent."""
+        if direction is not None and direction not in (1, -1) \
+                or isinstance(direction, bool):
+            return []
+        max_age = _exact_int(self.max_age_bars)
+        last = _exact_int(self.last_idx)
+        if max_age is None or max_age < 0 or last is None:
+            return []
         return [
             z for z in self.zones
-            if z.status != "FILLED"
+            if _sound_zone(z)
+            and z.status != "FILLED"
             and not z.suspect
-            and self.last_idx - z.formed_idx <= self.max_age_bars
+            and last - int(z.formed_idx) <= max_age
             and (direction is None or z.direction == direction)
         ]
 
     def nearest(self, price: float,
                 direction: int | None = None) -> FVGZone | None:
-        """Closest active zone to price (for confluence scoring)."""
+        """Closest active zone to price (for confluence scoring).
+        A NaN/junk price has no nearest zone."""
+        price = _finite(price)
+        if price is None or price <= 0:
+            return None
         zones = self.active(direction)
-        return min(zones, key=lambda z: abs(z.mid - price)) if zones else None
+        return min(zones, key=lambda z: abs(float(z.mid) - price)) \
+            if zones else None
 
     # -- persistence for the live loop (state survives between hourly ticks) --
 
     def to_dict(self) -> dict:
         return {
             "max_age_bars": self.max_age_bars,
+            "keep_bars": self._bars.maxlen,
             "last_idx": self.last_idx,
             "bars": [list(b) for b in self._bars],
             "zones": [z.to_dict() for z in self.zones],
@@ -205,14 +327,46 @@ class FVGTracker:
 
     @classmethod
     def from_dict(cls, d: dict) -> "FVGTracker":
-        t = cls(max_age_bars=d.get("max_age_bars", 100))
-        t.last_idx = d.get("last_idx", -1)
-        t._bars = deque(
-            [(int(b[0]), float(b[1]), float(b[2])) for b in d.get("bars", [])],
-            maxlen=5,
-        )
-        t.zones = [FVGZone.from_dict(z) for z in d.get("zones", [])]
-        t.gaps = d.get("gaps", [])
+        """Restore persisted tracker state, validated end to
+        end; corrupt state raises ValueError, never a
+        half-restored tracker trading forged zones."""
+        if not isinstance(d, dict):
+            raise ValueError(f"FVGTracker state is not a dict: {d!r}")  # noqa: TRY004 - domain validation
+        t = cls(max_age_bars=d.get("max_age_bars", 100),
+                keep_bars=d.get("keep_bars", 5))
+        last = _exact_int(d.get("last_idx", -1))
+        if last is None or last < -1:
+            raise ValueError(f"corrupt last_idx {d.get('last_idx')!r}")
+        t.last_idx = last
+        bars = d.get("bars", [])
+        if not isinstance(bars, (list, tuple)):
+            raise ValueError("corrupt bars in FVGTracker state")  # noqa: TRY004 - domain validation
+        parsed = []
+        prev = -1
+        for b in bars:
+            if not isinstance(b, (list, tuple)) or len(b) != 3:
+                raise ValueError(f"corrupt bar in state: {b!r}")
+            bi, bh, bl = _exact_int(b[0]), _finite(b[1]), _finite(b[2])
+            if bi is None or bh is None or bl is None or bl <= 0 \
+                    or bh < bl or bi <= prev or bi > last:
+                raise ValueError(f"corrupt bar in state: {b!r}")
+            prev = bi
+            parsed.append((bi, bh, bl))
+        t._bars = deque(parsed, maxlen=t._bars.maxlen)
+        zones = d.get("zones", [])
+        if not isinstance(zones, (list, tuple)):
+            raise ValueError("corrupt zones in FVGTracker state")  # noqa: TRY004 - domain validation
+        t.zones = [FVGZone.from_dict(z) for z in zones]
+        if any(int(z.formed_idx) > last for z in t.zones):
+            raise ValueError("zone formed after last_idx in state")
+        gaps = d.get("gaps", [])
+        if not isinstance(gaps, (list, tuple)) or not all(
+                isinstance(g, dict)
+                and _exact_int(g.get("before_idx")) is not None
+                and _exact_int(g.get("after_last_idx")) is not None
+                for g in gaps):
+            raise ValueError("corrupt gaps in FVGTracker state")
+        t.gaps = [dict(g) for g in gaps]
         return t
 
 
@@ -221,8 +375,21 @@ class FVGTracker:
 # ---------------------------------------------------------------------------
 
 def scan_fvgs(high, low, max_age_bars: int = 100) -> list[FVGZone]:
-    """Scan all closed bars. Equivalent to feeding the tracker in a loop."""
+    """Scan all closed bars. Equivalent to feeding the tracker in a loop.
+    Length-mismatched series raise instead of silently
+    truncating / IndexError-ing mid-scan."""
+    def _series(values, name):
+        if isinstance(values, (str, bytes, dict)) or values is None:
+            raise ValueError(f"{name} series is not a sequence")
+        try:
+            return list(values)
+        except TypeError:
+            raise ValueError(f"{name} series is not a sequence") from None
+    highs, lows = _series(high, "high"), _series(low, "low")
+    if len(highs) != len(lows):
+        raise ValueError(
+            f"high/low length mismatch: {len(highs)} != {len(lows)}")
     tracker = FVGTracker(max_age_bars=max_age_bars)
-    for i in range(len(high)):
-        tracker.on_bar(high[i], low[i], i)
+    for i, (h, l) in enumerate(zip(highs, lows)):
+        tracker.on_bar(h, l, i)
     return tracker.zones

@@ -20,8 +20,46 @@ GS differences, deliberate:
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass
 from datetime import datetime
+
+
+def finite_number(value) -> float | None:
+    """Finite exact number or None.  Str/bool are corrupt
+    reads, never coerced; numpy scalars are numbers.Real."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def exact_int(value) -> int | None:
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Integral):
+        return None
+    return int(value)
+
+
+def valid_datetime(value) -> bool:
+    """A real datetime (pd.Timestamp qualifies; pd.NaT and
+    timestamp strings do not — string timestamps sorted
+    lexically and leaked across splits)."""
+    if not isinstance(value, datetime):
+        return False
+    try:
+        # A tzinfo that cannot produce an offset is corrupt.
+        return value.tzinfo is None or value.utcoffset() is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _tz_aware(value: datetime) -> bool:
+    try:
+        return value.utcoffset() is not None
+    except Exception:  # noqa: BLE001
+        return False
+
 
 #: XAUUSDm MT5 point size: quoted to 3 decimals, so 1 point =
 #: $0.001/oz and the spread column's 240 points = $0.24/oz (tick
@@ -53,14 +91,15 @@ class ExecutionAssumptions:
     provenance: str = "EXPLICIT"
 
     def __post_init__(self) -> None:
-        for name in ("spread_usd", "slippage_usd"):
-            v = getattr(self, name)
-            if not math.isfinite(v) or v < 0:
-                raise ValueError(f"{name} must be finite and >= 0, got {v!r}")
+        validate_assumptions(self)
 
     @property
     def friction_usd(self) -> float:
-        return self.spread_usd + self.slippage_usd
+        validate_assumptions(self)
+        total = float(self.spread_usd) + float(self.slippage_usd)
+        if not math.isfinite(total):
+            raise ValueError("friction_usd is not finite")
+        return total
 
     @classmethod
     def gs_export(cls, slippage_usd: float = 0.0) -> ExecutionAssumptions:
@@ -74,11 +113,36 @@ class ExecutionAssumptions:
     def with_perturbation(self, spread: float = 0.0,
                           slippage: float = 0.0) -> ExecutionAssumptions:
         """A NEW bundle with added stress (Nexus robustness shape)."""
+        validate_assumptions(self)
+        add_spread, add_slip = finite_number(spread), \
+            finite_number(slippage)
+        if add_spread is None or add_slip is None:
+            raise ValueError(
+                f"perturbation must be finite numbers, got "
+                f"spread={spread!r} slippage={slippage!r}")
         return ExecutionAssumptions(
-            spread_usd=self.spread_usd + spread,
-            slippage_usd=self.slippage_usd + slippage,
+            spread_usd=float(self.spread_usd) + add_spread,
+            slippage_usd=float(self.slippage_usd) + add_slip,
             provenance=self.provenance + "+STRESS",
         )
+
+
+def validate_assumptions(assumptions) -> None:
+    """Exact-type check, re-run at use so a mutated/forged
+    bundle (inf/bool/str friction) never prices a run."""
+    if not isinstance(assumptions, ExecutionAssumptions):
+        raise ValueError(  # noqa: TRY004 - domain validation
+            f"assumptions must be ExecutionAssumptions, got "
+            f"{type(assumptions).__name__}")
+    for name in ("spread_usd", "slippage_usd"):
+        v = finite_number(getattr(assumptions, name, None))
+        if v is None or v < 0:
+            raise ValueError(
+                f"{name} must be finite and >= 0, got "
+                f"{getattr(assumptions, name, None)!r}")
+    if not isinstance(assumptions.provenance, str) \
+            or not assumptions.provenance:
+        raise ValueError("provenance must be a non-empty string")
 
 
 def ensure_not_zero_friction(assumptions: ExecutionAssumptions, *,
@@ -89,7 +153,10 @@ def ensure_not_zero_friction(assumptions: ExecutionAssumptions, *,
     the explicit opt-out for analytical frictionless comparisons; it
     is never the default anywhere in this package.
     """
-    if assumptions.friction_usd == 0.0 and not allow:
+    validate_assumptions(assumptions)
+    if not isinstance(allow, bool):
+        raise ValueError(f"allow must be a bool, got {allow!r}")  # noqa: TRY004 - domain validation
+    if not allow and assumptions.friction_usd == 0.0:
         raise ZeroFrictionError(
             "ZERO-FRICTION run refused: spread_usd=0 and slippage_usd=0 "
             "would silently overstate performance. Pass real friction "
@@ -123,25 +190,91 @@ class TradeSample:
     spread_usd: float | None = None   # per-trade spread if measured
 
     def __post_init__(self) -> None:
-        if self.direction not in (1, -1):
-            raise ValueError(f"direction must be +1/-1, got {self.direction}")
-        if self.outcome_ts < self.decision_ts:
-            raise ValueError(
-                f"sample {self.sample_id}: outcome before decision "
-                f"({self.outcome_ts} < {self.decision_ts})")
-        if not math.isfinite(self.r_gross):
-            raise ValueError(f"sample {self.sample_id}: r_gross not finite")
-        if not math.isfinite(self.risk_usd) or self.risk_usd <= 0:
-            raise ValueError(
-                f"sample {self.sample_id}: risk_usd must be > 0 to "
-                f"charge friction, got {self.risk_usd!r}")
+        validate_trade_sample(self)
 
     def friction_usd(self, assumptions: ExecutionAssumptions) -> float:
         """Per-trade measured spread wins over the bundle spread;
         slippage from the bundle always applies."""
-        spread = self.spread_usd if self.spread_usd is not None \
-            else assumptions.spread_usd
-        return spread + assumptions.slippage_usd
+        validate_trade_sample(self)
+        validate_assumptions(assumptions)
+        spread = float(self.spread_usd) if self.spread_usd is not None \
+            else float(assumptions.spread_usd)
+        total = spread + float(assumptions.slippage_usd)
+        if not math.isfinite(total) or total < 0:
+            raise ValueError(
+                f"sample {self.sample_id}: friction not finite/>=0")
+        return total
 
     def r_net(self, assumptions: ExecutionAssumptions) -> float:
-        return self.r_gross - self.friction_usd(assumptions) / self.risk_usd
+        net = float(self.r_gross) \
+            - self.friction_usd(assumptions) / float(self.risk_usd)
+        if not math.isfinite(net):
+            raise ValueError(
+                f"sample {self.sample_id}: r_net is not finite")
+        return net
+
+
+def validate_trade_sample(sample) -> None:
+    """Exact-type validation, re-run at use (frozen dataclasses
+    can still be mutated via object.__setattr__).  A negative/
+    NaN/inf per-trade spread fabricated r_net; direction
+    True/1.0 and NaT/string timestamps are corrupt reads."""
+    if not isinstance(sample, TradeSample):
+        raise ValueError(  # noqa: TRY004 - domain validation
+            f"expected TradeSample, got {type(sample).__name__}")
+    if not isinstance(sample.sample_id, str) or not sample.sample_id:
+        raise ValueError("sample_id must be a non-empty string")
+    if not isinstance(sample.playbook, str) or not sample.playbook:
+        raise ValueError(
+            f"sample {sample.sample_id}: playbook must be a string")
+    direction = exact_int(sample.direction)
+    if direction not in (1, -1):
+        raise ValueError(
+            f"sample {sample.sample_id}: direction must be exact "
+            f"+1/-1, got {sample.direction!r}")
+    for name in ("decision_ts", "outcome_ts"):
+        if not valid_datetime(getattr(sample, name)):
+            raise ValueError(
+                f"sample {sample.sample_id}: {name} must be a real "
+                f"datetime, got {getattr(sample, name)!r}")
+    if _tz_aware(sample.decision_ts) != _tz_aware(sample.outcome_ts):
+        raise ValueError(
+            f"sample {sample.sample_id}: decision/outcome tz mismatch")
+    if sample.outcome_ts < sample.decision_ts:
+        raise ValueError(
+            f"sample {sample.sample_id}: outcome before decision "
+            f"({sample.outcome_ts} < {sample.decision_ts})")
+    if finite_number(sample.r_gross) is None:
+        raise ValueError(
+            f"sample {sample.sample_id}: r_gross not finite exact")
+    risk = finite_number(sample.risk_usd)
+    if risk is None or risk <= 0:
+        raise ValueError(
+            f"sample {sample.sample_id}: risk_usd must be > 0 to "
+            f"charge friction, got {sample.risk_usd!r}")
+    if sample.spread_usd is not None:
+        spread = finite_number(sample.spread_usd)
+        if spread is None or spread < 0:
+            raise ValueError(
+                f"sample {sample.sample_id}: spread_usd must be "
+                f"finite and >= 0, got {sample.spread_usd!r}")
+    entry, exit_ = exact_int(sample.entry_index), \
+        exact_int(sample.exit_index)
+    if entry is None or exit_ is None or entry < -1 or exit_ < -1:
+        raise ValueError(
+            f"sample {sample.sample_id}: entry/exit index corrupt")
+    if entry >= 0 and exit_ >= 0 and exit_ < entry:
+        raise ValueError(
+            f"sample {sample.sample_id}: exit before entry")
+    if not isinstance(sample.exit_reason, str):
+        raise ValueError(  # noqa: TRY004 - domain validation
+            f"sample {sample.sample_id}: exit_reason must be a string")
+
+
+def validate_samples(samples) -> list:
+    if not isinstance(samples, (list, tuple)):
+        raise ValueError("samples must be a list of TradeSample")  # noqa: TRY004 - domain validation
+    out = list(samples)
+    for sample in out:
+        validate_trade_sample(sample)
+    return out

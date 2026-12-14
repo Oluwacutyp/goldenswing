@@ -53,9 +53,10 @@ def test_market_states_for_returns_real_featurized_states():
     assert states[-1].features is not None
     assert states[-1].atr > 0
     assert states[-1].timestamp == frames["H1"].index[-1]
-    # Cached: the second call for the same frame returns the same
-    # list object, not a second featurization.
-    assert market_states_for("H1", frames["H1"]) is states
+    # Cached: second call shares the featurization but returns a
+    # copy (intel3: returned list must not poison the cache).
+    again = market_states_for("H1", frames["H1"])
+    assert again == states and again is not states
 
 
 def test_states_gated_playbooks_evaluate_with_real_states():

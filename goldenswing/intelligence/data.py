@@ -22,7 +22,9 @@ forward-filled).
 """
 from __future__ import annotations
 
+import datetime as _dt
 import math
+import operator
 import os
 from pathlib import Path
 
@@ -55,9 +57,44 @@ def default_m1_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "data" / "m1"
 
 
+def valid_tf(tf) -> bool:
+    """Exact known timeframe string (unhashable junk is absent)."""
+    return isinstance(tf, str) and tf in TF_MINUTES
+
+
+def finite_number(v) -> float | None:
+    """``v`` as a finite float, or None.  Exact types only: bool,
+    Decimal/str/complex are not measurements, and a huge int is
+    absent rather than an OverflowError from math.isfinite."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def exact_int(v, lo: int, hi: int) -> int | None:
+    """``v`` as an exact integer in [lo, hi], or None.  Floats
+    (1.9, 0.5), bool, Decimal and huge ints are absent — never
+    truncated/wrapped into a count."""
+    if isinstance(v, bool):
+        return None
+    try:
+        n = operator.index(v)
+    except TypeError:
+        return None
+    return n if lo <= n <= hi else None
+
+
 def to_utc(ts) -> pd.Timestamp:
     """Normalize a timestamp to UTC (naive -> localize, aware -> convert).
-    Garbage/NaT raises ValueError — a decision instant is never guessed."""
+    Garbage/NaT raises ValueError — a decision instant is never guessed.
+    A bare number is NOT an epoch guess: numeric input is refused."""
+    if isinstance(ts, (bool, int, float)) \
+            or not isinstance(ts, (str, _dt.datetime)):
+        raise ValueError(f"unusable timestamp {ts!r}")  # noqa: TRY004 - named refusal, not TypeError
     try:
         ts = pd.Timestamp(ts)
     except Exception as e:
@@ -67,6 +104,38 @@ def to_utc(ts) -> pd.Timestamp:
     if ts.tzinfo is None:
         return ts.tz_localize("UTC")
     return ts.tz_convert("UTC")
+
+
+def is_stale(last_ts, tf, as_of) -> bool:
+    """Last closed bar too old for its clock: its close is more
+    than three bar durations before ``as_of``.  Unknown TF /
+    unreadable stamps are stale (absent), never fresh."""
+    if not valid_tf(tf):
+        return True
+    try:
+        last, as_of = to_utc(last_ts), to_utc(as_of)
+    except ValueError:
+        return True
+    age = as_of - (last + pd.Timedelta(minutes=TF_MINUTES[tf]))
+    return age > pd.Timedelta(minutes=3 * TF_MINUTES[tf])
+
+
+def closed_bars(frame, tf, as_of) -> pd.DataFrame:
+    """Sound bars of ``tf`` closed by ``as_of``.  Unknown TF is
+    absent (empty) — it never disables the closed-bar filter."""
+    empty = pd.DataFrame(
+        columns=["open", "high", "low", "close", "volume"])
+    if not valid_tf(tf):
+        return empty
+    try:
+        as_of = to_utc(as_of)
+    except ValueError:
+        return empty
+    out = sound_bars(frame)
+    if not len(out):
+        return out
+    return out[out.index + pd.Timedelta(minutes=TF_MINUTES[tf])
+               <= as_of].copy()
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
@@ -83,23 +152,33 @@ def sound_bars(frame) -> pd.DataFrame:
     cols = ["open", "high", "low", "close"]
     if not isinstance(frame, pd.DataFrame) or not len(frame):
         return pd.DataFrame(columns=cols + ["volume"])
+    # A naive clock is absent, never localized by guess: consumers
+    # comparing it to an aware as_of crashed (or worse, guessed).
     if not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.tz is None \
             or not frame.index.is_monotonic_increasing \
             or frame.index.has_duplicates or frame.index.isna().any():
         return frame.iloc[0:0].copy()
     if any(c not in frame.columns for c in cols) \
             or frame.columns.has_duplicates:
         return frame.iloc[0:0].copy()
-    # Bool/str/object OHLCV is corrupt, not a price: to_numeric
-    # coerced True->1.0 and "5"->5.0, fabricating bars.  Only a
-    # real numeric dtype is a measurement.
+    # Bool/str/object/complex OHLCV is corrupt, not a price:
+    # to_numeric coerced True->1.0 and "5"->5.0, fabricating bars,
+    # and math.isfinite(complex) crashed.  Only a real int/float
+    # dtype kind is a measurement.
     for c in cols + (["volume"] if "volume" in frame.columns else []):
-        if not pd.api.types.is_numeric_dtype(frame[c]) \
-                or pd.api.types.is_bool_dtype(frame[c]):
+        if frame[c].dtype.kind not in "fiu":
             return frame.iloc[0:0].copy()
     out = frame.copy()
-    for c in cols + (["volume"] if "volume" in out.columns else []):
-        out[c] = pd.to_numeric(out[c], errors="coerce")
+    try:
+        for c in cols + (["volume"] if "volume" in out.columns
+                         else []):
+            # Nullable Int64: pd.NA -> NaN (that bar absent), and
+            # huge ints overflow to inf (filtered below), no crash.
+            out[c] = pd.to_numeric(
+                out[c], errors="coerce").astype("float64")
+    except (TypeError, ValueError, OverflowError):
+        return frame.iloc[0:0].copy()
     ok = out[cols].notna().all(axis=1)
     for c in cols:
         ok &= out[c].map(math.isfinite) & (out[c] > 0)
@@ -113,18 +192,32 @@ def sound_bars(frame) -> pd.DataFrame:
 
 
 def _closed(frame: pd.DataFrame, as_of: pd.Timestamp, tf: str) -> pd.DataFrame:
-    """Only bars closed by ``as_of``."""
-    minutes = TF_MINUTES[tf]
-    cutoff = as_of - pd.Timedelta(minutes=minutes)
-    return frame[frame.index <= cutoff].copy()
+    """Only bars closed by ``as_of`` (unknown TF = absent)."""
+    return closed_bars(frame, tf, as_of)
+
+
+def _path_or_error(value, what: str) -> Path:
+    if not isinstance(value, (str, Path)) or not str(value):
+        raise ValueError(f"{what} must be a path, got {value!r}")
+    return Path(value)
 
 
 def _load_oanda(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path)
-    if "ts" not in df.columns:
-        raise ValueError(f"{path}: no ts column")
+    path = _path_or_error(path, "oanda csv path")
+    try:
+        df = pd.read_csv(path)
+    except pd.errors.EmptyDataError as e:
+        raise ValueError(f"{path}: empty csv") from e
+    need = ["ts", "open", "high", "low", "close", "volume"]
+    missing = [c for c in need if c not in df.columns]
+    if missing or df.columns.has_duplicates:
+        raise ValueError(f"{path}: missing columns {missing}")
+    if not len(df):
+        raise ValueError(f"{path}: no rows")
     df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
     df = df[df["ts"].notna()]
+    if not len(df):
+        raise ValueError(f"{path}: no parseable timestamps")
     df = df.set_index("ts").sort_index()
     df = df[~df.index.duplicated(keep="last")]
     return sound_bars(df[["open", "high", "low", "close", "volume"]])
@@ -134,20 +227,31 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
              end: pd.Timestamp) -> pd.DataFrame:
     """Real Dukascopy bid M1 bars in [start, end].  One CSV per month;
     timestamps are epoch milliseconds, UTC."""
+    m1_dir = _path_or_error(m1_dir, "m1 dir")
+    start, end = to_utc(start), to_utc(end)
+    if end < start:
+        raise ValueError(f"m1 window {start}..{end} is inverted")
     frames: list[pd.DataFrame] = []
     month = pd.Timestamp(start.year, start.month, 1, tz="UTC")
     last = pd.Timestamp(end.year, end.month, 1, tz="UTC")
     while month <= last:
         path = m1_dir / f"xauusd_bid_m1_{month.year}_{month.month:02d}.csv"
         if path.exists():
-            d = pd.read_csv(path)
-            if "timestamp" not in d.columns:
-                continue
-            d["ts"] = pd.to_datetime(d["timestamp"], unit="ms",
-                                     utc=True, errors="coerce")
-            d = d[d["ts"].notna()]
-            d = d.set_index("ts").sort_index()
-            frames.append(d[["open", "high", "low", "close"]])
+            try:
+                d = pd.read_csv(path)
+            except pd.errors.EmptyDataError as e:
+                raise ValueError(f"{path}: empty csv") from e
+            need = ["timestamp", "open", "high", "low", "close"]
+            missing = [c for c in need if c not in d.columns]
+            if missing or d.columns.has_duplicates:
+                raise ValueError(f"{path}: missing columns {missing}")
+            if len(d):
+                d["ts"] = pd.to_datetime(d["timestamp"], unit="ms",
+                                         utc=True, errors="coerce")
+                d = d[d["ts"].notna()]
+                d = d.set_index("ts").sort_index()
+                if len(d):
+                    frames.append(d[["open", "high", "low", "close"]])
         month += pd.DateOffset(months=1)
     if not frames:
         raise FileNotFoundError(
@@ -179,10 +283,14 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     When ``as_of`` is None (forward replay), bars are returned by
     their open time with no closed filter — the replay reads them
     as completed bars, like the native forward frames."""
-    if isinstance(minutes, bool) \
-            or not isinstance(minutes, (int, float)) \
-            or not math.isfinite(minutes) or minutes <= 0 \
-            or not isinstance(rule, str) or not rule:
+    # Exact rule/minutes pairs only: a mismatch (4h rule, 5
+    # minutes) leaked the forming bar past the closed filter, and
+    # 1ns/0min/huge rules were an OOM/ZeroDiv/OutOfBounds vector.
+    allowed = {"3min": 3, "30min": 30, "2h": 120, "4h": 240,
+               "24h": 1440}
+    mins = exact_int(minutes, 1, 1440)
+    if mins is None or not isinstance(rule, str) \
+            or allowed.get(rule) != mins:
         raise ValueError(f"unusable aggregate rule/minutes: "
                          f"{rule!r}/{minutes!r}")
     if as_of is not None:
@@ -198,8 +306,10 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     agg = agg.dropna(subset=["open", "high", "low", "close"])
     if as_of is not None:
         # Closed bars only: window end <= as_of.
-        agg = agg[agg.index + pd.Timedelta(minutes=minutes) <= as_of]
-    return agg
+        agg = agg[agg.index + pd.Timedelta(minutes=mins) <= as_of]
+    # Volume sum can overflow to inf/NaN: that bar is absent,
+    # never a NaN-volume bar handed downstream.
+    return sound_bars(agg)
 
 
 def _h4_from_h1(h1_closed: pd.DataFrame,
@@ -220,15 +330,15 @@ def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
     real Dukascopy bid M1.
     """
     as_of = to_utc(as_of)
-    if not isinstance(m1_lookback_days, (int, float)) \
-            or isinstance(m1_lookback_days, bool) \
-            or not math.isfinite(m1_lookback_days) \
-            or m1_lookback_days <= 0:
-        raise ValueError("m1_lookback_days must be finite and positive")
-    data_dir = Path(data_dir) if data_dir else DEFAULT_DATA_DIR
+    lookback = finite_number(m1_lookback_days)
+    if lookback is None or not 0 < lookback <= 366:
+        raise ValueError(
+            "m1_lookback_days must be finite, positive, <= 366")
+    data_dir = (_path_or_error(data_dir, "data_dir") if data_dir
+                else DEFAULT_DATA_DIR)
     if m1_dir is None:
         m1_dir = default_m1_dir()
-    m1_dir = Path(m1_dir)
+    m1_dir = _path_or_error(m1_dir, "m1_dir")
 
     h1 = _closed(_load_oanda(data_dir / "OANDA_XAU_USD_H1_20241001_20261012.csv"),
                  as_of, "H1")
@@ -236,7 +346,7 @@ def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
                   as_of, "M15")
     m5 = _closed(_load_oanda(data_dir / "OANDA_XAU_USD_M5_20260401_20261012.csv"),
                  as_of, "M5")
-    m1_start = as_of - pd.Timedelta(days=m1_lookback_days)
+    m1_start = as_of - pd.Timedelta(days=lookback)
     m1 = _closed(_load_m1(m1_dir, m1_start, as_of), as_of, "M1")
     d1 = _aggregate(h1, "24h", 1440, as_of)
     h4 = _h4_from_h1(h1, as_of)
@@ -271,15 +381,19 @@ def load_forward(as_of: pd.Timestamp, tf: str,
     closed bars at or before ``as_of``.  The replay uses them to
     record what happened to the setup after the decision instant."""
     as_of = to_utc(as_of)
-    if not isinstance(hours, (int, float)) or isinstance(hours, bool) \
-            or not math.isfinite(hours) or hours <= 0:
-        raise ValueError("forward hours must be finite and positive")
-    data_dir = Path(data_dir) if data_dir else DEFAULT_DATA_DIR
-    end = as_of + pd.Timedelta(hours=hours)
+    if not valid_tf(tf):
+        raise ValueError(f"no forward loader for {tf!r}")
+    hrs = finite_number(hours)
+    if hrs is None or not 0 < hrs <= 24 * 366:
+        raise ValueError(
+            "forward hours must be finite, positive, <= 8784")
+    data_dir = (_path_or_error(data_dir, "data_dir") if data_dir
+                else DEFAULT_DATA_DIR)
+    end = as_of + pd.Timedelta(hours=hrs)
     if tf == "M1":
         if m1_dir is None:
             m1_dir = default_m1_dir()
-        frame = _load_m1(Path(m1_dir), as_of, end)
+        frame = _load_m1(_path_or_error(m1_dir, "m1_dir"), as_of, end)
     elif tf == "M5":
         frame = _load_oanda(
             data_dir / "OANDA_XAU_USD_M5_20260401_20261012.csv")
@@ -305,7 +419,7 @@ def load_forward(as_of: pd.Timestamp, tf: str,
     elif tf == "M3":
         if m1_dir is None:
             m1_dir = default_m1_dir()
-        m1 = _load_m1(Path(m1_dir), as_of, end)
+        m1 = _load_m1(_path_or_error(m1_dir, "m1_dir"), as_of, end)
         frame = _aggregate(m1, "3min", 3)
         return frame[(frame.index > as_of) & (frame.index <= end)].copy()
     else:
