@@ -280,6 +280,28 @@ def detect_displacement(trig_win: pd.DataFrame, atr: float,
             "body": float(body), "range": float(rng)}
 
 
+def limit_fill_scan(opens, highs, lows, valid, *, start, last,
+                    direction, limit, poi_top, poi_bottom):
+    """Patient-limit fill scan: (filled_idx|None, gap_skip).
+
+    A fill requires price to REACH the limit price (long: low <=
+    limit; short: high >= limit) — mere overlap with the POI band
+    booked fills at POI mid that never traded there.  A gap open
+    beyond the far band edge skips (no assumed fill, no chase);
+    a corrupt bar cannot fill.  Shared with exness12."""
+    for j in range(start, last + 1):
+        if not valid[j]:
+            continue
+        if direction == 1 and opens[j] < poi_bottom:
+            return None, True
+        if direction == -1 and opens[j] > poi_top:
+            return None, True
+        if direction == 1 and lows[j] <= limit:
+            return j, False
+        if direction == -1 and highs[j] >= limit:
+            return j, False
+    return None, False
+
 def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                              preset: TimeframeConfig, *,
                              start_balance: float = PAPER_START_BALANCE_12,
@@ -450,24 +472,14 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         # so Asia is allowed only when both are present (they are).
         # No extra block; killzone is reported.
 
-        # ---- patient LIMIT: wait for revisit to POI ----
-        filled_idx = None
-        gap_skip = False
+        # ---- patient LIMIT at POI mid: fill only when price
+        # actually reaches the limit (band overlap is not a fill) ----
         last_pat = min(i + PATIENCE_BARS, n - 1)
-        for j in range(i + 1, last_pat + 1):
-            if not valid[j]:
-                continue  # corrupt bar cannot fill a limit
-            # gap out of POI on the far side: price jumped through,
-            # do not assume a fill, do not chase.
-            if direction == 1 and opens[j] < poi_bottom:
-                gap_skip = True
-                break
-            if direction == -1 and opens[j] > poi_top:
-                gap_skip = True
-                break
-            if lows[j] <= poi_top and highs[j] >= poi_bottom:
-                filled_idx = j
-                break
+        filled_idx, gap_skip = limit_fill_scan(
+            opens, highs, lows, valid, start=i + 1, last=last_pat,
+            direction=direction, limit=poi_mid,
+            poi_top=poi_top, poi_bottom=poi_bottom)
+        j = filled_idx if filled_idx is not None else last_pat
         if gap_skip:
             rejects["gap_out_of_poi"] += 1
             i = i + 1 if shadow_blocked else (j + 1 if j + 1 > i else i + 1)
@@ -542,7 +554,9 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                     exit_price = stop if opens[k] > stop else opens[k]
                     exit_idx, reason = k, "stop"
                     break
-                if highs[k] >= target:
+                if k > filled_idx and highs[k] >= target:
+                    # fill-bar target excluded: the favourable
+                    # extreme may precede the intrabar limit fill
                     exit_price = target if opens[k] < target else opens[k]
                     exit_idx, reason = k, "target"
                     break
@@ -561,7 +575,7 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                     exit_price = stop if opens[k] < stop else opens[k]
                     exit_idx, reason = k, "stop"
                     break
-                if lows[k] <= target:
+                if k > filled_idx and lows[k] <= target:
                     exit_price = target if opens[k] > target else opens[k]
                     exit_idx, reason = k, "target"
                     break
@@ -575,6 +589,10 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                         break
         if corrupt_walk:
             rejects["corrupt_walk"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
+        if reason == "timeout" and last < filled_idx + emergency:
+            rejects["truncated_horizon"] += 1
             i = i + 1 if shadow_blocked else filled_idx + 1
             continue
         r_gross = direction * (exit_price - entry) / stop_dist
@@ -641,6 +659,14 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
     by_amd = {key: _summarize(
         [t for t in trades if t["amd_phase"] == key], risk_money)
         for key in ("manipulation_to_distribution",)}
+    by_half = {
+        "first": _summarize(
+            [t for t in trades if t["signal_index"] < n // 2],
+            risk_money),
+        "second": _summarize(
+            [t for t in trades if t["signal_index"] >= n // 2],
+            risk_money),
+    }
     blocked_by_direction = {
         "long": _summarize(
             [t for t in blocked_trades if t["direction"] == 1], risk_money),
@@ -673,6 +699,7 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         "by_killzone": by_killzone,
         "by_regime": by_regime,
         "by_direction": by_direction,
+        "by_half": by_half,
         "by_amd": by_amd,
     }
 

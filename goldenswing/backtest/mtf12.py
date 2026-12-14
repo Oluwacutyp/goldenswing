@@ -484,6 +484,10 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
             skipped_bad_stop += 1
             i += 1
             continue
+        if reason == "timeout" and last < i + TIME_STOP_BARS:
+            skipped_bad_stop += 1  # truncated horizon: unmeasured
+            i += 1
+            continue
         r_gross = d * (exit_price - fill) / risk
         r_net = r_gross - (cost_f + slip_f) / risk
         if not math.isfinite(r_net):
@@ -527,6 +531,14 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         "short": _summarize([t for t in trades if t["direction"] == -1],
                             risk_money),
     }
+    by_half = {
+        "first": _summarize(
+            [t for t in trades if t["signal_index"] < n // 2],
+            risk_money),
+        "second": _summarize(
+            [t for t in trades if t["signal_index"] >= n // 2],
+            risk_money),
+    }
     return {
         "preset": {"bias_tf": preset.bias_tf, "zone_tf": preset.zone_tf,
                    "trigger_tf": preset.trigger_tf,
@@ -548,6 +560,7 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         "by_session": by_session,
         "by_regime": by_regime,
         "by_direction": by_direction,
+        "by_half": by_half,
     }
 
 
@@ -591,6 +604,13 @@ def format_report(result: dict) -> str:
         "|---|---|---|---|---|---|---|---|",
         _row("Long", result["by_direction"]["long"]),
         _row("Short", result["by_direction"]["short"]),
+        "",
+        "## Both halves (a one-half edge is a regime artifact)",
+        "",
+        "| Slice | Trades | Win% | Total R | Avg R | MaxDD R | PF | $ P&L |",
+        "|---|---|---|---|---|---|---|---|",
+        _row("First half", result["by_half"]["first"]),
+        _row("Second half", result["by_half"]["second"]),
         "",
         "## By session (UTC)",
         "",

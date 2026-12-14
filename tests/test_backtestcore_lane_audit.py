@@ -72,14 +72,21 @@ def sig(**kw):
 
 CLEAN = df([(100, 101, 99, 100), (100, 105, 95, 102),
             (102, 121, 101, 120), (120, 121, 119, 120)])
+# CLEAN_LONG: same head, enough bars for the full 72-bar horizon
+# (bt2: a horizon truncated by data end is unmeasured, never a
+# booked timeout — v2 on 4-bar CLEAN now returns None).
+CLEAN_LONG = df([(100, 101, 99, 100), (100, 105, 95, 102),
+                 (102, 121, 101, 120)] + [(120, 121, 119, 120)] * 80)
 
 
 def test_clean_parity_and_gap_fills():
     o = simulate_signal(CLEAN, sig())
     assert (o.exit_reason, o.r_net, o.exit_index) == ("target", 1.955, 2)
-    o2 = simulate_signal_v2(CLEAN, sig())
+    assert simulate_signal_v2(CLEAN, sig()) is None  # truncated
+    o2 = simulate_signal_v2(CLEAN_LONG, sig())
     assert o2.exit_reason == "timeout" and o2.partial_taken
-    assert o2.r_net == pytest.approx(1.7378, abs=1e-4)
+    # bt2: partial exit leg charges half round-trip on banked frac
+    assert o2.r_net == pytest.approx(1.7278, abs=1e-4)
     gap_stop = df([(100, 101, 99, 100), (100, 105, 95, 102),
                    (80, 85, 75, 82), (82, 83, 81, 82)])
     assert simulate_signal(gap_stop, sig()).r_net == pytest.approx(-2.045)
@@ -112,7 +119,7 @@ def test_signal_degenerates_refused():
     # junk targets are absent, never a crash; atr junk = no buffer
     assert simulate_signal(CLEAN, sig(targets=["120", None])) is not None
     assert simulate_signal(CLEAN, sig(targets=None)) is not None
-    assert simulate_signal_v2(CLEAN, sig(atr="5")) is not None
+    assert simulate_signal_v2(CLEAN_LONG, sig(atr="5")) is not None
     assert simulate_signal(None, sig()) is None
     assert simulate_signal(CLEAN.drop(columns=["low"]), sig()) is None
 
@@ -147,7 +154,7 @@ def test_exit_config_sanitized_and_mutation_refused():
     assert ex.stop_buffer_atr == 0.0 and ex.partial_frac == 1.0
     assert ex.partial_min_r == 0.0 and ex.trail_trigger_r == 1.5
     assert ex.trail_dist_r == 1.0 and ex.nina_ladder is False
-    assert simulate_signal_v2(CLEAN, sig(), ex) is not None
+    assert simulate_signal_v2(CLEAN_LONG, sig(), ex) is not None
     ex2 = ExitConfig()
     ex2.partial_frac = 5.0  # mutated after construction
     assert simulate_signal_v2(CLEAN, sig(), ex2) is None

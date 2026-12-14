@@ -145,14 +145,20 @@ def _hs_detect(h: np.ndarray, l: np.ndarray, c: np.ndarray,
     for i in range(n):
         a = atr[i]
         a_ok = not np.isnan(a) and a > 0
-        # register newly confirmed pivot (pivot bar = i - swing_len)
-        if is_p[i] and not np.isnan(px[i]):
-            phV.appendleft((float(px[i]), i - swing_len))
+        # Confirmed pivot: candidate bar p = i - swing_len; the
+        # centred window at p reads bars p-swing_len..p+swing_len,
+        # all closed by i.  Registering is_p[i] at bar i (the old
+        # code) used swing_len FUTURE bars and mislabelled the
+        # pivot bar — lookahead in every H&S state that followed.
+        p = i - swing_len
+        confirmed = p >= 0 and is_p[p] and not np.isnan(px[p])
+        if confirmed:
+            phV.appendleft((float(px[p]), p))
 
         # invalidation & expiry
         reset = False
         if st == 1:
-            if (is_p[i] and top and px[i] > HEAD) or (is_p[i] and not top and px[i] < HEAD):
+            if (confirmed and top and px[p] > HEAD) or (confirmed and not top and px[p] < HEAD):
                 reset = True
             elif i - HEADb > 150:
                 reset = True
@@ -191,12 +197,12 @@ def _hs_detect(h: np.ndarray, l: np.ndarray, c: np.ndarray,
                 NL1, NL1b = best, bestB
 
         # 1 → 2 : right shoulder near left shoulder
-        if st == 1 and is_p[i] and a_ok:
-            pv = float(px[i])
+        if st == 1 and confirmed and a_ok:
+            pv = float(px[p])
             cond = (top and pv < HEAD - a * 0.5) or (not top and pv > HEAD + a * 0.5)
             if cond and abs(pv - LS) <= a * hs_atr_tol:
                 st = 2
-                RS, RSb = pv, i - swing_len
+                RS, RSb = pv, p
                 kA2 = i - RSb
                 kB2 = i - HEADb
                 if top:
@@ -747,12 +753,14 @@ def geometry_features(df: pd.DataFrame, feat: pd.DataFrame, P: GodceParams) -> p
 
     for i in range(n):
         a = ATR[i]
-        # pivot collection (confirmed at i, pivot bar = i-3)
-        if piv_hi[i] and not np.isnan(H[i]):
-            geoPhP.append(H[i])
+        # Pivot collection: candidate bar i-3, confirmed at i
+        # (centred window reads i-6..i).  piv_hi[i] at bar i used
+        # 3 future bars and stored H[i] labelled i-3 — lookahead.
+        if i >= 3 and piv_hi[i - 3] and not np.isnan(H[i - 3]):
+            geoPhP.append(H[i - 3])
             geoPhB.append(i - 3)
-        if piv_lo[i] and not np.isnan(L[i]):
-            geoPlP.append(L[i])
+        if i >= 3 and piv_lo[i - 3] and not np.isnan(L[i - 3]):
+            geoPlP.append(L[i - 3])
             geoPlB.append(i - 3)
         hasSup = len(geoPlP) >= 3
         hasRes = len(geoPhP) >= 3

@@ -201,6 +201,9 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
                 exit_idx, reason = k, "target"
                 break
     else:
+        if last < t + horizon:
+            return None  # horizon truncated by data end: unmeasured,
+            # never booked as a timeout at the last bar
         exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
     r_net = d * (exit_price - entry) / risk - cost_f / risk
@@ -432,10 +435,16 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
                     (d == -1 and lvl < trail_level):
                 trail_level = lvl
     else:
+        if last < t + exits.horizon:
+            return None  # truncated horizon: unmeasured, not timeout
         exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
+    # Each banked leg is an extra exit: half the round-trip cost on
+    # the banked fraction, on top of the base round trip.
+    banked_frac = (frac1 if tp1_done else 0.0) \
+        + (frac2 if tp2_done else 0.0)
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
-        - exits.cost / risk
+        - exits.cost * (1.0 + 0.5 * banked_frac) / risk
     if not math.isfinite(r_net):
         return None
     return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
@@ -528,10 +537,13 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
                     (d == -1 and lvl < trail_level):
                 trail_level = lvl
     else:
+        if last < t + exits.horizon:
+            return None  # truncated horizon: unmeasured, not timeout
         exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
+    banked_frac = exits.partial_frac if partial_done else 0.0
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
-        - exits.cost / risk
+        - exits.cost * (1.0 + 0.5 * banked_frac) / risk
     if not math.isfinite(r_net):
         return None
     return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,

@@ -94,22 +94,33 @@ def measure_outcome(df, cand) -> dict | None:
         return None
     window_high = highs[entry_idx:exit_idx + 1]
     window_low = lows[entry_idx:exit_idx + 1]
+    # On a stop/trail exit bar the favourable extreme may post-date
+    # the stop (intrabar sequence unknown): MFE/TP-reach read bars
+    # BEFORE the exit bar only.  MAE keeps the exit bar — the
+    # adverse excursion to the stop is guaranteed.  Banked-leg
+    # flags from the simulator still count as reached.
+    stop_exit = str(getattr(oc, "exit_reason", "")) in ("stop", "trail")
+    fav_end = exit_idx if stop_exit else exit_idx + 1
+    fav_high = highs[entry_idx:fav_end]
+    fav_low = lows[entry_idx:fav_end]
     if d > 0:
-        mfe = float(max(0.0, (window_high.max() - fill) / risk))
+        mfe = float(max(0.0, (fav_high.max() - fill) / risk)) \
+            if len(fav_high) else 0.0
         mae = float(max(0.0, (fill - window_low.min()) / risk))
     else:
-        mfe = float(max(0.0, (fill - window_low.min()) / risk))
+        mfe = float(max(0.0, (fill - fav_low.min()) / risk)) \
+            if len(fav_low) else 0.0
         mae = float(max(0.0, (window_high.max() - fill) / risk))
     targets = _targets(sig)
     tp1 = targets[0] if targets else None
     tp2 = targets[1] if len(targets) > 1 else None
 
     def _reached(level):
-        if level is None:
+        if level is None or not len(fav_high):
             return False
         if d > 0:
-            return bool((window_high >= level).any())
-        return bool((window_low <= level).any())
+            return bool((fav_high >= level).any())
+        return bool((fav_low <= level).any())
 
     return {
         "playbook": getattr(cand, "playbook", None),
@@ -120,8 +131,10 @@ def measure_outcome(df, cand) -> dict | None:
         "risk": float(risk),
         "mfe_r": mfe,
         "mae_r": mae,
-        "tp1_reached": _reached(tp1),
-        "tp2_reached": _reached(tp2),
+        "tp1_reached": _reached(tp1)
+            or getattr(oc, "tp1_taken", False) is True,
+        "tp2_reached": _reached(tp2)
+            or getattr(oc, "tp2_taken", False) is True,
         "realized_r": realized,
         "potential_r": mfe,
     }

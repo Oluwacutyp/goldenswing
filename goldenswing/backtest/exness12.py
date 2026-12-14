@@ -87,7 +87,7 @@ from ..live.multitf import PRESETS, TimeframeConfig, atr14, check_hard_veto, eva
 from ..live.revival import (VARIANTS as REVIVAL_VARIANTS, body_stop_level, find_breaker, godce_allow, has_bodybreak, has_engulfing, marco_entry, ote_zone, retest_edge_limit)
 from .harness import _dir_ok, _fin, _frame_arrays, _pos
 from .mtf12 import TF_MINUTES, _closed_pos, _frame_duration, build_tf_frames, infer_tf, load_ohlc_csv, session_of
-from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, causal_asia_arrays, daily_pools, detect_displacement, detect_sweep, killzone_of
+from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, causal_asia_arrays, daily_pools, detect_displacement, detect_sweep, killzone_of, limit_fill_scan
 
 # Exness Standard MT5 specs (user screenshot + verified stop-out)
 START_BALANCE_12 = 12.00
@@ -423,19 +423,12 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
             amd_phase = "manipulation_to_distribution"
             poi_mid = 0.5 * (poi_top + poi_bottom)
             kz = killzone_of(t)
-            filled_idx = None
-            gap_skip = False
             last_pat = min(i + PATIENCE_BARS, n - 1)
-            for j in range(i + 1, last_pat + 1):
-                if direction == 1 and opens[j] < poi_bottom:
-                    gap_skip = True
-                    break
-                if direction == -1 and opens[j] > poi_top:
-                    gap_skip = True
-                    break
-                if lows[j] <= poi_top and highs[j] >= poi_bottom:
-                    filled_idx = j
-                    break
+            filled_idx, gap_skip = limit_fill_scan(
+                opens, highs, lows, valid, start=i + 1,
+                last=last_pat, direction=direction, limit=poi_mid,
+                poi_top=poi_top, poi_bottom=poi_bottom)
+            j = filled_idx if filled_idx is not None else last_pat
         else:
             disp = detect_displacement(trig_win, atr_t, direction)
             if disp is None:
@@ -521,20 +514,26 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
                 gap_skip = False
                 last_pat = filled_idx
             else:
-                # patient LIMIT
-                filled_idx = None
-                gap_skip = False
+                # patient LIMIT at the variant's limit price:
+                # fill only when price reaches it (band overlap
+                # booked fills at mid that never traded there;
+                # the old OTE post-check also killed the trade
+                # instead of letting patience continue)
+                if variant == "ote" and entry_override is not None:
+                    _limit = float(entry_override)
+                elif variant == "retest":
+                    _limit = float(retest_edge_limit(
+                        float(poi_top), float(poi_bottom),
+                        direction)[0])
+                else:
+                    _limit = float(poi_mid)
                 last_pat = min(i + PATIENCE_BARS, n - 1)
-                for j in range(i + 1, last_pat + 1):
-                    if direction == 1 and opens[j] < poi_bottom:
-                        gap_skip = True
-                        break
-                    if direction == -1 and opens[j] > poi_top:
-                        gap_skip = True
-                        break
-                    if lows[j] <= poi_top and highs[j] >= poi_bottom:
-                        filled_idx = j
-                        break
+                filled_idx, gap_skip = limit_fill_scan(
+                    opens, highs, lows, valid, start=i + 1,
+                    last=last_pat, direction=direction,
+                    limit=_limit, poi_top=poi_top,
+                    poi_bottom=poi_bottom)
+                j = filled_idx if filled_idx is not None else last_pat
         if gap_skip:
             rejects["gap_out_of_poi"] += 1
             i = i + 1 if shadow_blocked else (j + 1 if j + 1 > i else i + 1)
@@ -550,16 +549,6 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
             entry_override, _retest_far = retest_edge_limit(
                 float(poi_top), float(poi_bottom), direction)
             entry_override = float(entry_override)
-        # OTE honesty: the fill bar must actually reach the 70% limit
-        # price, not merely touch the 62-79% zone edge. A touch that
-        # never reaches the limit is a missed fill, not a fill.
-        if variant == "ote" and not prefilled and entry_override is not None:
-            _reached = (lows[filled_idx] <= entry_override if direction == 1
-                        else highs[filled_idx] >= entry_override)
-            if not _reached:
-                rejects["ote_limit_not_reached"] += 1
-                i = i + 1 if shadow_blocked else filled_idx + 1
-                continue
         entry = float(entry_override) if entry_override is not None else float(poi_mid)
         # margin check at entry: need balance >= margin to open 0.01 lot.
         # Shadow trades never open: insufficient margin is just a
@@ -735,6 +724,10 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
             rejects["corrupt_walk"] += 1
             i = i + 1 if shadow_blocked else filled_idx + 1
             continue
+        if reason == "timeout" and last < filled_idx + emergency:
+            rejects["truncated_horizon"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
         move = direction * (exit_price - entry) * lot_oz
         # Spread scales with lot (per-oz). Commission is flat per trade (0.00 here).
         pnl_net = float(move - spread_total - commission_per_trade - slippage_per_oz * lot_oz)
@@ -831,6 +824,12 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         "short": _summarize_dollar([t for t in trades if t["direction"] == -1]),
     }
     by_regime = {key: _summarize_dollar([t for t in trades if t["regime"] == key]) for key in ("trend", "range")}
+    by_half = {
+        "first": _summarize_dollar(
+            [t for t in trades if t["signal_index"] < n // 2]),
+        "second": _summarize_dollar(
+            [t for t in trades if t["signal_index"] >= n // 2]),
+    }
     blocked_by_direction = {
         "long": _summarize_dollar([t for t in blocked_trades if t["direction"] == 1]),
         "short": _summarize_dollar([t for t in blocked_trades if t["direction"] == -1]),
@@ -864,6 +863,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         "cannot_open": bool(cannot_open),
         "by_killzone": by_killzone, "by_session": by_session,
         "by_direction": by_direction, "by_regime": by_regime,
+        "by_half": by_half,
     }
 
 
