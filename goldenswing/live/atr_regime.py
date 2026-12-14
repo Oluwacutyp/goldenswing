@@ -111,8 +111,14 @@ def baseline_atr(h4_frame) -> float:
 
 def atr_regime(current_atr: float, baseline: float) -> dict:
     """Volatility regime from current vs baseline ATR."""
-    current_atr = finite_or(current_atr, 0.0)
-    baseline = finite_or(baseline, 0.0)
+    # Corrupt (bool/negative/non-finite) ATR is ABSENT, never a
+    # fabricated NORMAL with loosened thresholds off a fake read.
+    current_atr = finite_or(current_atr, 0.0) \
+        if not isinstance(current_atr, bool) else 0.0
+    baseline = finite_or(baseline, 0.0) \
+        if not isinstance(baseline, bool) else 0.0
+    current_atr = max(current_atr, 0.0)
+    baseline = max(baseline, 0.0)
     if baseline <= 0 or current_atr <= 0:
         return {"ratio": 0.0, "regime": "NORMAL",
                 "current": current_atr, "baseline": baseline,
@@ -149,22 +155,35 @@ def scaled_time_stop(baseline_h1: int, ratio: float) -> int:
     """Time-stop = baseline / ratio, clamped: never below 3
     H1, never above baseline.  8 / 1.67 -> 5, 12 / 1.67 ->
     7, 6 / 1.67 -> 4."""
+    if isinstance(baseline_h1, bool) \
+            or not isinstance(baseline_h1, (int, float)):
+        return 0
     baseline_h1 = int(finite_or(baseline_h1, 0))
-    ratio = finite_or(ratio, 1.0)
+    # Non-finite ratio is unmeasured: no scaling (contract).
+    ratio = finite_or(ratio, 1.0) \
+        if not isinstance(ratio, bool) else 1.0
     if baseline_h1 <= 0:
         return 0
     if ratio <= 1.0:
         return baseline_h1
     scaled = int(round(baseline_h1 / ratio))
-    return max(TIME_STOP_MIN_H1, min(int(baseline_h1), scaled))
+    # Floor is 3 H1 but NEVER above baseline: a 2-bar baseline
+    # scaled by high vol must shorten, not lengthen to 3.
+    floor = min(TIME_STOP_MIN_H1, baseline_h1)
+    return max(floor, min(baseline_h1, scaled))
 
 
 def remaining_time_stop(elapsed_h1: int, new_total_h1: int) -> int:
     """Remaining time-stop after an in-trade ATR jump: max(1,
     new_total - elapsed).  0 means the stop already passed
     the new total -> exit at the next tick."""
-    elapsed_h1 = finite_or(elapsed_h1, float("inf"))
-    new_total_h1 = finite_or(new_total_h1, 0)
+    elapsed_h1 = finite_or(elapsed_h1, float("inf")) \
+        if not isinstance(elapsed_h1, bool) else float("inf")
+    new_total_h1 = finite_or(new_total_h1, 0) \
+        if not isinstance(new_total_h1, bool) else 0
+    elapsed_h1 = max(elapsed_h1, 0.0)
+    if new_total_h1 <= 0:
+        return 0
     if elapsed_h1 >= new_total_h1:
         return 0
     return max(1, int(new_total_h1 - elapsed_h1))
@@ -184,9 +203,12 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
     - Early breakeven: HIGH + >= +0.5R -> breakeven now.
     Returns the adjusted plan dict (never mutates input).
     """
-    ratio = finite_or(ratio, 1.0)
-    current_r = finite_or(current_r, 0.0)
-    elapsed_h1 = int(finite_or(elapsed_h1, 0))
+    ratio = finite_or(ratio, 1.0) \
+        if not isinstance(ratio, bool) else 1.0
+    current_r = finite_or(current_r, 0.0) \
+        if not isinstance(current_r, bool) else 0.0
+    elapsed_h1 = max(0, int(finite_or(elapsed_h1, 0))) \
+        if not isinstance(elapsed_h1, bool) else 0
     out = dict(plan)
     out["sl_locked"] = True
     out["sl"] = entry_sl

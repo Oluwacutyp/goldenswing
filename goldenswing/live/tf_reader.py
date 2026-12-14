@@ -330,7 +330,7 @@ class TFReader:
 
     # ------------------------------------------------------- confluence
     def confluence_read(self, reads: dict, *, direction: int,
-                        zone: dict | None) -> dict:
+                        zone: dict | None, now=None) -> dict:
         """The confluence read: where trendline + fib 0.5 flip +
         POC + a fresh zone meet.
 
@@ -351,6 +351,52 @@ class TFReader:
         """
         direction = _direction(direction)
         reads = reads if isinstance(reads, dict) else {}
+        # Staleness: a read whose last closed bar is older than
+        # two TF durations at ``now`` is a dead frame — its
+        # pieces must not vote as fresh confluence.  now=None
+        # (backtest/replay) keeps the measured behaviour.
+        stale: list[str] = []
+        if now is not None:
+            import pandas as _pd
+            try:
+                now_ts = _pd.Timestamp(now)
+                if _pd.isna(now_ts):
+                    now_ts = None
+                elif now_ts.tzinfo is None:
+                    now_ts = now_ts.tz_localize("UTC")
+                else:
+                    now_ts = now_ts.tz_convert("UTC")
+            except Exception:  # noqa: BLE001 — unusable clock
+                now_ts = None
+            if now_ts is not None:
+                _mins = {"D1": 1440, "H4": 240, "H2": 120,
+                         "H1": 60, "M30": 30, "M15": 15,
+                         "M5": 5, "M3": 3, "M1": 1}
+                for tf in READER_TFS:
+                    read = reads.get(tf)
+                    if read is None:
+                        continue
+                    raw = _read_field(read, "last_bar_time")
+                    try:
+                        bar_ts = _pd.Timestamp(raw)
+                        if _pd.isna(bar_ts):
+                            raise ValueError
+                        if bar_ts.tzinfo is None:
+                            bar_ts = bar_ts.tz_localize("UTC")
+                        else:
+                            bar_ts = bar_ts.tz_convert("UTC")
+                    except Exception:  # noqa: BLE001
+                        stale.append(tf)   # no clock = not fresh
+                        continue
+                    dur = _mins.get(tf, 60)
+                    age_min = (now_ts - bar_ts).total_seconds() / 60.0
+                    # bar opens at bar_ts, closes dur later;
+                    # stale when >2 durations past its close.
+                    if age_min > 3 * dur:
+                        stale.append(tf)
+                if stale:
+                    reads = {tf: (None if tf in stale else r)
+                             for tf, r in reads.items()}
         pieces: list[str] = []
         zone_top, zone_bottom, zone_tf = _zone_geometry(zone)
         zone_mid = None
@@ -433,8 +479,11 @@ class TFReader:
             "pieces": pieces,
             "score": len(pieces),
             "direction": direction_out,
+            "stale": stale,
             "note": (f"confluence at {where}: "
-                     f"{', '.join(pieces) or 'no pieces met'}"),
+                     f"{', '.join(pieces) or 'no pieces met'}"
+                     + (f"; stale reads excluded "
+                        f"({','.join(stale)})" if stale else "")),
         }
 
     # --------------------------------------------------- descent routing

@@ -161,8 +161,8 @@ def zones_gate(s, fs, d: int, kind: str) -> list:
     if d == 1:
         zn = z.nearest_demand
         at = z.in_demand or (zn is not None
-                             and z.demand_dist_atr == z.demand_dist_atr
-                             and z.demand_dist_atr <= 0.35)
+                             and math.isfinite(z.demand_dist_atr)
+                             and 0.0 <= z.demand_dist_atr <= 0.35)
         if at and zn is not None and zn.freshness == "fresh" \
                 and slowing and not knife:
             return [(6.0, "fresh demand zone, daily-bias aligned, "
@@ -175,8 +175,8 @@ def zones_gate(s, fs, d: int, kind: str) -> list:
     else:
         zn = z.nearest_supply
         at = z.in_supply or (zn is not None
-                             and z.supply_dist_atr == z.supply_dist_atr
-                             and z.supply_dist_atr <= 0.35)
+                             and math.isfinite(z.supply_dist_atr)
+                             and 0.0 <= z.supply_dist_atr <= 0.35)
         if at and zn is not None and zn.freshness == "fresh" \
                 and slowing and not knife:
             return [(6.0, "fresh supply zone, daily-bias aligned, "
@@ -237,7 +237,7 @@ def patterns_gate(s, fs, d: int, kind: str) -> list:
     p = fs.patterns
     disp = s.bull_disp_3 if d == 1 else s.bear_disp_3
     ev = s.last_structure_event
-    triggered = disp >= 1.0 or (
+    triggered = (math.isfinite(disp) and disp >= 1.0) or (
         ev is not None and ev.direction == d
         and s.structure_event_age is not None
         and s.structure_event_age <= 5)
@@ -278,6 +278,9 @@ def footprints_gate(s, fs, d: int, kind: str) -> list:
     which the core score already owns (Phase-3 dilution diagnosis)."""
     if d not in (1, -1) or fs is None:
         return []
+    if not (math.isfinite(s.atr) and s.atr > 0
+            and math.isfinite(s.close) and s.close > 0):
+        return []                       # corrupt read: silent
     f = fs.footprints
     out = []
     if f.institutional_dir == d:

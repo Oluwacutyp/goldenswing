@@ -85,25 +85,34 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
 
         # ---- CTA character ----------------------------------------------
         cta = 0
-        if t >= cfg.fp_cta_lookback - 1:
+        lookback = cfg.fp_cta_lookback
+        min_side = cfg.fp_cta_min_side
+        cta_cfg_ok = isinstance(lookback, int) \
+            and not isinstance(lookback, bool) and lookback >= 1 \
+            and isinstance(min_side, int) \
+            and not isinstance(min_side, bool) \
+            and 1 <= min_side <= lookback
+        if cta_cfg_ok and t >= lookback - 1:
             side_up = side_dn = 0
-            for k in range(t - cfg.fp_cta_lookback + 1, t + 1):
-                if np.isfinite(vwap[k]):
+            for k in range(t - lookback + 1, t + 1):
+                if k < len(vwap) and k < len(close) \
+                        and np.isfinite(vwap[k]) \
+                        and np.isfinite(close[k]):
                     if close[k] > vwap[k]:
                         side_up += 1
                     elif close[k] < vwap[k]:
                         side_dn += 1
-            if side_up >= cfg.fp_cta_min_side and s.bias == 1 \
+            if side_up >= min_side and s.bias == 1 \
                     and s.daily_bias == 1:
                 cta = 1
-            elif side_dn >= cfg.fp_cta_min_side and s.bias == -1 \
+            elif side_dn >= min_side and s.bias == -1 \
                     and s.daily_bias == -1:
                 cta = -1
         if cta != 0:
             tags.append("cta_trend")
             evidence.append(
                 f"{max(side_up if cta == 1 else side_dn, 0)}/"
-                f"{cfg.fp_cta_lookback} closes one side of VWAP, "
+                f"{lookback} closes one side of VWAP, "
                 f"H1+daily aligned")
 
         # ---- retail chase + trap ----------------------------------------

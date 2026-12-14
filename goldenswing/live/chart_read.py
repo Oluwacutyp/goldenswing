@@ -139,6 +139,10 @@ class ChartRead:
     follow_through_direction: int = 0
     retracement_frac: float | None = None
     bars_count: int = 0
+    # Open time of the last closed bar (ISO, UTC) — the read's
+    # clock.  Without it confluence could not tell a live read
+    # from a days-old frame and voted stale pieces as fresh.
+    last_bar_time: str | None = None
 
     def to_dict(self) -> dict:
         """Plain data for the journal — the read, verbatim."""
@@ -179,7 +183,26 @@ class ChartRead:
             "follow_through_direction": self.follow_through_direction,
             "retracement_frac": self.retracement_frac,
             "bars_count": self.bars_count,
+            "last_bar_time": self.last_bar_time,
         })
+
+
+def _last_bar_time(frame) -> str | None:
+    try:
+        idx = frame.index
+        if not len(idx):
+            return None
+        ts = idx[-1]
+        # Only a real datetime index is a clock.
+        import pandas as _pd
+        ts = _pd.Timestamp(ts)
+        if _pd.isna(ts):
+            return None
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert("UTC").isoformat()
+    except Exception:  # noqa: BLE001 — no clock, named absent
+        return None
 
 
 def read_chart(frame, *, tf: str, direction: int = 0,
@@ -263,7 +286,8 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         val=_price(prof.get("val")),
         zones=[sanitize_finite(z) for z in zones
                if isinstance(z, dict)],
-        bars_count=len(frame))
+        bars_count=len(frame),
+        last_bar_time=_last_bar_time(frame))
     # Reaction at the level, on this TF's bars — only when the
     # candidate's geometry is given; otherwise absent.
     if level is not None and stop is not None and direction in (1, -1):

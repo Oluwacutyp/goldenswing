@@ -6714,7 +6714,8 @@ class MT5Runner:
                 zone = None
         agreement = reader.tf_agreement(reads, int(direction))
         confluence = reader.confluence_read(
-            reads, direction=int(direction), zone=zone)
+            reads, direction=int(direction), zone=zone,
+            now=self._evaluation_now())
         # First-touch: the playbook's declaration + the measurement's
         # validation.  The reader only grants the immediate-entry
         # fallback when BOTH hold; otherwise a missing lower-TF

@@ -87,8 +87,16 @@ def sound_bars(frame) -> pd.DataFrame:
             or not frame.index.is_monotonic_increasing \
             or frame.index.has_duplicates or frame.index.isna().any():
         return frame.iloc[0:0].copy()
-    if any(c not in frame.columns for c in cols):
+    if any(c not in frame.columns for c in cols) \
+            or frame.columns.has_duplicates:
         return frame.iloc[0:0].copy()
+    # Bool/str/object OHLCV is corrupt, not a price: to_numeric
+    # coerced True->1.0 and "5"->5.0, fabricating bars.  Only a
+    # real numeric dtype is a measurement.
+    for c in cols + (["volume"] if "volume" in frame.columns else []):
+        if not pd.api.types.is_numeric_dtype(frame[c]) \
+                or pd.api.types.is_bool_dtype(frame[c]):
+            return frame.iloc[0:0].copy()
     out = frame.copy()
     for c in cols + (["volume"] if "volume" in out.columns else []):
         out[c] = pd.to_numeric(out[c], errors="coerce")
