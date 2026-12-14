@@ -31,6 +31,9 @@ def _frame(rows, start="2026-01-05 00:00", freq="h"):
     """rows: list of (open, high, low, close)."""
     idx = pd.date_range(start, periods=len(rows), freq=freq,
                         tz="UTC")
+    rows = [(min(max(r[0], min(r[2], r[3])), max(r[1], r[3])),
+             max(r[1], r[3]), min(r[2], r[3]), r[3])
+            for r in rows]
     return pd.DataFrame(
         {"open": [r[0] for r in rows], "high": [r[1] for r in rows],
          "low": [r[2] for r in rows], "close": [r[3] for r in rows],

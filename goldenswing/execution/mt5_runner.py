@@ -28680,10 +28680,13 @@ class MT5Runner:
         _src = (provenance or {}).get("source")
         stop_dist = abs(entry - stop)
         tick = self._last_tick or {}
+        # No tick yet (warmup) is absent spread, not a corrupt
+        # 0.0 live read: None lets the cost gate use its
+        # estimate; a present zero-spread tick stays corrupt.
         spread_px = (float(tick["ask"]) - float(tick["bid"])) \
-            if tick.get("ask") and tick.get("bid") else 0.0
+            if tick.get("ask") and tick.get("bid") else None
         friction_ratio = (spread_px / stop_dist) \
-            if stop_dist > 0 else None
+            if spread_px is not None and stop_dist > 0 else None
 
         # HTF context: attached as evidence (the desk's current
         # structural read), NOT consulted as permission.
@@ -29794,7 +29797,7 @@ class MT5Runner:
         # playbook's own live check on the D1 frame).
         tick = self._last_tick or {}
         spread_px = (float(tick["ask"]) - float(tick["bid"])) \
-            if tick.get("ask") and tick.get("bid") else 0.0
+            if tick.get("ask") and tick.get("bid") else None
         # Survey finding 3.1: the hard-line seam is the only
         # route — the paper-only gate is NOT a fallback here.
         ok, reason = engine.hard_line_check(pb, sig, ctx, spread_px)

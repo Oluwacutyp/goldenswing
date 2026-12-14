@@ -25,6 +25,11 @@ FLAT = [(100.0, 100.5, 99.5, 100.0)] * 20
 
 def _df(rows, start="2026-01-01", freq="h"):
     idx = pd.date_range(start, periods=len(rows), freq=freq, tz="UTC")
+    # Possible bars: range carries the close, open clamps
+    # inside it (gap rows carry prev close as open).
+    rows = [(min(max(r[0], min(r[2], r[3])), max(r[1], r[3])),
+             max(r[1], r[3]), min(r[2], r[3]), r[3])
+            for r in rows]
     return pd.DataFrame(
         {"open": [r[0] for r in rows], "high": [r[1] for r in rows],
          "low": [r[2] for r in rows], "close": [r[3] for r in rows],

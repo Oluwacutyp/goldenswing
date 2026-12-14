@@ -142,6 +142,11 @@ H4_FAR_LEVEL = [tuple(r) for r in H4_FAR_LEVEL]
 
 def _df(rows, start, freq):
     idx = pd.date_range(start, periods=len(rows), freq=freq, tz="UTC")
+    # Possible bars: range carries the close, open clamps
+    # inside it (gap rows carry prev close as open).
+    rows = [(min(max(r[0], min(r[2], r[3])), max(r[1], r[3])),
+             max(r[1], r[3]), min(r[2], r[3]), r[3])
+            for r in rows]
     return pd.DataFrame(
         {"open": [r[0] for r in rows], "high": [r[1] for r in rows],
          "low": [r[2] for r in rows], "close": [r[3] for r in rows],

@@ -50,6 +50,8 @@ def _h4_frame(*, closes_overrides: dict | None = None):
             # created); only the CLOSE moves, which is what breaks
             # / reclaims a level.
             lows[j] = max(LEVEL + 1.0, c - 4.0)
+            highs[j] = max(highs[j], c)
+            lows[j] = min(lows[j], c)
     return pd.DataFrame({"open": closes, "high": highs, "low": lows,
                          "close": closes}, index=idx)
 
@@ -192,6 +194,8 @@ def test_qm_confirmation_may_be_on_the_bar_before_the_hold():
     m15.loc[m15.index[TOUCH_BAR + 1], "low"] = LEVEL - 1.0
     m15.loc[m15.index[TOUCH_BAR + 1], "close"] = LEVEL + 3.0
     m15.loc[m15.index[TOUCH_BAR + 1], "high"] = LEVEL + 4.0
+    m15.loc[m15.index[TOUCH_BAR], "open"] = LEVEL - 1.0
+    m15.loc[m15.index[TOUCH_BAR + 1], "open"] = LEVEL + 3.0
     cands = _candidates(_h4_frame(), m15)
     assert len(cands) == 1
     assert cands[0].outcome.signal.index == 301

@@ -114,6 +114,8 @@ def _h1_frame(closes, vols, *, ranges=None):
         o = prev
         if ranges and i in ranges:
             h, l = ranges[i]
+            h, l = max(h, c), min(l, c)
+            o = min(max(o, l), h)
         else:
             h, l = max(o, c) + 0.4, min(o, c) - 0.4
         bars.append((o, h, l, c, vols[i]))

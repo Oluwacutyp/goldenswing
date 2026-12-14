@@ -143,6 +143,8 @@ def _h1_frame(closes, vols, *, ranges=None):
         o = prev
         if ranges and i in ranges:
             h, l = ranges[i]
+            h, l = max(h, c), min(l, c)
+            o = min(max(o, l), h)
         else:
             h = max(o, c) + 0.5 + 0.07 * (i % 3)
             l = min(o, c) - 0.35 - 0.06 * (i % 4)

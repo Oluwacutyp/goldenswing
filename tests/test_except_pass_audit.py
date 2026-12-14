@@ -199,11 +199,13 @@ def test_except_pass_census_is_the_benign_set_only():
     # touch counting; a failure reads as no touch, evidence
     # only) + 1 evidence-annotation guard (battery 2026-12-13:
     # census 42, every site reason-carrying, verified below).
+    # 42 on 5df394d (battery12): +1 adoption frozen-row guard
+    # (rehearse2: retry loop re-reads broker; reason-carrying).
     # 41 on 39b0622 (battery6, census red on pristine): lanes
     # since (sunopen/forecast/validity runner work) removed or
     # converted one except-pass guard; every remaining site
     # reason-carrying, verified below.
-    assert len(sites) == 41
+    assert len(sites) == 42
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

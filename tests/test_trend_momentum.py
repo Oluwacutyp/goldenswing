@@ -90,6 +90,10 @@ def _unit_frame(closes, freq, *, overrides=None):
         l = min(o, c) - 0.18 - 0.06 * move
         if overrides and i in overrides:
             h, l = overrides[i]
+            # Possible bar: range carries the close, open
+            # clamps inside it (play3 sound-frame seam).
+            h, l = max(h, c), min(l, c)
+            o = min(max(o, l), h)
         bars.append((o, h, l, c))
         prev = c
     idx = pd.date_range("2026-01-05 00:00", periods=len(bars),

@@ -233,36 +233,25 @@ def _exact_bar_index(value) -> int | None:
 
 
 def _wrap_candidates(fn):
+    signature = inspect.signature(fn)
+
     @functools.wraps(fn)
-    def wrapper(self, ctx, *args, **kwargs):
-        if not isinstance(ctx, EngineContext):
+    def wrapper(self, *args, **kwargs):
+        # Arity/kwarg mismatch stays a TypeError (callers fall
+        # back on it); exit_mode/cost kwargs reach the body.
+        # Only body errors fail closed (battery12: the fixed
+        # (self, ctx) wrapper broke every exit_mode playbook).
+        bound = signature.bind(self, *args, **kwargs)
+        if not isinstance(bound.arguments.get("ctx"),
+                          EngineContext):
             return []
-        if args or kwargs:
-            # Forward extras (exit_mode="ladder") to playbooks that
-            # accept them; preserve the arity TypeError for those
-            # that do not, so caller fallback threading still works
-            # instead of silently returning [] (tg3 parent find:
-            # the old wrapper dropped exit_mode, making the STATE-5
-            # ladder arm unreachable via candidates()).
-            code = getattr(fn, "__code__", None)
-            names = code.co_varnames[:code.co_argcount
-                                      + code.co_kwonlyargcount] \
-                if code is not None else ()
-            accepts_kw = bool(code and code.co_flags & 0x08)
-            positional = max(0, (code.co_argcount if code else 2) - 2)
-            if len(args) > positional and not (
-                    code and code.co_flags & 0x04):
-                raise TypeError(
-                    f"{fn.__name__} takes {positional} extra "
-                    f"positional arguments but {len(args)} were given")
-            if not accepts_kw:
-                for key in kwargs:
-                    if key not in names:
-                        raise TypeError(
-                            f"{fn.__name__} got an unexpected "
-                            f"keyword argument {key!r}")
         try:
-            out = fn(self, ctx, *args, **kwargs)
+            out = fn(self, *args, **kwargs)
+        except (TypeError, ValueError):
+            # Caller errors (unknown exit_mode, degenerate
+            # cost/reference) raise by contract — swallowing
+            # them read as an honest no-signal (battery12).
+            raise
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
@@ -271,18 +260,26 @@ def _wrap_candidates(fn):
 
 
 def _wrap_live_signal(fn):
+    signature = inspect.signature(fn)
+
     @functools.wraps(fn)
-    def wrapper(self, states, t, df=None):
-        if _exact_bar_index(t) is None:
+    def wrapper(self, *args, **kwargs):
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        if _exact_bar_index(bound.arguments.get("t")) is None:
             return []
+        states = bound.arguments.get("states")
         if isinstance(states, tuple):
-            states = list(states)
+            bound.arguments["states"] = list(states)
         elif not isinstance(states, list):
-            states = []
+            bound.arguments["states"] = []
+        df = bound.arguments.get("df")
         if df is not None and not sound_ohlc_frame(df):
             return []
         try:
-            out = fn(self, states, t, df)
+            out = fn(*bound.args, **bound.kwargs)
+        except (TypeError, ValueError):
+            raise
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
