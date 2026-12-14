@@ -13,6 +13,8 @@ Rules:
 """
 from __future__ import annotations
 
+import math
+import numbers
 import re
 
 # ---------------------------------------------------------------------------
@@ -58,9 +60,45 @@ _TWIST = re.compile(r"cloud twist in the direction")
 
 
 _SESSION_NAMES = {
-    "london": "London", "newyork": "New York", "asia": "Asia",
-    "overlap": "London/NY overlap",
+    "london": "London", "newyork": "New York",
+    "new_york": "New York", "ny": "New York", "asia": "Asia",
+    "asian": "Asia", "overlap": "London/NY overlap",
 }
+
+# A factor number with more digits than this is not a price or
+# an ATR multiple — it is junk that float() would read as inf.
+_MAX_NUM_TOKEN = 18
+_MAX_AGE = 100000
+
+
+def _num(v) -> float | None:
+    """Finite float for an honest int/float, else None.  Bool
+    is not a measurement, a string never parses, a huge int
+    is unknown — never inf, never a crash."""
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _token_num(token: str) -> float | None:
+    if len(token) > _MAX_NUM_TOKEN:
+        return None
+    try:
+        f = float(token.replace(",", ""))
+    except ValueError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _token_age(token: str) -> int | None:
+    if len(token) > 6:
+        return None
+    age = int(token)
+    return age if age <= _MAX_AGE else None
 
 
 def _cap(s: str) -> str:
@@ -119,14 +157,23 @@ class _Facts:
         self.twist = False
 
 
-def _parse(factors: list[str]) -> _Facts:
+def _parse(factors) -> _Facts:
     f = _Facts()
-    for s in factors or []:
+    if not isinstance(factors, (list, tuple)):
+        return f
+    for s in factors:
+        if not isinstance(s, str) or "\n" in s or "\r" in s \
+                or "\x00" in s:
+            continue
         m = _SWEEP.search(s)
         if m:
+            level = _token_num(m.group(2))
+            age = _token_age(m.group(3))
+            if level is None or age is None:
+                continue
             f.sweep_side = m.group(1)
-            f.sweep_level = float(m.group(2).replace(",", ""))
-            f.sweep_age = int(m.group(3))
+            f.sweep_level = level
+            f.sweep_age = age
             continue
         m = _CONFIRM_SWEEP.search(s)
         if m:
@@ -144,16 +191,19 @@ def _parse(factors: list[str]) -> _Facts:
             continue
         m = _FRESH.search(s)
         if m:
-            f.fresh_kind, f.fresh_age = m.group(1), int(m.group(2))
+            age = _token_age(m.group(2))
+            if age is None:
+                continue
+            f.fresh_kind, f.fresh_age = m.group(1), age
             continue
         m = _MOM.search(s)
         if m:
-            f.momentum = float(m.group(1))
+            f.momentum = _token_num(m.group(1))
             continue
         m = _DISP.search(s)
         if m:
             f.disp_strong = bool(m.group(1))
-            f.disp = float(m.group(2))
+            f.disp = _token_num(m.group(2))
             continue
         m = _LEVEL.search(s)
         if m:
@@ -161,7 +211,7 @@ def _parse(factors: list[str]) -> _Facts:
             continue
         m = _ROOM.search(s)
         if m:
-            f.room_atr = float(m.group(1))
+            f.room_atr = _token_num(m.group(1))
             continue
         if _COMPRESSED.search(s):
             f.compressed = True
@@ -182,7 +232,10 @@ def _parse(factors: list[str]) -> _Facts:
             continue
         m = _KZ.search(s)
         if m:
-            f.killzone = m.group(1)
+            # Session whitelist: "banana killzone" is not a
+            # session claim the narrator may repeat.
+            if m.group(1).lower() in _SESSION_NAMES:
+                f.killzone = m.group(1)
             continue
         if _OVERLAP.search(s):
             f.overlap = True
@@ -207,11 +260,11 @@ def _parse(factors: list[str]) -> _Facts:
             continue
         m = _FIB_CAP.search(s)
         if m:
-            f.fib_cap = float(m.group(1))
+            f.fib_cap = _token_num(m.group(1))
             continue
         m = _FIB.search(s)
         if m:
-            f.fib = float(m.group(1))
+            f.fib = _token_num(m.group(1))
             continue
         if _CLOUD_IN.search(s):
             f.cloud = "inside"
@@ -254,15 +307,18 @@ def narrate(signal_ctx) -> str:
     """
     score = None
     try:
-        factors = _get(signal_ctx, "factors", default=[]) or []
+        factors = _get(signal_ctx, "factors", default=[])
         direction = _get(signal_ctx, "direction", default=None)
-        targets = _get(signal_ctx, "targets", default=[]) or []
+        targets = _get(signal_ctx, "targets", default=[])
         score = _get(signal_ctx, "score", default=None)
-        f = _parse(list(factors))
-        # Exactly +/-1 (bool is not a direction): anything else
-        # has no side to claim — the floor narrates, never a
-        # fabricated buyers/sellers-in-control story.
-        if direction not in (1, -1) or isinstance(direction, bool):
+        # A dict's keys or a string's characters are not
+        # factors; anything but a list/tuple narrates nothing.
+        f = _parse(factors)
+        # Exactly +/-1 as an exact int (bool, np.bool_, 1.0 and
+        # "1" are not directions): anything else has no side
+        # to claim — the floor narrates, never a fabricated
+        # buyers/sellers-in-control story.
+        if type(direction) is not int or direction not in (1, -1):
             raise ValueError("direction unknown")
         long = direction == 1
         in_control = "buyers" if long else "sellers"
@@ -314,8 +370,8 @@ def narrate(signal_ctx) -> str:
 
         # 3 — the context: session, zone, regime.
         s3: list[str] = []
-        if f.killzone:
-            kz = _SESSION_NAMES.get(f.killzone.lower(), f.killzone)
+        if f.killzone and f.killzone.lower() in _SESSION_NAMES:
+            kz = _SESSION_NAMES[f.killzone.lower()]
             s3.append(f"in the {kz} killzone")
         elif f.overlap:
             s3.append("London/NY overlap — peak liquidity")
@@ -336,11 +392,17 @@ def narrate(signal_ctx) -> str:
         if s3:
             sentences.append(_cap(", ".join(s3)) + ".")
 
-        # 4 — the trade math: room and the first target.
-        if f.room_atr is not None and targets:
-            t1 = _fmt_px(targets[0])
+        # 4 — the trade math: room and the first target.  The
+        # first leg only, honest finite number only: a string's
+        # first character is not T1, and a junk T1 is never
+        # promoted from T2.
+        t1 = _num(targets[0]) \
+            if isinstance(targets, (list, tuple)) and targets \
+            else None
+        if f.room_atr is not None and t1 is not None:
             sentences.append(
-                f"{f.room_atr:.1f}x ATR of room to T1 at {t1}.")
+                f"{f.room_atr:.1f}x ATR of room to T1 at "
+                f"{_fmt_px(t1)}.")
 
         # honest caveats, kept short — one at most
         caveat = None
@@ -362,14 +424,12 @@ def narrate(signal_ctx) -> str:
             return text
     except Exception:
         pass
-    # graceful floor: never crash the caption, never invent a story
-    if score is not None:
-        try:
-            import math
-            value = float(score)
-            if math.isfinite(value):
-                return (f"Signal fired with score {value:.0f} — "
-                        f"see the backing below.")
-        except (TypeError, ValueError):
-            pass
+    # Graceful floor: never crash the caption, never invent a
+    # story.  The score is exact (bool/str/huge-int/non-finite
+    # is unknown) and clamped to the 0-100 scale it lives on.
+    value = _num(score)
+    if value is not None:
+        clamped = max(0.0, min(100.0, value))
+        return (f"Signal fired with score {clamped:.0f} — "
+                f"see the backing below.")
     return "Signal fired — see the backing below."

@@ -199,35 +199,153 @@ def _escaped_len(text: str) -> int:
     return len(escape_html(text))
 
 
-def _wrap_long_line(line: str, limit: int) -> list[str]:
-    """Split one over-long PLAIN line at spaces (hard-splitting a
-    monster word) so a rendered line can never exceed the limit on
-    its own.  Presentation-only: the words survive whole.
-    Lengths are ESCAPED lengths (see :func:`_escaped_len`)."""
-    limit = max(16, int(limit))
-    if _escaped_len(line) <= limit:
-        return [line]
-    out: list[str] = []
-    rest = line
-    while _escaped_len(rest) > limit:
-        # Largest prefix whose escaped form fits.
-        lo, hi = 1, len(rest)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if _escaped_len(rest[:mid]) <= limit:
-                lo = mid
+_SPAN_RE = re.compile(r"\*\*([^*`\n]+)\*\*|`([^`\n]+)`")
+
+
+def _char_cost(ch: str) -> int:
+    """Rendered cost of one plain char (escape expansion)."""
+    if ch == "&":
+        return 5
+    if ch in "<>":
+        return 4
+    return 1
+
+
+def _chunk_word(word: str, limit: int, marker: str = "") -> list[str]:
+    """Hard-split one monster word into pieces whose RENDERED form
+    fits ``limit``; span pieces are re-wrapped in their marker so
+    each piece renders as its own balanced span."""
+    overhead = len(_render_line(marker + "x" + marker,
+                                header=False)) - 1 if marker else 0
+    budget = max(1, limit - overhead)
+    pieces: list[str] = []
+    cur: list[str] = []
+    cur_cost = 0
+    for ch in word:
+        # ``*`` inside a code span can still pair into <b> tags;
+        # charge it extra so the estimate never undercounts.
+        cost = _char_cost(ch) + (1 if marker == "`" and ch == "*"
+                                 else 0)
+        if cur and cur_cost + cost > budget:
+            pieces.append(marker + "".join(cur) + marker)
+            cur, cur_cost = [], 0
+        cur.append(ch)
+        cur_cost += cost
+    if cur:
+        pieces.append(marker + "".join(cur) + marker)
+    return pieces or [marker + marker]
+
+
+def _plain_atoms(text: str, atoms: list, limit: int) -> None:
+    for piece in re.split(r"( )", text):
+        if piece == " ":
+            atoms.append((" ", 1, True))
+        elif piece:
+            cost = _escaped_len(piece)
+            if cost <= limit:
+                atoms.append((piece, cost, False))
             else:
-                hi = mid - 1
-        cut = rest.rfind(" ", 0, lo + 1)
-        if cut <= 0:
-            out.append(rest[:lo])
-            rest = rest[lo:]
+                for chunk in _chunk_word(piece, limit):
+                    atoms.append((chunk, _escaped_len(chunk), False))
+
+
+def _line_atoms(line: str, limit: int) -> list:
+    """(source, rendered_cost, is_space) atoms for one line.
+
+    Costs are RENDERED costs — escape expansion AND the <code>/<b>
+    tags a span becomes.  Measuring only escaped length let a
+    dense `` `a` `a` ...`` line render to a 13,500-char part.
+    Total work is linear in the line: every atom is measured once.
+    """
+    atoms: list = []
+    pos = 0
+    for match in _SPAN_RE.finditer(line):
+        _plain_atoms(line[pos:match.start()], atoms, limit)
+        span = match.group(0)
+        marker = "**" if span.startswith("**") else "`"
+        rendered = len(_render_line(span, header=False))
+        if rendered <= limit:
+            atoms.append((span, rendered, False))
         else:
-            out.append(rest[:cut])
-            rest = rest[cut + 1:]
-    if rest:
-        out.append(rest)
-    return out
+            content = match.group(1) if marker == "**" \
+                else match.group(2)
+            for piece in re.split(r"( )", content):
+                if piece == " ":
+                    atoms.append((" ", 1, True))
+                elif piece:
+                    for chunk in _chunk_word(piece, limit, marker):
+                        atoms.append(
+                            (chunk,
+                             len(_render_line(chunk, header=False)),
+                             False))
+        pos = match.end()
+    _plain_atoms(line[pos:], atoms, limit)
+    return atoms
+
+
+def _verify_segment(segment: str, limit: int) -> list[str]:
+    """Safety net: a segment whose rendered form still exceeds the
+    limit (marker interactions across atom seams) splits in half
+    until it fits — bounded, never an over-limit part."""
+    if len(_render_line(segment, header=False)) <= limit:
+        return [segment]
+    if len(segment) <= 1:
+        return [segment]
+    mid = len(segment) // 2
+    cut = segment.rfind(" ", 0, mid + 1)
+    if cut <= 0:
+        cut = mid
+        left, right = segment[:cut], segment[cut:]
+    else:
+        left, right = segment[:cut], segment[cut + 1:]
+    return (_verify_segment(left, limit)
+            + _verify_segment(right, limit))
+
+
+def _wrap_long_line(line: str, limit: int) -> list[str]:
+    """Split one over-long PLAIN line so its RENDERED form can
+    never exceed the limit on its own.  Presentation-only: the
+    words survive whole, span markers are re-wrapped per piece,
+    and whitespace-only lines are preserved exactly (chunked),
+    never dropped.  Linear time — the old binary search
+    re-escaped the whole remainder per chunk (quadratic)."""
+    limit = max(16, int(limit))
+    if not line.strip():
+        if len(line) <= limit:
+            return [line]
+        return [line[i:i + limit]
+                for i in range(0, len(line), limit)]
+    if len(_render_line(line, header=False)) <= limit:
+        return [line]
+    segments: list[str] = []
+    cur: list = []
+    cur_cost = 0
+
+    def flush(final: bool = False) -> None:
+        nonlocal cur, cur_cost
+        atoms = cur
+        if not final and any(not is_space
+                             for _, _, is_space in atoms):
+            end = len(atoms)
+            while end and atoms[end - 1][2]:
+                end -= 1
+            atoms = atoms[:end]
+        if atoms:
+            segments.append("".join(src for src, _, _ in atoms))
+        cur, cur_cost = [], 0
+
+    for src, cost, is_space in _line_atoms(line, limit):
+        if cur and cur_cost + cost > limit:
+            flush()
+            if is_space:
+                continue        # the wrap separator itself
+        cur.append((src, cost, is_space))
+        cur_cost += cost
+    flush(final=True)
+    out: list[str] = []
+    for segment in segments:
+        out.extend(_verify_segment(segment, limit))
+    return out or [""]
 
 
 class _Line(NamedTuple):
@@ -299,8 +417,9 @@ def render_messages(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
             body = "\n".join(cur)
             if quote_open:
                 body += _QUOTE_CLOSE
-            if body.strip():
-                parts.append(body)
+            # Whitespace-only parts are content (blank-line runs),
+            # never silently dropped.
+            parts.append(body)
         cur, cur_len, quote_open = [], 0, False
 
     def add(ln: _Line) -> None:
@@ -398,9 +517,10 @@ def render_html(text: str) -> str:
     rendered text cannot fit one message (callers that need the
     multi-part guarantee use :func:`render_messages`)."""
     parts = render_messages(text)
-    if len(parts) != 1:
+    if len(parts) != 1 or len(parts[0]) > MESSAGE_LIMIT:
         raise ValueError(
-            f"message renders to {len(parts)} parts, not one")
+            f"message renders to {len(parts)} parts, not one "
+            f"within {MESSAGE_LIMIT} chars")
     return parts[0]
 
 
@@ -413,7 +533,7 @@ def caption_parts(text: str) -> tuple[str, str | None]:
     messages — captions are never sliced anymore.
     """
     text = _clean_text(text)
-    if not text:
+    if not text.strip():
         return "", None
     rendered = render_messages(text, limit=_CAPTION_LIMIT)
     if len(rendered) == 1 and len(rendered[0]) <= _CAPTION_LIMIT:

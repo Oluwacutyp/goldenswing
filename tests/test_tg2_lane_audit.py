@@ -36,12 +36,17 @@ def test_stranger_in_group_no_authority_without_owner_user_id():
     assert res is None
 
 
-def test_recipient_start_still_welcomed_in_group():
+def test_recipient_start_welcomed_only_in_own_dm():
+    # tg3: the welcome is DM-only — a recipient /start in a
+    # group must not make the bot announce itself to the room.
     router = CommandRouter(owner_chat_id=GROUP, owner_user_id=None)
     res, chat = router.dispatch(
         _msg("/start", int(GROUP), RECIPIENT), CommandContext())
+    assert res is None and chat is None
+    res, chat = router.dispatch(
+        _msg("/start", RECIPIENT, RECIPIENT), CommandContext())
     assert res is not None and "receive-only" in res.text
-    assert chat == GROUP
+    assert chat == str(RECIPIENT)
 
 
 def test_owner_dm_chat_only_still_answers():

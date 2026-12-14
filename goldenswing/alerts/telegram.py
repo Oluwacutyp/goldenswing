@@ -5,9 +5,13 @@ Configuration (environment):
 - ``GS_TELEGRAM_BOT_TOKEN`` — bot token from BotFather
 - ``GS_TELEGRAM_CHAT_ID``   — destination chat id (the owner)
 - ``GS_TELEGRAM_ALERT_CHAT_IDS`` — extra alert/signal recipients,
-  comma-separated; they receive alerts and signals only, never
+  comma/semicolon/space-separated positive user ids (group ids
+  refused); they receive alerts and signals only, never
   command authority (owner gate unchanged).  Default includes
   8858363750 (owner order 2026-12-12).
+- ``GS_TELEGRAM_BOT_USERNAME`` — this bot's @username; a
+  ``/cmd@OtherBot`` command is ignored unless the suffix matches
+  it (see alerts/commands.py).
 - ``GS_ALERT_OUTBOX``       — outbox dir for offline mode (optional)
 
 With both credentials present the sender is LIVE; otherwise every send
@@ -105,10 +109,14 @@ class ErrorDeduper:
     _MAX_KEYS = 512
 
     def __init__(self, window_seconds: float = 600.0, key_len: int = 80):
-        try:
-            window = float(window_seconds)
-        except (TypeError, ValueError):
+        # Strict: a real finite positive number only.  ``True``
+        # (a 1s window), ``"60"`` and friends are junk config,
+        # not a window the caller chose.
+        if isinstance(window_seconds, bool) or not isinstance(
+                window_seconds, (int, float)):
             window = 600.0
+        else:
+            window = float(window_seconds)
         self.window_seconds = window if math.isfinite(window) \
             and window > 0 else 600.0
         try:
@@ -155,7 +163,10 @@ class ErrorDeduper:
 MIRROR_PREFIXES = ("MT5 FILL", "MT5 CLOSE", "MT5 LAYER",
                    "MT5 PENDING", "MT5 BREAKEVEN", "MT5 PARTIAL",
                    "MT5 PROFIT LOCK", "MT5 PANIC", "MT5 SCALP CAP",
-                   "MT5 DESK", "GOLD ·", "✅ TAKE")
+                   "MT5 DESK", "GOLD ·", "✅ TAKE",
+                   # AlertService signal header (build_alert_text):
+                   # a signal mirrors, UNKNOWN (⚪) never does.
+                   "🟢 ▲ LONG", "🔴 ▼ SHORT")
 
 
 def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
@@ -171,7 +182,13 @@ def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
     for prefix in MIRROR_PREFIXES:
         if t == prefix:
             return True
-        if t.startswith(prefix) and not t[len(prefix)].isalnum():
+        # Boundary is the shape producers actually emit
+        # (verified by grep): prefix + space (``MT5 FILL pb
+        # +1 …``, ``GOLD · BUY …``, ``✅ TAKE — …``), prefix +
+        # colon, or end of text.  Any other next character
+        # (``MT5 FILL!``, ``MT5 FILL-``, tab) is not a lifecycle
+        # line and must not mirror on a prefix resemblance.
+        if t.startswith(prefix) and t[len(prefix)] in (" ", ":"):
             return True
     return False
 
@@ -243,13 +260,15 @@ class TelegramSender:
         # their copies carry no Execute/Paper/Skip keyboard.
         _extra = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS",
                                 "8858363750")
-        from .commands import _valid_tg_id as _vid
-        # Deduped, order preserved: a repeated id in the env list
+        from .commands import _parse_recipient_ids
+        # Deduped, order preserved, comma/semicolon/space
+        # separators, negative group ids refused (see
+        # _parse_recipient_ids): a repeated id in the env list
         # once mirrored every signal to that recipient once per
         # spelling (duplicate sends).
-        self.extra_chat_ids = list(dict.fromkeys(
-            v for c in str(_extra).split(",")
-            if (v := _vid(c)) is not None and v != self.chat_id))
+        self.extra_chat_ids = [
+            v for v in _parse_recipient_ids(_extra)
+            if v != self.chat_id]
         # Recursion guard is THREAD-local (races lane): sends run
         # on the engine, poller and command-worker threads; a
         # shared bool made a concurrent mirrored send read the
@@ -312,7 +331,9 @@ class TelegramSender:
                 else {}
             if not isinstance(body, dict):
                 body = {}
-            if resp.status_code == 200 and body.get("ok"):
+            # ok must be exactly True: ``{"ok": 1}`` / ``"true"``
+            # is not a Telegram success body.
+            if resp.status_code == 200 and body.get("ok") is True:
                 return True, body
             if resp.status_code in _FATAL_STATUS:
                 return False, (f"fatal Telegram API {resp.status_code}: "
@@ -386,7 +407,7 @@ class TelegramSender:
         except json.JSONDecodeError:
             return False, (f"tg-call bad output: "
                            f"{(proc.stdout or proc.stderr)[:150]}")
-        if body.get("ok"):
+        if body.get("ok") is True:
             return True, body
         desc = str(body.get("description") or body.get("error", ""))[:200]
         code = body.get("error_code", 0)
@@ -404,8 +425,10 @@ class TelegramSender:
         for attempt in range(attempts):
             ok, info = self._skill_attempt(url, data, files)
             if ok:
-                mid = info.get("result", {}).get("message_id") \
+                _result = info.get("result") \
                     if isinstance(info, dict) else None
+                mid = _result.get("message_id") \
+                    if isinstance(_result, dict) else None
                 return True, f"ok, message_id={mid}"
             last_error = str(info)
             retryable = not last_error.startswith("fatal")
@@ -432,8 +455,10 @@ class TelegramSender:
         for attempt in range(attempts):
             ok, info = self._attempt(url, data, files)
             if ok:
-                mid = info.get("result", {}).get("message_id") \
+                _result = info.get("result") \
                     if isinstance(info, dict) else None
+                mid = _result.get("message_id") \
+                    if isinstance(_result, dict) else None
                 return True, f"ok, message_id={mid}"
             last_error = str(info)
             retryable = not last_error.startswith("fatal")
@@ -451,12 +476,26 @@ class TelegramSender:
         return False, f"gave up after {attempts} attempt(s): {last_error}"
 
     def _target_chat(self, chat_id):
-        """Explicit target canonicalized; junk target = owner chat
-        (never a fake "None"/0 address the API refuses whole)."""
+        """Explicit target canonicalized; junk target = None.
+
+        A junk explicit target (``"None"``, 0, ``111.0``, huge)
+        REFUSES — it once rerouted to the owner chat, so a
+        mis-addressed recipient/group message landed in the
+        owner's DM claiming to be targeted delivery.  Callers
+        turn None into an honest non-delivery."""
         if chat_id is None:
             return self.chat_id
         from .commands import _valid_tg_id
-        return _valid_tg_id(chat_id) or self.chat_id
+        return _valid_tg_id(chat_id)
+
+    def _junk_target(self, chat_id) -> SendResult | None:
+        """Refusal result for a junk explicit target, else None."""
+        if chat_id is not None and self._target_chat(chat_id) is None:
+            return SendResult(
+                "telegram", False, self.mode,
+                f"invalid explicit chat_id {str(chat_id)[:32]!r} — "
+                "refused, not rerouted to the owner chat")
+        return None
 
     # ------------------------------------------------------------- API
 
@@ -493,14 +532,16 @@ class TelegramSender:
                   chat_id: str | None = None) -> SendResult:
         # mirror=True only for alerts/signals (owner order
         # 2026-12-12): command replies, status, summaries are
-        # owner-only and never reach alert recipients.
+        # owner-only and never reach alert recipients.  Strict
+        # ``is True`` on every send verb: a truthy junk mirror
+        # (1, "yes") from a duck-typed caller must not fan out.
         # chat_id targets ONE chat (a command reply goes back to
         # the chat that asked — the alert recipient's /start
         # welcome included); an explicit target never fans out.
         result = self._primary_send_text(
             text, silent=silent, reply_markup=reply_markup,
             chat_id=chat_id)
-        if not mirror or chat_id is not None:
+        if mirror is not True or chat_id is not None:
             return result
         return self._fan_out(result, "send_text", text,
                              silent=silent)
@@ -513,7 +554,7 @@ class TelegramSender:
         result = self._primary_send_document(
             path, caption=caption, reply_markup=reply_markup,
             chat_id=chat_id)
-        if not mirror or chat_id is not None:
+        if mirror is not True or chat_id is not None:
             return result
         return self._fan_out(result, "send_document", path,
                              caption=caption)
@@ -526,7 +567,7 @@ class TelegramSender:
         result = self._primary_send_photo(
             png, caption, filename=filename,
             reply_markup=reply_markup, chat_id=chat_id)
-        if not mirror or chat_id is not None:
+        if mirror is not True or chat_id is not None:
             return result
         return self._fan_out(result, "send_photo", png, caption,
                              filename=filename)
@@ -534,18 +575,32 @@ class TelegramSender:
     def send(self, alert: Alert) -> SendResult:
         # Alert keyboard (Execute/Paper/Skip) is owner-only: extra
         # recipients get the chart + thesis as a photo, no buttons.
+        # The recipient copy is gated by mirror_worthy like every
+        # other verb — send() once fanned ANY alert text (recap,
+        # warning) to recipients, bypassing the mirror scope.
+        if alert is None or not hasattr(alert, "text"):
+            return SendResult(
+                "telegram", False, self.mode,
+                f"invalid alert {type(alert).__name__} — "
+                "nothing to send")
         result = self._primary_send(alert)
-        if getattr(self._fan_local, 'active', False) or not self.extra_chat_ids:
+        if getattr(self._fan_local, 'active', False) \
+                or not self.extra_chat_ids:
             return result
         if self.mode == "outbox":
+            return result
+        if not mirror_worthy(alert.text
+                             if isinstance(alert.text, str) else ""):
             return result
         self._fan_local.active = True
         try:
             for extra in self.extra_chat_ids:
                 try:
                     self._primary_send_photo(
-                        alert.chart_png, alert.text,
-                        filename=f"{alert.alert_id}.png",
+                        getattr(alert, "chart_png", b""),
+                        alert.text if isinstance(alert.text, str)
+                        else "",
+                        filename=f"{getattr(alert, 'alert_id', 'alert')}.png",
                         chat_id=extra)
                 except Exception:  # noqa: BLE001 - best-effort copy
                     pass
@@ -570,6 +625,9 @@ class TelegramSender:
         under the complete message.  ``delivered`` only when every
         part was accepted.
         """
+        _junk = self._junk_target(chat_id)
+        if _junk is not None:
+            return _junk
         from .markup import _clean_text, render_messages
         if not isinstance(text, str) or not _clean_text(text).strip():
             # Empty text once rode to the API and came back a fatal
@@ -616,6 +674,9 @@ class TelegramSender:
         is 50MB per document — larger files are refused up front with
         an honest message rather than a doomed upload.
         """
+        _junk = self._junk_target(chat_id)
+        if _junk is not None:
+            return _junk
         from pathlib import Path as _Path
         if not isinstance(path, (str, _Path)) or not str(path):
             return SendResult("telegram", False, self.mode,
@@ -682,6 +743,9 @@ class TelegramSender:
         ``reply_markup`` rides the photo when given (the /desk card
         carries its nav keyboard, like a document does).
         """
+        _junk = self._junk_target(chat_id)
+        if _junk is not None:
+            return _junk
         if not isinstance(png, (bytes, bytearray)) or not png:
             # No photo bytes: the caption is the message (same
             # fallback as a refused photo), never a junk upload.
@@ -735,6 +799,12 @@ class TelegramSender:
             f"{text_res.detail}")
 
     def _primary_send(self, alert: Alert) -> SendResult:
+        if alert is None or not hasattr(alert, "text"):
+            return SendResult(
+                "telegram", False, self.mode,
+                f"invalid alert {type(alert).__name__} — "
+                "nothing to send")
+        _text = alert.text if isinstance(alert.text, str) else ""
         if self.mode == "outbox":
             paths = outbox.write_alert(self.outbox_dir, alert, "telegram")
             return SendResult(
@@ -744,9 +814,8 @@ class TelegramSender:
         from .markup import caption_parts
         if not isinstance(getattr(alert, "chart_png", None),
                           (bytes, bytearray)) or not alert.chart_png:
-            return self.send_text(
-                alert.text if isinstance(alert.text, str) else "")
-        cap_html, cap_overflow = caption_parts(alert.text)
+            return self.send_text(_text)
+        cap_html, cap_overflow = caption_parts(_text)
         data: dict = {"chat_id": self.chat_id, "caption": cap_html}
         _kb = inline_keyboard(alert)
         if _kb.get("inline_keyboard"):
@@ -756,7 +825,8 @@ class TelegramSender:
         ok, detail = self._post_with_retry(
             _API_PHOTO.format(token=self.bot_token),
             data=data,
-            files={"photo": (f"{alert.alert_id}.png", alert.chart_png,
+            files={"photo": (f"{getattr(alert, 'alert_id', 'alert')}.png",
+                             alert.chart_png,
                              "image/png")})
         if ok:
             if cap_overflow:
@@ -770,7 +840,7 @@ class TelegramSender:
             return SendResult("telegram", True, "live",
                               f"sendPhoto {detail}")
         # Photo refused — the thesis still matters more than the chart.
-        text_res = self.send_text(alert.text)
+        text_res = self.send_text(_text)
         return SendResult(
             "telegram", text_res.delivered, "live",
             f"photo failed ({detail}); text fallback "

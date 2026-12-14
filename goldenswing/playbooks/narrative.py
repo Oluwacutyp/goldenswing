@@ -51,14 +51,16 @@ a failing playbook is fixed, not ruled off).
 
 from __future__ import annotations
 
+import math
+import numbers
+
+import numpy as np
 import pandas as pd
 
-from ..backtest.harness import (ExitConfig, Outcome,
-                                simulate_signal_v2)
+from ..backtest.harness import ExitConfig, Outcome, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
-from ..live.narrative import (ENTRY, NarrativeState, advance,
-                              chain_check)
+from ..live.narrative import ENTRY, NarrativeState, advance, chain_check
 from .base import Candidate, EngineContext, Playbook
 
 MIN_CHAIN_SCORE = 60.0
@@ -109,30 +111,99 @@ HTF_FRAMES = ("H4", "D1", "W1", "MN1")
 LADDER_FRACTIONS = (0.50, 0.25, 0.25)
 
 
+# ---------------------------------------------------------------- strict types
+# Coercion is not validation: a string/float/bool that merely
+# converts to a direction, price, score or frame never fires
+# the chain, scores points, or counts as an HTF leg.
+
+def _exact_int(v) -> bool:
+    return type(v) is int
+
+
+def _num(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _is_num(v) -> bool:
+    return _num(v) is not None
+
+
+def _valid_frame(frame, *, ohlc: bool = True) -> bool:
+    """Honest bar frame: DataFrame, monotonic datetime index
+    with no NaT, numeric (never bool/str) finite OHLC."""
+    if not isinstance(frame, pd.DataFrame) or len(frame) == 0:
+        return False
+    if not isinstance(frame.index, pd.DatetimeIndex) \
+            or not frame.index.is_monotonic_increasing \
+            or frame.index.hasnans:
+        return False
+    cols = ("open", "high", "low", "close") if ohlc else ("close",)
+    if any(list(frame.columns).count(c) != 1 for c in cols):
+        return False
+    for col in cols:
+        if col not in frame.columns \
+                or frame[col].dtype.kind not in "fiu":
+            return False
+        try:
+            if not bool(np.all(np.isfinite(
+                    frame[col].to_numpy(dtype=float)))):
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+    if ohlc:
+        o = frame["open"].to_numpy(dtype=float)
+        h = frame["high"].to_numpy(dtype=float)
+        lo = frame["low"].to_numpy(dtype=float)
+        c = frame["close"].to_numpy(dtype=float)
+        if bool(np.any(lo <= 0) or np.any(h < lo)
+                or np.any(o < lo) or np.any(o > h)
+                or np.any(c < lo) or np.any(c > h)):
+            return False
+    return True
+
+
+def _clean_frames(frames) -> dict:
+    if not isinstance(frames, dict):
+        return {}
+    out = {}
+    for tf, frame in frames.items():
+        if not isinstance(tf, str):
+            continue
+        if _valid_frame(frame, ohlc=tf not in ("DXY", "SILVER")):
+            out[tf] = frame
+    return out
+
+
 def _attached_frames(df) -> dict:
-    """Frames the caller actually attached (no H1 injection)."""
-    if df is None:
+    """Frames the caller actually attached (no H1 injection).
+    Junk shapes are excluded, never counted as a leg."""
+    if not isinstance(df, pd.DataFrame):
         return {}
     try:
-        attached = dict(getattr(df, "attrs", {}) or {}).get(
-            "frames") or {}
-    except (AttributeError, TypeError):
+        attached = getattr(df, "attrs", None)
+        frames = attached.get("frames") \
+            if isinstance(attached, dict) else None
+    except (AttributeError, TypeError, ValueError):
         return {}
-    return {k: v for k, v in attached.items()
-            if v is not None and len(v)}
+    return _clean_frames(frames)
 
 
 def _is_degraded(df=None, frames=None) -> bool:
     """True when no HTF leg (H4/D1/W1/MN1) is attached.
 
-    A bare single frame, or a stack of only LTF frames, cannot
-    carry the chain's HTF zone leg — the chain is refused, never
-    armed on one frame's swings.
-    """
-    attached = frames if frames is not None \
+    A bare single frame, a stack of only LTF frames, or a junk
+    shape wearing an HTF key cannot carry the chain's HTF zone
+    leg — the chain is refused, never armed on one frame's
+    swings and never on a coerced "frame"."""
+    attached = _clean_frames(frames) if frames is not None \
         else _attached_frames(df)
-    return not any(k in HTF_FRAMES and v is not None and len(v)
-                   for k, v in (attached or {}).items())
+    return not any(tf in attached for tf in HTF_FRAMES)
 
 
 def chain_score(state: NarrativeState) -> float:
@@ -152,27 +223,36 @@ def chain_score(state: NarrativeState) -> float:
     scores >= 62), NOT fitted and NOT calibrated OOS — see
     ``SCORE_CALIBRATED``.  No weight was tuned to any trade or
     window.
+
+    Strict: ``valid`` counts only when it IS True; junk
+    sub-dicts earn no link; bool/str/non-finite numerics earn
+    no points.  Junk state scores 0, never crashes.
     """
+    if not isinstance(state, NarrativeState):
+        return 0.0
     links = 0
-    if state.zone:
+    if isinstance(state.zone, dict) and state.zone:
         links += 1
-    if state.sweep:
+    if isinstance(state.sweep, dict) and state.sweep:
         links += 1
-    if (state.displacement or {}).get("valid"):
+    disp = state.displacement \
+        if isinstance(state.displacement, dict) else {}
+    if disp.get("valid") is True:
         links += 1
-    if (state.confirm or {}).get("decision") in (
+    confirm = state.confirm \
+        if isinstance(state.confirm, dict) else {}
+    if confirm.get("decision") in (
             "confirm", "wait_retracement", "complex_pullback"):
         links += 1
-    fresh = float((state.freshness or {}).get("effective_score", 0.0)
-                  or 0.0)
-    from ..finite import clamp_finite, finite_or
-    fresh = clamp_finite(fresh, 0.0, 100.0, 0.0)
-    move = float((state.displacement or {}).get("move_atr", 0.0)
-                 or 0.0)
-    move = max(0.0, finite_or(move, 0.0))
+    freshness = state.freshness \
+        if isinstance(state.freshness, dict) else {}
+    fresh = _num(freshness.get("effective_score")) or 0.0
+    fresh = max(0.0, min(100.0, fresh))
+    move = _num(disp.get("move_atr")) or 0.0
+    move = max(0.0, move)
     score = (10.0 * links + 20.0 * (fresh / 100.0)
              + 20.0 * min(move / 3.0, 1.0))
-    return clamp_finite(score, 0.0, 100.0, 0.0)
+    return max(0.0, min(100.0, score))
 
 
 def _simulate_state5_ladder(df, sig: GoldenSignal,
@@ -197,26 +277,57 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
     on the ACTUAL fill, not the plan entry.  A refused candidate
     never gets a hand-filled TP.
     """
-    exits = exits or ExitConfig()
-    t = sig.index
+    if exits is None:
+        exits = ExitConfig()
+    horizon = getattr(exits, "horizon", None)
+    cost = _num(getattr(exits, "cost", None))
+    if not _exact_int(horizon) or horizon <= 0 \
+            or cost is None or cost < 0:
+        return None
+    if sig is None or not isinstance(df, pd.DataFrame):
+        return None
+    t = getattr(sig, "index", None)
+    d = getattr(sig, "direction", None)
+    if not _exact_int(t) or t < 0 \
+            or not _exact_int(d) or d not in (1, -1):
+        return None
     n = len(df)
     if t + 1 >= n:
         return None
+    for col in ("open", "high", "low", "close"):
+        if list(df.columns).count(col) != 1 \
+                or df[col].dtype.kind not in "fiu":
+            return None
     open_ = df["open"].to_numpy(dtype=float)
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
     close = df["close"].to_numpy(dtype=float)
-
-    d = sig.direction
-    entry = float(open_[t + 1])
-    inv = sig.invalidation
-    stop = float(inv)
-    risk = (entry - stop) * d
-    if risk <= 0:
+    last = min(t + horizon, n - 1)
+    window = slice(t + 1, last + 1)
+    if not all(bool(np.all(np.isfinite(arr[window])))
+               for arr in (open_, high, low, close)):
         return None
-    targets = [float(x) for x in (sig.targets or [])
-               if x is not None]
-    if len(targets) < 3:
+    if bool(np.any(low[window] <= 0)
+            or np.any(high[window] < low[window])
+            or np.any(open_[window] < low[window])
+            or np.any(open_[window] > high[window])
+            or np.any(close[window] < low[window])
+            or np.any(close[window] > high[window])):
+        return None
+
+    entry = _num(open_[t + 1])
+    stop = _num(getattr(sig, "invalidation", None))
+    if entry is None or stop is None:
+        return None
+    inv = stop
+    risk = (entry - stop) * d
+    if not math.isfinite(risk) or risk <= 0:
+        return None
+    raw_targets = getattr(sig, "targets", None)
+    if not isinstance(raw_targets, (list, tuple)):
+        return None
+    targets = [_num(x) for x in raw_targets]
+    if len(targets) < 3 or any(x is None for x in targets):
         return None
     tp1, tp2, tp3 = targets[0], targets[1], targets[2]
     if not all((tp - entry) * d > 0 for tp in (tp1, tp2, tp3)):
@@ -226,7 +337,6 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
     if (tp2 - entry) * d / risk < RR_TP2_FLOOR:
         return None
 
-    last = min(t + exits.horizon, n - 1)
     r_banked = 0.0
     rest_frac = 1.0
     tp1_done = tp2_done = tp3_done = False
@@ -274,7 +384,9 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
             "timeout"
 
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
-        - exits.cost / risk
+        - cost / risk
+    if not math.isfinite(r_net) or not _is_num(exit_price):
+        return None
     return Outcome(signal=sig, entry_index=t + 1,
                    exit_index=exit_idx, exit_reason=reason,
                    r_net=float(r_net), hold_bars=exit_idx - t,
@@ -285,33 +397,23 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
 
 
 def _entry_frame(frames: dict):
-    """First non-empty entry frame, M15 -> M5 -> H1.
+    """First honest entry frame, M15 -> M5 -> H1.
 
     (The old ``frames.get("M15") or ...`` chain evaluated a
     DataFrame's truth value, which raises — the playbook could
-    never select an entry frame when one was attached.)
-    """
+    never select an entry frame when one was attached.)"""
+    clean = _clean_frames(frames)
     for tf in ("M15", "M5", "H1"):
-        frame = frames.get(tf)
-        if frame is not None and len(frame):
-            return frame
+        if tf in clean:
+            return clean[tf]
     return None
 
 
 def _frames_from(df, states=None, threaded: dict | None = None) -> dict:
-    frames: dict = {}
-    if threaded:
-        frames.update({k: v for k, v in threaded.items()
-                       if v is not None and len(v)})
-    if df is not None:
-        try:
-            attached = dict(getattr(df, "attrs", {}) or {}).get(
-                "frames") or {}
-        except Exception:
-            attached = {}
-        if attached:
-            frames.update(attached)
-        if "H1" not in frames and len(df):
+    frames = _clean_frames(threaded)
+    if isinstance(df, pd.DataFrame):
+        frames.update(_attached_frames(df))
+        if "H1" not in frames and _valid_frame(df):
             frames["H1"] = df
     return frames
 
@@ -320,39 +422,97 @@ def _causal_frames(frames_full: dict, ts) -> dict:
     """Each frame truncated to bars at or before ``ts`` (views).
 
     The chain is driven bar-by-bar over the window; a frame must
-    never see a bar after the bar being evaluated.
-    """
+    never see a bar after the bar being evaluated.  Junk ts,
+    an unsorted/NaT index, or a tz mismatch EXCLUDES the frame
+    — it never widens to the full frame (the old except-branch
+    returned every bar, future included)."""
+    if not isinstance(ts, pd.Timestamp) or pd.isna(ts):
+        return {}
     out = {}
-    for tf, frame in (frames_full or {}).items():
-        if frame is None or len(frame) == 0:
+    for tf, frame in _clean_frames(frames_full).items():
+        idx = frame.index
+        if (idx.tz is None) != (ts.tzinfo is None):
             continue
         try:
-            k = frame.index.searchsorted(ts, side="right")
+            k = idx.searchsorted(ts, side="right")
         except (TypeError, ValueError):
-            k = len(frame)
+            continue
         if k:
             out[tf] = frame.iloc[:k]
     return out
 
 
+def _entry_geometry(state) -> tuple | None:
+    """(price, stop, targets) for an ENTRY state, or None.
+
+    Strict: exact ENTRY state and +/-1 direction, honest
+    finite price/stop/targets (bool/str/inf refused, char-split
+    targets refused), stop and targets on the trade's side,
+    targets ordered, zone/sweep/displacement/confirm real
+    dicts.  A None target leg is a MISSING leg (the
+    opposing-zone adjustment can null TP3): dropped here, so
+    the ladder (which needs all three) refuses while the v2
+    control still sees the live legs."""
+    if not isinstance(state, NarrativeState):
+        return None
+    if not _exact_int(state.state) or state.state != ENTRY:
+        return None
+    if not _exact_int(state.direction) \
+            or state.direction not in (1, -1):
+        return None
+    if not isinstance(state.entry, dict) or not state.entry:
+        return None
+    for sub in (state.zone, state.sweep, state.displacement,
+                state.confirm):
+        if not isinstance(sub, dict):
+            return None
+    if state.zone and not _is_num(state.zone.get("level")):
+        return None
+    plan = state.entry.get("plan")
+    if plan is not None and (not isinstance(plan, dict)
+                             or (plan and plan.get("valid")
+                                 is not True)):
+        return None
+    price = _num(state.entry.get("price"))
+    stop = _num(state.entry.get("stop"))
+    if price is None or stop is None:
+        return None
+    if (price - stop) * state.direction <= 0:
+        return None
+    raw = state.entry.get("targets")
+    if not isinstance(raw, (list, tuple)):
+        return None
+    targets = []
+    for leg in raw:
+        if leg is None:
+            continue
+        value = _num(leg)
+        if value is None:
+            return None
+        targets.append(value)
+    if not targets:
+        return None
+    if any((t - price) * state.direction <= 0 for t in targets):
+        return None
+    if any((targets[i + 1] - targets[i]) * state.direction <= 0
+           for i in range(len(targets) - 1)):
+        return None
+    return price, stop, targets
+
+
 def _signal_from_state(state: NarrativeState, entry_frame,
                        index: int | None = None) -> GoldenSignal | None:
-    if state.state != ENTRY or not state.entry:
+    geometry = _entry_geometry(state)
+    if geometry is None or not _valid_frame(entry_frame):
         return None
-    entry_price = float(state.entry["price"])
-    stop = float(state.entry["stop"])
-    # The opposing-zone adjustment can null a leg (STATE 4 sets
-    # tp3 = None when no opposing-adjusted TP3 exists).  A null
-    # leg is a MISSING leg, never a crash: it is dropped here, so
-    # the ladder (which needs all three legs) refuses the
-    # candidate while the v2 control still sees the live legs.
-    targets = [float(t) for t in state.entry.get("targets", [])
-               if t is not None]
+    if index is not None and (not _exact_int(index) or index < 0):
+        return None
+    entry_price, stop, targets = geometry
+    atr = _num(state.entry.get("atr"))
     sig = GoldenSignal(
-        index=int(len(entry_frame) - 1) if index is None
-        else int(index),
+        index=len(entry_frame) - 1 if index is None else index,
         timestamp=entry_frame.index[-1],
-        direction=int(state.direction),
+        direction=state.direction,
         score=chain_score(state),
         kind="narrative",
         factors=["htf_zone", "liquidity_sweep", "displacement",
@@ -361,15 +521,18 @@ def _signal_from_state(state: NarrativeState, entry_frame,
         entry_ref=entry_price,
         invalidation=stop,
         targets=targets,
-        atr=float(state.entry.get("atr", 0.0) or 0.0))
+        atr=atr if atr is not None and atr > 0 else 0.0)
     sig.live_context = {
-        "narrative_state": int(state.state),
+        "narrative_state": state.state,
         "narrative": state.describe(),
         "zone": dict(state.zone),
         "sweep": dict(state.sweep),
         "displacement": dict(state.displacement),
-        "confirm": {k: (str(v) if not isinstance(v, dict) else v)
-                    for k, v in dict(state.confirm).items()},
+        "confirm": {k: (v if isinstance(v, dict) else
+                        v if isinstance(v, (str, int, float, bool))
+                        or v is None else str(v))
+                    for k, v in state.confirm.items()
+                    if isinstance(k, str)},
     }
     return sig
 
@@ -405,7 +568,8 @@ class NarrativePlaybook(Playbook):
         by the runner on every scan/trigger evaluation — the stack
         frames grow as bars close, so the reference is re-threaded
         rather than held stale."""
-        self._stack_frames = dict(frames) if frames else None
+        clean = _clean_frames(frames)
+        self._stack_frames = clean if clean else None
 
     def _threaded(self) -> dict | None:
         return self._stack_frames
@@ -434,7 +598,7 @@ class NarrativePlaybook(Playbook):
         """
         frames_full = _frames_from(df, threaded=self._threaded())
         h1 = frames_full.get("H1")
-        if h1 is None or len(h1) == 0:
+        if h1 is None:
             return []
         state: NarrativeState | None = None
         prev_entry = False
@@ -442,7 +606,10 @@ class NarrativePlaybook(Playbook):
         for i in range(40, len(h1)):
             frames_i = _causal_frames(frames_full, h1.index[i])
             state = self._chain_state(frames_i, state)
-            if state.state == ENTRY and not prev_entry:
+            if not isinstance(state, NarrativeState):
+                return episodes
+            if _exact_int(state.state) and state.state == ENTRY \
+                    and not prev_entry:
                 entry_frame = _entry_frame(frames_i)
                 if entry_frame is None:
                     entry_frame = h1.iloc[:i + 1]
@@ -450,21 +617,24 @@ class NarrativePlaybook(Playbook):
                                          index=i)
                 if sig is not None:
                     episodes.append((i, sig, state))
-            prev_entry = state.state == ENTRY
+            prev_entry = _exact_int(state.state) \
+                and state.state == ENTRY
         return episodes
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or len(df) == 0:
+        if not isinstance(df, pd.DataFrame) or len(df) == 0:
             return []
         frames = _frames_from(df, threaded=self._threaded())
         if _is_degraded(frames=frames):
             return []
         state = self._chain_state(frames)
-        if state.state != ENTRY:
+        if not isinstance(state, NarrativeState) \
+                or not _exact_int(state.state) \
+                or state.state != ENTRY:
             return []
         entry_frame = _entry_frame(frames)
         if entry_frame is None:
-            entry_frame = df
+            return []
         sig = _signal_from_state(state, entry_frame)
         if sig is None:
             return []
@@ -488,8 +658,9 @@ class NarrativePlaybook(Playbook):
             exit_mode = DEFAULT_EXIT_MODE
         if exit_mode not in ("control", "ladder"):
             raise ValueError(f"unknown exit_mode {exit_mode!r}")
-        df = ctx.df
-        if df is None or len(df) < 40:
+        df = getattr(ctx, "df", None)
+        if not isinstance(df, pd.DataFrame) or len(df) < 40 \
+                or not _valid_frame(df):
             return []
         if _is_degraded(frames=_frames_from(
                 df, threaded=self._threaded())):
@@ -502,15 +673,21 @@ class NarrativePlaybook(Playbook):
                 oc = simulate_signal_v2(df, sig)
             if oc is None:
                 continue
-            side = "long" if sig.direction > 0 else "short"
+            if not _exact_int(sig.direction) \
+                    or sig.direction not in (1, -1) \
+                    or not _is_num(sig.score) \
+                    or not _is_num(sig.entry_ref):
+                continue
+            side = "long" if sig.direction == 1 else "short"
             out.append(Candidate(
                 playbook=self.name, outcome=oc,
-                base_score=float(sig.score),
+                base_score=_num(sig.score),
                 thesis=(f"narrative {side} @ {sig.entry_ref:.1f} "
                         f"[{exit_mode}]: {state.describe()}"),
-                context={"narrative_state": int(state.state),
+                context={"narrative_state": state.state,
                          "narrative": state.describe(),
-                         "zone": dict(state.zone),
+                         "zone": dict(state.zone)
+                         if isinstance(state.zone, dict) else {},
                          "exit_mode": exit_mode,
                          "score_calibrated": SCORE_CALIBRATED,
                          "ladder_adopted": LADDER_ADOPTED}))
@@ -520,9 +697,14 @@ class NarrativePlaybook(Playbook):
                           trigger_ctx: dict) -> dict | None:
         """Trigger-path evaluation: bars may be a frames dict or
         a single DataFrame.  Returns the chain's entry geometry
-        when the chain is complete at ``direction``, else None."""
+        when the chain is complete at ``direction``, else None.
+        Direction is exact +/-1 and the geometry is the strict
+        _entry_geometry — junk refuses, never a fabricated
+        score-80 pattern."""
+        if not _exact_int(direction) or direction not in (1, -1):
+            return None
         if isinstance(bars, dict):
-            frames = dict(bars)
+            frames = _clean_frames(bars)
             if _is_degraded(frames=frames):
                 return None
         elif isinstance(bars, pd.DataFrame):
@@ -533,19 +715,17 @@ class NarrativePlaybook(Playbook):
             return None
         state = self._chain_state(frames)
         ok, _ = chain_check(state, direction)
-        if not ok or not state.entry:
+        geometry = _entry_geometry(state)
+        if not ok or geometry is None:
             return None
-        entry_price = float(state.entry["price"])
-        stop = float(state.entry["stop"])
-        targets = [float(t) for t in state.entry.get("targets", [])
-                   if t is not None]
+        entry_price, stop, targets = geometry
         return {
             "score": chain_score(state),
             "invalidation": stop,
             "costs": {"stop_distance": abs(entry_price - stop)},
             "entry": entry_price, "stop": stop,
-            "target": targets[0] if targets else None,
+            "target": targets[0],
             "pattern": self.name,
-            "location": state.zone.get("level"),
+            "location": _num(state.zone.get("level")),
             "reason": state.describe(),
         }

@@ -4,59 +4,273 @@ Writes, per alert and channel: ``<alert_id>.<channel>.png`` (chart),
 ``<alert_id>.<channel>.txt`` (thesis text) and ``<alert_id>.json``
 (shared metadata, written once).  Files state plainly in their header
 that they were NOT sent.
+
+Hardening contract: alert_id/channel are sanitized to a safe
+filename alphabet so writes stay confined to the outbox; symlink
+targets are refused, never followed; a duplicate id must be
+consistent with what is already on disk or it is refused (a corrupt
+meta is replaced with the true meta when the rest agrees); meta is
+strict JSON (non-finite numerics are null, never bare NaN/Infinity);
+and every payload is validated/built before anything is written, so
+junk never leaves partial files.
 """
 from __future__ import annotations
 
 import json
+import numbers
+import os
+import tempfile
 from pathlib import Path
 
-from .model import Alert
+from .model import (
+    Alert,
+    clean_multiline_text,
+    direction_value,
+    exact_int,
+    finite_number,
+    safe_filename_component,
+    single_line_text,
+)
 
 DEFAULT_OUTBOX = Path(__file__).resolve().parents[2] / "data" / "alert_outbox"
 
 
+def _usable_path(value) -> Path | None:
+    if isinstance(value, Path):
+        text = str(value)
+        return value if text.strip() and "\x00" not in text else None
+    if isinstance(value, str) and value.strip() \
+            and "\x00" not in value:
+        return Path(value.strip())
+    return None
+
+
 def resolve_outbox(explicit: str | Path | None = None) -> Path:
-    import os
-    if explicit is not None and str(explicit).strip():
-        return Path(explicit)
-    env = os.environ.get("GS_ALERT_OUTBOX")
-    # A blank env var is not a path: Path("   ") wrote alerts
-    # into a directory literally named spaces.
-    return Path(env.strip()) if env and env.strip() \
-        else DEFAULT_OUTBOX
+    """Explicit path, else ``GS_ALERT_OUTBOX``, else the default.
+    Junk (non-path types, blank, NUL) falls back down the chain —
+    a blank env var is not a path either (``Path("   ")`` once wrote
+    alerts into a directory literally named spaces)."""
+    usable = _usable_path(explicit)
+    if usable is not None:
+        return usable
+    usable = _usable_path(os.environ.get("GS_ALERT_OUTBOX"))
+    return usable if usable is not None else DEFAULT_OUTBOX
 
 
-def write_alert(outbox_dir: str | Path, alert: Alert, channel: str) -> list[Path]:
-    out = Path(outbox_dir)
-    out.mkdir(parents=True, exist_ok=True)
+def _meta_number(value):
+    number = finite_number(value)
+    return number
+
+
+def _meta_text(value):
+    cleaned = single_line_text(value, "", 200)
+    return cleaned or None
+
+
+def _numeric_list(value, name, *, exact_len=None):
+    """List/tuple of numerics -> [finite-or-None]; structural junk
+    (str/dict/wrong length/non-numeric members) is refused."""
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"alert {name} is not a list/tuple")
+    if exact_len is not None and len(value) != exact_len:
+        raise TypeError(
+            f"alert {name} must hold exactly {exact_len} values")
+    out = []
+    for item in value:
+        if item is None:
+            out.append(None)
+        elif isinstance(item, bool) or not isinstance(
+                item, numbers.Real):
+            # Non-finite/huge numerics read as null below; anything
+            # that is not a number at all is structural junk.
+            raise TypeError(f"alert {name} holds a non-numeric value")
+        else:
+            out.append(finite_number(item))
+    return out
+
+
+def _build_payloads(alert, safe_id: str, safe_channel: str):
+    """Validate everything and build all payload bytes up front —
+    junk raises here, before the outbox is even created."""
+    text = getattr(alert, "text", None)
+    if not isinstance(text, str):
+        raise TypeError("alert text is not a string")
+    text = clean_multiline_text(text)
+    chart = getattr(alert, "chart_png", b"")
+    if chart is None:
+        chart = b""
+    if not isinstance(chart, (bytes, bytearray, memoryview)):
+        raise TypeError("alert chart_png is not bytes")
+    chart = bytes(chart)
+    factors = getattr(alert, "factors", None)
+    if not isinstance(factors, (list, tuple)) or any(
+            not isinstance(f, str) for f in factors):
+        raise TypeError("alert factors is not a list/tuple of strings")
+    bar_index = exact_int(getattr(alert, "bar_index", None))
+    if bar_index is not None and abs(bar_index) > 10 ** 18:
+        bar_index = None
+    timestamp = getattr(alert, "timestamp", None)
+    if isinstance(timestamp, str):
+        stamp = single_line_text(timestamp, "", 200) or None
+    elif callable(getattr(timestamp, "isoformat", None)):
+        try:
+            stamp = single_line_text(timestamp.isoformat(), "", 200) \
+                or None
+        except Exception:  # noqa: BLE001 — junk stamp is unknown
+            stamp = None
+    else:
+        number = finite_number(timestamp)
+        stamp = number
+    meta = {
+        "alert_id": safe_id,
+        "instrument": _meta_text(getattr(alert, "instrument", None)),
+        "mode": _meta_text(getattr(alert, "mode", None)),
+        "direction": direction_value(getattr(alert, "direction", None)),
+        "kind": _meta_text(getattr(alert, "kind", None)),
+        "score": _meta_number(getattr(alert, "score", None)),
+        "is_golden": getattr(alert, "is_golden", None) is True,
+        "entry_ref": _meta_number(getattr(alert, "entry_ref", None)),
+        "entry_zone": _numeric_list(
+            getattr(alert, "entry_zone", None), "entry_zone",
+            exact_len=2),
+        "invalidation": _meta_number(
+            getattr(alert, "invalidation", None)),
+        "targets": _numeric_list(
+            getattr(alert, "targets", None), "targets"),
+        "factors": [single_line_text(f, "", 500) for f in factors],
+        "bar_index": bar_index,
+        "timestamp": stamp,
+        "forecast_note": _meta_text(
+            getattr(alert, "forecast_note", None)),
+    }
+    meta_bytes = json.dumps(meta, indent=2, allow_nan=False).encode(
+        "utf-8")
+    txt_bytes = (
+        f"[OFFLINE OUTBOX — {safe_channel} alert NOT sent: no "
+        f"credentials configured]\n\n{text}\n").encode()
+    return meta, meta_bytes, txt_bytes, chart, text
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write via a temp file in the same directory + os.replace, so
+    a failure never leaves a torn file at the destination."""
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_alert(outbox_dir: str | Path, alert: Alert,
+                channel: str) -> list[Path]:
+    out = _usable_path(outbox_dir)
+    if out is None:
+        raise ValueError(f"outbox dir {outbox_dir!r} is not a usable path")
+    safe_id = safe_filename_component(
+        getattr(alert, "alert_id", None), "alert", 100)
+    safe_channel = safe_filename_component(channel, "channel", 32)
+    meta, meta_bytes, txt_bytes, chart, text = _build_payloads(
+        alert, safe_id, safe_channel)
+
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(
+            f"outbox dir {out} unusable: {exc}") from exc
+    if not out.is_dir():
+        raise ValueError(f"outbox dir {out} is not a directory")
+    png_path = out / f"{safe_id}.{safe_channel}.png"
+    txt_path = out / f"{safe_id}.{safe_channel}.txt"
+    meta_path = out / f"{safe_id}.json"
+    destinations = [txt_path, meta_path] + ([png_path] if chart else [])
+
+    # Preflight: symlink/non-file targets refused, existing content
+    # must agree with this alert — all before any write.
+    for path in destinations + ([png_path] if not chart else []):
+        if path.is_symlink():
+            raise ValueError(
+                f"outbox target {path.name} is a symlink; refusing "
+                "to follow it")
+        if path.exists() and not path.is_file():
+            raise ValueError(
+                f"outbox target {path.name} is not a regular file")
+
+    def _existing(path: Path) -> bytes | None:
+        return path.read_bytes() if path.exists() else None
+
+    existing_txt = _existing(txt_path)
+    if existing_txt is not None and existing_txt != txt_bytes:
+        raise FileExistsError(
+            f"outbox already holds a different alert as {safe_id} "
+            f"({txt_path.name}); refusing to overwrite")
+    existing_png = _existing(png_path)
+    if existing_png is not None and existing_png != chart:
+        raise FileExistsError(
+            f"outbox already holds a different chart as {safe_id} "
+            f"({png_path.name}); refusing to overwrite")
+    # Other channels' files for this id must tell the same story —
+    # this is what catches a corrupt/missing meta hiding a conflict.
+    for other in out.iterdir():
+        if other in (png_path, txt_path, meta_path):
+            continue
+        if not other.name.startswith(f"{safe_id}."):
+            continue
+        if other.is_symlink() or not other.is_file():
+            raise ValueError(
+                f"outbox entry {other.name} for {safe_id} is not a "
+                "regular file; refusing to guess")
+        if other.suffix == ".txt":
+            body = other.read_bytes().split(b"\n\n", 1)
+            if len(body) != 2 or body[1] != (text + "\n").encode(
+                    "utf-8"):
+                raise FileExistsError(
+                    f"outbox already holds a different alert as "
+                    f"{safe_id} ({other.name}); refusing to overwrite")
+        elif other.suffix == ".png" and (
+                not chart or other.read_bytes() != chart):
+            raise FileExistsError(
+                f"outbox already holds a different chart as "
+                f"{safe_id} ({other.name}); refusing to overwrite")
+
+    existing_meta = _existing(meta_path)
+    meta_state = "absent"
+    if existing_meta is not None:
+        try:
+            parsed = json.loads(
+                existing_meta.decode("utf-8"),
+                parse_constant=lambda c: (_ for _ in ()).throw(
+                    ValueError(c)))
+        except (ValueError, UnicodeDecodeError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed == meta:
+            meta_state = "current"
+        elif isinstance(parsed, dict):
+            raise FileExistsError(
+                f"outbox meta for {safe_id} describes a different "
+                "alert; refusing to overwrite")
+        else:
+            # Corrupt meta, but txt/png/other channels all agree
+            # with this alert (checked above): replace it honestly.
+            meta_state = "corrupt"
+
     written: list[Path] = []
-    if alert.chart_png:
-        p = out / f"{alert.alert_id}.{channel}.png"
-        p.write_bytes(alert.chart_png)
-        written.append(p)
-    p = out / f"{alert.alert_id}.{channel}.txt"
-    p.write_text(
-        f"[OFFLINE OUTBOX — {channel} alert NOT sent: no credentials "
-        f"configured]\n\n{alert.text}\n", encoding="utf-8")
-    written.append(p)
-    meta = out / f"{alert.alert_id}.json"
-    if not meta.exists():
-        meta.write_text(json.dumps({
-            "alert_id": alert.alert_id,
-            "instrument": alert.instrument,
-            "mode": alert.mode,
-            "direction": alert.direction,
-            "kind": alert.kind,
-            "score": alert.score,
-            "is_golden": alert.is_golden,
-            "entry_ref": alert.entry_ref,
-            "entry_zone": list(alert.entry_zone),
-            "invalidation": alert.invalidation,
-            "targets": alert.targets,
-            "factors": alert.factors,
-            "bar_index": alert.bar_index,
-            "timestamp": str(alert.timestamp),
-            "forecast_note": alert.forecast_note,
-        }, indent=2), encoding="utf-8")
-        written.append(meta)
+    if chart and existing_png is None:
+        _atomic_write(png_path, chart)
+        written.append(png_path)
+    if existing_txt is None:
+        _atomic_write(txt_path, txt_bytes)
+        written.append(txt_path)
+    if meta_state != "current":
+        _atomic_write(meta_path, meta_bytes)
+        written.append(meta_path)
     return written

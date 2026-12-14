@@ -41,6 +41,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import os
+import re
 import subprocess
 import sys
 import threading
@@ -306,6 +308,13 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
 
 
 
+#: Telegram ids are int64.  Anything outside that magnitude is
+#: junk, never an id — and a huge int/str must refuse, not crash
+#: (``str(10**5000)`` raises on Python's int-max-str-digits guard).
+_TG_ID_MIN = -(2 ** 63)
+_TG_ID_MAX = 2 ** 63 - 1
+
+
 def _valid_tg_id(value) -> str | None:
     """A real Telegram id as a canonical string, else None.
 
@@ -316,24 +325,50 @@ def _valid_tg_id(value) -> str | None:
     (``str(None) == "None"``) match an owner id of ``"None"``,
     opening the gate to anyone whose update carried no ``from``.
     Whitespace-padded and ``+``/zero-padded spellings canonicalize
-    to the integer they name."""
+    to the integer they name.  String ids are ASCII digits only:
+    ``int()`` also accepts underscores and non-ASCII decimal
+    digits (Arabic-Indic, fullwidth), which are not id spellings
+    Telegram ever sends.  Magnitude is bounded to int64."""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
-        return str(value) if value != 0 else None
+        if value == 0 or not _TG_ID_MIN <= value <= _TG_ID_MAX:
+            return None
+        return str(value)
     if isinstance(value, str):
         text = value.strip()
-        if not text:
+        sign = ""
+        if text[:1] in ("+", "-"):
+            sign, text = text[0], text[1:]
+        if not text or not all("0" <= c <= "9" for c in text):
             return None
-        try:
-            parsed = int(text, 10)
-        except ValueError:
+        digits = text.lstrip("0")
+        if not digits:
+            return None                    # zero is not an id
+        if len(digits) > 19:
+            return None                    # beyond int64 magnitude
+        parsed = int(sign + digits, 10)
+        if not _TG_ID_MIN <= parsed <= _TG_ID_MAX:
             return None
-        # int() accepts underscores ("1_1") — not an id spelling.
-        if "_" in text:
-            return None
-        return str(parsed) if parsed != 0 else None
+        return str(parsed)
     return None
+
+
+def _parse_recipient_ids(raw) -> list[str]:
+    """Alert-recipient ids from config text, order preserved.
+
+    Separators are comma, semicolon and any whitespace (an owner
+    editing the env by hand uses all three; comma-only parsing
+    silently dropped every id after a ``;``).  Recipients are
+    people: a NEGATIVE id names a group room, and mirroring
+    signals into a room leaks them to every member — refused.
+    Junk and duplicates drop out."""
+    seen: list[str] = []
+    for chunk in re.split(r"[,;\s]+", str(raw or "")):
+        vid = _valid_tg_id(chunk)
+        if vid is not None and int(vid) > 0 and vid not in seen:
+            seen.append(vid)
+    return seen
 
 
 def effective_owner_gate(owner_chat_id: str | int | None = None,
@@ -368,22 +403,42 @@ def effective_owner_gate(owner_chat_id: str | int | None = None,
 def _alert_recipient_ids() -> set[str]:
     """Extra alert/signal recipient ids (same source as the
     sender: GS_TELEGRAM_ALERT_CHAT_IDS, default 8858363750)."""
-    import os
     raw = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS", "8858363750")
-    return {v for c in str(raw).split(",")
-            if (v := _valid_tg_id(c)) is not None}
+    return set(_parse_recipient_ids(raw))
 
 
 def _msg_of(update) -> dict:
     """The message dict of an update, {} for any junk shape —
     a malformed update is ignored, never a poll-loop crash."""
+    return _msg_and_edited(update)[0]
+
+
+def _msg_and_edited(update) -> tuple[dict, bool]:
+    """(message dict, came-from-edited_message)."""
     if not isinstance(update, dict):
-        return {}
+        return {}, False
     for key in ("message", "edited_message"):
         msg = update.get(key)
         if isinstance(msg, dict):
-            return msg
-    return {}
+            return msg, key == "edited_message"
+    return {}, False
+
+
+def _norm_bot_username(value) -> str | None:
+    """A configured bot username, canonical lowercase, else None.
+
+    ``@Name`` and ``Name`` both name the bot; anything with
+    whitespace, a second ``@`` or non-username characters is
+    junk config and names nobody (suffixed commands then stay
+    ignored rather than matching a spelling Telegram never
+    sends)."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip().removeprefix("@")
+    if not name or not all(c.isascii() and (c.isalnum() or c == "_")
+                           for c in name):
+        return None
+    return name.lower()
 
 
 def _sub_id(container, key: str) -> str | None:
@@ -448,12 +503,38 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     if user is not None and int(user) > 0:
         return from_id == user
     chat = _valid_tg_id(owner_chat_id)
-    if chat is None or from_id != chat:
+    if chat is None or int(chat) <= 0:
+        # Align with _is_owner: a GROUP chat id with no owner
+        # user id names a room, not a person.  The old shape let
+        # a crafted tapper id equal to the group id through, and
+        # a tap with no message/chat at all failed OPEN.
+        return False
+    if from_id != chat:
         return False
     msg = query.get("message")
-    if isinstance(msg, dict) and msg.get("chat") is not None:
-        return _sub_id(msg, "chat") == chat
-    return True
+    if not isinstance(msg, dict):
+        return False
+    return _sub_id(msg, "chat") == chat
+
+
+#: Commands whose reply carries account/journal substance: when
+#: the owner asks from a group, the reply goes to his DM, never
+#: the room (every member would read the journal/status).
+_SENSITIVE_COMMANDS = frozenset({"/db", "/harvest", "/status"})
+
+#: Commands safe to run from an EDITED message: pure reads.  An
+#: edit re-delivers the message; a write/mutating command (pause,
+#: set, trim, exports, backtests, anything unknown) must not
+#: re-execute because the owner fixed a typo or Telegram
+#: re-sent the edit.  Fail closed: a command not listed here —
+#: including a future/custom one — does not run on edit until
+#: it is classified read-only.
+_READ_ONLY_COMMANDS = frozenset({
+    "/start", "/menu", "/help", "/status", "/trades",
+    "/playbooks", "/marketread", "/assess", "/position",
+    "/pending", "/config", "/recap", "/health", "/journal",
+    "/reconcile", "/snapshot",
+})
 
 
 class CommandRouter:
@@ -469,9 +550,15 @@ class CommandRouter:
                  registry: dict | None = None,
                  aliases: dict | None = None,
                  owner_user_id: str | int | None = None,
-                 on_denied=None):
+                 on_denied=None,
+                 bot_username: str | None = None):
         self.owner_chat_id = owner_chat_id
         self.owner_user_id = owner_user_id
+        # This bot's @username, for the /cmd@BotName suffix gate.
+        # Explicit param wins; otherwise GS_TELEGRAM_BOT_USERNAME
+        # is read at dispatch time (env is the only config source
+        # — there is no config-file username to wire).
+        self.bot_username = bot_username
         # Optional denial hook: called once per gated-out COMMAND
         # (chat_id, sender_id, text) so a wrong-chat configuration
         # leaves a trace instead of looking like "no new commands".
@@ -492,9 +579,7 @@ class CommandRouter:
         Total on junk shapes: a malformed update (non-dict message,
         non-text text, junk chat/from) is ignored, never raised
         into the poll loop."""
-        # Edited commands count: the owner fixing a typo in a
-        # command he just sent is a command, not silence.
-        msg = _msg_of(update)
+        msg, edited = _msg_and_edited(update)
         raw_text = msg.get("text")
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         if not text.startswith("/"):
@@ -504,18 +589,45 @@ class CommandRouter:
             text = alias
         if not text.startswith("/"):
             return None, None
+        parts = text.split()
+        token, args = parts[0], parts[1:]
+        if "@" in token:
+            # /cmd@OtherBot is addressed to another bot sharing
+            # the chat — executing it here once ran /pause aimed
+            # at a different bot.  A suffixed command runs ONLY
+            # when the suffix is this bot's configured username
+            # (case-insensitive); an empty suffix, or no username
+            # configured to verify against, is ignored.  Plain
+            # unsuffixed commands are untouched.
+            name, suffix = token.split("@", 1)
+            configured = _norm_bot_username(
+                self.bot_username if self.bot_username is not None
+                else os.environ.get("GS_TELEGRAM_BOT_USERNAME"))
+            if configured is None \
+                    or _norm_bot_username(suffix) != configured:
+                return None, None
+        else:
+            name = token
+        name = name.lower()
+        if edited and name not in _READ_ONLY_COMMANDS:
+            # An edit re-delivers the message: read-only commands
+            # may answer again, write/mutating ones must not
+            # re-execute (a typo fix on /pause or /set is not a
+            # second order).  Unknown commands fail closed too.
+            return None, None
         chat_id = _sub_id(msg, "chat")
         if not _is_owner(update, self.owner_chat_id,
                          self.owner_user_id):
             # Alert recipient /start (owner order 2026-12-12):
             # extra alert/signal recipients get a welcome so they
             # know delivery is armed; every other command stays
-            # silent and owner-gated.
-            _cmd = text.split()[0].split("@")[0].lower()
+            # silent and owner-gated.  Own DM only (chat id ==
+            # sender id): a recipient /start in a group must not
+            # make the bot announce itself to the room.
             _sender = _sub_id(msg, "from")
-            if (_cmd == "/start" and _sender is not None
-                    and _sender in _alert_recipient_ids()
-                    and chat_id is not None):
+            if (name == "/start" and _sender is not None
+                    and chat_id == _sender
+                    and _sender in _alert_recipient_ids()):
                 return CommandResult(text=(
                     "👋 You're connected to GoldenSwing alerts.\n"
                     "You'll receive trade alerts and signals here "
@@ -532,8 +644,18 @@ class CommandRouter:
                     _log.debug("denied-command hook failed",
                                exc_info=True)
             return None, None            # silent: never confirm we exist
-        parts = text.split()
-        name, args = parts[0].split("@")[0].lower(), parts[1:]
+        # Sensitive replies go to the owner's DM, not the asking
+        # group, when his id is known (explicit user id, else a
+        # positive owner chat id IS his DM).  Unknown owner id
+        # keeps the asking chat — there is nowhere safer known.
+        reply_chat = chat_id
+        if name in _SENSITIVE_COMMANDS:
+            _user = _valid_tg_id(self.owner_user_id)
+            _chat = _valid_tg_id(self.owner_chat_id)
+            if _user is not None and int(_user) > 0:
+                reply_chat = _user
+            elif _chat is not None and int(_chat) > 0:
+                reply_chat = _chat
         entry = self.registry.get(name) \
             if isinstance(self.registry, dict) else None
         if entry is None:
@@ -543,13 +665,13 @@ class CommandRouter:
             shown = _clean_text(name)[:64]
             return CommandResult(
                 text=f"unknown command {shown} — /help lists the commands."), \
-                chat_id
+                reply_chat
         try:
             _desc, handler = entry
         except (TypeError, ValueError):
             return CommandResult(
                 text=f"{name} failed: registry entry is malformed"), \
-                chat_id
+                reply_chat
         try:
             result = handler(ctx, args)
         except Exception as exc:         # a command never breaks the loop
@@ -561,15 +683,15 @@ class CommandRouter:
                              _clean_text(str(exc)))[:300]
             return CommandResult(
                 text=f"{name} failed: {type(exc).__name__}: {detail}"), \
-                chat_id
+                reply_chat
         if not isinstance(result, CommandResult):
             # A handler returning junk once crashed the reply path
             # (result.text on a str) — name it, never silence.
             return CommandResult(
                 text=f"{name} failed: handler returned "
                      f"{type(result).__name__}, not a CommandResult"), \
-                chat_id
-        return result, chat_id
+                reply_chat
+        return result, reply_chat
 
 
 # ------------------------------------------------------------------ helpers

@@ -234,11 +234,35 @@ def _exact_bar_index(value) -> int | None:
 
 def _wrap_candidates(fn):
     @functools.wraps(fn)
-    def wrapper(self, ctx):
+    def wrapper(self, ctx, *args, **kwargs):
         if not isinstance(ctx, EngineContext):
             return []
+        if args or kwargs:
+            # Forward extras (exit_mode="ladder") to playbooks that
+            # accept them; preserve the arity TypeError for those
+            # that do not, so caller fallback threading still works
+            # instead of silently returning [] (tg3 parent find:
+            # the old wrapper dropped exit_mode, making the STATE-5
+            # ladder arm unreachable via candidates()).
+            code = getattr(fn, "__code__", None)
+            names = code.co_varnames[:code.co_argcount
+                                      + code.co_kwonlyargcount] \
+                if code is not None else ()
+            accepts_kw = bool(code and code.co_flags & 0x08)
+            positional = max(0, (code.co_argcount if code else 2) - 2)
+            if len(args) > positional and not (
+                    code and code.co_flags & 0x04):
+                raise TypeError(
+                    f"{fn.__name__} takes {positional} extra "
+                    f"positional arguments but {len(args)} were given")
+            if not accepts_kw:
+                for key in kwargs:
+                    if key not in names:
+                        raise TypeError(
+                            f"{fn.__name__} got an unexpected "
+                            f"keyword argument {key!r}")
         try:
-            out = fn(self, ctx)
+            out = fn(self, ctx, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []

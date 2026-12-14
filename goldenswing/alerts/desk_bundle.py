@@ -24,13 +24,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import tempfile
 import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from .bundle import (BUNDLE_MANIFEST_NAME, bundle_manifest_bytes,
-                     bytes_member)
+from .bundle import BUNDLE_MANIFEST_NAME, bundle_manifest_bytes, bytes_member
+from .model import clean_multiline_text, single_line_text
 
 #: The bundle kind recorded in the contract manifest — one
 #: string, both repos (Devon: agents/desk_drafts.py
@@ -107,6 +109,9 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     png = bytes(png)
     if not isinstance(caption, str):
         raise TypeError("desk bundle caption is not a string")
+    # Surrogates/controls dropped so caption.txt, the family
+    # manifest and the returned dict all carry the same clean text.
+    caption = clean_multiline_text(caption)
     if stats is not None and not isinstance(stats, dict):
         raise TypeError("desk bundle stats is not a dict")
     if not isinstance(out_dir, (str, Path)) or not str(out_dir).strip():
@@ -120,6 +125,14 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     if not out_dir.is_dir():
         raise ValueError(f"desk bundle out_dir {out_dir} not a directory")
     zip_path = out_dir / desk_bundle_name(day)
+    if zip_path.is_symlink():
+        raise ValueError(
+            f"desk bundle target {zip_path.name} is a symlink; "
+            "refusing to follow it")
+    if zip_path.exists() and not zip_path.is_file():
+        raise ValueError(
+            f"desk bundle target {zip_path.name} is not a "
+            "regular file")
     stats = dict(stats or {})
     win_rate = _stat_num(stats.get("win_rate"))
     if win_rate is not None and not 0.0 <= win_rate <= 100.0:
@@ -132,9 +145,8 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         "caption": caption,
         "stats": {
             "pnl": _stat_num(stats.get("pnl")),
-            "currency": (currency[:16]
-                         if isinstance(currency, str)
-                         and currency.strip() else None),
+            "currency": (single_line_text(currency, "", 16)
+                         or None),
             "trades": _stat_count(stats.get("trades")),
             "win_rate": win_rate,
             "equity": _stat_num(stats.get("equity")),
@@ -150,13 +162,33 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         bytes_member(DESK_CAPTION_MEMBER, caption_bytes),
         bytes_member(DESK_FAMILY_MEMBER, family_bytes),
     ]
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(DESK_PNG_MEMBER, png)
-        zf.writestr(DESK_CAPTION_MEMBER, caption_bytes)
-        zf.writestr(DESK_FAMILY_MEMBER, family_bytes)
-        zf.writestr(BUNDLE_MANIFEST_NAME, bundle_manifest_bytes(
-            members, created_by="goldenswing",
-            kind=DESK_BUNDLE_KIND))
+    # Atomic replace: build the zip beside the target and
+    # os.replace it over — a failure mid-write leaves the previous
+    # bundle intact, never a torn zip at the day's identity.
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_dir), prefix=f".{zip_path.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_name, "w",
+                             zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(DESK_PNG_MEMBER, png)
+            zf.writestr(DESK_CAPTION_MEMBER, caption_bytes)
+            zf.writestr(DESK_FAMILY_MEMBER, family_bytes)
+            zf.writestr(BUNDLE_MANIFEST_NAME, bundle_manifest_bytes(
+                members, created_by="goldenswing",
+                kind=DESK_BUNDLE_KIND))
+        if zip_path.is_symlink():
+            raise ValueError(
+                f"desk bundle target {zip_path.name} is a symlink; "
+                "refusing to follow it")
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, zip_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     family["zip_bytes"] = zip_path.stat().st_size
     family["zip_name"] = zip_path.name
     return zip_path, family

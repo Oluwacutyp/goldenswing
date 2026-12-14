@@ -9,17 +9,13 @@ is what the human is waiting for.  Mined from the v18 bot's
 """
 from __future__ import annotations
 
-import math
-
+from .model import direction_value, exact_int, finite_number, single_line_text
 from .telegram import TelegramSender
 
 
 def _fin(x):
-    try:
-        f = float(x)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+    """Exact finite number or None (bool/str refused, huge unknown)."""
+    return finite_number(x)
 
 
 def _fmt(x: float) -> str:
@@ -28,21 +24,42 @@ def _fmt(x: float) -> str:
 
 
 def _arrow(direction, long: str, short: str) -> str:
-    if direction == 1 and not isinstance(direction, bool):
+    side = direction_value(direction)
+    if side == 1:
         return long
-    if direction == -1 and not isinstance(direction, bool):
+    if side == -1:
         return short
     return "• UNKNOWN"
 
 
 def _lots(x) -> str:
     f = _fin(x)
-    return f"{f:.2f}" if f is not None else "unknown"
+    if f is None or f < 0:
+        return "unknown"
+    return f"{f:.2f}"
 
 
 def _pnl(x) -> str:
     f = _fin(x)
     return "PnL unknown" if f is None else f"PnL {f:+.2f}"
+
+
+def _label(value, limit: int = 64) -> str:
+    """Text field as one sanitized line (no injected fake lines,
+    no junk reprs)."""
+    return single_line_text(value, "unknown", limit) or "unknown"
+
+
+def _ticket(value) -> str:
+    ticket = exact_int(value)
+    return str(ticket) if ticket is not None and ticket >= 0 \
+        else "unknown"
+
+
+def _count(value) -> str:
+    count = exact_int(value)
+    return str(count) if count is not None and count >= 0 \
+        else "unknown"
 
 
 class PositionNotifier:
@@ -54,6 +71,9 @@ class PositionNotifier:
     """
 
     def __init__(self, sender: TelegramSender | None = None):
+        if sender is not None and not callable(
+                getattr(sender, "send_text", None)):
+            raise TypeError("sender has no callable send_text")
         self.sender = sender
 
     def _send(self, text: str, *, silent: bool) -> str:
@@ -62,10 +82,18 @@ class PositionNotifier:
         try:
             res = self.sender.send_text(text, silent=silent)
         except Exception as exc:  # noqa: BLE001 — notify never breaks
-            return f"{text}\n[send failed: {type(exc).__name__}: {exc}]"
-        if getattr(res, "delivered", False):
+            detail = single_line_text(
+                f"{type(exc).__name__}: {exc}", "unknown", 300)
+            return f"{text}\n[send failed: {detail}]"
+        try:
+            delivered = getattr(res, "delivered", False)
+            detail = getattr(res, "detail", "unknown")
+        except Exception:  # noqa: BLE001 — junk result
+            delivered, detail = False, "unknown"
+        if delivered is True:
             return text
-        return f"{text}\n[send failed: {getattr(res, 'detail', 'unknown')}]"
+        return (f"{text}\n[send failed: "
+                f"{single_line_text(detail, 'unknown', 300) or 'unknown'}]")
 
     # ------------------------------------------------------------------ #
     def on_fill(self, *, ticket: int, alert_id: str, direction: int,
@@ -73,8 +101,8 @@ class PositionNotifier:
                 instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲ LONG", "▼ SHORT")
         text = (
-            f"🎯 FILLED {arrow} {instrument}\n"
-            f"ticket {ticket} · alert {alert_id}\n"
+            f"🎯 FILLED {arrow} {_label(instrument)}\n"
+            f"ticket {_ticket(ticket)} · alert {_label(alert_id)}\n"
             f"entry {_fmt(fill_price)} · {_lots(volume)} lots\n"
             f"stop {_fmt(stop)}")
         return self._send(text, silent=True)
@@ -86,7 +114,8 @@ class PositionNotifier:
         arrow = _arrow(direction, "▲", "▼")
         pnl_s = _pnl(pnl_money)
         text = (
-            f"🔔 PARTIAL {arrow} {instrument} (ticket {ticket})\n"
+            f"🔔 PARTIAL {arrow} {_label(instrument)} "
+            f"(ticket {_ticket(ticket)})\n"
             f"banked {_lots(volume_closed)} lots @ {_fmt(fill_price)} · "
             f"{pnl_s}")
         return self._send(text, silent=True)
@@ -94,15 +123,17 @@ class PositionNotifier:
     def on_breakeven(self, *, ticket: int, direction: int,
                      instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲", "▼")
-        text = (f"🛡️ BREAKEVEN {arrow} {instrument} "
-                f"(ticket {ticket})\nstop moved to entry — risk off")
+        text = (f"🛡️ BREAKEVEN {arrow} {_label(instrument)} "
+                f"(ticket {_ticket(ticket)})\n"
+                "stop moved to entry — risk off")
         return self._send(text, silent=True)
 
     def on_trail(self, *, ticket: int, direction: int, new_stop: float,
                  locked_r: float, instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲", "▼")
         _lr = _fin(locked_r)
-        text = (f"🔒 TRAIL {arrow} {instrument} (ticket {ticket})\n"
+        text = (f"🔒 TRAIL {arrow} {_label(instrument)} "
+                f"(ticket {_ticket(ticket)})\n"
                 f"stop → {_fmt(new_stop)} · locking "
                 + (f"{_lr:.2f}R" if _lr is not None else "unknown R"))
         return self._send(text, silent=True)
@@ -114,21 +145,25 @@ class PositionNotifier:
         _p = _fin(pnl_money)
         icon = "⚪" if _p is None else "💰" if _p >= 0 else "💸"
         reason_txt = {"stop": "stopped", "trail": "trailed stop",
-                      "timeout": "time stop"}.get(reason, reason)
+                      "timeout": "time stop"}.get(
+                          reason if isinstance(reason, str) else "",
+                          _label(reason))
         pnl_s = _pnl(pnl_money)
         _r = _fin(r_net)
         text = (
-            f"{icon} CLOSED {arrow} {instrument} (ticket {ticket})\n"
+            f"{icon} CLOSED {arrow} {_label(instrument)} "
+            f"(ticket {_ticket(ticket)})\n"
             f"{reason_txt} @ {_fmt(exit_price)} · {pnl_s}"
             + (f" · {_r:+.2f}R" if _r is not None else " · R unknown")
-            + f" · held {hold_bars} bars")
+            + f" · held {_count(hold_bars)} bars")
         # closes buzz — the outcome is what the human waits for
         return self._send(text, silent=False)
 
     def on_broker_close(self, *, ticket: int, alert_id: str,
                         instrument: str = "XAUUSD") -> str:
         text = (
-            f"⚠️ POSITION GONE {instrument} (ticket {ticket}, "
-            f"alert {alert_id})\nclosed broker-side (SL/TP in the terminal) "
+            f"⚠️ POSITION GONE {_label(instrument)} "
+            f"(ticket {_ticket(ticket)}, "
+            f"alert {_label(alert_id)})\nclosed broker-side (SL/TP in the terminal) "
             f"— outcome is in the terminal history, not the journal")
         return self._send(text, silent=False)

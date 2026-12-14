@@ -44,11 +44,20 @@ class AlertAction(str, Enum):
     SKIP = "skip"
 
 
+def _bad_alert_id(alert_id) -> bool:
+    """Whitespace/NUL in an alert id: real ids (``XAU50412L``)
+    never carry them, and a padded/NUL id parses back as a
+    different alert than the button meant."""
+    return not isinstance(alert_id, str) or not alert_id \
+        or any(c.isspace() or c == "\x00" for c in alert_id)
+
+
 def make_callback_data(action: AlertAction, alert_id: str) -> str:
     # An empty/None/junk id once minted ``gs:skip:`` / ``gs:skip:None``
     # buttons that parse back as unknown alerts — refuse at build.
-    if not isinstance(alert_id, str) or not alert_id.strip():
-        raise ValueError(f"callback needs a real alert_id: {alert_id!r}")
+    if _bad_alert_id(alert_id):
+        raise ValueError(
+            f"callback needs a real alert_id: {str(alert_id)[:64]!r}")
     data = f"{CALLBACK_PREFIX}:{AlertAction(action).value}:{alert_id}"
     try:
         size = len(data.encode("utf-8"))
@@ -65,21 +74,29 @@ def parse_callback_data(data: str) -> tuple[AlertAction, str]:
     if not isinstance(data, str):
         # ValueError is the parse contract dispatch catches.
         raise ValueError(  # noqa: TRY004
-            f"not a GoldenSwing callback: {data!r}")
-    parts = data.split(":", 2)
-    if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
-        raise ValueError(f"not a GoldenSwing callback: {data!r}")
+            f"not a GoldenSwing callback: {str(data)[:64]!r}")
     try:
-        action = AlertAction(parts[1])
-    except ValueError:
-        raise ValueError(f"unknown callback action: {parts[1]!r}") from None
-    if not parts[2]:
-        raise ValueError("callback carries no alert_id")
-    try:
-        data.encode("utf-8")
+        size = len(data.encode("utf-8"))
     except UnicodeEncodeError:
         raise ValueError(
             "callback carries unsendable text") from None
+    if size > 64:
+        # Telegram caps callback_data at 64 bytes; anything
+        # longer did not come from a button we sent.  The echo
+        # is truncated — junk data must not ride back whole
+        # into replies/journals.
+        raise ValueError(
+            f"callback_data over 64 bytes: {data[:64]!r}")
+    parts = data.split(":", 2)
+    if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
+        raise ValueError(f"not a GoldenSwing callback: {data[:64]!r}")
+    try:
+        action = AlertAction(parts[1])
+    except ValueError:
+        raise ValueError(
+            f"unknown callback action: {parts[1][:32]!r}") from None
+    if _bad_alert_id(parts[2]):
+        raise ValueError("callback carries no usable alert_id")
     return action, parts[2]
 
 
@@ -131,9 +148,11 @@ class CallbackRegistry:
         except Exception:  # noqa: BLE001 — a junk mapping is unknown-alert
             alert = None
         if alert is None:
+            shown = alert_id if len(alert_id) <= 24 \
+                else alert_id[:24] + "…"
             return CallbackResult(
                 False, action, alert_id,
-                f"unknown alert {alert_id!r} (expired or not ours)")
+                f"unknown alert {shown!r} (expired or not ours)")
         if self._handler is None:
             return CallbackResult(
                 False, action, alert_id,
