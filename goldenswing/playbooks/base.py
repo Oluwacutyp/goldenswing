@@ -66,6 +66,25 @@ def _positive_price(value) -> float | None:
     return out if out is not None and out > 0 else None
 
 
+def sound_ohlc_frame(df) -> bool:
+    """A frame a playbook may scan: real DataFrame carrying all
+    four OHLC columns as numeric (never bool/text/object)
+    dtypes.  Anything else is corrupt input — absent, never a
+    crash and never a fabricated candidate.  Row-level NaN/inf
+    inside numeric columns stays the playbooks' own fail-closed
+    handling; this guards frame SHAPE only."""
+    if not isinstance(df, pd.DataFrame):
+        return False
+    for col in ("open", "high", "low", "close"):
+        if col not in df.columns:
+            return False
+        dtype = df[col].dtype
+        if pd.api.types.is_bool_dtype(dtype) \
+                or not pd.api.types.is_numeric_dtype(dtype):
+            return False
+    return True
+
+
 @dataclass
 class EngineContext:
     """Everything a playbook or the engine may read.  Built once per
@@ -89,8 +108,15 @@ class EngineContext:
         # reads as no bars, junk states as no states, and
         # years/balance fall back to their neutral defaults
         # (book_metrics / sizing read them directly).
-        if not isinstance(self.df, pd.DataFrame):
-            self.df = pd.DataFrame()
+        if not sound_ohlc_frame(self.df):
+            # Missing OHLC columns or bool/text/object prices:
+            # corrupt frame reads as no bars (playbooks scanning
+            # it raised KeyError/ValueError into containment).
+            # OHLC columns stay present so column-first scans
+            # read empty instead of KeyError.
+            self.df = pd.DataFrame(
+                {col: pd.Series(dtype=float)
+                 for col in ("open", "high", "low", "close")})
         if isinstance(self.states, tuple):
             self.states = list(self.states)
         elif not isinstance(self.states, list):

@@ -762,6 +762,8 @@ class _ObMidpointBase(_EarnerBase):
         # stop out; 400-bar horizon), not the unified next-bar one.
         out = super().candidates(ctx)
         frame = _norm(ctx.df)
+        if frame is None:
+            return out
         offset = max(0, len(frame) - SCAN_BARS)
         from .ob_definitions import simulate_setup
         for cand in out:

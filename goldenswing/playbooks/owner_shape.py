@@ -67,7 +67,7 @@ from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
-from .base import Candidate, EngineContext, Playbook
+from .base import Candidate, EngineContext, Playbook, sound_ohlc_frame
 from .macd_momentum import _ema
 from .owner_method import (
     Trigger,
@@ -540,9 +540,11 @@ class OwnerShapePlaybook(Playbook):
         The scan frame (``ctx.df``) is M15.  Without all three,
         candidates() returns [] — fail closed, labelled in the
         context description, never a guessed direction."""
-        self._m5_df = m5_df
-        self._h1_df = h1_df
-        self._h4_df = h4_df
+        # Degenerate threaded frames are absent (fail closed
+        # via frames_threaded), never a crash in the scan.
+        self._m5_df = m5_df if sound_ohlc_frame(m5_df) else None
+        self._h1_df = h1_df if sound_ohlc_frame(h1_df) else None
+        self._h4_df = h4_df if sound_ohlc_frame(h4_df) else None
 
     @property
     def frames_threaded(self) -> bool:
@@ -561,6 +563,9 @@ class OwnerShapePlaybook(Playbook):
             return []
         m15 = ctx.df
         if len(m15) < 211:
+            return []
+        if not isinstance(m15.index, pd.DatetimeIndex) \
+                and "time" not in m15.columns:
             return []
         m15_times = _times(m15)
         atr = atr_series(m15["high"].to_numpy(float),
