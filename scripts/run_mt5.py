@@ -1489,11 +1489,14 @@ def _terminate_pids(pids, run, expected_rows=None,
 
 def _script_path_from_cmdline(cmdline: str) -> str | None:
     """The script-path token of a run_mt5.py cmdline, or None when no
-    token's last path component is run_mt5.py. Tokens split on
-    whitespace with surrounding quotes stripped; components split
-    on both separators so a Windows cmdline parses on any box."""
-    for token in (cmdline or "").split():
-        token = token.strip("\"'")
+    token's last path component is run_mt5.py. Quoted spans stay
+    whole (a checkout under a path with spaces split into
+    fragments and read as a foreign copy — never cleared, a
+    duplicate trader); components split on both separators so a
+    Windows cmdline parses on any box."""
+    for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'|(\S+)',
+                         cmdline or ""):
+        token = next(g for g in m.groups() if g is not None)
         last = token.replace("\\", "/").rsplit("/", 1)[-1]
         if last == _ENGINE_SCRIPT:
             return token
@@ -2786,7 +2789,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     if ENGINE_CHILD_FLAG in argv:
-        engine_argv = [a for a in argv if a != ENGINE_CHILD_FLAG]
+        engine_argv = [a for a in argv
+                       if a not in (ENGINE_CHILD_FLAG, "--detach")]
         return _run_engine(engine_argv)
     # Validate the engine argv up front (legacy supervisor
     # flags and --detach are supervisor-fate, not engine args):
@@ -2809,6 +2813,11 @@ def main(argv: list[str] | None = None) -> int:
               "RDP console; console output now in "
               f"{console_log}", flush=True)
         return 0
+    # --detach is supervisor-fate, never an engine arg: when
+    # GS_MT5_DETACHED leaked into the session the flag survived
+    # into the child argv and the engine argparse died on it,
+    # rapid-looping to give-up.  Strip unconditionally here.
+    argv = [a for a in argv if a != "--detach"]
     _self_install_autostart(_journal_dir_from_argv(list(argv)))
     return _supervise(list(argv))
 

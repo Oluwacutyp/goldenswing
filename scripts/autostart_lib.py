@@ -192,8 +192,13 @@ def query_ps(spec: TaskSpec) -> str:
         f"{_ps_quote(spec.name)} -ErrorAction SilentlyContinue; "
         "if ($null -eq $t) { 'MISSING' } else { "
         '$a = $t.Actions[0]; '
+        "$rep = ($t.Triggers | Where-Object "
+        "{ $_.Repetition.Interval } | Select-Object -First 1)"
+        ".Repetition.Interval; "
         '"$($a.Execute)|$($a.Arguments)'
+        '|wd=$($a.WorkingDirectory)'
         '|triggers=$(@($t.Triggers).Count)'
+        '|rep=$rep'
         '|logon=$($t.Principal.LogonType)'
         '|runlevel=$($t.Principal.RunLevel)'
         '|instances=$($t.Settings.MultipleInstances)" }')
@@ -201,7 +206,9 @@ def query_ps(spec: TaskSpec) -> str:
 
 def expected_action_line(spec: TaskSpec) -> str:
     return (f"{spec.python}|{spec.arguments}"
-            "|triggers=3|logon=S4U|runlevel=Highest"
+            f"|wd={spec.working_dir}"
+            f"|triggers=3|rep=PT{WATCHDOG_MINUTES}M"
+            "|logon=S4U|runlevel=Highest"
             "|instances=IgnoreNew")
 
 

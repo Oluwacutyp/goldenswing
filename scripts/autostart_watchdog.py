@@ -253,7 +253,9 @@ def scan_processes(runner=lib.run_ps,
             "cmdline": raw.replace(b"\0", b" ").decode(
                 "utf-8", "replace").strip(),
             "created": None})
-    return procs
+    # Same rule as the Windows scan: an empty table is a failed
+    # scan (UNKNOWN), never proof everything is dead.
+    return procs or None
 
 
 def _parse_time(text) -> float | None:
@@ -273,19 +275,33 @@ def _parse_time(text) -> float | None:
         return None
 
 
+def _cmdline_tokens(cmdline: str) -> list[str]:
+    """Whitespace tokens with quoted spans kept whole: a checkout
+    under a path with spaces ("C:\\golden swing\\...") split into
+    fragments no regex could reassemble — a foreign copy read as
+    this copy (watchdog never started ours) and ours could read
+    foreign.  Quotes are stripped from the token."""
+    tokens = []
+    for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'|(\S+)',
+                         cmdline or ""):
+        tokens.append(next(g for g in m.groups()
+                           if g is not None))
+    return tokens
+
+
 def _gs_foreign_copy(cmdline: str, repo: Path) -> bool:
     """True when the cmdline carries an ABSOLUTE run_mt5.py path
     from a different checkout.  Relative/bare spellings are this
     copy (manual start from the repo root)."""
-    c = _norm(cmdline)
-    m = re.search(
-        r"(?:^|[\s\"'])([a-z]:/[^\"'\s]*run_mt5\.py"
-        r"|/[^\"'\s]*run_mt5\.py)", c)
-    if not m:
-        return False
-    script = m.group(1)
     own = _norm(str(repo / "scripts" / "run_mt5.py"))
-    return script != own
+    for token in _cmdline_tokens(cmdline):
+        script = _norm(token)
+        if script.rsplit("/", 1)[-1] != "run_mt5.py":
+            continue
+        if re.match(r"^[a-z]:/", script) or script.startswith("/"):
+            return script != own
+        return False
+    return False
 
 
 def _clean_procs(procs) -> list[dict] | None:
@@ -436,8 +452,32 @@ def tick_lock(journal_dir: Path, name: str):
             if 0 <= age <= LOCK_STALE_S:
                 yield False
                 return
+            # Break by RENAME, never unlink: two ticks breaking
+            # the same stale lock both unlinked — the second
+            # unlink deleted the first tick's FRESH lock and
+            # both held it (duplicate start race).  Rename moves
+            # exactly one lock file; if the moved file turns out
+            # fresh, it was a competitor's new lock — restore it
+            # and lose.
+            trash = journal_dir / (
+                f"autostart_{safe}.{os.getpid()}.stale")
+            try:
+                os.rename(lock, trash)
+            except OSError:
+                continue
+            try:
+                moved_age = time.time() - trash.stat().st_mtime
+            except OSError:
+                moved_age = LOCK_STALE_S + 1
+            if 0 <= moved_age <= LOCK_STALE_S:
+                with contextlib.suppress(OSError):
+                    os.link(trash, lock)
+                with contextlib.suppress(OSError):
+                    trash.unlink()
+                yield False
+                return
             with contextlib.suppress(OSError):
-                lock.unlink()
+                trash.unlink()
         except OSError:
             yield False
             return
@@ -593,6 +633,18 @@ def check_and_start(name: str, alive, argv: list[str],
             lib.journal(journal_dir,
                         f"{name}: alive — {evidence or 'liveness confirmed'}")
             return "alive"
+        if name == "GoldenSwing" and (
+                Path(journal_dir) / "mt5_KILL").exists():
+            # Owner's kill switch is a STICKY stop: the engine
+            # refuses to start while it exists, and the 5-minute
+            # tick resurrecting the supervisor forever was churn
+            # against the owner's stop.  Removing the file is
+            # the resume; the next tick starts it.
+            lib.journal(journal_dir,
+                        f"{name}: kill switch present "
+                        f"(mt5_KILL) — owner stop is sticky, "
+                        f"not starting")
+            return "stopped"
         if isinstance(now, bool) \
                 or not isinstance(now, (int, float)) \
                 or not math.isfinite(now) or now <= 0:
