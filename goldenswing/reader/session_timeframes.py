@@ -313,8 +313,20 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
             return pd.DatetimeIndex([])
     if idx.tz is None:
         idx = idx.tz_localize(UTC)
-    return (idx.tz_convert(NEW_YORK) + pd.Timedelta(hours=6)) \
-        .normalize().tz_localize(None)
+    # perf11: int64-ns arithmetic for (NY wall + 6h) floored to
+    # the day — normalize() on a tz-aware index was the featurize
+    # profile's pandas root (15 calls per 3-TF featurize).
+    # Floor division floors toward -inf exactly as normalize
+    # does (pre-1970 included); NaT's iNaT sentinel is restored
+    # after the arithmetic, which would otherwise shift it.
+    ny_ns = idx.tz_convert(NEW_YORK).tz_localize(None).asi8
+    day_ns = 86_400_000_000_000
+    keys = (ny_ns + 6 * 3_600_000_000_000) // day_ns * day_ns
+    if idx.hasnans:
+        keys = keys.copy()
+        keys[ny_ns == np.iinfo(np.int64).min] = \
+            np.iinfo(np.int64).min
+    return pd.DatetimeIndex(keys)
 
 
 def trading_day_ids(index) -> np.ndarray:

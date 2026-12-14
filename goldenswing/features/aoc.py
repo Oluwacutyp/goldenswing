@@ -619,41 +619,87 @@ def compute(df, states, cfg: FeatureConfig,
             levels = sorted(_harvest_tuples(
                 s, feature_sets[t], cfg, t,
                 rec_cache, tpl_caches, rec_list))
+            # perf11: sw/cw accumulated during the sweep with
+            # Neumaier compensation — CPython 3.12 sum() over
+            # floats is exactly this algorithm (verified vs
+            # sum() on randomized terms), so the totals are
+            # bit-identical without two listcomps + a members
+            # slice per cluster.  A non-finite term/total (inf
+            # weight overflow) marks the cluster dirty and the
+            # close falls back to the original sum() verbatim.
+            # cand carries (start, end) indices; members slice
+            # only for zones surviving truncation.
             start = 0
             first = last = 0.0
             mask = 0
+            sw_t = sw_c = cw_t = cw_c = 0.0
+            dirty = False
             for i, m in enumerate(levels):
                 price = m[0]
                 if i > start and price - last <= tol \
                         and price - first <= max_span:
                     mask |= m[5]
                     last = price
+                else:
+                    if i > start and \
+                            mask.bit_count() >= min_families:
+                        if dirty:
+                            members = levels[start:i]
+                            sw = sum([x[2] * x[3]
+                                      for x in members])
+                            cw = sum([x[2] * x[3] * x[0]
+                                      for x in members])
+                        else:
+                            sw = sw_t + sw_c
+                            cw = cw_t + cw_c
+                        bottom, top = levels[start][0], last
+                        cand.append(
+                            (sw, cw / sw if sw > 0 else bottom,
+                             top, bottom, mask, start, i))
+                    start = i
+                    first = last = price
+                    mask = m[5]
+                    sw_t = sw_c = cw_t = cw_c = 0.0
+                    dirty = False
+                w = m[2] * m[3]
+                cwt = w * price
+                if not (isfinite(w) and isfinite(cwt)):
+                    dirty = True
                     continue
-                if i > start and mask.bit_count() >= min_families:
-                    members = levels[start:i]
+                tt = sw_t + w
+                if abs(sw_t) >= abs(w):
+                    sw_c += (sw_t - tt) + w
+                else:
+                    sw_c += (w - tt) + sw_t
+                sw_t = tt
+                tt = cw_t + cwt
+                if abs(cw_t) >= abs(cwt):
+                    cw_c += (cw_t - tt) + cwt
+                else:
+                    cw_c += (cwt - tt) + cw_t
+                cw_t = tt
+                if not (isfinite(sw_t) and isfinite(cw_t)):
+                    dirty = True
+            if levels and mask.bit_count() >= min_families:
+                if dirty:
+                    members = levels[start:]
                     sw = sum([x[2] * x[3] for x in members])
                     cw = sum([x[2] * x[3] * x[0]
                               for x in members])
-                    bottom, top = members[0][0], members[-1][0]
-                    cand.append((sw, cw / sw if sw > 0 else bottom,
-                                 top, bottom, mask, members))
-                start = i
-                first = last = price
-                mask = m[5]
-            if levels and mask.bit_count() >= min_families:
-                members = levels[start:]
-                sw = sum([x[2] * x[3] for x in members])
-                cw = sum([x[2] * x[3] * x[0] for x in members])
-                bottom, top = members[0][0], members[-1][0]
+                else:
+                    sw = sw_t + sw_c
+                    cw = cw_t + cw_c
+                bottom, top = levels[start][0], last
                 cand.append((sw, cw / sw if sw > 0 else bottom,
-                             top, bottom, mask, members))
+                             top, bottom, mask, start,
+                             len(levels)))
         cand.sort(key=_SCORE_OF, reverse=True)
         cand = cand[:max_zones] if max_zones > 0 else []
         zones = [AOCZone(center, top, bottom, top - bottom,
                          family_tuples[mask], sw,
                          tuple(AOCMember(m[4], m[0], m[2], m[3])
-                               for m in members))
-                 for sw, center, top, bottom, mask, members
+                               for m in levels[lo:hi]))
+                 for sw, center, top, bottom, mask, lo, hi
                  in cand]
         close = s.close if isfinite(s.close) else float("nan")
         # Nearest above/below in one pass (perf4): strict

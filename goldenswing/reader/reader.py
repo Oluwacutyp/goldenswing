@@ -776,18 +776,30 @@ class MarketReader:
         # of two generator scans feeding the sort.
         _above_c: list = []
         _below_c: list = []
-        for p in pools:
-            if getattr(p, "swept_at", None) is None \
-                    and getattr(p, "cleared_at", None) is None \
-                    and isinstance(getattr(p, "price", None),
-                                   (int, float)) \
-                    and math.isfinite(p.price) \
-                    and isinstance(close, (int, float)) \
-                    and math.isfinite(close):
-                if p.price > close:
-                    _above_c.append(p)
-                elif p.price < close:
-                    _below_c.append(p)
+        # perf11: close verdict hoisted (it was re-checked per
+        # pool); direct attrs with the getattr shape as the
+        # junk fallback — identical partition either way.
+        if isinstance(close, (int, float)) \
+                and math.isfinite(close):
+            _isfinite = math.isfinite
+            for p in pools:
+                try:
+                    if p.swept_at is not None \
+                            or p.cleared_at is not None:
+                        continue
+                    price = p.price
+                except AttributeError:
+                    if getattr(p, "swept_at", None) is not None \
+                            or getattr(p, "cleared_at",
+                                       None) is not None:
+                        continue
+                    price = getattr(p, "price", None)
+                if isinstance(price, (int, float)) \
+                        and _isfinite(price):
+                    if price > close:
+                        _above_c.append(p)
+                    elif price < close:
+                        _below_c.append(p)
         # perf10: sorted()[:6] is exactly nsmallest(6) /
         # nlargest(6) (documented equivalence, stable ties)
         # and measurably faster at pool-candidate sizes.

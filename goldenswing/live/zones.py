@@ -199,6 +199,14 @@ def _finite(x) -> bool:
         return False
 
 
+# perf11: swing_ts strings repeat across every score refresh;
+# pd.Timestamp(str) parsing was half of _age_d1's cost.  Bounded
+# parse cache (cleared wholesale at the cap — values identical,
+# Timestamps immutable).  Only plain strings cache; every other
+# shape keeps the original conversion path.
+_AGE_PARSE_CACHE: dict = {}
+
+
 def _age_d1(swing_ts, now_ts) -> float:
     """Zone age in days from swing timestamp to ``now_ts``.
 
@@ -208,7 +216,16 @@ def _age_d1(swing_ts, now_ts) -> float:
     never reads as fresh.
     """
     try:
-        delta = pd.Timestamp(now_ts) - pd.Timestamp(swing_ts)
+        if type(swing_ts) is str:
+            swing = _AGE_PARSE_CACHE.get(swing_ts)
+            if swing is None:
+                swing = pd.Timestamp(swing_ts)
+                if len(_AGE_PARSE_CACHE) >= 8192:
+                    _AGE_PARSE_CACHE.clear()
+                _AGE_PARSE_CACHE[swing_ts] = swing
+        else:
+            swing = pd.Timestamp(swing_ts)
+        delta = pd.Timestamp(now_ts) - swing
         age = float(delta.total_seconds() / 86400.0)
     except Exception:
         return math.inf
@@ -585,11 +602,16 @@ def _score_index_window(state, zone) -> _PreparedOthers:
     hi = bisect.bisect_right(levels, zone.level + bound)
     out = _PreparedOthers()
     append = out.append
+    # perf11: levels built in the same pass (identical list to
+    # the post listcomp over out) instead of a second walk.
+    levels_out: list = []
+    levels_append = levels_out.append
     for level, _seq, other, o_atr, o_tf in \
             state["entries"][lo:hi]:
         if other.status in ("active", "noise"):
             append((other, level, o_atr, o_tf))
-    out.levels = [e[1] for e in out]
+            levels_append(level)
+    out.levels = levels_out
     out.max_atr = state["max_atr"]
     return out
 
@@ -1307,9 +1329,7 @@ class ZoneStore:
                 # 1) Swing confirmed at q = p-3 (3 bars closed
                 # after it).  Insert + apply bars q+1..p.
                 q = p - 3
-                swing_ts = ctx["iso"].get(q)
-                if swing_ts is None:
-                    swing_ts = ctx["iso"][q] = _ts_iso(frame.index[q])
+                swing_ts = ctx["iso_list"][q]
                 if (swing_mark is None or swing_ts > swing_mark) \
                         and swings.get(q) is not None:
                     side, price = swings[q]
@@ -1547,13 +1567,20 @@ class ZoneStore:
         raw_tr = np.maximum(
             high - low,
             np.maximum(np.abs(high - prev), np.abs(low - prev)))
+        # perf11: ts/iso precomputed once per TF — compute()
+        # reads swing_ts for nearly every bar and _bar_at_ctx
+        # boxed frame.index[p] twice per touched bar (47k
+        # Timestamp boxings per seed).  Iteration boxes each
+        # stamp once; values identical to index[p] / _ts_iso.
+        ts_list = list(frame.index)
         ctx = {
             "open": ohlc[:, 0].tolist(),
             "high": high.tolist(),
             "low": low.tolist(),
             "close": close.tolist(),
             "index": frame.index,
-            "iso": {},
+            "ts": ts_list,
+            "iso_list": [_ts_iso(ts) for ts in ts_list],
             "atr": atr_series(high, low, close),
             "raw_tr": raw_tr,
             "volume": None,
@@ -1570,10 +1597,7 @@ class ZoneStore:
 
     @staticmethod
     def _bar_at_ctx(ctx, p: int) -> dict:
-        ts_iso = ctx["iso"].get(p)
-        if ts_iso is None:
-            ts_iso = ctx["iso"][p] = _ts_iso(ctx["index"][p])
-        return {"ts": ctx["index"][p], "ts_iso": ts_iso,
+        return {"ts": ctx["ts"][p], "ts_iso": ctx["iso_list"][p],
                 "high": ctx["high"][p], "low": ctx["low"][p],
                 "close": ctx["close"][p]}
 
