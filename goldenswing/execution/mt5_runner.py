@@ -11009,7 +11009,17 @@ class MT5Runner:
         # Protection retry: any live position still missing SL/TP
         # (manual, naked adoption, foreign symbol, earlier modify
         # rejected / ATR unavailable) is re-attempted here with
-        # journaled backoff — never left naked silently.
+        # journaled backoff — never left naked silently.  Re-read
+        # broker truth first: adoption above may have just placed
+        # SL/TP, and the pre-adoption snapshot would re-send the
+        # same modify + alert (rehearse2 2026-12-14).
+        try:
+            live = {p.ticket: p
+                    for p in self.executor.positions()}
+        except Exception as exc:  # noqa: BLE001 - named, guarded
+            self.journal.log_note(
+                f"mt5 reconcile: protection re-read failed: {exc}"
+                " — stale snapshot + healed rows still guard")
         for ticket, pos in live.items():
             if self._position_needs_protection(pos):
                 self._protect_broker_position(pos, price, "reconcile")
@@ -11439,11 +11449,13 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5: leg store failed for ticket {ticket}: {exc}")
         try:
-            balance = float(self.feed.account_state().get("balance", 0.0)) \
-                if self.feed is not None else 0.0
+            _acct = self.feed.account_state() \
+                if self.feed is not None else {}
+            balance = float(_acct.get("balance", 0.0))
             if balance > 0:
                 self.guards.record_partial(
-                    None if leg is None else float(leg), balance)
+                    None if leg is None else float(leg), balance,
+                    equity=_acct.get("equity"))
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: partial P&L not booked for ticket {ticket}: "
@@ -11763,11 +11775,13 @@ class MT5Runner:
         # paper CloseRecord does); the ledger increment here is
         # the remainder, so both surfaces reconcile to the total.
         try:
-            balance = float(self.feed.account_state().get("balance", 0.0))
+            _acct = self.feed.account_state()
+            balance = float(_acct.get("balance", 0.0))
             if balance > 0:
                 self.guards.record_outcome(
                     None if remainder_pnl is None
-                    else float(remainder_pnl), balance)
+                    else float(remainder_pnl), balance,
+                    equity=_acct.get("equity"))
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: risk outcome not booked for ticket {ticket}: "
@@ -25246,6 +25260,13 @@ class MT5Runner:
                 sig.desk_decision = _desk_decision.decision
                 sig.desk_reason = _desk_decision.reason
                 sig.desk_risk_class = _desk_decision.risk.risk_class
+                # Counter for _order_outcome: without it a desk
+                # refusal classified order.unclassified even
+                # though the journal/missed record named it
+                # (rehearse2 2026-12-14).
+                _desk_key = ("gate_desk_"
+                             + _desk_decision.decision.lower())
+                stats[_desk_key] = stats.get(_desk_key, 0) + 1
                 self._record_blocked(
                     f"desk {_desk_decision.decision.lower()}: "
                     f"{_desk_decision.reason} "
@@ -27203,6 +27224,16 @@ class MT5Runner:
                 f"raised {type(exc).__name__}: {exc} — retrying")
         if result is not None and getattr(result, "ok", False):
             state.pop(ticket, None)
+            # Heal the caller's snapshot: executor.positions()
+            # builds fresh objects, so _reconcile's protection-
+            # retry loop read the stale pre-modify row and sent
+            # the SAME modify + alert twice in one reconcile
+            # (rehearse2 2026-12-14).
+            try:
+                pos.sl = float(sl)
+                pos.tp = float(tp)
+            except (AttributeError, TypeError):
+                pass  # frozen row: retry loop re-reads broker
             self.tick_manager.set_protection(ticket, sl=float(sl),
                                              tp=float(tp))
             self.journal.log_note(
@@ -28322,6 +28353,11 @@ class MT5Runner:
                         "gate_cap_hourly": "path.trade_cap",
                         "gate_duplicate": "order.duplicate_trigger",
                         "gate_bad_clock": "gate.data",
+                        "gate_desk_reject": "desk.reject",
+                        "gate_desk_hold": "desk.hold",
+                        "gate_desk_absorbed": "desk.absorbed",
+                        "gate_desk_conflict_lost":
+                            "desk.conflict_lost",
                         "gate_r_floor": "risk.r_floor"}.get(
                             key, "order.unclassified")
                 return "refused_in_order_path", code
@@ -32736,10 +32772,21 @@ class MT5Runner:
             _eq = acct.get("equity") if isinstance(acct, dict) else None
             if isinstance(_eq, (int, float)) \
                     and not isinstance(_eq, bool):
-                self.guards.note_equity(float(_eq))
-                _note = self.guards.state.get("halt_cleared_note")
-                if _note:
-                    self.journal.log_note(f"mt5: {_note}")
+                _bal = acct.get("balance") \
+                    if isinstance(acct, dict) else None
+                _cleared = self.guards.note_equity(
+                    float(_eq),
+                    balance=float(_bal) if isinstance(
+                        _bal, (int, float))
+                    and not isinstance(_bal, bool) else None)
+                # Journal the clear only when THIS startup
+                # cleared it — a stale note re-journaled on every
+                # restart reads as a fresh recovery each time.
+                if _cleared:
+                    _note = self.guards.state.get(
+                        "halt_cleared_note")
+                    if _note:
+                        self.journal.log_note(f"mt5: {_note}")
             gstate = self.guards.state
             recipients: list[str] = []
             for s in self.senders:

@@ -751,9 +751,14 @@ class RiskGuards:
                 False, "new_position flag unreadable — new risk refused")
         if balance <= 0:
             return GuardDecision(False, f"balance must be positive (got {balance})")
+        # Balance anchors a fresh day BEFORE equity is observed:
+        # anchoring on floating equity at an arbitrary restart
+        # moment (manual trade in profit) made a mere retrace to
+        # balance a fabricated drawdown halt (rehearse2
+        # 2026-12-14).  Equity observes/clears; balance anchors.
+        self.note_balance(balance)
         if equity is not None and _finite_num(equity) and equity > 0:
             self.note_equity(equity)
-        self.note_balance(balance)
         st = self._state
         # Live floating drawdown (risk lane 2026-12-12): the halt
         # previously latched only on close/partial, so equity could
@@ -917,23 +922,35 @@ class RiskGuards:
         return " — ".join(parts)
 
     @_locked
-    def note_equity(self, equity: float) -> None:
-        """Feed live equity: anchors a fresh day on EQUITY (the
-        account value incl. floating P/L), observes peak
-        drawdown, and clears a recovered drawdown latch — so
-        startup preflight after a recovery no longer reports a
-        stale latch while the account is in profit."""
+    def note_equity(self, equity: float,
+                    balance: float | None = None) -> bool:
+        """Feed live equity: observes peak drawdown and clears a
+        recovered drawdown latch — so startup preflight after a
+        recovery no longer reports a stale latch while the
+        account is in profit.  A fresh day anchors on BALANCE
+        when it is known: anchoring on floating equity captured
+        at an arbitrary restart moment (manual trade in profit,
+        equity 56.14 vs balance 24.70) made the trade merely
+        retracing to balance a fabricated 56% drawdown halt
+        (rehearse2 2026-12-14).  Equity alone anchors only when
+        no balance read exists.  Returns True iff THIS call
+        cleared the latch, so callers journal the clear once —
+        never re-journal a stale halt_cleared_note per restart."""
         self._roll_periods()
         if not _finite_num(equity) or equity <= 0:
-            return  # degenerate read is absent, never a clear
+            return False  # degenerate read is absent, never a clear
         if self._state["day_start_balance"] is None:
-            self._state["day_start_balance"] = float(equity)
-        self._maybe_clear_recovery(float(equity))
+            anchor = balance if _finite_num(balance) \
+                and balance > 0 else equity
+            self._state["day_start_balance"] = float(anchor)
+        cleared = self._maybe_clear_recovery(float(equity))
         self._save()
+        return cleared
 
     @_locked
     def record_partial(self, pnl_money: float | None,
-                       balance: float) -> None:
+                       balance: float,
+                       equity: float | None = None) -> None:
         """Book one partial leg's realised P&L into day/week
         totals.  NOT a closed trade: trades_today and the
         consecutive-loss streak are untouched (the position is
@@ -957,17 +974,31 @@ class RiskGuards:
         else:
             st["day_realized"] += pnl_money
             st["week_realized"] += pnl_money
-        self._observe(balance)
-        reason = self._drawdown_reason(balance)
+        # Recovery clears only on supplied live EQUITY (rehearse2
+        # 2026-12-14): a balance-only outcome (paper/confluence
+        # simulated balance) may latch a realised breach but must
+        # never clear a live latch — the fabricated recovery
+        # intel3 closed in check_new_trade was still open here.
+        current, equity_known = self._outcome_current(balance,
+                                                      equity)
+        self._observe(current, record_equity=equity_known)
+        reason = self._drawdown_reason(current)
         if reason:
             self._latch([reason], ["drawdown"])
-        else:
-            self._maybe_clear_recovery(balance)
+        elif equity_known:
+            self._maybe_clear_recovery(current)
         self._save()
+
+    @staticmethod
+    def _outcome_current(balance, equity):
+        if _finite_num(equity) and equity > 0:
+            return float(equity), True
+        return balance, False
 
     @_locked
     def record_outcome(self, pnl_money: float | None,
-                       balance: float) -> None:
+                       balance: float,
+                       equity: float | None = None) -> None:
         """Book one closed trade's realised P/L.  Trips (and latches)
         the halt when the daily drawdown or the consecutive-loss
         limit is breached.  ``pnl_money=None`` is UNKNOWN money:
@@ -1006,7 +1037,9 @@ class RiskGuards:
         # allowance) is unchanged — and unlike the drawdown halt it
         # is NOT cleared by the day roll, which is why the latched
         # causes are recorded alongside the reason.
-        reason = self._drawdown_reason(balance)
+        current, equity_known = self._outcome_current(balance,
+                                                      equity)
+        reason = self._drawdown_reason(current)
         if reason:
             reasons.append(reason)
             causes.append("drawdown")
@@ -1015,11 +1048,13 @@ class RiskGuards:
             reasons.append(f"{st['consecutive_losses']} consecutive losses "
                            f"(limit {limit})")
             causes.append("consecutive_losses")
-        self._observe(balance)
+        self._observe(current, record_equity=equity_known)
         if reasons:
             self._latch(reasons, causes)
-        else:
-            self._maybe_clear_recovery(balance)
+        elif equity_known:
+            # Balance-only outcomes never clear (see
+            # record_partial): simulated money is not recovery.
+            self._maybe_clear_recovery(current)
         self._save()
 
     @_locked

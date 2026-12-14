@@ -65,7 +65,10 @@ def _sig(direction, entry, stop, target, score):
     return SimpleNamespace(
         direction=direction, score=score, entry_ref=entry,
         invalidation=stop,
-        targets=[target, entry + direction * abs(entry - stop) * 2.2],
+        # Ladder advances past tp1 (one more R): entry +/- 2.2R
+        # sat NEARER than tp1 for these geometries and the desk
+        # rightly rejects a degenerate ladder (intel3).
+        targets=[target, target + direction * abs(entry - stop)],
         atr=5.0, index=100, timestamp=_BAR)
 
 
