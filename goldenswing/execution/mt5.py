@@ -641,9 +641,32 @@ class MT5Executor(Executor):
                 open_time=getattr(p, "time", None), risk_money=risk))
         return out
 
+    def _round_prices(self, request: dict) -> dict:
+        """Round price/sl/tp to the symbol's digits at the send
+        boundary.  Computed geometry carries float-artifact tails
+        (tp 3690.5699999999997, tick bid 3738.1600000000003 on
+        XAUUSDm digits=3); the terminal's price grid is the
+        symbol's digits, and an off-grid price is an invalid
+        argument / invalid price waiting for a stricter broker.
+        Total: an unreadable spec leaves the request untouched —
+        rounding must never break the order path."""
+        try:
+            info = self._lib().symbol_info(request.get("symbol"))
+            digits = _integral(getattr(info, "digits", None))
+        except Exception:  # noqa: BLE001 — spec unreadable
+            digits = None
+        if digits is None or not 0 <= digits <= 8:
+            return request
+        out = dict(request)
+        for field in ("price", "sl", "tp", "stoplimit"):
+            value = out.get(field)
+            if _finite_positive(value):
+                out[field] = round(float(value), digits)
+        return out
+
     def _send_with_fillings(self, base: dict) -> OrderResult:
-        base = dict(base, comment=safe_order_comment(
-            base.get("comment")))
+        base = self._round_prices(dict(
+            base, comment=safe_order_comment(base.get("comment"))))
         mt5 = self._lib()
         last: OrderResult | None = None
         for filling in self._filling_modes(base["symbol"]):
@@ -959,6 +982,7 @@ class MT5Executor(Executor):
             "type_filling": mt5.ORDER_FILLING_RETURN,
         }
         base["comment"] = safe_order_comment(base.get("comment"))
+        base = self._round_prices(base)
         try:
             res = mt5.order_send(base)
         except Exception as exc:  # noqa: BLE001 — unknown outcome
@@ -1165,6 +1189,7 @@ class MT5Executor(Executor):
                   else (existing_tp
                         if _finite_positive(existing_tp) else 0.0),
         }
+        request = self._round_prices(request)
         try:
             res = mt5.order_send(request)
         except Exception as exc:  # noqa: BLE001 — unknown outcome
