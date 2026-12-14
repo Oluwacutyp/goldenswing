@@ -361,6 +361,12 @@ def drawdown_snapshot(*, day_start_balance: float | None, balance: float,
         return {"drawdown_pct": None, "distance_pct": None,
                 "breached": False}
     dd = (day_start_balance - balance) / day_start_balance
+    if not math.isfinite(dd):
+        # Overflow arithmetic (denormal anchor, huge negative
+        # balance) is absent percentages, never inf in /health;
+        # the breach verdict itself still stands (risk4).
+        return {"drawdown_pct": None, "distance_pct": None,
+                "breached": dd >= limit}
     return {"drawdown_pct": dd, "distance_pct": limit - dd,
             "breached": dd >= limit}
 
@@ -414,7 +420,13 @@ class RiskGuards:
         return trading_day() or datetime.now(timezone.utc).date()
 
     def _cfg(self) -> RiskConfig:
-        return self.cfg.sanitized()
+        # cfg replaced with None/junk after construction (or a
+        # field deleted) must never crash the order path: the
+        # calibrated defaults bind (risk4).
+        try:
+            return self.cfg.sanitized()
+        except Exception:  # noqa: BLE001 - unreadable config
+            return RiskConfig()
 
     def _latch(self, reasons: list, causes: list) -> None:
         """Latch a halt, MERGING causes into an existing halt.
@@ -606,6 +618,16 @@ class RiskGuards:
                         state["halt_reason"] = (
                             "halt causes unreadable at load — "
                             "fail closed")
+        if not state["halted"] \
+                and state["halt_causes"] == ["state_corrupt"]:
+            # A corrupt-state cause on record with the halt flag
+            # off is an inconsistent file: unknown halt status
+            # fails closed, never open (risk4).
+            state["halted"] = True
+            if not state["halt_reason"]:
+                state["halt_reason"] = (
+                    "risk state corrupt at load — halt status "
+                    "unknown, fail closed")
         if not state["halted"] and state["halt_causes"] \
                 and state["halt_causes"] != ["state_corrupt"]:
             # Causes/reason without a halt are stale display
@@ -944,7 +966,9 @@ class RiskGuards:
                 _finite_num(balance):
             dd = (start - balance) / start
             if dd >= limit:
-                return (f"daily drawdown hit ({dd:.1%} from day start "
+                shown = f"{dd:.1%}" if math.isfinite(dd) \
+                    else f"past {limit:.0%}"
+                return (f"daily drawdown hit ({shown} from day start "
                         f"{start:.2f} >= {limit:.0%})")
         return ""
 
@@ -1019,9 +1043,10 @@ class RiskGuards:
         parts = [f"risk halt latched: {st['halt_reason']}"]
         if _finite_num(cur) and _finite_num(start) and start > 0:
             dd = (start - cur) / start
+            shown = f"{dd:.1%}" if math.isfinite(dd) else "unknown"
             parts.append(
                 f"equity {cur:.2f}, day start {start:.2f}, "
-                f"current drawdown {dd:.1%}, peak drawdown "
+                f"current drawdown {shown}, peak drawdown "
                 f"{float(st.get('peak_drawdown_pct') or 0):.1%}")
         if "drawdown" in (st.get("halt_causes") or []):
             parts.append(
@@ -1049,6 +1074,16 @@ class RiskGuards:
         self._roll_periods()
         if not _finite_num(equity) or equity <= 0:
             return False  # degenerate read is absent, never a clear
+        # Inflated equity (cents/unit error) is a broken read,
+        # uniformly with check_new_trade (exec4 closed check
+        # only; risk4): >20x the corroborating balance — or the
+        # day anchor when no balance read exists — never clears
+        # a latch and never anchors/observes as recovery.
+        corroboration = balance if _finite_num(balance) \
+            and balance > 0 else self._state.get("day_start_balance")
+        if _finite_num(corroboration) and corroboration > 0 \
+                and equity > 20.0 * corroboration:
+            return False
         if self._state["day_start_balance"] is None:
             anchor = balance if _finite_num(balance) \
                 and balance > 0 else equity
@@ -1124,10 +1159,19 @@ class RiskGuards:
             self._maybe_clear_recovery(current)
         self._save()
 
-    @staticmethod
-    def _outcome_current(balance, equity):
+    def _outcome_current(self, balance, equity):
+        # Same inflated-equity rule as check/note_equity (risk4):
+        # equity >20x the balance (or day anchor) is a broken
+        # read — the balance leg is judged instead, so it can
+        # neither clear a latch nor prevent one.
         if _finite_num(equity) and equity > 0:
-            return float(equity), True
+            corroboration = balance if _finite_num(balance) \
+                and balance > 0 else \
+                self._state.get("day_start_balance")
+            if not (_finite_num(corroboration)
+                    and corroboration > 0
+                    and equity > 20.0 * corroboration):
+                return float(equity), True
         return balance, False
 
     @_locked

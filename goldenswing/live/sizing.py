@@ -106,6 +106,14 @@ def D(x) -> Decimal:
         raise ValueError(f"not a sizing number: {x!r}") from exc
     if not out.is_finite():
         raise ValueError(f"non-finite sizing number: {x!r}")
+    # Past float range is not account money (risk4): Decimal
+    # 1e400 sized at the cap and emitted inf at every float
+    # boundary (pool state, journal); 1e-400 stop distance did
+    # the same through ticks.  The float boundary is this
+    # module's contract, so out-of-range magnitudes refuse.
+    if out != 0 and not (Decimal("5e-324") <= abs(out)
+                         <= Decimal("1.7976931348623157e308")):
+        raise ValueError(f"sizing number past float range: {x!r}")
     return out
 
 
@@ -319,7 +327,12 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
         min_n = 20
     usable = []
     skipped = 0
-    for r in rows or []:
+    try:
+        iterator = iter(rows) if rows is not None else iter(())
+    except TypeError:
+        iterator = iter(())  # non-iterable rows: cold start (risk4)
+        skipped += 1
+    for r in iterator:
         try:
             raw_r = r["r_net"]
             if isinstance(raw_r, bool) or not isinstance(
@@ -458,13 +471,23 @@ class RiskPool:
 
     def state(self) -> dict:
         """Status/journal shape (floats at the boundary only)."""
-        return {"budget": float(self.budget),
-                "consumed": float(self.consumption()),
-                "headroom": float(self.headroom()),
-                "layers": {k: {"lots": float(v.lots),
-                               "entry": float(v.entry),
-                               "stop": float(v.stop),
-                               "accounted": float(v.accounted)}
+        def _f(v) -> float:
+            # Mutated/huge Decimal state clamps finite, never inf
+            # into journal JSON (risk4).
+            try:
+                out = float(v)
+            except (OverflowError, ValueError, TypeError):
+                return 0.0
+            if math.isinf(out):
+                return math.copysign(1.7976931348623157e308, out)
+            return out if math.isfinite(out) else 0.0
+        return {"budget": _f(self.budget),
+                "consumed": _f(self.consumption()),
+                "headroom": _f(self.headroom()),
+                "layers": {k: {"lots": _f(v.lots),
+                               "entry": _f(v.entry),
+                               "stop": _f(v.stop),
+                               "accounted": _f(v.accounted)}
                            for k, v in self._layers.items()}}
 
     # ------------------------------------------------ writes
@@ -532,7 +555,16 @@ class RiskPool:
             raise ValueError(
                 f"stop move widens risk for layer {layer_id}: "
                 f"{old_raw} -> {new_risk}")
-        layer.accounted = new_risk + self.friction_frac * (old - new_risk)
+        # Friction re-clamped at use (risk4): a mutated
+        # friction_frac=-100 refunded 100x the tightening and
+        # minted full headroom under a still-open layer.
+        try:
+            friction = min(Decimal(1),
+                           max(Decimal(0), D(self.friction_frac)))
+        except ValueError:
+            friction = FRICTION_FRAC
+        layer.accounted = max(
+            new_risk, new_risk + friction * (old - new_risk))
         return old - layer.accounted
 
     def remove(self, layer_id: str) -> Decimal:
