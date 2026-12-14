@@ -208,6 +208,22 @@ class TickLogger:
                     # Unknown layout: appending current-shape
                     # rows under a foreign header corrupts both.
                     tail["blocked"] = True
+                if chunk and not chunk.endswith(("\n", "\r")):
+                    # Crash-torn final row: appending merged the
+                    # next tick into it, corrupting both.  Drop
+                    # the partial tail line from seeding and
+                    # truncate it from the file.
+                    cut = chunk.rfind("\n")
+                    keep = chunk[:cut + 1] if cut >= 0 else ""
+                    try:
+                        with path.open("r+b") as fh:
+                            fh.truncate(size - len(chunk.encode(
+                                "utf-8", "replace"))
+                                + len(keep.encode("utf-8",
+                                                   "replace")))
+                    except OSError:
+                        tail["blocked"] = True
+                    chunk = keep
                 lines = [ln for ln in chunk.splitlines() if ln.strip()]
                 if len(lines) > 1 or (lines and size > len(head)):
                     last = dict(zip(tail["cols"], next(csv.reader(
@@ -266,7 +282,7 @@ class TickLogger:
                     self.dropped_corrupt += 1
                     return False
             if key0 > datetime.now(timezone.utc) \
-                    + timedelta(seconds=300):
+                    + timedelta(seconds=60):
                 self.dropped_future += 1
                 return False
             day = key0.strftime("%Y%m%d")
@@ -305,11 +321,14 @@ class TickLogger:
                     self.dropped_out_of_order += 1
                     return False
                 if key == tail["key"] and tail["bid"] is not None:
+                    # Anchor to FIRST bid at this stamp: bound
+                    # vs previous print ratcheted +$9 steps.
+                    anchor = tail.get("anchor_bid") or tail["bid"]
                     bound = max(
                         DIVERGENT_DUPLICATE_FLOOR,
                         DIVERGENT_DUPLICATE_FRACTION
-                        * abs(tail["bid"]))
-                    if abs(bid - tail["bid"]) > bound:
+                        * abs(anchor))
+                    if abs(bid - anchor) > bound:
                         self.dropped_divergent += 1
                         return False
             def _vol(name):
@@ -337,6 +356,8 @@ class TickLogger:
                 self.close()
                 raise
             if key is not None:
+                if tail.get("key") != key:
+                    tail["anchor_bid"] = bid
                 tail["key"] = key
                 tail["bid"] = bid
             self.rows += 1

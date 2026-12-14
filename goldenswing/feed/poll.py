@@ -94,6 +94,14 @@ class FeedConfig:
 _EMPTY_BARS = ["open", "high", "low", "close", "volume"]
 
 
+def _empty_bars() -> pd.DataFrame:
+    # Empty frames carried a RangeIndex: fetch_new crashed on
+    # index > cursor and status read fresh forever.
+    return pd.DataFrame(
+        columns=_EMPTY_BARS,
+        index=pd.DatetimeIndex([], tz="UTC"))
+
+
 def _fin(value, default):
     if isinstance(value, bool) or not isinstance(value, (int, float)) \
             or not math.isfinite(float(value)):
@@ -125,7 +133,7 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
     2026-10-11 shape this feed family exists to refuse.
     Junk frames/columns/indexes are an empty frame, never a
     crash into the loop."""
-    empty = pd.DataFrame(columns=_EMPTY_BARS)
+    empty = _empty_bars()
     if not isinstance(raw, pd.DataFrame) or len(raw) == 0:
         return empty
     df = raw.copy()
@@ -186,8 +194,13 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
     trading an incomplete bar.
     """
     if not isinstance(df, pd.DataFrame) or len(df) == 0:
-        return pd.DataFrame(columns=_EMPTY_BARS)
-    return df.iloc[:-1]
+        return _empty_bars()
+    # Time-based closed filter: "all but last" delivered
+    # future-stamped bars as closed under clock skew.  H1
+    # interval of this feed: open + 1h <= now.
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=1)
+    closed = df[df.index <= cutoff]
+    return closed.iloc[:-1] if len(closed) == len(df) else closed
 
 
 # ---------------------------------------------------------- market hours
@@ -247,7 +260,7 @@ class PollingFeed:
             # History load raising killed warm start outright;
             # the contract is degrade loudly, keep running.
             self._note_failure(f"history load failed: {exc}")
-            history = pd.DataFrame(columns=_EMPTY_BARS)
+            history = _empty_bars()
         try:
             recent = drop_forming_bar(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
@@ -264,7 +277,7 @@ class PollingFeed:
         cursor = _since_or_none(since)
         if cursor is None:
             self._note_failure(f"unreadable cursor {since!r}")
-            return pd.DataFrame(columns=_EMPTY_BARS)
+            return _empty_bars()
         try:
             recent = drop_forming_bar(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
@@ -272,7 +285,9 @@ class PollingFeed:
             self._note_success(recent)
         except Exception as exc:
             self._note_failure(str(exc))
-            return pd.DataFrame(columns=_EMPTY_BARS)
+            return _empty_bars()
+        if len(recent) == 0:
+            return recent
         return recent[recent.index > cursor]
 
     def poll_status(self) -> dict:
@@ -289,8 +304,11 @@ class PollingFeed:
             return {"ok": False,
                     "reason": f"no successful poll for {idle:.0f} min "
                               f"(last error: {self._last_error})"}
+        if self._last_bar_time is None:
+            return {"ok": False, "reason": "no bars yet",
+                    "consecutive_failures": self._failures}
         grace = self.cfg.weekend_grace is True
-        if self._last_bar_time is not None and not (
+        if not (
                 grace and market_closed_now()):
             bar_ts = _since_or_none(self._last_bar_time)
             if bar_ts is None:
@@ -314,7 +332,8 @@ class PollingFeed:
         self._last_poll_ok = time.time()
         if isinstance(df, pd.DataFrame) and len(df):
             ts = _since_or_none(df.index[-1])
-            if ts is not None:
+            if ts is not None and (self._last_bar_time is None
+                                   or ts > self._last_bar_time):
                 self._last_bar_time = ts
 
     def _note_failure(self, error: str) -> None:
@@ -360,7 +379,9 @@ class ReplayFeed:
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
         cursor = _since_or_none(since)
-        if cursor is None:
+        if cursor is None or (len(self._df)
+                              and cursor > self._df.index[-1]):
+            # A future cursor consumed the whole frame forever.
             return self._df.iloc[0:0].copy()
         # advance past anything the loop already has (defensive: the
         # loop owns the frame, we only track our release cursor)

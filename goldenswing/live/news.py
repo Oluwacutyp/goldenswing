@@ -59,8 +59,20 @@ NEWS_CACHE_TTL_SEC = 86400
 #: Minimum seconds between fetch attempts after a failed / empty /
 #: stale fetch (bounded retry — never per-tick, never a day).
 NEWS_RETRY_SEC = 900.0
-#: Titles that make an event EXTREME (owner's extreme_news_titles).
-EXTREME_TITLES = ("NFP", "CPI", "FOMC", "Rate Decision", "Core CPI")
+#: Titles that make an event EXTREME.  ForexFactory's REAL
+#: vocabulary (feed2 lane): the old list ("NFP", "Rate Decision")
+#: never matched FF's "Non-Farm Employment Change" / "Federal
+#: Funds Rate", so real NFP and every rate decision were never
+#: extreme — pre-print securing and reaction never fired.
+EXTREME_TITLES = ("NFP", "Non-Farm Employment Change", "CPI",
+                  "FOMC", "Federal Funds Rate", "Rate Decision",
+                  "Core CPI")
+#: Currencies whose high-impact prints pause gold entries.
+#: FF rows carry ``country`` (the currency); it was dropped, so
+#: every currency's prints paused gold (~15-25/wk) and a GBP CPI
+#: read EXTREME and shadowed the USD print.  Foreign prints are
+#: context, never a pause.
+PAUSE_COUNTRIES = frozenset({"USD"})
 
 
 @dataclass(frozen=True)
@@ -68,6 +80,7 @@ class NewsEvent:
     title: str
     time: datetime  # aware, UTC
     impact: str = "high"
+    country: str = "USD"
 
 
 @dataclass(frozen=True)
@@ -152,6 +165,11 @@ def _clean_events(rows, now: datetime) -> list[NewsEvent]:
         when = _parse_time(item.get("date", item.get("time", "")))
         if when is None or not lo <= when <= hi:
             continue
+        country = item.get("country", "USD")
+        country = country.strip().upper() \
+            if isinstance(country, str) and country.strip() else "USD"
+        if country not in PAUSE_COUNTRIES:
+            continue
         title = item.get("title", "")
         title = title.strip() if isinstance(title, str) else ""
         key = (title.lower(), when)
@@ -159,8 +177,19 @@ def _clean_events(rows, now: datetime) -> list[NewsEvent]:
             continue
         seen.add(key)
         events.append(NewsEvent(title=title, time=when,
-                                impact="high"))
-    return sorted(events, key=lambda e: e.time)
+                                impact="high", country=country))
+    events.sort(key=lambda e: e.time)
+    # Density sanity: a corrupt-but-fresh cache with hourly
+    # high events paused entries ~always for 24h.  Real USD
+    # high-impact density is a handful per day; cap per UTC day.
+    capped: list[NewsEvent] = []
+    per_day: dict = {}
+    for ev in events:
+        day = ev.time.date()
+        per_day[day] = per_day.get(day, 0) + 1
+        if per_day[day] <= 12:
+            capped.append(ev)
+    return capped
 
 
 def _is_stale(events: list[NewsEvent], now: datetime) -> bool:
@@ -230,7 +259,8 @@ class NewsCalendar:
                     return list(self._cached)
                 return self._fallback_events(now)
             self._last_attempt_mono = mono
-            events = self._load_cache(now)
+            loaded = self._load_cache(now)
+            events, disk_age = loaded if loaded else (None, 0.0)
             if events is None:
                 events = self._fetch(now)
                 if events and not _is_stale(events, now):
@@ -238,10 +268,26 @@ class NewsCalendar:
             if events and not _is_stale(events, now):
                 # Only real, current calendar data is cached — a
                 # fallback / stale result is recomputed after the
-                # bounded retry, never cached for a day.
+                # bounded retry, never cached for a day.  A disk
+                # cache's age carries into the in-memory TTL: a
+                # 23h-old cache was served another 24h (47h).
                 self._cached = list(events)
-                self._cached_mono = mono
+                self._cached_mono = mono - disk_age
                 return list(events)
+            # Fetch failed / calendar empty: serve the last known
+            # calendar while it still holds future events — an
+            # outage on CPI morning discarded the known CPI
+            # pause (feed2 lane).  Fallback only when nothing
+            # is known.
+            if self._cached is not None \
+                    and not _is_stale(self._cached, now):
+                return list(self._cached)
+            stale_disk = self._load_cache(now, allow_expired=True)
+            if stale_disk and stale_disk[1] <= 3 * self.cache_ttl_sec \
+                    and not _is_stale(stale_disk[0], now):
+                self._cached = list(stale_disk[0])
+                self._cached_mono = mono - self.cache_ttl_sec
+                return list(self._cached)
             self._cached = None
             return self._fallback_events(now)
 
@@ -313,6 +359,11 @@ class NewsCalendar:
             mins = (start - now).total_seconds() / 60.0
             if ev.time + timedelta(minutes=NEWS_AFTER_MIN) < now:
                 continue
+            # An extreme whose window opened >45m ago must not
+            # mask the next print's pre-print lead (CPI 13:30 +
+            # FOMC 14:20: FOMC surfaced 4m before its print).
+            if mins < -45.0:
+                continue
             if best is None or mins < best[1]:
                 best = (ev, mins)
         return best
@@ -378,7 +429,9 @@ class NewsCalendar:
         return events
 
     # ------------------------------------------------------------- cache
-    def _load_cache(self, now: datetime) -> list[NewsEvent] | None:
+    def _load_cache(self, now: datetime, *,
+                    allow_expired: bool = False
+                    ) -> tuple[list[NewsEvent], float] | None:
         if self.cache_path is None or not self.cache_path.exists():
             return None
         try:
@@ -393,10 +446,11 @@ class NewsCalendar:
                     or not math.isfinite(ts):
                 return None
             age = time.time() - float(ts)
-            if age < -300.0 or age >= self.cache_ttl_sec:
+            if age < -300.0 or (age >= self.cache_ttl_sec
+                                and not allow_expired):
                 return None
             events = _clean_events(data.get("events"), now)
-            return events or None
+            return (events, max(age, 0.0)) if events else None
         except Exception:
             return None
 
@@ -408,7 +462,8 @@ class NewsCalendar:
                 "ts": time.time(),
                 "events": [{"title": e.title,
                             "time": e.time.isoformat(),
-                            "impact": e.impact} for e in events],
+                            "impact": e.impact,
+                            "country": e.country} for e in events],
             })
         except Exception:
             pass

@@ -326,6 +326,20 @@ class MT5Feed:
         #: Wide-residual recalibration candidate awaiting
         #: live-stream proof: (raw_time, wall, snapped).
         self._offset_candidate = None
+        #: Snap accepted at connect but not advancement-proven:
+        #: a stale tick aged a multiple of 30min snaps cleanly
+        #: to a wrong offset; never persisted until tick()
+        #: proves the stream advances (feed2 audit).
+        self._offset_proven = False
+        #: Measured terminal identity (login/server actually
+        #: attached) — provenance for cache/offset meta; cfg
+        #: values were recorded unverified (false provenance).
+        self._measured_login = None
+        self._measured_server = None
+        #: Per-TF refresh health: attempted TFs + last success
+        #: monotonic; an all-corrupt TF read poll_status ok.
+        self._tf_attempted: set = set()
+        self._tf_last_ok: dict = {}
         self.connected = False
         #: Tick-warning throttle: cause -> (last warned
         #: monotonic, suppressed count).  A zero/inverted
@@ -425,10 +439,15 @@ class MT5Feed:
                     if info is not None and _connected(info):
                         ok, msg = self._select_symbol(mt5)
                         if ok:
-                            self.connected = True
-                            self._calibrate_utc_offset()
-                            return True, msg
-                        last_err = msg
+                            ident_err = self._verify_identity(mt5)
+                            if ident_err:
+                                last_err = ident_err
+                            else:
+                                self.connected = True
+                                self._calibrate_utc_offset()
+                                return True, msg
+                        else:
+                            last_err = msg
                     else:
                         last_err = ("terminal not connected to a "
                                     "broker server")
@@ -446,12 +465,44 @@ class MT5Feed:
                 _log.debug("MT5 shutdown between attempts failed",
                            exc_info=True)
             if attempt + 1 < attempts:
-                time.sleep(2 ** attempt)
+                time.sleep(min(2 ** attempt, 30))  # capped: attempts=20 slept ~6 days
         self.connected = False
         diag = self._diagnose(mt5)
         return False, (
             f"MT5 connect failed after {attempts} "
             f"attempts: {last_err} | {diag}")
+
+    def _verify_identity(self, mt5) -> str:
+        """Measured account/server vs configured identity.
+
+        A configured server alone was silently ignored (only
+        sent with login) and then recorded as cache/offset
+        provenance for a terminal actually on another broker.
+        Returns "" when identity matches / is unconfigured."""
+        try:
+            acct = mt5.account_info()
+        except Exception:  # noqa: BLE001 - identity unknown
+            acct = None
+        try:
+            term = mt5.terminal_info()
+        except Exception:  # noqa: BLE001
+            term = None
+        login = _exact_int(getattr(acct, "login", None))
+        server = getattr(acct, "server", None) \
+            or getattr(term, "server", None)
+        server = server.strip() if isinstance(server, str) \
+            and server.strip() else None
+        self._measured_login = login if login and login > 0 else None
+        self._measured_server = server
+        if self.cfg.login is not None \
+                and self._measured_login != int(self.cfg.login):
+            return (f"account identity mismatch: configured "
+                    f"login {self.cfg.login}, terminal on "
+                    f"{self._measured_login}")
+        if self.cfg.server and server != self.cfg.server:
+            return (f"server identity mismatch: configured "
+                    f"{self.cfg.server!r}, terminal on {server!r}")
+        return ""
 
     def _diagnose(self, mt5) -> str:
         """Which terminal / account did we actually attach to?
@@ -580,14 +631,20 @@ class MT5Feed:
             self._utc_offset_seconds = float(self.cfg.utc_offset_hours) * 3600.0
             self._offset_calibrated = True
             self._offset_source = "config"
+            self._offset_proven = True
             return
         self._offset_calibrated = False
         self._offset_source = None
         try:
             mt5 = self._lib()
             tick = mt5.symbol_info_tick(self.cfg.symbol)
-            if tick is not None and getattr(tick, "time", None):
-                raw = float(tick.time) - time.time()
+            bid = _fin(getattr(tick, "bid", None))
+            ask = _fin(getattr(tick, "ask", None))
+            raw_time = _fin(getattr(tick, "time", None))
+            if tick is not None and raw_time is not None \
+                    and bid is not None and ask is not None \
+                    and bid > 0 and ask >= bid:
+                raw = raw_time - time.time()
                 # A stale tick (weekend / dead feed) makes raw =
                 # offset - tick_age: calibrating from it shifts
                 # EVERY bar by the tick's age (days).  Broker
@@ -598,9 +655,26 @@ class MT5Feed:
                 snapped = round(raw / 1800.0) * 1800.0
                 if -12 * 3600 <= snapped <= 14 * 3600 \
                         and abs(raw - snapped) <= 180.0:
+                    # A stale tick aged a multiple of 30min
+                    # snaps cleanly to a WRONG offset and
+                    # overrode a correct persisted one.  If a
+                    # persisted offset disagrees, it wins
+                    # provisionally; tick() advancement proof
+                    # settles it.  An unproven snap is never
+                    # persisted.
+                    if self._load_persisted_offset() \
+                            and self._utc_offset_seconds != snapped:
+                        _log.warning(
+                            "MT5 offset snap %+.1fh disagrees "
+                            "with persisted %+.1fh — persisted "
+                            "stands until live-stream proof",
+                            snapped / 3600.0,
+                            self._utc_offset_seconds / 3600.0)
+                        return
                     self._utc_offset_seconds = snapped
                     self._offset_calibrated = True
                     self._offset_source = "tick"
+                    self._offset_proven = False
                     return
                 _log.warning(
                     "MT5 UTC-offset tick calibration rejected: raw "
@@ -637,7 +711,8 @@ class MT5Feed:
         """Save a tick-proven offset beside the warmup cache
         so a weekend restart can stamp bars correctly before
         any fresh tick exists.  Best-effort, atomic."""
-        if self._offset_source != "tick":
+        if self._offset_source != "tick" \
+                or not getattr(self, "_offset_proven", False):
             return
         path = self._offset_state_path()
         if path is None:
@@ -649,7 +724,9 @@ class MT5Feed:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({
                     "symbol": self.cfg.symbol,
-                    "server": self.cfg.server,
+                    "server": self._measured_server
+                    or self.cfg.server,
+                    "login": self._measured_login,
                     "offset_seconds": self._utc_offset_seconds,
                     "saved_at": time.time()}, f)
                 f.flush()
@@ -675,8 +752,16 @@ class MT5Feed:
             if self.cfg.server \
                     and meta.get("server") != self.cfg.server:
                 return False
-            offset = float(meta["offset_seconds"])
-            saved_at = float(meta["saved_at"])
+            if self._measured_server and meta.get("server") \
+                    and meta.get("server") != self._measured_server:
+                return False
+            if self._measured_login and meta.get("login") \
+                    and meta.get("login") != self._measured_login:
+                return False
+            offset = _fin(meta.get("offset_seconds"))
+            saved_at = _fin(meta.get("saved_at"))
+            if offset is None or saved_at is None:
+                return False
             snapped = round(offset / 1800.0) * 1800.0
             if not math.isfinite(offset) \
                     or not -12 * 3600 <= snapped <= 14 * 3600 \
@@ -766,6 +851,15 @@ class MT5Feed:
             df["real_volume"] = 0
         if "spread" not in df.columns:
             df["spread"] = 0
+        # time=inf raised raw OutOfBoundsDatetime; a 1900 bar
+        # was accepted.  Sane epoch band or unavailable.
+        times = pd.to_numeric(df["time"], errors="coerce")
+        df = df[(times > 946684800) & (times < 4102444800)]
+        if len(df) == 0:
+            return self._clean_bars(pd.DataFrame(
+                columns=["open", "high", "low", "close", "volume",
+                         "real_volume", "spread"],
+                index=pd.DatetimeIndex([], tz="UTC")))
         df = self._to_utc_index(df)
         df = df[["open", "high", "low", "close", "volume",
                    "real_volume", "spread"]]
@@ -876,7 +970,14 @@ class MT5Feed:
                         "requested %d — short history, zone book "
                         "will be thinner than 3 years",
                         symbol, tf, len(rates), count)
-                return self._frame(rates)
+                frame = self._frame(rates)
+                if len(frame) == 0:
+                    # All-corrupt rates cleaned to empty and
+                    # returned as success: the TF was silently
+                    # dead forever, poll_status ok.
+                    last_err = "all bars corrupt (cleaned empty)"
+                else:
+                    return frame
             if (rates is None and last_err is None) or \
                     (rates is not None and len(rates) == 0):
                 try:
@@ -884,7 +985,7 @@ class MT5Feed:
                 except Exception:  # noqa: BLE001
                     last_err = "last_error() failed"
             if attempt < retries:
-                time.sleep(0.5 * (2 ** (attempt - 1)))
+                time.sleep(min(0.5 * (2 ** (attempt - 1)), 30.0))
         raise MT5Unavailable(
             f"copy_rates_from_pos({symbol} {tf}) failed: {last_err}")
 
@@ -1076,6 +1177,24 @@ class MT5Feed:
             # unknown provenance — refuse once, re-save proven.
             if self.cfg.server and meta.get("server") != self.cfg.server:
                 return None
+            # Measured identity: another account/broker/offset
+            # under the same symbol name is a different history.
+            # Meta lacking identity/content proof is refused
+            # once and re-saved proven.
+            if self._measured_login \
+                    and meta.get("login") != self._measured_login:
+                return None
+            if self._measured_server \
+                    and meta.get("server") != self._measured_server:
+                return None
+            if self._offset_calibrated and _fin(
+                    meta.get("utc_offset")) \
+                    != self._utc_offset_seconds:
+                return None
+            if not meta.get("content_key") \
+                    or meta.get("rows") is None \
+                    or not meta.get("last_bar"):
+                return None
             df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
             if len(df) == 0:
                 return None
@@ -1091,24 +1210,35 @@ class MT5Feed:
             df.index = pd.DatetimeIndex(df.index, tz="UTC")
             if df.index.hasnans:
                 return None
-            # Torn pair: the sidecar must describe THIS csv
-            # (raw row count before cleaning shrinks it).
-            if meta.get("rows") is not None \
-                    and int(meta["rows"]) != len(df):
+            if int(meta["rows"]) != len(df):
                 return None
             df = self._clean_bars(df)
             if len(df) == 0:
                 return None
-            last_meta = meta.get("last_bar")
-            if last_meta:
-                last_ts = pd.Timestamp(last_meta)
-                if last_ts.tzinfo is None:
-                    last_ts = last_ts.tz_localize("UTC")
-                if last_ts != df.index[-1]:
+            # Interior tamper / wrong spacing / holes / thin
+            # depth all served before: content hash, TF spacing,
+            # bounded gaps, depth floor.
+            from ..frame_identity import frame_content_key
+            if frame_content_key(df) != meta.get("content_key"):
+                return None
+            want = self.cfg.warm_bars.get(tf, 2000)
+            if len(df) < min(want, max(100, want // 2)):
+                return None
+            if len(df) > 2 and tf in TF_MINUTES:
+                diffs = df.index.to_series().diff().dt.total_seconds()
+                period = TF_MINUTES[tf] * 60.0
+                if float(diffs.median()) != period:
                     return None
-            # A last bar from the future is another clock's frame
-            # (server-offset shift / wrong broker), never warmup.
-            tol = timedelta(minutes=float(TF_MINUTES.get(tf, 60.0)))
+                if float(diffs.max()) > max(4 * 86400.0,
+                                            3.0 * period):
+                    return None
+            last_ts = pd.Timestamp(meta["last_bar"])
+            if last_ts.tzinfo is None:
+                last_ts = last_ts.tz_localize("UTC")
+            if last_ts != df.index[-1]:
+                return None
+            tol = timedelta(minutes=min(
+                float(TF_MINUTES.get(tf, 60.0)), 15.0))
             if df.index[-1] > datetime.now(timezone.utc) + tol:
                 return None
             return df
@@ -1138,7 +1268,15 @@ class MT5Feed:
             replace_with_retry(tmp_csv, csv_path)
             meta = {"symbol": self.cfg.symbol, "tf": tf,
                     "warm_bars": self.cfg.warm_bars.get(tf, 2000),
-                    "server": self.cfg.server,
+                    "server": self._measured_server
+                    or self.cfg.server,
+                    "login": self._measured_login,
+                    "utc_offset": self._utc_offset_seconds
+                    if self._offset_calibrated else None,
+                    # Key of the CSV-roundtripped frame: float
+                    # repr loss in csv changed the hash, so a
+                    # key of the live frame never matched load.
+                    "content_key": self._cache_content_key(frame),
                     "rows": len(frame),
                     "last_bar": str(frame.index[-1]),
                     "saved_at": datetime.now(timezone.utc).isoformat()}
@@ -1151,6 +1289,27 @@ class MT5Feed:
         except Exception:  # noqa: BLE001 - cache is best-effort
             _log.debug("warmup cache save failed for %s", tf,
                        exc_info=True)
+
+    def _cache_content_key(self, frame):
+        try:
+            import io
+            buf = io.StringIO()
+            frame.to_csv(buf)
+            buf.seek(0)
+            df = pd.read_csv(buf, index_col=0, parse_dates=True)
+            for col in ("volume", "real_volume", "spread"):
+                if col not in df.columns:
+                    df[col] = 0
+            df = df[["open", "high", "low", "close", "volume",
+                     "real_volume", "spread"]]
+            for col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df.index = pd.DatetimeIndex(df.index, tz="UTC")
+            df = self._clean_bars(df)
+            from ..frame_identity import frame_content_key
+            return frame_content_key(df)
+        except Exception:  # noqa: BLE001 - no key, cache refused
+            return None
 
     def warm_one(self, tf: str) -> pd.DataFrame:
         """One TF's warmup bars (closed-only), with the disk cache.
@@ -1177,6 +1336,23 @@ class MT5Feed:
                     merged = pd.concat([cached, delta])
                     merged = merged.sort_index()
                     merged = merged[~merged.index.duplicated(keep="last")]
+                    # Continuity + freshness of the MERGED frame:
+                    # a 30d-old cache + same-bar delta, and a
+                    # 2d hole, both served and re-saved before.
+                    period = float(TF_MINUTES.get(tf, 60.0)) * 60.0
+                    if len(merged) > 2:
+                        gaps = merged.index.to_series().diff() \
+                            .dt.total_seconds()
+                        if float(gaps.max()) > max(4 * 86400.0,
+                                                   3.0 * period):
+                            raise ValueError(
+                                f"warmup merge {tf} hole "
+                                f"{float(gaps.max()):.0f}s")
+                    if now - merged.index[-1].to_pydatetime() \
+                            > self._warm_stale_after(tf):
+                        raise ValueError(
+                            f"warmup merge {tf} stale last bar "
+                            f"{merged.index[-1]}")
                 else:
                     # Empty delta over a window that INCLUDES the
                     # cached last bar: fresh cache = weekend/closed
@@ -1184,10 +1360,7 @@ class MT5Feed:
                     # no longer has that history (other server /
                     # retention) — serving it silently warms the
                     # engine on a dead frame.  Full fetch instead.
-                    stale_after = max(
-                        timedelta(days=4),
-                        timedelta(minutes=3.0 * float(
-                            TF_MINUTES.get(tf, 60.0))))
+                    stale_after = self._warm_stale_after(tf)
                     if now - cached.index[-1].to_pydatetime() \
                             > stale_after:
                         raise ValueError(
@@ -1213,10 +1386,7 @@ class MT5Feed:
             # recovery unreachable (2026-12-13 startup sim).
             # H1 empty still refuses startup in the runner.
             # A usable cache beats an empty frame.
-            stale_after = max(
-                timedelta(days=4),
-                timedelta(minutes=3.0 * float(
-                    TF_MINUTES.get(tf, 60.0))))
+            stale_after = self._warm_stale_after(tf)
             fresh_cache = cached is not None and (
                 now - cached.index[-1].to_pydatetime()
                 <= stale_after)
@@ -1233,6 +1403,18 @@ class MT5Feed:
                 index=pd.DatetimeIndex([], tz="UTC", name="_ts"))
         self._save_warmup_cache(tf, frame)
         return frame
+
+    @staticmethod
+    def _warm_stale_after(tf: str) -> timedelta:
+        """Per-TF warmup staleness: 4 days for every TF served a
+        3-day-old M1 cache silently.  Intraday TFs get hours
+        (a Monday full fetch is cheap and correct); macro TFs
+        keep the weekend span."""
+        if tf in ("D1", "W1", "MN1"):
+            return timedelta(days=4)
+        return max(timedelta(hours=12),
+                   timedelta(minutes=3.0 * float(
+                       TF_MINUTES.get(tf, 60.0))))
 
     def warm_start_all(self, progress=None) -> dict[str, pd.DataFrame]:
         """Full CLOSED history per TF (forming bar dropped).
@@ -1291,6 +1473,7 @@ class MT5Feed:
                                           + tuple(self.cfg.auxiliary_tfs)
                                           + tuple(self.cfg.macro_tfs))))
         for tf in requested:
+            self._tf_attempted.add(tf)
             try:
                 frame = self.bars(tf, 500, warn_short=False)
             except Exception:  # noqa: BLE001 - one TF's fetch
@@ -1319,8 +1502,10 @@ class MT5Feed:
                         "MT5 %s refresh cursor %r unreadable — "
                         "full window", tf, since_by_tf.get(tf))
                     since = None
-            if since is not None and len(frame) >= 500 \
-                    and len(frame) and frame.index[0] > since:
+            period = timedelta(minutes=float(
+                TF_MINUTES.get(tf, 60.0)))
+            if since is not None and len(frame) \
+                    and frame.index[0] > since + period:
                 # Gap beyond the 500-bar cap (long outage / sleep):
                 # the refresh alone would silently drop every bar
                 # between cursor and window.  Backfill the range.
@@ -1340,6 +1525,7 @@ class MT5Feed:
             if since is not None:
                 frame = frame[frame.index > since]
             out[tf] = self._closed_only(frame, tf, now)
+            self._tf_last_ok[tf] = time.monotonic()
         return out
 
     @staticmethod
@@ -1358,8 +1544,12 @@ class MT5Feed:
         for the whole week/month.  MN1 uses one calendar month,
         never 43200min (a 31-day month would close a day early).
         """
-        if frame is None or not isinstance(frame, pd.DataFrame) \
-                or len(frame) == 0:
+        if frame is None or not isinstance(frame, pd.DataFrame):
+            return pd.DataFrame(
+                columns=["open", "high", "low", "close", "volume",
+                         "real_volume", "spread"],
+                index=pd.DatetimeIndex([], tz="UTC"))
+        if len(frame) == 0:
             return frame
         if tf != "MN1" and tf not in TF_MINUTES:
             _log.warning("closed_only unknown TF %r — empty", tf)
@@ -1374,6 +1564,11 @@ class MT5Feed:
             now_ts = now_ts.tz_localize("UTC")
         if not isinstance(frame.index, pd.DatetimeIndex):
             return frame.iloc[0:0]
+        if frame.index.tz is None:
+            # Tz-naive raised TypeError and, called outside the
+            # per-TF try, killed every TF's refresh.
+            frame = frame.copy()
+            frame.index = frame.index.tz_localize("UTC")
         if tf == "MN1":
             return frame[
                 frame.index + pd.DateOffset(months=1) <= now_ts]
@@ -1386,6 +1581,12 @@ class MT5Feed:
             info = mt5.terminal_info()
             if info is None or not _connected(info):
                 return {"ok": False, "reason": "terminal not connected"}
+            dead = sorted(tf for tf in self._tf_attempted
+                          if tf not in self._tf_last_ok)
+            if dead:
+                return {"ok": False,
+                        "reason": f"TF refresh never succeeded: "
+                                  f"{', '.join(dead)}"}
             return {"ok": True, "reason": None}
         except Exception as exc:
             return {"ok": False, "reason": f"MT5 poll failed: {exc}"}
@@ -1424,7 +1625,8 @@ class MT5Feed:
         # inf passes bid>0 and NaN-only checks (feed lane
         # 2026-12-12) — finiteness is the real gate.
         if not (math.isfinite(bid) and math.isfinite(ask)
-                and bid > 0 and ask >= bid):
+                and bid > 0 and ask >= bid
+                and ask - bid <= bid):  # absurd spread = corrupt
             self._tick_warn(
                 "invalid",
                 "MT5 invalid tick ignored: bid=%s ask=%s",
@@ -1438,7 +1640,8 @@ class MT5Feed:
                 "no_time", "MT5 tick with no time ignored: %r",
                 getattr(t, "time", None))
             return None
-        if self._offset_source not in ("config", "tick") \
+        if (self._offset_source not in ("config", "tick")
+                or not getattr(self, "_offset_proven", False)) \
                 and self.cfg.utc_offset_hours is None:
             # First fresh tick after an uncalibrated start
             # (weekend restart where even the D1 read failed):
@@ -1461,8 +1664,11 @@ class MT5Feed:
             # stale tick never does.  Wide-residual snaps (<900s,
             # half the 1800s broker grid — unambiguous) therefore
             # require that live-stream proof across two polls.
-            proven = residual <= 180.0
-            if not proven and residual < 900.0 \
+            # Every snap needs live-stream advancement proof:
+            # residual<=180 alone accepted a stale tick aged a
+            # multiple of 30min at a wrong offset.
+            proven = False
+            if residual < 900.0 \
                     and -12 * 3600 <= snapped <= 14 * 3600:
                 cand = getattr(self, "_offset_candidate", None)
                 if cand is not None and cand[2] == snapped \
@@ -1479,6 +1685,7 @@ class MT5Feed:
                 self._utc_offset_seconds = snapped
                 self._offset_calibrated = True
                 self._offset_source = "tick"
+                self._offset_proven = True
                 self._offset_candidate = None
                 self._persist_offset()
                 _log.warning(
@@ -1491,14 +1698,15 @@ class MT5Feed:
         # print) reads live forever in health and jumps every
         # bar-close clock.  Old ticks still return — the weekend
         # pause is real and health classes it closed_expected.
-        if ts.timestamp() > time.time() + 300.0:
+        if ts.timestamp() > time.time() + 60.0:
             self._tick_warn("future",
                             "MT5 future tick ignored: %s", ts)
             return None
         def _vol(name):
             v = _fin(getattr(t, name, 0))
             return v if v is not None and v >= 0 else 0.0
-        return {"bid": bid, "ask": ask, "mid": (bid + ask) / 2.0,
+        return {"bid": bid, "ask": ask,
+                "mid": bid + (ask - bid) / 2.0,
                 "spread": ask - bid, "time": ts,
                 "tick_volume": _vol("volume"),
                 "real_volume": _vol("volume_real")}
@@ -1774,11 +1982,14 @@ def _valid_tick(tick) -> bool:
                 return False
         except Exception:  # noqa: BLE001
             return False
-    elif _fin(ts) is None or _fin(ts) <= 0:
+    elif _fin(ts) is None \
+            or not 946684800 < _fin(ts) < 4102444800:
+        return False
+    if isinstance(ts, datetime) and not 2000 <= ts.year <= 2100:
         return False
     bid, ask = _fin(tick.get("bid")), _fin(tick.get("ask"))
     return bid is not None and ask is not None \
-        and bid > 0 and ask >= bid
+        and bid > 0 and ask >= bid and ask - bid <= bid
 
 
 class TickPump:
@@ -1831,7 +2042,7 @@ class TickPump:
         if isinstance(reconnect_after_sec, bool) or not isinstance(
                 reconnect_after_sec, (int, float)) \
                 or not math.isfinite(float(reconnect_after_sec)) \
-                or not 0.0 < float(reconnect_after_sec) <= 86400.0:
+                or not 5.0 <= float(reconnect_after_sec) <= 86400.0:
             reconnect_after_sec = 120.0
         self.reconnect_after_sec = float(reconnect_after_sec)
         self._clock = clock if callable(clock) else time.monotonic
@@ -2077,8 +2288,11 @@ class TickPump:
             if last_stamp is not None and stamp < last_stamp:
                 # Out-of-order print: delivering it regresses
                 # `last` and the next real tick redelivers —
-                # ping-pong management on stale prices.
+                # ping-pong management on stale prices.  The
+                # watchdog must still run: one future print
+                # blinded the pump ~5min with no recovery.
                 self._idle(on_idle)
+                _maybe_reconnect()
                 self._sleep_safe()
                 continue
             if last is not None and stamp == last_stamp \
@@ -2088,10 +2302,14 @@ class TickPump:
                 _maybe_reconnect()
                 self._sleep_safe()
                 continue
+            advanced = last_stamp is None or stamp > last_stamp
             last = tick
             last_stamp = stamp
             now_c = self._now()
-            if now_c is not None:
+            if now_c is not None and advanced:
+                # Same-stamp quote changes (ancient tick
+                # alternating bid/ask) must not reset the
+                # silence watchdog forever.
                 last_new_at = now_c
             try:
                 on_tick(tick)

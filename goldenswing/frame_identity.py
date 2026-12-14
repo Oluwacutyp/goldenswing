@@ -41,7 +41,7 @@ def _series_bytes(series: pd.Series) -> bytes:
     dtype = series.dtype
     if isinstance(dtype, pd.DatetimeTZDtype) or \
             pd.api.types.is_datetime64_any_dtype(dtype):
-        return pd.DatetimeIndex(series).asi8.tobytes()
+        return pd.DatetimeIndex(series).as_unit("ns").asi8.tobytes()
     if pd.api.types.is_numeric_dtype(dtype) or \
             pd.api.types.is_bool_dtype(dtype):
         return np.asarray(series.to_numpy()).tobytes()
@@ -63,8 +63,12 @@ def frame_content_key(frame, columns=None) -> str | None:
         _update(h, "index-type", type(index).__name__.encode())
         _update(h, "index-tz",
                 str(getattr(index, "tz", None)).encode())
+        # Resolution: asi8 is in resolution units — a 2023
+        # second-resolution frame collided with a 1970 ns one.
+        _update(h, "index-dtype", str(index.dtype).encode())
         if isinstance(index, pd.DatetimeIndex):
-            _update(h, "index", index.asi8.tobytes())
+            _update(h, "index",
+                    index.as_unit("ns").asi8.tobytes())
         else:
             _update(h, "index", pd.util.hash_pandas_object(
                 index).to_numpy().tobytes())
@@ -94,12 +98,12 @@ def frames_content_key(frames: dict) -> str | None:
         for tf in sorted(frames, key=str):
             frame = frames[tf]
             if frame is None:
-                _update(h, f"tf:{tf}", b"none")
+                _update(h, f"tf:{tf!r}", b"none")
                 continue
             key = frame_content_key(frame)
             if key is None:
                 return None
-            _update(h, f"tf:{tf}", key.encode())
+            _update(h, f"tf:{tf!r}", key.encode())
         return h.hexdigest()
     except Exception:  # noqa: BLE001 — unhashable: no cache
         return None
@@ -111,8 +115,12 @@ def arrays_content_key(*arrays) -> str | None:
     try:
         h = hashlib.blake2b(digest_size=16)
         for i, arr in enumerate(arrays):
+            raw = np.asarray(arr)
+            if np.iscomplexobj(raw):
+                return None  # float() silently dropped imag
             a = np.asarray(arr, dtype=float)
-            _update(h, f"arr{i}:{a.shape}", a.tobytes())
+            _update(h, f"arr{i}:{a.shape}:{raw.dtype}",
+                    a.tobytes())
         return h.hexdigest()
     except Exception:  # noqa: BLE001 — unhashable: no cache
         return None
