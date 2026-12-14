@@ -100,7 +100,7 @@ def test_modify_sl_degenerate_refused_stop_kept(sl, tp):
 
 def test_modify_sl_profit_lock_still_allowed():
     # Trailing a long stop above entry is legitimate protection.
-    fake = FakeMT5()
+    fake = FakeMT5(tick_script=[(2010.0, 2010.30, 0)])
     _pos(fake)
     res = MT5Executor(mt5_module=fake).modify_sl(42, 2005.0)
     assert res.ok, res

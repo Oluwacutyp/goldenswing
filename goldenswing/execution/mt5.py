@@ -24,6 +24,8 @@ rejects the request — the standard deviation/filling handling.
 """
 from __future__ import annotations
 
+from decimal import ROUND_FLOOR, Decimal
+
 from .executor import (
     AccountState,
     Executor,
@@ -242,18 +244,47 @@ def _alert_id_of(comment) -> str:
     return ""
 
 
-def _invalid_comment_error(mt5) -> str | None:
-    """The terminal's invalid-comment last_error text, else None.
-    Total: a raising/missing last_error is not evidence."""
+#: Local-validation field -> stable reason code (orderpath2
+#: audit): a -2 'Invalid "<field>" argument' is the terminal
+#: refusing the request SHAPE before execution — definitively
+#: not executed, never order.unknown_broker (which means the
+#: outcome is unknown and forces reconcile).  Only comment was
+#: parsed before; every other field masqueraded as unknown.
+_INVALID_FIELD_REASON = {
+    "volume": "order.invalid_volume",
+    "price": "order.invalid_price",
+    "stoplimit": "order.invalid_price",
+    "sl": "order.invalid_stops",
+    "tp": "order.invalid_stops",
+    "type_filling": "order.invalid_fill",
+    "expiration": "order.invalid_expiration",
+}
+
+
+def _invalid_argument_error(mt5) -> tuple[str, str] | None:
+    """(field, err_text) for a local invalid-argument rejection,
+    else None.  Total: a raising/missing last_error is not
+    evidence."""
     try:
         err = mt5.last_error()
     except Exception:  # noqa: BLE001 — diagnostic only
         return None
     if isinstance(err, (tuple, list)) and len(err) >= 2 \
-            and isinstance(err[1], str) \
-            and 'Invalid "comment" argument' in err[1]:
-        return str(err)
+            and isinstance(err[1], str):
+        import re
+        m = re.search(r'Invalid "([A-Za-z_]+)" argument', err[1])
+        if m:
+            return m.group(1), str(err)
     return None
+
+
+def _invalid_comment_error(mt5) -> str | None:
+    parsed = _invalid_argument_error(mt5)
+    return parsed[1] if parsed and parsed[0] == "comment" else None
+
+
+def _local_invalid_reason(field: str) -> str:
+    return _INVALID_FIELD_REASON.get(field, "order.invalid_request")
 
 
 def _res_comment(res) -> str:
@@ -465,7 +496,9 @@ def select_order_type(*, direction: int, price: float,
 
 def build_ladder(*, direction: int, entry_ref: float,
                  zone: dict | None, lots: float, rungs: int = 3,
-                 split: tuple[float, ...] = (0.5, 0.3, 0.2)
+                 split: tuple[float, ...] = (0.5, 0.3, 0.2),
+                 volume_step: float = 0.0,
+                 volume_min: float = 0.0
                  ) -> list[tuple[float, float]]:
     """Multi-zone limit ladder: stagger a LIMIT order's size across
     rungs from the playbook level down to the adverse zone edge.
@@ -534,8 +567,29 @@ def build_ladder(*, direction: int, entry_ref: float,
     total = sum(weights)
     if not _finite_positive(total):
         return []
-    return [(lvl, lots * w / total)
-            for lvl, w in zip(levels, weights)]
+    rungs_out = [(lvl, lots * w / total)
+                 for lvl, w in zip(levels, weights)]
+    # Broker volume grid (orderpath2): unquantized rung lots
+    # (0.01 -> 0.005/0.003/0.002) died pre-send invalid_volume
+    # whenever the opt-in ladder was enabled.  Floor each rung
+    # to the step, drop sub-minimum rungs; fewer than 2 viable
+    # rungs = no ladder (single pending at full lots).
+    step = _strict_num(volume_step)
+    vmin = _strict_num(volume_min)
+    if step is not None and step > 0:
+        dstep = Decimal(str(step))
+        floor_min = vmin if vmin is not None and vmin > 0 else step
+        quantized = []
+        for lvl, rung_lots in rungs_out:
+            q = float((Decimal(str(rung_lots)) / dstep)
+                      .to_integral_value(rounding=ROUND_FLOOR)
+                      * dstep)
+            if q >= floor_min - 1e-12:
+                quantized.append((lvl, round(q, 8)))
+        if len(quantized) < 2 or quantized[0][0] != levels[0]:
+            return []
+        return quantized
+    return rungs_out
 
 
 class MT5Unavailable(RuntimeError):
@@ -728,8 +782,10 @@ class MT5Executor(Executor):
             return OrderResult(
                 False, message=f"volume unverifiable: {exc}",
                 reason_code="order.invalid_volume")
+        import math
         steps = volume / spec.volume_step
-        if volume < spec.volume_min - 1e-12 \
+        if not math.isfinite(steps) \
+                or volume < spec.volume_min - 1e-12 \
                 or volume > spec.volume_max + 1e-12 \
                 or abs(steps - round(steps)) > 1e-9:
             return OrderResult(
@@ -917,15 +973,28 @@ class MT5Executor(Executor):
         try:
             info = self._lib().symbol_info(request.get("symbol"))
             digits = _integral(getattr(info, "digits", None))
+            tick_size = _strict_num(
+                getattr(info, "trade_tick_size", None))
         except Exception:  # noqa: BLE001 — spec unreadable
             digits = None
+            tick_size = None
         if digits is None or not 0 <= digits <= 8:
             return request
         out = dict(request)
         for field in ("price", "sl", "tp", "stoplimit"):
             value = out.get(field)
             if _finite_positive(value):
-                out[field] = round(float(value), digits)
+                v = float(value)
+                # Tick-size grid (orderpath2): digits rounding
+                # alone left prices off the trade_tick_size
+                # grid (0.05 tick, 2000.123 sent) — a stricter
+                # terminal rejects locally.
+                if tick_size is not None and tick_size > 0:
+                    import math
+                    units = v / tick_size
+                    if math.isfinite(units):
+                        v = round(units) * tick_size
+                out[field] = round(v, digits)
         return out
 
     def _rounded_zero_refusal(self, before: dict,
@@ -948,8 +1017,8 @@ class MT5Executor(Executor):
         return None
 
     def _order_send(self, mt5, request: dict):
-        """(res, note, exc): one order_send, plus the comment
-        retry.  If the terminal rejects the comment itself
+        """(res, note, exc): one order_send, plus deterministic
+        local-validation retries (comment, deviation).  If the terminal rejects the comment itself
         (None + (-2, 'Invalid "comment" argument') — a LOCAL
         validation failure, the order definitively did not
         execute), resend ONCE with the minimal comment 'GS' so a
@@ -957,23 +1026,68 @@ class MT5Executor(Executor):
         (2026-12-14 bpr_hier_m1).  The note rides the result
         message into the journal.  Any other None/raise is an
         unknown outcome and is NEVER resent."""
-        try:
-            res = mt5.order_send(request)
-        except Exception as exc:  # noqa: BLE001 — caller shapes it
-            return None, "", exc
-        if _retcode_of(res) is not None:
-            return res, "", None
-        err = _invalid_comment_error(mt5)
-        comment = request.get("comment")
-        if err is None or comment in (None, "GS"):
-            return res, "", None
-        try:
-            res = mt5.order_send(dict(request, comment="GS"))
-        except Exception as exc:  # noqa: BLE001
-            return None, (f"comment {comment!r} rejected "
-                          f"({err}); retry with 'GS' raised"), exc
-        return res, (f"comment {comment!r} rejected ({err}); "
-                     f"resent once with minimal comment 'GS'"), None
+        notes: list[str] = []
+        current = request
+        for _attempt in range(3):
+            try:
+                res = mt5.order_send(current)
+            except Exception as exc:  # noqa: BLE001 — caller shapes it
+                return None, "; ".join(notes), exc
+            if _retcode_of(res) is not None:
+                return res, "; ".join(notes), None
+            parsed = _invalid_argument_error(mt5)
+            if parsed is None:
+                return res, "; ".join(notes), None
+            field, err = parsed
+            # Deterministic corrections only, each once: comment
+            # -> minimal 'GS', deviation -> conservative 20
+            # points.  Local validation definitively did not
+            # execute, so the resend cannot duplicate.  Every
+            # other field returns for named classification.
+            if field == "comment" \
+                    and current.get("comment") not in (None, "GS"):
+                notes.append(
+                    f"comment {current.get('comment')!r} rejected "
+                    f"({err}); resent once with minimal comment 'GS'")
+                current = dict(current, comment="GS")
+                continue
+            if field == "deviation" \
+                    and current.get("deviation") not in (None, 20):
+                notes.append(
+                    f"deviation {current.get('deviation')!r} "
+                    f"rejected ({err}); resent once with "
+                    f"conservative deviation 20")
+                current = dict(current, deviation=20)
+                continue
+            return res, "; ".join(notes), None
+        return res, "; ".join(notes), None
+
+    @staticmethod
+    def _no_retcode_result(mt5, res, suffix: str = "",
+                           request: dict | None = None,
+                           ticket: int | None = None) -> OrderResult:
+        """No sane retcode: local invalid-argument is named exact
+        (not executed); anything else is unknown outcome."""
+        parsed = _invalid_argument_error(mt5)
+        if parsed is not None:
+            field, err = parsed
+            return OrderResult(
+                False, ticket=ticket,
+                message=f"terminal locally rejected {field} "
+                        f"({err}) — not executed"
+                        + (f"; request={request}"
+                           if request is not None else "")
+                        + suffix,
+                reason_code=_local_invalid_reason(field))
+        return OrderResult(
+            False, ticket=ticket,
+            message=f"order_send returned no sane retcode "
+                    f"({getattr(res, 'retcode', None)!r}): "
+                    f"last_error={_last_error(mt5)}"
+                    + (f" request={request} result={res!r}"
+                       if request is not None else "")
+                    + suffix,
+            reason_code="order.unknown_broker")
 
     def _send_with_fillings(self, base: dict) -> OrderResult:
         """Market DEAL send (open or close) with filling retries.
@@ -1008,6 +1122,22 @@ class MT5Executor(Executor):
                     reason_code="order.unknown_broker")
             retcode = _retcode_of(res)
             if retcode is None:
+                # Local invalid-argument: definitively NOT
+                # executed — named exact, never unknown_broker.
+                # type_filling gets the next mode (the filling
+                # loop's whole job); other fields refuse named.
+                parsed = _invalid_argument_error(mt5)
+                if parsed is not None:
+                    field, err = parsed
+                    last = OrderResult(
+                        False, message=f"terminal locally rejected "
+                                       f"{field} ({err}) — not "
+                                       f"executed; request={request}"
+                                       f"{suffix}",
+                        reason_code=_local_invalid_reason(field))
+                    if field == "type_filling":
+                        continue
+                    return last
                 # Outcome UNKNOWN — the order may have executed.
                 # Never retry: reconcile against positions instead.
                 # A corrupt retcode (NaN/str/bool) is the same
@@ -1079,7 +1209,9 @@ class MT5Executor(Executor):
         $0.02 against a $0.24 median spread — a requote factory.
         Floor is the configured deviation; cap $2.00 of tolerance
         so a blown-out spread never licenses a chase."""
-        dev = int(self.deviation)
+        _cfg = _integral(self.deviation)
+        dev = _cfg if _cfg is not None and 0 <= _cfg <= _DEVIATION_CAP \
+            else 20
         try:
             info = self._lib().symbol_info(symbol)
             point = _strict_num(getattr(info, "point", None))
@@ -1090,11 +1222,116 @@ class MT5Executor(Executor):
                 spread = ask - bid
                 if spread > 0:
                     dev = max(dev, int(spread / point) + 1)
-                    dev = min(dev, max(int(self.deviation),
-                                       int(2.0 / point)))
+                    dev = min(dev, max(dev, int(2.0 / point)))
         except Exception:  # noqa: BLE001, S110 — deviation sizing
             pass            # must never break the order path
         return min(dev, _DEVIATION_CAP)
+
+    def _stops_level_refusal(self, symbol: str, ref_price: float,
+                             sl: float, tp: float,
+                             *, freeze: bool = False
+                             ) -> OrderResult | None:
+        """Broker stops/freeze distance pre-send (orderpath2):
+        SL/TP inside trade_stops_level points of the reference
+        was sent and died locally as unknown_broker.  Unreadable
+        constraints do not block (runner spread-margin fallback;
+        local-invalid classification is the backstop)."""
+        try:
+            c = self.sl_constraints(symbol)
+        except Exception:  # noqa: BLE001 — never block on read
+            c = None
+        if not c:
+            return None
+        level = c["stops_level_points"]
+        if freeze:
+            level = max(level, c["freeze_level_points"])
+        if level <= 0:
+            return None
+        min_dist = level * c["point"]
+        for field, value in (("sl", sl), ("tp", tp)):
+            if value and abs(value - ref_price) < min_dist - 1e-9:
+                return OrderResult(
+                    False,
+                    message=f"{field} {value} within broker stops "
+                            f"level {level} points "
+                            f"({min_dist:.5g}) of reference "
+                            f"{ref_price} — distance "
+                            f"{abs(value - ref_price):.5g}, refused "
+                            f"pre-send",
+                    reason_code="order.invalid_stops")
+        return None
+
+    def _trade_mode_refusal(self, symbol: str, direction: int
+                            ) -> OrderResult | None:
+        """Symbol trade_mode pre-send: disabled/close-only/
+        long-only/short-only symbols refuse named, never sent
+        for a broker retcode.  Missing/corrupt mode does not
+        block (unknown is not evidence of disabled)."""
+        try:
+            info = self._lib().symbol_info(symbol)
+        except Exception:  # noqa: BLE001
+            return None
+        mode = _integral(getattr(info, "trade_mode", None)) \
+            if info is not None else None
+        if mode is None or mode == 4:      # FULL / unknown
+            return None
+        codes = {0: "order.trade_disabled",
+                 1: "order.long_only", 2: "order.short_only",
+                 3: "order.close_only"}
+        if mode == 1 and direction == 1:
+            return None
+        if mode == 2 and direction == -1:
+            return None
+        return OrderResult(
+            False,
+            message=f"symbol {symbol} trade_mode {mode} does not "
+                    f"accept a {'long' if direction == 1 else 'short'}"
+                    f" open — refused pre-send",
+            reason_code=codes.get(mode, "order.trade_disabled"))
+
+    @staticmethod
+    def _drift_refusal(request: OrderRequest,
+                       price: float) -> OrderResult | None:
+        """Market-fill drift bound (orderpath2): geometry was
+        judged at entry_ref; a fill that adverse-drifted past
+        half the risk distance, or collapsed the stop/target
+        inside 0.30xATR noise, is a different trade — refuse
+        named with numbers.  Owner bpr case (1.481 adverse on
+        9.467 risk = 15.6%) still places."""
+        entry = _strict_num(getattr(request, "entry_ref", None))
+        stop = _strict_num(request.stop_loss)
+        if entry is None or entry <= 0 or stop is None:
+            return None
+        direction = 1 if request.direction == 1 else -1
+        risk_dist = abs(entry - stop)
+        adverse = direction * (price - entry)
+        atr = _strict_num(getattr(request, "atr", None))
+        stop_dist = abs(price - stop)
+        tp = _strict_num(request.take_profit) \
+            if request.take_profit else None
+        tp_dist = abs(tp - price) if tp else None
+        why = None
+        if risk_dist > 0 and adverse > 0.5 * risk_dist:
+            why = (f"adverse drift {adverse:.3f} from entry_ref "
+                   f"{entry} to fill {price} exceeds half the "
+                   f"risk distance {risk_dist:.3f}")
+        elif atr is not None and atr > 0 \
+                and stop_dist < 0.30 * atr:
+            why = (f"stop distance at fill {price} collapsed to "
+                   f"{stop_dist:.3f} (< 0.30xATR {0.30 * atr:.3f}; "
+                   f"entry_ref {entry}, stop {stop})")
+        elif atr is not None and atr > 0 and tp_dist is not None \
+                and tp_dist < 0.30 * atr:
+            why = (f"target distance at fill {price} collapsed "
+                   f"to {tp_dist:.3f} (< 0.30xATR "
+                   f"{0.30 * atr:.3f}; entry_ref {entry}, "
+                   f"tp {tp})")
+        if why is None:
+            return None
+        return OrderResult(False, message=why + " — refused "
+                           "pre-send, setup no longer the judged "
+                           "geometry",
+                           reason_code="order.price_drifted")
 
     @staticmethod
     def _stops_refusal(direction: int, ref_price: float,
@@ -1162,6 +1399,7 @@ class MT5Executor(Executor):
                 getattr(tick, "bid", None)) or not _finite_positive(
                 getattr(tick, "ask", None)) \
                 or float(tick.ask) < float(tick.bid) \
+                or float(tick.ask) > 1e7 \
                 or tick_time is None or tick_time <= 0:
             return None, OrderResult(
                 False, message=f"no sane tick for {symbol} "
@@ -1213,7 +1451,7 @@ class MT5Executor(Executor):
         base = {
             "action": self._const(mt5, "TRADE_ACTION_DEAL"),
             "symbol": symbol,
-            "volume": float(request.volume),
+            "volume": round(float(request.volume), 8),
             "type": self._const(mt5, "ORDER_TYPE_BUY")
                     if request.direction == 1
                     else self._const(mt5, "ORDER_TYPE_SELL"),
@@ -1233,7 +1471,13 @@ class MT5Executor(Executor):
             or self._stops_refusal(
                 1 if request.direction == 1 else -1,
                 float(rounded["price"]), float(rounded["sl"]),
-                float(rounded["tp"]))
+                float(rounded["tp"])) \
+            or self._stops_level_refusal(
+                symbol, float(rounded["price"]),
+                float(rounded["sl"]), float(rounded["tp"])) \
+            or self._trade_mode_refusal(
+                symbol, 1 if request.direction == 1 else -1) \
+            or self._drift_refusal(request, float(rounded["price"]))
         if refusal is not None:
             return refusal
         return self._send_with_fillings(base)
@@ -1306,7 +1550,12 @@ class MT5Executor(Executor):
                 bid=bid, ask=ask)
         refusal = self._stops_refusal(
             1 if request.direction > 0 else -1, price,
-            float(rounded["sl"]), float(rounded["tp"]))
+            float(rounded["sl"]), float(rounded["tp"])) \
+            or self._stops_level_refusal(
+                symbol, price, float(rounded["sl"]),
+                float(rounded["tp"])) \
+            or self._trade_mode_refusal(
+                symbol, 1 if request.direction > 0 else -1)
         if refusal is not None:
             return refusal
         order_type = {
@@ -1320,7 +1569,7 @@ class MT5Executor(Executor):
         base = {
             "action": self._const(mt5, "TRADE_ACTION_PENDING"),
             "symbol": symbol,
-            "volume": float(request.volume),
+            "volume": round(float(request.volume), 8),
             "type": order_type,
             "price": price,
             "sl": float(rounded["sl"]),
@@ -1347,13 +1596,8 @@ class MT5Executor(Executor):
                 reason_code="order.unknown_broker")
         retcode = _retcode_of(res)
         if retcode is None:
-            return OrderResult(
-                False, message=f"order_send returned no sane "
-                               f"retcode ({getattr(res, 'retcode', None)!r}): "
-                               f"last_error={_last_error(mt5)} "
-                               f"request={base} result={res!r}"
-                               f"{suffix}",
-                reason_code="order.unknown_broker")
+            return self._no_retcode_result(mt5, res, suffix,
+                                           request=base)
         if retcode in _DONE_PENDING:
             ticket = _ticket_of(getattr(res, "order", None))
             if ticket is None:
@@ -1516,12 +1760,8 @@ class MT5Executor(Executor):
                 reason_code="order.unknown_broker")
         retcode = _retcode_of(res)
         if retcode is None:
-            return OrderResult(
-                False, ticket=ticket_i,
-                message=f"order_send returned no sane retcode "
-                        f"({getattr(res, 'retcode', None)!r}): "
-                        f"{_last_error(mt5)}{suffix}",
-                reason_code="order.unknown_broker")
+            return self._no_retcode_result(mt5, res, suffix,
+                                           ticket=ticket_i)
         if retcode in _DONE_REMOVE:
             return OrderResult(True, ticket=ticket_i,
                                message=(_res_comment(res)
@@ -1628,6 +1868,39 @@ class MT5Executor(Executor):
                             f"{float(request['tp']):.2f} not on "
                             f"the profit side of entry {entry:.2f}",
                     reason_code="order.invalid_stops")
+        # Side-vs-market + stops/freeze distance (orderpath2):
+        # a short SL at/below the ask (long SL at/above bid) is
+        # already through the market; inside stops/freeze level
+        # the terminal rejects locally.  No sane tick = no
+        # block (protection modify must not die on a tick read;
+        # classification is the backstop).
+        tick, tick_refusal = self._select_and_tick(p.symbol,
+                                                   select=False)
+        if tick_refusal is None:
+            is_long = ptype == buy
+            ref = float(tick.bid) if is_long else float(tick.ask)
+            side_bad = (
+                (is_long and float(request["sl"]) >= ref)
+                or (not is_long and float(request["sl"]) <= ref)
+                or (request["tp"] and is_long
+                    and float(request["tp"]) <= ref)
+                or (request["tp"] and not is_long
+                    and float(request["tp"]) >= ref))
+            if side_bad:
+                return OrderResult(
+                    False, ticket=ticket_i,
+                    message=f"modify_sl refused: sl "
+                            f"{float(request['sl'])} / tp "
+                            f"{float(request['tp'])} wrong side "
+                            f"of market {ref} "
+                            f"({'long' if is_long else 'short'})",
+                    reason_code="order.invalid_stops")
+            refusal = self._stops_level_refusal(
+                p.symbol, ref, float(request["sl"]),
+                float(request["tp"]), freeze=True)
+            if refusal is not None:
+                refusal.ticket = ticket_i
+                return refusal
         res, note, exc = self._order_send(mt5, request)
         suffix = f" | {note}" if note else ""
         if exc is not None:  # unknown outcome
@@ -1651,11 +1924,12 @@ class MT5Executor(Executor):
                         f"positions",
                 retcode=retcode,
                 reason_code="order.unknown_broker")
+        if retcode is None:
+            return self._no_retcode_result(mt5, res, suffix,
+                                           ticket=ticket_i)
         return OrderResult(
             False, ticket=ticket_i,
-            message=f"modify failed: "
-                    f"{_last_error(mt5) if retcode is None else _res_comment(res)}"
-                    f"{suffix}",
+            message=f"modify failed: {_res_comment(res)}{suffix}",
             retcode=retcode,
             reason_code=broker_reason_code(retcode))
 
@@ -1842,13 +2116,32 @@ class MT5Executor(Executor):
                     False, ticket=ticket_i,
                     message=f"partial close refused: {exc}",
                     reason_code="order.invalid_close_volume")
-            vol = round(int(vol / spec.volume_step)
-                        * spec.volume_step, 8)
+            if vol > spec.volume_max + 1e-12:
+                return OrderResult(
+                    False, ticket=ticket_i,
+                    message=f"partial close volume {vol} above "
+                            f"broker maximum {spec.volume_max} — "
+                            f"close fully or in tranches",
+                    reason_code="order.invalid_close_volume")
+            dstep = Decimal(str(spec.volume_step))
+            vol = float((Decimal(str(vol)) / dstep)
+                        .to_integral_value(rounding=ROUND_FLOOR)
+                        * dstep)
+            vol = round(vol, 8)
             if vol <= 0 or vol < spec.volume_min:
                 return OrderResult(
                     False, ticket=ticket_i,
                     message=f"partial close volume {volume} below "
                             f"broker minimum after step rounding",
+                    reason_code="order.invalid_close_volume")
+            remainder = round(held - vol, 8)
+            if remainder > 0 and remainder < spec.volume_min - 1e-12:
+                return OrderResult(
+                    False, ticket=ticket_i,
+                    message=f"partial close {vol} of {held} "
+                            f"leaves remainder {remainder} below "
+                            f"broker minimum {spec.volume_min} — "
+                            f"close fully or less",
                     reason_code="order.invalid_close_volume")
         tick, refusal = self._select_and_tick(p.symbol, select=False)
         if refusal is not None:

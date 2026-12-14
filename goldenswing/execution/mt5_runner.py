@@ -25940,12 +25940,18 @@ class MT5Runner:
         _ladder_lots: list = []
         if kind == "limit" and self.cfg.ladder_enabled \
                 and not is_layer:
+            try:
+                _lspec = self.executor.symbol_spec(self.cfg.symbol)
+                _lstep, _lmin = _lspec.volume_step, _lspec.volume_min
+            except Exception:  # noqa: BLE001 — no spec, no ladder
+                _lstep, _lmin = 0.01, 0.01
             _rungs = build_ladder(
                 direction=int(sig.direction),
                 entry_ref=float(sig.entry_ref),
                 zone=(verdict or {}).get("zone"), lots=lots,
                 rungs=self.cfg.ladder_rungs,
-                split=self.cfg.ladder_split)
+                split=self.cfg.ladder_split,
+                volume_step=_lstep, volume_min=_lmin)
             if _rungs:
                 level = float(_rungs[0][0])
                 lots = float(_rungs[0][1])

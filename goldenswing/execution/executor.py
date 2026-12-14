@@ -119,6 +119,24 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
             False, message=f"volume {request.volume!r} is not a "
                            f"finite positive lot size",
             reason_code="order.invalid_volume")
+    # Price magnitude bound (orderpath2): tp=1e308 passed
+    # finite-positive and died at the terminal unknown.  No
+    # traded instrument prices near 1e7; beyond is corrupt.
+    for _pf in ("stop_loss", "take_profit", "entry_ref",
+                "order_price"):
+        _pv = getattr(request, _pf, None)
+        if isinstance(_pv, (int, float)) \
+                and not isinstance(_pv, bool) and _pv > 1e7:
+            return OrderResult(
+                False, message=f"{_pf} {_pv!r} beyond sane "
+                               f"price magnitude 1e7",
+                reason_code="order.invalid_price")
+    if any(isinstance(x, (int, float))
+           and not isinstance(x, bool) and x > 1e7
+           for x in (getattr(request, "targets", None) or [])):
+        return OrderResult(
+            False, message="targets beyond sane price magnitude 1e7",
+            reason_code="order.invalid_price")
     if not _finite_positive(request.stop_loss):
         return OrderResult(
             False, message=f"stop_loss {request.stop_loss!r} is not "

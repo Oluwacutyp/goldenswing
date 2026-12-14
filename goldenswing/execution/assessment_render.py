@@ -157,7 +157,9 @@ def freshness_lines(record: dict) -> list[str]:
                          f"({code})"
                          + (f" — {reason}" if reason else ""))
     if fresh is not None:
-        lines.append(f"  data freshness: {fresh}s")
+        lines.append(f"  data freshness: {fresh}s since last "
+                     f"closed bar (bar clock, not tick age — "
+                     f"tick-age gate is separate)")
     else:
         lines.append("  data freshness: not recorded — no "
                      "freshness measurement on this record")

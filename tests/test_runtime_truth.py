@@ -297,7 +297,7 @@ def test_freshness_lines_empty_without_provenance():
     assert freshness_lines({"playbook": "x"}) == []
     assert freshness_lines(
         {"data_freshness_s": 12}) == [
-            "Freshness & provenance:", "  data freshness: 12s"]
+            "Freshness & provenance:", "  data freshness: 12s since last closed bar (bar clock, not tick age — tick-age gate is separate)"]
 
 
 # ============================================================ item 4

@@ -170,6 +170,10 @@ def test_layer_close_modify_shapes(tmp_path):
     ex = runner.executor
     ticket = fake.positions_store[0].ticket
     # Modify SL/TP (breakeven-style move, still terminal-shaped).
+    # Price moved favourable first: short breakeven SL at entry
+    # while ask is above entry is through-market (orderpath2).
+    fake.tick_script.append((entry - 1.12, entry - 0.88, 60))
+    fake._tick_calls = len(fake.tick_script) - 1
     modified = ex.modify_sl(ticket, 3733.88, tp=3707.33)
     assert modified.ok, modified.message
     # Partial then full close.

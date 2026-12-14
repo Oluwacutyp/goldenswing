@@ -180,7 +180,8 @@ def test_order_comment_sanitized_at_send_boundary():
             return getattr(self, "_last_error", (0, "ok"))
 
     alert = "MT5-qm_m5_hier-2026-12-13 23:25:00+00:00"
-    ex = MT5Executor(mt5_module=CommentStrictMT5(), magic=260101)
+    ex = MT5Executor(mt5_module=CommentStrictMT5(
+        base_price=3733.88), magic=260101)
     market = ex.place_order(OrderRequest(
         symbol="XAUUSD", direction=-1, volume=0.01,
         stop_loss=3741.01, entry_ref=3733.88, targets=[3707.33],

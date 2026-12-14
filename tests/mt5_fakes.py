@@ -143,7 +143,7 @@ class FakeMT5:
 
     def symbol_info(self, symbol):
         return SimpleNamespace(
-            trade_tick_value=1.0, trade_tick_size=0.01, volume_min=0.01,
+            trade_tick_value=1.0, trade_tick_size=self.point, volume_min=0.01,
             volume_max=50.0, volume_step=0.01, digits=self.digits,
             point=self.point,
             filling_mode=3, trade_mode=self.symbol_trade_mode,
@@ -426,6 +426,28 @@ class FakeMT5:
             if action == self.TRADE_ACTION_CLOSE_BY \
                     and "position" not in request:
                 return self._invalid("position")
+        # Symbol trade mode: disabled/close-only/long/short-only
+        # refuse opens locally (close = DEAL with position).
+        if action in (self.TRADE_ACTION_DEAL,
+                      self.TRADE_ACTION_PENDING) \
+                and "position" not in request:
+            mode = self.symbol_trade_mode
+            is_buy = otype in (self.ORDER_TYPE_BUY,
+                               self.ORDER_TYPE_BUY_LIMIT,
+                               self.ORDER_TYPE_BUY_STOP)
+            if mode == 0 or mode == 3 \
+                    or (mode == 1 and not is_buy) \
+                    or (mode == 2 and is_buy):
+                return self._invalid("type")
+        # Partial-close remainder below volume_min is invalid.
+        if action == self.TRADE_ACTION_DEAL \
+                and "position" in request:
+            for pos in self.positions_store:
+                if pos.ticket == request["position"]:
+                    remainder = round(pos.volume - volume, 8)
+                    if remainder > 0 and remainder < \
+                            float(info.volume_min) - 1e-12:
+                        return self._invalid("volume")
         if not self._price_ok(request.get("price")):
             return self._invalid("price")
         if "stoplimit" in request and not self._price_ok(
@@ -439,18 +461,44 @@ class FakeMT5:
                                  reference=float(request["price"]))
 
     def _stops_check(self, request, reference):
-        """SL/TP must sit at least trade_stops_level points from
-        the reference price (request price, or current market for
-        an SLTP modify).  Zero level = no constraint."""
-        if self.stops_level_points <= 0:
-            return None
+        """SL/TP side + distance: wrong side of the reference
+        (request price for opens; exit-side market for SLTP)
+        and inside trade_stops_level points are local invalid
+        sl/tp, as the real terminal refuses them."""
+        # Direction: order type for opens, position type for SLTP.
+        otype = request.get("type")
+        if otype in (self.ORDER_TYPE_BUY, self.ORDER_TYPE_BUY_LIMIT,
+                     self.ORDER_TYPE_BUY_STOP):
+            is_long = True
+        elif otype in (self.ORDER_TYPE_SELL,
+                       self.ORDER_TYPE_SELL_LIMIT,
+                       self.ORDER_TYPE_SELL_STOP):
+            is_long = False
+        else:
+            is_long = None
+            for pos in self.positions_store:
+                if pos.ticket == request.get("position"):
+                    is_long = pos.type == self.POSITION_TYPE_BUY
         if reference is None:
             if self.tick_script:
                 bid, ask, _ = self.tick_script[
                     min(self._tick_calls, len(self.tick_script) - 1)]
             else:
                 bid, ask = self.base_price, self.base_price + 0.30
-            reference = (bid + ask) / 2.0
+            reference = bid if is_long else ask \
+                if is_long is not None else (bid + ask) / 2.0
+        if is_long is not None:
+            sl, tp = request.get("sl", 0.0), request.get("tp", 0.0)
+            if self._is_num(sl) and float(sl) > 0 and (
+                    (is_long and float(sl) >= reference)
+                    or (not is_long and float(sl) <= reference)):
+                return self._invalid("sl")
+            if self._is_num(tp) and float(tp) > 0 and (
+                    (is_long and float(tp) <= reference)
+                    or (not is_long and float(tp) >= reference)):
+                return self._invalid("tp")
+        if self.stops_level_points <= 0:
+            return None
         min_dist = self.stops_level_points * self.point
         for field in ("sl", "tp"):
             v = request.get(field, 0.0)
