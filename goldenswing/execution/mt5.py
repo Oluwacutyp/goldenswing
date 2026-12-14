@@ -317,6 +317,19 @@ def _rows_of(raw, what: str) -> list:
 #: price within this of the entry level counts as AT the level.
 _AT_LEVEL_ATR = 0.25
 
+#: Market-thesis chase cap (adopt2 measurement 2026-12-14,
+#: registry candidates on real export): market-intent entries
+#: filled >0.5xATR past entry_ref expectancy -0.175R vs +0.25R
+#: at the level; cap 0.5 best meanR/candidate of caps tested.
+#: Beyond it the entry rests as a retest limit at the level.
+_MARKET_CHASE_CAP_ATR = 0.50
+
+
+def _chase_capped(direction, price, entry_ref, atr) -> bool:
+    return bool(_finite_positive(atr)
+                and direction * (float(price) - float(entry_ref))
+                > _MARKET_CHASE_CAP_ATR * float(atr))
+
 
 def select_order_type(*, direction: int, price: float,
                       entry_ref: float,
@@ -469,7 +482,8 @@ def select_order_type(*, direction: int, price: float,
                 f"{entry_ref:.2f} — resting limit at POI, never chase")
     if direction > 0:
         if entry_ref < price - tol:
-            if intent_family == "market":
+            if intent_family == "market" and not _chase_capped(
+                    direction, price, entry_ref, atr):
                 return ("market", float(price),
                         f"continuation: entry {entry_ref:.2f} behind "
                         f"price {price:.2f} — the break already ran; "
@@ -481,7 +495,8 @@ def select_order_type(*, direction: int, price: float,
                 f"breakout: entry {entry_ref:.2f} above price "
                 f"{price:.2f} — stop beyond level")
     if entry_ref > price + tol:
-        if intent_family == "market":
+        if intent_family == "market" and not _chase_capped(
+                direction, price, entry_ref, atr):
             return ("market", float(price),
                     f"continuation: entry {entry_ref:.2f} behind "
                     f"price {price:.2f} — the break already ran; "

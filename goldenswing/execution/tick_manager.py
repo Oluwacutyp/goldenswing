@@ -1546,6 +1546,10 @@ class TickManager:
                             tcfg, "profit_lock_trigger_r", 1.0, lo=0.0) \
                         or (progress >= _cfg_num(
                                 tcfg, "profit_lock_progress", 0.50, lo=0.0)
+                            # Manual intent (adopt2): no lock
+                            # before +1R — progress alone never
+                            # tightens an owner's trade.
+                            and st.playbook != "manual"
                             and st.playbook not in _playbooks(getattr(
                                 tcfg,
                                 "profit_lock_progress_excluded_playbooks",

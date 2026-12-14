@@ -27308,18 +27308,88 @@ class MT5Runner:
                 return 0.0
         return 0.0
 
+    def _adoption_stop_distance(self, entry: float, direction: int,
+                                atr: float) -> tuple[float, str]:
+        """Structure-based adoption stop distance (adopt2 lane,
+        owner chart 2026-12-14: manual SHORT ~3700 ran adverse
+        toward ~3718 before dropping to 3687 — a 1.0xATR stop
+        sits inside normal adverse excursion and kills the
+        owner's trade before its direction).
+
+        Distance = nearest adverse structure beyond entry
+        (structural-zone distal edge / confirmed M15+H1 swing)
+        + 0.25xATR buffer, floored at 1.5xATR, capped at
+        3.0xATR.  Measured on the real export (manual-entry
+        population): 1.0xATR SL-first 59.1%, kill-then-direction
+        22.0%; structure+1.5 floor SL-first 50.9%,
+        kill-then-direction 17.8%.  No structure readable: the
+        1.5xATR floor alone.  Never tighter than structure."""
+        d = direction
+        floor = 1.5 * atr
+        cap = 3.0 * atr
+        best: float | None = None
+        best_src = ""
+        for zone in getattr(self, "_structural_zones", None) or []:
+            try:
+                side = getattr(zone, "side", "")
+                status = getattr(zone, "status", "active")
+                if status not in ("active", "broken"):
+                    continue
+                if d < 0 and side != "resistance":
+                    continue
+                if d > 0 and side != "support":
+                    continue
+                distal = self._valid_level(getattr(zone, "distal", None))
+                if distal is None:
+                    continue
+                dist = d * (entry - distal) + 0.25 * atr
+                if 0 < dist <= cap and (best is None or dist < best):
+                    best, best_src = dist, f"{side} zone {distal:.2f}"
+            except Exception:  # noqa: BLE001,S112 — junk zone, skip it
+                continue
+        if self._stack is not None:
+            try:
+                from ..live.multitf import find_swings
+                for tf in ("M15", "H1"):
+                    frame = self._stack.frames.get(tf)
+                    if frame is None or len(frame) < 10:
+                        continue
+                    highs, lows = find_swings(
+                        frame["high"].to_numpy(dtype=float),
+                        frame["low"].to_numpy(dtype=float), 2)
+                    swings = highs if d < 0 else lows
+                    recent = [p for i, p in swings
+                              if i >= len(frame) - 96]
+                    for level in recent:
+                        lvl = self._valid_level(level)
+                        if lvl is None:
+                            continue
+                        dist = d * (entry - lvl) + 0.25 * atr
+                        if 0 < dist <= cap and (
+                                best is None or dist < best):
+                            best = dist
+                            best_src = f"{tf} swing {lvl:.2f}"
+            except Exception:  # noqa: BLE001,S110 — structure unreadable
+                pass
+        if best is None:
+            return floor, "1.5xATR floor (no structure)"
+        return max(floor, min(best, cap)), best_src
+
     def _protect_broker_position(self, pos, price, source: str) -> bool:
         """Place missing protective SL/TP on a live position
         (manual-adoption lane, owner gap 2026-12-13).
 
-        Geometry: stop distance 1.0x ATR from entry (>= 0.30x ATR
-        invalidation floor), target 1.50R (>= 1.00x ATR target
-        floor).  An existing owner SL/TP is respected untouched —
-        only the missing leg is filled, a stop is never widened.
-        If price already ran beyond the entry-anchored level, the
-        level anchors 0.5x ATR from CURRENT price instead (broker
-        would reject a stop through price).  NaN price / no ATR /
-        degenerate row: abstain and retry next reconcile.
+        Geometry (adopt2): stop = structure-based invalidation
+        (see _adoption_stop_distance — 1.5xATR floor, never
+        inside normal adverse excursion), target 1.50R.  An
+        existing owner SL/TP is respected untouched — only the
+        missing leg is filled, a stop is never widened or
+        tightened.  If price already ran adverse past where the
+        entry-anchored stop would sit, the stop keeps its FULL
+        distance from CURRENT price (never tightened toward
+        price — the old 0.5xATR re-anchor did exactly that).
+        NaN price / no ATR / degenerate row: abstain and retry
+        next reconcile.
         Rejected modify: journaled exponential backoff, owner
         alerted UNPROTECTED once per episode.  Demo gate is the
         runner's own (non-demo refused at startup unless
@@ -27376,15 +27446,20 @@ class MT5Runner:
                 slot["next_ts"] = now + 30.0
             return False
         d = direction
+        stop_src = "owner SL"
         if sl_have is not None:
             sl = sl_have
             risk = abs(entry - sl)
             if risk <= 0:
                 risk = atr
         else:
-            sl = entry - d * atr
+            dist, stop_src = self._adoption_stop_distance(
+                entry, d, atr)
+            sl = entry - d * dist
             if d * (ref - sl) < 0.5 * atr:
-                sl = ref - d * 0.5 * atr
+                # Price already adverse: keep the full structure
+                # distance from current price, never tighten.
+                sl = ref - d * dist
             risk = abs(entry - sl)
         if tp_have is not None:
             tp = tp_have
@@ -27421,7 +27496,7 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5 {source}: PROTECTED ticket {ticket} "
                 f"{pos.symbol} SL {sl:.2f} TP {tp:.2f} "
-                f"(ATR {atr:.2f}, risk {risk:.2f}, "
+                f"(ATR {atr:.2f}, risk {risk:.2f}, stop {stop_src}, "
                 f"target {abs(tp - entry) / risk:.2f}R) — "
                 "adopted into management")
             self._send_alert(
