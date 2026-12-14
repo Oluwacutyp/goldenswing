@@ -237,10 +237,13 @@ def test_dispatch_level_error_replies_honestly(tmp_path, monkeypatch):
         lambda: SimpleNamespace(aliases={}, dispatch=_boom))
     api = FakeApi([_owner_update("/status")])
     _poll_with(runner, api)
-    texts = _sender_texts(runner)
     assert _wait_for(lambda: bool(_sender_texts(runner)),
                      deadline_s=2.0), (
         "dispatch-level failure stayed silent — no reply at all")
+    # Read texts AFTER the wait: capturing before it races the
+    # async sender (battery6 red under contention — reply landed
+    # inside the wait, assertion read the stale empty list).
+    texts = _sender_texts(runner)
     assert any("failed" in t and "dispatch-boom" in t for t in texts), texts
     recs = _latency_records(runner)
     assert recs and recs[-1]["outcome"] == "error", recs

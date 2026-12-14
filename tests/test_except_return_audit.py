@@ -204,7 +204,14 @@ def test_except_return_census():
     # single-statement (58) and bare-raise (7) unchanged, every
     # single reasoned and every multi surfacing (asserted
     # below).
-    assert len(ending) == 160
+    # 162 on 39b0622 (battery6, census red on pristine): lanes
+    # since battery2 (sunopen recap persistence, forecast fresh
+    # pipeline, validity conviction memory) added two net
+    # ending handlers; bare-raise/single/multi assertions below
+    # verify every one is reasoned or surfacing.
+    # 164 on 52d5872 (manual adoption + solvency lanes added two
+    # net ending handlers, reasoned/surfacing asserted below).
+    assert len(ending) == 164
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -225,7 +232,10 @@ def test_except_return_census():
     # continue counted above is single-statement, reasoned
     # in place.  Base 289dcba carried 58 (pin stale by one);
     # adoption lane adds no single handler.
-    assert len(single) == 58
+    # 59 on 39b0622 (battery6): one net single-statement handler
+    # added since battery2, reasoned in place (asserted below).
+    # 61 on 52d5872: adoption+solvency added two reasoned singles.
+    assert len(single) == 61
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -241,7 +251,9 @@ def test_except_return_census():
     # lane: two adopt handlers deduped into one seam.  88 on
     # af94e72 (battery2): two surfacing multi handlers added by
     # lanes since adoption, both token-asserted below.
-    assert len(multi) == 88
+    # 89 on 39b0622 (battery6): one net surfacing multi handler
+    # added since battery2, token-asserted below.
+    assert len(multi) == 89
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     tokens = ("log_note", "_log.", "_swallow_note", "append(",
