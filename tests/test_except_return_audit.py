@@ -211,7 +211,10 @@ def test_except_return_census():
     # verify every one is reasoned or surfacing.
     # 164 on 52d5872 (manual adoption + solvency lanes added two
     # net ending handlers, reasoned/surfacing asserted below).
-    assert len(ending) == 164
+    # 165 on 55a2933 (battery8, census red on pristine): lanes
+    # since 52d5872 added one net ending handler, reasoned/
+    # surfacing asserted below.
+    assert len(ending) == 165
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -253,13 +256,18 @@ def test_except_return_census():
     # lanes since adoption, both token-asserted below.
     # 89 on 39b0622 (battery6): one net surfacing multi handler
     # added since battery2, token-asserted below.
-    assert len(multi) == 89
+    # 90 on 55a2933 (battery8): one net surfacing multi handler
+    # since 52d5872, token-asserted below.
+    assert len(multi) == 90
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
+    # "unstopped" (battery8): unreadable foreign exposure books
+    # as unstopped in the guard return — a surfaced fail-closed
+    # value, same class as veto/error.
     tokens = ("log_note", "_log.", "_swallow_note", "append(",
               "_emit", "_record_blocked", "_chain", "error",
               "veto", "detail", "_note_tick_error", "_send",
-              "print(")
+              "print(", "unstopped")
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (

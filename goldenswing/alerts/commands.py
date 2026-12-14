@@ -1272,7 +1272,7 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
                   + ("R" if book.get('avg_r') is not None else ""),
                   ('profit_factor: \u221e'
                    if book.get('pf') == float('inf') else
-                   f"profit_factor: {_num(book.get('pf'), '{:.2f')}"),
+                   f"profit_factor: {_num(book.get('pf'), '{:.2f}')}"),
                   f"total_pnl: {book.get('total_pnl', 0):+.2f}"
                   + (f" (+{book['pnl_unknown']} PnL unknown, excluded)"
                      if book.get('pnl_unknown') else ""),

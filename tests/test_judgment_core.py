@@ -626,8 +626,10 @@ def test_judgment_flag_off_and_evaluation_record_identical(tmp_path):
     # (assessment_text embeds the evaluation instant in prose);
     # everything else must be identical — the verdict cannot
     # steer the record it observes.
+    # "ch" is the journal chain hash over the volatile fields
+    # above, so it differs whenever they do (battery8).
     strip = ("ts", "run_id", "commit", "config_fingerprint",
-             "assessment_text")
+             "assessment_text", "ch")
     on_eval = [r for r in on_records if r["type"] == "evaluation"]
     off_eval = [r for r in off_records if r["type"] == "evaluation"]
     assert len(on_eval) == len(off_eval) == 1

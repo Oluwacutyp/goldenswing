@@ -342,7 +342,10 @@ class TradeJournal:
         key = str(self.path)
         try:
             size = self.path.stat().st_size
-        except FileNotFoundError:
+        except OSError:
+            # Missing file, or a parent that is not a directory:
+            # size 0 here, the append itself then fails and is
+            # counted + named in _append_chained (battery8).
             size = 0
         cached = _CHAIN_TAILS.get(key)
         if cached is not None and cached[0] == size:

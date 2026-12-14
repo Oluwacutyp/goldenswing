@@ -738,7 +738,7 @@ def test_runner_decision_records_identical_with_book_on_off(
         def walk(v):
             if isinstance(v, dict):
                 return {k: walk(x) for k, x in v.items()
-                        if k not in ("run_id", "commit")}
+                        if k not in ("run_id", "commit", "ch")}
             if isinstance(v, list):
                 return [walk(x) for x in v]
             if isinstance(v, float) and v >= 1_000_000_000:

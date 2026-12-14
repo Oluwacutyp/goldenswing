@@ -707,6 +707,7 @@ def _scrub(records):
         rec = copy.deepcopy(rec)
         rec.pop("run_id", None)
         rec.pop("commit", None)
+        rec.pop("ch", None)  # chain hash over volatile fields
         for key in ("timestamp", "ts", "evaluated_at",
                     "recorded_at"):
             if isinstance(rec.get(key), str):
