@@ -663,17 +663,23 @@ def compute(df, states, cfg: FeatureConfig,
                     dirty = False
                 w = m[2] * m[3]
                 cwt = w * price
-                if not (isfinite(w) and isfinite(cwt)):
+                # perf12: harvest weights are >= 0 (pool checked,
+                # rest positive constants), recency in [0.5, 1],
+                # price > 0 — so w/cwt/sw_t/cw_t are all >= 0
+                # and abs() in the Neumaier branch is identity.
+                # One isfinite: cwt non-finite iff w is (price
+                # finite positive) or the product overflowed.
+                if not isfinite(cwt):
                     dirty = True
                     continue
                 tt = sw_t + w
-                if abs(sw_t) >= abs(w):
+                if sw_t >= w:
                     sw_c += (sw_t - tt) + w
                 else:
                     sw_c += (w - tt) + sw_t
                 sw_t = tt
                 tt = cw_t + cwt
-                if abs(cw_t) >= abs(cwt):
+                if cw_t >= cwt:
                     cw_c += (cw_t - tt) + cwt
                 else:
                     cw_c += (cwt - tt) + cw_t
@@ -697,8 +703,8 @@ def compute(df, states, cfg: FeatureConfig,
         cand = cand[:max_zones] if max_zones > 0 else []
         zones = [AOCZone(center, top, bottom, top - bottom,
                          family_tuples[mask], sw,
-                         tuple(AOCMember(m[4], m[0], m[2], m[3])
-                               for m in levels[lo:hi]))
+                         tuple([AOCMember(m[4], m[0], m[2], m[3])
+                                for m in levels[lo:hi]]))
                  for sw, center, top, bottom, mask, lo, hi
                  in cand]
         close = s.close if isfinite(s.close) else float("nan")

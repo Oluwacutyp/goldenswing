@@ -179,7 +179,27 @@ VACUUM_THRESHOLD = 10000    # VACUUM + ANALYZE on open above this many zones
 SCHEMA_VERSION = 1
 
 
+# perf12: bar stamps repeat across every zone apply; the
+# iso string is a pure function of the stamp.  Bounded cache
+# for plain hashable stamp shapes (Timestamp/str/int/float);
+# junk keeps the original conversion path verbatim.
+_TS_ISO_CACHE: dict = {}
+
+
 def _ts_iso(ts) -> str:
+    if type(ts) in (pd.Timestamp, str, int, float):
+        hit = _TS_ISO_CACHE.get(ts)
+        if hit is not None:
+            return hit
+        try:
+            out = ts.isoformat() if type(ts) is pd.Timestamp \
+                else pd.Timestamp(ts).isoformat()
+        except Exception:  # noqa: BLE001 - junk stamp, str() it
+            out = str(ts)
+        if len(_TS_ISO_CACHE) >= 8192:
+            _TS_ISO_CACHE.clear()
+        _TS_ISO_CACHE[ts] = out
+        return out
     try:
         return pd.Timestamp(ts).isoformat()
     except Exception:

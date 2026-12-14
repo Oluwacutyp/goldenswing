@@ -42,19 +42,31 @@ class _Tracker:
     def _ingest(self, s) -> None:
         # Swings confirm in index order (uniform fractal lag), so plain
         # appends keep the stream sorted by swing index.
-        for sp in list(s.recent_swing_highs) + list(s.recent_swing_lows):
-            if sp.kind not in ("high", "low") \
-                    or not finite_positive(sp.price):
-                continue                # corrupt swing: no evidence
-            try:
-                idx_i, conf_i = int(sp.index), int(sp.confirmed_at)
-            except (TypeError, ValueError, OverflowError):
-                continue
-            key = (sp.kind, idx_i)
-            if key not in self.seen_swings and conf_i <= s.index:
-                self.seen_swings.add(key)
-                self.stream.append((sp.kind, float(sp.price), idx_i,
-                                    conf_i))
+        seen = self.seen_swings
+        for lst in (s.recent_swing_highs, s.recent_swing_lows):
+            for sp in lst:
+                # perf12 seen-first (trendlines perf3 shape): a
+                # known swing is never re-added whatever its
+                # other fields read — the full validation below
+                # reaches the same skip.  Recent lists repeat
+                # ~16 known swings per bar.
+                kind = sp.kind
+                if kind in ("high", "low") \
+                        and type(sp.index) is int \
+                        and (kind, sp.index) in seen:
+                    continue
+                if kind not in ("high", "low") \
+                        or not finite_positive(sp.price):
+                    continue            # corrupt swing: no evidence
+                try:
+                    idx_i, conf_i = int(sp.index), int(sp.confirmed_at)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                key = (kind, idx_i)
+                if key not in seen and conf_i <= s.index:
+                    seen.add(key)
+                    self.stream.append((kind, float(sp.price), idx_i,
+                                        conf_i))
 
     def _last(self, kind: str, k: int) -> list[tuple]:
         out: list[tuple] = []
@@ -120,8 +132,9 @@ class _Tracker:
                         and abs(h1[1] - h3[1]) <= sym_tol:
                     consider("head_shoulders", -1,
                              ("hs", h1[2], h2[2], h3[2]), neck, h2[1], h3[3])
-            # double top on the last two highs
-            v = self._valley(h2[2], h3[2], "low")
+            # double top on the last two highs (perf12: lb is
+            # the identical _valley call)
+            v = lb
             if v is not None \
                     and abs(h2[1] - h3[1]) <= cfg.pat_tol_atr * atr \
                     and min(h2[1], h3[1]) - v[1] >= cfg.pat_min_valley_atr * atr:
@@ -150,7 +163,7 @@ class _Tracker:
                         and abs(l1[1] - l3[1]) <= sym_tol:
                     consider("inv_head_shoulders", 1,
                              ("ihs", l1[2], l2[2], l3[2]), neck, l2[1], l3[3])
-            v = self._valley(l2[2], l3[2], "high")
+            v = hb  # perf12: identical _valley call above
             if v is not None \
                     and abs(l2[1] - l3[1]) <= cfg.pat_tol_atr * atr \
                     and v[1] - max(l2[1], l3[1]) >= cfg.pat_min_valley_atr * atr:
@@ -171,12 +184,13 @@ class _Tracker:
         self._ingest(s)
         event = self._try_form(t, s.atr)
         survivors: list[dict] = []
+        close_ok = finite_positive(close_t)  # perf12: once, not per rec
         for rec in self.live:
             inst: PatternInstance = rec["inst"]
             dead = False
             if t - inst.formed_at > self.cfg.pat_max_age:
                 dead = True
-            elif not finite_positive(close_t):
+            elif not close_ok:
                 dead = False            # corrupt bar: no verdict
             elif inst.direction == -1 and close_t > inst.invalidation:
                 dead = True
