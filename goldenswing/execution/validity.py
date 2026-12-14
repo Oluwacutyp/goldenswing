@@ -105,6 +105,12 @@ FORCE_MAX = 10.0
 def _fin(v):
     """Finite real or None.  Bool/string/None are not readings
     (True fabricated +1 support; "false" is not a number)."""
+    tv = type(v)
+    if tv is float:
+        return v if math.isfinite(v) else None
+    if tv is int:
+        f = float(v)
+        return f if math.isfinite(f) else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     f = float(v)
@@ -172,6 +178,15 @@ class Evidence:
     force: float = 0.0
 
     def __post_init__(self) -> None:
+        # Fast path: already-sound reading (the live shape) —
+        # identical outcome to the validation below.
+        if (type(self.name) is str and self.name
+                and type(self.detail) is str
+                and type(self.value) is float
+                and -1.0 <= self.value <= 1.0
+                and type(self.force) is float
+                and -FORCE_MAX <= self.force <= FORCE_MAX):
+            return
         # A corrupt reading is no reading: neutral, never
         # support (True/NaN silently yielded +1.0) and never
         # a kill (junk force).  Name/detail are journal text.
@@ -235,7 +250,10 @@ class EvidenceWeights:
         if not isinstance(name, str) or not isinstance(
                 self.weights, dict):
             return 1.0
-        w = _fin(self.weights.get(name, 1.0))
+        raw = self.weights.get(name, 1.0)
+        if type(raw) is float and math.isfinite(raw):
+            return max(WEIGHT_MIN, min(WEIGHT_MAX, raw))
+        w = _fin(raw)
         if w is None:
             return 1.0  # corrupt weight = plain voice, not max
         return max(WEIGHT_MIN, min(WEIGHT_MAX, w))
@@ -408,6 +426,20 @@ class Verdict:
                 self.movers, (list, tuple)) else []:
             if not isinstance(m, dict):
                 continue
+            # Fast path: mover already in sound shape (the
+            # rejudge-built shape) — validation below is the
+            # identity on it; callers only read.
+            _c = m.get("contribution")
+            _v = m.get("value")
+            _w = m.get("weight")
+            if (type(_c) is float and math.isfinite(_c)
+                    and type(_v) is float and math.isfinite(_v)
+                    and type(_w) is float and math.isfinite(_w)
+                    and _w != 0.0
+                    and type(m.get("name")) is str
+                    and type(m.get("detail")) is str):
+                out.append(m)
+                continue
             contrib = _fin(m.get("contribution"))
             value = _fin(m.get("value"))
             if contrib is None or value is None:
@@ -479,7 +511,11 @@ def rejudge(state: ValidityState, evidence: list,
     # Value averages (one voice); force takes the strongest
     # reading — averaging diluted a breach force-kill with a
     # neutral duplicate of the same producer.
+    # Singleton names reuse the reading itself: average of
+    # one is itself, detail/force identical — only duplicate
+    # names mint a merged Evidence.
     evidence = [
+        evs[0] if len(evs) == 1 else
         Evidence(name,
                  sum(e.value for e in evs) / len(evs),
                  next((e.detail for e in evs if e.detail), ""),
