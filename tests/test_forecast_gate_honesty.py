@@ -91,10 +91,19 @@ def test_forged_fresh_gate_never_weighs():
 def _honest_gate():
     """Full evaluate_fresh PASS payload shape — the only
     shape fresh_gate_live trusts (deep validation)."""
+    # Measured values a real evaluate_gates PASS carries —
+    # fresh_gate_live cross-checks them against thresholds.
+    measured = {
+        "out_of_sample": {"n_holdout": 168, "auc_up": 0.70,
+                          "auc_dn": 0.68, "horizon": 24},
+        "calibration": {"n": 168, "ece": 0.03},
+        "friction": {"n_signals": 40, "n_refused": 0,
+                     "refused_ratio": 0.0, "hit_rate": 0.65},
+        "stability": {"chunks": [{"n": 56, "auc": 0.68}] * 3,
+                      "pooled_auc": 0.69}}
     gates = {name: {"verdict": "PASS", "detail": "ok",
-                    "measured": {}}
-             for name in ("out_of_sample", "calibration",
-                          "friction", "stability")}
+                    "measured": measured[name]}
+             for name in measured}
     live_entry = {
         "n_scored": 168, "abstained": 0, "fit_failures": 0,
         "auc_up": 0.70, "auc_dn": 0.68, "ece_up": 0.03,

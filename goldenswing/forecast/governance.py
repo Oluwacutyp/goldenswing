@@ -155,17 +155,33 @@ def validate_split(train_idx, holdout_idx, horizon: int = 24
         raise ValueError(
             f"split horizon {horizon!r} is not a positive bar "
             "count — a negative horizon inverts the purge")
-    try:
-        train = np.asarray(train_idx, dtype=float)
-        hold = np.asarray(holdout_idx, dtype=float)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("split indices are not numeric") from exc
-    for arr, name in ((train, "train"), (hold, "holdout")):
-        if arr.ndim != 1 or not np.isfinite(arr).all() \
-                or (arr < 0).any() \
-                or not (arr == np.floor(arr)).all():
+    def _exact_idx(values, name):
+        # Bool/str/float indices coerced under dtype=float
+        # ([False, True] and ["0", "1"] validated as a split).
+        try:
+            raw = np.asarray(values, dtype=object)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"split {name} indices are not numeric") from exc
+        if raw.ndim != 1:
             raise ValueError(
                 f"split {name} indices must be non-negative ints")
+        out = []
+        for v in raw:
+            # Exact ints only: an integral float index is
+            # still a coerced measurement of position.
+            c = _count_exact(v) if isinstance(
+                v, (int, np.integer)) \
+                and not isinstance(v, bool) else None
+            if c is None:
+                raise ValueError(
+                    f"split {name} indices must be "
+                    "non-negative ints")
+            out.append(c)
+        return np.asarray(out, dtype=float)
+
+    train = _exact_idx(train_idx, "train")
+    hold = _exact_idx(holdout_idx, "holdout")
     if len(train) == 0 or len(hold) == 0:
         raise ValueError("split is empty: no train or no holdout rows")
     if len(np.intersect1d(train, hold)):
@@ -262,8 +278,9 @@ def _friction_gate(friction) -> dict:
     n = friction.get("n_signals")
     refused = friction.get("n_refused")
     hit_rate = friction.get("hit_rate")
-    ratio = (refused / n) if _count(n) and n \
-        and _count(refused) else None
+    n_c, refused_c = _count_exact(n), _count_exact(refused)
+    ratio = (refused_c / n_c) if n_c and refused_c is not None \
+        and refused_c <= n_c else None
     measured = {"n_signals": n, "n_refused": refused,
                 "refused_ratio": ratio, "hit_rate": hit_rate}
     if not _count(n) or n < GATES.friction_min_n:

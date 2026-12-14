@@ -19,7 +19,7 @@ import numpy as np
 def fin(value: Any) -> float | None:
     """Finite float or None. Bool/str/None/non-finite = absent."""
     if isinstance(value, bool) or value is None \
-            or isinstance(value, str):
+            or isinstance(value, (str, bytes, bytearray)):
         return None
     try:
         out = float(value)
@@ -46,7 +46,7 @@ def pos_int(value: Any) -> int | None:
             value, (int, np.integer)):
         return None
     v = int(value)
-    return v if v > 0 else None
+    return v if 0 < v <= 10 ** 9 else None
 
 
 def count(value: Any) -> int | None:
@@ -56,9 +56,9 @@ def count(value: Any) -> int | None:
         return None
     if isinstance(value, (int, np.integer)):
         v = int(value)
-        return v if v >= 0 else None
+        return v if 0 <= v <= 10 ** 9 else None
     v = fin(value)
-    if v is None or v < 0 or v != int(v):
+    if v is None or v < 0 or v > 10 ** 9 or v != int(v):
         return None
     return int(v)
 
@@ -73,13 +73,38 @@ def label01(value: Any) -> int | None:
     return int(v)
 
 
-def prob_array(values) -> np.ndarray:
-    """Float array with non-probabilities (non-finite, outside
-    [0, 1]) mapped to NaN — absent, never clipped into a claim."""
+def _numeric_array(values) -> np.ndarray:
+    """Float array, corrupt elements absent (NaN). Bool/str/
+    bytes elements are not measurements — np.asarray(dtype=
+    float) coerced True->1.0 and "0.9"->0.9, fabricating
+    probabilities and labels the scalar guard refuses.
+    Scalars/None/overflow are absent (empty), never a crash."""
+    if values is None or isinstance(
+            values, (str, bytes, bytearray)):
+        return np.full(0, np.nan)
     try:
-        arr = np.asarray(values, dtype=float)
+        direct = np.asarray(values)
+        if direct.dtype.kind in "fiu" and direct.ndim > 0:
+            return direct.astype(float)
+        raw = np.asarray(values, dtype=object)
     except (TypeError, ValueError):
         return np.full(0, np.nan)
+    if raw.ndim == 0:
+        return np.full(0, np.nan)
+    flat = raw.ravel()
+    out = np.full(flat.shape, np.nan)
+    for i, v in enumerate(flat):
+        fv = fin(v)
+        if fv is not None:
+            out[i] = fv
+    return out.reshape(raw.shape)
+
+
+def prob_array(values) -> np.ndarray:
+    """Float array with non-probabilities (non-finite, outside
+    [0, 1], bool/str/bytes) mapped to NaN — absent, never
+    clipped or coerced into a claim."""
+    arr = _numeric_array(values)
     bad = ~np.isfinite(arr) | (arr < 0.0) | (arr > 1.0)
     if bad.any():
         arr = arr.copy()
@@ -89,10 +114,7 @@ def prob_array(values) -> np.ndarray:
 
 def label_array(values) -> np.ndarray:
     """Float array with non-{0,1} entries mapped to NaN."""
-    try:
-        arr = np.asarray(values, dtype=float)
-    except (TypeError, ValueError):
-        return np.full(0, np.nan)
+    arr = _numeric_array(values)
     bad = ~np.isfinite(arr) | ((arr != 0.0) & (arr != 1.0))
     if bad.any():
         arr = arr.copy()
@@ -119,6 +141,18 @@ def frame_arrays(df, cols=("open", "high", "low", "close")):
     cannot carry OHLC at all. Missing/non-numeric columns are
     absent data, not a crash in the order-adjacent path."""
     if df is None:
+        return None, None
+    try:
+        if df.columns.duplicated().any():
+            return None, None
+        for c in cols:
+            # Bool/str columns coerce to numbers under
+            # dtype=float (True->1.0, "3738"->3738): a
+            # fabricated bar. Only real numeric dtypes carry
+            # OHLC.
+            if df[c].dtype.kind not in "fiu":
+                return None, None
+    except Exception:  # noqa: BLE001 — absent, named by caller
         return None, None
     try:
         arrays = {c: np.asarray(df[c].to_numpy(), dtype=float)

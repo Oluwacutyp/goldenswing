@@ -51,7 +51,8 @@ import pandas as pd
 
 from ._guard import count as _count
 from ._guard import label_array, pos_int, prob_array
-from .governance import evaluate_gates
+from ._guard import unit as _unit
+from .governance import GATES, evaluate_gates
 
 FRESH_START = pd.Timestamp("2026-12-12", tz="UTC")
 BLOCK_BARS = 168          # one trading week of H1 rows
@@ -109,7 +110,20 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
             "positive bar count")
     block_bars = bb
     times = pd.DatetimeIndex(times)
-    known = np.asarray(known, dtype=bool)
+    # dtype=bool coerces "False" and NaN to True — a known
+    # mask is exact booleans or it is corrupt.
+    known_raw = np.asarray(known, dtype=object)
+    if known_raw.dtype != object or any(
+            not isinstance(v, (bool, np.bool_))
+            for v in known_raw.ravel()):
+        # Fast path: a real bool array.
+        direct = np.asarray(known)
+        if direct.dtype.kind != "b":
+            raise ValueError(
+                "plan_blocks: known mask is not exact booleans")
+        known = direct
+    else:
+        known = known_raw.astype(bool)
     if known.shape != (len(times),):
         raise ValueError(
             "plan_blocks: known does not align with times")
@@ -212,12 +226,60 @@ def fresh_gate_live(state) -> bool:
             if n_scored is None or n_scored < 60 \
                     or n_scored > graded:
                 return False
-            for key in ("auc_up", "auc_dn", "ece_up",
-                        "hit_rate"):
-                v = entry.get(key)
-                if isinstance(v, bool) \
-                        or not isinstance(v, (int, float)) \
-                        or not 0.0 <= float(v) <= 1.0:
+            # Thresholds, not just ranges: a shape-consistent
+            # payload with auc 0.10 / ece 0.99 / hit 0.0 read
+            # live — the check was blind to the gate values
+            # it exists to verify.
+            auc_up = _unit(entry.get("auc_up"))
+            auc_dn = _unit(entry.get("auc_dn"))
+            ece_up = _unit(entry.get("ece_up"))
+            hit = _unit(entry.get("hit_rate"))
+            if auc_up is None or auc_dn is None \
+                    or ece_up is None or hit is None \
+                    or auc_up < GATES.oos_min_auc \
+                    or auc_dn < GATES.oos_min_auc \
+                    or ece_up > GATES.cal_max_ece \
+                    or hit <= 0.50:
+                return False
+            # Gate measured values cross-checked the same
+            # way: PASS verdicts over measured n=0 / auc=0
+            # are forged, however consistent the shape.
+            measured = {k: g.get("measured")
+                        for k, g in gates.items()}
+            if any(not isinstance(m, dict)
+                   for m in measured.values()):
+                return False
+            oos_m = measured["out_of_sample"]
+            cal_m = measured["calibration"]
+            fric_m = measured["friction"]
+            stab_m = measured["stability"]
+            chunks = stab_m.get("chunks")
+            if (_count(oos_m.get("n_holdout")) or 0) \
+                    < GATES.oos_min_holdout_n \
+                    or (_unit(oos_m.get("auc_up")) or 0) \
+                    < GATES.oos_min_auc \
+                    or (_unit(oos_m.get("auc_dn")) or 0) \
+                    < GATES.oos_min_auc \
+                    or oos_m.get("horizon") != GATES.oos_horizon \
+                    or (_count(cal_m.get("n")) or 0) \
+                    < GATES.cal_min_n \
+                    or _unit(cal_m.get("ece")) is None \
+                    or _unit(cal_m.get("ece")) > GATES.cal_max_ece \
+                    or (_count(fric_m.get("n_signals")) or 0) \
+                    < GATES.friction_min_n \
+                    or _unit(fric_m.get("refused_ratio")) is None \
+                    or _unit(fric_m.get("refused_ratio")) \
+                    > GATES.friction_max_ratio \
+                    or (_unit(fric_m.get("hit_rate")) or 0) <= 0.50 \
+                    or not isinstance(chunks, (list, tuple)) \
+                    or len(chunks) < GATES.stability_chunks:
+                return False
+            for chunk in chunks:
+                if not isinstance(chunk, dict) \
+                        or (_count(chunk.get("n")) or 0) \
+                        < GATES.stability_min_chunk_n \
+                        or (_unit(chunk.get("auc")) or 0) \
+                        < GATES.stability_min_auc:
                     return False
             return True
         if passed:

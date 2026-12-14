@@ -278,14 +278,23 @@ def apply_platt_calibrator(calibrator, probs):
     Output is clipped to [0.01, 0.99]: a calibrated probability
     is never stated as certain."""
     p = prob_array(probs)
-    clipped = np.clip(p, 1e-6, 1 - 1e-6)
+    out = np.full(len(p), np.nan)
+    ok = np.isfinite(p)
+    if not ok.any():
+        return out
+    # Corrupt probabilities are absent: predict_proba on a
+    # NaN logit raised in sklearn, crashing the live caller
+    # instead of stating nothing for that row.
+    clipped = np.clip(p[ok], 1e-6, 1 - 1e-6)
     logit = np.log(clipped / (1 - clipped)).reshape(-1, 1)
     proba = np.asarray(calibrator.predict_proba(logit), dtype=float)
     classes = list(getattr(calibrator, "classes_", [0, 1]))
-    if proba.ndim != 2 or 1 not in classes:
-        return np.full(len(p), np.nan)
-    out = prob_array(proba[:, classes.index(1)])
-    return np.clip(out, 0.01, 0.99)
+    if proba.ndim != 2 or 1 not in classes \
+            or len(proba) != int(ok.sum()):
+        return out
+    out[ok] = np.clip(
+        prob_array(proba[:, classes.index(1)]), 0.01, 0.99)
+    return out
 
 
 def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
