@@ -491,6 +491,17 @@ def _runner_lock(runner, attr: str) -> threading.RLock:
 #: authority (GS_RISK_PCT=5 is 500%, GS_LADDER_ENABLED=false
 #: used to turn the ladder ON).  Invalid values fall back to
 #: the field default and are named in the log.
+def _is_proven_demo(acct) -> bool:
+    """Demo gate type-strict (config lane 3): trade_mode False
+    and 0.0 both == 0 in Python and used to pass as proven
+    demo. Only a real int 0 proves demo; anything else refuses
+    without allow_live."""
+    if not isinstance(acct, dict):
+        return False
+    mode = acct.get("trade_mode")
+    return type(mode) is int and mode == TRADE_MODE_DEMO
+
+
 _ENV_TRUE = ("1", "true", "yes", "on")
 _ENV_FALSE = ("0", "false", "no", "off")
 
@@ -9662,7 +9673,7 @@ class MT5Runner:
             # demo account (trade_mode=0) trades without explicit
             # allow_live — real (2), contest (1) and unknown /
             # unreadable (-1, missing) all refuse.
-            if acct.get("trade_mode") != TRADE_MODE_DEMO \
+            if not _is_proven_demo(acct) \
                     and not self.cfg.allow_live:
                 raise RuntimeError(
                     "MT5 runner: refusing to trade a non-demo MT5 "

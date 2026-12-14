@@ -224,7 +224,8 @@ class TelegramSender:
                  sleeper=None):
         self.bot_token = bot_token if isinstance(bot_token, str) \
             and bot_token.strip() else (
-                os.environ.get("GS_TELEGRAM_BOT_TOKEN") or None)
+                (os.environ.get("GS_TELEGRAM_BOT_TOKEN")
+                 or "").strip() or None)
         _chat = chat_id if chat_id is not None else os.environ.get(
             "GS_TELEGRAM_CHAT_ID")
         # A junk chat id ("None", True, 111.0) is unconfigured —

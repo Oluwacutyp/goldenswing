@@ -290,7 +290,7 @@ def evaluate_judgment_rung(*, candidate, decision, evidence,
     falls back quietly to the Python rung — the verdict is
     still the code's, from the reference rung."""
     strict = (os.environ.get("GS_JUDGMENT_STRICT") or "") \
-        .strip() == "1"
+        .strip().lower() in ("1", "true", "yes", "on")
     if strict:
         go_verdict = evaluate_judgment_go(
             candidate=candidate, decision=decision,

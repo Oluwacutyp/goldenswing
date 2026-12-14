@@ -58,6 +58,25 @@ from .mt5 import MT5Executor, MT5Unavailable
 from .paper import CloseRecord, PaperExecutor
 from .risk import RiskConfig, RiskGuards, gold_spec
 
+_ENV_TRUE_WORDS = ("1", "true", "yes", "on")
+_ENV_FALSE_WORDS = ("0", "false", "no", "off")
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """Word-aware env bool (config lane 3): GS_TELEGRAM_POLL=false
+    used to keep polling and GS_COLD_START=true was ignored,
+    because sites compared only "0"/"1". Junk = default."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    low = raw.strip().lower()
+    if low in _ENV_TRUE_WORDS:
+        return True
+    if low in _ENV_FALSE_WORDS:
+        return False
+    return default
+
+
 _log = logging.getLogger(__name__)
 
 DATA_DIR = REPO_ROOT / "data"
@@ -905,7 +924,7 @@ class LiveRunner:
             if poll_commands:
                 self._poll_telegram()   # answer owner commands each tick
 
-            cold = _os.environ.get("GS_COLD_START") == "1"
+            cold = _env_flag("GS_COLD_START", False)
             if cold:
                 store.clear()
                 self.journal.log_note(
@@ -1296,7 +1315,7 @@ class LiveRunner:
         # warm resume: bar buffer from the store, else cold start.
         # GS_COLD_START=1 forces a fresh cold start (ignores the buffer).
         store = StateStore(state_dir / "bars")
-        if os.environ.get("GS_COLD_START") == "1":
+        if _env_flag("GS_COLD_START", False):
             store.clear()
             self.journal.log_note(
                 "GS_COLD_START=1: bar buffer wiped, forcing cold start")
@@ -1714,7 +1733,7 @@ class LiveRunner:
         import json as _json
         import subprocess as _sp
 
-        if os.environ.get("GS_TELEGRAM_POLL", "1") == "0":
+        if not _env_flag("GS_TELEGRAM_POLL", True):
             return  # cutover: the MT5 engine owns getUpdates now
         token = os.environ.get("GS_TELEGRAM_BOT_TOKEN")
         tg_call = os.path.expanduser(
