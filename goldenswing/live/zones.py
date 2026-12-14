@@ -548,13 +548,19 @@ def _score_index_add(state, key, zone) -> None:
     else:
         return
     atr = zone.atr
+    # perf10: o_atr/tf cached in the entry — atr/tf never
+    # mutate inside compute(), and the window loop was
+    # recomputing o_atr per entry per insert.
     if ((type(atr) is float or type(atr) is int)
             and math.isfinite(atr) and atr > 0) \
             or (_finite(atr) and atr > 0):
+        o_atr = atr
         if state["max_atr"] is None or atr > state["max_atr"]:
             state["max_atr"] = atr
+    else:
+        o_atr = None
     pos = bisect.bisect_right(state["levels"], level)
-    entry = [level, state["seq"], zone]
+    entry = [level, state["seq"], zone, o_atr, zone.tf]
     state["seq"] += 1
     state["entries"].insert(pos, entry)
     state["levels"].insert(pos, level)
@@ -577,22 +583,41 @@ def _score_index_window(state, zone) -> _PreparedOthers:
     lo = bisect.bisect_left(levels, zone.level - bound)
     hi = bisect.bisect_right(levels, zone.level + bound)
     out = _PreparedOthers()
-    isfinite = math.isfinite
-    for level, _seq, other in state["entries"][lo:hi]:
-        if other.status not in ("active", "noise"):
-            continue
-        o_atr_raw = other.atr
-        if type(o_atr_raw) is float or type(o_atr_raw) is int:
-            o_atr = o_atr_raw if isfinite(o_atr_raw) \
-                and o_atr_raw > 0 else None
-        else:
-            o_atr = o_atr_raw if _finite(o_atr_raw) \
-                and o_atr_raw > 0 else None
-        out.append((other, level, o_atr, other.tf))
+    append = out.append
+    for level, _seq, other, o_atr, o_tf in \
+            state["entries"][lo:hi]:
+        if other.status in ("active", "noise"):
+            append((other, level, o_atr, o_tf))
     out.levels = [e[1] for e in out]
     out.max_atr = state["max_atr"]
     return out
 
+
+def _active_entry(key, zone) -> list:
+    """Actives entry for compute()'s bar loop (perf10):
+    [key, zone, level, top, bottom, atr_eff, resistance, fast,
+    inserted_bar].
+
+    Geometry/atr/side never mutate inside compute(), so they
+    are cached once per transaction instead of re-read (with
+    9 isfinite checks) per bar per zone in _apply_bar.  The
+    zone pointer swaps to the working copy on copy-on-touch,
+    so mutable lifecycle fields read exactly as _apply_bar
+    would read them.  ``fast`` only for plain finite float/int
+    geometry with bottom <= top and plain atr (atr_eff is
+    _apply_bar's exact fallback); anything junk keeps the
+    full _apply_bar path every bar."""
+    level, top, bottom, atr = zone.level, zone.top, zone.bottom, zone.atr
+    fast = (type(level) in (float, int)
+            and type(top) in (float, int)
+            and type(bottom) in (float, int)
+            and type(atr) in (float, int)
+            and math.isfinite(level) and math.isfinite(top)
+            and math.isfinite(bottom) and bottom <= top)
+    atr_eff = atr if (type(atr) in (float, int)
+                      and math.isfinite(atr) and atr > 0) else 1.0
+    return [key, zone, level, top, bottom, atr_eff,
+            zone.side == "resistance", fast, -1]
 
 def score_zone(zone: StructuralZone, others, *, age_d1: float,
                silence_d1: float = 0.0,
@@ -1233,20 +1258,22 @@ class ZoneStore:
             # Active zones of this TF as (key, zone) pairs,
             # maintained incrementally: inserts append, terminal
             # zones drop out (identity).
-            actives: list[tuple] = []
+            actives: list[list] = []
             for key, zone in self._mirror.items():
                 if zone.tf == tf and zone.status == "active":
-                    actives.append((key, working.get(key, zone)))
+                    actives.append(_active_entry(
+                        key, working.get(key, zone)))
             for key, zone in working.items():
                 if zone.tf == tf and zone.status == "active" \
                         and key not in self._mirror:
-                    actives.append((key, zone))
+                    actives.append(_active_entry(key, zone))
             max_swing_ts = swing_mark
             for p in new_pos:
                 if p < 2 * SWING_N:
                     continue  # swing window [p-6, p] incomplete
-                bar = self._bar_at_ctx(ctx, p)
-                just_inserted: set[tuple] = set()
+                bar = None  # built lazily (perf10): most bars
+                # touch no zone and never need the bar dict
+                bh, bl = ctx["high"][p], ctx["low"][p]
                 # 1) Swing confirmed at q = p-3 (3 bars closed
                 # after it).  Insert + apply bars q+1..p.
                 q = p - 3
@@ -1263,20 +1290,59 @@ class ZoneStore:
                             outcomes, working, ctx,
                             score_index=score_index)
                         if zone is not None:
-                            just_inserted.add(key)
                             if zone.status == "active":
-                                actives.append((key, zone))
+                                entry = _active_entry(key, zone)
+                                entry[8] = p
+                                actives.append(entry)
                 if max_swing_ts is None or swing_ts > max_swing_ts:
                     max_swing_ts = swing_ts
                 # 2) Apply bar p to every other active zone of tf.
                 # Terminal removals collect and filter once after
                 # the bar (perf5): zones later in this bar never
                 # read actives, so outcome order is unchanged.
-                dead: list[tuple] = []
-                for key, zone in actives:
-                    if key in just_inserted:
-                        continue
+                dead_keys: set[tuple] = set()
+                for entry in actives:
+                    if entry[8] == p:
+                        continue  # inserted this bar, already fed
+                    key, zone = entry[0], entry[1]
+                    # perf10 exact no-op skip: an away bar that
+                    # cannot reach/enter/break/wick the zone
+                    # (resistance: high < bottom; support: low
+                    # > top, given bottom <= top) with no
+                    # beyond-streak to reset can only move
+                    # displacement/departure, and only when the
+                    # excursion beats the stored maxima —
+                    # exc <= factor  <=>  bar extreme stays
+                    # inside level -/+ atr_eff*factor (atr_eff
+                    # > 0; clamp at 1000 only shrinks exc).
+                    # Bar floats are degenerate-checked finite
+                    # for the whole frame above.  Anything else
+                    # takes the full _apply_bar path.
+                    if entry[7] and zone.consec_beyond == 0:
+                        disp = zone.displacement_atr
+                        if type(disp) in (float, int):
+                            if zone.touches or zone.seen_inside:
+                                factor = disp
+                            elif type(zone.departure_atr) \
+                                    in (float, int):
+                                factor = min(
+                                    disp, zone.departure_atr)
+                            else:
+                                factor = None
+                            if factor is not None:
+                                if entry[6]:
+                                    if bh < entry[4] and bl >= \
+                                            entry[2] - entry[5] \
+                                            * factor:
+                                        continue
+                                elif bl > entry[3] and bh <= \
+                                        entry[2] + entry[5] \
+                                        * factor:
+                                    continue
                     w = _working(key, zone)
+                    entry[1] = w
+                    if bar is None:
+                        bar = self._bar_at_ctx(ctx, p)
                     term, note = self._apply_bar(w, bar, m15)
                     if term is not None:
                         outcomes.append(ZoneOutcome(
@@ -1284,14 +1350,14 @@ class ZoneStore:
                             reason=note,
                             detail=w.describe(now=last_ts)))
                         if term in ("MITIGATED", "BROKEN"):
-                            dead.append((key, zone))
-                if dead:
-                    dead_ids = {id(pair[1]) for pair in dead}
-                    actives[:] = [pair for pair in actives
-                                  if id(pair[1]) not in dead_ids]
+                            dead_keys.add(key)
+                if dead_keys:
+                    actives[:] = [entry for entry in actives
+                                  if entry[0] not in dead_keys]
             # 3) Expiry (untested minors only; majors never expire
             # on age — only on mitigation / break).
-            for key, zone in list(actives):
+            for entry in list(actives):
+                key, zone = entry[0], entry[1]
                 if zone.touches != 0:
                     continue
                 age_days = _age_d1(zone.swing_ts, last_ts)
@@ -1302,8 +1368,8 @@ class ZoneStore:
                         zone_key=key, outcome="EXPIRED",
                         reason="H4 zone untested 100 bars",
                         detail=w.describe(now=last_ts)))
-                    actives[:] = [pair for pair in actives
-                                  if pair[1] is not zone]
+                    actives[:] = [e for e in actives
+                                  if e[1] is not zone]
                 elif tf in ("H1", "M15", "M5") and \
                         age_days > INTRADAY_EXPIRY_DAYS:
                     w = _working(key, zone)
@@ -1312,13 +1378,14 @@ class ZoneStore:
                         zone_key=key, outcome="EXPIRED",
                         reason="intraday zone untested 20 D1 bars",
                         detail=w.describe(now=last_ts)))
-                    actives[:] = [pair for pair in actives
-                                  if pair[1] is not zone]
+                    actives[:] = [e for e in actives
+                                  if e[1] is not zone]
             # 4) Score refresh for the TF's actives (live age).
             # Copy-first: score_zone mutates confluence flags.
             view = self._view(working)
             prepared = _prepared_others(view)
-            for key, zone in list(actives):
+            for entry in list(actives):
+                key, zone = entry[0], entry[1]
                 w = _working(key, zone)
                 age = _age_d1(w.swing_ts, last_ts)
                 # A10: silence = time since last interaction
@@ -1337,8 +1404,8 @@ class ZoneStore:
                             zone_key=key, outcome="FADED",
                             reason="score fell to noise",
                             detail=w.describe(now=last_ts)))
-                        actives[:] = [pair for pair in actives
-                                      if pair[1] is not zone]
+                        actives[:] = [e for e in actives
+                                      if e[1] is not zone]
             new_marks[tf] = {"cursor": _ts_iso(last_ts),
                              "swing": max_swing_ts or swing_mark or ""}
         # 5) Cluster rule: slowest-TF BROKEN propagates to

@@ -156,13 +156,13 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
-    tpl_get = tpl.get if tpl is not None else None
     for pools in (s.pools_above, s.pools_below):
         for pool in pools:
             if tpl is not None:
                 oid = id(pool)
-                tmpl = tpl_get(oid, False)
-                if tmpl is False:
+                try:
+                    tmpl = tpl[oid]
+                except KeyError:
                     strength = pool.strength
                     strength = strength if isfinite(strength) else 1
                     price = pool.price
@@ -184,13 +184,13 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             if tmpl is None:
                 continue
             price, weight, created_at = tmpl
-            if type(created_at) is int:
-                if rec_list is not None:
-                    age = t - created_at
-                    rec = rec_list[age] if 0 <= age < rec_len else (
-                        rec_list[0] if age < 0 else
-                        0.5 + 0.5 * (2.0 ** (-age / hl)))
-                elif not hl_ok:
+            if rec_list is not None and type(created_at) is int:
+                age = t - created_at
+                rec = rec_list[age] if 0 <= age < rec_len else (
+                    rec_list[0] if age < 0 else
+                    0.5 + 0.5 * (2.0 ** (-age / hl)))
+            elif type(created_at) is int:
+                if not hl_ok:
                     rec = 0.5
                 else:
                     age = max(t - created_at, 0)
@@ -219,12 +219,12 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
-    tpl_get = tpl.get if tpl is not None else None
     for z in fs.zones.active:
         if tpl is not None:
             oid = id(z)
-            tmpl = tpl_get(oid, False)
-            if tmpl is False:
+            try:
+                tmpl = tpl[oid]
+            except KeyError:
                 price = 0.5 * (z.top + z.bottom)
                 tmpl = (float(price),
                         _ZONE_FRESH_W if z.freshness == "fresh"
@@ -242,13 +242,13 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if tmpl is None:
             continue
         price, weight, created_at = tmpl
-        if type(created_at) is int:
-            if rec_list is not None:
-                age = t - created_at
-                rec = rec_list[age] if 0 <= age < rec_len else (
-                    rec_list[0] if age < 0 else
-                    0.5 + 0.5 * (2.0 ** (-age / hl)))
-            elif not hl_ok:
+        if rec_list is not None and type(created_at) is int:
+            age = t - created_at
+            rec = rec_list[age] if 0 <= age < rec_len else (
+                rec_list[0] if age < 0 else
+                0.5 + 0.5 * (2.0 ** (-age / hl)))
+        elif type(created_at) is int:
+            if not hl_ok:
                 rec = 0.5
             else:
                 age = max(t - created_at, 0)
@@ -278,12 +278,12 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
-    tpl_get = tpl.get if tpl is not None else None
     for ob in s.active_obs:
         if tpl is not None:
             oid = id(ob)
-            tmpl = tpl_get(oid, False)
-            if tmpl is False:
+            try:
+                tmpl = tpl[oid]
+            except KeyError:
                 price = 0.5 * (ob.top + ob.bottom)
                 tmpl = (float(price), _OB_W, ob.created_at) if (
                     isfinite(price) and price > 0) else None
@@ -295,13 +295,13 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if tmpl is None:
             continue
         price, weight, created_at = tmpl
-        if type(created_at) is int:
-            if rec_list is not None:
-                age = t - created_at
-                rec = rec_list[age] if 0 <= age < rec_len else (
-                    rec_list[0] if age < 0 else
-                    0.5 + 0.5 * (2.0 ** (-age / hl)))
-            elif not hl_ok:
+        if rec_list is not None and type(created_at) is int:
+            age = t - created_at
+            rec = rec_list[age] if 0 <= age < rec_len else (
+                rec_list[0] if age < 0 else
+                0.5 + 0.5 * (2.0 ** (-age / hl)))
+        elif type(created_at) is int:
+            if not hl_ok:
                 rec = 0.5
             else:
                 age = max(t - created_at, 0)
@@ -329,12 +329,12 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
-    tpl_get = tpl.get if tpl is not None else None
     for g in s.active_fvgs:
         if tpl is not None:
             oid = id(g)
-            tmpl = tpl_get(oid, False)
-            if tmpl is False:
+            try:
+                tmpl = tpl[oid]
+            except KeyError:
                 price = g.midpoint
                 tmpl = (float(price), _FVG_W, g.created_at) if (
                     isfinite(price) and price > 0) else None
@@ -346,13 +346,13 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if tmpl is None:
             continue
         price, weight, created_at = tmpl
-        if type(created_at) is int:
-            if rec_list is not None:
-                age = t - created_at
-                rec = rec_list[age] if 0 <= age < rec_len else (
-                    rec_list[0] if age < 0 else
-                    0.5 + 0.5 * (2.0 ** (-age / hl)))
-            elif not hl_ok:
+        if rec_list is not None and type(created_at) is int:
+            age = t - created_at
+            rec = rec_list[age] if 0 <= age < rec_len else (
+                rec_list[0] if age < 0 else
+                0.5 + 0.5 * (2.0 ** (-age / hl)))
+        elif type(created_at) is int:
+            if not hl_ok:
                 rec = 0.5
             else:
                 age = max(t - created_at, 0)
@@ -381,12 +381,12 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
     tpl = tpl_caches.get(bit) if tpl_caches is not None else None
     if tpl_caches is not None and tpl is None:
         tpl = tpl_caches[bit] = {}
-    tpl_get = tpl.get if tpl is not None else None
     for ln in fs.trendlines.active:
         if tpl is not None:
             oid = id(ln)
-            tmpl = tpl_get(oid, False)
-            if tmpl is False:
+            try:
+                tmpl = tpl[oid]
+            except KeyError:
                 tmpl = (ln.anchor1_price, ln.slope, ln.anchor1_index,
                         _TL_ACTIVE_W if ln.state == "ACTIVE"
                         else _TL_FORMING_W,
@@ -406,13 +406,13 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if not (isfinite(price) and price > 0):
             continue
         price = float(price)
-        if type(created_at) is int:
-            if rec_list is not None:
-                age = t - created_at
-                rec = rec_list[age] if 0 <= age < rec_len else (
-                    rec_list[0] if age < 0 else
-                    0.5 + 0.5 * (2.0 ** (-age / hl)))
-            elif not hl_ok:
+        if rec_list is not None and type(created_at) is int:
+            age = t - created_at
+            rec = rec_list[age] if 0 <= age < rec_len else (
+                rec_list[0] if age < 0 else
+                0.5 + 0.5 * (2.0 ** (-age / hl)))
+        elif type(created_at) is int:
+            if not hl_ok:
                 rec = 0.5
             else:
                 age = max(t - created_at, 0)

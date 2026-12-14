@@ -14,13 +14,10 @@ are recorded with their bar so a state never "knows" a future outcome.
 """
 from __future__ import annotations
 
-import heapq
 import math
 from dataclasses import dataclass, replace
 from operator import attrgetter
 
-_nsmallest = heapq.nsmallest
-_nlargest = heapq.nlargest
 _POOL_PRICE = attrgetter("price")
 
 import numpy as np
@@ -750,7 +747,7 @@ class MarketReader:
             cfg = self.cfg.sanitized()
         # Perf6: one partition pass over pools (order preserved,
         # so nsmallest/nlargest tie order is identical), instead
-        # of two generator scans feeding heapq.
+        # of two generator scans feeding the sort.
         _above_c: list = []
         _below_c: list = []
         for p in pools:
@@ -759,8 +756,12 @@ class MarketReader:
                     _above_c.append(p)
                 elif p.price < close:
                     _below_c.append(p)
-        above = _nsmallest(6, _above_c, key=_POOL_PRICE)
-        below = _nlargest(6, _below_c, key=_POOL_PRICE)
+        # perf10: sorted()[:6] is exactly nsmallest(6) /
+        # nlargest(6) (documented equivalence, stable ties)
+        # and measurably faster at pool-candidate sizes.
+        above = sorted(_above_c, key=_POOL_PRICE)[:6]
+        below = sorted(_below_c, key=_POOL_PRICE,
+                       reverse=True)[:6]
 
         # dealing range from confirmed swings inside the lookback;
         # read() passes its monotonic-deque fronts as _range (a
