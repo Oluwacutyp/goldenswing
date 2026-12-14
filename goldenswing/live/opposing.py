@@ -82,6 +82,8 @@ OPPOSING BARRIER (TP adjustment, never abort):
 
 from __future__ import annotations
 
+import math
+
 SANDWICH_MAX_ATR = 3.0
 MID_RANGE_MIN_ATR = 1.0
 TP_BUFFER_ATR = 0.1
@@ -244,6 +246,20 @@ def adjust_tps(*, tp1: float, tp2: float, tp3: float | None,
     Returns the adjusted TPs + flags + the desk log line.
     TP3 = None means removed (exit all at TP2).
     """
+    # Degenerate targets/geometry fail closed: NaN/Inf TPs
+    # passed through with allow_runner=True (live2 audit).
+    def _fin(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+    tp1, tp2 = _fin(tp1), _fin(tp2)
+    tp3 = _fin(tp3) if tp3 is not None else None
+    tp1_pct = _fin(tp1_pct) or 0.0
+    tp2_pct = _fin(tp2_pct) or 0.0
+    tp3_pct = _fin(tp3_pct) or 0.0
+    entry_price, stop, atr = _fin(entry_price), _fin(stop), _fin(atr)
     out = {"tp1": tp1, "tp2": tp2, "tp3": tp3,
            "tp1_pct": tp1_pct, "tp2_pct": tp2_pct,
            "tp3_pct": tp3_pct, "exit_all_at_tp2": False,
@@ -251,13 +267,23 @@ def adjust_tps(*, tp1: float, tp2: float, tp3: float | None,
            "allow_runner": True,
            "trail_cap_price": None, "trail_lock_r": None,
            "opposing_r": None, "moved": False, "log": ""}
-    if not opposing or atr <= 0:
+    if tp1 is None or tp2 is None or entry_price is None \
+            or stop is None:
+        out["allow_runner"] = False
+        out["log"] = "unreadable TP geometry — no runner"
+        return out
+    if not opposing or atr is None or atr <= 0:
         out["log"] = "no opposing zone, TP unchanged"
         return out
     r = abs(entry_price - stop)
     if r <= 0 or direction not in (1, -1):
+        out["allow_runner"] = False
         return out
-    o_level = float(opposing["level"])
+    o_level = _fin(opposing.get("level")
+                    if isinstance(opposing, dict) else None)
+    if o_level is None:
+        out["log"] = "opposing level unreadable, TP unchanged"
+        return out
     o_tier = str(opposing.get("tier", "YELLOW"))
     o_r = (o_level - entry_price) * direction / r
     out["opposing_r"] = o_r

@@ -119,6 +119,7 @@ import bisect
 import copy
 import logging
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -844,6 +845,32 @@ class ZoneStore:
 
     def __init__(self, path):
         self.path = str(path)
+        try:
+            self._open()
+        except sqlite3.DatabaseError:
+            # Torn/corrupt book (live2 audit): quarantine the
+            # file (never silently delete the record) and
+            # rebuild empty — the runner previously caught the
+            # raise and skipped zones forever.
+            try:
+                self._conn.close()
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("zone store close failed: %s", exc)
+            stamp = time.strftime("%Y%m%d%H%M%S")
+            quarantine = f"{self.path}.corrupt-{stamp}"
+            try:
+                os.replace(self.path, quarantine)
+                _log.warning(
+                    "zone store corrupt — quarantined to %s, "
+                    "rebuilding empty", quarantine)
+            except OSError as exc:
+                _log.warning(
+                    "zone store corrupt, quarantine failed: %s",
+                    exc)
+                raise
+            self._open()
+
+    def _open(self):
         self._conn = sqlite3.connect(self.path, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()

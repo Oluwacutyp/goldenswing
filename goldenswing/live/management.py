@@ -357,7 +357,25 @@ def evaluate_management(*, plan: dict, direction: int,
     management TF).  Judgment's MANAGE verdicts consume these
     same fields as evidence; there is no second management
     logic."""
+    # Degenerate geometry/price fails closed: NaN r slipped
+    # r <= 0 and candidates=[nan] emitted new_sl=nan (live2
+    # audit) — a corrupt read must never move a stop.
+    if not isinstance(plan, dict):
+        plan = {}
     action = ManagementAction(plan=dict(plan))
+    def _fin(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+    entry_price, stop, current_price = (
+        _fin(entry_price), _fin(stop), _fin(current_price))
+    atr = _fin(atr) or 0.0
+    if entry_price is None or stop is None or current_price is None:
+        action.log.append(
+            "STATE 6: unreadable entry/stop/price — no action")
+        return action
     r = abs(entry_price - stop)
     if r <= 0 or direction not in (1, -1):
         action.log.append("STATE 6: invalid entry/stop — no action")
