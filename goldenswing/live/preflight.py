@@ -167,9 +167,30 @@ def _risk_checks(snap: dict) -> list[Check]:
     halted = _flag(risk.get("halted"))
     if halted is True:
         reason = risk.get("halt_reason")
-        return [Check("risk halt", FAIL,
-                      f"HALT LATCHED: {reason if isinstance(reason, str) and reason else '?'} "
-                      "— engine takes nothing until cleared")]
+        detail = (f"HALT LATCHED: "
+                  f"{reason if isinstance(reason, str) and reason else '?'} "
+                  "— engine takes nothing until cleared")
+        # Numbers, not just the verdict (halt lane 2026-12-14:
+        # equity 56.14 vs day start 30.92 read as a plain latch).
+        start = _finite(risk.get("day_start_balance"))
+        equity = _finite(risk.get("equity"))
+        peak = _finite(risk.get("peak_drawdown_pct"))
+        limit = _finite(risk.get("max_drawdown_pct"))
+        if start and start > 0 and equity is not None:
+            dd = (start - equity) / start
+            detail += (f" — equity {equity:.2f}, day start "
+                       f"{start:.2f}, current drawdown {dd:.1%}")
+            if peak is not None:
+                detail += f", peak drawdown {peak:.1%}"
+            causes = risk.get("halt_causes")
+            if isinstance(causes, (list, tuple)) \
+                    and "drawdown" in causes and limit:
+                detail += (f"; clears automatically when "
+                           f"drawdown recovers below "
+                           f"{max(0.0, limit - 0.05):.0%} "
+                           f"(limit {limit:.0%}) or at the "
+                           f"trading-day roll")
+        return [Check("risk halt", FAIL, detail)]
     if halted is None and "halted" in risk:
         return [Check("risk halt", WARN,
                       "halt flag unreadable — halt state unproven")]
@@ -315,7 +336,7 @@ def _autostart_checks(snap: dict) -> list[Check]:
                           "autostart journal stamp is in the "
                           f"future ({last[:80]}) — clock skew, "
                           "freshness unproven")]
-        if age_s > 3600:
+        if age_s > 1200:  # 5-min tick: 20m silent = tasks gone
             return [Check("autostart", WARN,
                           f"autostart journal STALE — last tick "
                           f"{age_s / 3600:.1f}h ago ({last[:80]}); "

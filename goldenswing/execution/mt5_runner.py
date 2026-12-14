@@ -32730,6 +32730,16 @@ class MT5Runner:
             import platform as _platform
             frames = (self._stack.frames
                       if getattr(self, "_stack", None) else {})
+            # Recovery-clear at startup: a drawdown latch whose
+            # equity has recovered (manual trade in profit) must
+            # not report latched while the account is up.
+            _eq = acct.get("equity") if isinstance(acct, dict) else None
+            if isinstance(_eq, (int, float)) \
+                    and not isinstance(_eq, bool):
+                self.guards.note_equity(float(_eq))
+                _note = self.guards.state.get("halt_cleared_note")
+                if _note:
+                    self.journal.log_note(f"mt5: {_note}")
             gstate = self.guards.state
             recipients: list[str] = []
             for s in self.senders:
@@ -32783,6 +32793,17 @@ class MT5Runner:
                 "risk": {
                     "halted": self.guards.halted,
                     "halt_reason": gstate.get("halt_reason"),
+                    "halt_causes": gstate.get("halt_causes"),
+                    "day_start_balance":
+                        gstate.get("day_start_balance"),
+                    "equity": (acct.get("equity")
+                               if isinstance(acct, dict) else None),
+                    "balance": (acct.get("balance")
+                                if isinstance(acct, dict) else None),
+                    "peak_drawdown_pct":
+                        gstate.get("peak_drawdown_pct"),
+                    "max_drawdown_pct":
+                        self.guards.cfg.max_drawdown_pct,
                     "consecutive_losses":
                         gstate.get("consecutive_losses"),
                     "max_consecutive_losses":

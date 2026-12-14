@@ -445,6 +445,13 @@ class RiskGuards:
             # halt, voided at load by _void_legacy_halt (the roll
             # alone misses a file whose day is already today).
             "halt_causes": [],
+            # Peak intraday drawdown seen today + last equity read
+            # + recovery-clear note (halt lane 2026-12-14): the
+            # latch clears on genuine recovery, and every surface
+            # shows the numbers, not just the latched verdict.
+            "peak_drawdown_pct": 0.0,
+            "last_equity": None,
+            "halt_cleared_note": "",
             "trades_today": 0,
         }
 
@@ -525,6 +532,10 @@ class RiskGuards:
         _num("day_start_balance", positive=True)
         _num("week_start_balance", positive=True)
         _num("peak_balance", positive=True)
+        _num("peak_drawdown_pct")
+        _num("last_equity", positive=True)
+        if isinstance(raw.get("halt_cleared_note"), str):
+            state["halt_cleared_note"] = raw["halt_cleared_note"]
         _num("day_realized")
         _num("week_realized")
         for key in ("day_pnl_unknown", "week_pnl_unknown",
@@ -599,6 +610,8 @@ class RiskGuards:
         if stored_date is None or stored_date < today:
             self._state.update(day=_day_key(today), day_start_balance=None,
                                day_realized=0.0, day_pnl_unknown=0,
+                               peak_drawdown_pct=0.0,
+                               halt_cleared_note="",
                                trades_today=0)
             # A drawdown halt belongs to its day (owner correction
             # 2026-11-09): the stored halt necessarily latched on a
@@ -738,6 +751,8 @@ class RiskGuards:
                 False, "new_position flag unreadable — new risk refused")
         if balance <= 0:
             return GuardDecision(False, f"balance must be positive (got {balance})")
+        if equity is not None and _finite_num(equity) and equity > 0:
+            self.note_equity(equity)
         self.note_balance(balance)
         st = self._state
         # Live floating drawdown (risk lane 2026-12-12): the halt
@@ -749,13 +764,20 @@ class RiskGuards:
         # record_outcome (fees, swap, another magic's close, a
         # human reset while still breached) previously allowed
         # new risk whenever the caller supplied no equity.
-        worst = balance if equity is None else min(balance, equity)
-        reason = self._drawdown_reason(worst)
+        # Equity IS the account value (balance + floating P/L):
+        # min(balance, equity) meant floating PROFIT never
+        # recovered a latch while floating loss latched it —
+        # asymmetric and wrong (owner live 2026-12-14).
+        current = balance if equity is None else equity
+        self._observe(current)
+        reason = self._drawdown_reason(current)
         if reason:
             self._latch([reason], ["drawdown"])
             self._save()
+        else:
+            self._maybe_clear_recovery(current)
         if st["halted"]:
-            return GuardDecision(False, f"risk halt latched: {st['halt_reason']}")
+            return GuardDecision(False, self.halt_detail(current))
         cfg = self._cfg()
         if unstopped_positions > 0 and cfg.require_stops:
             return GuardDecision(
@@ -808,6 +830,100 @@ class RiskGuards:
                         f"{start:.2f} >= {limit:.0%})")
         return ""
 
+    def _clear_threshold(self) -> float:
+        """Recovery-clear drawdown: 5 points inside the limit
+        (15% limit clears below 10%) — hysteresis so a bounce
+        around the limit cannot flap the latch."""
+        limit = self._cfg().max_drawdown_pct
+        return max(0.0, limit - 0.05) if limit else 0.0
+
+    def _observe(self, current: float) -> float | None:
+        """Record last equity + peak drawdown; return current dd."""
+        st = self._state
+        if _finite_num(current) and current > 0:
+            st["last_equity"] = float(current)
+        start = st["day_start_balance"]
+        if _finite_num(start) and start > 0 and _finite_num(current):
+            dd = (start - current) / start
+            if dd > float(st.get("peak_drawdown_pct") or 0.0):
+                st["peak_drawdown_pct"] = dd
+            return dd
+        return None
+
+    def _maybe_clear_recovery(self, current: float) -> bool:
+        """Clear a drawdown latch on genuine recovery.
+
+        Halt lane 2026-12-14 (owner live): day start 30.92,
+        latched at -20.1%, equity recovered to 56.14 on a manual
+        trade in profit — latch held forever (only day roll /
+        human reset cleared it) and check used min(balance,
+        equity) so floating profit never counted.  Now: equity
+        is the account value; when current drawdown recovers
+        below the hysteresis threshold the drawdown cause
+        clears, journaled via halt_cleared_note.  Never clears
+        while still breached; a streak cause keeps its latch."""
+        st = self._state
+        dd = self._observe(current)
+        if not st["halted"] or dd is None:
+            return False
+        causes = list(st.get("halt_causes") or [])
+        if "drawdown" not in causes:
+            return False
+        if dd >= self._clear_threshold():
+            return False
+        start = st["day_start_balance"]
+        note = (f"drawdown halt cleared on recovery: equity "
+                f"{current:.2f} vs day start {start:.2f} "
+                f"(drawdown {dd:.1%}, peak "
+                f"{float(st.get('peak_drawdown_pct') or 0):.1%})")
+        st["halt_cleared_note"] = note
+        causes.remove("drawdown")
+        st["halt_causes"] = causes
+        if not causes:
+            st["halted"] = False
+            st["halt_reason"] = ""
+        else:
+            st["halt_reason"] = (
+                f"{st.get('halt_reason') or ''}; {note} — "
+                f"remaining cause(s): {', '.join(causes)}")
+        self._save()
+        return True
+
+    def halt_detail(self, current: float | None = None) -> str:
+        """Latched-halt verdict WITH numbers + clear condition."""
+        st = self._state
+        start = st["day_start_balance"]
+        cur = current if _finite_num(current) else st.get("last_equity")
+        parts = [f"risk halt latched: {st['halt_reason']}"]
+        if _finite_num(cur) and _finite_num(start) and start > 0:
+            dd = (start - cur) / start
+            parts.append(
+                f"equity {cur:.2f}, day start {start:.2f}, "
+                f"current drawdown {dd:.1%}, peak drawdown "
+                f"{float(st.get('peak_drawdown_pct') or 0):.1%}")
+        if "drawdown" in (st.get("halt_causes") or []):
+            parts.append(
+                f"clears automatically when drawdown recovers "
+                f"below {self._clear_threshold():.0%} "
+                f"(limit {self._cfg().max_drawdown_pct:.0%}) "
+                f"or at the trading-day roll")
+        return " — ".join(parts)
+
+    @_locked
+    def note_equity(self, equity: float) -> None:
+        """Feed live equity: anchors a fresh day on EQUITY (the
+        account value incl. floating P/L), observes peak
+        drawdown, and clears a recovered drawdown latch — so
+        startup preflight after a recovery no longer reports a
+        stale latch while the account is in profit."""
+        self._roll_periods()
+        if not _finite_num(equity) or equity <= 0:
+            return  # degenerate read is absent, never a clear
+        if self._state["day_start_balance"] is None:
+            self._state["day_start_balance"] = float(equity)
+        self._maybe_clear_recovery(float(equity))
+        self._save()
+
     @_locked
     def record_partial(self, pnl_money: float | None,
                        balance: float) -> None:
@@ -834,9 +950,12 @@ class RiskGuards:
         else:
             st["day_realized"] += pnl_money
             st["week_realized"] += pnl_money
+        self._observe(balance)
         reason = self._drawdown_reason(balance)
         if reason:
             self._latch([reason], ["drawdown"])
+        else:
+            self._maybe_clear_recovery(balance)
         self._save()
 
     @_locked
@@ -889,8 +1008,11 @@ class RiskGuards:
             reasons.append(f"{st['consecutive_losses']} consecutive losses "
                            f"(limit {limit})")
             causes.append("consecutive_losses")
+        self._observe(balance)
         if reasons:
             self._latch(reasons, causes)
+        else:
+            self._maybe_clear_recovery(balance)
         self._save()
 
     @_locked
