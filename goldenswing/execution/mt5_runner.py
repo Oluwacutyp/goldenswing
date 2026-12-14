@@ -34341,6 +34341,25 @@ class MT5Runner:
                        exc_info=True)
 
         def _build():
+            # Warm the /status details lazy imports (statuslat
+            # lane): the detail sections import their render
+            # modules on first use, so the first details tap
+            # after a restart paid every module compile/read
+            # inline (the 0.5-0.72s battery flake). Pay it here,
+            # before the index build, so index-ready implies
+            # detail-warm. Best-effort, never raises.
+            try:
+                import importlib as _importlib
+                for _mod in ("self_audit", "book_evaluation",
+                             "coverage_report", "coverage_depth",
+                             "book_grading", "evaluation",
+                             "clarity", "forecast_evidence"):
+                    _importlib.import_module(f".{_mod}", __package__)
+                _importlib.import_module(
+                    "..forecast.calibration", __package__)
+            except Exception:  # noqa: BLE001 - best-effort warm
+                _log.debug("status details warm failed",
+                           exc_info=True)
             try:
                 journal = getattr(self, "journal", None)
                 refresh = getattr(journal, "refresh_index", None)

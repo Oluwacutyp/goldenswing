@@ -126,6 +126,22 @@ def _new_row() -> dict:
     }
 
 
+def _plain_copy(value):
+    """Deep copy of plain ledger data (dict/list/scalars).
+
+    ``copy.deepcopy`` on the ~129-route ledger was a measurable
+    slice of /status details latency (statuslat lane): its
+    generic dispatch/memo machinery per node dwarfs the data.
+    Ledger values are only dicts, lists and scalars by
+    construction, so this recursive copy is exact — callers
+    still cannot mutate folded state through the result."""
+    if isinstance(value, dict):
+        return {k: _plain_copy(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain_copy(v) for v in value]
+    return value
+
+
 def _terminal_total(row: dict) -> int:
     return sum(row["terminal"].values())
 
@@ -360,7 +376,6 @@ class LedgerFold:
         """The ledger dict, exactly as :func:`build_ledger`
         returns it — a deep copy, so callers can never mutate
         the folded state."""
-        import copy as _copy
         by_route = self._by_route
         # The funnel half lands on the rows (assignment, as
         # build_ledger does — never +=, so result() is
@@ -421,7 +436,7 @@ class LedgerFold:
                 f"{len(self._isolation_violations)} isolation "
                 f"violation(s): analytical candidate(s) reached "
                 f"the broker")
-        return _copy.deepcopy({
+        return _plain_copy({
             "by_route": by_route,
             "not_called": [str(n) for n in self._names
                            if n not in self._funnel_by_playbook],

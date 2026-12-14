@@ -71,18 +71,25 @@ _CODE_RE = re.compile(r"`([^`\n]+)`")
 _BOLD_RE = re.compile(r"\*\*([^*`\n]+)\*\*")
 
 
+_UNCLEAN_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]")
+
+
 def _clean_text(text) -> str:
     """Coerce to sendable text: non-str is absent (never a crash
     at the Telegram boundary), and characters Telegram/JSON
     cannot carry (NUL and other C0 controls except tab/newline,
     lone surrogates) are dropped instead of poisoning the whole
-    message into a transport failure."""
+    message into a transport failure.
+
+    Fast path (statuslat lane): clean text — the overwhelming
+    case, every status line — returns untouched after one C
+    regex scan instead of a per-character Python loop; the
+    substitution drops exactly the same character set."""
     if not isinstance(text, str):
         return ""
-    return "".join(
-        ch for ch in text
-        if ch in "\t\n" or (ord(ch) >= 0x20 and ord(ch) != 0x7F
-                             and not 0xD800 <= ord(ch) <= 0xDFFF))
+    if _UNCLEAN_RE.search(text) is None:
+        return text
+    return _UNCLEAN_RE.sub("", text)
 
 
 def _sane_limit(limit, default: int = MESSAGE_LIMIT,
@@ -107,7 +114,11 @@ def _sane_limit(limit, default: int = MESSAGE_LIMIT,
 
 def escape_html(text: str) -> str:
     """Escape the three characters Telegram HTML cares about."""
-    return html.escape(_clean_text(text), quote=False)
+    cleaned = _clean_text(text)
+    if "&" not in cleaned and "<" not in cleaned \
+            and ">" not in cleaned:
+        return cleaned
+    return html.escape(cleaned, quote=False)
 
 
 def _indent_of(line: str) -> int:
@@ -184,8 +195,11 @@ def _render_line(line: str, *, header: bool) -> str:
     code spans; a bold span never contains a backtick (excluded by
     the pattern), and neither marker survives into the output as
     literal text."""
-    out = _BOLD_RE.sub(r"<b>\1</b>", escape_html(line))
-    out = _CODE_RE.sub(r"<code>\1</code>", out)
+    out = escape_html(line)
+    if "**" in out:
+        out = _BOLD_RE.sub(r"<b>\1</b>", out)
+    if "`" in out:
+        out = _CODE_RE.sub(r"<code>\1</code>", out)
     if header:
         out = f"<b>{out}</b>"
     return out
@@ -315,6 +329,13 @@ def _wrap_long_line(line: str, limit: int) -> list[str]:
             return [line]
         return [line[i:i + limit]
                 for i in range(0, len(line), limit)]
+    # Rendered length is < 10x source length always (escape
+    # expansion <= 5x per char; span tags <= 13 chars per
+    # >= 3-char span), so a short line provably fits without
+    # rendering it here only to render it again in
+    # render_messages (statuslat lane).
+    if 10 * len(line) <= limit:
+        return [line]
     if len(_render_line(line, header=False)) <= limit:
         return [line]
     segments: list[str] = []
