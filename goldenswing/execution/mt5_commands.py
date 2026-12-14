@@ -405,9 +405,11 @@ def _position_lines(ctx: CommandContext,
             if _fin(ctx.last_price) and risk > 0:
                 r_now = fmt_r((p.get('direction') or 0)
                               * (_fin(ctx.last_price) - entry) / risk)
+            _tag = " 🖐 manual-adopted" if p.get(
+                "manual_adopted") else ""
             lines.append(f"#{p.get('ticket', '?')} {p.get('playbook', '?')} "
                          f"{side} @ {fmt_code(f'{entry:,.1f}')} "
-                         f"sl {fmt_code(f'{stop:,.1f}')} now ≈{r_now}")
+                         f"sl {fmt_code(f'{stop:,.1f}')} now ≈{r_now}{_tag}")
             layers = p.get("layers") or []
             if len(layers) > 1:
                 legs = " + ".join(

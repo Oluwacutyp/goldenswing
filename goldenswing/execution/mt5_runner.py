@@ -19,7 +19,10 @@ this path:
 - Positions are reconciled against ``positions_get`` (MT5 is the
   source of truth for what is actually open): a position the broker
   closed (stop / TP / manual) drops out of tracking; a position
-  with our magic that appeared (restart) is adopted.
+  with our magic that appeared (restart) is adopted, and a
+  MANUAL position (foreign/zero magic, opened by hand) is
+  adopted too: protective SL/TP placed from live ATR
+  geometry, then managed like an engine position.
 
 Safety:
 
@@ -10899,7 +10902,15 @@ class MT5Runner:
             if ticket not in self.tick_manager.tickets() \
                     and pos.alert_id not in pending_alerts \
                     and pos.alert_id not in held_alerts:
-                self._adopt_broker_position(pos, "reconcile")
+                self._adopt_broker_position(pos, "reconcile",
+                                            price=price)
+        # Protection retry: any live position still missing SL/TP
+        # (manual, naked adoption, foreign symbol, earlier modify
+        # rejected / ATR unavailable) is re-attempted here with
+        # journaled backoff — never left naked silently.
+        for ticket, pos in live.items():
+            if self._position_needs_protection(pos):
+                self._protect_broker_position(pos, price, "reconcile")
         self._reconcile_drift(live, stats)
         self._reconcile_pending(live, stats)
 
@@ -26851,39 +26862,219 @@ class MT5Runner:
                 f"{order.ticket} (@{order.price:.2f} "
                 f"SL {order.sl}) playbook={playbook or 'unknown'}")
 
-    def _adopt_broker_position(self, pos, source: str) -> bool:
-        """Adopt one broker position (startup + reconcile share
-        this seam — adoption lane).
+    @staticmethod
+    def _valid_level(value) -> float | None:
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) and v > 0 else None
 
-        Guards, in order: our magic only; OUR SYMBOL only (the
-        reconcile read is account-wide — a same-magic position
-        on another symbol was adopted and managed against gold
-        prices); never overwrite a tracked position (in-process
-        restart re-runs startup over live management state).
-        Identity is recovered, not invented: playbook from the
-        alert_id, broker TP as the target, management context
-        registered on the playbook's own clock, pool healed.
-        Age stays unknown — the time stop counts closes from
-        adoption.  A naked adoption (no broker SL) is journaled
-        loud and alerted: tick rules cannot manage it.
-        """
-        if pos.magic != self.cfg.magic:
+    def _position_needs_protection(self, pos) -> bool:
+        """Missing/invalid SL or TP on a live broker position."""
+        return (self._valid_level(getattr(pos, "sl", None)) is None
+                or self._valid_level(getattr(pos, "tp", None)) is None)
+
+    def _adoption_atr(self, symbol: str) -> float:
+        """Live ATR for protective geometry.  Engine symbol reads
+        the stack (H1, then M15); a foreign symbol reads its own
+        H1 bars through the executor when it offers them.  0.0 =
+        unmeasurable — protection abstains, never fabricates."""
+        if symbol == self.cfg.symbol and self._stack is not None:
+            for tf in ("H1", "M15", "M5"):
+                frame = self._stack.frames.get(tf)
+                atr = _safe_atr(frame) if frame is not None else 0.0
+                if atr > 0:
+                    return atr
+            return 0.0
+        copy_rates = getattr(self.executor, "copy_rates_h1", None)
+        if copy_rates is not None:
+            try:
+                return _safe_atr(copy_rates(symbol, 200))
+            except Exception:  # noqa: BLE001 — named by caller
+                return 0.0
+        return 0.0
+
+    def _protect_broker_position(self, pos, price, source: str) -> bool:
+        """Place missing protective SL/TP on a live position
+        (manual-adoption lane, owner gap 2026-12-13).
+
+        Geometry: stop distance 1.0x ATR from entry (>= 0.30x ATR
+        invalidation floor), target 1.50R (>= 1.00x ATR target
+        floor).  An existing owner SL/TP is respected untouched —
+        only the missing leg is filled, a stop is never widened.
+        If price already ran beyond the entry-anchored level, the
+        level anchors 0.5x ATR from CURRENT price instead (broker
+        would reject a stop through price).  NaN price / no ATR /
+        degenerate row: abstain and retry next reconcile.
+        Rejected modify: journaled exponential backoff, owner
+        alerted UNPROTECTED once per episode.  Demo gate is the
+        runner's own (non-demo refused at startup unless
+        allow_live literal) — this path adds no new authority."""
+        ticket = int(pos.ticket)
+        state = getattr(self, "_protect_state", None)
+        if state is None:
+            state = self._protect_state = {}
+        now = time.monotonic()
+        entry = self._valid_level(getattr(pos, "entry_price", None))
+        direction = int(getattr(pos, "direction", 0) or 0)
+        ref = self._valid_level(price)
+        if entry is None or direction not in (1, -1):
             return False
+        if ref is None:
+            # No live price yet (startup): geometry must not be
+            # fabricated from entry alone on the engine symbol —
+            # loud once, retry every reconcile until a tick lands.
+            slot = state.get(ticket)
+            if slot is None or not slot.get("alerted"):
+                state[ticket] = {"attempts": 0, "next_ts": 0.0,
+                                 "alerted": True}
+                self.journal.log_note(
+                    f"mt5 {source}: ticket {ticket} {pos.symbol} "
+                    "UNPROTECTED — no live price yet, protective "
+                    "SL/TP pending first tick")
+                self._send_alert(
+                    f"⚠️ MT5 UNPROTECTED position ticket {ticket} "
+                    f"{pos.symbol} — SL/TP pending first live "
+                    "price; engine will place it")
+            return False
+        sl_have = self._valid_level(getattr(pos, "sl", None))
+        tp_have = self._valid_level(getattr(pos, "tp", None))
+        if sl_have is not None and tp_have is not None:
+            state.pop(ticket, None)
+            return True
+        slot = state.get(ticket)
+        if slot is not None and now < slot.get("next_ts", 0.0):
+            return False
+        atr = self._adoption_atr(str(pos.symbol))
+        if atr <= 0:
+            if slot is None or not slot.get("alerted"):
+                state[ticket] = {"attempts": 0, "next_ts": now + 30.0,
+                                 "alerted": True}
+                self.journal.log_note(
+                    f"mt5 {source}: ticket {ticket} {pos.symbol} "
+                    "UNPROTECTED — no live ATR to build geometry, "
+                    "retrying; set SL/TP manually or wait for bars")
+                self._send_alert(
+                    f"⚠️ MT5 UNPROTECTED position ticket {ticket} "
+                    f"{pos.symbol} — no SL/TP and no ATR yet; "
+                    "engine retrying")
+            else:
+                slot["next_ts"] = now + 30.0
+            return False
+        d = direction
+        if sl_have is not None:
+            sl = sl_have
+            risk = abs(entry - sl)
+            if risk <= 0:
+                risk = atr
+        else:
+            sl = entry - d * atr
+            if d * (ref - sl) < 0.5 * atr:
+                sl = ref - d * 0.5 * atr
+            risk = abs(entry - sl)
+        if tp_have is not None:
+            tp = tp_have
+        else:
+            tp = entry + d * max(1.5 * risk, atr)
+            if d * (tp - ref) < 0.5 * atr:
+                tp = ref + d * 0.5 * atr
+        if not (math.isfinite(sl) and sl > 0
+                and math.isfinite(tp) and tp > 0
+                and d * (tp - entry) > 0):
+            return False
+        try:
+            result = self.executor.modify_sl(ticket, float(sl),
+                                             float(tp))
+        except Exception as exc:  # noqa: BLE001 — retry w/ backoff
+            result = None
+            self.journal.log_note(
+                f"mt5 {source}: protect modify ticket {ticket} "
+                f"raised {type(exc).__name__}: {exc} — retrying")
+        if result is not None and getattr(result, "ok", False):
+            state.pop(ticket, None)
+            self.tick_manager.set_protection(ticket, sl=float(sl),
+                                             tp=float(tp))
+            self.journal.log_note(
+                f"mt5 {source}: PROTECTED ticket {ticket} "
+                f"{pos.symbol} SL {sl:.2f} TP {tp:.2f} "
+                f"(ATR {atr:.2f}, risk {risk:.2f}, "
+                f"target {abs(tp - entry) / risk:.2f}R) — "
+                "adopted into management")
+            self._send_alert(
+                f"🛡️ MT5 adopted + protected ticket {ticket} "
+                f"{pos.symbol} {'LONG' if d > 0 else 'SHORT'} "
+                f"@{entry:.2f} SL {sl:.2f} TP {tp:.2f} — "
+                "engine managing it now")
+            return True
+        attempts = int((slot or {}).get("attempts", 0)) + 1
+        backoff = min(30.0 * (2 ** (attempts - 1)), 900.0)
+        alerted = bool((slot or {}).get("alerted"))
+        state[ticket] = {"attempts": attempts,
+                         "next_ts": now + backoff,
+                         "alerted": True}
+        msg = getattr(result, "message", "no result") if result else ""
+        self.journal.log_note(
+            f"mt5 {source}: protect modify ticket {ticket} "
+            f"REJECTED ({msg}) attempt {attempts}, retry in "
+            f"{backoff:.0f}s — position UNPROTECTED until then")
+        if not alerted:
+            self._send_alert(
+                f"⚠️ MT5 UNPROTECTED position ticket {ticket} "
+                f"{pos.symbol} — SL/TP modify rejected ({msg}); "
+                "engine retrying with backoff, set SL/TP manually "
+                "if it persists")
+        return False
+
+    def _adopt_broker_position(self, pos, source: str,
+                               price=None) -> bool:
+        """Adopt one broker position (startup + reconcile share
+        this seam — adoption lane; manual lane 2026-12-13).
+
+        A MANUAL position (magic != ours, incl. 0 — opened by
+        hand in the terminal) on the engine symbol is adopted
+        and managed exactly like an engine position: protective
+        SL/TP placed when missing, breakeven/trail/time-stop via
+        the tick manager, counted in exposure.  Owner report
+        2026-12-13: manual demo position was seen but never
+        adopted — the magic gate refused it and a naked adoption
+        only alerted.  A foreign-SYMBOL position is protected
+        (SL/TP from its own ATR) but never tick-managed against
+        gold prices.  Never overwrite a tracked position.
+        Identity is recovered, not invented: playbook from the
+        alert_id (manual positions carry the "manual" label),
+        broker TP as the target, management context registered.
+        Age stays unknown — the time stop counts closes from
+        adoption."""
+        manual = pos.magic != self.cfg.magic
         if pos.symbol != self.cfg.symbol:
+            if self._position_needs_protection(pos):
+                ref = self._valid_level(price) or self._valid_level(
+                    (self._last_tick or {}).get("mid"))
+                # Foreign price unknown to the gold tick: anchor
+                # geometry on entry (ref=entry is side-valid by
+                # construction) unless a real ref was passed.
+                self._protect_broker_position(
+                    pos, ref if ref is not None
+                    and pos.symbol == self.cfg.symbol
+                    else pos.entry_price, source)
             noted = getattr(self, "_foreign_magic_noted", None)
             if noted is None:
                 noted = self._foreign_magic_noted = set()
             if pos.ticket not in noted:
                 noted.add(pos.ticket)
                 self.journal.log_note(
-                    f"mt5 {source}: same-magic position ticket "
-                    f"{pos.ticket} on {pos.symbol} NOT adopted "
-                    f"(engine symbol {self.cfg.symbol}) — left "
-                    "to its owner, exposure guards still see it")
+                    f"mt5 {source}: position ticket {pos.ticket} "
+                    f"on {pos.symbol} protect-only (engine symbol "
+                    f"{self.cfg.symbol}) — SL/TP guarded, not "
+                    "tick-managed against gold prices, exposure "
+                    "guards still see it")
             return False
         if self.tick_manager.position(pos.ticket) is not None:
             return False
         playbook = self._registered_playbook_of(pos.alert_id or "")
+        if manual and not playbook:
+            playbook = "manual"
         h1 = (self._stack.frames.get("H1")
               if self._stack is not None else None)
         entry_bar = len(h1) - 1 if h1 is not None and len(h1) else None
@@ -26898,28 +27089,20 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5 {source}: adoption REFUSED: {exc}")
             return False
-        naked = not (pos.sl and math.isfinite(float(pos.sl))
-                     and float(pos.sl) > 0)
+        naked = self._valid_level(pos.sl) is None
         self.journal.log_note(
             f"mt5 {source}: adopted ticket {pos.ticket} "
-            f"({'+' if pos.direction > 0 else '-'}1 "
+            f"({'manual' if manual else 'engine'} "
+            f"{'+' if pos.direction > 0 else '-'}1 "
             f"@{pos.entry_price:.2f} SL {pos.sl} TP "
             f"{getattr(pos, 'tp', None)}) playbook="
             f"{playbook or 'unknown'}"
-            + (" — NAKED: no broker SL, tick rules cannot "
-               "manage it until a stop exists" if naked else ""))
-        if naked:
-            self._send_alert(
-                f"⚠️ MT5 adopted NAKED position ticket "
-                f"{pos.ticket} {pos.symbol} "
-                f"{'+' if pos.direction > 0 else '-'}1 "
-                f"{pos.volume} lots @{pos.entry_price:.2f} — "
-                "no broker SL; set one or close it")
+            + (" — NAKED: placing protective SL/TP"
+               if naked else ""))
         # Management context: bar-close management and the
-        # time-stop cadence read it; without it an adopted
-        # D1/H4 position was managed on the H1 clock.  The
-        # open does not count against today's style ceiling —
-        # it was opened before this process.
+        # time-stop cadence read it.  The open does not count
+        # against today's style ceiling — it was not opened by
+        # a playbook scan in this process.
         if int(pos.ticket) not in self._position_ctx:
             try:
                 ctx = self._register_position_ctx(
@@ -26935,6 +27118,7 @@ class MT5Runner:
                 ctx["entry_mgmt_bar"] = \
                     self._mgmt_bar_now(clock) + 1
                 ctx["last_mgmt_bar"] = self._mgmt_bar_now(clock)
+                ctx["manual_adopted"] = bool(manual)
             except Exception as exc:  # noqa: BLE001 — adoption
                 # stands; management degrades to defaults, named
                 self._swallow_note(
@@ -26948,12 +27132,22 @@ class MT5Runner:
             self._heal_pool(
                 pos.ticket, _apos,
                 self.tick_manager.layers(pos.ticket))
+        # Protective geometry NOW (not next reconcile): missing
+        # SL/TP placed from live ATR; failure retries in
+        # _reconcile with backoff + owner alert.
+        if self._position_needs_protection(pos):
+            ref = self._valid_level(price)
+            if ref is None:
+                ref = self._valid_level(
+                    (self._last_tick or {}).get("mid"))
+            self._protect_broker_position(pos, ref, source)
         return True
 
     def _adopt_existing(self, executor: MT5Executor) -> None:
-        """Adopt our-magic positions already open at startup."""
+        """Adopt positions already open at startup — account-wide,
+        so manual and foreign-symbol positions are seen too."""
         try:
-            live = executor.positions(self.cfg.symbol)
+            live = executor.positions()
         except Exception as exc:
             self.journal.log_note(f"mt5: startup positions failed: {exc}")
             return
@@ -32763,7 +32957,12 @@ class MT5Runner:
                             })
                     except Exception:  # noqa: BLE001 — layers read is best-effort
                         layers = []
+                    _ctx = self._position_ctx.get(ticket) or {}
                     live_positions.append({
+                        "manual_adopted": bool(
+                            _ctx.get("manual_adopted")
+                            or getattr(p, "magic", None)
+                            != self.cfg.magic),
                         "ticket": ticket,
                         "symbol": getattr(p, "symbol", self.cfg.symbol),
                         "direction": getattr(p, "direction", 0),
@@ -32771,7 +32970,8 @@ class MT5Runner:
                         "sl": getattr(p, "sl", 0),
                         "volume": getattr(p, "volume", 0),
                         "alert_id": getattr(p, "alert_id", ""),
-                        "playbook": "",
+                        "playbook": ("manual" if _ctx.get("manual_adopted")
+                                     else ""),
                         "layers": layers,
                     })
         except Exception:  # noqa: BLE001 — live positions read is best-effort

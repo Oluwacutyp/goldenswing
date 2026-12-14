@@ -903,6 +903,36 @@ class TickManager:
                           playbook=str(playbook or ""))])
         return pos
 
+    def set_protection(self, ticket: int, *, sl: float,
+                       tp: float | None = None) -> bool:
+        """Book broker-confirmed protective geometry onto a tracked
+        position (manual-adoption lane): a naked adoption carried
+        invalidation=entry / risk_price=0, so tick rules could not
+        manage it.  Only called after the broker accepted the
+        modify — never optimistically.  An existing stop is never
+        widened here: a proposed SL further from entry than the
+        current broker SL is refused."""
+        st = self._states.get(ticket)
+        if st is None or not math.isfinite(float(sl)) \
+                or float(sl) <= 0:
+            return False
+        pos = st.pos
+        if st.broker_sl is not None and abs(
+                float(pos.entry_price) - float(sl)) > abs(
+                float(pos.entry_price) - float(st.broker_sl)):
+            return False
+        pos.invalidation = float(sl)
+        pos.stop0 = float(sl)
+        pos.risk_price = abs(float(pos.entry_price) - float(sl))
+        st.broker_sl = float(sl)
+        for layer in st.layers:
+            layer.sl = float(sl)
+        if tp is not None and math.isfinite(float(tp)) \
+                and float(tp) > 0 and int(pos.direction) * (
+                float(tp) - float(pos.entry_price)) > 0:
+            pos.targets = (float(tp),)
+        return True
+
     def remove(self, ticket: int) -> None:
         self._states.pop(ticket, None)
 

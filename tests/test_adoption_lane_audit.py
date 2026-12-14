@@ -101,7 +101,7 @@ def test_reconcile_never_adopts_foreign_symbol(tmp_path):
     # Noted once, not per reconcile.
     runner._reconcile(4300.0, {})
     notes = [r for r in runner.journal.iter_records()
-             if "NOT adopted" in str(r.get("text", ""))]
+             if "protect-only" in str(r.get("text", ""))]
     assert len(notes) == 1
 
 
@@ -133,14 +133,19 @@ def test_naked_adoption_is_loud(tmp_path):
     runner._adopt_existing(_Exec(positions=[
         _pos(runner, ticket=401, sl=None)]))
     assert runner.tick_manager.position(401) is not None
-    assert any("NAKED" in s for s in sent)
+    # Manual lane: naked is protected or loudly UNPROTECTED,
+    # never silently left (no ATR in this fixture -> alert).
+    assert any("UNPROTECTED" in s or "protected" in s for s in sent)
     notes = [r for r in runner.journal.iter_records()
              if "NAKED" in str(r.get("text", ""))]
     assert notes
 
 
-def test_foreign_magic_never_adopted(tmp_path):
+def test_foreign_magic_manual_adopted(tmp_path):
+    # Owner gap 2026-12-13: a manual (foreign/zero magic)
+    # position on the engine symbol IS adopted + managed.
     runner = _runner(tmp_path)
     runner._adopt_existing(_Exec(positions=[
         _pos(runner, ticket=501, magic=999)]))
-    assert runner.tick_manager.position(501) is None
+    assert runner.tick_manager.position(501) is not None
+    assert runner._position_ctx[501]["manual_adopted"] is True
