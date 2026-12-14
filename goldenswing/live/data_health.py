@@ -17,9 +17,11 @@ _sustained_degraded()'s window counter pauses naturally — neither advancing
 """
 import json
 import math
+import numbers
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 H4_SECONDS = 4 * 3600
 H4_TOLERANCE = timedelta(minutes=30)   # normal broker feed delay after close
@@ -58,6 +60,8 @@ def _close_or_none(value, now: datetime,
         return None
     try:
         if isinstance(value, str):
+            if ":" not in value:
+                return None  # date-only: midnight is a guess
             value = datetime.fromisoformat(
                 value.replace("Z", "+00:00"))
         # pandas NaT and friends: NaT != NaT, and it carries no
@@ -72,28 +76,18 @@ def _close_or_none(value, now: datetime,
     return ts
 
 
-def _now_or_wall(value) -> datetime:
-    """A reading's ``now``: degenerate (garbage/NaT/numeric/
-    ancient) falls back to the wall clock, never crashes."""
-    if value is not None and not isinstance(value, bool):
-        try:
-            if isinstance(value, str):
-                value = datetime.fromisoformat(
-                    value.replace("Z", "+00:00"))
-            if value == value:  # noqa: PLR0124 — NaT self-inequality
-                ts = _aware(value)
-                if ts.year >= 2000:
-                    return ts
-        except Exception:  # noqa: BLE001,S110 — degenerate = wall
-            pass
-    return datetime.now(timezone.utc)
-
-
-def _stamp_or_none(value) -> datetime | None:
+def _parse_now(value) -> datetime | None:
+    """A provided ``now`` as an aware UTC instant, or None when
+    degenerate (garbage/NaT/numeric/ancient/far-future).  A
+    year-9999 ``now`` with year-9999 closes read "feed fresh"
+    with h4_gap_bars=0 fabricated; a live health reading's
+    clock is never a year away from the wall."""
     if value is None or isinstance(value, bool):
         return None
     try:
         if isinstance(value, str):
+            if ":" not in value:
+                return None
             value = datetime.fromisoformat(
                 value.replace("Z", "+00:00"))
         if value != value:  # noqa: PLR0124 — NaT self-inequality
@@ -101,7 +95,33 @@ def _stamp_or_none(value) -> datetime | None:
         ts = _aware(value)
     except Exception:  # noqa: BLE001 — degenerate = absent
         return None
-    return ts if ts.year >= 2000 else None
+    wall = datetime.now(timezone.utc)
+    if ts.year < 2000 or ts > wall + timedelta(days=366):
+        return None
+    return ts
+
+
+def _now_or_wall(value) -> datetime:
+    """A reading's ``now``: degenerate falls back to the wall
+    clock, never crashes (gap tracking must keep running)."""
+    return _parse_now(value) or datetime.now(timezone.utc)
+
+
+def _stamp_or_none(value) -> datetime | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, str):
+            if ":" not in value:
+                return None
+            value = datetime.fromisoformat(
+                value.replace("Z", "+00:00"))
+        if value != value:  # noqa: PLR0124 — NaT self-inequality
+            return None
+        ts = _aware(value)
+    except Exception:  # noqa: BLE001 — degenerate = absent
+        return None
+    return ts if 2000 <= ts.year <= 2100 else None
 
 
 def _floor_4h(ts: datetime) -> datetime:
@@ -132,7 +152,19 @@ def check_data_health(latest_h4_close: datetime | None,
     latest_h4_close: close time of the newest H4 bar we hold (None = none).
     latest_d1_close: close time of the newest D1 bar we hold (None = none).
     """
-    now = _now_or_wall(now)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    else:
+        parsed_now = _parse_now(now)
+        if parsed_now is None:
+            # Honest unknown, never a fabricated fresh/gap read
+            # off a clock that cannot be the wall clock.
+            return DataHealth(
+                False,
+                "data health unknown: now unreadable "
+                f"({type(now).__name__})",
+                h4_gap_bars=0, d1_stale=True)
+        now = parsed_now
     latest_h4_close = _close_or_none(
         latest_h4_close, now, timedelta(hours=4))
     latest_d1_close = _close_or_none(
@@ -222,28 +254,40 @@ class GapEvent:
     reason: str
 
 
+#: Cap for a reported missing-bar count: a forged 10**400 in
+#: gap_state.json crashed GapTracker init (float overflow)
+#: before quarantine could run.
+MAX_GAP_BARS = 100000
+
+
 def _heat_or_holding(value) -> float:
     """Heat at gap start.  Unknown/degenerate heat assumes
     HOLDING (1.0): NaN heat compared False against > 0 and
-    silently stretched the escalation threshold 24h -> 48h."""
-    if isinstance(value, bool):
+    silently stretched the escalation threshold 24h -> 48h.
+    Exact numerics only — "0" string heat read flat, and
+    float(10**400) raised OverflowError."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return 1.0
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, ValueError):
         return 1.0
-    return v if math.isfinite(v) and v >= 0 else 1.0
+    return min(v, 10000.0) if math.isfinite(v) and v >= 0 else 1.0
 
 
 def _gap_bars(value) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return 0
     try:
         v = float(value)
-    except (TypeError, ValueError):
-        return 0
+    except (OverflowError, ValueError):
+        return MAX_GAP_BARS  # absurd magnitude = a real, huge gap
     # int(inf) raises OverflowError; NaN/inf bars are absent.
-    return max(0, int(v)) if math.isfinite(v) else 0
+    if not math.isfinite(v):
+        return 0
+    return max(0, min(int(v), MAX_GAP_BARS))
 
 
 def _valid_gap_state(raw) -> dict | None:
@@ -257,10 +301,16 @@ def _valid_gap_state(raw) -> dict | None:
         return {"open_gap": None}
     if not isinstance(gap, dict):
         return None
+    raw_started = gap.get("started_at")
+    if not isinstance(raw_started, str) or ":" not in raw_started:
+        return None
     try:
         started = _aware(datetime.fromisoformat(
-            str(gap["started_at"]).replace("Z", "+00:00")))
+            raw_started.replace("Z", "+00:00")))
     except Exception:  # noqa: BLE001 — unparseable start = corrupt
+        return None
+    if not 2000 <= started.year <= 2100:
+        # Year-0001 start read as a 739963-day gap; quarantine.
         return None
     return {"open_gap": {
         "started_at": started.isoformat(),
@@ -277,12 +327,34 @@ class GapTracker:
     """Tracks feed gaps across cycles; fires position-aware escalations."""
 
     def __init__(self, state_dir: str):
-        self.state_dir = state_dir
-        os.makedirs(state_dir, exist_ok=True)
-        self.gap_path = os.path.join(state_dir, "data_gaps.jsonl")
-        self.state_path = os.path.join(state_dir, "gap_state.json")
-        self._state = self._load()
-        if not os.path.exists(self.state_path):
+        # A state_dir that is a file (or junk) raised
+        # FileExistsError/TypeError and killed the cycle.
+        # Degrade to in-memory tracking, named on the tracker:
+        # escalation still fires this process, persistence is
+        # honestly absent rather than pretended.
+        self.disabled = False
+        self.state_error: str | None = None
+        if not isinstance(state_dir, (str, Path)) \
+                or not str(state_dir):
+            self.disabled = True
+            self.state_error = f"state_dir unreadable: {state_dir!r}"
+            state_dir = "."
+        self.state_dir = str(state_dir)
+        self.gap_path = os.path.join(self.state_dir,
+                                     "data_gaps.jsonl")
+        self.state_path = os.path.join(self.state_dir,
+                                       "gap_state.json")
+        if not self.disabled:
+            try:
+                os.makedirs(self.state_dir, exist_ok=True)
+                if not os.path.isdir(self.state_dir):
+                    raise NotADirectoryError(self.state_dir)
+            except OSError as exc:
+                self.disabled = True
+                self.state_error = f"state_dir unusable: {exc}"
+        self._state = {"open_gap": None} if self.disabled \
+            else self._load()
+        if not self.disabled and not os.path.exists(self.state_path):
             # Persist the initial state: the sidecar's presence is
             # the record that gap tracking is armed — a healthy
             # first run must not leave "no file" ambiguous with
@@ -302,15 +374,31 @@ class GapTracker:
             # Corrupt/type-poisoned sidecar: quarantine the
             # evidence, start clean — never crash the cycle,
             # never silently trust nonsense shapes.
-            from ..state_io import quarantine
-            quarantine(self.state_path)
+            try:
+                from ..state_io import quarantine
+                quarantine(self.state_path)
+            except Exception as exc:  # noqa: BLE001
+                self.state_error = f"quarantine failed: {exc}"
         return {"open_gap": None}
 
     def _save(self):
-        from ..state_io import atomic_write_json
-        atomic_write_json(self.state_path, self._state)
+        if self.disabled:
+            return
+        try:
+            from ..state_io import atomic_write_json
+            atomic_write_json(self.state_path, self._state)
+        except Exception as exc:  # noqa: BLE001 — never crash cycle
+            self.state_error = f"gap state save failed: {exc}"
 
     def _log(self, event: GapEvent):
+        if self.disabled:
+            return
+        try:
+            self._log_inner(event)
+        except Exception as exc:  # noqa: BLE001 — never crash cycle
+            self.state_error = f"gap log failed: {exc}"
+
+    def _log_inner(self, event: GapEvent):
         from ..state_io import append_jsonl
         append_jsonl(self.gap_path, {
             "kind": event.kind, "started_at": event.started_at,
@@ -341,12 +429,20 @@ class GapTracker:
         heat = _heat_or_holding(current_heat_pct)
         now_iso = now.isoformat()
         open_gap = self._state["open_gap"]
-        # Degenerate health (None/junk/"false") is unhealthy
-        # unknown, never a fabricated recovery.
-        healthy = getattr(health, "healthy", None) is True
-        reason = str(getattr(health, "reason", "") or
-                     "health unknown")
-        gap_bars = _gap_bars(getattr(health, "h4_gap_bars", 0))
+        # Degenerate health (None/junk/"false", or a property
+        # that raises) is unhealthy unknown, never a
+        # fabricated recovery and never a crashed cycle.
+        def _field(name, default=None):
+            try:
+                return getattr(health, name, default)
+            except Exception:  # noqa: BLE001 — raising property
+                return default
+        healthy = _field("healthy") is True
+        try:
+            reason = str(_field("reason", "") or "health unknown")
+        except Exception:  # noqa: BLE001 — evil __str__
+            reason = "health unknown"
+        gap_bars = _gap_bars(_field("h4_gap_bars", 0))
 
         if healthy:
             if open_gap is None:
@@ -400,7 +496,12 @@ class GapTracker:
             started = now
             open_gap["started_at"] = now_iso
         duration = max(timedelta(0), now - started)
-        holding = open_gap["heat_at_start_pct"] > 0
+        # CURRENT heat decides: a position opened during the
+        # gap engages the 24h holding threshold (heat frozen
+        # at gap start never did, and the +49h alert claimed
+        # "while flat" with positions open).  Unknown current
+        # heat reads holding via _heat_or_holding.
+        holding = heat > 0
         threshold = MAX_STALE_WITH_POSITIONS if holding else MAX_STALE_FLAT
         if not open_gap["alerted"] and duration >= threshold:
             open_gap["alerted"] = True

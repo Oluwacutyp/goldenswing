@@ -22,8 +22,10 @@ NOW = _utc(2026, 10, 15, 12, 0)
 
 
 def _ff(title, when, impact="High"):
-    return {"title": title, "date": when.isoformat(),
-            "impact": impact}
+    # country is part of the real FF row shape; a row without
+    # it is absent data (feed3), never defaulted to USD.
+    return {"title": title, "country": "USD",
+            "date": when.isoformat(), "impact": impact}
 
 
 def _cal(data, **kw):
@@ -68,7 +70,7 @@ def test_naive_and_garbage_now_never_raise():
 
 
 def test_overflow_event_time_rejected():
-    cal = _cal([{"title": "CPI",
+    cal = _cal([{"title": "CPI", "country": "USD",
                  "date": "9999-12-31T23:59:00+00:00",
                  "impact": "High"},
                 _ff("GDP", _utc(2026, 10, 15, 13, 30))])
@@ -81,7 +83,7 @@ def test_cache_degenerate_ts_and_low_impact_never_served(tmp_path):
                "banana", None, True):
         path = tmp_path / "c.json"
         path.write_text(json.dumps({"ts": ts, "events": [
-            {"title": "Old Low",
+            {"title": "Old Low", "country": "USD",
              "time": _utc(2026, 10, 15, 13, 30).isoformat(),
              "impact": "low"}]}))
         cal = NewsCalendar(
@@ -95,9 +97,10 @@ def test_cache_degenerate_ts_and_low_impact_never_served(tmp_path):
 def test_cache_bad_rows_skipped_not_fatal(tmp_path):
     path = tmp_path / "c.json"
     path.write_text(json.dumps({"ts": time.time(), "events": [
-        "junk", {"title": "Low", "impact": "low",
+        "junk", {"title": "Low", "country": "USD",
+                 "impact": "low",
                  "time": _utc(2026, 10, 15, 13, 30).isoformat()},
-        {"title": "CPI", "impact": "high",
+        {"title": "CPI", "country": "USD", "impact": "high",
          "time": _utc(2026, 10, 15, 13, 30).isoformat()}]}))
     cal = NewsCalendar(
         cache_path=path,
@@ -112,7 +115,8 @@ def test_degenerate_ttl_falls_back_to_default(tmp_path):
         path = tmp_path / "c.json"
         path.write_text(json.dumps({
             "ts": time.time() - 999999,
-            "events": [{"title": "Stale", "impact": "high",
+            "events": [{"title": "Stale", "country": "USD",
+                        "impact": "high",
                         "time": _utc(2026, 10, 15, 13,
                                      30).isoformat()}]}))
         cal = NewsCalendar(cache_path=path, cache_ttl_sec=ttl,

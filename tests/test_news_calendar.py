@@ -18,19 +18,23 @@ def _cal(events, now):
 
 
 def _ff_event(title, when):
-    return {"title": title, "date": when.isoformat(), "impact": "High"}
+    # country is part of the real FF row shape; a row without
+    # it is absent data (feed3), never defaulted to USD.
+    return {"title": title, "country": "USD",
+            "date": when.isoformat(), "impact": "High"}
 
 
 # ------------------------------------------------------------- calendar
 def test_fetch_filters_high_impact_only_and_sorts():
     now = _utc(2026, 10, 15, 12, 0)
     cal = _cal([
-        {"title": "Low Thing", "date": _utc(2026, 10, 15, 14, 0).isoformat(),
+        {"title": "Low Thing", "country": "USD", "date": _utc(2026, 10, 15, 14, 0).isoformat(),
          "impact": "Low"},
-        {"title": "CPI", "date": _utc(2026, 10, 15, 13, 30).isoformat(),
+        {"title": "CPI", "country": "USD", "date": _utc(2026, 10, 15, 13, 30).isoformat(),
          "impact": "high"},
         _ff_event("GDP", _utc(2026, 10, 15, 12, 30)),
-        {"title": "Bad Row", "date": "not-a-date", "impact": "High"},
+        {"title": "Bad Row", "country": "USD",
+         "date": "not-a-date", "impact": "High"},
     ], now)
     events = cal.events()
     assert [e.title for e in events] == ["GDP", "CPI"]

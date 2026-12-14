@@ -130,10 +130,32 @@ def trading_day(now: datetime | None = None) -> date | None:
     now = _coerce(now)
     if now is None:
         return None
-    return (now.astimezone(_NY) + timedelta(hours=6)).date()
+    try:
+        return (now.astimezone(_NY) + timedelta(hours=6)).date()
+    except (OverflowError, ValueError):
+        # Year-9999 edge: _coerce's ET check passes but the
+        # +6h shift overflows — absent, per _coerce's contract.
+        return None
 
 
-def trading_day_window(day: date) -> tuple[datetime, datetime]:
+def _coerce_day(day) -> date | None:
+    """A trading-day date, or None for a degenerate argument.
+
+    A datetime coerces to its calendar date (the reporting
+    callers' convention); str/None/int/bool are absent, never a
+    guessed day — the window functions raised AttributeError /
+    OverflowError on them (feed3 lane).  Callers pass real
+    coerced dates and unpack the tuple; a degenerate argument
+    now reads absent (None), like trading_day, instead of
+    raising into a recap/status surface."""
+    if isinstance(day, datetime):
+        return day.date()
+    if isinstance(day, date):
+        return day
+    return None
+
+
+def trading_day_window(day: date) -> tuple[datetime, datetime] | None:
     """UTC [start, end) instants of trading day ``day``.
 
     The day opens 18:00 ET the evening before and the next day
@@ -143,36 +165,60 @@ def trading_day_window(day: date) -> tuple[datetime, datetime]:
     the ONE window every day-keyed surface (recaps, desk,
     status, summary) reads, so none of them can split the
     evening session at UTC midnight again (dayroll lane
-    2026-12-13)."""
-    start = datetime.combine(day - timedelta(days=1), _OPEN,
-                             tzinfo=_NY)
-    end = datetime.combine(day, _OPEN, tzinfo=_NY)
-    return (start.astimezone(timezone.utc),
-            end.astimezone(timezone.utc))
+    2026-12-13).  A degenerate ``day`` is absent (None)."""
+    day = _coerce_day(day)
+    if day is None:
+        return None
+    try:
+        start = datetime.combine(day - timedelta(days=1), _OPEN,
+                                 tzinfo=_NY)
+        end = datetime.combine(day, _OPEN, tzinfo=_NY)
+        return (start.astimezone(timezone.utc),
+                end.astimezone(timezone.utc))
+    except (OverflowError, ValueError):
+        return None
 
 
-def trading_week_window(monday: date) -> tuple[datetime, datetime]:
+def trading_week_window(monday: date
+                        ) -> tuple[datetime, datetime] | None:
     """UTC [start, end) of the trading week opening ``monday``:
     Sunday 18:00 ET before it to Friday 18:00 ET (the Friday
-    17:00 close sits inside; the weekend carries no trades)."""
-    start = datetime.combine(monday - timedelta(days=1), _OPEN,
-                             tzinfo=_NY)
-    end = datetime.combine(monday + timedelta(days=4), _OPEN,
-                           tzinfo=_NY)
-    return (start.astimezone(timezone.utc),
-            end.astimezone(timezone.utc))
+    17:00 close sits inside; the weekend carries no trades).
+    A degenerate ``monday`` is absent (None)."""
+    monday = _coerce_day(monday)
+    if monday is None:
+        return None
+    try:
+        start = datetime.combine(monday - timedelta(days=1), _OPEN,
+                                 tzinfo=_NY)
+        end = datetime.combine(monday + timedelta(days=4), _OPEN,
+                               tzinfo=_NY)
+        return (start.astimezone(timezone.utc),
+                end.astimezone(timezone.utc))
+    except (OverflowError, ValueError):
+        return None
 
 
-def trading_month_window(day: date) -> tuple[datetime, datetime]:
+def trading_month_window(day: date
+                         ) -> tuple[datetime, datetime] | None:
     """UTC [start, end) of ``day``'s trading month to date: the
     first trading day of the month opens 18:00 ET on the last
     calendar day of the previous month, through the end of
-    trading day ``day``."""
-    first = date(day.year, day.month, 1)
-    start = datetime.combine(first - timedelta(days=1), _OPEN,
-                             tzinfo=_NY)
-    return (start.astimezone(timezone.utc),
-            trading_day_window(day)[1])
+    trading day ``day``.  A degenerate ``day`` is absent
+    (None)."""
+    day = _coerce_day(day)
+    if day is None:
+        return None
+    try:
+        first = date(day.year, day.month, 1)
+        start = datetime.combine(first - timedelta(days=1), _OPEN,
+                                 tzinfo=_NY)
+        window = trading_day_window(day)
+        if window is None:
+            return None
+        return (start.astimezone(timezone.utc), window[1])
+    except (OverflowError, ValueError):
+        return None
 
 
 def xauusd_market_open(now: datetime | None = None) -> bool:

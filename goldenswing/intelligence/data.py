@@ -26,6 +26,7 @@ import datetime as _dt
 import math
 import operator
 import os
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -88,22 +89,38 @@ def exact_int(v, lo: int, hi: int) -> int | None:
     return n if lo <= n <= hi else None
 
 
+_INSTANT_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
+    r"(:\d{2}(\.\d{1,9})?)?"
+    r"\s*(Z|[+-]\d{2}:?\d{2}(:?\d{2})?)?$")
+
+
 def to_utc(ts) -> pd.Timestamp:
     """Normalize a timestamp to UTC (naive -> localize, aware -> convert).
     Garbage/NaT raises ValueError — a decision instant is never guessed.
-    A bare number is NOT an epoch guess: numeric input is refused."""
-    if isinstance(ts, (bool, int, float)) \
-            or not isinstance(ts, (str, _dt.datetime)):
+    A bare number is NOT an epoch guess: numeric input is refused.
+    Relative/partial strings are refused too: "now"/"today" read
+    the wall clock and "2026"/"2026-12-14" guessed Jan-1/midnight
+    through pd.Timestamp.  Only a full date+time instant (or a
+    datetime) is a decision instant."""
+    if isinstance(ts, str):
+        if not _INSTANT_RE.match(ts.strip()):
+            raise ValueError(f"unusable timestamp {ts!r}")
+    elif not isinstance(ts, _dt.datetime):
+        # date objects included: midnight is a guess.
         raise ValueError(f"unusable timestamp {ts!r}")  # noqa: TRY004 - named refusal, not TypeError
     try:
         ts = pd.Timestamp(ts)
     except Exception as e:
         raise ValueError(f"unusable timestamp {ts!r}") from e
-    if pd.isna(ts):
+    if pd.isna(ts) or not 2000 <= ts.year <= 2100:
         raise ValueError(f"unusable timestamp {ts!r}")
-    if ts.tzinfo is None:
-        return ts.tz_localize("UTC")
-    return ts.tz_convert("UTC")
+    try:
+        if ts.tzinfo is None:
+            return ts.tz_localize("UTC")
+        return ts.tz_convert("UTC")
+    except Exception as e:
+        raise ValueError(f"unusable timestamp {ts!r}") from e
 
 
 def is_stale(last_ts, tf, as_of) -> bool:
@@ -116,6 +133,8 @@ def is_stale(last_ts, tf, as_of) -> bool:
         last, as_of = to_utc(last_ts), to_utc(as_of)
     except ValueError:
         return True
+    if last > as_of:
+        return True  # a future last bar is absent, never fresh
     age = as_of - (last + pd.Timedelta(minutes=TF_MINUTES[tf]))
     return age > pd.Timedelta(minutes=3 * TF_MINUTES[tf])
 
@@ -169,10 +188,26 @@ def sound_bars(frame) -> pd.DataFrame:
     for c in cols + (["volume"] if "volume" in frame.columns else []):
         if frame[c].dtype.kind not in "fiu":
             return frame.iloc[0:0].copy()
-    out = frame.copy()
+    # Explicit UTC: a non-UTC aware clock was accepted as-is,
+    # and _aggregate's start_day resample then aligned D1 to
+    # NY midnight.  Instants are preserved; the clock is UTC.
     try:
-        for c in cols + (["volume"] if "volume" in out.columns
-                         else []):
+        index = frame.index.tz_convert("UTC")
+    except Exception:  # noqa: BLE001 — unconvertible clock absent
+        return frame.iloc[0:0].copy()
+    if index.year.min() < 2000 or index.year.max() > 2100:
+        return frame.iloc[0:0].copy()
+    # Whitelist: extra columns (spread=inf, junk labels) rode
+    # through untouched.  real_volume/spread survive only as
+    # clean finite non-negative measurements; every other
+    # extra is dropped, never handed downstream.
+    keep = cols + [c for c in ("volume", "real_volume", "spread")
+                   if c in frame.columns
+                   and frame[c].dtype.kind in "fiu"]
+    out = frame[keep].copy()
+    out.index = index
+    try:
+        for c in keep:
             # Nullable Int64: pd.NA -> NaN (that bar absent), and
             # huge ints overflow to inf (filtered below), no crash.
             out[c] = pd.to_numeric(
@@ -188,7 +223,12 @@ def sound_bars(frame) -> pd.DataFrame:
     if "volume" in out.columns:
         ok &= out["volume"].map(
             lambda v: math.isfinite(v) and v >= 0)
-    return out[ok]
+    out = out[ok]
+    for c in ("real_volume", "spread"):
+        if c in out.columns and not out[c].map(
+                lambda v: math.isfinite(v) and v >= 0).all():
+            out = out.drop(columns=[c])
+    return out
 
 
 def _closed(frame: pd.DataFrame, as_of: pd.Timestamp, tf: str) -> pd.DataFrame:
@@ -197,9 +237,37 @@ def _closed(frame: pd.DataFrame, as_of: pd.Timestamp, tf: str) -> pd.DataFrame:
 
 
 def _path_or_error(value, what: str) -> Path:
-    if not isinstance(value, (str, Path)) or not str(value):
+    if isinstance(value, bool) \
+            or not isinstance(value, (str, Path)) \
+            or (isinstance(value, str) and not value.strip()):
         raise ValueError(f"{what} must be a path, got {value!r}")
     return Path(value)
+
+
+def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
+    """Sorted frame, duplicate stamps resolved: a later print
+    divergent from the first at its stamp is corrupt and
+    dropped (keep-last let a 4600 print replace the real 4000
+    bar); non-divergent re-sends keep the last, as before."""
+    if not len(frame):
+        return frame
+    keep = []
+    anchor_ts, anchor_close = None, None
+    closes = frame["close"].tolist()
+    for i, ts in enumerate(frame.index):
+        close = closes[i]
+        if ts != anchor_ts:
+            anchor_ts, anchor_close = ts, close
+            keep.append(i)
+        elif isinstance(close, (int, float)) \
+                and isinstance(anchor_close, (int, float)) \
+                and math.isfinite(close) \
+                and math.isfinite(anchor_close) \
+                and abs(close - anchor_close) <= max(
+                    1.0, 0.0025 * abs(anchor_close)):
+            keep.append(i)
+    out = frame.iloc[keep]
+    return out[~out.index.duplicated(keep="last")]
 
 
 def _load_oanda(path: Path) -> pd.DataFrame:
@@ -214,13 +282,37 @@ def _load_oanda(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path}: missing columns {missing}")
     if not len(df):
         raise ValueError(f"{path}: no rows")
-    df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
-    df = df[df["ts"].notna()]
+    if df["ts"].dtype.kind in "fiu":
+        # Epoch SECONDS (the raw terminal shape): read as ns
+        # every bar landed in 1970.  Sane band only — a
+        # millisecond stamp is out of band, never guessed.
+        secs = pd.to_numeric(df["ts"], errors="coerce").astype(
+            "float64")
+        lo = pd.Timestamp("2000-01-01", tz="UTC").timestamp()
+        hi = pd.Timestamp("2100-01-01", tz="UTC").timestamp()
+        secs = secs.where((secs >= lo) & (secs < hi))
+        df["ts"] = pd.to_datetime(secs, unit="s", utc=True,
+                                  errors="coerce")
+    elif df["ts"].dtype.kind == "b":
+        df["ts"] = pd.Series(pd.NaT, index=df.index,
+                             dtype="datetime64[ns, UTC]")
+    else:
+        # String stamps must carry a time of day; date-only /
+        # relative strings never guess an instant.
+        df["ts"] = df["ts"].map(
+            lambda v: v if isinstance(v, str) and ":" in v
+            else None)
+        df["ts"] = pd.to_datetime(df["ts"], utc=True,
+                                  errors="coerce")
+    df = df[df["ts"].notna()
+            & (df["ts"].dt.year >= 2000)
+            & (df["ts"].dt.year <= 2100)]
     if not len(df):
         raise ValueError(f"{path}: no parseable timestamps")
-    df = df.set_index("ts").sort_index()
-    df = df[~df.index.duplicated(keep="last")]
-    return sound_bars(df[["open", "high", "low", "close", "volume"]])
+    df = df.set_index("ts").sort_index(kind="stable")
+    df = _dedupe_divergent(
+        df[["open", "high", "low", "close", "volume"]])
+    return sound_bars(df)
 
 
 def _load_m1(m1_dir: Path, start: pd.Timestamp,
@@ -259,10 +351,10 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
             "M1 is real Dukascopy bid M1 (xauusd_bid_m1_YYYY_MM.csv, "
             "one file per month); point GS_M1_DATA_DIR at a directory "
             "holding those files, or place them in data/m1/")
-    out = pd.concat(frames).sort_index()
+    out = pd.concat(frames).sort_index(kind="stable")
     out = out[(out.index >= start) & (out.index <= end)]
     out["volume"] = 0  # Dukascopy bid file carries no volume
-    out = out[~out.index.duplicated(keep="last")]
+    out = _dedupe_divergent(out)
     return sound_bars(out[["open", "high", "low", "close", "volume"]])
 
 
@@ -334,8 +426,9 @@ def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
     if lookback is None or not 0 < lookback <= 366:
         raise ValueError(
             "m1_lookback_days must be finite, positive, <= 366")
-    data_dir = (_path_or_error(data_dir, "data_dir") if data_dir
-                else DEFAULT_DATA_DIR)
+    # data_dir=0/False/"" silently read the REAL default dir.
+    data_dir = (_path_or_error(data_dir, "data_dir")
+                if data_dir is not None else DEFAULT_DATA_DIR)
     if m1_dir is None:
         m1_dir = default_m1_dir()
     m1_dir = _path_or_error(m1_dir, "m1_dir")
@@ -387,8 +480,10 @@ def load_forward(as_of: pd.Timestamp, tf: str,
     if hrs is None or not 0 < hrs <= 24 * 366:
         raise ValueError(
             "forward hours must be finite, positive, <= 8784")
-    data_dir = (_path_or_error(data_dir, "data_dir") if data_dir
-                else DEFAULT_DATA_DIR)
+    data_dir = (_path_or_error(data_dir, "data_dir")
+                if data_dir is not None else DEFAULT_DATA_DIR)
+    if m1_dir is not None:
+        _path_or_error(m1_dir, "m1_dir")  # junk refused, any tf
     end = as_of + pd.Timedelta(hours=hrs)
     if tf == "M1":
         if m1_dir is None:

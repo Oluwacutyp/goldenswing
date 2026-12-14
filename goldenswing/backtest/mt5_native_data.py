@@ -42,10 +42,13 @@ way — the provenance never hides which TFs were tick-built.
 """
 from __future__ import annotations
 
+import datetime as _dt
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -79,6 +82,78 @@ DEFAULT_SYMBOL = "XAUUSDm"
 #: provenance — never hidden.
 BUILDABLE_FROM_TICKS = ("M1", "M5", "M15", "M30",
                         "H1", "H4", "D1", "W1", "MN1")
+
+#: Bars/ticks stamped before this are epoch fabrications (an
+#: integer/epoch-seconds value coerced to a timestamp), never
+#: market history — absent, not 1970 data.
+_EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
+_NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+#: A broker symbol is a plain name (XAUUSDm, EURUSD, US30, XAUUSD.)
+#: — never a path or a glob. Separators/metachars would let the
+#: candidate patterns load another symbol's files or escape the
+#: data directory.
+_SYMBOL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._#+-]*$")
+
+
+def _validate_symbol(symbol: str) -> str:
+    if not isinstance(symbol, str) or not _SYMBOL_OK.match(symbol) \
+            or ".." in symbol:
+        raise ValueError(f"not a plain broker symbol: {symbol!r}")
+    return symbol
+
+
+def _clean_numeric(series: pd.Series) -> pd.Series:
+    """Float series where corrupt = NaN: bool, complex, oversized
+    ints (10**400) and junk objects never become 1.0 / crash."""
+    kind = getattr(series.dtype, "kind", "O")
+    if kind in "fiu":
+        return pd.to_numeric(series, errors="coerce").astype(float)
+    if kind in "bc":
+        return pd.Series(np.nan, index=series.index, dtype=float)
+
+    def _one(v):
+        if isinstance(v, (bool, np.bool_, complex, np.complexfloating)):
+            return np.nan
+        try:
+            return float(v)
+        except (TypeError, ValueError, OverflowError):
+            return np.nan
+
+    return series.map(_one).astype(float)
+
+
+def _dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Duplicate column names: first wins, never a crash."""
+    try:
+        return df.loc[:, ~df.columns.duplicated(keep="first")]
+    except (TypeError, ValueError):
+        return df
+
+
+def _parse_times(values) -> pd.Series:
+    """Timestamps from datetimes / datetime strings only.
+
+    Numeric values (epoch ints/floats, numeric strings) and
+    bools are NOT times — they parse to NaT (absent) instead of
+    fabricating 1970 bars/ticks. Junk strings are NaT too."""
+    if isinstance(values, pd.Series) \
+            and isinstance(values.dtype, pd.DatetimeTZDtype):
+        return values.dt.tz_convert("UTC")
+    seq = list(values)
+    masked = []
+    for v in seq:
+        if (isinstance(v, (pd.Timestamp, _dt.datetime, _dt.date))
+                and not isinstance(v, bool)) or (
+                isinstance(v, str) and v.strip()
+                and not _NUMERIC_STR.match(v.strip())):
+            masked.append(v)
+        else:
+            masked.append(None)
+    idx = getattr(values, "index", None)
+    return pd.Series(
+        pd.to_datetime(pd.Series(masked, dtype=object),
+                       utc=True, errors="coerce", format="mixed"),
+        index=idx)
 
 
 def _bucket_times(times: pd.Series, tf: str,
@@ -118,13 +193,19 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
     the summed bar volume. Exact-row dedupe only removes true
     duplicates (e.g. a tick returned twice at a chunk boundary).
     """
-    if ticks_df is None or len(ticks_df) == 0:
+    if ticks_df is None:
         return ticks_df
-    df = ticks_df
+    if not isinstance(ticks_df, pd.DataFrame):
+        raise TypeError(
+            f"dedupe_ticks needs a DataFrame, got "
+            f"{type(ticks_df).__name__}")
+    if len(ticks_df) == 0:
+        return ticks_df
+    df = _dedupe_columns(ticks_df)
     if "time" in df.columns:
-        df = df[pd.to_datetime(df["time"], utc=True,
-                               errors="coerce").notna()]
-        df = df.sort_values("time")
+        parsed = _parse_times(df["time"])
+        df = df[parsed.notna() & (parsed >= _EPOCH_FLOOR)]
+        df = df.assign(time=parsed.loc[df.index]).sort_values("time")
     return df.drop_duplicates().reset_index(drop=True)
 
 
@@ -156,20 +237,26 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         raise ValueError(
             f"{tf} is not a known timeframe — buildable TFs are "
             f"{BUILDABLE_FROM_TICKS}.")
-    if ticks_df is None or len(ticks_df) == 0:
+    if ticks_df is None or (isinstance(ticks_df, pd.DataFrame)
+                            and len(ticks_df) == 0):
         return pd.DataFrame(columns=["open", "high", "low", "close",
                                      "volume", "real_volume", "spread"])
+    if not isinstance(ticks_df, pd.DataFrame):
+        raise TypeError(
+            f"build_bars_from_ticks needs a DataFrame, got "
+            f"{type(ticks_df).__name__}")
     if isinstance(server_utc_offset_hours, bool) \
             or not isinstance(server_utc_offset_hours, (int, float)) \
             or not math.isfinite(server_utc_offset_hours) \
             or abs(server_utc_offset_hours) > 24:
         raise ValueError("server_utc_offset_hours must be finite, "
                          "within a day")
-    df = ticks_df.copy()
+    df = _dedupe_columns(ticks_df.copy())
     if "time" not in df.columns:
         raise ValueError("build_bars_from_ticks needs a time column")
-    df["time"] = pd.to_datetime(df["time"], utc=True, errors="coerce")
-    df = df[df["time"].notna()].sort_values("time")
+    df["time"] = _parse_times(df["time"])
+    df = df[df["time"].notna()
+            & (df["time"] >= _EPOCH_FLOOR)].sort_values("time")
     if "bid" not in df.columns:
         if "mid" not in df.columns:
             raise ValueError(
@@ -180,7 +267,7 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     if "volume" not in df.columns:
         df["volume"] = 1.0
     for c in ("bid", "ask", "volume"):
-        df[c] = pd.to_numeric(df[c], errors="coerce")
+        df[c] = _clean_numeric(df[c])
     # Corrupt tick = absent; a sound bid with a corrupt/crossed ask
     # still builds its bar, its spread term is simply unmeasured.
     df = df[df["bid"].map(lambda v: pd.notna(v) and math.isfinite(v)
@@ -206,7 +293,7 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         "spread": grouped["spread_tick"].mean(),
     })
     if "real_volume" in df.columns:
-        rv = pd.to_numeric(df["real_volume"], errors="coerce")
+        rv = _clean_numeric(df["real_volume"])
         df["real_volume"] = rv.where(
             rv.map(lambda v: pd.notna(v) and math.isfinite(v)
                    and v >= 0), 0.0)
@@ -226,6 +313,7 @@ def _tf_candidates(symbol: str) -> dict[str, tuple[str, ...]]:
     file of another TF. W1 / MN1 / M30 have no vendor file: no
     file exists in the repo.
     """
+    symbol = _validate_symbol(symbol)
     return {
         "D1": (f"MT5_{symbol}_D1_native*.csv",
                f"MT5_{symbol}_D1_from_ticks*.csv",),
@@ -255,7 +343,7 @@ def _tf_candidates(symbol: str) -> dict[str, tuple[str, ...]]:
 
 def _tick_candidates(symbol: str) -> tuple[str, ...]:
     """MT5 tick export candidates (copy_ticks_range CSV)."""
-    return (f"MT5_{symbol}_ticks*.csv",)
+    return (f"MT5_{_validate_symbol(symbol)}_ticks*.csv",)
 
 #: Short note used in missing-data errors. The backtest
 #: auto-fetches from the running MT5 terminal
@@ -295,6 +383,7 @@ class TFCoverage:
     holes: list[dict] = field(default_factory=list)
     missing: bool = False
     built_from_ticks: bool = False
+    error: str = ""
 
 
 def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
@@ -303,23 +392,28 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     Accepts OANDA (``ts``) and MT5 (``time``) column names. Drops
     duplicate timestamps (keeps first), sorts, validates OHLC sanity.
     """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError(f"{source}: not a frame")
+    df = _dedupe_columns(df)
     ts_col = "ts" if "ts" in df.columns else (
         "time" if "time" in df.columns else "Datetime")
     if ts_col not in df.columns:
         raise ValueError(f"{source}: no timestamp column "
                          f"(have {list(df.columns)})")
     out = df.rename(columns={ts_col: "timestamp"}).copy()
-    out["timestamp"] = pd.to_datetime(out["timestamp"], utc=True,
-                                      format="mixed")
-    out = out[out["timestamp"].notna()]
+    # Junk/epoch-int stamps are absent, never 1970 bars and
+    # never a DateParseError escaping to the caller.
+    out["timestamp"] = _parse_times(out["timestamp"])
+    out = out[out["timestamp"].notna()
+              & (out["timestamp"] >= _EPOCH_FLOOR)]
+    if len(df) and not len(out):
+        raise ValueError(f"{source}: no sound timestamps")
     out = out.set_index("timestamp").sort_index()
     out = out[~out.index.duplicated(keep="first")]
     for col in ("open", "high", "low", "close"):
         if col not in out.columns:
             raise ValueError(f"{source}: missing {col} column")
-        out[col] = pd.to_numeric(out[col], errors="coerce")
-    if "volume" not in out.columns:
-        out["volume"] = 0.0
+        out[col] = _clean_numeric(out[col])
     # NaN comparisons are False: finiteness/positivity explicit, or
     # NaN/inf/negative bars sail through the geometry check.
     bad = (~out[["open", "high", "low", "close"]].map(
@@ -329,14 +423,20 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
         | (out["low"] > out[["open", "close"]].min(axis=1) + 1e-9))
     if bool(bad.any()):
         raise ValueError(f"{source}: {int(bad.sum())} OHLC-violating rows")
-    for col, default in (("volume", 0.0), ("real_volume", 0.0),
-                         ("spread", 0.20)):
-        vals = pd.to_numeric(out.get(col, default), errors="coerce") \
-            if col in out.columns else pd.Series(
-                default, index=out.index, dtype=float)
-        out[col] = vals.where(
-            vals.map(lambda v: pd.notna(v) and math.isfinite(v)
-                     and v >= 0), default)
+    # Unknown stays unknown: a missing/all-NaN spread is NaN,
+    # never a fabricated 0.20; missing/invalid volume likewise
+    # NaN, never a fabricated 0. A measured 0 volume/real_volume
+    # is kept; a 0 spread is the feed's "not reported" -> NaN.
+    for col in ("volume", "real_volume", "spread"):
+        if col not in out.columns:
+            out[col] = np.nan
+            continue
+        vals = _clean_numeric(out[col])
+        floor_ok = (lambda v: v > 0) if col == "spread" \
+            else (lambda v: v >= 0)
+        out[col] = vals.where(vals.map(
+            lambda v, ok=floor_ok: pd.notna(v)
+            and math.isfinite(v) and ok(v)))
     return out[["open", "high", "low", "close", "volume",
                 "real_volume", "spread"]]
 
@@ -416,12 +516,24 @@ def coverage_report(data_dir: Path | None = None,
     for tf in REQUIRED_TFS:
         cov = TFCoverage(tf=tf, missing=True)
         for pattern in candidates.get(tf, ()):  # pragma: no branch
-            matches = sorted(base.glob(pattern))
+            matches = sorted(
+                p for p in base.glob(pattern)
+                if p.resolve().parent == base.resolve())
             if not matches:
                 continue
-            # Concatenate all matching files for the TF (same TF only).
-            frames = [_normalize_bars(pd.read_csv(p), p.name)
-                      for p in matches]
+            # Concatenate all matching files for the TF (same TF
+            # only). An empty/junk file marks the TF missing
+            # (next candidate may still serve), never a crash.
+            try:
+                frames = [_normalize_bars(pd.read_csv(p), p.name)
+                          for p in matches]
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                cov.error = f"{pattern}: {exc}"
+                continue
+            frames = [f for f in frames if len(f)]
+            if not frames:
+                cov.error = f"{pattern}: no sound bars"
+                continue
             frame = pd.concat(frames)
             frame = frame[~frame.index.duplicated(keep="first")].sort_index()
             cov.source = ", ".join(p.name for p in matches)
@@ -718,36 +830,62 @@ def load_native_frames(data_dir: Path | None = None,
 
 def load_native_ticks(data_dir: Path | None = None,
                       symbol: str = DEFAULT_SYMBOL) -> list[dict]:
-    """Load real MT5 ticks (copy_ticks_range CSV). Raises if absent."""
+    """Load real MT5 ticks (copy_ticks_range CSV). Raises if absent.
+
+    A present-but-corrupt tick file (missing/duplicate time, bid
+    or ask columns) is loud; corrupt tick ROWS (bool/epoch-int/
+    junk stamps or prices) are absent. ``real_volume`` is honoured
+    from its own column, never copied from ``volume``."""
+    import csv as _csv
+
     base = Path(data_dir) if data_dir is not None else DATA_DIR
     for pattern in _tick_candidates(symbol):
-        matches = sorted(base.glob(pattern))
+        matches = sorted(
+            q for q in base.glob(pattern)
+            if q.resolve().parent == base.resolve())
         if not matches:
             continue
-        df = pd.concat([pd.read_csv(p) for p in matches],
-                       ignore_index=True)
-        df["time"] = pd.to_datetime(df["time"], utc=True,
-                                    errors="coerce")
+        frames = []
+        for q in matches:
+            with q.open(newline="", encoding="utf-8",
+                        errors="replace") as fh:
+                header = next(_csv.reader(fh), [])
+            dup = sorted({c for c in header if header.count(c) > 1})
+            if dup:
+                raise ValueError(
+                    f"{q.name}: duplicate columns {dup}")
+            missing = [c for c in ("time", "bid", "ask")
+                       if c not in header]
+            if missing:
+                raise ValueError(
+                    f"{q.name}: tick file missing columns {missing} "
+                    f"(have {header})")
+            frames.append(pd.read_csv(q))
+        df = pd.concat(frames, ignore_index=True)
+        df["time"] = _parse_times(df["time"])
+        for c in ("bid", "ask", "volume", "real_volume"):
+            if c in df.columns:
+                df[c] = _clean_numeric(df[c])
         df = dedupe_ticks(df)
         ticks = []
         for row in df.itertuples(index=False):
             d = row._asdict()
-            try:
-                bid, ask = float(d["bid"]), float(d["ask"])
-                vol = float(d["volume"]) if "volume" in d else 1.0
-                real_vol = float(d["volume"]) if "volume" in d else 0.0
-            except (KeyError, TypeError, ValueError):
-                continue
+            bid, ask = d["bid"], d["ask"]
+            vol = d.get("volume", 1.0)
+            real_vol = d.get("real_volume", 0.0)
             if pd.isna(d["time"]) or not (
                     math.isfinite(bid) and math.isfinite(ask)
                     and 0 < bid <= ask):
                 continue  # corrupt tick = absent
             if not math.isfinite(vol) or vol < 0:
-                vol = real_vol = 0.0
-            ticks.append({"bid": bid, "ask": ask, "mid": (bid + ask) / 2,
+                vol = 0.0
+            if not math.isfinite(real_vol) or real_vol < 0:
+                real_vol = 0.0
+            ticks.append({"bid": float(bid), "ask": float(ask),
+                          "mid": (bid + ask) / 2,
                           "spread": ask - bid, "time": d["time"],
-                          "tick_volume": vol,
-                          "real_volume": real_vol})
+                          "tick_volume": float(vol),
+                          "real_volume": float(real_vol)})
         return ticks
     raise MissingNativeData([f"ticks (MT5_{symbol}_ticks_*.csv)"])
 
@@ -763,20 +901,25 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
     if not isinstance(m1, pd.DataFrame) \
             or not isinstance(m1.index, pd.DatetimeIndex):
         return ticks
+    m1 = _dedupe_columns(m1)
+    floor = _EPOCH_FLOOR if m1.index.tz is not None \
+        else _EPOCH_FLOOR.tz_localize(None)
     for ts, row in m1.iterrows():
-        if pd.isna(ts):
+        if pd.isna(ts) or ts < floor:
             continue
+        raw = [row.get(c) for c in ("open", "high", "low", "close")]
+        if any(isinstance(v, (bool, np.bool_, complex,
+                              np.complexfloating)) for v in raw):
+            continue  # bool bar mints no proxy ticks
         try:
-            prices = [float(row[c])
-                      for c in ("open", "high", "low", "close")]
-        except (KeyError, TypeError, ValueError):
+            prices = [float(v) for v in raw]
+        except (TypeError, ValueError, OverflowError):
             continue
         o, h, lo, cl = prices
         if not all(math.isfinite(v) and v > 0 for v in prices) \
                 or h < lo or not lo <= o <= h or not lo <= cl <= h:
             continue  # corrupt bar mints no proxy ticks
-        for off_s, price in ((0, row["open"]), (15, row["high"]),
-                             (30, row["low"]), (45, row["close"])):
+        for off_s, price in ((0, o), (15, h), (30, lo), (45, cl)):
             t = ts + pd.Timedelta(seconds=int(off_s))
             ticks.append({"bid": float(price) - 0.10,
                           "ask": float(price) + 0.10,

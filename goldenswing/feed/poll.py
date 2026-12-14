@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import math
+import numbers
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,6 +25,75 @@ from datetime import datetime, timezone
 import pandas as pd
 
 _log = logging.getLogger(__name__)
+
+
+# Magnitude floors: a finite 1e308 "price"/volume is corrupt
+# data, not a bar (feed3 audit).  Real gold/FX/index prices and
+# tick volumes sit orders of magnitude below these caps.
+_MAX_PRICE = 1e12
+_MAX_VOLUME = 1e15
+_FUTURE_SKEW = pd.Timedelta(seconds=60)
+_EPOCH_FLOOR = pd.Timestamp("2000-01-01", tz="UTC")
+
+
+def _safe_float(value):
+    """Exact finite real as float, else None.  bool/complex/
+    str/bytes are not numbers this feed ever sent, and a huge
+    int (10**400) OverflowError'd every float() seam."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    try:
+        v = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _clean_bool(value, default=True):
+    """(value, recognized): explicit falsey (0/None/[]/b"false")
+    is False; unrecognized junk keeps the default, named by
+    the caller.  weekend_grace=0/None/[]/b"false"/"junk" all
+    read True before (feed3 audit)."""
+    if isinstance(value, bool):
+        return value, True
+    if value is None or (isinstance(value, (list, tuple, dict, set))
+                         and len(value) == 0):
+        return False, True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value == 0:
+            return False, True
+        if value == 1:
+            return True, True
+        return default, False
+    text = value
+    if isinstance(text, (bytes, bytearray)):
+        try:
+            text = bytes(text).decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            return default, False
+    if isinstance(text, str):
+        low = text.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True, True
+        if low in ("0", "false", "no", "off", ""):
+            return False, True
+    return default, False
+
+
+def _numeric_series(series) -> pd.Series:
+    """Numeric-typed values only: to_numeric kept bool/complex/
+    str/bytes as prices and OverflowError'd on huge ints.
+    Corrupt entries become NaN (the bar is then absent)."""
+    if isinstance(series, pd.DataFrame):  # duplicate columns
+        series = series.iloc[:, 0]
+    dtype = series.dtype
+    if pd.api.types.is_bool_dtype(dtype) \
+            or pd.api.types.is_complex_dtype(dtype):
+        return pd.Series(float("nan"), index=series.index,
+                         dtype=float)
+    if pd.api.types.is_numeric_dtype(dtype):
+        return series.astype(float)
+    return series.map(lambda v: _safe_float(v)).astype(float)
 
 
 # ---------------------------------------------------------------- config
@@ -50,19 +120,16 @@ class FeedConfig:
         # weekend_grace="false" was truthy.
         def _num(attr, default, lo, hi, *, lo_exclusive=False):
             val = getattr(self, attr)
-            ok = (isinstance(val, (int, float))
-                  and not isinstance(val, bool)
-                  and math.isfinite(float(val))
-                  and float(val) <= hi
-                  and (float(val) > lo if lo_exclusive
-                       else float(val) >= lo))
+            num = _safe_float(val)
+            ok = (num is not None and num <= hi
+                  and (num > lo if lo_exclusive else num >= lo))
             if not ok:
                 _log.warning("FeedConfig %s=%r invalid — "
                              "default %r stands",
                              attr, val, default)
                 setattr(self, attr, default)
             else:
-                setattr(self, attr, float(val))
+                setattr(self, attr, num)
 
         _sym = self.symbol.strip() \
             if isinstance(self.symbol, str) else ""
@@ -82,11 +149,11 @@ class FeedConfig:
              lo_exclusive=True)
         _num("stale_bar_hours", 8.0, 0.0, 8760.0,
              lo_exclusive=True)
-        if not isinstance(self.weekend_grace, bool):
-            _low = self.weekend_grace.strip().lower() \
-                if isinstance(self.weekend_grace, str) else ""
-            self.weekend_grace = _low not in (
-                "0", "false", "no", "off")
+        _grace, _known = _clean_bool(self.weekend_grace, True)
+        if not _known:
+            _log.warning("FeedConfig weekend_grace=%r invalid "
+                         "— default True stands", self.weekend_grace)
+        self.weekend_grace = _grace
         _num("max_backoff_seconds", 900.0, 0.0, 86400.0)
 
 
@@ -103,16 +170,17 @@ def _empty_bars() -> pd.DataFrame:
 
 
 def _fin(value, default):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) \
-            or not math.isfinite(float(value)):
-        return default
-    return float(value)
+    num = _safe_float(value)
+    return default if num is None else num
 
 
 def _since_or_none(since):
-    """Cursor seam: junk/NaT cursor is None (caller refuses /
-    full window, named) — never a comparison that silently
-    matches nothing forever."""
+    """Stamp seam: only a real datetime / date string is a
+    stamp.  An int cursor (0) fabricated an epoch stamp and
+    backfilled from 1970; junk/NaT is None, named by callers."""
+    if isinstance(since, bool) or not isinstance(
+            since, (datetime, str)):
+        return None
     try:
         ts = pd.Timestamp(since)
     except Exception:  # noqa: BLE001
@@ -121,6 +189,17 @@ def _since_or_none(since):
         return None
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
+    return ts
+
+
+def _cursor_or_none(since):
+    """Fetch cursor: a real stamp, not pre-2000, not future
+    beyond small skew.  A +365d cursor matched nothing yet
+    status read ok forever (feed3 audit)."""
+    ts = _since_or_none(since)
+    if ts is None or ts < _EPOCH_FLOOR \
+            or ts > pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW:
+        return None
     return ts
 
 
@@ -145,20 +224,29 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
         return empty
     if "volume" not in df.columns:
         df["volume"] = 0
+    # A RangeIndex/int/str index fabricated 1970 stamps via
+    # to_datetime; only a real DatetimeIndex is bar time.
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return empty
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
     df = df[_EMPTY_BARS]
     for col in _EMPTY_BARS:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df.index = pd.to_datetime(df.index, utc=True, errors="coerce")
+        df[col] = _numeric_series(df[col])
     ohlc = df[["open", "high", "low", "close"]]
+    now = pd.Timestamp.now(tz="UTC")
     ok = pd.Series(df.index.notna(), index=df.index) \
+        & pd.Series((df.index >= _EPOCH_FLOOR)
+                    & (df.index <= now + _FUTURE_SKEW),
+                    index=df.index) \
         & ohlc.notna().all(axis=1) \
-        & (ohlc.abs() != float("inf")).all(axis=1) \
         & (ohlc > 0).all(axis=1) \
+        & (ohlc <= _MAX_PRICE).all(axis=1) \
         & (df["high"] >= df[["open", "close"]].max(axis=1)) \
         & (df["low"] <= df[["open", "close"]].min(axis=1))
     df = df[ok]
-    bad_vol = df["volume"].isna() \
-        | (df["volume"].abs() == float("inf")) | (df["volume"] < 0)
+    bad_vol = df["volume"].isna() | (df["volume"] < 0) \
+        | (df["volume"] > _MAX_VOLUME)
     if bool(bad_vol.any()):
         df.loc[bad_vol, "volume"] = 0
     df = df.sort_index()
@@ -193,8 +281,13 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
     is picked up as closed on the next poll.  Slightly late beats
     trading an incomplete bar.
     """
-    if not isinstance(df, pd.DataFrame) or len(df) == 0:
+    if not isinstance(df, pd.DataFrame) or len(df) == 0 \
+            or not isinstance(df.index, pd.DatetimeIndex):
+        # RangeIndex/str index TypeError'd the comparison.
         return _empty_bars()
+    if df.index.tz is None:
+        df = df.copy()
+        df.index = df.index.tz_localize("UTC")
     # Time-based closed filter: "all but last" delivered
     # future-stamped bars as closed under clock skew.  H1
     # interval of this feed: open + 1h <= now.
@@ -274,9 +367,9 @@ class PollingFeed:
         return df
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
-        cursor = _since_or_none(since)
+        cursor = _cursor_or_none(since)
         if cursor is None:
-            self._note_failure(f"unreadable cursor {since!r}")
+            self._note_failure(f"unreadable/future cursor {since!r}")
             return _empty_bars()
         try:
             recent = drop_forming_bar(
@@ -293,7 +386,10 @@ class PollingFeed:
     def poll_status(self) -> dict:
         now = time.time()
         if self._last_poll_ok is None:
-            return {"ok": False, "reason": "no successful poll yet"}
+            reason = "no successful poll yet"
+            if self._last_error:
+                reason += f" (last error: {self._last_error})"
+            return {"ok": False, "reason": reason}
         last_ok = _fin(self._last_poll_ok, None)
         if last_ok is None or last_ok > now + 300.0:
             return {"ok": False,
@@ -330,10 +426,13 @@ class PollingFeed:
         self._failures = 0
         self._last_error = None
         self._last_poll_ok = time.time()
-        if isinstance(df, pd.DataFrame) and len(df):
+        if isinstance(df, pd.DataFrame) and len(df) \
+                and isinstance(df.index, pd.DatetimeIndex):
             ts = _since_or_none(df.index[-1])
-            if ts is not None and (self._last_bar_time is None
-                                   or ts > self._last_bar_time):
+            if ts is not None \
+                    and ts <= pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW \
+                    and (self._last_bar_time is None
+                         or ts > self._last_bar_time):
                 self._last_bar_time = ts
 
     def _note_failure(self, error: str) -> None:
@@ -364,6 +463,7 @@ class ReplayFeed:
             and not isinstance(chunk_bars, bool) else 1
         self._chunk = max(1, chunk)
         self._cursor = self._warm_bars
+        self._cursor_error: str | None = None
 
     @property
     def poll_interval(self) -> float:
@@ -378,10 +478,15 @@ class ReplayFeed:
         return self._df.iloc[:self._warm_bars].copy()
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
-        cursor = _since_or_none(since)
-        if cursor is None or (len(self._df)
-                              and cursor > self._df.index[-1]):
-            # A future cursor consumed the whole frame forever.
+        cursor = _cursor_or_none(since)
+        if cursor is None:
+            # A junk/future cursor consumed the whole frame
+            # forever while status read ok; name it instead.
+            self._cursor_error = f"unreadable/future cursor {since!r}"
+            return self._df.iloc[0:0].copy()
+        self._cursor_error = None
+        if len(self._df) and cursor > self._df.index[-1]:
+            # Past the frame end is exhaustion, not an error.
             return self._df.iloc[0:0].copy()
         # advance past anything the loop already has (defensive: the
         # loop owns the frame, we only track our release cursor)
@@ -393,5 +498,8 @@ class ReplayFeed:
         return out.copy()
 
     def poll_status(self) -> dict:
+        if self._cursor_error:
+            return {"ok": False, "reason": self._cursor_error,
+                    "exhausted": self.exhausted}
         return {"ok": True, "reason": None,
                 "exhausted": self.exhausted}

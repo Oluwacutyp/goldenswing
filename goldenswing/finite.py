@@ -11,22 +11,43 @@ from __future__ import annotations
 import math
 
 
-def clamp_finite(x, lo: float, hi: float, default: float) -> float:
+def _safe_float(x) -> float | None:
+    """float(x) if x is an honest finite number, else None.
+
+    Total: a huge int (10**400) raises OverflowError in float()
+    and crashed NewsCalendar(cache_ttl_sec=10**400) and
+    preprint_action through here (feed3 lane).  A bool is never
+    a measurement (the cache-ts doctrine) and bytes never parse;
+    a numeric string from config/JSON still does."""
+    if isinstance(x, (bool, bytes)):
+        return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
-        return float(default)
-    if not math.isfinite(v):
-        return float(default)
-    return max(float(lo), min(float(hi), v))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def clamp_finite(x, lo: float, hi: float, default: float) -> float:
+    v = _safe_float(x)
+    if v is None:
+        d = _safe_float(default)
+        return d if d is not None else 0.0
+    lo_v, hi_v = _safe_float(lo), _safe_float(hi)
+    if lo_v is None or hi_v is None:
+        # A degenerate bound clamps nothing honestly; the value
+        # itself is finite, so it stands unclamped rather than
+        # raising OverflowError on float(10**400).
+        return v
+    return max(lo_v, min(hi_v, v))
 
 
 def finite_or(x, default: float) -> float:
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return float(default)
-    return v if math.isfinite(v) else float(default)
+    v = _safe_float(x)
+    if v is not None:
+        return v
+    d = _safe_float(default)
+    return d if d is not None else 0.0
 
 
 def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):

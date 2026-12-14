@@ -42,8 +42,9 @@ from __future__ import annotations
 import csv
 import io
 import math
+import numbers
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -70,6 +71,16 @@ DIVERGENT_DUPLICATE_FLOOR = 1.0
 #: separately by TickLogger.prune's keep_since_day (their open day
 #: onward is never evicted while they are open).
 TICK_CSV_RETAIN_DAYS = 30
+
+#: Magnitude bounds: finite-but-absurd prints (ask 1e308,
+#: volume 1e308) are corrupt, not warehouse rows — they were
+#: written as 309-digit numbers.
+MAX_PRICE = 1e7
+MAX_VOLUME = 1e12
+#: Ticks stamped before 2000 are corrupt (a 1970 print minted
+#: a 1970 day file); after 2100 likewise.
+MIN_TICK_YEAR = 2000
+MAX_TICK_YEAR = 2100
 
 
 def tick_csv_day(name: str) -> str | None:
@@ -107,19 +118,29 @@ def tick_csv_name(day: str) -> str:
 
 def _tick_ts_key(ts, ts_txt: str):
     """Comparable UTC instant for a tick timestamp, or None when
-    it cannot be parsed (the row is still logged as seen; its
-    order simply cannot be judged, so the guards skip it)."""
+    it cannot be parsed.  A date (object or date-only string) is
+    NOT an instant — midnight is never guessed — and NaT /
+    ancient / far-future stamps are corrupt, not order keys."""
     try:
         if isinstance(ts, datetime):
+            if ts != ts:  # noqa: PLR0124 — NaT self-inequality
+                return None
             dt = ts
+        elif isinstance(ts, date):
+            return None
         else:
-            dt = datetime.fromisoformat(
-                str(ts_txt).replace("Z", "+00:00"))
+            txt = str(ts_txt).strip()
+            if ":" not in txt:
+                return None
+            dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except (ValueError, TypeError):
+        dt = dt.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001 — unparseable = absent key
         return None
+    if not MIN_TICK_YEAR <= dt.year <= MAX_TICK_YEAR:
+        return None
+    return dt
 
 
 class TickLogger:
@@ -151,16 +172,23 @@ class TickLogger:
     def __init__(self, directory: str | Path, *,
                  symbol: str = "",
                  retain_days: int = TICK_CSV_RETAIN_DAYS):
-        self.directory = Path(directory)
         self._disabled = False
         try:
+            if not isinstance(directory, (str, Path)) \
+                    or not str(directory):
+                raise ValueError("directory must be a path")
+            self.directory = Path(directory)
             self.directory.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            # A file where the dir must be killed startup; the
-            # logger degrades to refusing every row, named by
-            # rows staying 0 — never raises into the loop.
+        except (OSError, ValueError):
+            # A file where the dir must be (or a junk path)
+            # killed startup; the logger degrades to refusing
+            # every row — never raises into the loop.
+            self.directory = Path(".")
             self._disabled = True
-        self.symbol = str(symbol or "").strip()
+        # Junk symbol types are absent, never str()-fabricated
+        # labels ("123" / "False" stamped on every row).
+        self.symbol = symbol.strip() if isinstance(symbol, str) \
+            else ""
         # retain_days=0 is explicit (today only, pinned);
         # negative/junk crashed init or wiped by guess.
         self.retain_days = retain_days if isinstance(
@@ -181,26 +209,40 @@ class TickLogger:
         self._tails: dict[str, dict] = {}
 
     def _seed_tail(self, day: str, path: Path) -> dict:
-        """Read an existing day file's layout + last row so the
-        guards continue seamlessly across a restart.  An unreadable
-        or empty file starts fresh with the current layout."""
+        """Read an existing day file's layout + last VALID row so
+        the guards continue seamlessly across a restart.
+
+        The tail is never trusted blindly: a junk last line
+        seeded no key and the next append inverted the series,
+        a forged future tail bricked the day (every real tick
+        out-of-order), and a bid-junk tail disabled divergence.
+        Scan back to the last valid row; a file with data rows
+        but no valid row in the tail window is blocked (order
+        cannot be judged — appending would guess)."""
         tail = {"cols": TICK_CSV_COLUMNS, "key": None, "bid": None,
-                "blocked": False}
+                "anchor_bid": None, "blocked": False}
         try:
             if path.exists() and path.stat().st_size > 0:
                 # Bounded tail read: a full tick day is hundreds
                 # of MB; read_text() of the whole file on restart
                 # was an OOM/slow-start trap.  Header from the
-                # first line, last row from the last chunk.
+                # first line, last rows from the last chunk.
+                # All length math is BYTE-level: decode-replace
+                # length math on invalid UTF-8 truncated into
+                # the valid row before a torn tail.
                 with path.open("rb") as fh:
-                    head = fh.readline(65536).decode(
-                        "utf-8", "replace")
+                    head = fh.readline(65536)
                     fh.seek(0, os.SEEK_END)
                     size = fh.tell()
-                    fh.seek(max(0, size - 65536))
-                    chunk = fh.read().decode("utf-8", "replace")
-                header = tuple(next(csv.reader(
-                    io.StringIO(head)), []))
+                    start = max(0, size - 65536)
+                    prev = b"\n"
+                    if start:
+                        fh.seek(start - 1)
+                        prev = fh.read(1)
+                    fh.seek(start)
+                    chunk = fh.read()
+                header = tuple(next(csv.reader(io.StringIO(
+                    head.decode("utf-8", "replace"))), []))
                 if header in (TICK_CSV_COLUMNS,
                               LEGACY_TICK_CSV_COLUMNS):
                     tail["cols"] = header
@@ -208,38 +250,93 @@ class TickLogger:
                     # Unknown layout: appending current-shape
                     # rows under a foreign header corrupts both.
                     tail["blocked"] = True
-                if chunk and not chunk.endswith(("\n", "\r")):
+                if chunk and not chunk.endswith((b"\n", b"\r")):
                     # Crash-torn final row: appending merged the
                     # next tick into it, corrupting both.  Drop
                     # the partial tail line from seeding and
-                    # truncate it from the file.
-                    cut = chunk.rfind("\n")
-                    keep = chunk[:cut + 1] if cut >= 0 else ""
-                    try:
-                        with path.open("r+b") as fh:
-                            fh.truncate(size - len(chunk.encode(
-                                "utf-8", "replace"))
-                                + len(keep.encode("utf-8",
-                                                   "replace")))
-                    except OSError:
+                    # truncate it from the file (byte-exact).
+                    cut = chunk.rfind(b"\n")
+                    if cut >= 0:
+                        keep = chunk[:cut + 1]
+                        try:
+                            with path.open("r+b") as fh:
+                                fh.truncate(start + cut + 1)
+                        except OSError:
+                            tail["blocked"] = True
+                        chunk = keep
+                    elif start == 0:
+                        # One unterminated line is the whole
+                        # file: torn, retire it.
+                        try:
+                            with path.open("r+b") as fh:
+                                fh.truncate(0)
+                        except OSError:
+                            tail["blocked"] = True
+                        chunk = b""
+                    else:
+                        # Partial line longer than the window:
+                        # cannot truncate safely, do not append.
                         tail["blocked"] = True
-                    chunk = keep
-                lines = [ln for ln in chunk.splitlines() if ln.strip()]
-                if len(lines) > 1 or (lines and size > len(head)):
-                    last = dict(zip(tail["cols"], next(csv.reader(
-                        io.StringIO(lines[-1])), [])))
-                    tail["key"] = _tick_ts_key(
-                        None, last.get("time", ""))
-                    try:
-                        bid = float(last.get("bid", ""))
-                        tail["bid"] = bid if math.isfinite(bid) \
-                            and bid > 0 else None
-                    except (TypeError, ValueError):
-                        tail["bid"] = None
+                if start and prev != b"\n":
+                    # Chunk begins mid-line: its first line is a
+                    # fragment, never a seed candidate.
+                    nl = chunk.find(b"\n")
+                    chunk = chunk[nl + 1:] if nl >= 0 else b""
+                lines = [ln for ln in chunk.splitlines()
+                         if ln.strip()]
+                if not start and lines:
+                    lines = lines[1:]  # the header line
+                now = datetime.now(timezone.utc)
+                valid = []
+                for raw in lines:
+                    row = self._valid_seed_row(
+                        raw.decode("utf-8", "replace"),
+                        tail["cols"], day, now)
+                    if row is not None:
+                        valid.append(row)
+                if valid:
+                    key, bid = valid[-1]
+                    tail["key"] = key
+                    tail["bid"] = bid
+                    # Anchor: FIRST bid at the seeded stamp.
+                    tail["anchor_bid"] = next(
+                        b for k, b in valid if k == key)
+                elif lines:
+                    tail["blocked"] = True
         except OSError:
-            pass
+            tail["blocked"] = True
         self._tails[day] = tail
         return tail
+
+    def _valid_seed_row(self, line: str, cols, day: str,
+                        now: datetime):
+        """(key, bid) when a stored row is a real tick of this
+        day/series, else None (junk, forged future, foreign
+        symbol, impossible prices)."""
+        try:
+            fields = next(csv.reader(io.StringIO(line)), [])
+        except Exception:  # noqa: BLE001 — junk row absent
+            return None
+        if len(fields) != len(cols):
+            return None
+        row = dict(zip(cols, fields))
+        if "symbol" in row and self.symbol \
+                and row["symbol"] not in ("", self.symbol):
+            return None
+        key = _tick_ts_key(None, row.get("time", ""))
+        if key is None or key.strftime("%Y%m%d") != day \
+                or key > now + timedelta(seconds=60):
+            return None
+        try:
+            bid = float(row.get("bid", ""))
+            ask = float(row.get("ask", ""))
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(bid) and math.isfinite(ask)
+                and 0 < bid <= MAX_PRICE and bid <= ask <= MAX_PRICE
+                and ask - bid <= bid):
+            return None
+        return key, bid
 
     def _open_day(self, day: str) -> None:
         if self._day == day and self._fh is not None \
@@ -273,9 +370,15 @@ class TickLogger:
             # order key, and a future print poisoned the tail
             # so every real tick after it dropped out-of-order.
             if isinstance(ts, datetime):
-                key0 = ts if ts.tzinfo is not None else \
-                    ts.replace(tzinfo=timezone.utc)
-                key0 = key0.astimezone(timezone.utc)
+                key0 = _tick_ts_key(ts, "")
+                if key0 is None:
+                    self.dropped_corrupt += 1
+                    return False
+            elif isinstance(ts, date):
+                # A date is not an instant; midnight is a guess
+                # that mints a plausible-looking wrong row.
+                self.dropped_corrupt += 1
+                return False
             else:
                 key0 = _tick_ts_key(None, str(ts))
                 if key0 is None:
@@ -291,22 +394,32 @@ class TickLogger:
             def _num(name, default=None):
                 v = tick.get(name, default)
                 if isinstance(v, bool) or not isinstance(
-                        v, (int, float)) \
-                        or not math.isfinite(float(v)):
+                        v, numbers.Real):
                     return None
-                return float(v)
+                try:
+                    f = float(v)
+                except (OverflowError, ValueError):
+                    return None  # 10**400 counted corrupt below
+                return f if math.isfinite(f) else None
             bid, ask = _num("bid"), _num("ask")
-            if bid is None or ask is None or bid <= 0 or ask < bid:
-                # NaN/inf/inverted prints were written verbatim
-                # into the warehouse.
+            if bid is None or ask is None or bid <= 0 or ask < bid \
+                    or ask > MAX_PRICE or ask - bid > bid:
+                # NaN/inf/inverted/absurd-magnitude prints were
+                # written verbatim into the warehouse.
                 self.dropped_corrupt += 1
                 return False
             spread = _num("spread", ask - bid)
-            if spread is None or spread < 0:
+            if spread is None or spread < 0 or spread > bid:
                 spread = ask - bid
             tick_symbol = tick.get("symbol")
+            if tick_symbol is not None and tick_symbol != "" \
+                    and not isinstance(tick_symbol, str):
+                # False/0 bypassed the foreign check (falsy)
+                # and mixed an unlabeled series into the file.
+                self.dropped_foreign += 1
+                return False
             if self.symbol and tick_symbol \
-                    and str(tick_symbol) != self.symbol:
+                    and tick_symbol != self.symbol:
                 self.dropped_foreign += 1
                 return False
             self._open_day(day)
@@ -333,7 +446,7 @@ class TickLogger:
                         return False
             def _vol(name):
                 v = _num(name, 0)
-                if v is None or v < 0:
+                if v is None or v < 0 or v > MAX_VOLUME:
                     return 0
                 return int(v) if float(v).is_integer() else v
             values = {
@@ -366,11 +479,20 @@ class TickLogger:
             return False
 
     def log_many(self, ticks: Iterable[dict]) -> int:
-        """Log an iterable of ticks; returns rows written."""
-        try:
-            return sum(1 for t in ticks if self.log(t))
-        except TypeError:
+        """Log an iterable of ticks; returns rows written.
+        A stream that dies mid-iteration returns the rows
+        already written, never raises into the loop; a string
+        is not a tick stream (it iterated characters)."""
+        if ticks is None or isinstance(ticks, (str, bytes, dict)):
             return 0
+        written = 0
+        try:
+            for t in ticks:
+                if self.log(t):
+                    written += 1
+        except Exception:  # noqa: BLE001 — dead stream, keep count
+            return written
+        return written
 
     def prune(self, *, keep_since_day: str | None = None,
               today: str | None = None) -> list[str]:
@@ -441,35 +563,133 @@ class TickLogger:
         self._day = None
 
 
+def _clean_numeric(series):
+    """Float series with junk as NaN.  Only real numeric dtypes
+    are measurements; an object column is cleaned elementwise
+    so bool/str entries are absent, never coerced (bid True
+    read as 1.0, "4000" as a price)."""
+    import numpy as np
+    import pandas as pd
+
+    if series.dtype.kind in "fiu":
+        return pd.to_numeric(series, errors="coerce").astype(
+            "float64")
+    def _one(v):
+        if isinstance(v, bool) or not isinstance(v, numbers.Real):
+            return np.nan
+        try:
+            f = float(v)
+        except (OverflowError, ValueError):
+            return np.nan
+        return f if math.isfinite(f) else np.nan
+    return series.map(_one).astype("float64")
+
+
+def _tick_times(series):
+    """UTC timestamps for a raw tick ``time`` column.
+
+    The raw ``copy_ticks_range`` shape stamps epoch SECONDS;
+    reading them as nanoseconds landed every tick in 1970.
+    Numeric stamps are accepted only in the sane epoch-second
+    band (a millisecond stamp is out of band, never guessed).
+    Datetime stamps pass through; string stamps must carry a
+    time of day; anything else is absent (NaT)."""
+    import pandas as pd
+
+    nat = pd.Series(pd.NaT, index=series.index,
+                    dtype="datetime64[ns, UTC]")
+    if isinstance(series.dtype, pd.DatetimeTZDtype) \
+            or series.dtype.kind == "M":
+        times = pd.to_datetime(series, utc=True, errors="coerce")
+        return times
+    if series.dtype.kind in "fiu":
+        secs = pd.to_numeric(series, errors="coerce").astype(
+            "float64")
+        lo = datetime(MIN_TICK_YEAR, 1, 1,
+                      tzinfo=timezone.utc).timestamp()
+        hi = datetime(MAX_TICK_YEAR, 1, 1,
+                      tzinfo=timezone.utc).timestamp()
+        secs = secs.where((secs >= lo) & (secs < hi))
+        return pd.to_datetime(secs, unit="s", utc=True,
+                              errors="coerce")
+    if series.dtype.kind == "b":
+        return nat
+
+    def _one(v):
+        if isinstance(v, datetime):
+            return _tick_ts_key(v, "")
+        if isinstance(v, str) and ":" in v:
+            return _tick_ts_key(None, v)
+        if isinstance(v, bool) or not isinstance(v, numbers.Real):
+            return None
+        try:
+            f = float(v)
+        except (OverflowError, ValueError):
+            return None
+        lo = datetime(MIN_TICK_YEAR, 1, 1,
+                      tzinfo=timezone.utc).timestamp()
+        hi = datetime(MAX_TICK_YEAR, 1, 1,
+                      tzinfo=timezone.utc).timestamp()
+        if not math.isfinite(f) or not lo <= f < hi:
+            return None
+        return datetime.fromtimestamp(f, tz=timezone.utc)
+    parsed = series.map(_one)
+    return pd.to_datetime(parsed, utc=True, errors="coerce")
+
+
 def normalize_tick_frame(df, symbol: str = ""):
     """Terminal tick frame -> the canonical CSV columns.
 
     ``copy_ticks_range`` rows carry ``time, bid, ask, volume, flags``
-    (and ``volume_real`` when the terminal reports it).  ``volume``
-    is tick volume; ``spread`` is recomputed as ask - bid.  Every
-    row is labeled with ``symbol`` (the feed's own symbol when the
-    caller passes it) — the same labeled shape the live warehouse
-    writes.
-    """
+    (and ``volume_real`` when the terminal reports it); ``time``
+    is epoch seconds in the raw shape.  ``volume`` is tick
+    volume; ``spread`` is recomputed as ask - bid.  Every row
+    is labeled with ``symbol`` (the feed's own symbol when the
+    caller passes it) — the same labeled shape the live
+    warehouse writes.  Corrupt rows are absent: bool/str
+    numerics, absurd magnitudes, ancient/future stamps, and
+    divergent same-timestamp duplicates (the warehouse
+    integrity bound) never enter the export."""
     import pandas as pd
 
+    empty = pd.DataFrame(columns=list(TICK_CSV_COLUMNS))
     if not isinstance(df, pd.DataFrame) or len(df) == 0 \
+            or df.columns.has_duplicates \
             or not {"time", "bid", "ask"} <= set(df.columns):
-        return pd.DataFrame(columns=list(TICK_CSV_COLUMNS))
-    work = df.copy()
-    for col in ("bid", "ask", "volume", "volume_real"):
-        if col in work.columns:
-            work[col] = pd.to_numeric(work[col], errors="coerce")
-    times = pd.to_datetime(work["time"], utc=True, errors="coerce")
-    ok = times.notna() & (work["bid"] > 0) \
-        & (work["ask"] >= work["bid"]) \
-        & (work["bid"].abs() != float("inf")) \
-        & (work["ask"].abs() != float("inf"))
+        return empty
+    work = pd.DataFrame(index=df.index)
+    work["bid"] = _clean_numeric(df["bid"])
+    work["ask"] = _clean_numeric(df["ask"])
+    for col in ("volume", "volume_real"):
+        work[col] = _clean_numeric(df[col]) if col in df.columns \
+            else 0.0
+    times = _tick_times(df["time"])
+    now = pd.Timestamp.now(tz="UTC")
+    ok = times.notna() \
+        & (times >= pd.Timestamp(MIN_TICK_YEAR, 1, 1, tz="UTC")) \
+        & (times <= now + pd.Timedelta(seconds=60)) \
+        & (work["bid"] > 0) & (work["ask"] >= work["bid"]) \
+        & (work["ask"] <= MAX_PRICE) \
+        & ((work["ask"] - work["bid"]) <= work["bid"])
     work = work[ok]
     times = times[ok]
     order = times.argsort(kind="stable")
-    work = work.iloc[order]
-    times = times.iloc[order]
+    work = work.iloc[order].reset_index(drop=True)
+    times = times.iloc[order].reset_index(drop=True)
+    # Divergent same-timestamp duplicates: one series does not
+    # jump $600 inside one stamp; anchor to the first print.
+    keep = []
+    anchor_ts, anchor_bid = None, None
+    for i, (ts, bid) in enumerate(zip(times, work["bid"])):
+        if ts != anchor_ts:
+            anchor_ts, anchor_bid = ts, bid
+            keep.append(i)
+        elif abs(bid - anchor_bid) <= max(
+                DIVERGENT_DUPLICATE_FLOOR,
+                DIVERGENT_DUPLICATE_FRACTION * abs(anchor_bid)):
+            keep.append(i)
+    work = work.iloc[keep].reset_index(drop=True)
+    times = times.iloc[keep].reset_index(drop=True)
     out = pd.DataFrame(index=range(len(work)))
     out["time"] = times.dt.strftime(
         "%Y-%m-%dT%H:%M:%S.%f+00:00").to_numpy()
@@ -477,13 +697,11 @@ def normalize_tick_frame(df, symbol: str = ""):
     out["ask"] = work["ask"].to_numpy(dtype=float)
 
     def _vol(col):
-        if col not in work.columns:
-            return 0
-        v = work[col].to_numpy(dtype=float)
-        bad = ~pd.Series(v).map(
-            lambda x: bool(math.isfinite(x) and x >= 0)
-        ).to_numpy(dtype=bool)
-        v = v.copy()
+        v = work[col].to_numpy(dtype=float).copy()
+        bad = ~(pd.Series(v).map(
+            lambda x: bool(math.isfinite(x)
+                           and 0 <= x <= MAX_VOLUME)
+        ).to_numpy(dtype=bool))
         v[bad] = 0
         return v
     out["tick_volume"] = _vol("volume")
@@ -491,23 +709,61 @@ def normalize_tick_frame(df, symbol: str = ""):
     out["spread"] = out["ask"] - out["bid"]
     # Assigned last, once the frame's index exists: a scalar
     # assigned to an empty frame creates a zero-length column
-    # that the Series assignments then NaN out.
-    out["symbol"] = str(symbol or "")
+    # that the Series assignments then NaN out.  Junk symbol
+    # types label nothing, never str()-fabricated.
+    out["symbol"] = symbol.strip() if isinstance(symbol, str) \
+        else ""
     return out[list(TICK_CSV_COLUMNS)]
 
 
 def export_tick_history(feed, start: datetime, end: datetime,
                         out_path: str | Path) -> tuple[Path, int]:
-    """Pull terminal tick history into one CSV. Returns (path, rows)."""
-    if not isinstance(start, datetime) \
-            or not isinstance(end, datetime) or end <= start:
+    """Pull terminal tick history into one CSV. Returns (path, rows).
+
+    Rows are filtered to [start, end) (naive stamps are UTC).
+    An empty/corrupt reply NEVER destroys a prior export: the
+    prior file is preserved and rows=0 reported.  A missing
+    feed is a named refusal, not an AttributeError."""
+    import pandas as pd
+
+    def _utc(value):
+        if not isinstance(value, datetime) \
+                or value != value:  # noqa: PLR0124 — NaT
+            return None
+        try:
+            return (value if value.tzinfo is not None else
+                    value.replace(tzinfo=timezone.utc)
+                    ).astimezone(timezone.utc)
+        except Exception:  # noqa: BLE001 — degenerate window
+            return None
+    start_utc, end_utc = _utc(start), _utc(end)
+    if start_utc is None or end_utc is None or end_utc <= start_utc:
         raise ValueError("export_tick_history needs start < end")
+    if feed is None or not callable(
+            getattr(feed, "ticks_range", None)):
+        raise ValueError(
+            "export_tick_history needs a feed with ticks_range")
+    if not isinstance(out_path, (str, Path)) or not str(out_path):
+        raise ValueError(
+            f"export_tick_history out_path must be a path, "
+            f"got {out_path!r}")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    df = feed.ticks_range(start, end)
-    symbol = getattr(getattr(feed, "cfg", None), "symbol", "") \
-        or getattr(feed, "symbol", "") or ""
+    df = feed.ticks_range(start_utc, end_utc)
+    try:
+        symbol = getattr(getattr(feed, "cfg", None), "symbol", "") \
+            or getattr(feed, "symbol", "") or ""
+    except Exception:  # noqa: BLE001 — junk cfg labels nothing
+        symbol = ""
     norm = normalize_tick_frame(df, symbol=symbol)
+    if len(norm):
+        stamps = pd.to_datetime(norm["time"], utc=True,
+                                errors="coerce")
+        norm = norm[(stamps >= pd.Timestamp(start_utc))
+                    & (stamps < pd.Timestamp(end_utc))]
+    if not len(norm) and out_path.exists() \
+            and out_path.stat().st_size > 0:
+        return out_path, 0  # prior export preserved, never wiped
     # Atomic: a failed export never truncates the prior file.
     tmp = out_path.with_suffix(out_path.suffix + f".{os.getpid()}.tmp")
     norm.to_csv(tmp, index=False)

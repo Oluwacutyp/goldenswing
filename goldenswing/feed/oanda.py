@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import numbers
 import time
 import urllib.error
 import urllib.parse
@@ -75,20 +76,73 @@ def to_oanda_granularity(tf: str) -> str:
 
 
 
+# Magnitude floors (feed3 audit): a finite 1e308 price/volume
+# is corrupt data; int(1e308) volume was a giant-int poison.
+_MAX_PRICE = 1e12
+_MAX_VOLUME = 1e15
+_FUTURE_SKEW = pd.Timedelta(seconds=60)
+_EPOCH_FLOOR = pd.Timestamp("2000-01-01", tz="UTC")
+_BAR_COLS = ["open", "high", "low", "close", "volume"]
+
+
+def _safe_float(value):
+    """Exact finite real as float, else None: bool/complex/
+    str/bytes are not numbers, huge ints OverflowError'd
+    every float() seam."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    try:
+        v = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _empty_bars() -> pd.DataFrame:
+    # Empty frames carried a RangeIndex/object dtype: cursor
+    # comparison crashed and status read fresh (feed3 audit).
+    return pd.DataFrame(
+        columns=_BAR_COLS,
+        index=pd.DatetimeIndex([], tz="UTC"))
+
+
+def _numeric_series(series) -> pd.Series:
+    """Numeric values only (OANDA string prices are the real
+    API format and parse; bool/complex/bytes/huge-int become
+    NaN so the bar is absent, never kept as a price)."""
+    if isinstance(series, pd.DataFrame):  # duplicate columns
+        series = series.iloc[:, 0]
+    dtype = series.dtype
+    if pd.api.types.is_bool_dtype(dtype) \
+            or pd.api.types.is_complex_dtype(dtype):
+        return pd.Series(float("nan"), index=series.index,
+                         dtype=float)
+    if pd.api.types.is_numeric_dtype(dtype):
+        return series.astype(float)
+
+    def _one(v):
+        if isinstance(v, str):
+            try:
+                v = float(v.strip())
+            except ValueError:
+                return float("nan")
+        num = _safe_float(v)
+        return float("nan") if num is None else num
+    return series.map(_one).astype(float)
+
+
 def _clean_feed_num(cfg, attr, default, lo, hi, *,
                     lo_exclusive=False):
     val = getattr(cfg, attr)
-    ok = (isinstance(val, (int, float))
-          and not isinstance(val, bool)
-          and math.isfinite(float(val)) and float(val) <= hi
-          and (float(val) > lo if lo_exclusive
-               else float(val) >= lo))
+    num = _safe_float(val)
+    ok = (num is not None and num <= hi
+          and (num > lo if lo_exclusive else num >= lo))
     if not ok:
         _log.warning("feed config %s=%r invalid — default %r "
                      "stands", attr, val, default)
         setattr(cfg, attr, default)
     else:
-        setattr(cfg, attr, float(val))
+        setattr(cfg, attr, num)
 
 
 def _clean_feed_int(cfg, attr, default, lo, hi):
@@ -101,13 +155,32 @@ def _clean_feed_int(cfg, attr, default, lo, hi):
 
 
 def _clean_feed_bool(cfg, attr, default):
+    # Explicit falsey (0/None/[]/b"false") is False; junk
+    # keeps the default, named.  All read True before.
     val = getattr(cfg, attr)
     if isinstance(val, bool):
         return
-    low = val.strip().lower() if isinstance(val, str) else ""
+    if val is None or (isinstance(val, (list, tuple, dict, set))
+                       and len(val) == 0):
+        setattr(cfg, attr, False)
+        return
+    if isinstance(val, (int, float)):
+        if val == 0:
+            setattr(cfg, attr, False)
+            return
+        if val == 1:
+            setattr(cfg, attr, True)
+            return
+    text = val
+    if isinstance(text, (bytes, bytearray)):
+        try:
+            text = bytes(text).decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            text = None
+    low = text.strip().lower() if isinstance(text, str) else None
     if low in ("1", "true", "yes", "on"):
         setattr(cfg, attr, True)
-    elif low in ("0", "false", "no", "off"):
+    elif low in ("0", "false", "no", "off", ""):
         setattr(cfg, attr, False)
     else:
         _log.warning("feed config %s=%r invalid — default %r "
@@ -126,14 +199,18 @@ def _clean_instrument(cfg):
         cfg.instrument = val
 
 def _cfg_num(value, default, lo, hi):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) \
-            or not math.isfinite(float(value)) \
-            or not lo < float(value) <= hi:
+    num = _safe_float(value)
+    if num is None or not lo < num <= hi:
         return default
-    return float(value)
+    return num
 
 
-def _cursor_or_none(since):
+def _stamp_or_none(since):
+    """Only a real datetime / date string is a stamp: an int
+    cursor fabricated epoch; junk/NaT is None."""
+    if isinstance(since, bool) or not isinstance(
+            since, (datetime, str)):
+        return None
     try:
         ts = pd.Timestamp(since)
     except Exception:  # noqa: BLE001
@@ -142,6 +219,16 @@ def _cursor_or_none(since):
         return None
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
+    return ts
+
+
+def _cursor_or_none(since):
+    """Fetch cursor: real stamp, not pre-2000, not future
+    beyond small skew (+365d matched nothing, status ok)."""
+    ts = _stamp_or_none(since)
+    if ts is None or ts < _EPOCH_FLOOR \
+            or ts > pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW:
+        return None
     return ts
 
 
@@ -227,7 +314,7 @@ def _token() -> str:
         p = _token_path()
         try:
             token = p.read_text(encoding="utf-8").strip()
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise RuntimeError(
                 f"OANDA token file unreadable: {p}: {exc}") from exc
         if not token or any(c.isspace() for c in token):
@@ -250,11 +337,11 @@ def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
         raise RuntimeError(f"OANDA path refused: {path!r}")
     if not isinstance(params, dict):
         raise TypeError("OANDA params must be a dict")
-    if isinstance(timeout, bool) \
-            or not isinstance(timeout, (int, float)) \
-            or not math.isfinite(float(timeout)) \
-            or not 0 < float(timeout) <= 120.0:
+    _timeout = _safe_float(timeout)
+    if _timeout is None or not 0 < _timeout <= 120.0:
         timeout = 15.0
+    else:
+        timeout = _timeout
     query = urllib.parse.urlencode(params)
     url = f"https://{API_HOST}{path}?{query}"
     req = urllib.request.Request(
@@ -300,30 +387,54 @@ def normalize_oanda_candles(payload: dict,
                 c.get("time"), str):
             continue
         raw_vals = [m.get(k) for k in ("o", "h", "l", "c")]
+
+        def _price(v):
+            # String prices are the real API format; bool/
+            # complex/bytes/huge-int are corrupt, absent.
+            if isinstance(v, str):
+                try:
+                    v = float(v.strip())
+                except ValueError:
+                    return None
+            num = _safe_float(v)
+            return num if num is not None and 0 < num <= _MAX_PRICE \
+                else None
+
+        prices = [_price(v) for v in raw_vals]
+        # Volume exact: 1.9 truncated to 1 and 1e308 became a
+        # giant int; only an exact bounded count is volume.
         raw_vol = c.get("volume", 0)
-        if any(isinstance(v, bool) for v in raw_vals + [raw_vol]):
-            continue
+        vol = None
+        if isinstance(raw_vol, str):
+            try:
+                raw_vol = int(raw_vol.strip(), 10)
+            except ValueError:
+                raw_vol = None
+        if isinstance(raw_vol, bool):
+            vol = None
+        elif isinstance(raw_vol, int):
+            vol = raw_vol if 0 <= raw_vol <= _MAX_VOLUME else None
+        else:
+            _vf = _safe_float(raw_vol)
+            if _vf is not None and _vf == int(_vf) \
+                    and 0 <= _vf <= _MAX_VOLUME:
+                vol = int(_vf)
         try:
             ts = pd.Timestamp(c["time"], tz="UTC")
-            o, h, lo, cl = (float(v) for v in raw_vals)
-            vol = float(raw_vol)
         except (KeyError, TypeError, ValueError):
             continue
-        if not pd.isna(ts) and ts > pd.Timestamp.now(tz="UTC") \
-                + pd.Timedelta(seconds=300):
-            continue  # future complete candle: corrupt clock
-        # Corrupt candle = absent: finite positive geometry,
-        # finite non-negative volume, real stamp.
-        if pd.isna(ts) or not all(
-                math.isfinite(v) and v > 0 for v in (o, h, lo, cl)) \
-                or h < lo or not lo <= o <= h or not lo <= cl <= h \
-                or not math.isfinite(vol) or vol < 0:
+        if pd.isna(ts) or ts < _EPOCH_FLOOR \
+                or ts > pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW:
+            continue  # future/epoch complete candle: corrupt clock
+        if vol is None or any(v is None for v in prices):
+            continue
+        o, h, lo, cl = prices
+        if h < lo or not lo <= o <= h or not lo <= cl <= h:
             continue
         rows.append({"ts": ts, "open": o, "high": h, "low": lo,
-                     "close": cl, "volume": int(vol)})
+                     "close": cl, "volume": vol})
     if not rows:
-        return pd.DataFrame(
-            columns=["open", "high", "low", "close", "volume"])
+        return _empty_bars()
     df = pd.DataFrame(rows).set_index("ts").sort_index()
     df = df[~df.index.duplicated(keep="last")]
     return df[["open", "high", "low", "close", "volume"]]
@@ -352,8 +463,11 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
         {"granularity": to_oanda_granularity(granularity),
          "count": count, "price": price},
     )
-    return normalize_oanda_candles(
+    df = normalize_oanda_candles(
         payload, complete_only=complete_only is not False)
+    # Over-return cap: count=5 returning 1000 candles served
+    # all 1000; the latest `count` is the contract.
+    return df.tail(count) if len(df) > count else df
 
 
 def fetch_pricing_mid(instrument: str = INSTRUMENT,
@@ -385,11 +499,17 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
         p = payload["prices"][0]
         raw_bid = p["bids"][0]["price"]
         raw_ask = p["asks"][0]["price"]
-        if isinstance(raw_bid, bool) or isinstance(raw_ask, bool):
-            raise TypeError("bool price")
-        bid, ask = float(raw_bid), float(raw_ask)
+        def _px(v):
+            if isinstance(v, str):
+                v = float(v.strip())
+            num = _safe_float(v)
+            if num is None:
+                raise TypeError("corrupt price")
+            return num
+        bid, ask = _px(raw_bid), _px(raw_ask)
         stamp = p["time"]
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except (KeyError, IndexError, TypeError, ValueError,
+            OverflowError) as exc:
         raise RuntimeError(f"unparseable pricing response: {payload}") \
             from exc
     # NaN/inf/inverted pricing returned a NaN mid and the
@@ -399,7 +519,8 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
             or not isinstance(stamp, str):
         raise RuntimeError(
             f"corrupt pricing response: bid={bid!r} ask={ask!r}")
-    return (bid + ask) / 2.0, stamp
+    # bid+(ask-bid)/2: (bid+ask)/2 overflowed to inf at 1e308.
+    return bid + (ask - bid) / 2.0, stamp
 
 
 def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
@@ -414,82 +535,94 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     if not isinstance(cfg, OandaFeedConfig):
         cfg = OandaFeedConfig()
     if not isinstance(df, pd.DataFrame) or len(df) == 0:
-        return df, 0, []
-    # Duplicate stamps: work.at[ts] returned a Series and the
-    # gate crashed; keep the last print per stamp.
-    if isinstance(df.index, pd.DatetimeIndex):
-        df = df[~df.index.duplicated(keep="last")]
+        return _empty_bars(), 0, []
+    # Duplicate columns returned raw / crashed downstream;
+    # first print wins (poll normalize shape).
+    df = df.loc[:, ~df.columns.duplicated(keep="first")]
     if any(c not in df.columns
            for c in ("open", "high", "low", "close")):
-        return df.iloc[0:0].copy(), len(df), ["missing OHLC columns"]
+        return _empty_bars(), len(df), ["missing OHLC columns"]
+    # RangeIndex/int/str index fabricated/kept non-bar stamps:
+    # only a real DatetimeIndex is bar time, all else rejected.
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return _empty_bars(), len(df), ["non-datetime bar index"]
+    df = df.copy()
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
+    # Duplicate stamps: keep the last print per stamp.
+    df = df[~df.index.duplicated(keep="last")]
     reasons: list[str] = []
     keep = pd.Series(True, index=df.index)
-    ohlc = df[["open", "high", "low", "close"]].apply(
-        pd.to_numeric, errors="coerce")
-    # structural: finite positive, high>=low, body inside range.
-    # NaN comparisons are False, so finiteness is explicit — a
-    # NaN/inf bar is structurally impossible, never kept.
+    ohlc = pd.DataFrame(
+        {c: _numeric_series(df[c])
+         for c in ("open", "high", "low", "close")}, index=df.index)
+    for c in ohlc.columns:
+        df[c] = ohlc[c]
+    now = pd.Timestamp.now(tz="UTC")
     bad_struct = (
-        ~ohlc.map(lambda v: pd.notna(v) and math.isfinite(v)
-                  and v > 0).all(axis=1)
+        ohlc.isna().any(axis=1)
+        | (ohlc <= 0).any(axis=1)
+        | (ohlc > _MAX_PRICE).any(axis=1)
         | (ohlc["high"] < ohlc["low"])
         | (ohlc["high"] < ohlc[["open", "close"]].max(axis=1))
         | (ohlc["low"] > ohlc[["open", "close"]].min(axis=1))
+        | pd.Series(df.index.isna()
+                    | (df.index < _EPOCH_FLOOR)
+                    | (df.index > now + _FUTURE_SKEW),
+                    index=df.index)
     )
-    if isinstance(df.index, pd.DatetimeIndex):
-        bad_struct = bad_struct | pd.Series(
-            df.index.isna(), index=df.index)
     if "volume" in df.columns:
-        vol = pd.to_numeric(df["volume"], errors="coerce")
-        bad_struct = bad_struct | vol.isna() \
-            | (vol.abs() == float("inf")) | (vol < 0)
+        vol = _numeric_series(df["volume"])
+        df["volume"] = vol
+        bad_struct = bad_struct | vol.isna() | (vol < 0) \
+            | (vol > _MAX_VOLUME)
     if bad_struct.any():
         reasons.append(
             f"{int(bad_struct.sum())} structurally impossible bar(s)")
     keep &= ~bad_struct
 
-    # statistical: range and close gap vs recent ATR (expressed in ATR
-    # multiples so the gate adapts to volatility; only true garbage
-    # trips it — real news spikes stay under 8x ATR on H1)
     def _mult(v, default=8.0):
-        return v if isinstance(v, (int, float)) \
-            and not isinstance(v, bool) and math.isfinite(v) \
-            and v > 0 else default
+        num = _safe_float(v)
+        return num if num is not None and num > 0 else default
     range_mult = _mult(cfg.max_range_atr_mult)
     gap_mult = _mult(cfg.max_gap_atr_mult)
     if ref is not None and isinstance(ref, pd.DataFrame) \
-            and len(ref) >= 15 \
-            and all(c in ref.columns for c in ("high", "low", "close")):
-        ref = ref.apply(pd.to_numeric, errors="coerce")
-        ref = ref[ref[["high", "low", "close"]].map(
-            lambda v: pd.notna(v) and math.isfinite(v) and v > 0)
-            .all(axis=1)]
-        tr = pd.concat([
-            ref["high"] - ref["low"],
-            (ref["high"] - ref["close"].shift(1)).abs(),
-            (ref["low"] - ref["close"].shift(1)).abs(),
-        ], axis=1).max(axis=1)
-        atr = tr.rolling(14).mean().iloc[-1] if len(tr) >= 14 else None
-        if atr is not None and pd.notna(atr) \
-                and math.isfinite(atr) and atr > 0:
-            work = ohlc[keep]
-            bad_range = (work["high"] - work["low"]) \
-                > range_mult * atr
-            # sequential close gaps: each bar judged against its own
-            # predecessor, not against a single distant reference
-            bad_gap = pd.Series(False, index=work.index)
-            pc = ref["close"].iloc[-1]
-            for pos in range(len(work)):
-                close_v = work["close"].iloc[pos]
-                if abs(close_v - pc) > gap_mult * atr:
-                    bad_gap.iloc[pos] = True
-                pc = close_v
-            bad = bad_range | bad_gap
-            if bad.any():
-                reasons.append(
-                    f"{int(bad.sum())} implausible bar(s) "
-                    f"(range or gap >{range_mult}xATR)")
-                keep &= ~bad.reindex(df.index, fill_value=False)
+            and len(ref) >= 15:
+        # Junk ref (duplicate cols, bool/complex/huge values)
+        # crashed the gate; a corrupt ref is no context.
+        ref = ref.loc[:, ~ref.columns.duplicated(keep="first")]
+        if all(c in ref.columns for c in ("high", "low", "close")):
+            ref = pd.DataFrame(
+                {c: _numeric_series(ref[c])
+                 for c in ("high", "low", "close")}, index=ref.index)
+            ref = ref[ref.notna().all(axis=1)
+                      & (ref > 0).all(axis=1)
+                      & (ref <= _MAX_PRICE).all(axis=1)]
+            atr = None
+            if len(ref) >= 14:
+                tr = pd.concat([
+                    ref["high"] - ref["low"],
+                    (ref["high"] - ref["close"].shift(1)).abs(),
+                    (ref["low"] - ref["close"].shift(1)).abs(),
+                ], axis=1).max(axis=1)
+                atr = _safe_float(tr.rolling(14).mean().iloc[-1])
+            if atr is not None and atr > 0:
+                work = ohlc[keep]
+                bad_range = (work["high"] - work["low"]) \
+                    > range_mult * atr
+                bad_gap = pd.Series(False, index=work.index)
+                pc = float(ref["close"].iloc[-1])
+                for pos in range(len(work)):
+                    close_v = float(work["close"].iloc[pos])
+                    if abs(close_v - pc) > gap_mult * atr:
+                        bad_gap.iloc[pos] = True
+                    pc = close_v
+                bad = bad_range | bad_gap
+                if bad.any():
+                    reasons.append(
+                        f"{int(bad.sum())} implausible bar(s) "
+                        f"(range or gap >{range_mult}xATR)")
+                    keep &= ~bad.reindex(df.index, fill_value=False)
 
     n_rejected = int((~keep).sum())
     return df[keep].copy(), n_rejected, reasons
@@ -550,24 +683,32 @@ class OandaFeed:
             df, rej, why = sanity_gate(df, None, self.cfg)
             self._note_gate(rej, why)
             self._ref = df
-            self._note_success(df)
+            if len(df) == 0:
+                # Zero bars is not a successful warm start:
+                # poll_status read ok True on an empty frame.
+                self._note_failure("warm start returned no bars")
+            else:
+                self._note_success(df)
         except Exception as exc:
             self._note_failure(str(exc))
-            df = pd.DataFrame(columns=["open", "high", "low", "close",
-                                       "volume"])
+            df = _empty_bars()
         return df
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
         cursor = _cursor_or_none(since)
         if cursor is None:
-            # NaT cursor matched nothing yet note_success reset
-            # failures: poll read ok while no bar ever delivered.
-            self._note_failure(f"unreadable cursor {since!r}")
-            return pd.DataFrame(columns=["open", "high", "low",
-                                         "close", "volume"])
+            # Junk/future/int cursor matched nothing yet
+            # note_success reset failures: poll read ok while
+            # no bar ever delivered.  Named failure, no fetch.
+            self._note_failure(
+                f"unreadable/future cursor {since!r}")
+            return _empty_bars()
         try:
             df = fetch_oanda(self.cfg.instrument, self.cfg.granularity,
                              count=500)
+            if not isinstance(df, pd.DataFrame) \
+                    or not isinstance(df.index, pd.DatetimeIndex):
+                raise TypeError("fetch returned a junk frame")
             # gate the bars the loop hasn't seen yet (overlap was
             # gated when new; OANDA revises recent candles and
             # re-gating revisions is noise, not signal)
@@ -583,8 +724,7 @@ class OandaFeed:
                 self._note_failure(
                     f"sanity gate rejected {rej} bars: "
                     + "; ".join(why))
-                return pd.DataFrame(columns=["open", "high", "low",
-                                             "close", "volume"])
+                return _empty_bars()
             if self.cfg.cross_check is True:
                 self._cross_check()
             if len(gated):
@@ -599,8 +739,7 @@ class OandaFeed:
             self._note_success(df)
         except Exception as exc:
             self._note_failure(str(exc))
-            return pd.DataFrame(columns=["open", "high", "low", "close",
-                                         "volume"])
+            return _empty_bars()
         return gated
 
     def poll_status(self) -> dict:
@@ -615,14 +754,11 @@ class OandaFeed:
             if self._last_error:
                 reason += f" (last error: {self._last_error})"
             return {"ok": False, "reason": reason}
-        last_ok = self._last_poll_ok
-        if isinstance(last_ok, bool) \
-                or not isinstance(last_ok, (int, float)) \
-                or not math.isfinite(float(last_ok)) \
-                or float(last_ok) > now + 300.0:
+        last_ok = _safe_float(self._last_poll_ok)
+        if last_ok is None or last_ok > now + 300.0:
             return {"ok": False,
                     "reason": "last poll stamp unreadable/future"}
-        idle = (now - float(last_ok)) / 60.0
+        idle = (now - last_ok) / 60.0
         if idle > _cfg_num(self.cfg.stale_poll_minutes, 30.0,
                            0.0, 10080.0):
             return {"ok": False,
@@ -633,10 +769,13 @@ class OandaFeed:
                     "reason": f"sanity gate: {self._gate_note}"}
         if self._xcheck_note:
             return {"ok": False, "reason": self._xcheck_note}
-        if self._last_bar_time is not None and not (
+        if self._last_bar_time is None:
+            return {"ok": False, "reason": "no bars yet",
+                    "consecutive_failures": self._failures}
+        if not (
                 self.cfg.weekend_grace is True
                 and market_closed_now()):
-            bar_ts = _cursor_or_none(self._last_bar_time)
+            bar_ts = _stamp_or_none(self._last_bar_time)
             if bar_ts is None:
                 return {"ok": False,
                         "reason": "newest bar stamp unreadable"}
@@ -655,9 +794,15 @@ class OandaFeed:
         self._failures = 0
         self._last_error = None
         self._last_poll_ok = time.time()
-        if isinstance(df, pd.DataFrame) and len(df):
-            ts = _cursor_or_none(df.index[-1])
-            if ts is not None:
+        if isinstance(df, pd.DataFrame) and len(df) \
+                and isinstance(df.index, pd.DatetimeIndex):
+            ts = _stamp_or_none(df.index[-1])
+            # Monotonic: an older frame regressed the bar
+            # clock; a future stamp read fresh forever.
+            if ts is not None \
+                    and ts <= pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW \
+                    and (self._last_bar_time is None
+                         or ts > self._last_bar_time):
                 self._last_bar_time = ts
 
     def _note_failure(self, error: str) -> None:
@@ -690,8 +835,14 @@ class OandaFeed:
             if len(forming) == 0:
                 return
             fclose = float(forming["close"].iloc[-1])
-        except Exception:
-            return  # pricing/candles down: gate already ran, don't pile on
+        except Exception as exc:  # noqa: BLE001
+            # A junk account id silently read ok forever; a
+            # transient pricing outage still does not halt.
+            if "account" in str(exc).lower():
+                self._xcheck_note = (
+                    f"pricing cross-check failed: {exc}")
+                self._account_id = None
+            return
         frac = _cfg_num(self.cfg.max_price_diverge_frac, 0.002,
                         0.0, 1.0)
         if not (math.isfinite(mid) and math.isfinite(fclose)
@@ -712,8 +863,12 @@ class OandaFeed:
         except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeError(
                 "no OANDA practice accounts found") from exc
-        if not isinstance(account_id, str) or not account_id.strip():
-            raise RuntimeError("OANDA account id unreadable")
+        if not isinstance(account_id, str) \
+                or not account_id.strip() \
+                or any(not (c.isalnum() or c in "_-")
+                       for c in account_id):
+            raise RuntimeError(
+                f"OANDA account id unreadable: {account_id!r}")
         return account_id
 
 
@@ -804,6 +959,18 @@ class MultiOandaFeed:
     def __init__(self, cfg: MultiOandaFeedConfig | None = None) -> None:
         self.cfg = cfg or MultiOandaFeedConfig()
         self.feeds: dict[str, OandaFeed] = {}
+        # Re-sanitized at use: a mutated granularities="H1"
+        # built feeds 'H' and '1'; junk built nonsense TFs.
+        _grans = self.cfg.granularities
+        if isinstance(_grans, str):
+            _grans = (_grans,) if _grans.strip() else ()
+        try:
+            _grans = tuple(dict.fromkeys(
+                t.strip() for t in _grans
+                if isinstance(t, str) and t.strip()))
+        except TypeError:
+            _grans = ()
+        self.cfg.granularities = _grans or STACK_TFS
         for tf in self.cfg.granularities:
             self.feeds[tf] = OandaFeed(OandaFeedConfig(
                 instrument=self.cfg.instrument, granularity=tf,
@@ -823,7 +990,7 @@ class MultiOandaFeed:
     def poll_interval(self) -> float:
         h1 = self.feeds.get("H1")
         return h1.poll_interval if h1 is not None \
-            else self.cfg.poll_seconds
+            else _cfg_num(self.cfg.poll_seconds, 300.0, 0.0, 86400.0)
 
     def warm_start_all(self) -> dict[str, pd.DataFrame]:
         return {tf: feed.warm_start()
@@ -840,7 +1007,7 @@ class MultiOandaFeed:
                 # No cursor for this TF: return the latest 500 bars;
                 # the stack's forward-only append dedupes what it
                 # already holds, so this can never rewind it.
-                since = pd.Timestamp("1970-01-01", tz="UTC")
+                since = _EPOCH_FLOOR
             out[tf] = feed.fetch_new(since)
         return out
 
@@ -848,15 +1015,13 @@ class MultiOandaFeed:
         h1 = self.feeds.get("H1")
         if h1 is None:
             _log.warning("MultiOandaFeed has no H1 feed")
-            return pd.DataFrame(
-                columns=["open", "high", "low", "close", "volume"])
+            return _empty_bars()
         return h1.warm_start()
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
         h1 = self.feeds.get("H1")
         if h1 is None:
-            return pd.DataFrame(
-                columns=["open", "high", "low", "close", "volume"])
+            return _empty_bars()
         return h1.fetch_new(since)
 
     def poll_status(self) -> dict:

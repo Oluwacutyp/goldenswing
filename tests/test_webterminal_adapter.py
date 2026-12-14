@@ -126,12 +126,16 @@ def test_feed_bars_and_tick_cache():
     frame = feed.bars("H1", 2)
     assert len(frame) == 2
     assert client.requests == [("XAUUSDm", "H1", 2, None, None)]
-    # Ticks for other symbols never pollute the cache.
+    # Ticks for other symbols never pollute the cache.  Live
+    # tick stamps must be fresh: a 2023-stamped print served as
+    # the current quote is impossible data (expiry audit).
+    import time as _time
+    now_s = int(_time.time())
     client.tick_callback(FakeTick("EURUSDm", 1.1, 1.1002,
-                                  1700000100, 2))
+                                  now_s, 2))
     assert feed.tick() is None
     client.tick_callback(FakeTick("XAUUSDm", 3780.1, 3780.35,
-                                  1700000200, 25))
+                                  now_s, 25))
     assert feed.tick()["bid"] == 3780.1
 
 

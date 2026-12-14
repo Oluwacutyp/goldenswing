@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 import urllib.error
@@ -90,9 +91,20 @@ class NewsExecution:
     event_title: str | None = None
 
 
+#: Word-boundary extreme matching: bare substring fired EXTREME
+#: on "CPIndex", "Scpi" and "Rate Decisionx" (feed3 lane).
+#: Boundaries are alphanumeric edges, so "CPI m/m", "Core CPI",
+#: "FOMC Statement" and "Interest Rate Decision" still match,
+#: while "Core PCE ..." / "Non-Farm Payroll" stay HIGH.
+_EXTREME_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(re.escape(key) for key in EXTREME_TITLES)
+    + r")(?![A-Za-z0-9])",
+    re.IGNORECASE)
+
+
 def _is_extreme(title) -> bool:
-    upper = title.upper() if isinstance(title, str) else ""
-    return any(key.upper() in upper for key in EXTREME_TITLES)
+    return isinstance(title, str) and bool(_EXTREME_RE.search(title))
 
 
 def preprint_action(*, style_family: str, stop_distance: float,
@@ -114,11 +126,33 @@ def preprint_action(*, style_family: str, stop_distance: float,
     return "secure"
 
 
+#: Sane epoch-seconds band (2000-01-01 .. 2100-01-01 UTC).  A
+#: millisecond epoch lands far outside it and is absent, never
+#: guessed at by dividing.
+_EPOCH_LO = 946684800.0
+_EPOCH_HI = 4102444800.0
+
+
 def _parse_time(raw) -> datetime | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        # Epoch seconds from a non-FF fetcher: accepted only
+        # inside the sane band (feed3 lane — dropped on base).
+        # Range comparison first: math.isfinite(10**400) itself
+        # raises OverflowError; nan/inf fail the band anyway.
+        if not _EPOCH_LO <= raw <= _EPOCH_HI:
+            return None
+        return datetime.fromtimestamp(raw, tz=timezone.utc)
     if not isinstance(raw, str):
         return None
+    text = raw.strip()
+    if not re.search(r"\d{2}:\d{2}", text):
+        # A date-only string ("2026-12-15") fabricated a
+        # midnight print; no time of day is absent data.
+        return None
     try:
-        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         dt = dt.astimezone(timezone.utc)
@@ -153,21 +187,43 @@ def _clean_events(rows, now: datetime) -> list[NewsEvent]:
     outside a sane horizon around ``now`` are corrupt/stale."""
     events: list[NewsEvent] = []
     seen: set = set()
-    if not isinstance(rows, (list, tuple)):
+    # Any iterable of rows (a generator fetcher silently yielded
+    # an empty calendar on base), bounded so an endless stream
+    # cannot hang the order path; a stream that dies mid-way
+    # keeps the rows already read.  str/bytes/dict are wrong
+    # shapes, never iterated as rows.
+    if rows is None or isinstance(rows, (str, bytes, dict)):
+        return events
+    try:
+        iterator = iter(rows)
+    except TypeError:
         return events
     lo = now - timedelta(days=14)
     hi = now + timedelta(days=21)
-    for item in rows:
+    for _ in range(5000):
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:  # noqa: BLE001 — dead stream, keep rows
+            break
         if not isinstance(item, dict):
             continue
         if str(item.get("impact", "")).strip().lower() != "high":
             continue
-        when = _parse_time(item.get("date", item.get("time", "")))
+        when = _parse_time(item.get("date"))
+        if when is None:
+            when = _parse_time(item.get("time"))
         if when is None or not lo <= when <= hi:
             continue
-        country = item.get("country", "USD")
-        country = country.strip().upper() \
-            if isinstance(country, str) and country.strip() else "USD"
+        # Missing/garbage country is ABSENT, never defaulted to
+        # USD: a foreign print with a dropped country paused
+        # gold as if it were the USD print (feed3 lane).  Real
+        # FF rows always carry country.
+        country = item.get("country")
+        if not isinstance(country, str) or not country.strip():
+            continue
+        country = country.strip().upper()
         if country not in PAUSE_COUNTRIES:
             continue
         title = item.get("title", "")
@@ -182,13 +238,21 @@ def _clean_events(rows, now: datetime) -> list[NewsEvent]:
     # Density sanity: a corrupt-but-fresh cache with hourly
     # high events paused entries ~always for 24h.  Real USD
     # high-impact density is a handful per day; cap per UTC day.
-    capped: list[NewsEvent] = []
-    per_day: dict = {}
+    # The cap NEVER evicts an extreme: 12 junk high rows earlier
+    # in the day evicted the real CPI behind them and the print
+    # read NORMAL (feed3 lane).  Extremes are retained first
+    # (all of them — pausing is the fail-safe direction), then
+    # non-extremes fill the day up to the cap.
+    by_day: dict = {}
     for ev in events:
-        day = ev.time.date()
-        per_day[day] = per_day.get(day, 0) + 1
-        if per_day[day] <= 12:
-            capped.append(ev)
+        by_day.setdefault(ev.time.date(), []).append(ev)
+    capped: list[NewsEvent] = []
+    for day_events in by_day.values():
+        extreme = [e for e in day_events if _is_extreme(e.title)]
+        rest = [e for e in day_events if not _is_extreme(e.title)]
+        capped.extend(extreme)
+        capped.extend(rest[:max(0, 12 - len(extreme))])
+    capped.sort(key=lambda e: e.time)
     return capped
 
 
