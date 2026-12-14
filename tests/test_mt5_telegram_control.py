@@ -900,9 +900,11 @@ def test_owner_callback_tap_in_group_acts_with_derived_user_id(tmp_path):
 
 def test_group_chat_id_derives_nothing_gate_stays_chat_only(tmp_path):
     # Negative chat id: the helper derives nothing and the router
-    # keeps owner_user_id None, so the gate stays chat-only — a
-    # command IN the group chat still answers, a stranger elsewhere
-    # still does not.
+    # keeps owner_user_id None.  tg2 lane: a group id names a room,
+    # not the owner — with no owner user id NOBODY commands from
+    # the group (the old chat-only fallback answered any member,
+    # mirror recipient included).  The denied notice to the
+    # configured chat names the fix (set GS_TELEGRAM_OWNER_ID).
     from goldenswing.alerts.commands import effective_owner_gate
     assert effective_owner_gate(ALERT_CHAT, None) == (
         ALERT_CHAT, None, "group")
@@ -910,7 +912,9 @@ def test_group_chat_id_derives_nothing_gate_stays_chat_only(tmp_path):
     api = FakeApi([_update_from("/status", ALERT_CHAT, 99999)])
     _poll_with_chat_only(runner, api, chat_env=ALERT_CHAT)
     assert runner._get_command_router().owner_user_id is None
-    assert any("MT5 ENGINE STATUS" in t
+    assert not any("MT5 ENGINE STATUS" in t
+                   for t in runner.senders[0].texts)
+    assert any("GS_TELEGRAM_OWNER_ID" in t
                for t in runner.senders[0].texts)
 
 

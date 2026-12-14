@@ -400,9 +400,21 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
     if user is not None and int(user) > 0:
         return _sub_id(msg, "from") == user
     chat = _valid_tg_id(owner_chat_id)
-    if chat is None:
-        return False                     # fail closed: unconfigured = nobody
-    return _sub_id(msg, "chat") == chat
+    if chat is None or int(chat) <= 0:
+        # Fail closed: unconfigured = nobody, and a GROUP chat id
+        # with no owner user id names a room, not a person — the
+        # old chat-only fallback answered ANY member of that room
+        # (mirror recipient included: /status and /pause both
+        # dispatched).  The denied-command notice tells the owner
+        # to set GS_TELEGRAM_OWNER_ID; until then nobody commands
+        # from a group.
+        return False
+    # Positive chat id = the owner's 1:1 DM (only he can write
+    # there); an update NAMING a different sender is junk and
+    # refused, a sender-less DM update is the owner by chat.
+    sender = _sub_id(msg, "from")
+    return _sub_id(msg, "chat") == chat \
+        and sender in (None, chat)
 
 
 def is_owner_callback(update: dict, owner_chat_id: str | int | None,

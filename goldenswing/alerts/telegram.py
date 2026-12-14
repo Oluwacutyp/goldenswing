@@ -238,9 +238,12 @@ class TelegramSender:
         _extra = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS",
                                 "8858363750")
         from .commands import _valid_tg_id as _vid
-        self.extra_chat_ids = [
+        # Deduped, order preserved: a repeated id in the env list
+        # once mirrored every signal to that recipient once per
+        # spelling (duplicate sends).
+        self.extra_chat_ids = list(dict.fromkeys(
             v for c in str(_extra).split(",")
-            if (v := _vid(c)) is not None and v != self.chat_id]
+            if (v := _vid(c)) is not None and v != self.chat_id))
         # Recursion guard is THREAD-local (races lane): sends run
         # on the engine, poller and command-worker threads; a
         # shared bool made a concurrent mirrored send read the
