@@ -13,6 +13,8 @@ each ``symbol_info_tick`` call consumes the next (bid, ask,
 time_offset) entry; when the script is exhausted the last price
 repeats with time advancing 1s per call.
 """
+import math
+import re
 import time
 from types import SimpleNamespace
 
@@ -43,7 +45,9 @@ class FakeMT5:
     TRADE_ACTION_DEAL = 1
     TRADE_ACTION_PENDING = 5
     TRADE_ACTION_SLTP = 6
-    TRADE_ACTION_REMOVE = 7
+    TRADE_ACTION_MODIFY = 7
+    TRADE_ACTION_REMOVE = 8
+    TRADE_ACTION_CLOSE_BY = 10
     ORDER_TYPE_BUY = 0
     ORDER_TYPE_SELL = 1
     ORDER_TYPE_BUY_LIMIT = 2
@@ -51,6 +55,9 @@ class FakeMT5:
     ORDER_TYPE_BUY_STOP = 4
     ORDER_TYPE_SELL_STOP = 5
     ORDER_TIME_GTC = 0
+    ORDER_TIME_DAY = 1
+    ORDER_TIME_SPECIFIED = 2
+    ORDER_TIME_SPECIFIED_DAY = 3
     ORDER_FILLING_FOK = 0
     ORDER_FILLING_IOC = 1
     ORDER_FILLING_RETURN = 2
@@ -76,7 +83,11 @@ class FakeMT5:
                  leverage: int = 500,
                  real_volume_on: bool = False,
                  tick_script: list | None = None,
-                 symbols: list | None = None):
+                 symbols: list | None = None,
+                 stops_level_points: int = 0,
+                 freeze_level_points: int = 0,
+                 digits: int = 2,
+                 point: float = 0.01):
         self.server_offset_seconds = server_offset_seconds
         self.base_price = base_price
         self.trade_mode = trade_mode
@@ -89,6 +100,12 @@ class FakeMT5:
         # Broker symbol universe: symbol_select only succeeds for a
         # listed symbol (default: plain XAUUSD, like most brokers).
         self.symbols = list(symbols) if symbols is not None else ["XAUUSD"]
+        # Terminal-rule knobs for order validation (see _validate).
+        self.stops_level_points = int(stops_level_points)
+        self.freeze_level_points = int(freeze_level_points)
+        self.digits = int(digits)
+        self.point = float(point)
+        self._last_error = (0, "ok")
         self._tick_calls = 0
         # Fixed base for scripted ticks: identical script entries must
         # carry identical timestamps (else pump dedup is untestable).
@@ -109,7 +126,7 @@ class FakeMT5:
         self.shutdown_called = True
 
     def last_error(self):
-        return (0, "ok")
+        return self._last_error
 
     def terminal_info(self):
         return SimpleNamespace(connected=True, build=3815)
@@ -123,8 +140,11 @@ class FakeMT5:
     def symbol_info(self, symbol):
         return SimpleNamespace(
             trade_tick_value=1.0, trade_tick_size=0.01, volume_min=0.01,
-            volume_max=50.0, volume_step=0.01, digits=2, point=0.01,
-            filling_mode=3, trade_mode=self.symbol_trade_mode)
+            volume_max=50.0, volume_step=0.01, digits=self.digits,
+            point=self.point,
+            filling_mode=3, trade_mode=self.symbol_trade_mode,
+            trade_stops_level=self.stops_level_points,
+            trade_freeze_level=self.freeze_level_points)
 
     # ---------------------------------------------------------------- ticks
     def _tick_now(self):
@@ -234,8 +254,199 @@ class FakeMT5:
                 return True
         return False
 
+    # ------------------------------------------------- terminal rules
+    # The fake enforces what the real terminal enforces at
+    # order_send/order_check.  Lesson 2026-12-13: an invalid order
+    # comment reached live because this fake accepted anything;
+    # the terminal returned None + (-2, 'Invalid "comment"
+    # argument') and the order died as order.unknown_broker.
+    # Invalid argument -> None + last_error (-2, 'Invalid "<arg>"
+    # argument'), exactly the terminal's shape.  Broker-side
+    # refusals (margin, market closed) stay retcodes, not here.
+    _REQUEST_KEYS = frozenset({
+        "action", "symbol", "volume", "type", "price", "stoplimit",
+        "sl", "tp", "deviation", "magic", "comment", "type_time",
+        "type_filling", "position", "order", "expiration"})
+    _COMMENT_RE = re.compile(r"^[A-Za-z0-9_:\-]{0,31}$")
+
+    @staticmethod
+    def _is_int(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    @staticmethod
+    def _is_num(v):
+        return (isinstance(v, (int, float))
+                and not isinstance(v, bool) and math.isfinite(v))
+
+    def _invalid(self, arg):
+        self._last_error = (-2, f'Invalid "{arg}" argument')
+        return arg
+
+    def _price_ok(self, v, *, allow_zero=False):
+        if not self._is_num(v):
+            return False
+        v = float(v)
+        if v < 0 or (v == 0 and not allow_zero):
+            return False
+        scaled = v * (10 ** self.digits)
+        return abs(scaled - round(scaled)) < 1e-6
+
+    def _validate(self, request):
+        """Return the invalid argument name, or None if the
+        terminal would accept the request shape."""
+        if not isinstance(request, dict):
+            return self._invalid("request")
+        for key in request:
+            if key not in self._REQUEST_KEYS:
+                return self._invalid(str(key))
+        action = request.get("action")
+        if not self._is_int(action) or action not in (
+                self.TRADE_ACTION_DEAL, self.TRADE_ACTION_PENDING,
+                self.TRADE_ACTION_SLTP, self.TRADE_ACTION_MODIFY,
+                self.TRADE_ACTION_REMOVE, self.TRADE_ACTION_CLOSE_BY):
+            return self._invalid("action")
+        if "comment" in request:
+            c = request["comment"]
+            if not isinstance(c, str) or not self._COMMENT_RE.match(c):
+                return self._invalid("comment")
+        if "magic" in request:
+            m = request["magic"]
+            if not self._is_int(m) or not 0 <= m < 2 ** 64:
+                return self._invalid("magic")
+        if "deviation" in request:
+            d = request["deviation"]
+            if not self._is_int(d) or d < 0:
+                return self._invalid("deviation")
+        for ticket_key in ("position", "order"):
+            if ticket_key in request:
+                v = request[ticket_key]
+                if not self._is_int(v) or v <= 0:
+                    return self._invalid(ticket_key)
+        type_time = request.get("type_time", self.ORDER_TIME_GTC)
+        if not self._is_int(type_time) or type_time not in (
+                self.ORDER_TIME_GTC, self.ORDER_TIME_DAY,
+                self.ORDER_TIME_SPECIFIED,
+                self.ORDER_TIME_SPECIFIED_DAY):
+            return self._invalid("type_time")
+        expiration = request.get("expiration", 0)
+        if type_time in (self.ORDER_TIME_SPECIFIED,
+                         self.ORDER_TIME_SPECIFIED_DAY):
+            if not self._is_int(expiration) \
+                    or expiration <= int(time.time()):
+                return self._invalid("expiration")
+        elif expiration not in (0, None):
+            return self._invalid("expiration")
+        if action == self.TRADE_ACTION_REMOVE:
+            if "order" not in request:
+                return self._invalid("order")
+            return None
+        # Every remaining action names a symbol the broker lists.
+        symbol = request.get("symbol")
+        if not isinstance(symbol, str) or symbol not in self.symbols:
+            return self._invalid("symbol")
+        if action == self.TRADE_ACTION_SLTP:
+            if "position" not in request:
+                return self._invalid("position")
+            for field in ("sl", "tp"):
+                if field in request and not self._price_ok(
+                        request[field], allow_zero=True):
+                    return self._invalid(field)
+            return self._stops_check(request, reference=None)
+        if action == self.TRADE_ACTION_MODIFY:
+            if "order" not in request:
+                return self._invalid("order")
+            for field in ("price", "sl", "tp"):
+                if field in request and not self._price_ok(
+                        request[field],
+                        allow_zero=field in ("sl", "tp")):
+                    return self._invalid(field)
+            return None
+        # DEAL / PENDING / CLOSE_BY: volume, type, price, filling.
+        info = self.symbol_info(symbol)
+        volume = request.get("volume")
+        if not self._is_num(volume):
+            return self._invalid("volume")
+        volume = float(volume)
+        steps = volume / info.volume_step
+        if volume < info.volume_min - 1e-12 \
+                or volume > info.volume_max + 1e-12 \
+                or abs(steps - round(steps)) > 1e-9:
+            return self._invalid("volume")
+        otype = request.get("type")
+        if action == self.TRADE_ACTION_PENDING:
+            if not self._is_int(otype) or otype not in (
+                    self.ORDER_TYPE_BUY_LIMIT,
+                    self.ORDER_TYPE_SELL_LIMIT,
+                    self.ORDER_TYPE_BUY_STOP,
+                    self.ORDER_TYPE_SELL_STOP):
+                return self._invalid("type")
+            # Pending orders accept ONLY ORDER_FILLING_RETURN;
+            # omitting it defaults to FOK in the MT5 package and
+            # the terminal refuses the send locally.
+            if request.get("type_filling") != self.ORDER_FILLING_RETURN:
+                return self._invalid("type_filling")
+        else:
+            if not self._is_int(otype) or otype not in (
+                    self.ORDER_TYPE_BUY, self.ORDER_TYPE_SELL):
+                return self._invalid("type")
+            if "type_filling" in request:
+                f = request["type_filling"]
+                if not self._is_int(f) or f not in (
+                        self.ORDER_FILLING_FOK,
+                        self.ORDER_FILLING_IOC,
+                        self.ORDER_FILLING_RETURN):
+                    return self._invalid("type_filling")
+            if action == self.TRADE_ACTION_CLOSE_BY \
+                    and "position" not in request:
+                return self._invalid("position")
+        if not self._price_ok(request.get("price")):
+            return self._invalid("price")
+        if "stoplimit" in request and not self._price_ok(
+                request["stoplimit"], allow_zero=True):
+            return self._invalid("stoplimit")
+        for field in ("sl", "tp"):
+            if field in request and not self._price_ok(
+                    request[field], allow_zero=True):
+                return self._invalid(field)
+        return self._stops_check(request,
+                                 reference=float(request["price"]))
+
+    def _stops_check(self, request, reference):
+        """SL/TP must sit at least trade_stops_level points from
+        the reference price (request price, or current market for
+        an SLTP modify).  Zero level = no constraint."""
+        if self.stops_level_points <= 0:
+            return None
+        if reference is None:
+            if self.tick_script:
+                bid, ask, _ = self.tick_script[
+                    min(self._tick_calls, len(self.tick_script) - 1)]
+            else:
+                bid, ask = self.base_price, self.base_price + 0.30
+            reference = (bid + ask) / 2.0
+        min_dist = self.stops_level_points * self.point
+        for field in ("sl", "tp"):
+            v = request.get(field, 0.0)
+            if self._is_num(v) and float(v) > 0 \
+                    and abs(float(v) - reference) < min_dist - 1e-9:
+                return self._invalid(field)
+        return None
+
+    def order_check(self, request):
+        if self._validate(request) is not None:
+            return None
+        self._last_error = (0, "ok")
+        return SimpleNamespace(retcode=0, comment="done",
+                               balance=10000.0, equity=10000.0,
+                               margin=0.0, margin_free=10000.0,
+                               margin_level=0.0, profit=0.0)
+
     def order_send(self, request):
-        self.sent.append(dict(request))
+        self.sent.append(dict(request) if isinstance(request, dict)
+                         else request)
+        if self._validate(request) is not None:
+            return None
+        self._last_error = (0, "ok")
         action = request.get("action")
         if action == self.TRADE_ACTION_SLTP:
             for p in self.positions_store:
@@ -246,6 +457,21 @@ class FakeMT5:
                                    order=request["position"],
                                    deal=request["position"],
                                    price=0.0, volume=0.0)
+        if action == self.TRADE_ACTION_MODIFY:
+            for o in self.orders_store:
+                if o.ticket == request["order"]:
+                    o.price_open = request.get("price", o.price_open)
+                    o.sl = request.get("sl", o.sl)
+                    o.tp = request.get("tp", o.tp)
+                    return SimpleNamespace(retcode=10009,
+                                           comment="done",
+                                           order=o.ticket, deal=0,
+                                           price=o.price_open,
+                                           volume=0.0)
+            return SimpleNamespace(retcode=10006,
+                                   comment="order not found",
+                                   order=0, deal=0, price=0.0,
+                                   volume=0.0)
         if action == self.TRADE_ACTION_DEAL and "position" in request:
             # Close (full or partial) of an open position.
             for p in list(self.positions_store):

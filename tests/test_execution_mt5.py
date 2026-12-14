@@ -7,86 +7,40 @@ the requests the executor builds, so request construction, filling
 from types import SimpleNamespace
 
 import pytest
+from mt5_fakes import FakeMT5 as _SharedFakeMT5
 
 from goldenswing.execution.executor import OrderRequest
 from goldenswing.execution.mt5 import MT5Executor, MT5Unavailable
 from goldenswing.execution.risk import size_position
 
 
-class FakeMT5:
-    TRADE_ACTION_DEAL = 1
-    TRADE_ACTION_SLTP = 6
-    ORDER_TYPE_BUY = 0
-    ORDER_TYPE_SELL = 1
-    ORDER_TIME_GTC = 0
-    ORDER_FILLING_FOK = 0
-    ORDER_FILLING_IOC = 1
-    ORDER_FILLING_RETURN = 2
-    POSITION_TYPE_BUY = 0
-    POSITION_TYPE_SELL = 1
-    TIMEFRAME_H1 = 16385
+class FakeMT5(_SharedFakeMT5):
+    """Shared strict fake (terminal rules enforced at order_send)
+    with this suite's fixed tick/account and filling rejection."""
 
     def __init__(self):
-        self.sent: list[dict] = []
+        super().__init__()
         self.reject_fillings: set[int] = set()
-        self.positions_store: list[SimpleNamespace] = []
         self._ticket = 12340
-
-    # --- terminal surface -------------------------------------------------
-    def initialize(self, **kw):
-        return True
-
-    def last_error(self):
-        return (0, "ok")
-
-    def terminal_info(self):
-        return SimpleNamespace(connected=True, build=3815)
 
     def account_info(self):
         return SimpleNamespace(balance=10_000.0, equity=10_050.0,
                                margin_free=9_900.0, currency="USD",
                                login=555001)
 
-    def symbol_info(self, symbol):
-        return SimpleNamespace(
-            trade_tick_value=1.0, trade_tick_size=0.01, volume_min=0.01,
-            volume_max=50.0, volume_step=0.01, digits=2, point=0.01,
-            filling_mode=3)                     # FOK|IOC both offered
-
-    def symbol_select(self, symbol, flag):
-        return True
-
     def symbol_info_tick(self, symbol):
         return SimpleNamespace(ask=2000.30, bid=2000.00)
 
-    def positions_get(self, symbol=None, ticket=None):
-        out = [p for p in self.positions_store
-               if (symbol is None or p.symbol == symbol)
-               and (ticket is None or p.ticket == ticket)]
-        return out
-
     def order_send(self, request):
-        self.sent.append(dict(request))
-        if request.get("type_filling") in self.reject_fillings:
-            return SimpleNamespace(retcode=10030, comment="unsupported filling",
-                                   order=0, deal=0, price=0.0, volume=0.0)
-        self._ticket += 1
-        if request["action"] == self.TRADE_ACTION_DEAL \
-                and "position" not in request:
-            self.positions_store.append(SimpleNamespace(
-                ticket=self._ticket, symbol=request["symbol"],
-                type=request["type"], volume=request["volume"],
-                price_open=request["price"], sl=request["sl"],
-                tp=request["tp"], magic=request["magic"],
-                comment=request["comment"], time=0))
-        if request["action"] == self.TRADE_ACTION_SLTP:
-            for p in self.positions_store:
-                if p.ticket == request["position"]:
-                    p.sl = request["sl"]
-        return SimpleNamespace(retcode=10009, comment="done",
-                               order=self._ticket, deal=self._ticket,
-                               price=request.get("price", 0.0),
-                               volume=request.get("volume", 0.0))
+        if isinstance(request, dict) \
+                and request.get("type_filling") in self.reject_fillings \
+                and self._validate(request) is None:
+            self.sent.append(dict(request))
+            return SimpleNamespace(retcode=10030,
+                                   comment="unsupported filling",
+                                   order=0, deal=0, price=0.0,
+                                   volume=0.0)
+        return super().order_send(request)
 
 
 def _executor(fake):
