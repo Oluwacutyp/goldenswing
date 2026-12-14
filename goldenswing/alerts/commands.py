@@ -91,6 +91,7 @@ class CommandContext:
     reports_dir: Path | None = None
     feed: object = None                  # live feed (MT5 /ticks export)
     live_positions: list = field(default_factory=list)  # MT5 truth: open positions
+    live_positions_error: str | None = None  # read failed: unknown, never flat
     trim_callback: object = None         # MT5 runner.trim_top_layer (bound)
     mt5_control: object = None           # MT5 runner (pause/config/confirm)
     pending_orders: list = field(default_factory=list)  # MT5 pendings

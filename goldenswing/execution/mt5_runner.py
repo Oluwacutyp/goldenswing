@@ -33046,9 +33046,14 @@ class MT5Runner:
     def _command_context(self) -> CommandContext:
         """The read-mostly world one MT5 command is allowed to see."""
         live_positions: list[dict] = []
+        live_positions_error = None
         try:
             if self.executor is not None:
-                for p in self.executor.positions(self.cfg.symbol):
+                # ALL symbols (desk2 lane): foreign-symbol exposure
+                # is counted by the guards, so /position + /status
+                # must show it — filtering to the engine symbol
+                # hid it while risk accounting saw it.
+                for p in self.executor.positions():
                     ticket = getattr(p, "ticket", None)
                     layers = []
                     try:
@@ -33062,11 +33067,19 @@ class MT5Runner:
                     except Exception:  # noqa: BLE001 — layers read is best-effort
                         layers = []
                     _ctx = self._position_ctx.get(ticket) or {}
+                    _manual = bool(_ctx.get("manual_adopted"))
                     live_positions.append({
-                        "manual_adopted": bool(
-                            _ctx.get("manual_adopted")
-                            or getattr(p, "magic", None)
-                            != self.cfg.magic),
+                        # Adopted only when adoption happened;
+                        # any other foreign-magic / untracked
+                        # position is foreign, not adopted
+                        # (desk2 lane — the label lied).
+                        "manual_adopted": _manual,
+                        "foreign": bool(
+                            not _manual and (
+                                getattr(p, "magic", None)
+                                != self.cfg.magic
+                                or ticket not in
+                                self.tick_manager.tickets())),
                         "ticket": ticket,
                         "symbol": getattr(p, "symbol", self.cfg.symbol),
                         "direction": getattr(p, "direction", 0),
@@ -33074,12 +33087,13 @@ class MT5Runner:
                         "sl": getattr(p, "sl", 0),
                         "volume": getattr(p, "volume", 0),
                         "alert_id": getattr(p, "alert_id", ""),
-                        "playbook": ("manual" if _ctx.get("manual_adopted")
-                                     else ""),
+                        "playbook": ("manual" if _manual
+                                     else _ctx.get("playbook") or ""),
                         "layers": layers,
                     })
-        except Exception:  # noqa: BLE001 — live positions read is best-effort
+        except Exception as exc:  # noqa: BLE001 — named, never flat
             live_positions = []
+            live_positions_error = f"{type(exc).__name__}: {exc}"
         h1 = self._stack.frames.get("H1") if self._stack else None
         last_bar = None
         if h1 is not None and len(h1):
@@ -33097,6 +33111,7 @@ class MT5Runner:
             reports_dir=self.cfg.journal_path.parent / "reports",
             feed=self.feed,
             live_positions=live_positions,
+            live_positions_error=live_positions_error,
             trim_callback=self.trim_top_layer,
             mt5_control=self,
             pending_orders=self.pending_orders_snapshot(),

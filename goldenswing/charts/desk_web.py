@@ -92,6 +92,13 @@ def _count(value) -> int:
     return max(0, int(_num(value)))
 
 
+def _count_or_none(value) -> int | None:
+    """Count or None: a NaN/absent KPI is unknown, never 0
+    dressed as a measured zero (desk2 lane)."""
+    v = _num(value, None)
+    return None if v is None else max(0, int(v))
+
+
 def _cls(v: float) -> str:
     return "up" if v > 0 else "down" if v < 0 else ""
 
@@ -138,18 +145,18 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     else:
         verdict = "No closed trades yet — desk is measuring"
         vcls = ""
-    evaluated = _count(stats.get("evaluated"))
-    proposed = _count(stats.get("proposed"))
-    part = _num(stats.get("participation_rate"))
-    missed = _count(stats.get("missed"))
-    justified = _count(stats.get("justified"))
+    def _kpi_count(key):
+        v = _count_or_none(stats.get(key))
+        return "—" if v is None else f"{v}"
+
+    part = _num(stats.get("participation_rate"), None)
     kpis = [
-        ("Evaluated", f"{evaluated}"),
-        ("Proposed", f"{proposed}"),
-        ("Participation", f"{part:.0%}"),
+        ("Evaluated", _kpi_count("evaluated")),
+        ("Proposed", _kpi_count("proposed")),
+        ("Participation", "—" if part is None else f"{part:.0%}"),
         ("Closed", f"{closed}"),
-        ("Missed", f"{missed}"),
-        ("Justified", f"{justified}"),
+        ("Missed", _kpi_count("missed")),
+        ("Justified", _kpi_count("justified")),
     ]
     kpi_html = "".join(
         f"<div class='kpi'><div class='lab'>{lab}</div>"

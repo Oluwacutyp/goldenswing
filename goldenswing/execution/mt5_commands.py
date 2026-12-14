@@ -383,42 +383,92 @@ def _fin(value, default=0.0) -> float:
         return default
     return v if math.isfinite(v) else default
 
+
+def _maybe(value) -> float | None:
+    """Finite float or None: unknown stays unknown (desk2 lane —
+    NaN entry/SL rendered as 0.0 dressed corrupt data as a real
+    price).  Booleans are not numbers here."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _fmt_price(value) -> str:
+    v = _maybe(value)
+    return fmt_code(f"{v:,.1f}") if v is not None else "`unknown`"
+
+
+def _fmt_num(value) -> str:
+    v = _maybe(value)
+    return fmt_code(v) if v is not None else "`unknown`"
+
+
+def _side(direction) -> str:
+    d = _maybe(direction)
+    if d is None or d == 0:
+        return "FLAT? ⚪"
+    return "LONG 🟢" if d > 0 else "SHORT 🔴"
+
+
+def _r_now(ctx, direction, entry, stop) -> str:
+    last = _maybe(getattr(ctx, "last_price", None))
+    d = _maybe(direction)
+    if last is None or d is None or entry is None or stop is None:
+        return "?"
+    risk = abs(entry - stop)
+    if risk <= 0:
+        return "?"
+    return fmt_r(d * (last - entry) / risk)
+
+
 def _position_lines(ctx: CommandContext,
                     opens: list | None = None) -> list[str]:
     """Open positions with layers (live terminal truth wins).
 
     ``opens`` is the pre-scanned open list from _status_trade_scan
     (/status passes its one scan in); None loads the journal here,
-    as before.
-    """
+    as before.  A failed live read is unknown, never flat; a
+    foreign position is tagged foreign, manual-adopted only when
+    adoption actually happened (desk2 lane)."""
     live = list(getattr(ctx, "live_positions", None) or [])
     lines: list[str] = []
     if live:
         for p in live:
-            _d = _fin(p.get("direction"))
-            side = ("LONG 🟢" if _d > 0 else
-                    "SHORT 🔴" if _d < 0 else "FLAT? ⚪")
-            entry = _fin(p.get("entry_price") or p.get("entry"))
-            stop = _fin(p.get("sl") or p.get("stop"))
-            risk = abs(entry - stop)
-            r_now = "?"
-            if _fin(ctx.last_price) and risk > 0:
-                r_now = fmt_r((p.get('direction') or 0)
-                              * (_fin(ctx.last_price) - entry) / risk)
-            _tag = " 🖐 manual-adopted" if p.get(
-                "manual_adopted") else ""
-            lines.append(f"#{p.get('ticket', '?')} {p.get('playbook', '?')} "
-                         f"{side} @ {fmt_code(f'{entry:,.1f}')} "
-                         f"sl {fmt_code(f'{stop:,.1f}')} now ≈{r_now}{_tag}")
+            entry = _maybe(p.get("entry_price")
+                           if p.get("entry_price") is not None
+                           else p.get("entry"))
+            stop = _maybe(p.get("sl") if p.get("sl") is not None
+                          else p.get("stop"))
+            _tag = ""
+            if p.get("manual_adopted"):
+                _tag = " 🖐 manual-adopted"
+            elif p.get("foreign"):
+                _tag = " 🌐 foreign (not engine-managed)"
+            _sym = f" {p['symbol']}" if p.get("symbol") else ""
+            lines.append(
+                f"#{p.get('ticket', '?')} "
+                f"{p.get('playbook') or '?'}{_sym} "
+                f"{_side(p.get('direction'))} "
+                f"@ {_fmt_price(entry)} sl {_fmt_price(stop)} "
+                f"now ≈{_r_now(ctx, p.get('direction'), entry, stop)}"
+                f"{_tag}")
             layers = p.get("layers") or []
             if len(layers) > 1:
                 legs = " + ".join(
                     f"{ly.get('playbook', '?')} @ "
-                    f"{_fin(ly.get('entry')):,.1f} "
-                    f"({_fin(ly.get('volume'))} lots)"
+                    f"{_fmt_price(ly.get('entry'))} "
+                    f"({_fmt_num(ly.get('volume'))} lots)"
                     for ly in layers)
                 lines.append(f"   🧱 layers ({len(layers)}): {legs}")
         return lines
+    err = getattr(ctx, "live_positions_error", None)
+    if err:
+        return [(f"⚠️ open positions unknown — live read failed: "
+                 f"{err}. The terminal could not be asked.")]
     from ..execution.reporting import open_positions
     journal_opens = opens if opens is not None else (
         open_positions(ctx.journal) if ctx.journal else [])
@@ -431,19 +481,13 @@ def _position_lines(ctx: CommandContext,
                 "filled; resting orders live under ⏳ Pending "
                 "Orders."]
     for o in journal_opens:
-        _d = _fin(o.get("direction"))
-        side = ("LONG 🟢" if _d > 0 else
-                "SHORT 🔴" if _d < 0 else "FLAT? ⚪")
-        entry = _fin(o.get("entry"))
-        stop = _fin(o.get("stop"))
-        risk = abs(entry - stop)
-        r_now = "?"
-        if _fin(ctx.last_price) and risk > 0:
-            r_now = fmt_r((o.get('direction') or 0)
-                          * (_fin(ctx.last_price) - entry) / risk)
-        lines.append(f"#{o.get('ticket', '?')} {o.get('playbook', '?')} {side} "
-                     f"@ {fmt_code(f'{entry:,.1f}')} "
-                     f"sl {fmt_code(f'{stop:,.1f}')} now ≈{r_now}")
+        entry = _maybe(o.get("entry"))
+        stop = _maybe(o.get("stop"))
+        lines.append(
+            f"#{o.get('ticket', '?')} {o.get('playbook', '?')} "
+            f"{_side(o.get('direction'))} @ {_fmt_price(entry)} "
+            f"sl {_fmt_price(stop)} "
+            f"now ≈{_r_now(ctx, o.get('direction'), entry, stop)}")
     return lines
 
 
@@ -458,19 +502,15 @@ def _pending_lines(ctx: CommandContext) -> list[str]:
                 "validity conviction."]
     lines = []
     for p in pendings:
-        _d = _fin(p.get("direction"))
-        side = ("LONG 🟢" if _d > 0 else
-                "SHORT 🔴" if _d < 0 else "FLAT? ⚪")
-        level = _fin(p.get("level"))
-        sl = _fin(p.get("sl"))
         lines.append(f"#{p.get('ticket', '?')} "
-                     f"{p.get('kind', '?').upper()} "
-                     f"{p.get('playbook', '?')} {side} "
-                     f"@ {fmt_code(f'{level:,.1f}')} "
-                     f"({_fin(p.get('volume'))} lots) "
-                     f"SL {fmt_code(f'{sl:,.1f}')} "
+                     f"{str(p.get('kind') or '?').upper()} "
+                     f"{p.get('playbook', '?')} "
+                     f"{_side(p.get('direction'))} "
+                     f"@ {_fmt_price(p.get('level'))} "
+                     f"({_fmt_num(p.get('volume'))} lots) "
+                     f"SL {_fmt_price(p.get('sl'))} "
                      f"validity conviction "
-                     f"{fmt_code(p.get('conviction', '?'))}"
+                     f"{_fmt_num(p.get('conviction'))}"
                      + (f" · weakest: {p['weakest_evidence']}"
                         if p.get('weakest_evidence') else "")
                      + (f" · resting {p['age_bars']} "
@@ -706,7 +746,8 @@ def _mt5_status(ctx: CommandContext, args: list[str]) -> CommandResult:
         # fills.
         lines.append(fmt_section("📈", "Open Positions"))
         note_shown = False
-        if scan_note is not None and not getattr(ctx, "live_positions", None):
+        if scan_note is not None and not getattr(ctx, "live_positions", None) \
+                and not getattr(ctx, "live_positions_error", None):
             lines.append(scan_note)
             note_shown = True
         else:
@@ -1304,6 +1345,8 @@ def _mt5_position(ctx: CommandContext, args: list[str]) -> CommandResult:
     live = list(getattr(ctx, "live_positions", None) or [])
     if live:
         state = f" — 🟢 {len(live)} open"
+    elif getattr(ctx, "live_positions_error", None):
+        state = " — ⚠️ unknown (live read failed)"
     else:
         from ..execution.reporting import open_positions
         opens = open_positions(ctx.journal) if ctx.journal else []
