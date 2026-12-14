@@ -77,14 +77,23 @@ def test_select_market_family_past_poi_is_market_not_limit():
 
 
 def test_select_market_family_pullback_geometry_is_market():
-    # Long, entry well below price (the break already ran):
-    # geometry rests a pullback limit; market family goes market.
-    kw = dict(direction=1, price=4010.0, entry_ref=4000.0, atr=10.0)
+    # Long, entry below price (the break already ran, within the
+    # adopt2 measured 0.50-ATR chase cap): geometry rests a
+    # pullback limit; market family goes market.
+    kw = dict(direction=1, price=4004.0, entry_ref=4000.0, atr=10.0)
     assert select_order_type(**kw)[0] == "limit"
     kind, _lvl, why = select_order_type(
         intent_family="market", **kw)
     assert kind == "market"
     assert "no resting limit" in why
+    # Beyond the cap (1.0 ATR past): market intent rests the
+    # retest limit instead of chasing (battery14: fixture predated
+    # the measured cap; chase >0.5ATR filled -0.175R).
+    kind, lvl, why = select_order_type(
+        intent_family="market", direction=1, price=4010.0,
+        entry_ref=4000.0, atr=10.0)
+    assert kind == "limit" and lvl == 4000.0
+    assert "chase cap" in why
 
 
 def test_select_market_family_stop_ahead_preserved():

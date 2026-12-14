@@ -488,9 +488,14 @@ def select_order_type(*, direction: int, price: float,
                         f"continuation: entry {entry_ref:.2f} behind "
                         f"price {price:.2f} — the break already ran; "
                         f"execution intent MARKET, no resting limit")
-            return ("limit", float(entry_ref),
+            _why = ("chase cap: market intent but price already "
+                    f"{price - entry_ref:.2f} past entry "
+                    f"{entry_ref:.2f} (>0.50 ATR) — resting retest "
+                    "limit, never chase (adopt2 measured)"
+                    if intent_family == "market" else
                     f"pullback: entry {entry_ref:.2f} below price "
                     f"{price:.2f} — limit at POI")
+            return ("limit", float(entry_ref), _why)
         return ("stop", float(entry_ref),
                 f"breakout: entry {entry_ref:.2f} above price "
                 f"{price:.2f} — stop beyond level")
@@ -501,9 +506,14 @@ def select_order_type(*, direction: int, price: float,
                     f"continuation: entry {entry_ref:.2f} behind "
                     f"price {price:.2f} — the break already ran; "
                     f"execution intent MARKET, no resting limit")
-        return ("limit", float(entry_ref),
+        _why = ("chase cap: market intent but price already "
+                f"{entry_ref - price:.2f} past entry "
+                f"{entry_ref:.2f} (>0.50 ATR) — resting retest "
+                "limit, never chase (adopt2 measured)"
+                if intent_family == "market" else
                 f"pullback: entry {entry_ref:.2f} above price "
                 f"{price:.2f} — limit at POI")
+        return ("limit", float(entry_ref), _why)
     return ("stop", float(entry_ref),
             f"breakout: entry {entry_ref:.2f} below price "
             f"{price:.2f} — stop beyond level")

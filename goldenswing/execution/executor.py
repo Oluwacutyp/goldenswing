@@ -131,9 +131,11 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
                 False, message=f"{_pf} {_pv!r} beyond sane "
                                f"price magnitude 1e7",
                 reason_code="order.invalid_price")
-    if any(isinstance(x, (int, float))
-           and not isinstance(x, bool) and x > 1e7
-           for x in (getattr(request, "targets", None) or [])):
+    _targets = getattr(request, "targets", None)
+    if isinstance(_targets, (list, tuple)) and any(
+            isinstance(x, (int, float))
+            and not isinstance(x, bool) and x > 1e7
+            for x in _targets):
         return OrderResult(
             False, message="targets beyond sane price magnitude 1e7",
             reason_code="order.invalid_price")

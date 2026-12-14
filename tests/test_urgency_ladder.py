@@ -278,7 +278,9 @@ def test_runner_ladder_places_rung_zero_and_advances_on_expiry(tmp_path):
     # remaining rungs 30% / 20%.
     assert state.volume == pytest.approx(0.04)
     assert state.ladder_levels == [1995.0, 1990.0]
-    assert state.ladder_lots == pytest.approx([0.024, 0.016])
+    # orderpath2: rung lots floor to the broker volume step
+    # (0.01) — 0.024/0.016 died invalid_volume at the terminal.
+    assert state.ladder_lots == pytest.approx([0.02, 0.01])
     # One live pending at a time.
     assert len(runner.executor.placed) == 1
     # Expiry: the rung cancels, the next rung is placed.
