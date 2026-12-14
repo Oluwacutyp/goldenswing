@@ -81,7 +81,7 @@ def test_probability_book_forged_n_cannot_graduate():
         "n": 60,
         "cells": {"up|5": {"n": 1, "hits": 1, "sum": 0.5},
                   "dn|5": {"n": 1, "hits": 0, "sum": 0.5},
-                  "neutral|5": {"n": 1, "hits": 0, "sum": 0.0}}}}}})
+                  "neutral|0": {"n": 1, "hits": 0, "sum": 0.0}}}}}})
     ok, info = book.graduated(24)
     assert ok is False and info["n"] == 1
 
