@@ -20,14 +20,20 @@ from pathlib import Path
 
 from . import outbox
 from .model import (
+    GOLDEN_SCORE,
+    MAX_CHART_BYTES,
     Alert,
     SendResult,
     clean_multiline_text,
     direction_value,
     finite_number,
     safe_filename_component,
+    score_number,
     single_line_text,
 )
+
+_MAX_TEXT_CHARS = 100_000
+_PNG_MAGIC = b"\x89PNG"
 
 
 class EmailSender:
@@ -92,9 +98,9 @@ class EmailSender:
         # header field is single-line sanitized.
         side = direction_value(getattr(alert, "direction", None))
         arrow = {1: "▲ LONG", -1: "▼ SHORT"}.get(side, "• UNKNOWN")
-        star = " ★ GOLDEN" if getattr(
-            alert, "is_golden", None) is True else ""
-        score = finite_number(getattr(alert, "score", None))
+        score = score_number(getattr(alert, "score", None))
+        star = " ★ GOLDEN" if score is not None \
+            and score >= GOLDEN_SCORE else ""
         score_txt = f"{score:.0f}" if score is not None else "unknown"
         instrument = single_line_text(
             getattr(alert, "instrument", None), "unknown", 64) \
@@ -104,6 +110,8 @@ class EmailSender:
         text = getattr(alert, "text", None)
         if not isinstance(text, str):
             raise TypeError("alert text is not a string")
+        if len(text) > _MAX_TEXT_CHARS:
+            raise ValueError("alert text exceeds the email cap")
         msg = EmailMessage()
         msg["Subject"] = (f"[GoldenSwing] {arrow} {instrument} "
                           f"score {score_txt}{star} — {mode}")
@@ -114,9 +122,16 @@ class EmailSender:
         if chart:
             if not isinstance(chart, (bytes, bytearray, memoryview)):
                 raise TypeError("alert chart_png is not bytes")
+            chart = bytes(chart)
+            if len(chart) > MAX_CHART_BYTES:
+                raise ValueError(
+                    "alert chart_png exceeds the chart size cap")
+            if not chart.startswith(_PNG_MAGIC):
+                raise ValueError(
+                    "alert chart_png does not carry the PNG magic")
             filename = safe_filename_component(
                 getattr(alert, "alert_id", None), "alert", 100) + ".png"
-            msg.add_attachment(bytes(chart), maintype="image",
+            msg.add_attachment(chart, maintype="image",
                                subtype="png", filename=filename)
         return msg
 

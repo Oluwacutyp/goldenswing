@@ -315,7 +315,7 @@ def test_error_deduper_window_strict(window):
 
 def test_error_deduper_window_valid():
     assert ErrorDeduper(window_seconds=60).window_seconds == 60.0
-    assert ErrorDeduper(window_seconds=0.5).window_seconds == 0.5
+    assert ErrorDeduper(window_seconds=0.5).window_seconds == 1.0  # tg4 floor
 
 
 # ------------------------------------------ 10 junk explicit target

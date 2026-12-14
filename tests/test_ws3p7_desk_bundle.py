@@ -18,14 +18,14 @@ Pins:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
-import io
 import json
 import os
 import subprocess
 import sys
 import zipfile
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -45,7 +45,8 @@ from goldenswing.execution.mt5_commands import (
     _desk_day_stats,
 )
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"card" * 16
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
+PNG2 = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAC0lEQVR4nGNgAAMAAAcAAbKGrPQAAAAASUVORK5CYII=")
 CAPTION = "🖥️ Desk 2026-11-09: +26.25 USD · 100% win rate · 1 closed"
 STATS = {"day": "2026-11-09", "pnl": 26.25, "currency": "USD",
          "trades": 1, "win_rate": 100.0, "equity": 67.24,
@@ -94,12 +95,12 @@ def test_desk_bundle_daily_identity_supersede(tmp_path):
         out_dir=tmp_path, day="2026-11-09", png=PNG,
         caption=CAPTION, stats=STATS)
     second, _ = build_desk_bundle(
-        out_dir=tmp_path, day="2026-11-09", png=PNG + b"v2",
+        out_dir=tmp_path, day="2026-11-09", png=PNG2,
         caption=CAPTION + " · later", stats=STATS)
     assert first == second == tmp_path / desk_bundle_name("2026-11-09")
     assert list(tmp_path.glob("goldenswing-desk-*.zip")) == [first]
     with zipfile.ZipFile(second) as zf:     # the rebuild replaced it
-        assert zf.read("desk.png") == PNG + b"v2"
+        assert zf.read("desk.png") == PNG2
         _assert_contract(zf)
     assert desk_bundle_name("2026-11-10") != desk_bundle_name("2026-11-09")
 
@@ -169,7 +170,9 @@ def _today_journal(tmp_path):
     # journal must use the same day — date.today() is local time
     # and disagrees with UTC for hours every day, which failed
     # this test whenever a suite ran across 00:00–07:00 UTC.
-    today = datetime.now(timezone.utc).date().isoformat()
+    from goldenswing.live.market_hours import trading_day
+    today = (trading_day()
+             or datetime.now(timezone.utc).date()).isoformat()
     journal = TradeJournal(tmp_path / "today.jsonl")
     journal.append({"type": "open", "alert_id": "t1",
                     "instrument": "XAUUSD", "playbook": "fvg_limit",

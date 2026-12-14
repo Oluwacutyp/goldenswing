@@ -36,6 +36,7 @@ import math
 import numbers
 import re
 import time
+import unicodedata
 from pathlib import Path
 
 #: Contract constants — mirrored from Devon's BUNDLE_FORMAT /
@@ -46,6 +47,16 @@ BUNDLE_MANIFEST_NAME = "bundle.manifest.json"
 
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_MAX_MEMBERS = 10_000
+_MAX_NAME_LEN = 1024
+_MAX_COMPONENT_LEN = 255
+_MAX_TEXT_LEN = 128
+_MAX_CREATED_AT = 4102444800.0          # 2100-01-01 UTC
+_WINDOWS_RESERVED = (
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)})
 
 
 def _validate_member_name(name, is_dir: bool = False) -> str:
@@ -54,8 +65,15 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
     controls/surrogates, or the reserved contract manifest name."""
     if not isinstance(name, str) or not name:
         raise TypeError("bundle member name is not a non-empty string")
+    if len(name) > _MAX_NAME_LEN:
+        raise ValueError("bundle member name is too long")
     if any(not ch.isprintable() for ch in name) or "\\" in name:
         raise ValueError(f"bundle member name {name!r} is not clean")
+    # NFC-canonical only: a decomposed twin is a duplicate on
+    # NFC filesystems, never a second member.
+    if unicodedata.normalize("NFC", name) != name:
+        raise ValueError(
+            f"bundle member name {name!r} is not NFC-normalised")
     if name == BUNDLE_MANIFEST_NAME:
         raise ValueError(
             f"bundle member name {name!r} is reserved for the "
@@ -64,19 +82,35 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
     if name.endswith("/") and not is_dir:
         raise ValueError(
             f"bundle member name {name!r} ends in / but is not a dir")
-    if not body or body.startswith("/") or ":" in body.split("/")[0]:
+    if not body or body.startswith("/"):
         raise ValueError(f"bundle member name {name!r} is not relative")
     parts = body.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        raise ValueError(
-            f"bundle member name {name!r} has a traversal/empty "
-            "component")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise ValueError(
+                f"bundle member name {name!r} has a traversal/empty "
+                "component")
+        if len(part) > _MAX_COMPONENT_LEN:
+            raise ValueError(
+                f"bundle member name {name!r} component too long")
+        # Windows: ADS colon anywhere, trailing dot/space (the
+        # filesystem strips them into a different name), and
+        # reserved device names with or without an extension.
+        if ":" in part or part != part.rstrip(". "):
+            raise ValueError(
+                f"bundle member name {name!r} is not Windows-clean")
+        if part.split(".")[0].casefold() in _WINDOWS_RESERVED:
+            raise ValueError(
+                f"bundle member name {name!r} is a Windows "
+                "reserved name")
     return name
 
 
 def _validate_text(value, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise TypeError(f"bundle {field} is not a non-empty string")
+    if len(value) > _MAX_TEXT_LEN:
+        raise ValueError(f"bundle {field} exceeds {_MAX_TEXT_LEN} chars")
     if any(not ch.isprintable() for ch in value):
         raise ValueError(f"bundle {field} is not clean text")
     return value
@@ -112,10 +146,13 @@ def member_entry(name: str, *, size: int, sha256: str,
     if isinstance(size, bool) or not isinstance(size, numbers.Integral):
         raise TypeError("bundle member size is not an exact integer")
     size = int(size)
-    if size < 0:
-        raise ValueError("bundle member size is negative")
+    if size < 0 or size > 10 ** 18:
+        raise ValueError("bundle member size is out of bounds")
     if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
         raise ValueError("bundle member sha256 is not a 64-hex digest")
+    if is_dir and (size != 0 or sha256.lower() != _EMPTY_SHA256):
+        raise ValueError(
+            "bundle dir member must carry size 0 and the empty hash")
     return {"name": name, "size": size,
             "sha256": sha256.lower(), "is_dir": is_dir}
 
@@ -149,7 +186,7 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     Junk shapes, duplicate names and the reserved manifest name
     are refused cleanly; ``created_at`` must be finite."""
     created_by = _validate_text(created_by, "created_by")
-    if not isinstance(kind, str) or any(
+    if not isinstance(kind, str) or len(kind) > _MAX_TEXT_LEN or any(
             not ch.isprintable() for ch in kind):
         raise TypeError("bundle kind is not clean text")
     if created_at is None:
@@ -163,8 +200,9 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
         except OverflowError:
             raise ValueError(
                 "bundle created_at is not finite") from None
-        if not math.isfinite(created):
-            raise ValueError("bundle created_at is not finite")
+        if not math.isfinite(created) or not (
+                0.0 <= created <= _MAX_CREATED_AT):
+            raise ValueError("bundle created_at is out of bounds")
     if members is None or isinstance(members, (str, bytes, dict)):
         raise TypeError("bundle members is not an iterable of dicts")
     try:
@@ -172,8 +210,11 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     except TypeError:
         raise TypeError(
             "bundle members is not an iterable of dicts") from None
+    if len(member_list) > _MAX_MEMBERS:
+        raise ValueError(f"bundle members exceed {_MAX_MEMBERS}")
     entries = []
     seen: set[str] = set()
+    file_paths: set[str] = set()
     for member in member_list:
         if not isinstance(member, dict):
             raise TypeError("bundle member is not a dict")
@@ -184,11 +225,27 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
             member["name"], size=member["size"],
             sha256=member["sha256"],
             is_dir=member.get("is_dir", False))
-        key = entry["name"].rstrip("/").lower()
+        key = unicodedata.normalize(
+            "NFC", entry["name"].rstrip("/")).casefold()
         if key in seen:
             raise ValueError(
                 f"duplicate bundle member {entry['name']!r}")
+        # Prefix conflict: a file cannot also be a directory on
+        # the extracting filesystem ("a" beside "a/b.txt", in
+        # either order, case/NFC-insensitively).
+        ancestors = ["/".join(key.split("/")[:i])
+                     for i in range(1, len(key.split("/")))]
+        if any(a in file_paths for a in ancestors):
+            raise ValueError(
+                f"bundle member {entry['name']!r} sits under a file")
+        if not entry["is_dir"] and any(
+                other.startswith(key + "/") for other in seen):
+            raise ValueError(
+                f"bundle member {entry['name']!r} prefixes another "
+                "member")
         seen.add(key)
+        if not entry["is_dir"]:
+            file_paths.add(key)
         entries.append(entry)
     return {
         "format": BUNDLE_FORMAT,

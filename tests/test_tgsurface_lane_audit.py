@@ -187,7 +187,7 @@ def test_callback_parse_make_registry_total():
             raise RuntimeError("boom")
 
     reg.register(Boom())
-    res = reg.dispatch("gs:skip:a", {"a": object()})
+    res = reg.dispatch("gs:skip:a", {"a": object()}, owner_ok=True)
     assert res.handled is False and "boom" in res.message
     assert parse_mt5_callback("mt5:confirm:" + "x" * 100) is None
     kb = mt5_confirm_keyboard(None)

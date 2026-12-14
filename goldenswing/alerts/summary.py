@@ -9,10 +9,14 @@ numbers are the audited ones, not a side counter's.
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+import re
+from datetime import date, datetime, timezone
 
 from ..live.market_hours import trading_day
-from .model import exact_int, finite_number, single_line_text
+from .model import MAX_MONEY, MAX_R, bounded_number, exact_int, single_line_text
+
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MAX_RECORDS = 200_000
 
 
 def _day_of(rec: dict) -> str | None:
@@ -25,27 +29,34 @@ def _day_of(rec: dict) -> str | None:
     are absent, never a guessed day."""
     if not isinstance(rec, dict):
         return None
-    ts = rec.get("ts") or rec.get("timestamp")
-    if isinstance(ts, datetime):
-        parsed = ts
-    elif isinstance(ts, str) and ts:
-        try:
-            parsed = datetime.fromisoformat(
-                ts.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    else:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    day = trading_day(parsed)
-    return day.isoformat() if day is not None else None
+    # ts first, timestamp as fallback when ts is junk/absent.
+    # Journal stamps are UTC by convention (aware in current
+    # records, naive in legacy ones); epoch numbers and junk
+    # strings are unknown.
+    for key in ("ts", "timestamp"):
+        ts = rec.get(key)
+        if isinstance(ts, datetime):
+            parsed = ts
+        elif isinstance(ts, str) and ts:
+            try:
+                parsed = datetime.fromisoformat(
+                    ts.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+        else:
+            continue
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        day = trading_day(parsed)
+        if day is not None:
+            return day.isoformat()
+    return None
 
 
-def _fin(x):
-    """Exact finite number or None: bool/str numerics refused,
-    huge ints unknown (never an OverflowError crash)."""
-    return finite_number(x)
+def _fin(x, cap=MAX_MONEY):
+    """Bounded finite number or None: bool/str refused, huge
+    magnitude unknown (never a 300-digit formatted lie)."""
+    return bounded_number(x, cap)
 
 
 def _count(x):
@@ -69,17 +80,34 @@ def build_daily_summary(*, day: str | None = None,
     generators consumed once); only those whose stamp falls in
     trading day ``day`` are counted.
     """
-    if isinstance(day, str) and day.strip():
-        day = single_line_text(day, "", 64)
+    current = trading_day()
+    day_unknown = False
+    if day is None:
+        day = current.isoformat() if current is not None else None
+        day_unknown = day is None
+    elif isinstance(day, str) and _DAY_RE.match(day.strip()):
+        day = day.strip()
+        try:
+            parsed_day = date.fromisoformat(day)
+        except ValueError:
+            day_unknown = True
+        else:
+            if current is not None and parsed_day > current:
+                day_unknown = True      # future day: unknown
     else:
-        current = trading_day()
-        day = (current.isoformat() if current is not None else
-               datetime.now(timezone.utc).date().isoformat())
+        day_unknown = True
+    if day_unknown:
+        return ("📊 DAILY SUMMARY — unknown day\n\n"
+                "⚪ Net: unknown (day is invalid or in the future)")
     if records is None or isinstance(records, (str, bytes, dict)):
         record_list = []
     else:
         try:
-            record_list = list(records)
+            record_list = []
+            for rec in records:
+                record_list.append(rec)
+                if len(record_list) >= _MAX_RECORDS:
+                    break
         except TypeError:
             record_list = []
     todays = [r for r in record_list if _day_of(r) == day]
@@ -93,23 +121,28 @@ def build_daily_summary(*, day: str | None = None,
     pnl_values = [_fin(c.get("pnl_money")) for c in closes]
     known = [v for v in pnl_values if v is not None]
     pnl_unknown = len(closes) - len(known)
-    wins = [v for v in known if v >= 0]
+    wins = [v for v in known if v > 0]
+    breakevens = [v for v in known if v == 0]
     pnl = sum(known)
-    if not math.isfinite(pnl) or (closes and not known):
-        pnl = None                      # overflow / all unknown
+    if not math.isfinite(pnl) or abs(pnl) > MAX_MONEY or not known:
+        pnl = None          # overflow / all unknown / empty day
     # R: any close missing R makes the R total unknown — a partial
     # sum is never presented as the day's R.
-    r_values = [_fin(c.get("r_net")) for c in closes]
+    r_values = [_fin(c.get("r_net"), MAX_R) for c in closes]
     r_unknown = sum(1 for v in r_values if v is None)
-    if r_unknown:
+    if not closes:
+        r_txt = "R unknown (no closes)"
+    elif r_unknown:
         r_txt = (f"R unknown ({r_unknown}/{len(closes)} closes "
                  "missing R)")
     else:
         r_net = sum(v for v in r_values if v is not None)
         r_txt = f"{r_net:+.2f}R" if math.isfinite(r_net) \
-            else "R unknown (overflow)"
+            and abs(r_net) <= MAX_R else "R unknown (overflow)"
 
-    icon = "⚪" if pnl is None else "🟢" if pnl >= 0 else "🔴"
+    # Partial or breakeven nets never wear the green/red verdict.
+    icon = ("⚪" if pnl is None or pnl == 0 or pnl_unknown
+            else "🟢" if pnl > 0 else "🔴")
     net_txt = f"{pnl:+.2f}" if pnl is not None else "unknown"
     if pnl is not None and pnl_unknown:
         net_txt += " (partial — PnL unknown excluded)"
@@ -119,7 +152,8 @@ def build_daily_summary(*, day: str | None = None,
         "",
         f"{icon} Net: {net_txt}  ({r_txt})",
         f"Trades closed: {len(closes)} "
-        f"({len(wins)}W / {len(known) - len(wins)}L"
+        f"({len(wins)}W / {len(known) - len(wins) - len(breakevens)}L"
+        f" / {len(breakevens)}BE"
         + (f" / {pnl_unknown} PnL unknown, excluded from net"
            if pnl_unknown else "") + ")",
         (f"Opened: {len(opens)} · skipped: {len(skips)} · "
@@ -144,5 +178,7 @@ def build_daily_summary(*, day: str | None = None,
         lines.append("new risk denied until a human resets the halt")
     elif known:
         wr = len(wins) / len(known)
-        lines.append(f"Win rate today: {wr:.0%}")
+        suffix = " (partial — PnL unknown excluded)" \
+            if pnl_unknown else ""
+        lines.append(f"Win rate today: {wr:.0%}{suffix}")
     return "\n".join(lines)

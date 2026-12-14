@@ -20,6 +20,7 @@ import json
 import numbers
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 from .model import (
@@ -33,6 +34,26 @@ from .model import (
 )
 
 DEFAULT_OUTBOX = Path(__file__).resolve().parents[2] / "data" / "alert_outbox"
+
+#: Caps: a meta file / payload beyond these is junk or corrupt,
+#: never parsed or written whole.  Real alert metas are ~1KB.
+_MAX_META_BYTES = 262_144
+_MAX_FACTORS = 256
+_MAX_TARGETS = 256
+_MAX_TEXT_CHARS = 1_000_000
+_MAX_CHART_BYTES = 50_000_000
+
+#: Serializes preflight+write: two concurrent same-id writes with
+#: different text both passed preflight and one silently lost.
+_WRITE_LOCK = threading.Lock()
+
+
+def _safe(obj, name, default=None):
+    """getattr surviving a raising property on a duck-typed alert."""
+    try:
+        return getattr(obj, name, default)
+    except Exception:  # noqa: BLE001 — raising property = missing
+        return default
 
 
 def _usable_path(value) -> Path | None:
@@ -72,6 +93,8 @@ def _numeric_list(value, name, *, exact_len=None):
     (str/dict/wrong length/non-numeric members) is refused."""
     if not isinstance(value, (list, tuple)):
         raise TypeError(f"alert {name} is not a list/tuple")
+    if len(value) > _MAX_TARGETS:
+        raise TypeError(f"alert {name} holds too many values")
     if exact_len is not None and len(value) != exact_len:
         raise TypeError(
             f"alert {name} must hold exactly {exact_len} values")
@@ -92,24 +115,30 @@ def _numeric_list(value, name, *, exact_len=None):
 def _build_payloads(alert, safe_id: str, safe_channel: str):
     """Validate everything and build all payload bytes up front —
     junk raises here, before the outbox is even created."""
-    text = getattr(alert, "text", None)
+    text = _safe(alert, "text", None)
     if not isinstance(text, str):
         raise TypeError("alert text is not a string")
+    if len(text) > _MAX_TEXT_CHARS:
+        raise TypeError("alert text is oversized")
     text = clean_multiline_text(text)
-    chart = getattr(alert, "chart_png", b"")
+    chart = _safe(alert, "chart_png", b"")
     if chart is None:
         chart = b""
     if not isinstance(chart, (bytes, bytearray, memoryview)):
         raise TypeError("alert chart_png is not bytes")
     chart = bytes(chart)
-    factors = getattr(alert, "factors", None)
+    if len(chart) > _MAX_CHART_BYTES:
+        raise TypeError("alert chart_png is oversized")
+    factors = _safe(alert, "factors", None)
     if not isinstance(factors, (list, tuple)) or any(
             not isinstance(f, str) for f in factors):
         raise TypeError("alert factors is not a list/tuple of strings")
-    bar_index = exact_int(getattr(alert, "bar_index", None))
+    if len(factors) > _MAX_FACTORS:
+        raise TypeError("alert factors holds too many values")
+    bar_index = exact_int(_safe(alert, "bar_index", None))
     if bar_index is not None and abs(bar_index) > 10 ** 18:
         bar_index = None
-    timestamp = getattr(alert, "timestamp", None)
+    timestamp = _safe(alert, "timestamp", None)
     if isinstance(timestamp, str):
         stamp = single_line_text(timestamp, "", 200) or None
     elif callable(getattr(timestamp, "isoformat", None)):
@@ -123,28 +152,30 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
         stamp = number
     meta = {
         "alert_id": safe_id,
-        "instrument": _meta_text(getattr(alert, "instrument", None)),
-        "mode": _meta_text(getattr(alert, "mode", None)),
-        "direction": direction_value(getattr(alert, "direction", None)),
-        "kind": _meta_text(getattr(alert, "kind", None)),
-        "score": _meta_number(getattr(alert, "score", None)),
-        "is_golden": getattr(alert, "is_golden", None) is True,
-        "entry_ref": _meta_number(getattr(alert, "entry_ref", None)),
+        "instrument": _meta_text(_safe(alert, "instrument", None)),
+        "mode": _meta_text(_safe(alert, "mode", None)),
+        "direction": direction_value(_safe(alert, "direction", None)),
+        "kind": _meta_text(_safe(alert, "kind", None)),
+        "score": _meta_number(_safe(alert, "score", None)),
+        "is_golden": _safe(alert, "is_golden", None) is True,
+        "entry_ref": _meta_number(_safe(alert, "entry_ref", None)),
         "entry_zone": _numeric_list(
-            getattr(alert, "entry_zone", None), "entry_zone",
+            _safe(alert, "entry_zone", None), "entry_zone",
             exact_len=2),
         "invalidation": _meta_number(
-            getattr(alert, "invalidation", None)),
+            _safe(alert, "invalidation", None)),
         "targets": _numeric_list(
-            getattr(alert, "targets", None), "targets"),
+            _safe(alert, "targets", None), "targets"),
         "factors": [single_line_text(f, "", 500) for f in factors],
         "bar_index": bar_index,
         "timestamp": stamp,
         "forecast_note": _meta_text(
-            getattr(alert, "forecast_note", None)),
+            _safe(alert, "forecast_note", None)),
     }
     meta_bytes = json.dumps(meta, indent=2, allow_nan=False).encode(
         "utf-8")
+    if len(meta_bytes) > _MAX_META_BYTES:
+        raise TypeError("alert meta is oversized")
     txt_bytes = (
         f"[OFFLINE OUTBOX — {safe_channel} alert NOT sent: no "
         f"credentials configured]\n\n{text}\n").encode()
@@ -177,11 +208,18 @@ def write_alert(outbox_dir: str | Path, alert: Alert,
     if out is None:
         raise ValueError(f"outbox dir {outbox_dir!r} is not a usable path")
     safe_id = safe_filename_component(
-        getattr(alert, "alert_id", None), "alert", 100)
+        _safe(alert, "alert_id", None), "alert", 100)
     safe_channel = safe_filename_component(channel, "channel", 32)
-    meta, meta_bytes, txt_bytes, chart, text = _build_payloads(
-        alert, safe_id, safe_channel)
+    payloads = _build_payloads(alert, safe_id, safe_channel)
+    # Preflight + write are one critical section: concurrent
+    # same-id writes cannot both pass preflight on an empty slot
+    # and silently overwrite each other.
+    with _WRITE_LOCK:
+        return _write_alert_locked(out, safe_id, safe_channel, payloads)
 
+
+def _write_alert_locked(out, safe_id, safe_channel, payloads):
+    meta, meta_bytes, txt_bytes, chart, text = payloads
     try:
         out.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -205,21 +243,39 @@ def write_alert(outbox_dir: str | Path, alert: Alert,
             raise ValueError(
                 f"outbox target {path.name} is not a regular file")
 
-    def _existing(path: Path) -> bytes | None:
-        return path.read_bytes() if path.exists() else None
+    def _size(path: Path) -> int | None:
+        try:
+            return path.stat().st_size if path.exists() else None
+        except OSError:
+            return None
 
-    existing_txt = _existing(txt_path)
+    _mismatch = object()
+
+    def _existing(path: Path, expected_len: int):
+        """Existing bytes only when the size can possibly match —
+        an oversized planted file is a conflict, never read whole.
+        Size mismatch returns a unique sentinel (never bytes a
+        crafted chart could equal)."""
+        size = _size(path)
+        if size is None:
+            return None
+        if size != expected_len:
+            return _mismatch
+        return path.read_bytes()
+
+    existing_txt = _existing(txt_path, len(txt_bytes))
     if existing_txt is not None and existing_txt != txt_bytes:
         raise FileExistsError(
             f"outbox already holds a different alert as {safe_id} "
             f"({txt_path.name}); refusing to overwrite")
-    existing_png = _existing(png_path)
+    existing_png = _existing(png_path, len(chart))
     if existing_png is not None and existing_png != chart:
         raise FileExistsError(
             f"outbox already holds a different chart as {safe_id} "
             f"({png_path.name}); refusing to overwrite")
     # Other channels' files for this id must tell the same story —
     # this is what catches a corrupt/missing meta hiding a conflict.
+    expected_body = (text + "\n").encode("utf-8")
     for other in out.iterdir():
         if other in (png_path, txt_path, meta_path):
             continue
@@ -230,38 +286,54 @@ def write_alert(outbox_dir: str | Path, alert: Alert,
                 f"outbox entry {other.name} for {safe_id} is not a "
                 "regular file; refusing to guess")
         if other.suffix == ".txt":
+            # Header + blank line + body: size must be in range
+            # before the file is read at all.
+            size = _size(other)
+            if size is None or not (
+                    len(expected_body) <= size
+                    <= len(expected_body) + 512):
+                raise FileExistsError(
+                    f"outbox already holds a different alert as "
+                    f"{safe_id} ({other.name}); refusing to overwrite")
             body = other.read_bytes().split(b"\n\n", 1)
-            if len(body) != 2 or body[1] != (text + "\n").encode(
-                    "utf-8"):
+            if len(body) != 2 or body[1] != expected_body:
                 raise FileExistsError(
                     f"outbox already holds a different alert as "
                     f"{safe_id} ({other.name}); refusing to overwrite")
         elif other.suffix == ".png" and (
-                not chart or other.read_bytes() != chart):
+                not chart or _existing(other, len(chart)) != chart):
             raise FileExistsError(
                 f"outbox already holds a different chart as "
                 f"{safe_id} ({other.name}); refusing to overwrite")
 
-    existing_meta = _existing(meta_path)
+    meta_size = _size(meta_path)
     meta_state = "absent"
-    if existing_meta is not None:
-        try:
-            parsed = json.loads(
-                existing_meta.decode("utf-8"),
-                parse_constant=lambda c: (_ for _ in ()).throw(
-                    ValueError(c)))
-        except (ValueError, UnicodeDecodeError):
-            parsed = None
-        if isinstance(parsed, dict) and parsed == meta:
-            meta_state = "current"
-        elif isinstance(parsed, dict):
-            raise FileExistsError(
-                f"outbox meta for {safe_id} describes a different "
-                "alert; refusing to overwrite")
-        else:
-            # Corrupt meta, but txt/png/other channels all agree
-            # with this alert (checked above): replace it honestly.
+    if meta_size is not None:
+        if meta_size > _MAX_META_BYTES:
+            # Oversized meta: never read/parsed whole.  Txt/png/
+            # other channels already agreed above, so it is
+            # corrupt and replaced, like any corrupt meta.
             meta_state = "corrupt"
+        else:
+            existing_meta = meta_path.read_bytes()
+            try:
+                parsed = json.loads(
+                    existing_meta.decode("utf-8"),
+                    parse_constant=lambda c: (_ for _ in ()).throw(
+                        ValueError(c)))
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                # Deeply nested corrupt meta once crashed the
+                # write with RecursionError instead of the
+                # corrupt-meta replacement path.
+                parsed = None
+            if isinstance(parsed, dict) and parsed == meta:
+                meta_state = "current"
+            elif isinstance(parsed, dict):
+                raise FileExistsError(
+                    f"outbox meta for {safe_id} describes a different "
+                    "alert; refusing to overwrite")
+            else:
+                meta_state = "corrupt"
 
     written: list[Path] = []
     if chart and existing_png is None:

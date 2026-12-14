@@ -556,9 +556,9 @@ def test_narrator_score_exact_clamped_huge_floor():
         "Signal fired — see the backing below."
     assert "80" not in narrate({"direction": 0, "score": "80",
                                  "factors": []})
-    assert "score 100" in narrate({"direction": 0, "score": 250,
+    assert "score" not in narrate({"direction": 0, "score": 250,
                                     "factors": []})
-    assert "score 0" in narrate({"direction": 0, "score": -5,
+    assert "score" not in narrate({"direction": 0, "score": -5,
                                   "factors": []})
     out = narrate({"direction": 0, "score": HUGE, "factors": []})
     assert out == "Signal fired — see the backing below."

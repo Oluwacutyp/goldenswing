@@ -26,8 +26,10 @@ import json
 import math
 import os
 import re
+import struct
 import tempfile
 import zipfile
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -50,11 +52,43 @@ _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 #: PNG signature start.  Anything else packed as desk.png is a
 #: corrupt draft image on Devon's side (GIF/HTML/junk bytes
 #: sailed through as a "card" before).
-_PNG_MAGIC = b"\x89PNG"
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 #: Desk card bounds: a real card PNG is well under this; an
 #: unbounded blob is a memory/zip bomb, not a card.
 MAX_PNG_BYTES = 20 * 1024 * 1024
 MAX_CAPTION_CHARS = 8192
+
+
+def _valid_png(png: bytes) -> bool:
+    """Structural PNG: signature, IHDR first (13 bytes, positive
+    dimensions, good CRC), chunk lengths inside the buffer, and
+    IEND exactly at the end — no trailing payload.  A magic
+    prefix on junk is not a card."""
+    if len(png) < 8 + 25 + 12 or not png.startswith(_PNG_MAGIC):
+        return False
+    pos = 8
+    first = True
+    while pos + 12 <= len(png):
+        (length,) = struct.unpack(">I", png[pos:pos + 4])
+        kind = png[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > len(png) or not kind.isalpha():
+            return False
+        data = png[pos + 8:pos + 8 + length]
+        (crc,) = struct.unpack(">I", png[pos + 8 + length:end])
+        if zlib.crc32(kind + data) & 0xFFFFFFFF != crc:
+            return False
+        if first:
+            if kind != b"IHDR" or length != 13:
+                return False
+            width, height = struct.unpack(">II", data[:8])
+            if width == 0 or height == 0:
+                return False
+            first = False
+        if kind == b"IEND":
+            return length == 0 and end == len(png)
+        pos = end
+    return False
 
 
 def _valid_day(day) -> str:
@@ -122,6 +156,10 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             datetime.now(timezone.utc).date() + timedelta(days=2):
         raise ValueError(
             f"desk bundle day {day!r} is in the future")
+    if date.fromisoformat(day) < \
+            datetime.now(timezone.utc).date() - timedelta(days=366):
+        raise ValueError(
+            f"desk bundle day {day!r} is ancient/stale")
     if not isinstance(png, (bytes, bytearray, memoryview)) \
             or not len(png):
         raise ValueError("desk bundle png is not non-empty bytes")
@@ -130,9 +168,10 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             f"desk bundle png is {len(png)} bytes, over the "
             f"{MAX_PNG_BYTES}-byte card cap")
     png = bytes(png)
-    if not png.startswith(_PNG_MAGIC):
+    if not _valid_png(png):
         raise ValueError(
-            "desk bundle png does not carry the PNG signature")
+            "desk bundle png is not a structurally valid PNG "
+            "(signature/IHDR/IEND)")
     if not isinstance(caption, str):
         raise TypeError("desk bundle caption is not a string")
     if len(caption) > MAX_CAPTION_CHARS:
@@ -148,6 +187,9 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     if not isinstance(out_dir, (str, Path)) or not str(out_dir).strip():
         raise ValueError(f"desk bundle out_dir {out_dir!r} unusable")
     out_dir = Path(out_dir)
+    if out_dir.is_symlink():
+        raise ValueError(
+            "desk bundle out_dir is a symlink; refusing to follow it")
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:

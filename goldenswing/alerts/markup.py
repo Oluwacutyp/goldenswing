@@ -39,6 +39,7 @@ contain every source line exactly once.
 from __future__ import annotations
 
 import html
+import numbers
 import re
 from typing import NamedTuple
 
@@ -67,11 +68,15 @@ _DETAIL_LINES = (
     "retrain accrual:",
 )
 
-_CODE_RE = re.compile(r"`([^`\n]+)`")
-_BOLD_RE = re.compile(r"\*\*([^*`\n]+)\*\*")
-
-
-_UNCLEAN_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]")
+_SPAN_RE = re.compile(r"\*\*([^*`\n]+)\*\*|`([^`\n]+)`")
+# C0 (except tab/newline), DEL + C1, bidi controls/isolates,
+# Zl/Zp line/paragraph separators, BOM/soft-hyphen, lone
+# surrogates: none may ride into a Telegram message (bidi
+# spoofing / fake line breaks / transport poison).
+_UNCLEAN_RE = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u180e"
+    "\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069"
+    "\ufeff\ud800-\udfff]")
 
 
 def _clean_text(text) -> str:
@@ -103,13 +108,16 @@ def _sane_limit(limit, default: int = MESSAGE_LIMIT,
     128 silently returned 4096-char chunks for a 17/100 limit,
     breaking its ``<= limit`` contract and the chunk_text
     behavior-identical fold pin)."""
-    if isinstance(limit, bool):
+    # Exact int only (4096.9 / "4096" / True are junk, not a
+    # limit) and capped at Telegram's hard limit: a 10**30 limit
+    # once produced parts Telegram refuses whole.
+    if isinstance(limit, bool) or not isinstance(
+            limit, numbers.Integral):
         return default
-    try:
-        value = int(limit)
-    except (TypeError, ValueError, OverflowError):
+    value = int(limit)
+    if value < floor:
         return default
-    return value if value >= floor else default
+    return min(value, MESSAGE_LIMIT)
 
 
 def escape_html(text: str) -> str:
@@ -190,16 +198,25 @@ def _detail_child_flags(lines: list[str]) -> list[bool]:
 
 def _render_line(line: str, *, header: bool) -> str:
     """One plain line -> HTML: ``**bold**`` spans become ``<b>``,
-    backtick spans become ``<code>``, headers wrap the whole line
-    in ``<b>``.  Bold runs first so the markers are consumed before
-    code spans; a bold span never contains a backtick (excluded by
-    the pattern), and neither marker survives into the output as
-    literal text."""
-    out = escape_html(line)
-    if "**" in out:
-        out = _BOLD_RE.sub(r"<b>\1</b>", out)
-    if "`" in out:
-        out = _CODE_RE.sub(r"<code>\1</code>", out)
+    backtick spans become ``<code>`` with literal content (never
+    ``<code><b>`` nesting), headers wrap the whole line in
+    ``<b>``."""
+    # Tokenise spans left-to-right: code content is LITERAL (a
+    # ** inside backticks stays text — <code><b> nesting is
+    # invalid Telegram HTML), bold content likewise carries no
+    # nested spans.  Unpaired markers stay literal text.
+    parts: list[str] = []
+    pos = 0
+    for match in _SPAN_RE.finditer(line):
+        parts.append(escape_html(line[pos:match.start()]))
+        if match.group(1) is not None:
+            parts.append(f"<b>{escape_html(match.group(1))}</b>")
+        else:
+            parts.append(
+                f"<code>{escape_html(match.group(2))}</code>")
+        pos = match.end()
+    parts.append(escape_html(line[pos:]))
+    out = "".join(parts)
     if header:
         out = f"<b>{out}</b>"
     return out
@@ -211,9 +228,6 @@ def _escaped_len(text: str) -> int:
     ESCAPED form — a 4,000-ampersand line once rendered to a
     single 20,000-char part Telegram refuses whole."""
     return len(escape_html(text))
-
-
-_SPAN_RE = re.compile(r"\*\*([^*`\n]+)\*\*|`([^`\n]+)`")
 
 
 def _char_cost(ch: str) -> int:

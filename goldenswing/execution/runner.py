@@ -586,7 +586,7 @@ class LiveRunner:
                 else self.cfg.auto_execute:
             self.registry.dispatch(
                 make_callback_data(AlertAction.EXECUTE, alert.alert_id),
-                self._alerts)
+                self._alerts, owner_ok=True)
         return alert
 
     @staticmethod
@@ -672,7 +672,7 @@ class LiveRunner:
                 n_alerts += 1
                 if self.cfg.auto_execute:
                     # risk -> executor (via the callback handler path)
-                    self.registry.dispatch(alert.alert_id, "EXECUTE")
+                    self.registry.dispatch(make_callback_data(AlertAction.EXECUTE, alert.alert_id), self._alerts, owner_ok=True)
                     n_exec += 1
         perf = self.journal.performance().aggregate()
         return {
@@ -1799,7 +1799,8 @@ class LiveRunner:
                           "text": "not authorized"})
                     continue
                 result = self.registry.dispatch(query.get("data", ""),
-                                                self._alerts)
+                                                self._alerts,
+                                                owner_ok=True)
                 _api("answerCallbackQuery",
                      {"callback_query_id": query.get("id", ""),
                       "text": (result.message or "")[:200]})

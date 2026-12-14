@@ -52,33 +52,227 @@ from typing import Callable
 
 from .bundle import (BUNDLE_MANIFEST_NAME, bundle_manifest_bytes,
                      bytes_member)
+from .callbacks import _redact_text, _safe_exc
+from .markup import _clean_text
 
 _log = logging.getLogger(__name__)
 
 #: name -> (description, handler).  Populated by @command.
 COMMANDS: dict[str, tuple[str, Callable]] = {}
 
+#: A reachable Telegram command name: ``/`` + 1-32 lowercase
+#: letters/digits/underscore (the Bot API command shape).  Dispatch
+#: lowercases the typed name, so a registered ``/Status`` or
+#: ``/sta tus`` could never be reached — registration normalizes
+#: case/whitespace and refuses anything still unreachable.
+_COMMAND_NAME_RE = re.compile(r"^/[a-z0-9_]{1,32}$")
+
+
+def _normalize_command_name(name) -> str | None:
+    """Canonical ``/name`` for a registry key, else None.
+
+    Strips whitespace, supplies a missing slash, lowercases —
+    then the result must be a reachable Telegram command name."""
+    if not isinstance(name, str):
+        return None
+    text = name.strip().lower()
+    if text and not text.startswith("/"):
+        text = "/" + text
+    return text if _COMMAND_NAME_RE.match(text) else None
+
 
 def command(name: str, description: str):
-    """Register a ``/command`` handler.  See module docstring."""
-    if not name.startswith("/"):
-        raise ValueError(f"command name must start with '/': {name!r}")
+    """Register a ``/command`` handler.  See module docstring.
+
+    The name normalizes (``" /Status "`` -> ``/status``);
+    unreachable names and duplicate registrations refuse loudly
+    instead of silently shadowing a live handler."""
+    normalized = _normalize_command_name(name)
+    if normalized is None:
+        raise ValueError(
+            f"unreachable command name: {str(name)[:64]!r} "
+            f"(want /[a-z0-9_]{{1,32}})")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError(
+            f"command {normalized} needs a description for /help")
+    desc = _clean_text(description).strip()[:200]
 
     def deco(fn: Callable) -> Callable:
-        COMMANDS[name] = (description, fn)
+        if not callable(fn):
+            raise TypeError(
+                f"command {normalized} handler is not callable")
+        if normalized in COMMANDS:
+            raise ValueError(
+                f"duplicate command registration: {normalized}")
+        COMMANDS[normalized] = (desc, fn)
         return fn
 
     return deco
 
 
+#: Reply bounds.  Text may legitimately run long (the sender
+#: splits / live-pages it), so the cap is a runaway guard, not a
+#: message limit; captions ride Telegram's hard 1024 cap.
+_RESULT_TEXT_MAX = 100_000
+_RESULT_CAPTION_MAX = 1024
+
+
+def _bounded_clean(value, limit: int) -> str:
+    cleaned = _clean_text(value)
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit - 1] + "…"
+    return cleaned
+
+
+def _clean_reply_markup(markup) -> dict | None:
+    """A sendable inline keyboard or None.
+
+    Junk shapes and buttons Telegram would refuse (non-str text,
+    callback_data over the 64-byte cap or unsendable) drop out —
+    one bad button must not make the API refuse the WHOLE reply."""
+    if not isinstance(markup, dict):
+        return None
+    if "inline_keyboard" not in markup and "keyboard" in markup:
+        # Persistent reply keyboard (the /start menu): text-only
+        # buttons plus boolean flags.
+        rows = markup.get("keyboard")
+        if not isinstance(rows, list):
+            return None
+        clean_rows = []
+        for row in rows[:100]:
+            if not isinstance(row, list):
+                continue
+            clean_row = []
+            for btn in row[:8]:
+                if isinstance(btn, str):
+                    btn = {"text": btn}
+                if not isinstance(btn, dict):
+                    continue
+                text = btn.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                clean_btn = {"text": _bounded_clean(text, 64)}
+                if btn.get("style") in ("danger", "primary", "success"):
+                    clean_btn["style"] = btn["style"]
+                clean_row.append(clean_btn)
+            if clean_row:
+                clean_rows.append(clean_row)
+        if not clean_rows:
+            return None
+        out = {"keyboard": clean_rows}
+        for flag in ("resize_keyboard", "one_time_keyboard",
+                     "is_persistent"):
+            if isinstance(markup.get(flag), bool):
+                out[flag] = markup[flag]
+        return out
+    rows = markup.get("inline_keyboard")
+    if not isinstance(rows, list):
+        return None
+    clean_rows = []
+    for row in rows[:100]:
+        if not isinstance(row, list):
+            continue
+        clean_row = []
+        for btn in row[:8]:
+            if not isinstance(btn, dict):
+                continue
+            text = btn.get("text")
+            data = btn.get("callback_data")
+            if not isinstance(text, str) or not text.strip() \
+                    or not isinstance(data, str) or not data:
+                continue
+            try:
+                if len(data.encode("utf-8")) > 64:
+                    continue
+            except UnicodeEncodeError:
+                continue
+            clean_btn = {"text": _bounded_clean(text, 64),
+                         "callback_data": data}
+            style = btn.get("style")
+            if style in ("danger", "primary", "success"):
+                clean_btn["style"] = style
+            clean_row.append(clean_btn)
+        if clean_row:
+            clean_rows.append(clean_row)
+    return {"inline_keyboard": clean_rows} if clean_rows else None
+
+
 @dataclass
 class CommandResult:
-    """What the runner sends back for one command."""
+    """What the runner sends back for one command.
+
+    Fields validate/normalize on construction: text/caption are
+    cleaned of unsendable characters and bounded, document is a
+    non-empty str/Path, photo is bytes, markup is a sendable
+    keyboard.  An empty or invalid result becomes a NAMED
+    failure text — a command never answers with silence because
+    its handler produced junk."""
     text: str | None = None
     document: str | Path | None = None   # sent via sendDocument
     photo: bytes | None = None           # sent via sendPhoto (MT5 seam)
     caption: str | None = None
     reply_markup: dict | None = None     # inline keyboard, if any
+
+    def __post_init__(self) -> None:
+        problems: list[str] = []
+        if self.text is not None and not isinstance(self.text, str):
+            problems.append(
+                f"invalid text ({type(self.text).__name__})")
+            self.text = None
+        if isinstance(self.text, str):
+            self.text = _bounded_clean(self.text, _RESULT_TEXT_MAX)
+            if not self.text.strip():
+                self.text = None
+        if self.caption is not None \
+                and not isinstance(self.caption, str):
+            problems.append(
+                f"invalid caption ({type(self.caption).__name__})")
+            self.caption = None
+        if isinstance(self.caption, str):
+            self.caption = _bounded_clean(
+                self.caption, _RESULT_CAPTION_MAX)
+            if not self.caption.strip():
+                self.caption = None
+        if self.document is not None:
+            doc = self.document
+            if isinstance(doc, Path):
+                doc = str(doc)
+            if not isinstance(doc, str) or not doc.strip() \
+                    or "\x00" in doc \
+                    or _clean_text(doc) != doc:
+                problems.append(
+                    f"invalid document ({type(self.document).__name__})")
+                self.document = None
+            # A valid Path stays a Path; a valid str stays a str.
+        if self.photo is not None:
+            if isinstance(self.photo, (bytearray, memoryview)):
+                self.photo = bytes(self.photo)
+            if not isinstance(self.photo, bytes) or not self.photo:
+                problems.append(
+                    f"invalid photo ({type(self.photo).__name__})")
+                self.photo = None
+        if self.reply_markup is not None:
+            cleaned_markup = _clean_reply_markup(self.reply_markup)
+            if cleaned_markup is None:
+                problems.append("invalid reply_markup")
+            self.reply_markup = cleaned_markup
+        if self.text is None and self.document is None \
+                and self.photo is None:
+            if self.caption is not None and not problems:
+                # Caption-only: the content still arrives, as text.
+                self.text, self.caption = self.caption, None
+            elif problems:
+                self.text = ("⚠️ command failed: invalid result ("
+                             + "; ".join(problems)
+                             + ") — nothing was sent")
+                self.caption = None
+            else:
+                self.text = ("⚠️ command produced no reply "
+                             "(empty result) — nothing was sent")
+        elif problems:
+            note = ("⚠️ part of the reply was invalid and dropped ("
+                    + "; ".join(problems) + ")")
+            self.text = f"{note}\n{self.text}" if self.text else note
 
 
 @dataclass
@@ -114,9 +308,59 @@ class CommandContext:
 # ➖ for empty states, ✅/❌/⚠️ for status, and an explicit next-action
 # CTA at the end.  Facts are unchanged — only presentation.
 
+def _finite_float(value) -> float | None:
+    """A finite float, else None.  Bools, junk, NaN/inf and
+    overflow-magnitude ints (``float(10**400)`` raises
+    OverflowError, not ValueError) are all unknown."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _single_line(value, limit: int = 300) -> str:
+    """One sanitized line: unsendable characters drop, whitespace
+    (newlines included) folds to single spaces, backticks are
+    neutralized, and the result is bounded — a dynamic value can
+    never forge extra reply lines or break a code span."""
+    if not isinstance(value, str):
+        try:
+            value = str(value)
+        except Exception:  # noqa: BLE001 — hostile __str__
+            return "unknown"
+    text = " ".join(_clean_text(value).split())
+    text = text.replace("`", "'")
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    return text
+
+
+def _ascii_digits_value(token, cap: int) -> int | None:
+    """Value of an ASCII-digit token, clamped at ``cap``.
+
+    None for anything else: non-ASCII digits (Arabic-Indic,
+    fullwidth, superscripts — ``str.isdigit`` accepts them and
+    ``int`` then crashes or silently parses a spelling Telegram
+    never sends), signs, underscores.  The magnitude is judged
+    by significant-digit count, so a 5000-digit token clamps
+    instead of tripping Python's int-string digit cap."""
+    if not isinstance(token, str) or not token \
+            or not all("0" <= c <= "9" for c in token):
+        return None
+    digits = token.lstrip("0")
+    if not digits:
+        return 0
+    if len(digits) > len(str(cap)):
+        return cap
+    return min(int(digits), cap)
+
+
 def fmt_section(emoji: str, title: str) -> str:
     """One emoji section header, e.g. ``📊 MT5 ENGINE STATUS``."""
-    return f"{emoji} {title}"
+    return f"{_single_line(emoji, 16)} {_single_line(title, 120)}"
 
 
 def fmt_none() -> str:
@@ -126,11 +370,8 @@ def fmt_none() -> str:
 
 def fmt_r(r: float) -> str:
     """An R multiple with a sign-coloured marker."""
-    try:
-        r = float(r)
-    except (TypeError, ValueError):
-        return "⚪ R unknown"
-    if not math.isfinite(r):
+    r = _finite_float(r)
+    if r is None:
         return "⚪ R unknown"
     if r > 0:
         return f"🟢 {r:+.2f}R"
@@ -143,12 +384,12 @@ def fmt_pnl(pnl: float | None, unknown: int = 0) -> str:
     """A money P&L with a sign-coloured marker.  ``unknown`` is
     the count of trades whose PnL is unknown and excluded from
     the sum — named, never silently zeroed."""
-    try:
-        pnl = float(pnl) if pnl is not None else None
-    except (TypeError, ValueError):
-        pnl = None
-    if pnl is None or not math.isfinite(pnl):
+    pnl = _finite_float(pnl)
+    if pnl is None:
         return "⚪ PnL unknown"
+    if isinstance(unknown, bool) or not isinstance(unknown, int) \
+            or unknown < 0:
+        unknown = 0
     suffix = (f" (+{unknown} PnL unknown, excluded)"
               if unknown else "")
     if pnl > 0:
@@ -161,22 +402,30 @@ def fmt_pnl(pnl: float | None, unknown: int = 0) -> str:
 def fmt_code(value) -> str:
     """A value in monospace backticks (`` `4,176.4` ``).
 
-    None / NaN / inf are unknown, never rendered as values."""
-    if value is None or (isinstance(value, float)
-                         and not math.isfinite(value)):
+    None / NaN / inf are unknown, never rendered as values.
+    The value is single-lined, backtick-neutralized and bounded:
+    a journal/config string carrying newlines or backticks can
+    neither forge reply lines nor break out of the code span,
+    and a huge int (``str`` raises past the digit cap) renders
+    as unknown instead of crashing the reply."""
+    if value is None or isinstance(value, bool):
         return "`unknown`"
-    return f"`{value}`"
+    if isinstance(value, float) and not math.isfinite(value):
+        return "`unknown`"
+    if isinstance(value, int) and abs(value) >= 10 ** 30:
+        return "`unknown`"
+    text = _single_line(value, 500)
+    return f"`{text}`" if text else "`unknown`"
 
 
 def fmt_progress(frac: float, width: int = 10) -> str:
     """A text progress bar: ``▓▓▓▓▓░░░░░ 50%``."""
-    try:
-        frac = float(frac)
-    except (TypeError, ValueError):
-        frac = 0.0
-    if not math.isfinite(frac):
+    frac = _finite_float(frac)
+    if frac is None:
         frac = 0.0
     frac = max(0.0, min(1.0, frac))
+    if isinstance(width, bool):
+        width = 10
     try:
         width = int(width)
     except (TypeError, ValueError, OverflowError):
@@ -194,7 +443,9 @@ def fmt_next_cta(*commands: str) -> str:
     next actions as inline buttons instead (``fmt_next_keyboard``);
     no MT5 handler may append this text line anymore.
     """
-    return "\n➡️ Next: " + " • ".join(commands)
+    shown = [_single_line(c, 64) for c in commands
+             if isinstance(c, str) and c.strip()]
+    return "\n➡️ Next: " + " • ".join(shown)
 
 
 def _next_command(cmd: str) -> str:
@@ -222,7 +473,9 @@ def next_button_rows(*commands: str, back: bool = True) -> list:
     for cmd in commands:
         if not isinstance(cmd, str) or not cmd.strip():
             continue
-        nxt = _next_command(cmd)
+        nxt = _normalize_command_name(_next_command(cmd))
+        if nxt is None:
+            continue
         # Telegram caps callback_data at 64 bytes; an over-long
         # button makes the API refuse the WHOLE message.  A lone
         # surrogate cannot encode at all — same refusal.
@@ -274,17 +527,15 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
       terminal itself is connected: connected-but-not-quoting is
       not an OK feed.
     """
-    fs = fs or {}
+    fs = fs if isinstance(fs, dict) else {}
+    label = _single_line(label, 64) or "feed"
     if tick_state == "closed_expected" and fs.get("ok"):
         line = (f"{label}: OK ✅ (MT5 terminal connected) · market "
                 f"CLOSED — quotes paused, expected")
     elif tick_state in ("stale", "no_ticks") and fs.get("ok"):
-        try:
-            _age = float(tick_age_s)
-        except (TypeError, ValueError):
-            _age = None
+        _age = _finite_float(tick_age_s)
         age = (f"{_age:.0f}s ago"
-               if _age is not None and math.isfinite(_age)
+               if _age is not None and _age >= 0
                else "never")
         why = ("market open" if market_open
                else "market state unverified")
@@ -294,15 +545,12 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
     elif fs.get("ok"):
         line = f"{label}: OK ✅ (MT5 terminal connected)"
     else:
-        line = (f"{label}: STALE ⚠️ — "
-                f"{fs.get('reason', 'no status yet')}")
+        reason = _single_line(fs.get("reason") or "no status yet", 300)
+        line = f"{label}: STALE ⚠️ — {reason}"
     if last_bar_time:
         line += f" · last bar {fmt_code(last_bar_time)}"
-    try:
-        _price = float(last_price) if last_price is not None else None
-    except (TypeError, ValueError):
-        _price = None
-    if _price is not None and math.isfinite(_price) and _price:
+    _price = _finite_float(last_price)
+    if _price is not None and _price:
         line += f" · last price {fmt_code(f'{_price:,.1f}')}"
     return line
 
@@ -448,6 +696,34 @@ def _sub_id(container, key: str) -> str | None:
     return _valid_tg_id(sub.get("id"))
 
 
+def _authority_junk(container) -> bool:
+    """True when a message/query carries a sender shape that can
+    never be the owner acting as himself:
+
+    - ``sender_chat`` present — the message was sent ON BEHALF OF
+      a chat (anonymous admin / channel post), so ``from`` does
+      not name the human who typed it;
+    - ``from.is_bot`` set (anything but exactly False/absent) —
+      a bot account never commands the engine, owner id or not.
+    """
+    if not isinstance(container, dict):
+        return True
+    if container.get("sender_chat") is not None:
+        return True
+    sender = container.get("from")
+    return isinstance(sender, dict) and "is_bot" in sender \
+        and sender.get("is_bot") is not False
+
+
+def _chat_type(container) -> str | None:
+    """The ``chat.type`` of a message dict, None when absent/junk."""
+    chat = container.get("chat") if isinstance(container, dict) else None
+    if not isinstance(chat, dict):
+        return None
+    ctype = chat.get("type")
+    return ctype if isinstance(ctype, str) and ctype else None
+
+
 def _is_owner(update: dict, owner_chat_id: str | int | None,
               owner_user_id: str | int | None = None) -> bool:
     """Owner check for a message update.
@@ -460,6 +736,8 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
     or junk ids (see :func:`_valid_tg_id`) = nobody.
     """
     msg = _msg_of(update)
+    if _authority_junk(msg):
+        return False
     user = _valid_tg_id(owner_user_id)
     if user is not None and int(user) > 0:
         return _sub_id(msg, "from") == user
@@ -476,6 +754,12 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
     # Positive chat id = the owner's 1:1 DM (only he can write
     # there); an update NAMING a different sender is junk and
     # refused, a sender-less DM update is the owner by chat.
+    # Legacy mode trusts the CHAT, so a chat.type that is present
+    # must say "private" — a group/supergroup/channel type with
+    # a DM-shaped id is a crafted update, not his DM.
+    ctype = _chat_type(msg)
+    if ctype is not None and ctype != "private":
+        return False
     sender = _sub_id(msg, "from")
     return _sub_id(msg, "chat") == chat \
         and sender in (None, chat)
@@ -498,6 +782,10 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     query = update.get("callback_query") if isinstance(update, dict) else None
     if not isinstance(query, dict):
         return False
+    if _authority_junk(query):
+        # Tapper shape only: the button MESSAGE's from is the bot
+        # itself (is_bot=True on every real tap), never judged.
+        return False
     from_id = _sub_id(query, "from")
     user = _valid_tg_id(owner_user_id)
     if user is not None and int(user) > 0:
@@ -514,13 +802,22 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     msg = query.get("message")
     if not isinstance(msg, dict):
         return False
+    # Legacy trusts the chat: a present chat.type must be private.
+    ctype = _chat_type(msg)
+    if ctype is not None and ctype != "private":
+        return False
     return _sub_id(msg, "chat") == chat
 
 
-#: Commands whose reply carries account/journal substance: when
-#: the owner asks from a group, the reply goes to his DM, never
-#: the room (every member would read the journal/status).
-_SENSITIVE_COMMANDS = frozenset({"/db", "/harvest", "/status"})
+#: Commands whose reply may land in the asking chat: pure
+#: navigation with no account/journal/market substance.  EVERY
+#: other reply — known, unknown, malformed, handler error —
+#: goes to the owner's DM when his id is known: an allowlist
+#: cannot leak a future command's substance into a group the
+#: way the old sensitive-list (only /db /harvest /status) did
+#: for /trades, /position, /config, /health and friends.
+#: /marketread is NOT public: it renders the live engine read.
+_PUBLIC_COMMANDS = frozenset({"/help", "/start", "/menu"})
 
 #: Commands safe to run from an EDITED message: pure reads.  An
 #: edit re-delivers the message; a write/mutating command (pause,
@@ -565,12 +862,52 @@ class CommandRouter:
         # Never raised into dispatch; None = old silent behaviour.
         self.on_denied = on_denied
         self.registry = COMMANDS if registry is None else registry
+        # Registry keys must be reachable and unambiguous after
+        # normalization (``/Status`` / ``status`` both mean
+        # ``/status``): an unreachable key is a handler that can
+        # never run, a duplicate is one handler shadowing
+        # another.  The dict itself stays LIVE (the extension
+        # contract registers into COMMANDS after construction);
+        # dispatch resolves normalized keys against it.
+        if isinstance(self.registry, dict):
+            seen: dict[str, object] = {}
+            for key in self.registry:
+                normalized = _normalize_command_name(key)
+                if normalized is None:
+                    raise ValueError(
+                        f"unreachable command name in registry: "
+                        f"{str(key)[:64]!r}")
+                if normalized in seen:
+                    raise ValueError(
+                        f"duplicate command in registry: {normalized}")
+                seen[normalized] = key
         # Plain-text aliases for reply-keyboard menu buttons
         # (``"Status"`` -> ``"/status"``): button taps arrive as
         # ordinary message text, not slash commands.  Keys are
-        # matched case-insensitively; the owner check below still
-        # applies exactly as for slash commands.
-        self.aliases = {str(k).lower(): v for k, v in (aliases or {}).items()}
+        # stripped/case-folded/whitespace-folded; values strip to
+        # a reachable slash command (junk values drop — a menu
+        # button must never resolve to arbitrary text); a
+        # conflicting duplicate key refuses.  The owner check
+        # below still applies exactly as for slash commands.
+        self.aliases: dict[str, str] = {}
+        for key, value in (aliases or {}).items() \
+                if isinstance(aliases, dict) else ():
+            if not isinstance(key, str) or not isinstance(value, str):
+                continue
+            alias_key = " ".join(key.strip().lower().split())
+            target = value.strip()
+            target_name = _normalize_command_name(
+                target.split()[0] if target.split() else "")
+            if not alias_key or target_name is None:
+                continue
+            target_args = target.split()[1:]
+            target = target_name + (
+                " " + " ".join(target_args) if target_args else "")
+            if alias_key in self.aliases \
+                    and self.aliases[alias_key] != target:
+                raise ValueError(
+                    f"conflicting command alias: {alias_key!r}")
+            self.aliases[alias_key] = target
 
     def dispatch(self, update: dict, ctx: CommandContext
                  ) -> tuple[CommandResult | None, str | None]:
@@ -582,16 +919,19 @@ class CommandRouter:
         msg, edited = _msg_and_edited(update)
         raw_text = msg.get("text")
         text = raw_text.strip() if isinstance(raw_text, str) else ""
+        via_alias = False
         if not text.startswith("/"):
-            alias = self.aliases.get(text.lower())
+            alias = self.aliases.get(" ".join(text.lower().split()))
             if not isinstance(alias, str) or not alias:
                 return None, None
             text = alias
+            via_alias = True
         if not text.startswith("/"):
             return None, None
         parts = text.split()
         token, args = parts[0], parts[1:]
-        if "@" in token:
+        suffixed = "@" in token
+        if suffixed:
             # /cmd@OtherBot is addressed to another bot sharing
             # the chat — executing it here once ran /pause aimed
             # at a different bot.  A suffixed command runs ONLY
@@ -609,65 +949,79 @@ class CommandRouter:
         else:
             name = token
         name = name.lower()
+        chat_id = _sub_id(msg, "chat")
+        sender = _sub_id(msg, "from")
+
+        def _denied_trace() -> None:
+            # One journal line per gated-out command (via
+            # on_denied) so a mis-set owner id / refused shape
+            # never reads as silence.  Never raised into dispatch.
+            if self.on_denied is not None:
+                try:
+                    self.on_denied(chat_id, sender, text)
+                except Exception:  # noqa: BLE001 — denial hook never
+                    _log.debug("denied-command hook failed",
+                               exc_info=True)
+
         if edited and name not in _READ_ONLY_COMMANDS:
             # An edit re-delivers the message: read-only commands
             # may answer again, write/mutating ones must not
             # re-execute (a typo fix on /pause or /set is not a
             # second order).  Unknown commands fail closed too.
+            # The refusal still leaves its denied trace.
+            _denied_trace()
             return None, None
-        chat_id = _sub_id(msg, "chat")
         if not _is_owner(update, self.owner_chat_id,
                          self.owner_user_id):
             # Alert recipient /start (owner order 2026-12-12):
             # extra alert/signal recipients get a welcome so they
             # know delivery is armed; every other command stays
-            # silent and owner-gated.  Own DM only (chat id ==
-            # sender id): a recipient /start in a group must not
-            # make the bot announce itself to the room.
-            _sender = _sub_id(msg, "from")
-            if (name == "/start" and _sender is not None
-                    and chat_id == _sender
-                    and _sender in _alert_recipient_ids()):
+            # silent and owner-gated.  LITERAL, non-edited
+            # ``/start`` only (an alias tap, an edit re-delivery
+            # or a suffixed spelling must not re-trigger it),
+            # own DM only (chat id == sender id, private type
+            # when present), never on behalf of a chat / a bot.
+            ctype = _chat_type(msg)
+            if (name == "/start" and not edited and not via_alias
+                    and not suffixed and token == "/start"
+                    and not _authority_junk(msg)
+                    and (ctype is None or ctype == "private")
+                    and sender is not None
+                    and chat_id == sender
+                    and sender in _alert_recipient_ids()):
                 return CommandResult(text=(
                     "👋 You're connected to GoldenSwing alerts.\n"
                     "You'll receive trade alerts and signals here "
                     "as they fire.\n"
                     "This is a receive-only feed — commands are "
                     "owner-only.")), chat_id
-            # Gated out: never confirm we exist to the sender — but
-            # leave one journal line (via on_denied) so a mis-set
-            # owner chat/user id can never again read as silence.
-            if self.on_denied is not None:
-                try:
-                    self.on_denied(chat_id, _sender, text)
-                except Exception:  # noqa: BLE001 — denial hook never
-                    _log.debug("denied-command hook failed",
-                               exc_info=True)
+            _denied_trace()
             return None, None            # silent: never confirm we exist
-        # Sensitive replies go to the owner's DM, not the asking
-        # group, when his id is known (explicit user id, else a
-        # positive owner chat id IS his DM).  Unknown owner id
+        # Reply routing, inverted: ONLY the public navigation
+        # commands answer in the asking chat.  Everything else —
+        # known, unknown, malformed, handler error — goes to the
+        # owner's DM when his id is known (explicit user id, else
+        # a positive owner chat id IS his DM).  Unknown owner id
         # keeps the asking chat — there is nowhere safer known.
         reply_chat = chat_id
-        if name in _SENSITIVE_COMMANDS:
-            _user = _valid_tg_id(self.owner_user_id)
-            _chat = _valid_tg_id(self.owner_chat_id)
-            if _user is not None and int(_user) > 0:
+        if name not in _PUBLIC_COMMANDS:
+            _chat, _user, _source = effective_owner_gate(
+                self.owner_chat_id, self.owner_user_id)
+            if _user is not None:
                 reply_chat = _user
-            elif _chat is not None and int(_chat) > 0:
-                reply_chat = _chat
-        entry = self.registry.get(name) \
-            if isinstance(self.registry, dict) else None
+        entry = self._registry_entry(name)
         if entry is None:
-            # Echo bounded + sendable: a 5k-char / surrogate
-            # command name must not ride back whole.
-            from .markup import _clean_text
-            shown = _clean_text(name)[:64]
+            # Echo bounded + sendable + redacted: a 5k-char /
+            # surrogate / token-shaped command name must not ride
+            # back whole.
+            shown = _redact_text(_clean_text(name)[:64])
             return CommandResult(
                 text=f"unknown command {shown} — /help lists the commands."), \
                 reply_chat
         try:
             _desc, handler = entry
+            if not callable(handler):
+                raise TypeError("handler is not callable")
         except (TypeError, ValueError):
             return CommandResult(
                 text=f"{name} failed: registry entry is malformed"), \
@@ -675,15 +1029,8 @@ class CommandRouter:
         try:
             result = handler(ctx, args)
         except Exception as exc:         # a command never breaks the loop
-            # Bounded + sendable + token-free: a transport
-            # exception string can carry the bot-token URL.
-            import re as _re
-            from .markup import _clean_text
-            detail = _re.sub(r"/bot[^/\s]+/", "/bot<redacted>/",
-                             _clean_text(str(exc)))[:300]
             return CommandResult(
-                text=f"{name} failed: {type(exc).__name__}: {detail}"), \
-                reply_chat
+                text=f"{name} failed: {_safe_exc(exc)}"), reply_chat
         if not isinstance(result, CommandResult):
             # A handler returning junk once crashed the reply path
             # (result.text on a str) — name it, never silence.
@@ -692,6 +1039,22 @@ class CommandRouter:
                      f"{type(result).__name__}, not a CommandResult"), \
                 reply_chat
         return result, reply_chat
+
+    def _registry_entry(self, name: str):
+        """Registry entry for a normalized name, resolving keys
+        registered in a non-canonical spelling (``/Status``).
+        Ambiguous duplicates inserted after construction resolve
+        to None (unknown) rather than picking a shadow handler."""
+        if not isinstance(self.registry, dict):
+            return None
+        if name in self.registry:
+            # A second key normalizing to the same name shadows.
+            matches = [k for k in self.registry
+                       if _normalize_command_name(k) == name]
+            return self.registry[name] if len(matches) == 1 else None
+        matches = [k for k in self.registry
+                   if _normalize_command_name(k) == name]
+        return self.registry[matches[0]] if len(matches) == 1 else None
 
 
 # ------------------------------------------------------------------ helpers
@@ -785,9 +1148,14 @@ def _open_position_lines(ctx: CommandContext) -> list[str]:
 @command("/help", "list the commands")
 def _help(ctx: CommandContext, args: list[str]) -> CommandResult:
     lines = [fmt_section("📋", "GoldenSwing commands:"), ""]
-    for name in sorted(COMMANDS):
-        desc, _ = COMMANDS[name]
-        lines.append(f"`{name}` — {desc}")
+    for name in sorted(COMMANDS, key=str):
+        normalized = _normalize_command_name(name)
+        entry = COMMANDS[name]
+        if normalized is None or not isinstance(entry, (tuple, list)) \
+                or len(entry) != 2:
+            continue
+        lines.append(f"{fmt_code(normalized)} — "
+                     f"{_single_line(entry[0], 200)}")
     lines += ["", fmt_next_cta("/status", "/trades", "/health")]
     return CommandResult(text="\n".join(lines))
 
@@ -847,10 +1215,13 @@ def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
 @command("/trades", "last N paper trades with R multiples (default 5)")
 def _trades(ctx: CommandContext, args: list[str]) -> CommandResult:
     from goldenswing.execution.reporting import recent_trades
-    try:
-        n = max(1, min(20, int(args[0]))) if args else 5
-    except (ValueError, IndexError):
-        return CommandResult(text="usage: /trades [n]  (1–20)")
+    if args:
+        parsed = _ascii_digits_value(args[0], 20)
+        if parsed is None:
+            return CommandResult(text="usage: /trades [n]  (1–20)")
+        n = max(1, parsed)
+    else:
+        n = 5
     if ctx.journal is None:
         return CommandResult(text="no journal attached.")
     trades = recent_trades(ctx.journal, n)
@@ -872,30 +1243,67 @@ def _trades(ctx: CommandContext, args: list[str]) -> CommandResult:
 # lines the tolerant reader had to skip are counted on the card —
 # never a silent "records: 0" for a journal that merely hiccuped.
 
-def journal_summary(ctx: CommandContext):
-    """(count, bad_lines, last_record, error) for ctx.journal —
-    the count + last-record facts /health and /journal render,
-    WITHOUT loading the journal.
-
-    The journal's incremental index answers in O(1) when ready;
-    plainer journals fall back to :func:`read_journal_records`
-    and the count/last are derived from the loaded list.
-    """
+def _journal_size_bytes(ctx: CommandContext) -> int | None:
+    """On-disk journal size from whichever source knows it
+    (``size_bytes()``, the journal's path, ctx.journal_path);
+    None when no source can say.  Junk/negative/raising sources
+    are unknown, never a crash and never a fake zero."""
     journal = ctx.journal
-    if journal is None:
-        return None, 0, None, "no journal attached"
+    size = getattr(journal, "size_bytes", None)
+    try:
+        size = size() if callable(size) else size
+    except Exception:  # noqa: BLE001 — a junk size source is unknown
+        size = None
+    if isinstance(size, int) and not isinstance(size, bool) \
+            and size >= 0:
+        return size
+    for candidate in (getattr(journal, "path", None),
+                      getattr(ctx, "journal_path", None)):
+        if candidate:
+            try:
+                return Path(candidate).stat().st_size
+            except (OSError, TypeError, ValueError):
+                continue
+    return None
+
+
+def _refresh_journal_index(journal) -> None:
     refresh = getattr(journal, "refresh_index", None)
     if callable(refresh):
         try:
             refresh()
         except Exception:  # noqa: BLE001, S110 - refresh is
-            # best-effort; a failed refresh falls back to the
-            # full scan below
+            # best-effort; the index_ready check decides the path
             pass
-        if getattr(journal, "index_ready", False):
-            return (journal.index_record_count(),
-                    journal.index_bad_lines(),
-                    journal.index_last_record(), None)
+
+
+def journal_summary(ctx: CommandContext):
+    """(count, bad_lines, last_record, error) for ctx.journal —
+    the count + last-record facts /health and /journal render,
+    WITHOUT loading the journal.
+
+    The journal's incremental index answers in O(1) when ready
+    (whether or not it exposes refresh_index); plainer journals
+    fall back to :func:`read_journal_records` and the count/last
+    are derived from the loaded list.  Index answers are
+    shape-checked — junk counts are an error, never rendered.
+    """
+    journal = ctx.journal
+    if journal is None:
+        return None, 0, None, "no journal attached"
+    _refresh_journal_index(journal)
+    if getattr(journal, "index_ready", False):
+        try:
+            count = journal.index_record_count()
+            bad = journal.index_bad_lines()
+            last = journal.index_last_record()
+        except Exception as exc:  # noqa: BLE001 — named, not silent
+            return None, 0, None, _safe_exc(exc)
+        if isinstance(count, bool) or not isinstance(count, int) \
+                or count < 0 or isinstance(bad, bool) \
+                or not isinstance(bad, int) or bad < 0:
+            return None, 0, None, "journal index returned junk counts"
+        return count, bad, last if isinstance(last, dict) else None, None
     records, bad, error = read_journal_records(ctx)
     if error is not None:
         return None, 0, None, error
@@ -910,55 +1318,60 @@ def read_journal_records(ctx: CommandContext):
     (TradeJournal) report their skipped-line count; plainer
     journals read through records() with a zero count.
 
-    A large journal whose incremental index is not ready is NOT
-    full-scanned: loading the live ~2GB journal as Python dicts
-    is ~4-8GB in RAM and kills the 2GB box (OOM + RDP-survival
-    fix, 2026-12-10). The caller renders the returned error as
-    an honest "index still building" line instead — the index
-    lands in ~30s and the next call answers from it.
+    A journal over the full-scan cap is NEVER full-scanned —
+    index ready or not, this function returns the whole file as
+    Python dicts, and loading the live ~2GB journal is ~4-8GB
+    in RAM and kills the 2GB box (OOM + RDP-survival fix,
+    2026-12-10).  Callers that only need counts use
+    :func:`journal_summary`, which the index answers in O(1).
     """
     journal = ctx.journal
     if journal is None:
         return None, 0, "no journal attached"
-    refresh = getattr(journal, "refresh_index", None)
-    has_index = callable(refresh)
-    if has_index:
-        try:
-            refresh()
-        except Exception:  # noqa: BLE001, S110 - refresh is
-            # best-effort; a failed refresh falls back below
-            pass
-    if has_index and not getattr(journal, "index_ready", False):
-        size = getattr(journal, "size_bytes", None)
-        if callable(size):
-            size = size()
-        else:
-            try:
-                size = journal.path.stat().st_size
-            except (AttributeError, OSError):
-                size = 0
-        if size and size > _JOURNAL_FULL_SCAN_MAX_BYTES:
+    _refresh_journal_index(journal)
+    size = _journal_size_bytes(ctx)
+    if size is not None and size > _JOURNAL_FULL_SCAN_MAX_BYTES:
+        if getattr(journal, "index_ready", False):
             return None, 0, (
-                f"journal index still building "
+                f"journal too large for a full scan "
                 f"({size / (1024 * 1024):.0f} MB journal) — "
-                f"try again in a moment")
+                f"use the index summary instead")
+        return None, 0, (
+            f"journal index still building "
+            f"({size / (1024 * 1024):.0f} MB journal) — "
+            f"try again in a moment")
     try:
         with_health = getattr(journal, "records_with_health", None)
         if callable(with_health):
             records, bad = with_health()
-            return records, int(bad), None
-        return journal.records(), 0, None
-    except Exception as exc:
-        return None, 0, f"{type(exc).__name__}: {exc}"
-
+        else:
+            records, bad = journal.records(), 0
+    except Exception as exc:  # noqa: BLE001 — named, redacted
+        return None, 0, _safe_exc(exc)
+    if not isinstance(records, list) \
+            or isinstance(bad, bool) or not isinstance(bad, int) \
+            or bad < 0:
+        return None, 0, "journal read returned a junk shape"
+    return records, bad, None
 
 def journal_count_line(records, bad_lines: int) -> str:
     """'records: N' — with the skipped-line damage named when real.
 
     ``records`` is the loaded list, or the count itself (the
     summary path, which never loads the list)."""
-    n = records if isinstance(records, int) else len(records)
+    if isinstance(records, bool):
+        n = "unknown"
+    elif isinstance(records, int):
+        n = records if records >= 0 else "unknown"
+    else:
+        try:
+            n = len(records)
+        except TypeError:
+            n = "unknown"
     line = f"records: {n}"
+    if isinstance(bad_lines, bool) or not isinstance(bad_lines, int) \
+            or bad_lines < 0:
+        bad_lines = 0
     if bad_lines:
         line += (f" ({bad_lines} unreadable line"
                  f"{'s' if bad_lines != 1 else ''} skipped)")
@@ -972,6 +1385,8 @@ def journal_last_line(last: dict) -> str:
     engine's journal), so seq renders only when present; type/ts
     always, alert_id/playbook when the record carries them.
     """
+    if not isinstance(last, dict):
+        return "last: unknown"
     bits = []
     if last.get("seq") is not None:
         bits.append(f"seq={fmt_code(last['seq'])}")
@@ -1108,7 +1523,7 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
                 text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
                       f"50MB bot document limit, so the raw journal can't "
                       f"be sent, and building a compressed copy failed: "
-                      f"{type(exc).__name__}: {exc}"),
+                      f"{_safe_exc(exc)}"),
                 reply_markup=reply_markup)
         gz_size = gz_path.stat().st_size
         gz_mb = gz_size / 1e6
@@ -1130,7 +1545,7 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
                                     DB_ARTIFACT_TARGET_BYTES)
     except Exception as exc:  # write_journal_slice swallows OSError
         prov = None
-        slice_error = f"{type(exc).__name__}: {exc}"
+        slice_error = f"{_safe_exc(exc)}"
     if prov is None:
         return CommandResult(
             text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
@@ -1175,7 +1590,7 @@ def _report(ctx: CommandContext, args: list[str]) -> CommandResult:
             measured_oos=ctx.measured_oos or None)
     except Exception as exc:
         return CommandResult(
-            text=f"report build failed: {type(exc).__name__}: {exc}")
+            text=f"report build failed: {_safe_exc(exc)}")
     return CommandResult(
         document=path,
         caption="📊 GoldenSwing paper-book report (fresh from the journal)")
@@ -1723,7 +2138,7 @@ def verify_deterministic_journal(path: Path) -> tuple[int, str]:
             frame, nxt = decode_frame(buf, offset)
         except CorruptionError as exc:
             raise StateBundleError(
-                f"deterministic journal corrupt: {exc}") from exc
+                f"deterministic journal corrupt: {_safe_exc(exc)}") from exc
         if frame is None:
             raise StateBundleError(
                 f"deterministic journal has a torn tail: "
@@ -1871,7 +2286,7 @@ def build_state_bundle(ctx: CommandContext, *,
             except (ValueError, OSError, UnicodeDecodeError) as exc:
                 raise StateBundleError(
                     f"state file {p.name} is not readable JSON: "
-                    f"{exc}") from exc
+                    f"{_safe_exc(exc)}") from exc
 
     # ---- pre-flight: a bundle over the 45MB send cap is refused
     # whole — but the refusal used to come only AFTER zipping the
@@ -1988,10 +2403,11 @@ def _statebundle(ctx: CommandContext, args: list[str]) -> CommandResult:
     try:
         zip_path, manifest = build_state_bundle(ctx)
     except StateBundleError as exc:
-        return CommandResult(text=f"state bundle refused: {exc}")
+        return CommandResult(
+            text=f"state bundle refused: {_safe_exc(exc)}")
     except Exception as exc:
         return CommandResult(
-            text=f"state bundle failed: {type(exc).__name__}: {exc}")
+            text=f"state bundle failed: {_safe_exc(exc)}")
     det = (f", deterministic {manifest['deterministic_frames']} frames"
            if manifest.get("deterministic_frames") is not None else "")
     caption = (f"🗄️ state bundle — journal "
@@ -2178,38 +2594,85 @@ def reset_backtest_jobs_for_tests() -> None:
         _BACKTEST_JOBS.clear()
 
 
-def parse_backtest_args(args: list[str]) -> tuple[int, str | None, str | None]:
-    """Parse /backtest args -> (days, playbook, error).
+def _parse_backtest_args_full(args):
+    """(days, playbook, error, capped) — see parse_backtest_args."""
+    def _err(detail: str):
+        return (BACKTEST_DEFAULT_DAYS, None,
+                f"{detail} — use a day count "
+                f"(1–{BACKTEST_MAX_DAYS}), a playbook name "
+                f"({', '.join(BACKTEST_PLAYBOOKS)}), or `sweep`.",
+                False)
 
-    Tokens: an integer = days (clamped to 1..90); a known executing
-    playbook name = run it alone; ``sweep`` = all playbooks, 90 days
-    unless an explicit day count is given.  Anything else is an
-    error naming the valid tokens.
-    """
+    if args is None:
+        args = []
+    if isinstance(args, (str, bytes)) \
+            or not isinstance(args, (list, tuple)):
+        return _err("unknown /backtest args (not a token list)")
     days: int | None = None
     playbook: str | None = None
     sweep = False
-    for tok in (args or []):
-        low = tok.lower()
+    capped = False
+    seen: set[str] = set()
+    for tok in args:
+        if not isinstance(tok, str):
+            return _err(
+                f"unknown /backtest arg ({type(tok).__name__})")
+        low = tok.strip().lower()
+        if low in seen:
+            return _err(
+                f"duplicate /backtest arg "
+                f"{_redact_text(_single_line(tok, 64))!r}")
+        seen.add(low)
         if low == "sweep":
+            if playbook is not None:
+                return _err(
+                    "conflicting /backtest args: `sweep` (all "
+                    "playbooks) with a single playbook")
             sweep = True
-        elif low.isdigit():
-            days = int(low)
+        elif _ascii_digits_value(low, BACKTEST_MAX_DAYS) is not None:
+            if days is not None:
+                return _err("conflicting /backtest day counts")
+            # Clamp by significant digits: a huge ASCII count
+            # caps at 90, never crashes int() on the digit cap.
+            digits = low.lstrip("0")
+            capped = len(digits) > 2 or (
+                bool(digits) and int(digits) > BACKTEST_MAX_DAYS)
+            days = _ascii_digits_value(low, BACKTEST_MAX_DAYS)
         elif low in BACKTEST_PLAYBOOKS:
+            if sweep:
+                return _err(
+                    "conflicting /backtest args: a single "
+                    "playbook with `sweep` (all playbooks)")
+            if playbook is not None:
+                return _err("conflicting /backtest playbooks")
             playbook = low
         else:
-            return (BACKTEST_DEFAULT_DAYS, None,
-                    f"unknown /backtest arg {tok!r} — use a day count "
-                    f"(1–{BACKTEST_MAX_DAYS}), a playbook name "
-                    f"({', '.join(BACKTEST_PLAYBOOKS)}), or `sweep`.")
+            # Echo bounded + cleaned + redacted: a huge or
+            # token-shaped arg must not ride back whole.  This
+            # also refuses non-ASCII digits (Arabic-Indic,
+            # superscripts) that isdigit()/int() mishandle.
+            shown = _redact_text(_single_line(tok, 64))
+            return _err(f"unknown /backtest arg {shown!r}")
     if days is None:
         days = BACKTEST_MAX_DAYS if sweep else BACKTEST_DEFAULT_DAYS
-    if days > BACKTEST_MAX_DAYS:
-        days = BACKTEST_MAX_DAYS
     if days < 1:
         days = 1
-    return days, playbook, None
+    return days, playbook, None, capped
 
+
+def parse_backtest_args(args: list[str]) -> tuple[int, str | None, str | None]:
+    """Parse /backtest args -> (days, playbook, error).
+
+    Tokens: an ASCII integer = days (clamped to 1..90, huge
+    counts cap without crashing); a known executing playbook
+    name = run it alone; ``sweep`` = all playbooks, 90 days
+    unless an explicit day count is given.  Duplicates and
+    conflicts (two day counts, two playbooks, sweep+playbook)
+    refuse; anything else is an error naming the valid tokens,
+    with the offending token echoed bounded.
+    """
+    days, playbook, error, _capped = _parse_backtest_args_full(args)
+    return days, playbook, error
 
 def _backtest_limits_block(d1_stale: bool) -> str:
     """Honest limits block for every backtest report."""
@@ -2231,58 +2694,107 @@ def _backtest_limits_block(d1_stale: bool) -> str:
     return "\n".join(lines)
 
 
+def _report_count(value) -> int | None:
+    """A non-negative integral count from a report, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value < 10 ** 15 else None
+    out = _finite_float(value)
+    if out is None or out < 0 or out != int(out) or out >= 10 ** 15:
+        return None
+    return int(out)
+
+
 def format_backtest_report(report: dict, *, days: int,
                             playbook: str | None,
                             d1_stale: bool) -> tuple[str, str]:
-    """Septorch-style (summary, markdown) from a results.json report."""
-    window = report.get("window", {}) or {}
-    trades = report.get("trades", {}) or {}
-    per_pb = report.get("per_playbook", {}) or {}
-    closed = int(trades.get("closed", 0))
-    win_rate = float(trades.get("win_rate", 0.0))
-    total_r = float(trades.get("total_r", 0.0))
-    total_dollar = float(trades.get("total_dollar", 0.0))
-    pf = trades.get("profit_factor", 0.0)
-    max_dd = float(trades.get("max_drawdown_r", 0.0))
-    pf_txt = "∞" if pf == float("inf") else f"{float(pf):.2f}"
-    pb_txt = playbook or "all executing"
-    ticks_txt = f"{int(window.get('ticks', 0)):,}"
-    unrealized_r = float(trades.get("open_at_end_unrealized_r", 0.0))
-    avg_r = float(trades.get("avg_r", 0.0))
+    """Septorch-style (summary, markdown) from a results.json report.
+
+    Every number is finite-or-unknown: NaN/inf/junk in the report
+    renders as unknown, never as a value and never a crash.  The
+    one legitimate infinity is profit factor (no losing trades).
+    """
+    if not isinstance(report, dict):
+        report = {}
+    window = report.get("window")
+    window = window if isinstance(window, dict) else {}
+    trades = report.get("trades")
+    trades = trades if isinstance(trades, dict) else {}
+    per_pb = report.get("per_playbook")
+    per_pb = per_pb if isinstance(per_pb, dict) else {}
+    closed = _report_count(trades.get("closed"))
+    open_at_end = _report_count(trades.get("open_at_end"))
+    win_rate = _finite_float(trades.get("win_rate"))
+    if win_rate is not None and not 0.0 <= win_rate <= 1.0:
+        win_rate = None
+    total_r = _finite_float(trades.get("total_r"))
+    total_dollar = _finite_float(trades.get("total_dollar"))
+    pf_raw = trades.get("profit_factor")
+    if isinstance(pf_raw, float) and math.isinf(pf_raw) and pf_raw > 0:
+        pf_txt = "∞"
+    else:
+        pf = _finite_float(pf_raw)
+        pf_txt = f"{pf:.2f}" if pf is not None and pf >= 0 else "unknown"
+    max_dd = _finite_float(trades.get("max_drawdown_r"))
+    pb_txt = playbook if isinstance(playbook, str) and playbook \
+        else "all executing"
+    ticks = _report_count(window.get("ticks"))
+    ticks_txt = f"{ticks:,}" if ticks is not None else "unknown"
+    unrealized_r = _finite_float(trades.get("open_at_end_unrealized_r"))
+    avg_r = _finite_float(trades.get("avg_r"))
+    days_txt = days if _report_count(days) is not None else "unknown"
     lines = [
         fmt_section("📊", "Backtest — Whole Engine"),
-        f"period: last {fmt_code(days)} days · "
-        f"{fmt_code(window.get('start', '?'))} → "
-        f"{fmt_code(window.get('end_open', '?'))}",
+        f"period: last {fmt_code(days_txt)} days · "
+        f"{fmt_code(window.get('start'))} → "
+        f"{fmt_code(window.get('end_open'))}",
         f"playbooks: {fmt_code(pb_txt)} · "
         f"ticks: {fmt_code(ticks_txt)}",
         "",
         fmt_section("📈", "Trades"),
         f"closed: {fmt_code(closed)} · "
-        f"open at end: {fmt_code(trades.get('open_at_end', 0))} "
-        f"(unrealized {fmt_code(f'{unrealized_r:+.2f}R')}, not in totals)",
-        f"win rate: {fmt_progress(win_rate)}",
+        f"open at end: {fmt_code(open_at_end)} "
+        f"(unrealized "
+        f"{fmt_code(f'{unrealized_r:+.2f}R' if unrealized_r is not None else None)}"
+        f", not in totals)",
+        f"win rate: "
+        f"{fmt_progress(win_rate) if win_rate is not None else 'unknown'}",
         f"total: {fmt_r(total_r)} · {fmt_pnl(total_dollar)} · "
-        f"avg {fmt_code(f'{avg_r:+.3f}R')} · "
-        f"PF {fmt_code(pf_txt)} · MaxDD {fmt_code(f'{max_dd:.2f}R')}",
+        f"avg {fmt_code(f'{avg_r:+.3f}R' if avg_r is not None else None)} · "
+        f"PF {fmt_code(pf_txt)} · "
+        f"MaxDD {fmt_code(f'{max_dd:.2f}R' if max_dd is not None else None)}",
         "",
         fmt_section("🎯", "Per-Playbook"),
     ]
-    if per_pb:
-        for name in sorted(per_pb):
-            d = per_pb[name] or {}
+    shown = 0
+    for name in sorted(per_pb, key=str):
+        if shown >= 20:
             lines.append(
-                f"  🎯 {fmt_code(name)}: {d.get('trades', 0)} trades, "
-                f"{fmt_r(float(d.get('total_r', 0.0)))} · "
-                f"{fmt_pnl(float(d.get('total_dollar', 0.0)))}")
-    else:
+                f"  … and {len(per_pb) - shown} more playbook(s) "
+                f"omitted")
+            break
+        d = per_pb[name]
+        if not isinstance(d, dict):
+            continue
+        shown += 1
+        lines.append(
+            f"  🎯 {fmt_code(name)}: "
+            f"{fmt_code(_report_count(d.get('trades')))} trades, "
+            f"{fmt_r(_finite_float(d.get('total_r')))} · "
+            f"{fmt_pnl(_finite_float(d.get('total_dollar')))}")
+    if not shown:
         lines.append(f"  {fmt_none()} — no closed trades")
-    lines += ["", _backtest_limits_block(d1_stale)]
+    lines += ["", _backtest_limits_block(bool(d1_stale))]
     summary = "\n".join(lines)
-    md = summary + "\n\n```json\n" + json.dumps(report, indent=2,
-                                               default=str) + "\n```\n"
+    try:
+        dumped = json.dumps(report, indent=2, default=str)
+    except (TypeError, ValueError):
+        dumped = "{}"
+    if len(dumped) > 200_000:
+        dumped = dumped[:200_000] + "\n… (report JSON truncated)"
+    md = summary + "\n\n```json\n" + dumped + "\n```\n"
     return summary, md
-
 
 def _run_backtest_subprocess(job: BacktestJob) -> dict:
     """Run the real whole-engine backtest; return results.json content."""
@@ -2305,8 +2817,8 @@ def _run_backtest_subprocess(job: BacktestJob) -> dict:
                 (ln.strip() for ln in combined.splitlines()
                  if "Backtest data missing:" in ln),
                 combined.strip())
-            raise RuntimeError(line)
-        tail = combined[-500:]
+            raise RuntimeError(_redact_text(_single_line(line, 500)))
+        tail = _redact_text(_single_line(combined[-500:], 500))
         raise RuntimeError(
             f"backtest subprocess failed (exit {proc.returncode}): {tail}")
     if not results_path.exists():
@@ -2342,11 +2854,14 @@ def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
                                            "/health"))
     except Exception as exc:  # noqa: BLE001 — a failed run still reports
         job.status = "failed"
-        job.error = f"{type(exc).__name__}: {exc}"
+        job.error = _safe_exc(exc)
         if "Backtest data missing:" in str(exc):
+            _missing = next(
+                (ln.strip() for ln in str(exc).splitlines()
+                 if "Backtest data missing:" in ln), "")
             result = CommandResult(
                 text=f"📊 Backtest data missing — no run started.\n"
-                     f"{exc}\n"
+                     f"{_redact_text(_single_line(_missing, 500))}\n"
                      f"({job.days} days, playbook "
                      f"{job.playbook or 'all'}) — pull the latest "
                      f"main on EC2, then re-run with /backtest.")
@@ -2403,7 +2918,7 @@ def start_backtest_job(ctx: CommandContext, *, days: int,
 def start_backtest_from_args(ctx: CommandContext, args: list[str], *,
                              drop_back: bool) -> CommandResult:
     """Shared /backtest + /backtest_send: parse, start, ack."""
-    days, playbook, error = parse_backtest_args(args)
+    days, playbook, error, was_capped = _parse_backtest_args_full(args)
     if error:
         return CommandResult(text=error)
     _d1_bars, d1_stale = _d1_coverage(ctx)
@@ -2414,10 +2929,8 @@ def start_backtest_from_args(ctx: CommandContext, args: list[str], *,
         return CommandResult(
             text="📊 Backtest already running — wait for its report "
                  "before starting another. One run at a time.")
-    capped = ""
-    if args and any(t.isdigit() and int(t) > BACKTEST_MAX_DAYS
-                    for t in args):
-        capped = f" (requested > {BACKTEST_MAX_DAYS}, capped)"
+    capped = (f" (requested > {BACKTEST_MAX_DAYS}, capped)"
+              if was_capped else "")
     stale = ("\n⚠️ D1 feed is STALE — D1 coverage insufficient, "
              "results will carry that warning."
              if d1_stale else "")
@@ -2485,19 +2998,59 @@ def _snapshot(ctx: CommandContext, args: list[str]) -> CommandResult:
                  "the engine has not written a snapshot manifest. "
                  "Paper journal snapshots are separate (see /db).")
     try:
+        # Bounded read: a manifest is a small index (the store
+        # retains N + N_prev); a multi-MB one is damage, not a
+        # reason to load it whole on a command path.
+        if manifest_path.stat().st_size > 5 * 1024 * 1024:
+            return CommandResult(
+                text="snapshot manifest unreadable: over the "
+                     "5MB manifest cap")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
         return CommandResult(
-            text=f"snapshot manifest unreadable: {exc}")
-    snaps = manifest.get("snapshots", [])
+            text=f"snapshot manifest unreadable: {_safe_exc(exc)}")
+    if not isinstance(manifest, dict) \
+            or not isinstance(manifest.get("snapshots"), list):
+        return CommandResult(
+            text="snapshot manifest unreadable: invalid shape "
+                 "(want an object with a snapshots list)")
+    snaps = manifest["snapshots"]
     if not snaps:
         return CommandResult(text="snapshot manifest is empty.")
-    lines = [fmt_section("📸", "Snapshots (newest first):"), ""]
+    valid = []
+    invalid = 0
     for s in snaps:
+        if not isinstance(s, dict):
+            invalid += 1
+            continue
+        watermark = _report_count(s.get("watermark"))
+        root = s.get("snapshot_root")
+        chain = s.get("chain_n")
+        if watermark is None or not isinstance(root, str) \
+                or not isinstance(chain, str):
+            invalid += 1
+            continue
+        valid.append((watermark, root, chain))
+    if not valid:
+        return CommandResult(
+            text=f"snapshot manifest has no valid snapshots "
+                 f"({invalid} invalid entr"
+                 f"{'y' if invalid == 1 else 'ies'})")
+    # Newest first, capped: the store retains two; a damaged or
+    # foreign manifest listing thousands must not flood the reply.
+    valid.sort(key=lambda item: item[0], reverse=True)
+    shown = valid[:10]
+    lines = [fmt_section("📸", "Snapshots (newest first):"), ""]
+    for watermark, root, chain in shown:
         lines.append(
-            f"N={fmt_code(s.get('watermark'))} "
-            f"root={fmt_code(str(s.get('snapshot_root'))[:12] + '…')} "
-            f"chain={fmt_code(str(s.get('chain_n'))[:12] + '…')}")
+            f"N={fmt_code(watermark)} "
+            f"root={fmt_code(_single_line(root, 12) + '…')} "
+            f"chain={fmt_code(_single_line(chain, 12) + '…')}")
+    omitted = len(valid) - len(shown)
+    if omitted or invalid:
+        lines.append(
+            f"({omitted} older omitted, {invalid} invalid "
+            f"entr{'y' if invalid == 1 else 'ies'} skipped)")
     return CommandResult(
         text="\n".join(lines),
         reply_markup=fmt_next_keyboard("/journal", "/health", "/status"))
@@ -2531,7 +3084,7 @@ def _reconcile(ctx: CommandContext, args: list[str]) -> CommandResult:
                 fmt_section("🔄", "Reconciliation"),
                 "no live reconciler attached to this loop.",
                 f"journal open positions: unknown — journal read "
-                f"failed: {type(exc).__name__}: {exc}"]),
+                f"failed: {_safe_exc(exc)}"]),
             reply_markup=fmt_next_keyboard("/health", "/journal", "/status"))
     return CommandResult(
         text="\n".join([
@@ -2545,46 +3098,56 @@ def _reconcile(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @command("/health", "feed + journal + open positions health")
 def _health(ctx: CommandContext, args: list[str]) -> CommandResult:
-    fs = ctx.feed_status or {}
+    fs = ctx.feed_status if isinstance(ctx.feed_status, dict) else {}
     lines = [fmt_section("❤️", "HEALTH"), "",
              fmt_section("📡", "Feed"),
              fmt_feed_line(fs, ctx.last_bar_time, ctx.last_price)]
     if getattr(ctx, "deterministic", None) is not None:
+        lines += ["", fmt_section("🧱", "Deterministic Engine")]
         try:
             det = ctx.deterministic.status()
-            lines += ["", fmt_section("🧱", "Deterministic Engine"),
-                      f"deterministic: {det.get('phase')} "
-                      f"head={fmt_code(det.get('head'))} "
-                      f"commit={fmt_code(det.get('commit_index'))} "
-                      f"unresolved={det.get('unresolved')}"]
-            anchor = det.get("anchor") or {}
-            if anchor:
+            if not isinstance(det, dict):
+                raise TypeError("deterministic status is not a dict")
+            lines.append(
+                f"deterministic: {_single_line(det.get('phase'), 64)} "
+                f"head={fmt_code(det.get('head'))} "
+                f"commit={fmt_code(det.get('commit_index'))} "
+                f"unresolved={fmt_code(det.get('unresolved'))}")
+            anchor = det.get("anchor")
+            if isinstance(anchor, dict) and anchor:
                 lines.append(
-                    f"journal anchors: {anchor.get('verdict')} "
-                    f"({anchor.get('epochs')} epoch(s), "
-                    f"{anchor.get('trust')})")
+                    f"journal anchors: "
+                    f"{_single_line(anchor.get('verdict'), 64)} "
+                    f"({fmt_code(anchor.get('epochs'))} epoch(s), "
+                    f"{_single_line(anchor.get('trust'), 64)})")
                 for key in ("error", "publish_error"):
                     if anchor.get(key):
-                        lines.append(f"anchor problem: {anchor[key]}")
-        except Exception:
-            pass
+                        lines.append(
+                            f"anchor problem: "
+                            f"{_redact_text(_single_line(anchor[key], 300))}")
+        except Exception as exc:  # noqa: BLE001 — unknown, named
+            lines.append(f"deterministic: unknown — {_safe_exc(exc)}")
     if ctx.journal is not None:
-        records, bad, error = read_journal_records(ctx)
+        # Summary, never the full load: the index answers counts
+        # in O(1); read_journal_records here full-scanned the
+        # live journal on every /health (the OOM shape).
+        count, bad, _last, error = journal_summary(ctx)
         lines += ["", fmt_section("📓", "Journal")]
         if error is not None:
             lines.append(f"journal read failed: {error}")
         else:
-            count = f"journal records: {len(records)}"
+            line = f"journal records: {count}"
             if bad:
-                count += f" ({bad} unreadable skipped)"
-            lines.append(count)
+                line += f" ({bad} unreadable skipped)"
+            lines.append(line)
     if ctx.paper is not None:
+        lines += ["", fmt_section("📈", "Open Paper Positions")]
         try:
-            lines += ["", fmt_section("📈", "Open Paper Positions"),
-                      f"open paper positions: "
-                      f"{len(ctx.paper.positions())}"]
-        except Exception:
-            pass
+            lines.append(
+                f"open paper positions: {len(ctx.paper.positions())}")
+        except Exception as exc:  # noqa: BLE001 — unknown, named
+            lines.append(f"open paper positions: unknown — "
+                         f"{_safe_exc(exc)}")
     lines.append(fmt_next_cta("/status", "/reconcile", "/journal"))
     return CommandResult(text="\n".join(lines))
 
@@ -2603,7 +3166,7 @@ def _harvest(ctx: CommandContext, args: list[str]) -> CommandResult:
         zip_path, manifest = build_harvest_bundle(ctx, scope)
     except Exception as exc:
         return CommandResult(
-            text=f"harvest failed: {type(exc).__name__}: {exc}")
+            text=f"harvest failed: {_safe_exc(exc)}")
     files = manifest["files"]
     n_trades = "?"
     total_r = ""

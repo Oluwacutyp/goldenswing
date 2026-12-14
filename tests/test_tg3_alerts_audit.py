@@ -1,5 +1,6 @@
 """tg3 slice B audit: alerts markup/outbox/service/email/summary/
 positions/model/bundle/desk_bundle hardening."""
+import base64
 import json
 import math
 import os
@@ -31,6 +32,9 @@ from goldenswing.alerts.outbox import resolve_outbox, write_alert
 from goldenswing.alerts.positions import PositionNotifier
 from goldenswing.alerts.service import AlertService
 from goldenswing.alerts.summary import build_daily_summary
+
+_REAL_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 
 
 def _alert(**kw):
@@ -536,14 +540,14 @@ def test_desk_bundle_symlink_not_followed(tmp_path):
     link.symlink_to(victim)
     with pytest.raises((ValueError, FileExistsError, OSError)):
         build_desk_bundle(out_dir=tmp_path, day="2026-12-14",
-                          png=b"\x89PNG", caption="cap")
+                          png=_REAL_PNG, caption="cap")
     assert victim.read_bytes() == b"keep"
     assert link.is_symlink()
 
 
 def test_desk_bundle_surrogate_caption_and_currency_sanitized(tmp_path):
     path, family = build_desk_bundle(
-        out_dir=tmp_path, day="2026-12-14", png=b"\x89PNG",
+        out_dir=tmp_path, day="2026-12-14", png=_REAL_PNG,
         caption="cap \ud800 text",
         stats={"currency": "USD\r\nFAKE\ud800", "pnl": 1.0})
     assert "\ud800" not in family["caption"]
@@ -559,7 +563,7 @@ def test_desk_bundle_surrogate_caption_and_currency_sanitized(tmp_path):
 def test_desk_bundle_atomic_replace_keeps_old_on_failure(tmp_path,
                                                          monkeypatch):
     path, _ = build_desk_bundle(out_dir=tmp_path, day="2026-12-14",
-                                png=b"\x89PNG-one", caption="one")
+                                png=_REAL_PNG, caption="one")
     before = path.read_bytes()
 
     def boom(*a, **k):
@@ -567,7 +571,7 @@ def test_desk_bundle_atomic_replace_keeps_old_on_failure(tmp_path,
     monkeypatch.setattr(zipfile.ZipFile, "writestr", boom)
     with pytest.raises(RuntimeError):
         build_desk_bundle(out_dir=tmp_path, day="2026-12-14",
-                          png=b"\x89PNG-two", caption="two")
+                          png=_REAL_PNG, caption="two")
     assert path.read_bytes() == before
     leftovers = [p.name for p in tmp_path.iterdir()
                  if p.name != path.name]
@@ -576,6 +580,6 @@ def test_desk_bundle_atomic_replace_keeps_old_on_failure(tmp_path,
     monkeypatch.undo()
     path2, family = build_desk_bundle(out_dir=tmp_path,
                                       day="2026-12-14",
-                                      png=b"\x89PNG-two", caption="two")
+                                      png=_REAL_PNG, caption="two")
     assert path2 == path and family["caption"] == "two"
     assert os.path.getsize(path) == family["zip_bytes"]

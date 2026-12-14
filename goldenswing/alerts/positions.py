@@ -9,17 +9,21 @@ is what the human is waiting for.  Mined from the v18 bot's
 """
 from __future__ import annotations
 
-from .model import direction_value, exact_int, finite_number, single_line_text
+from .model import (
+    MAX_MONEY,
+    MAX_R,
+    bounded_number,
+    direction_value,
+    exact_int,
+    price_number,
+    single_line_text,
+)
 from .telegram import TelegramSender
 
 
-def _fin(x):
-    """Exact finite number or None (bool/str refused, huge unknown)."""
-    return finite_number(x)
-
-
 def _fmt(x: float) -> str:
-    f = _fin(x)
+    """A positive sane price or unknown (1e308 never formats)."""
+    f = price_number(x)
     return f"{f:,.1f}" if f is not None else "unknown"
 
 
@@ -33,14 +37,14 @@ def _arrow(direction, long: str, short: str) -> str:
 
 
 def _lots(x) -> str:
-    f = _fin(x)
-    if f is None or f < 0:
+    f = bounded_number(x, 1e6)
+    if f is None or f <= 0:
         return "unknown"
     return f"{f:.2f}"
 
 
 def _pnl(x) -> str:
-    f = _fin(x)
+    f = bounded_number(x, MAX_MONEY)
     return "PnL unknown" if f is None else f"PnL {f:+.2f}"
 
 
@@ -131,7 +135,9 @@ class PositionNotifier:
     def on_trail(self, *, ticket: int, direction: int, new_stop: float,
                  locked_r: float, instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲", "▼")
-        _lr = _fin(locked_r)
+        _lr = bounded_number(locked_r, MAX_R)
+        if _lr is not None and _lr < 0:
+            _lr = None          # negative "locked" R is unknown
         text = (f"🔒 TRAIL {arrow} {_label(instrument)} "
                 f"(ticket {_ticket(ticket)})\n"
                 f"stop → {_fmt(new_stop)} · locking "
@@ -142,14 +148,15 @@ class PositionNotifier:
                  reason: str, pnl_money: float | None, r_net: float,
                  hold_bars: int, instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲", "▼")
-        _p = _fin(pnl_money)
-        icon = "⚪" if _p is None else "💰" if _p >= 0 else "💸"
+        _p = bounded_number(pnl_money, MAX_MONEY)
+        icon = ("⚪" if _p is None or _p == 0
+                else "💰" if _p > 0 else "💸")
         reason_txt = {"stop": "stopped", "trail": "trailed stop",
                       "timeout": "time stop"}.get(
                           reason if isinstance(reason, str) else "",
                           _label(reason))
         pnl_s = _pnl(pnl_money)
-        _r = _fin(r_net)
+        _r = bounded_number(r_net, MAX_R)
         text = (
             f"{icon} CLOSED {arrow} {_label(instrument)} "
             f"(ticket {_ticket(ticket)})\n"

@@ -11,6 +11,14 @@ from goldenswing.golden.detector import GoldenSignal
 
 
 def _signal(index=500, direction=1, score=78.0):
+    if direction < 0:
+        return GoldenSignal(
+            index=index, timestamp=pd.Timestamp("2025-03-01 13:00", tz="UTC"),
+            direction=direction, score=score, kind="sweep_reversal",
+            factors=["liquidity sweep of buy-side pool @ 2,900.0, 2 bars ago",
+                     "CHoCH confirms the sweep reversal"],
+            entry_zone=(2909.0, 2913.0), entry_ref=2912.0,
+            invalidation=2923.0, targets=[2899.0, 2883.0], atr=10.0)
     return GoldenSignal(
         index=index, timestamp=pd.Timestamp("2025-03-01 13:00", tz="UTC"),
         direction=direction, score=score, kind="sweep_reversal",
@@ -73,15 +81,15 @@ def test_registry_dispatch_and_no_fake_execution():
     reg = CallbackRegistry()
     data = make_callback_data(AlertAction.PAPER, "XAU500L")
     # no handler registered -> NOT handled, and says why (never fakes)
-    res = reg.dispatch(data, {"XAU500L": _alert()})
+    res = reg.dispatch(data, {"XAU500L": _alert()}, owner_ok=True)
     assert not res.handled and "not wired" in res.message
     # unknown alert
-    res = reg.dispatch(data, {})
+    res = reg.dispatch(data, {}, owner_ok=True)
     assert not res.handled and "unknown alert" in res.message
     # with a handler -> handled, handler's reply propagated
     handler = _StubHandler()
     reg.register(handler)
-    res = reg.dispatch(data, {"XAU500L": _alert()})
+    res = reg.dispatch(data, {"XAU500L": _alert()}, owner_ok=True)
     assert res.handled and res.message == "did paper on XAU500L"
     assert handler.calls == [(AlertAction.PAPER, "XAU500L")]
     with pytest.raises(TypeError):

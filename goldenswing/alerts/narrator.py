@@ -68,7 +68,27 @@ _SESSION_NAMES = {
 # A factor number with more digits than this is not a price or
 # an ATR multiple — it is junk that float() would read as inf.
 _MAX_NUM_TOKEN = 18
-_MAX_AGE = 100000
+_MAX_AGE = 1000
+_MAX_FRESH_AGE = 20
+_MAX_ATR_MULT = 100.0
+_MAX_PRICE = 1e12
+_MAX_FACTORS = 50
+_NEGATION = re.compile(
+    r"\b(?:no|not|never|without|none|absent|failed|isn't|wasn't|"
+    r"didn't|doesn't)\b", re.IGNORECASE)
+
+
+def _search(pattern, text):
+    """First match not negated by the words just before it:
+    'no liquidity sweep of...' / 'not trend-aligned...' claim
+    the opposite of the factor shape and must not narrate it."""
+    for match in pattern.finditer(text):
+        prefix = text[:match.start()].rsplit(";", 1)[-1]
+        words = prefix.split()[-5:]
+        if _NEGATION.search(" ".join(words)):
+            continue
+        return match
+    return None
 
 
 def _num(v) -> float | None:
@@ -84,21 +104,30 @@ def _num(v) -> float | None:
     return f if math.isfinite(f) else None
 
 
-def _token_num(token: str) -> float | None:
+def _token_num(token: str, cap: float = _MAX_PRICE) -> float | None:
     if len(token) > _MAX_NUM_TOKEN:
         return None
     try:
         f = float(token.replace(",", ""))
     except ValueError:
         return None
-    return f if math.isfinite(f) else None
+    if not math.isfinite(f) or abs(f) > cap:
+        return None
+    return f
 
 
-def _token_age(token: str) -> int | None:
+def _token_age(token: str, cap: int = _MAX_AGE) -> int | None:
     if len(token) > 6:
         return None
     age = int(token)
-    return age if age <= _MAX_AGE else None
+    return age if age <= cap else None
+
+
+def _token_percentile(token: str) -> int | None:
+    if len(token) > 3:
+        return None
+    value = int(token)
+    return value if value <= 100 else None
 
 
 def _cap(s: str) -> str:
@@ -161,124 +190,133 @@ def _parse(factors) -> _Facts:
     f = _Facts()
     if not isinstance(factors, (list, tuple)):
         return f
-    for s in factors:
-        if not isinstance(s, str) or "\n" in s or "\r" in s \
-                or "\x00" in s:
+    for s in factors[:_MAX_FACTORS]:
+        if not isinstance(s, str) or len(s) > 500 or "\n" in s \
+                or "\r" in s or "\x00" in s:
             continue
-        m = _SWEEP.search(s)
+        m = _search(_SWEEP, s)
         if m:
             level = _token_num(m.group(2))
             age = _token_age(m.group(3))
-            if level is None or age is None:
+            if level is None or level <= 0 or age is None:
                 continue
             f.sweep_side = m.group(1)
             f.sweep_level = level
             f.sweep_age = age
             continue
-        m = _CONFIRM_SWEEP.search(s)
+        m = _search(_CONFIRM_SWEEP, s)
         if m:
             f.confirm = m.group(1)
             continue
-        if _FLIPPED.search(s):
+        if _search(_FLIPPED, s):
             f.flipped = True
             continue
-        if _AWAITING.search(s):
+        if _search(_AWAITING, s):
             f.awaiting = True
             continue
-        m = _CONT.search(s)
+        m = _search(_CONT, s)
         if m:
             f.trend = m.group(1)
             continue
-        m = _FRESH.search(s)
+        m = _search(_FRESH, s)
         if m:
-            age = _token_age(m.group(2))
+            age = _token_age(m.group(2), _MAX_FRESH_AGE)
             if age is None:
                 continue
             f.fresh_kind, f.fresh_age = m.group(1), age
             continue
-        m = _MOM.search(s)
+        m = _search(_MOM, s)
         if m:
-            f.momentum = _token_num(m.group(1))
+            f.momentum = _token_num(m.group(1), _MAX_ATR_MULT)
             continue
-        m = _DISP.search(s)
+        m = _search(_DISP, s)
         if m:
             f.disp_strong = bool(m.group(1))
-            f.disp = _token_num(m.group(2))
+            f.disp = _token_num(m.group(2), _MAX_ATR_MULT)
             continue
-        m = _LEVEL.search(s)
+        m = _search(_LEVEL, s)
         if m:
             f.level = m.group(1)
             continue
-        m = _ROOM.search(s)
+        m = _search(_ROOM, s)
         if m:
-            f.room_atr = _token_num(m.group(1))
+            f.room_atr = _token_num(m.group(1), _MAX_ATR_MULT)
             continue
-        if _COMPRESSED.search(s):
-            f.compressed = True
+        m = _search(_COMPRESSED, s)
+        if m:
+            if _token_percentile(m.group(1)) is not None:
+                f.compressed = True
             continue
-        if _EXPANDED.search(s):
-            f.expanded = True
+        m = _search(_EXPANDED, s)
+        if m:
+            if _token_percentile(m.group(1)) is not None:
+                f.expanded = True
             continue
-        if _EXTENDED.search(s):
+        if _search(_EXTENDED, s):
             f.extended = True
             continue
-        m = _PENALTY.search(s)
+        m = _search(_PENALTY, s)
         if m:
             f.penalty = m.group(1)
             continue
-        m = _ZONE.search(s)
+        m = _search(_ZONE, s)
         if m:
             f.zone = m.group(1)
             continue
-        m = _KZ.search(s)
+        m = _search(_KZ, s)
         if m:
             # Session whitelist: "banana killzone" is not a
             # session claim the narrator may repeat.
             if m.group(1).lower() in _SESSION_NAMES:
                 f.killzone = m.group(1)
             continue
-        if _OVERLAP.search(s):
+        if _search(_OVERLAP, s):
             f.overlap = True
             continue
-        if _SQUEEZE.search(s):
-            f.squeezed = True
+        m = _search(_SQUEEZE, s)
+        if m:
+            if _token_percentile(m.group(1)) is not None:
+                f.squeezed = True
             continue
-        if _WALK_OPP.search(s):
+        if _search(_WALK_OPP, s):
             f.walk_opp = True
             continue
-        if _WALK.search(s):
+        if _search(_WALK, s):
             f.walk = True
             continue
-        if _REJ_BAD.search(s):
+        if _search(_REJ_BAD, s):
             f.rejection_bad = True
             continue
-        if _REJ.search(s):
+        if _search(_REJ, s):
             f.rejection = True
             continue
-        if _OTE.search(s):
+        if _search(_OTE, s):
             f.ote = True
             continue
-        m = _FIB_CAP.search(s)
+        m = _search(_FIB_CAP, s)
         if m:
-            f.fib_cap = _token_num(m.group(1))
+            f.fib_cap = _token_num(m.group(1), 5.0)
             continue
-        m = _FIB.search(s)
+        m = _search(_FIB, s)
         if m:
-            f.fib = _token_num(m.group(1))
+            f.fib = _token_num(m.group(1), 5.0)
             continue
-        if _CLOUD_IN.search(s):
-            f.cloud = "inside"
+        if _search(_CLOUD_IN, s):
+            f.cloud = "inside" if f.cloud in (None, "inside") \
+                else "conflict"
             continue
-        if _CLOUD_ABOVE.search(s):
-            f.cloud = "above"
+        if _search(_CLOUD_ABOVE, s):
+            f.cloud = "above" if f.cloud in (None, "above") \
+                else "conflict"
             continue
-        if _CLOUD_BELOW.search(s):
-            f.cloud = "below"
+        if _search(_CLOUD_BELOW, s):
+            f.cloud = "below" if f.cloud in (None, "below") \
+                else "conflict"
             continue
-        if _TK.search(s):
+        if _search(_TK, s):
             f.tk = True
             continue
-        if _TWIST.search(s):
+        if _search(_TWIST, s):
             f.twist = True
             continue
     return f
@@ -322,6 +360,47 @@ def narrate(signal_ctx) -> str:
             raise ValueError("direction unknown")
         long = direction == 1
         in_control = "buyers" if long else "sellers"
+        # Contradictory side facts are dropped and flagged, never
+        # narrated as backing for this direction.
+        contradiction = False
+        if f.sweep_side is not None and f.sweep_side != (
+                "sell-side" if long else "buy-side"):
+            f.sweep_side = f.sweep_level = f.sweep_age = None
+            f.confirm = None
+            contradiction = True
+        if f.trend is not None and f.trend != (
+                "up" if long else "down"):
+            f.trend = None
+            contradiction = True
+        if f.zone is not None and f.zone != (
+                "long from discount" if long
+                else "short from premium"):
+            f.zone = None
+            contradiction = True
+        if f.penalty is not None and f.penalty != (
+                "buying in premium" if long
+                else "selling in discount"):
+            f.penalty = None
+            contradiction = True
+        if f.momentum is not None and (
+                f.momentum == 0
+                or (f.momentum > 0) != long):
+            f.momentum = None
+            contradiction = True
+        if f.cloud == "conflict" or (
+                f.cloud == "above" and not long) or (
+                f.cloud == "below" and long):
+            f.cloud = None
+            contradiction = True
+        if f.compressed and f.expanded:
+            f.compressed = f.expanded = False
+            contradiction = True
+        if f.walk and f.walk_opp:
+            f.walk = f.walk_opp = False
+            contradiction = True
+        if f.rejection and f.rejection_bad:
+            f.rejection = f.rejection_bad = False
+            contradiction = True
         sentences: list[str] = []
 
         # 1 — the trigger story: sweep, then what structure did.
@@ -399,6 +478,8 @@ def narrate(signal_ctx) -> str:
         t1 = _num(targets[0]) \
             if isinstance(targets, (list, tuple)) and targets \
             else None
+        if t1 is not None and not 0 < t1 <= _MAX_PRICE:
+            t1 = None
         if f.room_atr is not None and t1 is not None:
             sentences.append(
                 f"{f.room_atr:.1f}x ATR of room to T1 at "
@@ -406,7 +487,10 @@ def narrate(signal_ctx) -> str:
 
         # honest caveats, kept short — one at most
         caveat = None
-        if f.penalty:
+        if contradiction:
+            caveat = ("Weak spot: backing contradicts the "
+                      "direction — treat with care")
+        elif f.penalty:
             caveat = f"Weak spot: {f.penalty}"
         elif f.extended:
             caveat = "Weak spot: price is extended at the range extreme"
@@ -425,11 +509,10 @@ def narrate(signal_ctx) -> str:
     except Exception:
         pass
     # Graceful floor: never crash the caption, never invent a
-    # story.  The score is exact (bool/str/huge-int/non-finite
-    # is unknown) and clamped to the 0-100 scale it lives on.
+    # story.  The score is exact and on its 0-100 scale, or
+    # unknown (never clamped into a fabricated 100).
     value = _num(score)
-    if value is not None:
-        clamped = max(0.0, min(100.0, value))
-        return (f"Signal fired with score {clamped:.0f} — "
+    if value is not None and 0.0 <= value <= 100.0:
+        return (f"Signal fired with score {value:.0f} — "
                 f"see the backing below.")
     return "Signal fired — see the backing below."

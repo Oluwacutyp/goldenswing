@@ -126,7 +126,7 @@ def test_execute_tap_flows_through_risk_to_paper_fill(tmp_path):
     registry.register(handler)
     result = registry.dispatch(
         make_callback_data(AlertAction.EXECUTE, alert.alert_id),
-        {alert.alert_id: alert})
+        {alert.alert_id: alert}, owner_ok=True)
     assert result.handled
     assert "0.10 lots" in result.message
     live.advance({"index": 6, "time": None, "open": 2000.0, "high": 2004.0,
