@@ -277,7 +277,7 @@ def test_except_return_census():
     tokens = ("log_note", "_log.", "_swallow_note", "append(",
               "_emit", "_record_blocked", "_chain", "error",
               "veto", "detail", "_note_tick_error", "_send",
-              "print(", "unstopped")
+              "print(", "unstopped", "_layer_skip")
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (

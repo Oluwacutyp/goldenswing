@@ -219,9 +219,12 @@ def test_same_token_row_is_killed_like_any_other(tmp_path):
     to it."""
     mod = _load_run_mt5()
     now = datetime.now(timezone.utc)
+    # Other rows proven older: same-second rows tie-break on pid
+    # (battery16 flake when pytest pid < 5900 read it younger).
+    older = now - timedelta(minutes=1)
     rows = [_cim_row(os.getpid(), _wmi_ts(now), _SUP_CMD_TOK),
-            _cim_row(5900, _wmi_ts(now), _SUP_CMD_TOK),
-            _cim_row(5816, _wmi_ts(now), _CHILD_CMD)]
+            _cim_row(5900, _wmi_ts(older), _SUP_CMD_TOK),
+            _cim_row(5816, _wmi_ts(older), _CHILD_CMD)]
     fake = FakeRun(rows)
     spawn = _FakeSpawn([1])
     rc = _supervise_with_token_argv(mod, tmp_path, spawn, fake,

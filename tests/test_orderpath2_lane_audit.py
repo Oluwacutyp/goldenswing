@@ -39,7 +39,7 @@ def _req(**kw):
 
 
 # ---------------------------------------------------------- 125 sweep
-def test_all_125_playbook_shapes_place_strict():
+def test_all_129_playbook_shapes_place_strict():
     assert len(PLAYBOOK_NAMES) == 129
     shapes = 0
     for name in PLAYBOOK_NAMES:
@@ -65,7 +65,7 @@ def test_all_125_playbook_shapes_place_strict():
                     sent = fake.sent[-1]
                     assert _COMMENT.match(sent["comment"]), sent
                     assert fake._validate(sent) is None, sent
-    assert shapes == 1500
+    assert shapes == 1548  # 129 registry x 12 shapes (Paul +4)
 
 
 # --------------------------------------------------- owner three cases

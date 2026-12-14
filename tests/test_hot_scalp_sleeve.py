@@ -471,7 +471,7 @@ def test_global_max_positions_still_caps_the_sleeve(tmp_path):
                              chain_id="hs-a")
     assert refused and refused[-1]["reason_code"] == \
         "execution.order_path_refused"
-    assert "position cap reached (3)" in _notes(runner)
+    assert "layer skipped hot_scalp: max positions 3/3" in _notes(runner)
     assert _status(runner, "hs-a") == "touched"
 
 
