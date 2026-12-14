@@ -43,7 +43,7 @@ def _finite(value) -> float | None:
         v = float(value)
     except (TypeError, ValueError):
         return None
-    return v if math.isfinite(v) else None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
 
 
 def clean_bar_dicts(bars) -> list:

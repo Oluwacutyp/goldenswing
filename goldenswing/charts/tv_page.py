@@ -777,9 +777,11 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
 
 def _fresh_line(tf: str, freshness) -> str:
     """The SPEC §8.4 freshness stamp for one role's header."""
-    if not freshness:
+    if not isinstance(freshness, dict):
         return ""
-    row = freshness.get(tf) or {}
+    row = freshness.get(tf)
+    if not isinstance(row, dict):
+        return ""
     bits = []
     if row.get("last_bar"):
         bits.append(f"last bar {row['last_bar']}")
@@ -1224,6 +1226,12 @@ def unavailable_page(*, instrument: str, playbook: str,
                      score_line: str, role_title: str,
                      tf_label: str) -> str:
     """A role whose frame is missing: labeled, never invented."""
+    instrument = instrument if isinstance(instrument, str) \
+        and instrument else "XAUUSD"
+    playbook = playbook if isinstance(playbook, str) else ""
+    score_line = score_line if isinstance(score_line, str) else ""
+    role_title = role_title if isinstance(role_title, str) else ""
+    tf_label = tf_label if isinstance(tf_label, str) else ""
     title_bits = " · ".join(
         x for x in (playbook, tf_label, score_line) if x)
     return f"""<!DOCTYPE html>
@@ -1256,6 +1264,18 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
     derivation (A/C on the entry clock, B on H1) — the runner
     always passes resolved clocks."""
     from .signal_model import EntryStudy
+    if not isinstance(frames, dict):
+        frames = {}
+    frames = {tf: f for tf, f in frames.items()
+              if hasattr(f, "iloc") and hasattr(f, "columns")}
+    if context is not None and not hasattr(context, "zones"):
+        context = None
+    if not isinstance(freshness, dict):
+        freshness = None
+    instrument = instrument if isinstance(instrument, str) \
+        and instrument else "XAUUSD"
+    playbook = playbook if isinstance(playbook, str) else ""
+    score_line = score_line if isinstance(score_line, str) else ""
     eff = clocks or ChartClocks(
         management_tf=entry_clock, context_tf="H1",
         entry_tf=entry_clock, source="legacy_entry_clock")

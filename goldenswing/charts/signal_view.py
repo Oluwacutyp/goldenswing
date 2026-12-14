@@ -72,6 +72,35 @@ def _fmt(x: float) -> str:
     return f"{v:,.1f}" if math.isfinite(v) else "—"
 
 
+
+def _num(x):
+    """Finite sane-magnitude float, else None (absent)."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _price_list(values) -> list:
+    if isinstance(values, (str, bytes, dict)) or values is None:
+        return []
+    try:
+        items = list(values)
+    except TypeError:
+        v = _num(values)
+        return [v] if v is not None and v > 0 else []
+    return [v for v in (_num(i) for i in items)
+            if v is not None and v > 0]
+
+
+def _pair(values):
+    items = _price_list(values)
+    return items[:2] if len(items) >= 2 else None
+
+
 def _bars_for_json(frame) -> list:
     rows = []
     for ts, row in frame.iloc[-_BARS_CAP:].iterrows():
@@ -148,30 +177,36 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
                      eff_r=None, lifecycle=None) -> list[str]:
     """Analysis lines for one timeframe. Missing reads are stated,
     never filled in."""
-    v = verdict or {}
+    v = verdict if isinstance(verdict, dict) else {}
+    zone = zone if isinstance(zone, dict) else None
+    fib_info = fib_info if isinstance(fib_info, dict) else None
     lines: list[str] = []
     if tf == "D1":
         bias = v.get("bias_d1")
         if bias is None:
             lines.append("No D1 read recorded.")
         else:
-            lines.append(f"D1 bias {int(bias):+d} — context only, "
+            b = _num(bias)
+            lines.append("No D1 read recorded." if b is None else
+                         f"D1 bias {int(b):+d} — context only, "
                          "never a veto on the trade.")
     elif tf == "H4":
         bias = v.get("bias_h4")
         if bias is None:
             lines.append("No H4 read recorded.")
         else:
-            lines.append(f"H4 bias {int(bias):+d} — structure timeframe.")
-        if zone and zone.get("top") and zone.get("bottom"):
+            b = _num(bias)
+            lines.append("No H4 read recorded." if b is None else
+                         f"H4 bias {int(b):+d} — structure timeframe.")
+        if zone and _num(zone.get("top")) and _num(zone.get("bottom")):
             lines.append(f"Zone {zone.get('kind', '')} "
-                         f"{_fmt(float(zone['bottom']))}–"
-                         f"{_fmt(float(zone['top']))}.")
+                         f"{_fmt(zone['bottom'])}–"
+                         f"{_fmt(zone['top'])}.")
     elif tf == "H1":
         trigger = v.get("trigger")
         if trigger:
             lines.append(f"Trigger: {trigger}.")
-        if fib_range is not None:
+        if fib_range is not None and _num(entry) is not None:
             lo, hi = fib_range
             eq = 0.5 * (lo + hi)
             pos = ("premium" if entry > eq else "discount"
@@ -179,7 +214,7 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
             lines.append(f"Dealing range {_fmt(lo)}–{_fmt(hi)} "
                          f"(EQ {_fmt(eq)}) — entry sits in {pos}.")
         if fib_info:
-            nf = fib_info.get("nearest_frac")
+            nf = _num(fib_info.get("nearest_frac"))
             if nf is not None:
                 lines.append(f"Nearest Fib retracement: {nf:.3f}.")
             if fib_info.get("at_fib"):
@@ -197,7 +232,7 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
                      f"Structural stop {_fmt(stop)}")
         if broker_stop is not None:
             stop_line += f" · Broker SL {_fmt(broker_stop)}"
-            if eff_r is not None:
+            if _num(eff_r) is not None:
                 stop_line += f" (effective R {eff_r:.2f})"
         else:
             stop_line += " · Broker SL pending at placement"
@@ -235,6 +270,46 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     Raises ValueError when no timeframe has bars — the caller turns
     that into 'no view', never into an empty page.
     """
+    # Degenerate inputs are absent, never a crash and never a
+    # fabricated value: junk scalars -> None, junk containers
+    # -> empty, absurd magnitudes -> absent.
+    if not isinstance(frames, dict):
+        frames = {}
+    frames = {tf: f for tf, f in frames.items()
+              if hasattr(f, "iloc") and hasattr(f, "columns")}
+    entry, stop = _num(entry), _num(stop)
+    broker_stop, fill_price = _num(broker_stop), _num(fill_price)
+    score, decision_score = _num(score), _num(decision_score)
+    targets = _price_list(targets)
+    try:
+        direction = int(direction)
+    except (TypeError, ValueError, OverflowError):
+        direction = 0
+    if direction not in (1, -1):
+        direction = 0
+    verdict = verdict if isinstance(verdict, dict) else {}
+    zone = zone if isinstance(zone, dict) else None
+    fib_info = fib_info if isinstance(fib_info, dict) else None
+    fib_levels = [[f, pr] for f, pr in
+                  ((_num(a), _num(b)) for a, b in
+                   (fib_levels if isinstance(fib_levels, (list, tuple))
+                    else [])
+                   if isinstance((a, b), tuple))
+                  if f is not None and pr is not None] \
+        if isinstance(fib_levels, (list, tuple)) else []
+    fib_range, ote_band = _pair(fib_range), _pair(ote_band)
+    nearby_zones = [z for z in nearby_zones
+                    if isinstance(z, dict)
+                    and _num(z.get("level")) is not None] \
+        if isinstance(nearby_zones, (list, tuple)) else []
+    if not isinstance(qm_pattern, dict) or \
+            _num(qm_pattern.get("head")) is None or \
+            _num(qm_pattern.get("neckline")) is None:
+        qm_pattern = None
+    playbook = playbook if isinstance(playbook, str) else ""
+    alert_id = alert_id if isinstance(alert_id, str) else ""
+    instrument = instrument if isinstance(instrument, str) \
+        and instrument else "XAUUSD"
     tfs = [tf for tf in TF_ORDER if frames.get(tf) is not None
            and len(frames[tf]) > 0]
     if not tfs:
@@ -252,8 +327,9 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
                                        direction=direction)
     drawn_targets = [t for _rank, t in _shown_t]
     zone_d = None
-    if zone and zone.get("top") and zone.get("bottom"):
-        zone_d = {"top": float(zone["top"]), "bottom": float(zone["bottom"]),
+    if zone and _num(zone.get("top")) and _num(zone.get("bottom")):
+        zone_d = {"top": _num(zone["top"]),
+                  "bottom": _num(zone["bottom"]),
                   "kind": str(zone.get("kind", ""))}
     header_lines = []
     if v.get("amd_phase") not in (None, "?"):
@@ -272,17 +348,16 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         "meta": {
             "instrument": instrument, "playbook": playbook,
             "direction": int(direction),
-            "score": float(shown_score) if shown_score is not None else None,
+            "score": shown_score,
             "score_text": score_text(decision_score, fallback=score),
-            "entry": float(entry), "stop": float(stop),
-            "structural_stop": float(stop),
-            "broker_stop": (float(broker_stop)
-                            if broker_stop is not None else None),
+            "entry": entry, "stop": stop,
+            "structural_stop": stop,
+            "broker_stop": broker_stop,
             "effective_r": eff_r,
-            "targets": [float(t) for t in drawn_targets],
+            "targets": drawn_targets,
             "target_ranks": [int(r) for r, _t in _shown_t],
             "targets_total": _total_t,
-            "fill": float(fill_price) if fill_price is not None else None,
+            "fill": fill_price,
             "alert_id": alert_id, "signal_time": signal_time or "",
             "verdict_lines": header_lines,
             "entry_clock": entry_clock,
@@ -302,22 +377,18 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
              "exit_reason": lifecycle.exit_reason}
             if lifecycle is not None else None),
         "zone": zone_d,
-        "qm": ({"head": float(qm_pattern["head"]),
-                "neckline": float(qm_pattern["neckline"]),
-                "level": (float(qm_pattern["level"])
-                          if qm_pattern.get("level") is not None
-                          else None)}
+        "qm": ({"head": _num(qm_pattern["head"]),
+                "neckline": _num(qm_pattern["neckline"]),
+                "level": _num(qm_pattern.get("level"))}
                if qm_pattern else None),
-        "nearby": [{"level": float(z["level"]),
+        "nearby": [{"level": _num(z["level"]),
                     "tier": str(z.get("tier", "")),
                     "side": str(z.get("side", ""))}
                    for z in (nearby_zones or [])],
         "fib": {
-            "levels": [[float(f), float(p)] for f, p in (fib_levels or [])],
-            "ote": ([float(ote_band[0]), float(ote_band[1])]
-                    if ote_band is not None else None),
-            "range": ([float(fib_range[0]), float(fib_range[1])]
-                      if fib_range is not None else None),
+            "levels": fib_levels,
+            "ote": ote_band,
+            "range": fib_range,
         },
         "tfs": {
             tf: {

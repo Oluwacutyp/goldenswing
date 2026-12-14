@@ -34,7 +34,9 @@ def _fin(x):
         v = float(x)
     except (TypeError, ValueError):
         return None
-    return v if math.isfinite(v) else None
+    # Absurd magnitude (1e308) is corrupt, not a price/score:
+    # drawn, it destroys every axis it touches.
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
 
 
 def _price(x):
