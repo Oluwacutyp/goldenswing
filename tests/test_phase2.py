@@ -194,8 +194,9 @@ def test_partial_then_trail():
     o = simulate_signal_v2(df, _sig())
     assert o is not None
     assert o.partial_taken and o.exit_reason == "trail"
-    # 0.5 * (25/12.5) + 0.5 * (17.5/12.5) - 0.45/12.5
-    assert o.r_net == pytest.approx(1.0 + 0.7 - 0.036)
+    # 0.5 * (25/12.5) + 0.5 * (17.5/12.5) - cost: base round
+    # trip + half on the banked leg (backtest-integrity lane)
+    assert o.r_net == pytest.approx(1.0 + 0.7 - 0.45 * 1.25 / 12.5)
     assert o.hold_bars == 3
 
 

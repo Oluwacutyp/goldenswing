@@ -134,6 +134,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from conftest import extend_flat
 from test_auction_value import (
     _acceptance_frames,
     _lvn_frames,
@@ -233,6 +234,7 @@ def _lvn_pb(h1, situation=None):
 
 def test_acceptance_candidates_accept_exit_mode():
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     control = pb.candidates(_ctx(m15), exit_mode="control")
     ladder = pb.candidates(_ctx(m15), exit_mode="ladder")
@@ -246,6 +248,7 @@ def test_acceptance_candidates_accept_exit_mode():
 
 def test_rejection_candidates_accept_exit_mode():
     h1, m15 = _rejection_frames()
+    m15 = extend_flat(m15)
     pb = _rejection_pb(h1)
     control = pb.candidates(_ctx(m15), exit_mode="control")
     ladder = pb.candidates(_ctx(m15), exit_mode="ladder")
@@ -292,6 +295,7 @@ def test_rejection_refuses_when_poc_behind_entry():
     close sits below the POC (past it in the fade direction),
     so there is no signal at all."""
     h1, m15 = _rejection_frames()
+    m15 = extend_flat(m15)
     state = _dv.DevelopingSeries(h1).at(13)
     poc = float(state["poc"])
     # Entry close below the POC: past it in the fade (short)
@@ -306,6 +310,7 @@ def test_rejection_targets_are_filtered_to_beyond_entry():
     levels lie beyond the entry in the fade direction, and the
     signal names them in order — POC first, opposite edge second."""
     h1, m15 = _rejection_frames()
+    m15 = extend_flat(m15)
     pb = _rejection_pb(h1)
     sigs = pb.live_signal([], len(m15) - 1, m15)
     assert len(sigs) == 1
@@ -379,6 +384,7 @@ def test_acceptance_signal_names_the_ladder():
     1.0R step rule collapses levels closer than 1R into one
     rung (the fixture's projections sit ~0.4R apart)."""
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     sigs = pb.live_signal([], len(m15) - 1, m15)
     assert len(sigs) == 1
@@ -407,6 +413,7 @@ def test_acceptance_signal_with_zone_names_zone_as_tp1():
     ladder as a structural level whenever the shared 1.0R step
     rule reaches it."""
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     zones = [{"bottom": 2006.0}]
     pb = _acceptance_pb(h1, _situation(zones_above=zones))
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
@@ -429,6 +436,7 @@ def test_rejection_signal_names_the_ladder():
     shared 1.0R step rule makes TP2 an R rung — the far edge is
     the same rung as the POC, not a new one.)"""
     h1, m15 = _rejection_frames()
+    m15 = extend_flat(m15)
     pb = _rejection_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     ctx = sig.live_context
@@ -454,6 +462,7 @@ def test_rejection_signal_with_zone_names_zone_as_rung():
     reaches it (here placed far enough beyond the far edge that
     it is the next rung after the POC)."""
     h1, m15 = _rejection_frames()
+    m15 = extend_flat(m15)
     ref = _dv.DevelopingSeries(h1).at(11)
     far_edge = float(ref["val"])
     zones = [{"top": far_edge - 15.0}]
@@ -518,6 +527,7 @@ def test_lvn_signal_with_next_shelf_names_tp2():
 
 def test_acceptance_signal_carries_r_floor_assessment():
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     ctx = sig.live_context
@@ -531,6 +541,7 @@ def test_acceptance_signal_carries_r_floor_assessment():
 
 def test_rejection_signal_carries_r_floor_assessment():
     h1, m15 = _rejection_frames()
+    m15 = extend_flat(m15)
     pb = _rejection_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     assert "r_floor" in sig.live_context
@@ -557,6 +568,7 @@ def test_acceptance_signal_carries_contradicting_evidence():
     rule came from the lane's own view of trading, not from a
     Paul/Nina record."""
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     ctx = sig.live_context
@@ -578,6 +590,7 @@ def test_rejection_signal_carries_contradicting_evidence():
     direction — sustained probe momentum contradicts the fade) +
     whether the probe extreme was re-tested intrabar."""
     h1, m15 = _rejection_frames()
+    m15 = extend_flat(m15)
     pb = _rejection_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     ctx = sig.live_context
@@ -627,6 +640,7 @@ def test_acceptance_signal_carries_holding_horizon_and_expiry():
     (16 management bars), and the setup expiry — a formation
     close back inside the probed edge voids it."""
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     ctx = sig.live_context
@@ -639,6 +653,7 @@ def test_acceptance_signal_carries_holding_horizon_and_expiry():
 
 def test_rejection_signal_carries_holding_horizon_and_expiry():
     h1, m15 = _rejection_frames()
+    m15 = extend_flat(m15)
     pb = _rejection_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     ctx = sig.live_context
@@ -670,6 +685,7 @@ def test_auction_signals_stamp_reentry_anchor():
     the setup formed on — stamped explicitly so the S1 shared
     anchor resolves it (precedence 1)."""
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     ctx = sig.live_context
@@ -688,6 +704,7 @@ def test_auction_anchor_resolves_for_reentry():
     """The S1 shared anchor resolves the stamped anchor
     (precedence 1, explicit) — verification, not new code."""
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     anchor = resolve_reentry_anchor(
@@ -701,6 +718,7 @@ def test_auction_anchor_is_judgeable_by_the_shared_hold():
     hold — intact while the last close holds inside the band,
     broken on a close through its far edge."""
     h1, m15 = _acceptance_frames()
+    m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     anchor = sig.live_context["reentry_anchor"]

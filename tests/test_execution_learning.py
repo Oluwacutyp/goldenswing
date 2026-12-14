@@ -153,7 +153,8 @@ def test_paper_tap_uses_paper_book_and_skip_logs(tmp_path):
 
 
 def test_guard_halt_refuses_execute_and_journals_the_refusal(tmp_path):
-    handler, live, _book, journal, guards = _handler(tmp_path)
+    handler, live, _book, journal, guards = _handler(
+        tmp_path, paper_live=PaperExecutor(balance=8_400.0))
     # PREMISE CORRECTION (owner ruling 2026-10-23): -350 used to
     # trip the 3% daily halt; that cap is revoked.  Trip the
     # surviving account-level halt (max drawdown 15%) instead.

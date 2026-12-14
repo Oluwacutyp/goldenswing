@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+from conftest import extend_flat
 from test_mean_reversion import _BASE, _CHURN_A, _h1_frame, _m15_from_h1, _set_tail
 
 from goldenswing.live import mean_reversion as mrev
@@ -242,7 +243,7 @@ def test_candidates_prior_day_arm_fires_fade():
         "location": {"value": {}},
         "relationships": []})
     cands = pb.candidates(
-        EngineContext(df=m15, states=[], years=1.0),
+        EngineContext(df=extend_flat(m15), states=[], years=1.0),
         exit_mode="control", cost=0.24,
         reference_mode="prior_day")
     assert len(cands) == 1

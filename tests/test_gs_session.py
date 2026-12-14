@@ -89,6 +89,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+from conftest import extend_flat
 
 from goldenswing.live.shared_mechanisms import resolve_reentry_anchor
 from goldenswing.playbooks.base import EngineContext
@@ -599,7 +600,7 @@ def test_candidates_use_aligned_exits(monkeypatch):
     monkeypatch.setattr(mod, "simulate_signal_v2", _spy)
     h1 = _pass_breakout_h1()
     pb = _pb(SessionOpeningBreakoutPlaybook, h1)
-    cands = pb.candidates(_ctx(_interp(h1)))
+    cands = pb.candidates(_ctx(extend_flat(_interp(h1))))
     assert len(cands) == 1
     assert seen["exits"] is not None
     assert seen["exits"].horizon == 64
@@ -634,7 +635,7 @@ def test_ladder_arm_refuses_sub_150r_breakout():
     the ladder's 1.50R floor, so the ladder arm refuses it
     (no candidate) while control keeps it."""
     h1 = _pass_breakout_h1()
-    m15 = _interp(h1)
+    m15 = extend_flat(_interp(h1))
     pb = _pb(SessionOpeningBreakoutPlaybook, h1)
     control = pb.candidates(_ctx(m15), exit_mode="control")
     ladder = pb.candidates(_ctx(m15), exit_mode="ladder")
@@ -647,6 +648,7 @@ def test_ladder_arm_runs_on_drive():
     """The drive's TP1 pays 2.62R — it clears the ladder's
     1.50R floor, so the ladder arm resolves it."""
     h1, m15 = _pass_drive_frames()
+    m15 = extend_flat(m15)
     pb = _pb(SessionDriveReversalPlaybook, h1)
     control = pb.candidates(_ctx(m15), exit_mode="control")
     ladder = pb.candidates(_ctx(m15), exit_mode="ladder")

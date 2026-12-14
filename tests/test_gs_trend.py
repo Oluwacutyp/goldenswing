@@ -69,6 +69,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import extend_flat
 from test_trend_momentum import (
     _accel_frames,
     _d1_frames,
@@ -162,6 +163,7 @@ def _print_ab(name, control, treatment, adopted):
 
 def test_pullback_candidates_accept_exit_mode():
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     control = pb.candidates(_ctx(h1), exit_mode="control")
     ladder = pb.candidates(_ctx(h1), exit_mode="ladder")
@@ -187,6 +189,7 @@ def test_pullback_candidates_accept_exit_mode():
 
 def test_acceleration_candidates_accept_exit_mode():
     h1, h4 = _accel_frames()
+    h1 = extend_flat(h1)
     pb = _accel_pb(h4)
     control = pb.candidates(_ctx(h1), exit_mode="control")
     ladder = pb.candidates(_ctx(h1), exit_mode="ladder")
@@ -233,6 +236,7 @@ def test_pullback_signal_names_the_ladder():
     """Audit §3(b): TP1 = impulse extreme, TP2 = extreme + leg,
     TP3 = open runner while the trend state holds."""
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 1
@@ -254,6 +258,7 @@ def test_acceleration_signal_names_the_ladder():
     TP3 = open runner while velocity stays >= 80th percentile
     and momentum stays sustained."""
     h1, h4 = _accel_frames()
+    h1 = extend_flat(h1)
     pb = _accel_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 2
@@ -278,6 +283,7 @@ def test_acceleration_signal_names_the_ladder():
 
 def test_pullback_signal_carries_r_floor_assessment():
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 1
@@ -297,6 +303,7 @@ def test_pullback_signal_carries_r_floor_assessment():
 
 def test_acceleration_signal_carries_r_floor_assessment():
     h1, h4 = _accel_frames()
+    h1 = extend_flat(h1)
     pb = _accel_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 2
@@ -308,6 +315,7 @@ def test_acceleration_signal_carries_r_floor_assessment():
 
 def test_pullback_signal_carries_holding_horizon_and_expiry():
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 1
@@ -337,6 +345,7 @@ def test_d1_pullback_signal_carries_swing_horizon():
 
 def test_acceleration_signal_carries_holding_horizon_and_expiry():
     h1, h4 = _accel_frames()
+    h1 = extend_flat(h1)
     pb = _accel_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 2
@@ -355,6 +364,7 @@ def test_pullback_signal_stamps_reentry_anchor():
     """Audit §3(f): the re-entry zone is the defended-swing /
     impulse-origin band."""
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 1
@@ -373,6 +383,7 @@ def test_acceleration_signal_stamps_reentry_anchor():
     """Audit §4(f): the re-entry level is the broken swing — the
     anchor band is the leg (origin to broken swing)."""
     h1, h4 = _accel_frames()
+    h1 = extend_flat(h1)
     pb = _accel_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 2
@@ -391,6 +402,7 @@ def test_trend_anchor_resolves_for_reentry():
     """The S1 shared anchor resolves the stamped anchor
     (precedence 1, explicit) — verification, not new code."""
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 1
@@ -405,6 +417,7 @@ def test_trend_anchor_is_judgeable_by_the_shared_hold():
     hold — intact while the last close holds inside the band
     (+ 0.25 ATR), broken on a close through its far edge."""
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 1
@@ -460,6 +473,7 @@ def test_chart_trend_geometry_draws_signal_levels():
     from the signal's live_context — flat levels at the
     impulse origin/extreme, defended swing, turn swing."""
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 1
@@ -492,6 +506,7 @@ def test_build_entry_study_attaches_trend_geometry():
     """The entry study carries the signal's geometry levels
     on the trend_geometry spec's params (formation clock)."""
     h1, h4 = _happy_frames()
+    h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
     sigs = pb.live_signal([], len(h1) - 1, h1)
     assert len(sigs) == 1

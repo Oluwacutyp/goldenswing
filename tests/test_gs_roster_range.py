@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import extend_flat
 
 from goldenswing.backtest.harness import simulate_signal_v2
 from goldenswing.live.range import RangeDef
@@ -119,7 +120,7 @@ def test_range_exit_differs_from_v2_partial_trail_on_same_bars():
     rest trails past the mid.  The range exit is the fix."""
     sig = _range_signal()
     df = _declining_df()
-    oc_v2 = simulate_signal_v2(df, sig)
+    oc_v2 = simulate_signal_v2(extend_flat(df), sig)
     oc_range = simulate_range_exit(df, sig, tp2_price=4100.0)
     assert oc_v2 is not None and oc_range is not None
     assert oc_v2.exit_reason != "target"  # v2 never banks TP2 as a close

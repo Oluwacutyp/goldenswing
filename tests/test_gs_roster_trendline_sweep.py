@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
-from conftest import make_df
+from conftest import extend_flat, make_df
 
 from goldenswing.backtest.ablation import P2_FLAGS
 from goldenswing.backtest.data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1
@@ -112,16 +112,16 @@ def test_v2_default_path_unchanged_scenario_b():
     o = simulate_signal_v2(_df_b(), _sig([105., 120., 130.]))
     assert o is not None
     assert o.exit_reason == "trail"
-    assert o.r_net == pytest.approx(1.9439, abs=1e-3)
+    assert o.r_net == pytest.approx(1.9329, abs=1e-3)
     assert o.exit_index == 4 and o.hold_bars == 4
     assert o.partial_taken is True
 
 
 def test_v2_default_path_unchanged_scenario_c():
-    o = simulate_signal_v2(_df_c(), _sig([116., 120.]))
+    o = simulate_signal_v2(extend_flat(_df_c()), _sig([116., 120.]))
     assert o is not None
     assert o.exit_reason == "timeout"
-    assert o.r_net == pytest.approx(0.8612, abs=1e-3)
+    assert o.r_net == pytest.approx(0.8520, abs=1e-3)
     assert o.partial_taken is True
 
 
@@ -155,10 +155,10 @@ def test_v2_ladder_banks_tp1_tp2_and_trails_runner():
     assert o.exit_reason == "trail"
     assert o.exit_index == 4
     # 0.50 x 20/10.25 + 0.25 x 30.25/10.25 + 0.25 x 20.75/10.25 - 0.45/10.25
-    assert o.r_net == pytest.approx(2.1756, abs=1e-3)
+    assert o.r_net == pytest.approx(2.1591, abs=1e-3)
     # the ladder books MORE than the old partial+trail on this path:
     # TP2 banks a quarter at 2.95R instead of trailing it out at 2.02R
-    assert o.r_net > 1.9439
+    assert o.r_net > 1.9329
 
 
 def test_v2_ladder_refuses_sub_floor_first_pool_with_no_clearing_target():
@@ -185,7 +185,7 @@ def test_v2_ladder_measures_r_on_the_fill_not_the_signal_bar():
                            ExitConfig(nina_ladder=True))
     assert o is None
     # the old path trades it (it never re-measures R on the fill)
-    assert simulate_signal_v2(_df_c(), _sig([116., 120.])) is not None
+    assert simulate_signal_v2(extend_flat(_df_c()), _sig([116., 120.])) is not None
 
 
 def test_v2_ladder_no_target_ahead_runs_the_r_rung_ladder():
@@ -202,7 +202,7 @@ def test_v2_ladder_no_target_ahead_runs_the_r_rung_ladder():
     assert o.tp2_price == pytest.approx(120.50)
     assert o.tp1_taken is True and o.tp2_taken is True
     assert o.exit_reason == "trail"
-    assert o.r_net == pytest.approx(1.4622, abs=1e-3)
+    assert o.r_net == pytest.approx(1.4457, abs=1e-3)
 
 
 def test_v2_ladder_forfeits_tp2_when_trail_takes_the_rest_first():
@@ -212,7 +212,7 @@ def test_v2_ladder_forfeits_tp2_when_trail_takes_the_rest_first():
     assert o.ladder is True
     assert o.tp1_taken is True and o.tp2_taken is False
     assert o.exit_reason == "trail"
-    assert o.r_net == pytest.approx(1.5537, abs=1e-3)
+    assert o.r_net == pytest.approx(1.5427, abs=1e-3)
 
 
 def test_v2_ladder_stop_before_tp1_books_minus_one_r():

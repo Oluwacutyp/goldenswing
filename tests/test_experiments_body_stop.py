@@ -168,7 +168,7 @@ def _signal_for_sim(inv, atr=ATR):
 
 def test_b2_stopped_where_a_survives():
     """Bar dips to 103.5: below the 104 body anchor, above A's 95 stop."""
-    rows = [(105.0, 107.0, 103.0, 106.0)] * 30
+    rows = [(105.0, 107.0, 103.0, 106.0)] * 90  # horizon resolves
     rows[9] = (105.0, 106.0, 104.5, 105.5)
     rows[10] = (105.5, 106.5, 103.5, 106.0)  # tags the body, not the extreme
     rows[11] = (106.0, 131.0, 105.5, 130.0)  # rallies to the pool
@@ -183,7 +183,7 @@ def test_b2_stopped_where_a_survives():
 
 def test_buffered_body_b_wider_than_b2():
     """B keeps the 0.25 ATR harness buffer on top of the body anchor."""
-    rows = [(105.0, 107.0, 103.0, 106.0)] * 30
+    rows = [(105.0, 107.0, 103.0, 106.0)] * 90  # horizon resolves
     rows[9] = (105.0, 106.0, 104.5, 105.5)
     rows[10] = (105.5, 106.5, 99.5, 106.0)  # below B's 100.0 stop
     df = make_df(rows)

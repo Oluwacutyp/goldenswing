@@ -159,7 +159,9 @@ def test_signal_path_refused_when_market_closed(tmp_path):
 
 # ------------------------------------------------------------- RiskGuards
 def test_risk_guard_latched_halt_blocks_live_order(tmp_path):
-    runner = _runner(tmp_path, feed=_open_feed(),
+    # Account still breached (8400 vs 10000 day start): a
+    # recovered equity would clear the latch by design.
+    runner = _runner(tmp_path, feed=_open_feed(balance=8400.0),
                      executor=FakeExecutor())
     _stack(runner)
     # Trip the halt honestly: anchor the peak, then book a loss

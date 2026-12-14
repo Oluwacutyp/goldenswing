@@ -55,6 +55,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import extend_flat
 
 from goldenswing.charts.studies import study_series
 from goldenswing.features.common import rolling_mean, rolling_std
@@ -214,7 +215,7 @@ def _print_ab(name, control, treatment, adopted):
 # ============================================ exit-mode wiring (failing-first)
 
 def test_escape_candidates_accept_exit_mode():
-    df = _escape_frame()
+    df = extend_flat(_escape_frame())
     pb = _escape_pb()
     control = pb.candidates(_ctx(df), exit_mode="control")
     ladder = pb.candidates(_ctx(df), exit_mode="ladder")
@@ -226,7 +227,7 @@ def test_escape_candidates_accept_exit_mode():
 
 
 def test_failed_candidates_accept_exit_mode():
-    df = _failed_frame()
+    df = extend_flat(_failed_frame())
     pb = _failed_pb()
     control = pb.candidates(_ctx(df), exit_mode="control")
     ladder = pb.candidates(_ctx(df), exit_mode="ladder")

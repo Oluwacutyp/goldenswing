@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+from conftest import extend_flat
 from test_mean_reversion import (
     _exhausted_h1,
     _exhausted_m15,
@@ -161,7 +162,7 @@ def _h4_from_h1(h1):
 def _fade_candidates(h1, m15, *, mode, cost=None):
     pb = MeanReversionExtensionFadePlaybook()
     pb.set_formation(h1, "H1")
-    ctx = EngineContext(df=m15, states=[], years=1.0,
+    ctx = EngineContext(df=extend_flat(m15), states=[], years=1.0,
                         instrument="XAUUSD")
     return pb.candidates(ctx, exit_mode=mode, cost=cost)
 
@@ -169,7 +170,7 @@ def _fade_candidates(h1, m15, *, mode, cost=None):
 def _fc_candidates(h1, m15, *, mode, cost=None):
     pb = MeanReversionFailedContinuationPlaybook()
     pb.set_formation(h1, "H1")
-    ctx = EngineContext(df=m15, states=[], years=1.0,
+    ctx = EngineContext(df=extend_flat(m15), states=[], years=1.0,
                         instrument="XAUUSD")
     return pb.candidates(ctx, exit_mode=mode, cost=cost)
 
@@ -188,7 +189,7 @@ def test_control_arm_is_todays_behavior():
     assert cand.playbook == "mean_reversion_extension_fade"
     assert cand.outcome.ladder is False
     direct = simulate_signal_v2(
-        m15, cand.outcome.signal)
+        extend_flat(m15), cand.outcome.signal)
     assert direct is not None
     assert cand.outcome.r_net == pytest.approx(direct.r_net)
     assert "exit arm: control" in cand.thesis

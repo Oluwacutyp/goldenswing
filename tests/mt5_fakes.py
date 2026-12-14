@@ -87,7 +87,9 @@ class FakeMT5:
                  stops_level_points: int = 0,
                  freeze_level_points: int = 0,
                  digits: int = 2,
-                 point: float = 0.01):
+                 point: float = 0.01,
+                 balance: float = 10000.0,
+                 equity: float | None = None):
         self.server_offset_seconds = server_offset_seconds
         self.base_price = base_price
         self.trade_mode = trade_mode
@@ -105,6 +107,8 @@ class FakeMT5:
         self.freeze_level_points = int(freeze_level_points)
         self.digits = int(digits)
         self.point = float(point)
+        self.balance = float(balance)
+        self.equity = float(balance if equity is None else equity)
         self._last_error = (0, "ok")
         self._tick_calls = 0
         # Fixed base for scripted ticks: identical script entries must
@@ -210,8 +214,8 @@ class FakeMT5:
 
     # ------------------------------------------------------- account / pos
     def account_info(self):
-        return SimpleNamespace(balance=10000.0, equity=10000.0,
-                               margin=0.0, margin_free=10000.0,
+        return SimpleNamespace(balance=self.balance, equity=self.equity,
+                               margin=0.0, margin_free=self.equity,
                                currency="USD", login=123456,
                                leverage=self.leverage,
                                trade_mode=self.trade_mode)

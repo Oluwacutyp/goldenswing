@@ -73,7 +73,10 @@ def _engine(cands, risk_mode="shadow", halted=False):
                            risk_mode=risk_mode)
     df = pd.DataFrame({"open": [100.0] * 50, "high": [101.0] * 50,
                        "low": [99.0] * 50, "close": [100.0] * 50})
-    ctx = EngineContext(df=df, states=[], years=1.0)
+    # Halted fixture: account still breached, else recovery
+    # clearing (owner live 2026-12-14) rightly unhalts it.
+    ctx = EngineContext(df=df, states=[], years=1.0,
+                        start_balance=8_400.0 if halted else 10_000.0)
     return eng, ctx, journal
 
 
