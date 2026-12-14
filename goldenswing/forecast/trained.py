@@ -92,7 +92,7 @@ import pandas as pd
 
 from ._guard import count as _count
 from ._guard import fin as _fin2
-from ._guard import pos_int
+from ._guard import model_ok, pos_int, stamps_sane
 from ._guard import unit as _unit
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 from .mtf import FEATURE_SET, _atr, build_mtf_frame, close_stamped_frames, last_mtf_row
@@ -549,23 +549,36 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
             or not all(isinstance(f, str) and f for f in feats) \
             or len(set(feats)) != len(feats):
         return False, "artifact has no clean feature list"
+    if artifact.get("symbol") != "XAUUSD":
+        return False, "artifact symbol is not XAUUSD"
     horizons = artifact.get("horizons")
     if not isinstance(horizons, dict) or not horizons:
         return False, "artifact has no horizons"
     for h, entry in horizons.items():
-        if pos_int(h) is None and not (
-                isinstance(h, str) and h.isdigit()):
+        h_int = pos_int(h) or (int(h) if isinstance(h, str)
+                               and h.isdigit() else None)
+        if h_int not in HORIZONS:
             return False, f"artifact horizon key {h!r} is junk"
         if not isinstance(entry, dict) \
-                or entry.get("dir_model") is None:
+                or not model_ok(entry.get("dir_model")):
             return False, f"artifact horizon {h} lacks a model"
-    for stamp_key in ("trained_through", "trained_at"):
-        try:
-            stamp = pd.Timestamp(artifact.get(stamp_key))
-        except Exception:  # noqa: BLE001
-            return False, "artifact stamps unparseable"
-        if pd.isna(stamp):
-            return False, f"artifact {stamp_key} is missing/NaT"
+        # Optional model slots, when present, must be models —
+        # junk there crashes scoring, not validation.
+        for slot in ("up_model", "dn_model"):
+            if entry.get(slot) is not None \
+                    and not model_ok(entry.get(slot)):
+                return False, f"artifact horizon {h} {slot} junk"
+        for slot in ("quantiles", "exc_models"):
+            models = entry.get(slot)
+            if models is not None and (
+                    not isinstance(models, dict) or not all(
+                        model_ok(m, "predict")
+                        for m in models.values())):
+                return False, f"artifact horizon {h} {slot} junk"
+    stamp_reason = stamps_sane(artifact.get("trained_through"),
+                               artifact.get("trained_at"))
+    if stamp_reason:
+        return False, f"artifact {stamp_reason}"
     return True, "artifact valid"
 
 
@@ -787,9 +800,19 @@ class ProbabilityBook:
                         n_c = _count(cell.get("n"))
                         hits = _count(cell.get("hits"))
                         total = _f(cell.get("sum"))
+                        # Bin consistency: the cell's stated
+                        # average must lie inside its own decile
+                        # bin (sum is rounded to 4dp on fold, so
+                        # a hair of slack) — a forged cell with
+                        # avg 0.99 in bin 0 manufactured ECE.
+                        bin_lo = int(parts[1]) / PROB_BINS
+                        bin_hi = (int(parts[1]) + 1) / PROB_BINS
                         if n_c is None or hits is None \
                                 or total is None or hits > n_c \
-                                or not 0.0 <= total <= n_c:
+                                or not 0.0 <= total <= n_c \
+                                or (n_c and not bin_lo - 0.001
+                                    <= total / n_c
+                                    <= bin_hi + 0.001):
                             continue
                         if n_c:
                             cells[str(key)] = {
@@ -799,7 +822,23 @@ class ProbabilityBook:
                     # partial statement never folded (see add),
                     # so inconsistent residue drops whole.
                     cell_n = sum(c["n"] for c in cells.values())
-                    if cell_n and cell_n % len(CLASSES) == 0:
+                    # Every statement folds exactly one cell per
+                    # class and exactly one hit total: per-class
+                    # counts must be equal and hits must sum to
+                    # the statement count. Single-class forged
+                    # cells (180 up cells claiming n=60) or
+                    # all-hit cells graduate nobody.
+                    per_class = {
+                        cls: sum(c["n"] for k, c in cells.items()
+                                 if k.split("|")[0] == cls)
+                        for cls in CLASSES}
+                    hits_total = sum(c["hits"]
+                                     for c in cells.values())
+                    consistent = (
+                        cell_n
+                        and len(set(per_class.values())) == 1
+                        and hits_total == cell_n // len(CLASSES))
+                    if consistent and cell_n % len(CLASSES) == 0:
                         clean_h[source] = {
                             "n": cell_n // len(CLASSES),
                             "cells": cells}
@@ -822,6 +861,10 @@ class ProbabilityBook:
             return False
         vals = {cls: _unit(probs.get(cls)) for cls in CLASSES}
         if any(v is None for v in vals.values()):
+            return False
+        # A probability statement sums to one (rendered values
+        # are rounded to 4dp); 0.9/0.9/0.9 is not a statement.
+        if abs(sum(float(v) for v in vals.values()) - 1.0) > 0.02:
             return False
         slot = self.data["horizons"].setdefault(
             str(h), {}).setdefault(

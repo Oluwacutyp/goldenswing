@@ -42,7 +42,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._guard import frame_arrays, pos_int, prob_array
+from ._guard import frame_arrays, model_ok, pos_int, prob_array, stamps_sane
 from ._guard import unit as _unit
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 from .structure import chop_member, structure_member
@@ -489,6 +489,13 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     return p
 
 
+def _models_ok(models) -> bool:
+    """A direction's model slot: a non-empty dict of fitted
+    models (callable predict_proba), never junk truthiness."""
+    return isinstance(models, dict) and bool(models) and all(
+        model_ok(m) for m in models.values())
+
+
 def _validate_bundle(bundle) -> tuple[bool, str]:
     """Full bundle validation. A dict with a 'features' key is NOT
     enough: every model, horizon, and schema entry must be present
@@ -509,8 +516,9 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     if bundle.get("feature_set") != FEATURE_SET:
         return False, "bundle is not an MTF feature set"
     models = bundle.get("models")
-    if not isinstance(models, dict) or not models.get("up") \
-            or not models.get("dn"):
+    if not isinstance(models, dict) \
+            or not _models_ok(models.get("up")) \
+            or not _models_ok(models.get("dn")):
         return False, "bundle lacks up/dn models"
     horizons = bundle.get("horizons")
     if not isinstance(horizons, dict):
@@ -520,15 +528,13 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         if not isinstance(entry, dict):
             return False, f"bundle lacks horizon {h}"
         mh = entry.get("models")
-        if not isinstance(mh, dict) or not mh.get("up") or not mh.get("dn"):
+        if not isinstance(mh, dict) or not _models_ok(mh.get("up")) \
+                or not _models_ok(mh.get("dn")):
             return False, f"bundle horizon {h} lacks up/dn models"
-    for stamp_key in ("trained_through", "trained_at"):
-        try:
-            stamp = pd.Timestamp(bundle.get(stamp_key))
-        except Exception:  # noqa: BLE001
-            return False, f"bundle {stamp_key} unparseable"
-        if pd.isna(stamp):
-            return False, f"bundle {stamp_key} missing/NaT"
+    stamp_reason = stamps_sane(bundle.get("trained_through"),
+                               bundle.get("trained_at"))
+    if stamp_reason:
+        return False, f"bundle {stamp_reason}"
     quantiles = bundle.get("ref_quantiles")
     if not isinstance(quantiles, dict):
         return False, "bundle lacks reference quantiles"
@@ -537,10 +543,9 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         if not isinstance(entry, dict):
             return False, f"bundle lacks reference quantiles for {h}"
         for dname in ("up", "dn"):
-            try:
-                q = np.asarray(entry.get(dname), dtype=float)
-            except (TypeError, ValueError):
-                return False, f"bundle quantiles {h}/{dname} junk"
+            # Bool/str quantiles coerce under dtype=float
+            # (True->1.0): prob_array maps them absent instead.
+            q = prob_array(entry.get(dname))
             if q.ndim != 1 or len(q) < 2 \
                     or not np.isfinite(q).all() \
                     or (q < 0).any() or (q > 1).any() \

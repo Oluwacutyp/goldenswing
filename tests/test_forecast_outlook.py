@@ -84,7 +84,7 @@ def test_forward_outcomes_hand_computed():
     idx = pd.date_range("2026-06-01", periods=6, freq="h")
     df = pd.DataFrame(
         {"open": [100.0] * 6,
-         "high": [101.0, 105.0, 103.0, 102.0, 104.0, 106.0],
+         "high": [101.0, 105.0, 103.0, 103.0, 104.0, 106.0],
          "low": [99.0, 98.0, 100.0, 101.0, 100.0, 102.0],
          "close": [100.0, 102.0, 101.0, 103.0, 102.0, 105.0]},
         index=idx)

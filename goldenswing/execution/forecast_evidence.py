@@ -168,7 +168,7 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
     A horizon whose bands are still 0–2 deep reads exactly that
     here, instead of the answer living inside individual shadow
     records.  Empty when the book has nothing at all."""
-    if not book_view:
+    if not isinstance(book_view, dict) or not book_view:
         return []
     horizons = book_view.get("horizons") or {}
     lines: list[str] = []
@@ -178,7 +178,10 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
                       key=lambda k: int(k)):
         for word in ("up", "dn"):
             st = trust_state(book_view, int(key), word)
-            side = (horizons.get(key) or {}).get(word) or {}
+            entry = horizons.get(key)
+            side = entry.get(word) if isinstance(entry, dict) \
+                else None
+            side = side if isinstance(side, dict) else {}
             if not st["bands"] and not side.get("n"):
                 continue
             band_bits = " · ".join(
@@ -228,12 +231,22 @@ def forecast_block(*, ranks: Any, direction: int,
         "fresh_gate_variant": fresh_gate.get("live_variant")
         if isinstance(fresh_gate, dict) else None,
     }
-    if ranks is None or direction not in (1, -1):
+    # Exact direction/horizon/ranks shape: True == 1 and 1.0
+    # fabricated a candidate direction; a junk ranks object
+    # crashed the judgment path instead of stating absence.
+    if ranks is None or isinstance(direction, bool) \
+            or direction not in (1, -1) \
+            or isinstance(horizon, bool) \
+            or not isinstance(horizon, int) or horizon <= 0 \
+            or not callable(getattr(ranks, "rank", None)):
         return block
     word = "up" if direction == 1 else "dn"
     opp = "dn" if direction == 1 else "up"
-    dir_rank = _rank(ranks.rank(horizon, word))
-    opp_rank = _rank(ranks.rank(horizon, opp))
+    try:
+        dir_rank = _rank(ranks.rank(horizon, word))
+        opp_rank = _rank(ranks.rank(horizon, opp))
+    except Exception:  # noqa: BLE001 — absent, stated in block
+        return block
     block["bar_time"] = str(getattr(ranks, "bar_time", "") or "") \
         or None
     block["dir_rank"] = dir_rank

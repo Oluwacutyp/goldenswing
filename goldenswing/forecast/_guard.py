@@ -131,9 +131,12 @@ def sound_bar_mask(open_, high, low, close) -> np.ndarray:
     h = np.asarray(high, dtype=float)
     lo = np.asarray(low, dtype=float)
     c = np.asarray(close, dtype=float)
+    # Close outside [low, high] is geometrically impossible
+    # (open may gap outside after resampling; close cannot) —
+    # such a bar minted label wins/outcomes from corrupt data.
     return (np.isfinite(o) & np.isfinite(h) & np.isfinite(lo)
             & np.isfinite(c) & (o > 0) & (h > 0) & (lo > 0)
-            & (c > 0) & (h >= lo))
+            & (c > 0) & (h >= lo) & (c >= lo) & (c <= h))
 
 
 def frame_arrays(df, cols=("open", "high", "low", "close")):
@@ -170,3 +173,45 @@ def frame_arrays(df, cols=("open", "high", "low", "close")):
         for a in arrays.values():
             mask &= np.isfinite(a)
     return arrays, mask
+
+
+def model_ok(obj, method: str = "predict_proba") -> bool:
+    """A fitted model carries a callable prediction method; a
+    junk string/dict in a bundle's model slot is not a model —
+    validation that only checks truthiness waves it through to
+    a crash (or a silent no-score) at scoring time."""
+    return callable(getattr(obj, method, None))
+
+
+def stamps_sane(trained_through, trained_at) -> str | None:
+    """Reason string when bundle/artifact stamps are impossible,
+    else None. Parseable is not sane: a trained_through in year
+    2999 or after trained_at claims training on bars that did
+    not exist when it trained; a trained_at in the future is a
+    forged/corrupt clock. Naive stamps read as UTC (engine
+    convention). One day of clock skew is tolerated."""
+    import datetime as _dt
+
+    import pandas as _pd
+
+    parsed = {}
+    for key, value in (("trained_through", trained_through),
+                       ("trained_at", trained_at)):
+        if isinstance(value, (bool, int, float)):
+            return f"{key} is not a timestamp"
+        try:
+            stamp = _pd.Timestamp(value)
+        except Exception:  # noqa: BLE001 — named by caller
+            return f"{key} unparseable"
+        if _pd.isna(stamp):
+            return f"{key} missing/NaT"
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize("UTC")
+        parsed[key] = stamp
+    now = _pd.Timestamp(_dt.datetime.now(_dt.timezone.utc))
+    skew = _pd.Timedelta(days=1)
+    if parsed["trained_at"] > now + skew:
+        return "trained_at is in the future"
+    if parsed["trained_through"] > parsed["trained_at"] + skew:
+        return "trained_through after trained_at"
+    return None

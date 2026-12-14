@@ -271,7 +271,8 @@ def _full_bundle(frames, up_ps=(0.70, 0.60), dn_ps=(0.30, 0.40)):
         "version": "forecast-bundle-v3", "symbol": "XAUUSD",
         "feature_set": "mtf-v3", "features": list(X.columns),
         "trained_through": str(frames["H1"].index[-1]),
-        "trained_at": "2026-09-01T00:00:00+00:00",
+        "trained_at": str(frames["H1"].index[-1]
+                          + pd.Timedelta(hours=1)),
         "models": {"up": models(up_ps), "dn": models(dn_ps)},
         "horizons": horizons,
         "ref_quantiles": {h: {"up": quant, "dn": quant}

@@ -296,11 +296,18 @@ class MT5Forecaster:
 
     def _decide(self, ranks: ForecastRanks) -> tuple[str | None, str]:
         """Crossing-only alert decision for one scored close."""
+        # Threshold is a percentile rank or it is nothing: a
+        # str threshold crashed the comparison, NaN silenced
+        # every alert, -5 alerted on everything, True meant 1.
+        threshold = rank100(self.threshold)
+        if threshold is None:
+            return None, (f"invalid alert threshold "
+                          f"{self.threshold!r} — no alert")
         crossed: list[tuple[str, int, float]] = []
         for h in ALERT_HORIZONS:
             for direction in ("up", "dn"):
                 r = ranks.rank(h, direction)
-                is_above = bool(np.isfinite(r) and r >= self.threshold)
+                is_above = bool(np.isfinite(r) and r >= threshold)
                 was_above = self._above.get((direction, h), False)
                 self._above[(direction, h)] = is_above
                 if is_above and not was_above:

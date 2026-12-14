@@ -50,7 +50,15 @@ import numpy as np
 import pandas as pd
 
 from ..state_io import atomic_write_json, quarantine
-from ._guard import frame_arrays, label01, label_array, prob_array, rank100
+from ._guard import (
+    fin,
+    frame_arrays,
+    label01,
+    label_array,
+    pos_int,
+    prob_array,
+    rank100,
+)
 from .labels import build_labels_for_horizon, spec_for
 
 #: Percentile-rank bands for calibration.  Edges follow the
@@ -323,10 +331,16 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
     out: dict[str, Any] = {}
     horizons = record.get("horizons")
     for key in horizons if isinstance(horizons, dict) else {}:
+        # Exact horizon keys only: int(inf) raised OverflowError
+        # out of the resolution cycle; int(True)/int(24.9)
+        # fabricated a registered horizon.
+        horizon = pos_int(key) or (int(key) if isinstance(
+            key, str) and key.isdigit() else None)
+        if horizon is None:
+            continue
         try:
-            horizon = int(key)
             spec_for(horizon)
-        except (ValueError, KeyError, TypeError):
+        except KeyError:
             continue  # unregistered geometry: never measured ad hoc
         if pos + horizon >= len(h1):
             continue  # window still open
@@ -335,11 +349,15 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
         window_hi = high[pos + 1: pos + horizon + 1]
         window_lo = low[pos + 1: pos + horizon + 1]
         end_close = close[pos + horizon]
+        ret_pct = fin((end_close / ref - 1.0) * 100.0)
+        run_up = fin(window_hi.max() - ref)
+        run_dn = fin(ref - window_lo.min())
+        if ret_pct is None or run_up is None or run_dn is None:
+            continue  # overflow outcome is unknown, never inf
         out[str(horizon)] = {
-            "ret_pct": round(
-                float((end_close / ref - 1.0) * 100.0), 4),
-            "run_up": round(float(window_hi.max() - ref), 2),
-            "run_dn": round(float(ref - window_lo.min()), 2),
+            "ret_pct": round(ret_pct, 4),
+            "run_up": round(run_up, 2),
+            "run_dn": round(run_dn, 2),
         }
     return out
 

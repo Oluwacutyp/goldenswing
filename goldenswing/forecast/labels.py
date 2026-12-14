@@ -108,6 +108,13 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
     if h is None or fav is None or adv is None \
             or fav <= 0 or adv <= 0:
         return out
+    # Unsorted/duplicate timestamps label from the past: the
+    # window t+1..t+h is only forward if time is. A non-time
+    # index carries no order claim and is left to the caller.
+    if isinstance(index, pd.DatetimeIndex) and (
+            index.hasnans or not index.is_monotonic_increasing
+            or not index.is_unique):
+        return out
     arrays, sound = frame_arrays(df)
     if arrays is None:
         return out
@@ -133,6 +140,9 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
         up_adv = ref - adv * a
         dn_fav = ref - fav * a
         dn_adv = ref + adv * a
+        if not all(np.isfinite(v) for v in
+                   (up_fav, up_adv, dn_fav, dn_adv)):
+            continue  # overflow barriers fabricate 0/0
         up: float | None = None
         dn: float | None = None
         for k in range(t + 1, t + h + 1):

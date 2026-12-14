@@ -39,6 +39,11 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     is refused, never guessed into a timezone."""
     if as_of is None:
         return
+    if isinstance(as_of, (bool, int, float)):
+        raise ValueError(  # noqa: TRY004 — guard channel
+            f"look-ahead guard: as_of {as_of!r} is not a "
+            f"timestamp for {what} — an epoch number admits "
+            "nothing")
     try:
         cutoff = pd.Timestamp(as_of)
     except Exception as exc:
@@ -50,6 +55,13 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
             f"look-ahead guard: as_of is NaT for {what} — "
             "a missing decision instant admits nothing")
     for ts in timestamps:
+        # An int/float stamp is an epoch number (RangeIndex
+        # read as 1970), not a bar time; NaT is a missing
+        # decision input, not a pass. Both refuse.
+        if isinstance(ts, (bool, int, float)):
+            raise ValueError(  # noqa: TRY004 — guard channel
+                f"look-ahead guard: timestamp {ts!r} in {what} "
+                "is not a timestamp")
         try:
             stamp = pd.Timestamp(ts)
         except Exception as exc:
@@ -57,7 +69,9 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
                 f"look-ahead guard: unparseable timestamp "
                 f"{ts!r} in {what}") from exc
         if pd.isna(stamp):
-            continue
+            raise ValueError(
+                f"look-ahead guard: NaT timestamp in {what} — "
+                "a missing bar time admits nothing")
         if (stamp.tzinfo is None) != (cutoff.tzinfo is None):
             raise ValueError(
                 f"look-ahead guard: {what} timestamp {stamp} and "

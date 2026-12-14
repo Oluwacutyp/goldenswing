@@ -336,10 +336,18 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             horizon = int(key)
             # Backfill guard: a statement generated after its
             # horizon outcome was knowable is not a forecast.
+            # Absent/falsy generated_at is unproven statement
+            # time, not a pass: the producer always stamps it,
+            # so a record without one cannot prove it was not
+            # backfilled after the outcome was knowable.
             generated = record.get("generated_at")
-            if generated:
+            if True:
                 try:
                     import pandas as _pd
+                    if isinstance(generated,
+                                  (bool, int, float)) \
+                            or not generated:
+                        raise ValueError("no statement stamp")
                     gen_ts = _pd.Timestamp(generated)
                     bar_ts = _pd.Timestamp(bar)
                     late = pd_isna(gen_ts) or pd_isna(bar_ts) or (
@@ -442,14 +450,34 @@ def _split_segments(rows: list[dict]) -> tuple[dict[str,
     (a bar's horizons never straddle the line): the last
     HOLDOUT_FRAC of scored bars is the locked holdout.
     Returns ({segment: rows}, boundary_bar_time)."""
-    bars = sorted({r["bar_time"] for r in rows})
+    # Chronological, never lexical: bar_time strings with
+    # differing UTC offsets sort lexically into the wrong
+    # order, leaking future bars into the evaluation segment
+    # (and past bars into the locked holdout). Unparseable
+    # bars sort last — holdout side, never eval evidence.
+    def _instant(bar: str) -> float:
+        try:
+            import pandas as _pd
+            ts = _pd.Timestamp(bar)
+            if pd_isna(ts):
+                return float("inf")
+            if ts.tzinfo is None:
+                ts = ts.tz_localize("UTC")
+            return float(ts.timestamp())
+        except Exception:  # noqa: BLE001
+            return float("inf")
+
+    bars = sorted({r["bar_time"] for r in rows},
+                  key=lambda b: (_instant(b), b))
     split = int(len(bars) * (1.0 - HOLDOUT_FRAC))
     if split:
         boundary = bars[split - 1]
+        boundary_ts = _instant(boundary)
         return ({
-            "eval": [r for r in rows if r["bar_time"] <= boundary],
+            "eval": [r for r in rows
+                     if _instant(r["bar_time"]) <= boundary_ts],
             "holdout": [r for r in rows
-                        if r["bar_time"] > boundary],
+                        if _instant(r["bar_time"]) > boundary_ts],
         }, boundary)
     return ({"eval": [], "holdout": list(rows)}, None)
 

@@ -171,20 +171,21 @@ def _dominant(up: float | None, dn: float | None
     return ("up", up_v) if up_v >= dn_v else ("dn", dn_v)
 
 
+def _sample_horizon(s: dict, horizon: int) -> bool:
+    """Exact horizon match: int(inf) crashed, int(True)==1 and
+    int(24.9)==24 fabricated membership in the pool."""
+    h = pos_int(s.get("horizon"))
+    if h is None and isinstance(s.get("horizon"), str) \
+            and s["horizon"].isdigit():
+        h = int(s["horizon"])
+    return h is not None and h == horizon
+
+
 def _horizon_pool(samples: list, horizon: int) -> list[dict]:
     """Every resolved sample at this horizon, any band — the
     unconditional base rate the shrunk probabilities pull toward."""
-    pool: list[dict] = []
-    for s in samples or []:
-        if not isinstance(s, dict):
-            continue
-        try:
-            if int(s.get("horizon")) != int(horizon):
-                continue
-        except (TypeError, ValueError):
-            continue
-        pool.append(s)
-    return pool
+    return [s for s in samples or []
+            if isinstance(s, dict) and _sample_horizon(s, horizon)]
 
 
 def _band_pool(samples: list, horizon: int, dom_dir: str,
@@ -195,12 +196,8 @@ def _band_pool(samples: list, horizon: int, dom_dir: str,
     journaled ranks, so the conditioning is exactly the state's."""
     pool: list[dict] = []
     for s in samples or []:
-        if not isinstance(s, dict):
-            continue
-        try:
-            if int(s.get("horizon")) != int(horizon):
-                continue
-        except (TypeError, ValueError):
+        if not isinstance(s, dict) \
+                or not _sample_horizon(s, horizon):
             continue
         d, r = _dominant(s.get("up"), s.get("dn"))
         if d == dom_dir and r is not None \
@@ -210,12 +207,21 @@ def _band_pool(samples: list, horizon: int, dom_dir: str,
 
 
 def _pool_arrays(pool: list[dict]) -> dict:
-    def col(name: str) -> np.ndarray:
-        vals = [_f(s.get(name)) for s in pool]
-        return np.array([v for v in vals if v is not None],
-                        dtype=float)
-    return {"ret_pct": col("ret_pct"), "run_up": col("run_up"),
-            "run_dn": col("run_dn")}
+    # Complete rows only: per-column filtering let 30 ret rows
+    # with 1 valid excursion claim n=30 while the excursion
+    # mean rode on a single sample. A row counts only when
+    # ret/run_up/run_dn are all real (ret > -100%, runs >= 0).
+    rows = []
+    for s in pool:
+        ret, up, dn = (_f(s.get("ret_pct")), _f(s.get("run_up")),
+                       _f(s.get("run_dn")))
+        if ret is None or up is None or dn is None \
+                or ret <= -100.0 or up < 0 or dn < 0:
+            continue
+        rows.append((ret, up, dn))
+    arr = np.array(rows, dtype=float).reshape(-1, 3)
+    return {"ret_pct": arr[:, 0], "run_up": arr[:, 1],
+            "run_dn": arr[:, 2]}
 
 
 def _disagreement(model_probs: Any, horizon: int) -> float | None:
@@ -349,8 +355,9 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
     # ── estimation sample: band-conditional, else unconditional ──
     est: dict | None = None
     method = "unavailable"
-    if len(cond_pool) >= MIN_BAND_N:
-        est, method = _pool_arrays(cond_pool), "band_conditional"
+    cond_arrays = _pool_arrays(cond_pool)
+    if len(cond_arrays["ret_pct"]) >= MIN_BAND_N:
+        est, method = cond_arrays, "band_conditional"
     else:
         uncond = forward_outcomes(h1, horizon) \
             if h1 is not None else {"ret_pct": np.zeros(0)}
@@ -385,6 +392,18 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
     fav_src = est["run_up"] if eff_dir == "up" else est["run_dn"]
     adv_src = est["run_dn"] if eff_dir == "up" else est["run_up"]
     point = close * (1.0 + mean_ret / 100.0)
+    if not all(np.isfinite(v) for v in (
+            point, sd, deadband, mean_ret,
+            float(np.mean(fav_src)), float(np.mean(adv_src)),
+            close * (1.0 + float(q_lo) / 100.0),
+            close * (1.0 + float(q_hi) / 100.0))) or point <= 0:
+        # Corrupt magnitudes (ret 1e308) overflowed the mean
+        # into an inf point price — absent, never rendered.
+        out["unavailable_reason"] = "corrupt estimation sample"
+        out["probabilities"] = _probabilities(
+            cond_pool, deadband=None,
+            prior_pool=_horizon_pool(samples, horizon))
+        return out
     out.update({
         "direction": direction,
         "point_price": _r(point, 1),
