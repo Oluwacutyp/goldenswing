@@ -185,7 +185,7 @@ def test_invalid_sl_modify_named_never_unknown():
 def test_stops_level_market_refused_pre_send_named():
     fake = _fake(stops_level_points=100)
     ex = MT5Executor(mt5_module=fake, magic=260101)
-    res = ex.place_order(_req(stop_loss=3680.05))
+    res = ex.place_order(_req(stop_loss=3680.30))  # 0.06 from ask (exit side), inside 0.10 stops level
     assert not res.ok
     assert res.reason_code == "order.invalid_stops", res.message
     assert "100" in res.message and not fake.sent

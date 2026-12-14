@@ -14054,6 +14054,10 @@ class MT5Runner:
         and never below the broker minimum on the remainder —
         a partial that would strand a sub-minimum remainder
         closes the whole position instead (journaled as such)."""
+        _ctx = (getattr(self, "_position_ctx", {}) or {}).get(int(ticket), {}) \
+            if isinstance(getattr(self, "_position_ctx", None), dict) else {}
+        if getattr(pos, "no_partial", False) or _ctx.get("manual_adopted"):
+            return False
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
             step = float(getattr(spec, "volume_step", 0.01) or 0.01)
@@ -23611,10 +23615,15 @@ class MT5Runner:
         try:
             parent = None
             broker_volume = 0.0
+            _ctx = (getattr(self, "_position_ctx", {}) or {}).get(
+                int(ticket), {})
+            _manual_parent = bool(_ctx.get("manual_adopted")) \
+                if isinstance(_ctx, dict) else False
             for p in live:
                 if int(getattr(p, "ticket", -1)) == int(ticket) \
-                        and int(getattr(p, "magic", -1)) \
-                        == int(self.cfg.magic):
+                        and (int(getattr(p, "magic", -1))
+                             == int(self.cfg.magic)
+                             or _manual_parent):
                     parent = p
             if parent is not None:
                 broker_volume = float(parent.volume)
@@ -23664,15 +23673,18 @@ class MT5Runner:
         parent = snapshot.get("parent") if snapshot else None
         broker_sl = snapshot.get("broker_sl") if snapshot else None
         broker_entry = snapshot.get("broker_entry") if snapshot else None
+        # Breakeven/profit-locked stop is verified — it is the
+        # funding ladder precondition; requiring loss-side SL
+        # refused exactly the secured parents (exec4).
         sl_verified = (
             parent is not None and broker_sl is not None
-            and broker_entry is not None and broker_sl > 0
-            and ((int(pos.direction) > 0
-                  and broker_sl < broker_entry)
-                 or (int(pos.direction) < 0
-                     and broker_sl > broker_entry)))
+            and broker_entry is not None and broker_sl > 0)
         if sl_verified:
             dist = abs(broker_entry - broker_sl)
+            if dist <= 0:
+                _rp = getattr(pos, "risk_price", None)
+                dist = float(_rp) if isinstance(_rp, (int, float)) \
+                    and not isinstance(_rp, bool) and _rp > 0 else 0.0
             unreal_r = (int(pos.direction) * (float(mid) - broker_entry)
                         / dist) if dist > 0 else None
         else:
@@ -23696,8 +23708,9 @@ class MT5Runner:
         existing = 0.0
         for ly in layers:
             existing += spec.money_for_move(
-                abs(float(ly.entry) - broker_sl), float(ly.volume)) \
-                if sl_verified else 0.0
+                max(0.0, int(pos.direction)
+                    * (float(ly.entry) - broker_sl)),
+                float(ly.volume)) if sl_verified else 0.0
         proposed = spec.money_for_move(
             abs(float(sig.entry_ref) - float(stop0)), float(lots))
         decision = _evaluate_layer_add(
@@ -24496,14 +24509,16 @@ class MT5Runner:
                 continue
             # risk_price <= 0 = no measurable stop (e.g. adopted
             # without an SL): exposure unknowable, counts unstopped.
+            # risk_price IS the entry-to-stop distance
+            # (manager.py: |entry-stop0|), not a stop level —
+            # abs(entry-risk_price) inflated held risk ~100x
+            # (exec4: $300 true read $36,700, blocking layers).
             risk_price = _pos_num(getattr(pos, "risk_price", None))
-            entry = _pos_num(getattr(pos, "entry_price", None))
             volume = _pos_num(getattr(pos, "volume", None))
-            if risk_price is None or entry is None or volume is None:
+            if risk_price is None or volume is None:
                 unstopped += 1
             else:
-                open_risk += spec.money_for_move(
-                    abs(entry - risk_price), volume)
+                open_risk += spec.money_for_move(risk_price, volume)
         for pos in getattr(self, "_foreign_positions", []) or []:
             # Adopted/foreign exposure counts in full: a junk SL
             # raised ValueError out of the guard path, and a
@@ -25809,7 +25824,19 @@ class MT5Runner:
         # ATR basis (frame ATR fallback); the order path must
         # not refuse a signal the decision path passed for
         # want of a number it never had.
-        _geo_atr = float(getattr(sig, "atr", 0.0) or 0.0)
+        _atr_raw = getattr(sig, "atr", 0.0)
+        _geo_atr = float(_atr_raw) if isinstance(_atr_raw, (int, float)) \
+            and not isinstance(_atr_raw, bool) else float("nan")
+        if _atr_raw not in (None, 0, 0.0) and not (
+                math.isfinite(_geo_atr) and _geo_atr > 0):
+            stats["gate_geometry"] = stats.get("gate_geometry", 0) + 1
+            self._record_blocked(
+                f"risk_geometry: signal ATR {_atr_raw!r} unreadable — "
+                f"geometry floor cannot be judged, refused", pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: unreadable ATR "
+                f"{_atr_raw!r}")
+            return
         if _geo_atr > 0:
             _geo = _assess_geometry(
                 entry=float(sig.entry_ref),
@@ -26718,7 +26745,19 @@ class MT5Runner:
         without the decision check, so this is its only floor.
         When the signal carries no ATR the check is skipped
         (see _place_live_order for why)."""
-        _geo_atr = float(getattr(sig, "atr", 0.0) or 0.0)
+        _atr_raw = getattr(sig, "atr", 0.0)
+        _geo_atr = float(_atr_raw) if isinstance(_atr_raw, (int, float)) \
+            and not isinstance(_atr_raw, bool) else float("nan")
+        if _atr_raw not in (None, 0, 0.0) and not (
+                math.isfinite(_geo_atr) and _geo_atr > 0):
+            stats["gate_geometry"] = stats.get("gate_geometry", 0) + 1
+            self._record_blocked(
+                f"risk_geometry: signal ATR {_atr_raw!r} unreadable — "
+                f"geometry floor cannot be judged, refused", pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: unreadable ATR "
+                f"{_atr_raw!r}")
+            return False
         if _geo_atr > 0:
             _geo = _assess_geometry(
                 entry=float(level),
@@ -27375,16 +27414,26 @@ class MT5Runner:
 
     @staticmethod
     def _valid_level(value) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
         try:
             v = float(value)
-        except (TypeError, ValueError):
-            return None  # unparseable level = missing, never fabricated
-        return v if math.isfinite(v) and v > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return v if math.isfinite(v) and 0 < v <= 1e7 else None
 
     def _position_needs_protection(self, pos) -> bool:
-        """Missing/invalid SL or TP on a live broker position."""
-        return (self._valid_level(getattr(pos, "sl", None)) is None
-                or self._valid_level(getattr(pos, "tp", None)) is None)
+        """Missing/invalid SL, or manual position missing TP.
+        Engine trend orders deliberately run no-TP; reconcile
+        installing 1.5R TP fought them (exec4).  Manual
+        adoption protection (owner feature) still fills TP."""
+        if self._valid_level(getattr(pos, "sl", None)) is None:
+            return True
+        cfg_magic = getattr(getattr(self, "cfg", None), "magic", None)
+        manual = cfg_magic is not None \
+            and getattr(pos, "magic", cfg_magic) != cfg_magic
+        return bool(manual
+                    and self._valid_level(getattr(pos, "tp", None)) is None)
 
     def _adoption_atr(self, symbol: str) -> float:
         """Live ATR for protective geometry.  Engine symbol reads

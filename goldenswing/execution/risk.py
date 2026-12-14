@@ -843,7 +843,13 @@ class RiskGuards:
         # but check used it as the account value and latched a
         # fabricated 100% drawdown halt that balance-only checks
         # could never clear.  The balance leg is still judged.
-        equity_known = equity is not None and equity > 0
+        # Equity inflated vs balance (exec4): 100x balance
+        # (cents/unit error) cleared a real halt.  Above 20x
+        # balance equity is a broken read = unknown.  Below
+        # balance is a possible real floating collapse and
+        # halts fail-closed (exec3 corroborated collapse).
+        equity_known = equity is not None and equity > 0 \
+            and equity <= 20.0 * balance
         if equity_known:
             self.note_equity(equity, balance=balance)
         st = self._state

@@ -270,6 +270,7 @@ def _invalid_argument_error(mt5) -> tuple[str, str] | None:
     except Exception:  # noqa: BLE001 — diagnostic only
         return None
     if isinstance(err, (tuple, list)) and len(err) >= 2 \
+            and type(err[0]) is int and err[0] == -2 \
             and isinstance(err[1], str):
         import re
         m = re.search(r'Invalid "([A-Za-z_]+)" argument', err[1])
@@ -1226,6 +1227,45 @@ class MT5Executor(Executor):
                                 f"against positions{suffix}",
                         retcode=retcode,
                         reason_code="order.unknown_broker")
+                # Fill facts must be broker-possible (exec4):
+                # beyond deviation, through SL/TP, or off volume
+                # grid = corrupt/unknown, never fabricated success.
+                _bad_fill = False
+                try:
+                    _info = mt5.symbol_info(base.get("symbol"))
+                    _point = _strict_num(getattr(_info, "point", None))
+                    _dev = _integral(base.get("deviation"))
+                    _req_price = _strict_num(base.get("price"))
+                    if _point and _dev is not None and _req_price \
+                            and abs(price - _req_price) > _dev * _point + 1e-9:
+                        _bad_fill = True
+                    _vmin = _strict_num(getattr(_info, "volume_min", None))
+                    _vstep = _strict_num(getattr(_info, "volume_step", None))
+                    if _vmin and volume < _vmin - 1e-12:
+                        _bad_fill = True
+                    if _vstep:
+                        _steps = volume / _vstep
+                        if abs(_steps - round(_steps)) > 1e-6:
+                            _bad_fill = True
+                except Exception:  # noqa: BLE001, S110 — spec unreadable
+                    pass            # fill judged on SL/TP facts below
+                if "position" not in base:
+                    _buy = base.get("type") == self._const(mt5, "ORDER_TYPE_BUY")
+                    _sl = _strict_num(base.get("sl")) or 0.0
+                    _tp = _strict_num(base.get("tp")) or 0.0
+                    if _buy and ((_sl and price <= _sl) or (_tp and price >= _tp)):
+                        _bad_fill = True
+                    if not _buy and ((_sl and price >= _sl) or (_tp and price <= _tp)):
+                        _bad_fill = True
+                if _bad_fill:
+                    return OrderResult(
+                        False, ticket=ticket,
+                        message=f"retcode {retcode} fill facts impossible "
+                                f"(price {price} volume {volume} vs request "
+                                f"{base.get('price')}/{requested} deviation "
+                                f"{base.get('deviation')}) — outcome unknown, "
+                                f"reconcile against positions{suffix}",
+                        retcode=retcode, reason_code="order.unknown_broker")
                 return OrderResult(
                     True, ticket=ticket, price=price, volume=volume,
                     message=(_res_comment(res) or "done") + suffix,
@@ -1270,7 +1310,7 @@ class MT5Executor(Executor):
                 spread = ask - bid
                 if spread > 0:
                     dev = max(dev, int(spread / point) + 1)
-                    dev = min(dev, max(dev, int(2.0 / point)))
+                    dev = min(dev, int(2.0 / point))
         except Exception:  # noqa: BLE001, S110 — deviation sizing
             pass            # must never break the order path
         return min(dev, _DEVIATION_CAP)
@@ -1521,7 +1561,8 @@ class MT5Executor(Executor):
                 float(rounded["price"]), float(rounded["sl"]),
                 float(rounded["tp"])) \
             or self._stops_level_refusal(
-                symbol, float(rounded["price"]),
+                symbol, float(tick.bid) if request.direction == 1
+                else float(tick.ask),
                 float(rounded["sl"]), float(rounded["tp"])) \
             or self._trade_mode_refusal(
                 symbol, 1 if request.direction == 1 else -1) \
@@ -1602,6 +1643,9 @@ class MT5Executor(Executor):
             or self._stops_level_refusal(
                 symbol, price, float(rounded["sl"]),
                 float(rounded["tp"])) \
+            or self._stops_level_refusal(
+                symbol, ask if request.direction == 1 else bid,
+                price, 0.0) \
             or self._trade_mode_refusal(
                 symbol, 1 if request.direction > 0 else -1)
         if refusal is not None:
@@ -1656,6 +1700,19 @@ class MT5Executor(Executor):
                                    f"orders_get",
                     retcode=retcode,
                     reason_code="order.unknown_broker")
+            _rp = _strict_num(getattr(res, "price", None))
+            _rv = _strict_num(getattr(res, "volume", None))
+            if _rp is None or _rp <= 0 or _rv is None or _rv <= 0 \
+                    or abs(_rp - price) > max(1e-6, price * 1e-9) \
+                    or abs(_rv - float(request.volume)) > 1e-9:
+                return OrderResult(
+                    False, ticket=ticket,
+                    message=f"retcode {retcode} placed facts impossible "
+                            f"(price {getattr(res, 'price', None)!r} volume "
+                            f"{getattr(res, 'volume', None)!r} vs {price}/"
+                            f"{request.volume}) — outcome unknown, "
+                            f"reconcile against orders_get",
+                    retcode=retcode, reason_code="order.unknown_broker")
             return OrderResult(
                 True, ticket=ticket,
                 price=price, volume=float(request.volume),
@@ -1843,14 +1900,15 @@ class MT5Executor(Executor):
                 False, message=f"modify_sl refused: ticket "
                                f"{ticket!r} is not a positive integer",
                 reason_code="order.invalid_request")
-        if not _finite_positive(sl):
+        if not _finite_positive(sl) or float(sl) > 1e7:
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify_sl refused: sl {sl!r} is not a "
                         f"finite positive price (0 would remove "
                         f"the stop)",
                 reason_code="order.invalid_stops")
-        if tp is not None and not _finite_positive(tp):
+        if tp is not None and (not _finite_positive(tp)
+                               or float(tp) > 1e7):
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify_sl refused: tp {tp!r} is not a "
@@ -1875,8 +1933,9 @@ class MT5Executor(Executor):
         # — the modify REMOVED the take-profit (exec3 audit).
         existing_sl = _strict_num(getattr(p, "sl", None))
         existing_tp = _strict_num(getattr(p, "tp", None))
-        if existing_sl is None or existing_sl < 0 \
-                or existing_tp is None or existing_tp < 0:
+        if existing_sl is None or existing_sl < 0 or existing_sl > 1e7 \
+                or existing_tp is None or existing_tp < 0 \
+                or existing_tp > 1e7:
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify_sl refused: existing sl/tp "
@@ -2150,7 +2209,12 @@ class MT5Executor(Executor):
                         f"positive lot size",
                 reason_code="order.invalid_close_volume")
         vol = float(volume) if volume is not None else held
-        vol = min(vol, held)
+        if vol > held + 1e-12:
+            return OrderResult(
+                False, ticket=ticket_i,
+                message=f"close volume {vol} above held {held} — "
+                        f"refused, never clamped to full close",
+                reason_code="order.invalid_close_volume")
         if volume is not None and vol < held:
             # Partial close: round DOWN to the broker volume step;
             # a sub-minimum remainder is refused, never sent raw.
@@ -2183,6 +2247,15 @@ class MT5Executor(Executor):
                             f"broker minimum after step rounding",
                     reason_code="order.invalid_close_volume")
             remainder = round(held - vol, 8)
+            if remainder > 0:
+                _rsteps = remainder / spec.volume_step
+                if abs(_rsteps - round(_rsteps)) > 1e-6:
+                    return OrderResult(
+                        False, ticket=ticket_i,
+                        message=f"partial close {vol} of {held} leaves "
+                                f"off-step remainder {remainder} "
+                                f"(step {spec.volume_step}) — refused",
+                        reason_code="order.invalid_close_volume")
             if remainder > 0 and remainder < spec.volume_min - 1e-12:
                 return OrderResult(
                     False, ticket=ticket_i,
@@ -2216,5 +2289,8 @@ class MT5Executor(Executor):
         return self._send_with_fillings(base)
 
     def close_all(self, symbol: str | None = None) -> list[OrderResult]:
+        # magic 0 = manual/foreign identity, never ours to sweep.
+        if not self.magic:
+            return []
         return [self.close_position(p.ticket) for p in self.positions(symbol)
                 if p.magic == self.magic]

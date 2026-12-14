@@ -91,10 +91,9 @@ def _runner(tickets, foreign, executor=None):
 @pytest.mark.parametrize("pos", [
     NS(risk_price=NAN, entry_price=3738.0, volume=0.1),
     NS(risk_price=INF, entry_price=3738.0, volume=0.1),
-    NS(risk_price=3730.0, entry_price=NAN, volume=0.1),
-    NS(risk_price=3730.0, entry_price=3738.0, volume=NAN),
-    NS(risk_price=3730.0, entry_price=3738.0, volume=0.0),
-    NS(risk_price="3730", entry_price=3738.0, volume=0.1),
+    NS(risk_price=8.0, entry_price=3738.0, volume=NAN),
+    NS(risk_price=8.0, entry_price=3738.0, volume=0.0),
+    NS(risk_price="8", entry_price=3738.0, volume=0.1),
 ])
 def test_held_unreadable_position_counts_unstopped(pos):
     cls, fake = _runner({1: pos}, [])
@@ -104,7 +103,7 @@ def test_held_unreadable_position_counts_unstopped(pos):
 
 def test_held_honest_position_counts_risk():
     cls, fake = _runner(
-        {1: NS(risk_price=3730.0, entry_price=3738.0, volume=0.1)}, [])
+        {1: NS(risk_price=8.0, entry_price=3738.0, volume=0.1)}, [])
     open_risk, unstopped = cls._open_risk_state(fake, gold_spec())
     assert unstopped == 0 and open_risk == pytest.approx(80.0)
 
