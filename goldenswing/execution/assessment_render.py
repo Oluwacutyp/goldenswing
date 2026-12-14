@@ -625,7 +625,12 @@ def render_assessment(record: dict, *,
                           _fmt_num(cand["sleeve_base_score"])
                           + " (ranking placeholder, never a floor)"))
         elif cand.get("score") is not None:
-            pairs.append(("score", _fmt_num(cand["score"])))
+            # Desk score is a market-context score (direction/
+            # price/frame), identical for same-side candidates
+            # on the same bar — geometry is not an input
+            # (solvency lane 2026-12-13, identical 38.4201 x4).
+            pairs.append(("score (market context)",
+                          _fmt_num(cand["score"])))
         lines.extend(kv_lines(pairs))
 
     # --- the two verdict layers, in plain words ----------------

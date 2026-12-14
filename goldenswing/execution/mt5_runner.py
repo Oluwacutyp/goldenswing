@@ -3412,6 +3412,12 @@ class MT5Runner:
         # stays for backward compatibility).
         self._blocked_last_detail: dict | None = None
         self._blocked_total: int = 0
+        # Foreign broker positions (manual / other magic) seen at
+        # last reconcile: exposure guards must see them even
+        # though the engine does not manage them (solvency lane
+        # 2026-12-13 — a naked manual position was invisible to
+        # unstopped/slot accounting).
+        self._foreign_positions: list = []
         # Lane 29 — the last broker refusal this run: the counter
         # delta in stats is what _order_outcome observes, this
         # detail (code / retcode / message) is what it reports.
@@ -3543,7 +3549,7 @@ class MT5Runner:
         same decision flow.  The only opt-out is the per-playbook
         kill switch (``disabled_playbooks``).
         Capital protection is the RiskPool ceiling + StyleBook
-        caps + RiskGuards daily cap, not a log-only tier.
+        caps + RiskGuards (drawdown halt), not a log-only tier.
 
         Native-clock playbooks are deliberately NOT here: the H1
         path drives ``live_signal`` with H1 bars, and running M5
@@ -3807,6 +3813,12 @@ class MT5Runner:
             leg = "playbook_error"
         elif reason.startswith("risk_guard"):
             leg = "risk_guard"
+        elif reason.startswith("sizing_decline"):
+            leg = "sizing_decline"
+        elif reason.startswith("entry_gate"):
+            leg = "entry_gate"
+        elif reason.startswith("r_floor"):
+            leg = "r_floor"
         elif reason.startswith("margin_shield"):
             leg = "margin_shield"
         elif reason.startswith("margin"):
@@ -3874,6 +3886,35 @@ class MT5Runner:
             "candidate_age_s": candidate_age_s,
             "valid_at_execution": valid_at_execution,
             "validity_reason": validity_reason}
+
+    def _refusal_suffix(self, code: str | None,
+                        playbook: str | None = None) -> str:
+        """' — <exact guard + numbers>' for the reason text.
+
+        Solvency lane 2026-12-13: five qualified candidates were
+        REJECTED gate.solvency with only the vague plain text —
+        the exact guard (halt / unstopped / margin / shield /
+        sizing) and its numbers were journaled but never reached
+        the assessment.  The last blocked detail IS this
+        attempt's refusal when its leg is a solvency leg (routes
+        read it immediately after their own attempt); a broker
+        refusal carries retcode + comment verbatim."""
+        det = self._last_broker_refusal or {}
+        if code and det.get("code") == code and det.get("message"):
+            rc = det.get("retcode")
+            head = f"broker retcode {rc}: " if rc is not None \
+                else "broker: "
+            msg = str(det["message"])
+            return f" — {msg if msg.startswith('retcode') else head + msg}"
+        blocked = getattr(self, "_blocked_last_detail", None) or {}
+        if code in ("gate.solvency", "path.cooldown",
+                    "path.trade_cap", "order.duplicate_trigger",
+                    "risk.r_floor", "gate.data") and blocked.get(
+                        "reason") and (
+                playbook is None
+                or blocked.get("playbook") in (None, playbook)):
+            return f" — {blocked['reason']}"
+        return ""
 
     def _broker_refusal_suffix(self, code: str | None) -> str:
         """' — <broker message>' for the reason text when ``code``
@@ -10911,6 +10952,10 @@ class MT5Runner:
         for ticket, pos in live.items():
             if self._position_needs_protection(pos):
                 self._protect_broker_position(pos, price, "reconcile")
+        tracked = set(self.tick_manager.tickets())
+        self._foreign_positions = [
+            pos for ticket, pos in live.items()
+            if ticket not in tracked]
         self._reconcile_drift(live, stats)
         self._reconcile_pending(live, stats)
 
@@ -23349,7 +23394,7 @@ class MT5Runner:
                               "path": path},
                 floor_verdict=_sig_fv,
                 reason=f"accepted on {path}; order outcome: {_ores}"
-                + self._broker_refusal_suffix(_ocode),
+                + self._refusal_suffix(_ocode),
                 selected_action=(
                     "layer onto the held position through the "
                     "funding ladder (_try_layer)"
@@ -24258,6 +24303,14 @@ class MT5Runner:
             else:
                 open_risk += spec.money_for_move(
                     abs(pos.entry_price - pos.risk_price), pos.volume)
+        for pos in getattr(self, "_foreign_positions", []) or []:
+            sl = getattr(pos, "sl", None)
+            if not (sl and float(sl) > 0):
+                unstopped += 1
+            elif getattr(pos, "symbol", None) == self.cfg.symbol:
+                open_risk += spec.money_for_move(
+                    abs(float(pos.entry_price) - float(sl)),
+                    float(pos.volume))
         return open_risk, unstopped
 
     def _open_slot_count(self) -> int:
@@ -24269,7 +24322,10 @@ class MT5Runner:
         this count is what RiskGuards enforces instead.)"""
         return len(self.tick_manager.tickets()) + sum(
             1 for s in self._pending_orders.values()
-            if not getattr(s, "is_layer", False))
+            if not getattr(s, "is_layer", False)) + sum(
+            1 for pos in getattr(self, "_foreign_positions", [])
+            or [] if getattr(pos, "symbol", None)
+            == self.cfg.symbol)
 
     def _check_risk_guards(self, pb, sig, lots: float, stop0: float,
                            acct: dict, is_layer: bool = False) -> bool:
@@ -24308,10 +24364,20 @@ class MT5Runner:
             new_position=not is_layer)
         if decision.allowed:
             return True
-        self._record_blocked(f"risk_guard: {decision.reason}", pb.name)
+        _nums = (
+            f"balance {float(acct.get('balance', 0.0)):.2f}, "
+            f"equity {float(acct.get('equity', 0.0) or 0.0):.2f}, "
+            f"free margin "
+            f"{float(acct.get('free_margin', 0.0) or 0.0):.2f}, "
+            f"lots {float(lots):.2f}, new risk {new_risk:.2f}, "
+            f"open risk {open_risk:.2f}, open positions "
+            f"{self._open_slot_count()}, unstopped {unstopped}, "
+            f"halted {bool(self.guards._state.get('halted'))}")
+        self._record_blocked(
+            f"risk_guard: {decision.reason} [{_nums}]", pb.name)
         self.journal.log_note(
             f"mt5: order refused {pb.name}: risk guard — "
-            f"{decision.reason}")
+            f"{decision.reason} [{_nums}]")
         return False
 
     def _decision_solvency(self, pb, sig, score=None
@@ -24382,7 +24448,12 @@ class MT5Runner:
                 f"{sizing_desc}, planned stop {stop0:.2f}, "
                 f"new risk {new_risk:.2f}, open risk "
                 f"{open_risk:.2f}, balance "
-                f"{float(acct.get('balance', 0.0)):.2f}]")
+                f"{float(acct.get('balance', 0.0)):.2f}, equity "
+                f"{float(acct.get('equity', 0.0) or 0.0):.2f}, "
+                f"free margin "
+                f"{float(acct.get('free_margin', 0.0) or 0.0):.2f}, "
+                f"open positions {self._open_slot_count()}, "
+                f"unstopped {unstopped}]")
         except NativeCallKilled:
             # A native hard-kill is not a solvency failure: it
             # propagates (named already by the proxy) so the
@@ -24415,7 +24486,9 @@ class MT5Runner:
         equity = float(acct.get("equity", 0.0))
         if not (math.isfinite(free) and math.isfinite(equity)):
             self._record_blocked(
-                "margin: non-finite account read — no order", pb.name)
+                f"margin: non-finite account read (free {free}, "
+                f"equity {equity}, lots {float(lots):.2f}) — "
+                "no order", pb.name)
             return False
         try:
             margin_req = self.feed.order_margin(
@@ -24427,16 +24500,19 @@ class MT5Runner:
             # no counter.  The margin leg carries it now
             # (gate.solvency via _order_outcome).
             self._record_blocked(
-                f"margin: check failed ({exc}) — no order without "
-                f"a margin number", pb.name)
+                f"margin: check failed ({exc}) [free {free:.2f}, "
+                f"equity {equity:.2f}, lots {float(lots):.2f}] — "
+                "no order without a margin number", pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: margin check failed "
                 f"({exc}) — no order without a margin number")
             return False
         if margin_req is None:
             self._record_blocked(
-                "margin: terminal could not compute margin — no "
-                "order without a margin number", pb.name)
+                f"margin: terminal could not compute margin "
+                f"[free {free:.2f}, equity {equity:.2f}, lots "
+                f"{float(lots):.2f}] — no order without a margin "
+                "number", pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: terminal could not "
                 "compute margin — no order without a margin number")
@@ -24449,8 +24525,10 @@ class MT5Runner:
         buffered = margin_req * (1.0 + self.cfg.margin_buffer_pct / 100.0)
         if buffered > free:
             self._record_blocked(
-                f"margin: required {buffered:.2f} (buffered) > free "
-                f"{free:.2f}", pb.name)
+                f"margin: required {buffered:.2f} (buffered, raw "
+                f"{margin_req:.2f}) > free {free:.2f} "
+                f"[equity {equity:.2f}, lots {float(lots):.2f}]",
+                pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: margin — required "
                 f"{buffered:.2f} (buffered) > free margin {free:.2f}")
@@ -24462,7 +24540,9 @@ class MT5Runner:
                 self._record_blocked(
                     f"margin_shield: post-order free {post_free:.2f} "
                     f"/ equity {equity:.2f} < "
-                    f"{self.cfg.margin_shield_pct:g}%", pb.name)
+                    f"{self.cfg.margin_shield_pct:g}% [free "
+                    f"{free:.2f}, margin required {margin_req:.2f}, "
+                    f"lots {float(lots):.2f}]", pb.name)
                 self.journal.log_note(
                     f"mt5: order refused {pb.name}: margin shield — "
                     f"post-order free {post_free:.2f} / equity "
@@ -25287,6 +25367,10 @@ class MT5Runner:
             if not ok:
                 stats[f"gate_{gate_reason}"] = stats.get(
                     f"gate_{gate_reason}", 0) + 1
+                self._record_blocked(
+                    f"entry_gate: {gate_reason} "
+                    f"(fingerprint {fingerprint}, trigger "
+                    f"{trigger_key})", pb.name)
                 self.journal.log_note(
                     f"mt5: order refused {pb.name}: entry gate "
                     f"{gate_reason}")
@@ -25440,6 +25524,15 @@ class MT5Runner:
                 # it floors to the broker minimum (2026-10-24).
                 stats["sizing_declined"] = stats.get(
                     "sizing_declined", 0) + 1
+                self._record_blocked(
+                    f"sizing_decline: {result.verdict} — risk "
+                    f"{risk_money:.2f} over stop distance "
+                    f"{_stop_dist:.2f} gives raw "
+                    f"{result.raw_lots} lots [equity "
+                    f"{float(acct.get('equity', 0.0) or 0.0):.2f}, "
+                    f"free margin "
+                    f"{float(acct.get('free_margin', 0.0) or 0.0):.2f}]",
+                    pb.name)
                 self.journal.log_note(
                     f"mt5: order DECLINED {pb.name}: sizing "
                     f"{result.verdict} — risk {risk_money:.2f} over "
@@ -27550,7 +27643,7 @@ class MT5Runner:
                 outcome="candidate_emitted",
                 reason=(f"desk {desk}: {plan['why']}; order "
                         f"outcome: {ores}"
-                        + self._broker_refusal_suffix(ocode)),
+                        + self._refusal_suffix(ocode)),
                 candidate=candidate,
                 decision={
                     "result": "accepted", "reason_code": ocode,
@@ -28100,9 +28193,20 @@ class MT5Runner:
             return "refused_in_order_path", "order.sizing_mode"
         for key, val in stats.items():
             if key.startswith("gate_") and val > gates0.get(key, 0):
+                # Exact classification (solvency lane 2026-12-13):
+                # entry-gate pacing and the R-floor used to
+                # collapse into gate.solvency here, so the card
+                # named margin for a cooldown.  Unknown gate
+                # counters are unclassified, never solvency.
                 code = {"gate_news": "regime.news",
-                        "gate_friday": "regime.session"}.get(
-                            key, "gate.solvency")
+                        "gate_friday": "regime.session",
+                        "gate_cooldown": "path.cooldown",
+                        "gate_cap_daily": "path.trade_cap",
+                        "gate_cap_hourly": "path.trade_cap",
+                        "gate_duplicate": "order.duplicate_trigger",
+                        "gate_bad_clock": "gate.data",
+                        "gate_r_floor": "risk.r_floor"}.get(
+                            key, "order.unclassified")
                 return "refused_in_order_path", code
         legs = self._blocked_leg_counts
         for leg in ("risk_guard", "margin", "margin_shield"):
@@ -28725,7 +28829,7 @@ class MT5Runner:
             last_bar_ts=last_bar_ts, data_freshness_s=freshness_s,
             outcome="candidate_emitted",
             reason=judgment + f"; order outcome: {_ores}"
-            + self._broker_refusal_suffix(_ocode),
+            + self._refusal_suffix(_ocode),
             candidate=candidate,
             decision={
                 "result": "accepted", "reason_code": _ocode,
@@ -29515,13 +29619,13 @@ class MT5Runner:
             last_bar_ts=bar_ts, outcome="candidate_emitted",
             reason=f"accepted on MACRO_SWING_OPEN; order "
                    f"outcome: {_ores}"
-                   + self._broker_refusal_suffix(_ocode),
+                   + self._refusal_suffix(_ocode),
             candidate=self._candidate_dict(sig, breakdown,
                                            provenance),
             decision={"result": "accepted",
                       "reason_code": _ocode,
                       "reason": f"order outcome: {_ores}"
-                      + self._broker_refusal_suffix(_ocode),
+                      + self._refusal_suffix(_ocode),
                       "floor_result": {
                           "floor": float(fl["floor"]),
                           "total": float(score.total),
@@ -30702,7 +30806,7 @@ class MT5Runner:
         # The broker refusal's own message (live ask/bid +
         # pending price) rides the reason when this attempt was
         # refused by the broker — the assessment can show WHY.
-        _brk = self._broker_refusal_suffix(_ocode)
+        _brk = self._refusal_suffix(_ocode)
         if desk_dec == "PROPOSE":
             reason = (f"desk {desk_class} RISK — {name} {clock} "
                       f"candidate proposed; order outcome: {_ores}"

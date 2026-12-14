@@ -101,6 +101,26 @@ _RETCODE_TO_REASON = {
 }
 
 
+def safe_order_comment(raw) -> str:
+    """MT5 comment, guaranteed valid: <=31 chars, restricted
+    charset [A-Za-z0-9_:-].
+
+    Live root cause 2026-12-13: alert_ids carry bar timestamps
+    ("MT5-qm_m5_hier-2026-12-13 23:25:00+00:00"); the comment
+    built from one contains spaces/colons/plus and order_send
+    returns None with last_error (-2, 'Invalid "comment"
+    argument') — every such order died as order.unknown_broker
+    before reaching the broker.  Sanitizing is deterministic
+    (invalid char -> '-'), so playbook identity stays
+    recoverable from the comment prefix and the journal holds
+    the full alert_id mapping."""
+    text = str(raw or "GS")
+    cleaned = "".join(
+        ch if ch.isascii() and (ch.isalnum() or ch in "_:-")
+        else "-" for ch in text)
+    return cleaned[:31] or "GS"
+
+
 def broker_reason_code(retcode) -> str:
     """Stable reason code for a failed broker send.  Total: a
     corrupt retcode (NaN/str/bool) is unknown, never a raise
@@ -622,6 +642,8 @@ class MT5Executor(Executor):
         return out
 
     def _send_with_fillings(self, base: dict) -> OrderResult:
+        base = dict(base, comment=safe_order_comment(
+            base.get("comment")))
         mt5 = self._lib()
         last: OrderResult | None = None
         for filling in self._filling_modes(base["symbol"]):
@@ -647,7 +669,8 @@ class MT5Executor(Executor):
                 return OrderResult(
                     False, message=f"order_send returned no sane "
                                   f"retcode ({getattr(res, 'retcode', None)!r}): "
-                                  f"{mt5.last_error()}",
+                                  f"last_error={mt5.last_error()} "
+                                  f"request={request} result={res!r}",
                     reason_code="order.unknown_broker")
             if retcode in _DONE:
                 ticket = _ticket_of(getattr(res, "order", None)) \
@@ -927,7 +950,15 @@ class MT5Executor(Executor):
             "magic": int(request.magic or self.magic),
             "comment": comment,
             "type_time": mt5.ORDER_TIME_GTC,
+            # Pending orders accept ONLY ORDER_FILLING_RETURN;
+            # omitting type_filling defaults to FOK in the MT5
+            # package and brokers that do not offer FOK on the
+            # symbol (Exness XAUUSDm) reject the send locally —
+            # order_send returns None, surfacing as
+            # order.unknown_broker (qm_m5 live case 2026-12-13).
+            "type_filling": mt5.ORDER_FILLING_RETURN,
         }
+        base["comment"] = safe_order_comment(base.get("comment"))
         try:
             res = mt5.order_send(base)
         except Exception as exc:  # noqa: BLE001 — unknown outcome
@@ -942,7 +973,8 @@ class MT5Executor(Executor):
             return OrderResult(
                 False, message=f"order_send returned no sane "
                                f"retcode ({getattr(res, 'retcode', None)!r}): "
-                               f"{mt5.last_error()}",
+                               f"last_error={mt5.last_error()} "
+                               f"request={base} result={res!r}",
                 reason_code="order.unknown_broker")
         if retcode in _DONE:
             ticket = _ticket_of(getattr(res, "order", None))
@@ -1328,7 +1360,7 @@ class MT5Executor(Executor):
             "price": float(tick.bid) if is_long else float(tick.ask),
             "deviation": self._deviation_points(p.symbol, tick),
             "magic": _integral(getattr(p, "magic", None)) or self.magic,
-            "comment": "GS close",
+            "comment": "GS-close",
             "type_time": mt5.ORDER_TIME_GTC,
         }
         return self._send_with_fillings(base)

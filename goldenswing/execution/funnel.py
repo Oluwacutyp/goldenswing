@@ -35,8 +35,8 @@ indistinguishable in prose):
 
 - ``gate.*``    binary trade-existence FACTS only (the
   gates-vs-scores law): location (no valid geometry), friction
-  (spread/cost blowout), solvency (margin / RiskGuard / daily
-  cap), instrument (symbol/tripwire fact mismatch), data
+  (spread/cost blowout), solvency (margin / RiskGuard),
+  instrument (symbol/tripwire fact mismatch), data
   (stale/missing bars).
 - ``floor.*``   score-floor outcomes: floor.total, floor.component.
 - ``regime.*``  regime/scope READINGS (recorded with their values;
@@ -97,6 +97,10 @@ _CODE_TO_CATEGORY = {
     "gate.friction": CATEGORY_HARD_RISK,
     "risk.friction": CATEGORY_HARD_RISK,
     "gate.solvency": CATEGORY_HARD_RISK,
+    "path.cooldown": CATEGORY_HARD_RISK,
+    "path.trade_cap": CATEGORY_HARD_RISK,
+    "order.duplicate_trigger": CATEGORY_EXECUTION,
+    "risk.r_floor": CATEGORY_HARD_RISK,
     "floor.total": CATEGORY_FLOOR,
     "floor.component": CATEGORY_FLOOR,
     "regime.scope": CATEGORY_REGIME,

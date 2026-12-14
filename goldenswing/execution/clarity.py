@@ -39,8 +39,20 @@ REASON_PLAIN: dict[str, str] = {
         "the cost of getting in (spread) is too big next to the "
         "stop — the trade would start too far behind"),
     "gate.solvency": (
-        "not enough margin, or a risk guard (daily cap or drawdown "
-        "limit) said no"),
+        "a solvency/risk guard refused the order — the exact "
+        "guard and its numbers are in the reason"),
+    "path.cooldown": (
+        "entry cooldown after the last close — pacing, not "
+        "solvency; remaining seconds are in the reason"),
+    "path.trade_cap": (
+        "trade-count cap for the period reached — pacing, not "
+        "solvency; the count is in the reason"),
+    "order.duplicate_trigger": (
+        "the same trigger event already placed an order — "
+        "duplicate-event dedup, not solvency"),
+    "risk.r_floor": (
+        "first target does not pay enough R net of spread — "
+        "geometry economics, not solvency"),
     "gate.instrument": (
         "the symbol does not match what the setup needs"),
     "gate.data": (
