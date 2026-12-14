@@ -62,11 +62,14 @@ class OrderRequest:
 def _finite_positive(value) -> bool:
     # bool is not a price/volume: True == 1.0 passed as a 1-lot
     # volume and a stop-loss of 1.0 (orderpath lane probe).
-    if isinstance(value, bool):
+    # A numeric string is a corrupt shape, not a producer
+    # price: float("3738") passed validation and the string
+    # rode into the broker dict (exec2 lane).
+    if isinstance(value, (bool, str, bytes)):
         return False
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return math.isfinite(v) and v > 0
 
@@ -87,7 +90,7 @@ def _integral(value) -> int | None:
         pass
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if isinstance(value, str) or not math.isfinite(v) \
             or v != int(v):
@@ -154,10 +157,57 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
                                f"price",
                 reason_code="order.invalid_price")
     magic = _integral(getattr(request, "magic", 0))
-    if magic is None or magic < 0:
+    if magic is None or magic < 0 or magic >= 2 ** 63:
         return OrderResult(
             False, message=f"magic {request.magic!r} is not a "
+                           f"non-negative integer in MT5 range",
+            reason_code="order.invalid_request")
+    # Exec2 lane: the aux fields rode unchecked into pending
+    # fallback pricing (entry_ref), management (atr/risk_money)
+    # and the broker comment (alert_id) — NaN/string/huge shapes
+    # passed validation and died at the broker as
+    # order.unknown_broker, or priced a pending at a level
+    # nobody chose.  0 stays the documented "absent" shape.
+    for aux in ("entry_ref", "atr", "risk_money"):
+        v = getattr(request, aux, 0.0)
+        if (v != 0 or isinstance(v, (bool, str, bytes))) \
+                and not _finite_positive(v):
+            return OrderResult(
+                False, message=f"{aux} {v!r} is not a "
+                               f"finite non-negative number",
+                reason_code="order.invalid_request")
+    if getattr(request, "order_kind", "market") not in (
+            "market", "limit", "stop"):
+        return OrderResult(
+            False, message=f"order_kind "
+                           f"{request.order_kind!r} is not "
+                           f"market/limit/stop",
+            reason_code="order.invalid_request")
+    targets = getattr(request, "targets", [])
+    if not isinstance(targets, (list, tuple)) or any(
+            not _finite_positive(x) for x in targets):
+        return OrderResult(
+            False, message=f"targets {targets!r} is not a list "
+                           f"of finite positive prices",
+            reason_code="order.invalid_stops")
+    for text_field in ("alert_id", "comment"):
+        v = getattr(request, text_field, "")
+        if not isinstance(v, str) or len(v) > 255:
+            return OrderResult(
+                False, message=f"{text_field} is not a short string "
+                               f"({type(v).__name__})",
+                reason_code="order.invalid_request")
+    bar_index = _integral(getattr(request, "bar_index", 0))
+    if bar_index is None or bar_index < 0 or bar_index >= 2 ** 63:
+        return OrderResult(
+            False, message=f"bar_index "
+                           f"{request.bar_index!r} is not a "
                            f"non-negative integer",
+            reason_code="order.invalid_request")
+    if not isinstance(getattr(request, "is_scalp", False), bool):
+        return OrderResult(
+            False, message=f"is_scalp {request.is_scalp!r} is "
+                           f"not a bool",
             reason_code="order.invalid_request")
     return None
 

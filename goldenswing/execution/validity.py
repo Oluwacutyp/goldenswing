@@ -108,12 +108,12 @@ def _fin(v):
     tv = type(v)
     if tv is float:
         return v if math.isfinite(v) else None
-    if tv is int:
-        f = float(v)
-        return f if math.isfinite(f) else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    f = float(v)
+    try:
+        f = float(v)  # float(10**400) raises OverflowError
+    except OverflowError:
+        return None
     return f if math.isfinite(f) else None
 
 

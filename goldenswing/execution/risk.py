@@ -74,8 +74,11 @@ def _locked(fn):
 
 
 def _finite_num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) \
-        and math.isfinite(v)
+    try:
+        return isinstance(v, (int, float)) \
+            and not isinstance(v, bool) and math.isfinite(v)
+    except OverflowError:  # math.isfinite(10**400)
+        return False
 
 
 def _count_value(v):
@@ -174,8 +177,16 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     # are all False, so without this leg a NaN balance/risk/entry
     # fell through to math.floor(NaN) and RAISED inside the order
     # path instead of refusing (sizing lane 2026-12-12).
-    if not all(isinstance(v, (int, float))
-               and not isinstance(v, bool) and math.isfinite(v)
+    # math.isfinite(10**400) itself raises OverflowError —
+    # _finite_num checks type first but still converts; guard
+    # the conversion (exec2 lane).
+    def _fin(v):
+        try:
+            return isinstance(v, (int, float)) \
+                and not isinstance(v, bool) and math.isfinite(v)
+        except OverflowError:
+            return False
+    if not all(_fin(v)
                for v in (balance, risk_pct, entry, stop,
                          spec.tick_value, spec.tick_size,
                          spec.volume_min, spec.volume_max,
@@ -204,6 +215,17 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
                       f"rules (min {spec.volume_min} max "
                       f"{spec.volume_max} step {spec.volume_step})")
     step = spec.volume_step
+    # Overflow shapes (volume_max=1e308, budget/per_lot=inf)
+    # raised OverflowError in math.floor(inf) inside the order
+    # path instead of refusing (exec2 lane).  A cap or raw size
+    # that is not finite is an unusable spec/budget, refused.
+    if not (math.isfinite(budget) and math.isfinite(raw)
+            and math.isfinite(spec.volume_max / step)
+            and math.isfinite(raw / step)):
+        return SizingResult(
+            0.0, 0.0, f"symbol {spec.name} sizing overflow "
+                      f"(budget {budget} per_lot {per_lot} "
+                      f"max {spec.volume_max} step {step})")
     # The 1e-9 epsilon only absorbs binary representation error
     # (0.29/0.01 == 28.999999999999996); it can never push a size UP
     # across a real step boundary.
@@ -213,6 +235,8 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     # non-step size the broker rejects.
     cap = math.floor(spec.volume_max / step + 1e-9) * step
     lots = round(min(lots, cap), 10)
+    if not math.isfinite(lots) or not math.isfinite(lots * per_lot):
+        return SizingResult(0.0, 0.0, "sizing overflow refused")
     if lots < spec.volume_min:
         return SizingResult(
             0.0, 0.0,

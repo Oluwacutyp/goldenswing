@@ -59,9 +59,11 @@ class EntryGateConfig:
 
 
 def _finite_nonneg(value, default: float) -> float:
+    if isinstance(value, (bool, str, bytes)):
+        return default
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return v if math.isfinite(v) and v >= 0 else default
 
@@ -104,7 +106,18 @@ def _trading_day_key(now: float) -> str:
 
 
 def _valid_now(now) -> bool:
-    return isinstance(now, (int, float)) and math.isfinite(now)
+    # bool is not a clock; a finite-but-absurd epoch (1e308)
+    # crashed datetime.fromtimestamp in check/record — the
+    # gate's clock must be a real, representable instant.
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return False
+    try:
+        if not math.isfinite(now):
+            return False
+        datetime.fromtimestamp(now, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return False
+    return True
 
 
 class EntryGate:
@@ -232,15 +245,15 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
     and the dedup keys on the pair: the same levels under a new
     trigger are a re-form, a second trade (survey finding 1.9)."""
     def _lvl(v) -> str:
+        if isinstance(v, (bool, str, bytes)):
+            return "invalid"
         try:
             f = float(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return "invalid"
         return f"{f:.2f}" if math.isfinite(f) and f > 0 else "invalid"
-    try:
-        d = int(direction)
-    except (TypeError, ValueError):
-        d = 0
+    d = direction if direction in (1, -1) \
+        and not isinstance(direction, bool) else 0
     return f"{playbook}:{d:+d}:{_lvl(entry_ref)}:{_lvl(invalidation)}"
 
 
@@ -257,9 +270,12 @@ def session_multiplier(
         session, _kz = session_of(now)
     except Exception:
         return 1.0
+    raw_mult = table.get(session, 1.0)
+    if isinstance(raw_mult, (bool, str, bytes)):
+        return 1.0
     try:
-        mult = float(table.get(session, 1.0))
-    except (TypeError, ValueError):
+        mult = float(raw_mult)
+    except (TypeError, ValueError, OverflowError):
         return 1.0
     return min(mult, 2.0) if math.isfinite(mult) and mult >= 0 else 1.0
 
