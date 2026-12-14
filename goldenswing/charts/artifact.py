@@ -153,10 +153,13 @@ def bar_obs_id(tf: str, ts) -> str:
 
 def signal_obs_id(alert_id: str, as_of: str) -> str:
     """``signal:{alert_id}:{as_of_iso}`` — the signal itself."""
-    if not _text(alert_id, 256) or not _text(as_of, 64) \
-            or ":" in _text(alert_id, 256):
+    if not _text(alert_id, 256) or not _text(as_of, 64):
         return ""
-    return f"signal:{_text(alert_id, 256)}:{_text(as_of, 64)}"
+    # Live alert ids embed a timestamp (colons) — sanitize the
+    # separator instead of voiding the source id, which made
+    # review reject every live chart (battery19).
+    safe = _text(alert_id, 256).replace(":", "_")
+    return f"signal:{safe}:{_text(as_of, 64)}"
 
 
 def event_obs_id(kind: str, ts_epoch: float) -> str:
@@ -185,6 +188,20 @@ def _parse_bar_obs(obs_id: str):
         return tf, pd.Timestamp(iso)
     except (ValueError, TypeError):
         return None
+
+
+def _ts_within_ms(ts_iso, epoch) -> bool:
+    """Event ids carry epoch to ms; object ts carries full
+    microseconds — same event iff within the rounding window."""
+    try:
+        ts = pd.Timestamp(ts_iso)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if pd.isna(ts):
+        return False
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return abs(ts.timestamp() - epoch) <= 0.001
 
 
 def _iso_from_epoch(ts_epoch: float) -> str:
@@ -486,7 +503,11 @@ def collect_chart_objects(*, lifecycle, context=None,
                         "reason": _text(reason, 512)})
 
     # -------------------------------------------- role A: the trade
-    if lc is not None:
+    # Blueprint collects the trade levels itself below, on EVERY
+    # panel including "trade" — running role A too duplicates
+    # entry/stop/targets on the trade panel and review rejects
+    # the chart as singleton-duplicated (battery19).
+    if lc is not None and style != "blueprint":
         # The trade objects are built from the renderer's own
         # label specs, so the record can never disagree with the
         # render about what is labeled; the source is attached by
@@ -1593,7 +1614,8 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                                f"event source {_sid!r} is not a "
                                f"valid event observation id", _sid)
                     elif _text(o.get("ts"), 64) \
-                            and o["ts"] != _iso_from_epoch(_ep):
+                            and o["ts"] != _iso_from_epoch(_ep) \
+                            and not _ts_within_ms(o["ts"], _ep):
                         defect("unverifiable-source",
                                f"event-sourced object {_role!r} "
                                f"ts {o['ts']!r} does not match its "
