@@ -65,7 +65,11 @@ def _json_for_html(obj) -> str:
 
 
 def _fmt(x: float) -> str:
-    return f"{x:,.1f}"
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{v:,.1f}" if math.isfinite(v) else "—"
 
 
 def _bars_for_json(frame) -> list:

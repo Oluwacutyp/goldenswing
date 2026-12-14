@@ -232,15 +232,35 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     ``build_signal_web_from_export``). No row is invented, no
     number re-rounded.
     """
-    rows = [dict(c) for c in (candidates or [])]
+    rows = [dict(c) for c in (candidates or [])
+            if isinstance(c, dict)]
+    # Corrupt numerics are absent, never a verdict: a NaN r rendered
+    # "+nanR" and an inf r earned TAKE (web2 lane). Non-finite
+    # fields sanitize to None; rows whose r is corrupt are excluded
+    # from the finished-trade math and counted, never judged.
+    for c in rows:
+        for key in ("entry", "stop", "target", "atr", "r"):
+            v = c.get(key)
+            if isinstance(v, bool):
+                c[key] = None
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                c[key] = None
+                continue
+            c[key] = fv if math.isfinite(fv) else None
     rows.sort(key=lambda c: str(c.get("time", "")))
-    closed = [c for c in rows if c.get("reason") != "open"]
+    closed = [c for c in rows if c.get("reason") != "open"
+              and c.get("r") is not None]
+    corrupt_closed = sum(1 for c in rows
+                         if c.get("reason") != "open"
+                         and c.get("r") is None)
     n = len(closed)
-    wins = [c for c in closed if float(c["r"]) > 0]
-    gross_win = sum(float(c["r"]) for c in wins)
-    gross_loss = -sum(float(c["r"]) for c in closed
-                      if float(c["r"]) <= 0)
-    total_r = sum(float(c["r"]) for c in closed)
+    wins = [c for c in closed if c["r"] > 0]
+    gross_win = sum(c["r"] for c in wins)
+    gross_loss = -sum(c["r"] for c in closed if c["r"] <= 0)
+    total_r = sum(c["r"] for c in closed)
     exp = total_r / n if n else 0.0
     win_rate = len(wins) / n if n else 0.0
     pf = gross_win / gross_loss if gross_loss > 0 else (
@@ -254,7 +274,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             f"This route earns on the replay: {n} finished trades, "
             f"{len(wins)} winners, +{total_r:.2f}R in total — "
             f"+{exp:.2f}R per trade on average, {win_rate:.0%} winners, "
-            f"{pf:.2f}R banked for every 1R lost.")
+            + ("no losing trade." if math.isinf(pf)
+               else f"{pf:.2f}R banked for every 1R lost."))
     elif n == 0:
         verdict_line = ("No finished trade to judge the route on — "
                         "nothing has closed yet.")
@@ -270,6 +291,10 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             f"trades, {total_r:+.2f}R in total, {exp:+.2f}R per trade "
             f"on average, {win_rate:.0%} winners. Hold — do not take "
             f"the next signal on this route's word alone.")
+    if corrupt_closed:
+        verdict_line += (
+            f" {corrupt_closed} finished row(s) carried a corrupt "
+            f"result and were excluded, never judged.")
     # Groups by outcome, in the order a trader reads them; a group
     # with no candidates is left out entirely.
     groups = []
@@ -281,7 +306,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         groups.append({
             "code": code, "title": title, "meaning": meaning,
             "count": len(members),
-            "total_r": sum(float(c["r"]) for c in members),
+            "total_r": sum(c["r"] for c in members
+                           if c.get("r") is not None),
             "candidates": members,
         })
     # Status hub: each timeframe's own measured state, from its own
@@ -344,7 +370,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
                     "expectancy": exp, "win_rate": win_rate,
                     "profit_factor": pf},
         "groups": groups,
-        "r_sequence": [float(c["r"]) for c in rows],
+        "r_sequence": [c["r"] for c in rows
+                       if c.get("r") is not None],
         "hub": hub,
         "reader_line": (reader_state or {}).get("line")
         or "reader: not measured in this export",
@@ -758,14 +785,15 @@ BODY.addEventListener('click',e=>{
   const g=MODEL.groups.find(g=>g.code===c.reason);
   const esc=x=>String(x==null?'':x).replace(/[&<>"']/g,
     ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+  const num=(v,d)=>v==null||!isFinite(Number(v))?'—':Number(v).toFixed(d);
   document.getElementById('dlg-body').innerHTML=
     '<h3>'+esc(c.time)+' UTC</h3><p class="mut" style="margin:0">'+(g?esc(g.title)+' — '+esc(g.meaning):'')+'</p>'+
     '<dl>'+
-    '<div><dt>Entry</dt><dd>'+Number(c.entry).toFixed(2)+'</dd></div>'+
-    '<div><dt>Stop</dt><dd>'+Number(c.stop).toFixed(2)+'</dd></div>'+
-    '<div><dt>Target</dt><dd>'+(c.target==null?'—':Number(c.target).toFixed(2))+'</dd></div>'+
-    '<div><dt>ATR at entry</dt><dd>'+Number(c.atr).toFixed(2)+'</dd></div>'+
-    '<div><dt>Result</dt><dd>'+(Number(c.r)>=0?'+':'')+Number(c.r).toFixed(2)+'R</dd></div>'+
+    '<div><dt>Entry</dt><dd>'+num(c.entry,2)+'</dd></div>'+
+    '<div><dt>Stop</dt><dd>'+num(c.stop,2)+'</dd></div>'+
+    '<div><dt>Target</dt><dd>'+num(c.target,2)+'</dd></div>'+
+    '<div><dt>ATR at entry</dt><dd>'+num(c.atr,2)+'</dd></div>'+
+    '<div><dt>Result</dt><dd>'+(c.r==null||!isFinite(Number(c.r))?'—':(Number(c.r)>=0?'+':'')+Number(c.r).toFixed(2)+'R')+'</dd></div>'+
     '<div><dt>Held</dt><dd>'+esc(c.hold)+' bars</dd></div></dl>';
   document.getElementById('dlg').showModal();
 });
