@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import abc
 import copy
+import functools
+import inspect
 import math
 from dataclasses import dataclass, field
 
@@ -66,23 +68,60 @@ def _positive_price(value) -> float | None:
     return out if out is not None and out > 0 else None
 
 
+def sound_spread(value, default: float = 0.24) -> float:
+    """A spread a playbook may charge: exact finite number in
+    [0, 100], else the measured default.  ``float(spread)``
+    accepted -1 (fabricated R profit in fallback sims), NaN
+    (passed every friction comparison), inf, text and True."""
+    out = _finite_number(value)
+    if out is None or out < 0 or out > 100:
+        return default
+    return out
+
+
 def sound_ohlc_frame(df) -> bool:
     """A frame a playbook may scan: real DataFrame carrying all
-    four OHLC columns as numeric (never bool/text/object)
-    dtypes.  Anything else is corrupt input — absent, never a
-    crash and never a fabricated candidate.  Row-level NaN/inf
-    inside numeric columns stays the playbooks' own fail-closed
-    handling; this guards frame SHAPE only."""
+    four OHLC columns exactly once as real numeric (never
+    bool/text/object/complex) dtypes, with every bar possible:
+    finite, positive, high >= low, open/close inside
+    [low, high] (1e-6 relative tolerance for float32 rounding).
+    Anything else is corrupt input — absent, never a crash and
+    never a fabricated candidate.  Duplicate columns made
+    ``df[col]`` a DataFrame (no ``.dtype`` — the whole roster
+    crashed); complex prices discarded their imaginary part;
+    impossible bars crashed the FVG-tracker playbooks and
+    fabricated candidates in others (play3 lane)."""
     if not isinstance(df, pd.DataFrame):
         return False
+    cols = list(df.columns)
     for col in ("open", "high", "low", "close"):
-        if col not in df.columns:
+        if cols.count(col) != 1:
             return False
         dtype = df[col].dtype
         if pd.api.types.is_bool_dtype(dtype) \
+                or pd.api.types.is_complex_dtype(dtype) \
                 or not pd.api.types.is_numeric_dtype(dtype):
             return False
-    return True
+    if len(df) == 0:
+        return True
+    try:
+        o = df["open"].to_numpy(dtype=float)
+        h = df["high"].to_numpy(dtype=float)
+        lo = df["low"].to_numpy(dtype=float)
+        c = df["close"].to_numpy(dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not all(math.isfinite(float(x.max()))
+               and math.isfinite(float(x.min()))
+               for x in (o, h, lo, c)):
+        return False
+    tol = 1e-6 * h
+    return bool(
+        (o > 0).all() and (h > 0).all() and (lo > 0).all()
+        and (c > 0).all()
+        and (h >= lo - tol).all()
+        and (o >= lo - tol).all() and (o <= h + tol).all()
+        and (c >= lo - tol).all() and (c <= h + tol).all())
 
 
 @dataclass
@@ -187,6 +226,106 @@ class Candidate:
         return self.outcome.r_net
 
 
+def _exact_bar_index(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= 10 ** 7 else None
+
+
+def _wrap_candidates(fn):
+    @functools.wraps(fn)
+    def wrapper(self, ctx):
+        if not isinstance(ctx, EngineContext):
+            return []
+        try:
+            out = fn(self, ctx)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return []
+        return out if isinstance(out, list) else []
+    return wrapper
+
+
+def _wrap_live_signal(fn):
+    @functools.wraps(fn)
+    def wrapper(self, states, t, df=None):
+        if _exact_bar_index(t) is None:
+            return []
+        if isinstance(states, tuple):
+            states = list(states)
+        elif not isinstance(states, list):
+            states = []
+        if df is not None and not sound_ohlc_frame(df):
+            return []
+        try:
+            out = fn(self, states, t, df)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return []
+        return out if isinstance(out, list) else []
+    return wrapper
+
+
+def _wrap_import_state(fn):
+    @functools.wraps(fn)
+    def wrapper(self, state):
+        if not isinstance(state, dict):
+            state = {}
+        try:
+            fn(self, state)
+        except Exception as exc:  # noqa: BLE001 - corrupt state
+            # A corrupt persisted state resets the machine; it
+            # never bricks warm-resume startup (play3 lane).
+            self.last_error = (
+                f"import_state reset: {type(exc).__name__}: {exc}")
+            try:
+                fn(self, {})
+            except Exception as reset_exc:  # noqa: BLE001
+                self.last_error += (
+                    f"; reset also failed: "
+                    f"{type(reset_exc).__name__}: {reset_exc}")
+        processed = getattr(self, "_processed", -1)
+        if isinstance(processed, bool) \
+                or not isinstance(processed, int) \
+                or not -1 <= processed <= 10 ** 6:
+            self._processed = -1
+    return wrapper
+
+
+def _wrap_frame_setter(fn):
+    """set_frames/set_situation/set_*_frame: junk frames are
+    absent (None), never a crash in the threading seam."""
+    signature = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        # Arity/kwarg mismatch stays a TypeError: callers fall
+        # back on it (owner_shape set_frames(m5, h1, h4) vs the
+        # earner shape with m15_df/m1_df).  Only body errors
+        # fail closed.
+        signature.bind(self, *args, **kwargs)
+
+        def clean(value):
+            if isinstance(value, pd.DataFrame):
+                return value if sound_ohlc_frame(value) else None
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [clean(v) for v in value]
+            if value is None or isinstance(
+                    value, (str, int, float, bool)):
+                return value
+            return None
+        args = tuple(clean(a) for a in args)
+        kwargs = {k: clean(v) for k, v in kwargs.items()}
+        try:
+            return fn(self, *args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return None
+    return wrapper
+
+
 class Playbook(abc.ABC):
     """One entry system.  Subclasses implement :meth:`candidates`.
 
@@ -258,6 +397,27 @@ class Playbook(abc.ABC):
     #: scripts/measure_context_maps.py; the derivation rules live in
     #: contextmap.derive_hunting_ground.
     hunting_ground: HuntingGround = HuntingGround()
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        """Total seams for every playbook (play3 lane): degenerate
+        ctx/frames/state/config reads as absent — fail closed
+        with ``last_error`` evidence, never a crash into the
+        runner and never a fabricated candidate/signal.  Only
+        methods defined on the subclass itself are wrapped, so
+        inheritance never double-wraps."""
+        super().__init_subclass__(**kwargs)
+        if "candidates" in cls.__dict__:
+            cls.candidates = _wrap_candidates(cls.__dict__[
+                "candidates"])
+        if "live_signal" in cls.__dict__:
+            cls.live_signal = _wrap_live_signal(cls.__dict__[
+                "live_signal"])
+        if "import_state" in cls.__dict__:
+            cls.import_state = _wrap_import_state(cls.__dict__[
+                "import_state"])
+        for name, fn in list(cls.__dict__.items()):
+            if name.startswith("set_") and callable(fn):
+                setattr(cls, name, _wrap_frame_setter(fn))
 
     @abc.abstractmethod
     def candidates(self, ctx: EngineContext) -> list[Candidate]:

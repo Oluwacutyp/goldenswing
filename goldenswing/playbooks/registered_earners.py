@@ -63,7 +63,7 @@ from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
-from .base import Candidate, EngineContext, Playbook
+from .base import Candidate, EngineContext, Playbook, sound_spread
 from .chart_patterns import earner_triggers as pattern_triggers
 from .chart_patterns_mtf import earner_triggers_mtf
 from .market_maker import build_context, gen_pools, gen_triggers
@@ -111,7 +111,7 @@ class _EarnerBase(Playbook):
     timeout = _TIMEOUT
 
     def __init__(self, *, spread: float = 0.24) -> None:
-        self.spread = float(spread)
+        self.spread = sound_spread(spread)
         self._m5 = self._m15 = self._h1 = self._h4 = self._d1 = None
 
     def set_frames(self, m5_df=None, h1_df=None, h4_df=None,

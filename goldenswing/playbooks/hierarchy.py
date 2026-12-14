@@ -70,7 +70,7 @@ from ..frame_identity import frame_content_key
 from ..golden.detector import GoldenSignal
 from ..heikin_ashi import heikin_ashi_arrays
 from ..live.atr import atr_series
-from .base import Candidate, EngineContext, Playbook
+from .base import Candidate, EngineContext, Playbook, sound_spread
 from .inversion import InversionPlaybook
 from .macd_momentum import MacdMomentumPlaybook
 from .market_maker import gen_triggers
@@ -709,7 +709,7 @@ class _HierarchyBase(Playbook):
     _scan_tf: ClassVar[str] = "M5"
 
     def __init__(self, *, spread: float = 0.24) -> None:
-        self.spread = float(spread)
+        self.spread = sound_spread(spread)
         self._fr = {}
 
     def set_frames(self, m5_df=None, h1_df=None, h4_df=None,

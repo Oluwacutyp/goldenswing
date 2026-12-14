@@ -67,7 +67,7 @@ from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
-from .base import Candidate, EngineContext, Playbook, sound_ohlc_frame
+from .base import Candidate, EngineContext, Playbook, sound_ohlc_frame, sound_spread
 from .macd_momentum import _ema
 from .owner_method import (
     Trigger,
@@ -527,7 +527,7 @@ class OwnerShapePlaybook(Playbook):
             raise ValueError(
                 f"confirmation_tf must be one of "
                 f"{CONFIRMATION_MODES}, got {confirmation_tf!r}")
-        self.spread = float(spread)
+        self.spread = sound_spread(spread)
         self.confirmation_tf = confirmation_tf
         self.one_active = bool(one_active)
         self._m5_df: pd.DataFrame | None = None

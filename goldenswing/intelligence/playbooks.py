@@ -615,6 +615,14 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
             name=name, status="error", role_map=role_map,
             reason=f"unreadable as_of {as_of!r}")
     as_of = as_of_ts
+    # A junk frame value is an honest error, never a silent
+    # no_signal: closed_bars would empty it and the total
+    # playbook seams (play3) no longer raise to report it.
+    for tf, f in frames.items():
+        if valid_tf(tf) and not isinstance(f, pd.DataFrame):
+            return PlaybookResult(
+                name=name, status="error", role_map=role_map,
+                reason=f"junk frame for {tf}: {type(f).__name__}")
     # Decision reads closed bars only: a frame carrying future
     # bars must not let the scan itself look ahead (candidate
     # timestamps alone do not undo a future-informed detection).
