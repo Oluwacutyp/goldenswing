@@ -89,7 +89,7 @@ def test_bad_numerics_fall_back_not_crash(monkeypatch):
                GS_MAX_DAILY_TRADES="-3", GS_SCALP_CAP_MINUTES="inf",
                GS_LADDER_RUNGS="0")
     assert cfg.terminal_port == 8899
-    assert cfg.friday_close_hour == 20
+    assert cfg.friday_close_hour == 15
     assert cfg.margin_shield_pct == 40.0
     assert cfg.loss_cooldown_sec == 300.0
     assert cfg.poll_interval_seconds == 30.0

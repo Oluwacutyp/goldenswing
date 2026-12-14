@@ -141,23 +141,31 @@ def test_session_multiplier_uses_dst_aware_sessions():
 
 
 def test_is_friday_close():
-    # 2026-10-16 is a Friday.
+    # Cutoff is 15:00 America/New_York: 20:00Z winter, 19:00Z summer.
+    # Winter Friday 2026-01-09 (EST): 19:59Z = 14:59 ET, 20:00Z = 15:00.
     assert is_friday_close(
-        datetime(2026, 10, 16, 19, 59, tzinfo=timezone.utc)) is False
+        datetime(2026, 1, 9, 19, 59, tzinfo=timezone.utc)) is False
     assert is_friday_close(
-        datetime(2026, 10, 16, 20, 0, tzinfo=timezone.utc)) is True
+        datetime(2026, 1, 9, 20, 0, tzinfo=timezone.utc)) is True
+    # Summer Friday 2026-07-10 (EDT): 18:59Z = 14:59 ET, 19:00Z = 15:00.
     assert is_friday_close(
-        datetime(2026, 10, 16, 23, 0, tzinfo=timezone.utc)) is True
-    # Thursday 20:00 is not Friday.
+        datetime(2026, 7, 10, 18, 59, tzinfo=timezone.utc)) is False
     assert is_friday_close(
-        datetime(2026, 10, 15, 20, 0, tzinfo=timezone.utc)) is False
+        datetime(2026, 7, 10, 19, 0, tzinfo=timezone.utc)) is True
+    # Thursday is not Friday, either season.
+    assert is_friday_close(
+        datetime(2026, 1, 8, 20, 0, tzinfo=timezone.utc)) is False
+    assert is_friday_close(
+        datetime(2026, 7, 9, 19, 0, tzinfo=timezone.utc)) is False
     # Naive datetimes are treated as UTC.
-    assert is_friday_close(datetime(2026, 10, 16, 20, 0)) is True
-    # Custom hour.
+    assert is_friday_close(datetime(2026, 1, 9, 20, 0)) is True
+    # Custom hour is ET wall clock: 18:00Z winter = 13:00 ET.
     assert is_friday_close(
-        datetime(2026, 10, 16, 18, 0, tzinfo=timezone.utc),
-        close_hour=18) is True
-
+        datetime(2026, 1, 9, 18, 0, tzinfo=timezone.utc),
+        close_hour=13) is True
+    assert is_friday_close(
+        datetime(2026, 1, 9, 18, 0, tzinfo=timezone.utc),
+        close_hour=14) is False
 
 # ------------------------------------------------------- runner wiring
 def test_runner_gate_refuses_duplicate_and_cooldown(tmp_path):

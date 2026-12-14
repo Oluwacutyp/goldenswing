@@ -64,16 +64,31 @@ WEIGHTS = {
 }
 
 
-def _session_of_hour(hour: int) -> str:
-    if 0 <= hour < 7:
-        return "asia"
-    if 7 <= hour < 12:
-        return "london"
-    if 12 <= hour < 16:
-        return "overlap"
-    if 16 <= hour < 21:
-        return "ny"
-    return "offhours"
+#: Canonical DST-aware session names -> checklist vocabulary.
+#: Winter identity: asia 00-07, london 07-12, overlap 12-16,
+#: ny 16-21, offhours 21-24 UTC (the measured basis); summer
+#: boundaries follow each exchange's wall clock instead of
+#: firing an hour late (qm-dst lane, measured on the export).
+_SESSION_NAMES = {"newyork": "ny", "off": "offhours"}
+
+
+def _session_of(timestamp) -> str | None:
+    """DST-aware session for a touch timestamp (naive == UTC);
+    degenerate input abstains (None), never a guessed bucket."""
+    try:
+        import datetime as _dt
+
+        import pandas as _pd
+        if not isinstance(timestamp, _dt.datetime) \
+                or timestamp is _pd.NaT or _pd.isna(timestamp):
+            return None
+        from ..reader.session_timeframes import session_of
+        name = session_of(timestamp)[0]
+    except Exception:  # noqa: BLE001 - evidence abstains
+        return None
+    if name in (None, "unknown"):
+        return None
+    return _SESSION_NAMES.get(name, name)
 
 
 def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
@@ -125,12 +140,7 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
         ev["fast_return"] = WEIGHTS["fast_return"]
     elif wait > 16:
         ev["slow_return"] = WEIGHTS["slow_return"]
-    session = None
-    if timestamp is not None:
-        try:
-            session = _session_of_hour(int(timestamp.hour))
-        except Exception:  # noqa: BLE001 - no timestamp, no session read
-            session = None
+    session = _session_of(timestamp) if timestamp is not None else None
     # Candlestick evidence at the touch bar (measured QM
     # weights, live/candle_evidence.py): hammer/shooting-star/
     # engulfing/harami aligned argue for; marubozu through the

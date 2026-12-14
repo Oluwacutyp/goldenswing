@@ -36,8 +36,12 @@ DEFAULT_SESSION_MULTIPLIERS: dict[str, float] = {
     "off": 0.7,       # NY_CLOSE
     "unknown": 1.0,
 }
-#: Friday late-close hour (UTC) — no new base entries at/after this.
-DEFAULT_FRIDAY_CLOSE_HOUR = 20
+#: Friday late-close hour, America/New_York wall clock — no new
+#: base entries at/after this.  15:00 ET is 20:00Z in winter (the
+#: owner's original fixed-UTC cutoff, two hours before the 17:00 ET
+#: weekly close) and 19:00Z in summer, so the two-hour buffer holds
+#: year-round instead of shrinking to one hour under EDT.
+DEFAULT_FRIDAY_CLOSE_HOUR = 15
 
 
 @dataclass(frozen=True)
@@ -260,12 +264,15 @@ def session_multiplier(
     return min(mult, 2.0) if math.isfinite(mult) and mult >= 0 else 1.0
 
 
-def is_friday_close(now: datetime, close_hour: int = 20) -> bool:
-    """Friday at/after ``close_hour`` UTC — no new base entries."""
+def is_friday_close(now: datetime,
+                    close_hour: int = DEFAULT_FRIDAY_CLOSE_HOUR) -> bool:
+    """Friday at/after ``close_hour`` America/New_York — no new
+    base entries.  Naive datetimes are UTC (repo convention)."""
     try:
+        from zoneinfo import ZoneInfo
         ts = now if now.tzinfo is not None \
             else now.replace(tzinfo=timezone.utc)
-        ts = ts.astimezone(timezone.utc)
+        ts = ts.astimezone(ZoneInfo("America/New_York"))
     except Exception:
         return False
     hour = close_hour if isinstance(close_hour, int) \

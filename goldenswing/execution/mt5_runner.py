@@ -1183,13 +1183,14 @@ class MT5RunnerConfig:
     fingerprint_ttl_sec: float = 3600.0
     # Session sizing + Friday close (owner's-bot floor): base-order
     # size multiplied by the session multiplier (DST-aware sessions);
-    # no new base entries Friday at/after friday_close_hour UTC.
+    # no new base entries Friday at/after friday_close_hour
+    # America/New_York (15:00 ET = 20:00Z winter, 19:00Z summer).
     # friday_close_action: "hold" (positions ride the weekend, the
     # broker SL guards them) or "close" (all positions + pendings
     # closed at the Friday hour).  Config-file / env only.
     session_multipliers: dict = field(
         default_factory=lambda: dict(DEFAULT_SESSION_MULTIPLIERS))
-    friday_close_hour: int = 20  # owner's friday_close_hour
+    friday_close_hour: int = 15  # owner's cutoff, ET wall clock
     friday_close_action: str = "hold"
     # Scalp holding cap (owner's-bot floor): positions whose playbook
     # is in scalp_playbooks close after scalp_cap_minutes of
@@ -1339,7 +1340,7 @@ class MT5RunnerConfig:
             fingerprint_ttl_sec=_env_float(
                 "GS_FINGERPRINT_TTL_SEC", 3600.0, 0.0, 604800.0),
             session_multipliers=_session_multipliers_from_env(),
-            friday_close_hour=_env_int("GS_FRIDAY_CLOSE_HOUR", 20,
+            friday_close_hour=_env_int("GS_FRIDAY_CLOSE_HOUR", 15,
                                        0, 23),
             friday_close_action=_env_str(
                 "GS_FRIDAY_CLOSE_ACTION", "hold").lower(),
@@ -1532,7 +1533,7 @@ class MT5RunnerConfig:
         _num("judgment_thesis_min_margin", 0.08, 0.0, 1.0)
         _num("judgment_thesis_weaken_drop", 0.10, 0.0, 1.0)
         _int("terminal_port", 8899, 1, 65535)
-        _int("friday_close_hour", 20, 0, 23)
+        _int("friday_close_hour", 15, 0, 23)
         _int("max_daily_trades", 0, 0, 100000)
         _int("max_hourly_trades", 0, 0, 100000)
         _int("ladder_rungs", 3, 1, 10)
@@ -25503,7 +25504,7 @@ class MT5Runner:
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: friday close "
                 f"(no new entries Fri >= "
-                f"{self.cfg.friday_close_hour}:00 UTC)")
+                f"{self.cfg.friday_close_hour}:00 ET)")
             return
         executor = self.executor
         spec = executor.symbol_spec(self.cfg.symbol)
