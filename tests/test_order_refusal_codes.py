@@ -438,14 +438,16 @@ def test_nothing_moved_is_unclassified_never_silent(tmp_path):
 
 
 def test_layer_no_order_without_attempt_carries_no_code(tmp_path):
-    # No layer attempted while holding: not a refusal, so no
-    # code is invented for it.
+    # Layer lane 2026-12-14: a bare layer_no_order sat the
+    # owner out unnamed — even the no-attempt fallthrough now
+    # names itself layer.unclassified, never silent None.
     runner = _runner(tmp_path, feed=FakeFeed(),
                      executor=RefusingExecutor())
     stats: dict = {"executed": 0}
     pre = runner._order_snapshot(stats)
     ores, code = runner._order_outcome(stats, pre, holding=True)
-    assert (ores, code) == ("layer_no_order", None)
+    assert (ores, code) == ("layer_no_order",
+                            "layer.unclassified")
 
 
 def test_codes_are_in_the_taxonomy():

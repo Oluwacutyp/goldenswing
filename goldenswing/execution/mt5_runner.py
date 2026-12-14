@@ -3966,6 +3966,9 @@ class MT5Runner:
                 playbook is None
                 or blocked.get("playbook") in (None, playbook)):
             return f" — {blocked['reason']}"
+        layer = getattr(self, "_last_layer_refusal", None) or {}
+        if code and layer.get("code") == code and layer.get("reason"):
+            return f" — {layer['reason']}"
         return ""
 
     def _broker_refusal_suffix(self, code: str | None) -> str:
@@ -19635,15 +19638,37 @@ class MT5Runner:
         # like every transient refusal — the setup stays live
         # and its judged history keeps accruing.
         tracked_before = set(self.tick_manager.tickets())
+        _layers_before = stats.get("layer_fills", 0)
+        _pend_before = len(self._pending_orders)
         self._last_tick = dict(tick)
         # score=None on purpose: _place_live_order's score parameter
         # must be a Score object (it reads score.total); passing a
         # float crashes its fill journal.  The candidate score
         # travels on sig.score, which the order path uses when
         # score is None.
-        self._place_live_order(
-            pb, sig, stats, verdict={"entry": entry_ref}, score=None)
+        # Layer lane 2026-12-14: hot_scalp filled while every
+        # native candidate sat out layer_no_order — it called
+        # _place_live_order directly, bypassing the holding
+        # diversion the native routes suffered.  One dispatch
+        # for every route now: room -> base order, cap -> layer
+        # or named refusal, scalp included.
+        _hs_branch = self._dispatch_order_or_layer(
+            pb, sig, stats, verdict={"entry": entry_ref},
+            score=None, signal_ctx=None)
         tracked_new = set(self.tick_manager.tickets()) - tracked_before
+        if _hs_branch == "layer" and not tracked_new and (
+                stats.get("layer_fills", 0) > _layers_before
+                or len(self._pending_orders) > _pend_before):
+            _resolve(True)
+            _chain("execution", "layer_filled",
+                   {"tickets": sorted(str(t) for t in tracked_before)})
+            _emit_hs(result="accepted", order_result="layer_filled",
+                     reason_code=None,
+                     reason="placed as a layer leg at the "
+                            "max_positions cap through the shared "
+                            "dispatch (claim resolved)",
+                     eligible=True)
+            return True
         if not tracked_new:
             # Nothing placed: the shared path refused it (gated and
             # journalled there — the refusal note carries the exact
@@ -23416,9 +23441,7 @@ class MT5Runner:
             # in the order path via _open_slot_count); only at
             # the cap does a confirming signal layer.
             _holding = bool(self.tick_manager.tickets())
-            _room = (self._open_slot_count()
-                     < self.guards.cfg.max_positions)
-            if _holding and not _room:
+            if _holding and not self._order_room():
                 _branch = "layer"
                 self._try_layer(pb, sig, stats, verdict=verdict,
                                 entry_bar=t, score=score,
@@ -23720,6 +23743,44 @@ class MT5Runner:
             f"budget {decision.get('shared_risk_budget_money')})")
         return True
 
+
+    def _order_room(self) -> bool:
+        """Room for a NEW base order under max_positions."""
+        return (self._open_slot_count()
+                < self.guards.cfg.max_positions)
+
+    def _dispatch_order_or_layer(self, pb, sig, stats: dict, *,
+                                 verdict=None, entry_bar=None,
+                                 score=None, funding=None,
+                                 zone_d=None,
+                                 signal_ctx=None) -> str:
+        """THE dispatch every route shares (layer lane
+        2026-12-14): holding with room under max_positions
+        places a NEW base order; layering is only for the cap.
+        The roster route got this in the 2026-11-28 rebuild;
+        qm_m5 / qm_d1 / desk-native kept the old holding->layer
+        diversion, so one manual (or hot-scalp) position made
+        every qualified native candidate sit out layer_no_order
+        unnamed, while hot_scalp bypassed the diversion
+        entirely and kept filling.  One dispatch, every route,
+        scalp included — caps unify, nobody is privileged."""
+        if self.tick_manager.tickets() and not self._order_room():
+            self._try_layer(pb, sig, stats, verdict=verdict,
+                            entry_bar=entry_bar, score=score,
+                            funding=funding, zone_d=zone_d)
+            return "layer"
+        self._place_live_order(
+            pb, sig, stats, verdict=verdict, entry_bar=entry_bar,
+            score=score, zone_d=zone_d, funding=funding,
+            signal_ctx=signal_ctx)
+        return "order"
+
+    def _layer_skip(self, code: str, msg: str) -> None:
+        """Named layer refusal: journal + card reason, never a
+        bare layer_no_order (owner live 2026-12-14)."""
+        self._last_layer_refusal = {"code": code, "reason": msg}
+        self.journal.log_note(msg)
+
     def _try_layer(self, pb, sig, stats: dict,
                    verdict: dict | None = None,
                    entry_bar: int | None = None,
@@ -23747,18 +23808,29 @@ class MT5Runner:
         """
         tickets = self.tick_manager.tickets()
         if len(tickets) != 1:
-            self.journal.log_note(
-                f"mt5: layer skipped {pb.name}: not exactly one "
-                f"position held")
+            self._layer_skip(
+                "layer.max_positions",
+                f"mt5: layer skipped {pb.name}: max positions "
+                f"{self._open_slot_count()}/"
+                f"{self.guards.cfg.max_positions} slots used "
+                f"({len(tickets)} positions held) — no slot for "
+                f"a base order and no single parent to layer onto")
             return
         ticket = tickets[0]
         pos = self.tick_manager.position(ticket)
         if pos is None:
+            self._layer_skip(
+                "layer.position_gone",
+                f"mt5: layer skipped {pb.name}: held ticket "
+                f"{ticket} no longer tracked")
             return
         if int(sig.direction) != int(pos.direction):
-            self.journal.log_note(
+            self._layer_skip(
+                "layer.opposite_direction",
                 f"mt5: layer skipped {pb.name}: signal against the "
-                f"held position (no flip)")
+                f"held position (no flip) at max positions "
+                f"{self._open_slot_count()}/"
+                f"{self.guards.cfg.max_positions}")
             return
         layers = self.tick_manager.layers(ticket)
         # Traffic-light tier trims the layer CEILING (§4.4) —
@@ -23776,7 +23848,8 @@ class MT5Runner:
                 max_layers = max(
                     1, max_layers + int(post.ladder.layer_cap_delta))
         if len(layers) >= max_layers:
-            self.journal.log_note(
+            self._layer_skip(
+                "layer.ceiling",
                 f"mt5: layer skipped {pb.name}: layer ceiling "
                 f"{max_layers} reached (config "
                 f"{self.cfg.layer_max_layers}, traffic {_tier})")
@@ -23788,7 +23861,8 @@ class MT5Runner:
         # new risk.
         snapshot, snapshot_fail = self._layer_broker_state(ticket, pos)
         if snapshot is None:
-            self.journal.log_note(
+            self._layer_skip(
+                "layer.broker_state",
                 f"mt5: layer skipped {pb.name}: {snapshot_fail} — "
                 f"unknown broker state fails closed")
             return
@@ -23813,7 +23887,8 @@ class MT5Runner:
         event_funded = bool(new_events) and be_secured
         if not event_funded \
                 and unreal_r < self.cfg.layer_min_profit_r:
-            self.journal.log_note(
+            self._layer_skip(
+                "layer.profit_gate",
                 f"mt5: layer skipped {pb.name}: position "
                 f"+{unreal_r:.2f}R < +{self.cfg.layer_min_profit_r:.2f}R "
                 "required and no funding event with the stop at "
@@ -23831,7 +23906,8 @@ class MT5Runner:
             spec = self.executor.symbol_spec(self.cfg.symbol)
         except Exception as exc:  # noqa: BLE001 — surfaced,
             # with the actual cause named (not a bare label)
-            self.journal.log_note(
+            self._layer_skip(
+                "layer.spec_unreadable",
                 f"mt5: layer skipped {pb.name}: symbol spec "
                 f"unreadable ({type(exc).__name__}: {exc})")
             return
@@ -23841,14 +23917,16 @@ class MT5Runner:
                          volume=0.0, stop_loss=sig.invalidation,
                          atr=sig.atr))
         if self._sizing_mode() != "risk":
-            self.journal.log_note(
+            self._layer_skip(
+                "layer.sizing_mode",
                 f"mt5: layer REFUSED {pb.name}: sizing_mode is "
                 "not 'risk' — legacy sizing cannot place orders "
                 "(evaluation/forensics only)")
             return
         pool = self._heal_pool(ticket, pos, layers)
         if pool is None:
-            self.journal.log_note(
+            self._layer_skip(
+                "layer.no_pool",
                 f"mt5: layer REFUSED {pb.name}: ticket {ticket} "
                 "has no RiskPool ledger and it could not be "
                 "healed (spec/account/equity unreadable) — "
@@ -23858,7 +23936,8 @@ class MT5Runner:
         # ---- RiskPool path (A13): size from headroom --------
         headroom = pool.headroom()
         if headroom <= 0:
-            self.journal.log_note(
+            self._layer_skip(
+                "layer.headroom",
                 f"mt5: layer skipped {pb.name}: RiskPool "
                 f"headroom exhausted (consumed "
                 f"{pool.consumption()} of {pool.budget})")
@@ -23873,6 +23952,10 @@ class MT5Runner:
             # distinct reason from a base-order sizing
             # decline (base orders DO take the floor); the
             # base position is unaffected.
+            self._last_layer_refusal = {
+                "code": "layer.headroom_min_lots",
+                "reason": f"layer headroom {headroom} cannot fit "
+                          f"broker minimum lots"}
             self.journal.log_note(
                 f"mt5: layer DECLINED {pb.name}: headroom "
                 f"{headroom} over stop distance "
@@ -23893,6 +23976,9 @@ class MT5Runner:
                 pool=pool.state())
             return
         if not result.ok:
+            self._last_layer_refusal = {
+                "code": "layer.sizing_decline",
+                "reason": f"layer sizing declined: {result.verdict}"}
             self.journal.log_note(
                 f"mt5: layer DECLINED {pb.name}: sizing "
                 f"{result.verdict} — headroom {headroom} over "
@@ -23933,6 +24019,11 @@ class MT5Runner:
                 trigger_independent=trigger_independent,
                 max_layers=max_layers, budget=float(pool.budget),
                 spec=spec, pb=pb, sig=sig, stats=stats):
+            if not getattr(self, "_last_layer_refusal", None):
+                self._last_layer_refusal = {
+                    "code": "layer.policy_gate",
+                    "reason": "stacking policy gate refused the "
+                              "layer (journaled at the gate)"}
             return
         self._place_live_order(
             pb, sig, stats, verdict=verdict,
@@ -28631,7 +28722,10 @@ class MT5Runner:
         if legs.get("market_closed", 0) > legs0.get("market_closed", 0):
             return "refused_in_order_path", "path.market_closed"
         if holding:
-            return "layer_no_order", None
+            layer = getattr(self, "_last_layer_refusal", None) or {}
+            if layer.get("code"):
+                return "layer_no_order", str(layer["code"])
+            return "layer_no_order", "layer.unclassified"
         # Unclassified by construction no longer happens on any
         # known path — this names the escape, it does not hide
         # it.  The replay proves it is never reached there.
@@ -28639,6 +28733,7 @@ class MT5Runner:
 
     def _order_snapshot(self, stats: dict) -> tuple:
         """Counter snapshot for :meth:`_order_outcome`."""
+        self._last_layer_refusal = None
         gates = {k: v for k, v in stats.items()
                  if k.startswith("gate_")}
         gates["__ineligible__"] = {
@@ -29220,18 +29315,11 @@ class MT5Runner:
             "evidence": evidence,
         }
         pre = self._order_snapshot(stats)
-        holding = bool(self.tick_manager.tickets())
-        if holding:
-            self._try_layer(pb, sig, stats, verdict=verdict,
-                            entry_bar=None, score=score,
-                            funding=None, zone_d=None)
-        else:
-            self._place_live_order(
-                pb, sig, stats, verdict=verdict, entry_bar=None,
-                score=score, zone_d=None, funding=None,
-                signal_ctx=sig_ctx)
-        _ores, _ocode = self._order_outcome(stats, pre,
-                                            holding=holding)
+        _branch = self._dispatch_order_or_layer(
+            pb, sig, stats, verdict=verdict, score=score,
+            signal_ctx=sig_ctx)
+        _ores, _ocode = self._order_outcome(
+            stats, pre, holding=(_branch == "layer"))
         hard_checks.append({
             "check": "shared_order_path (risk guards / margin / "
                      "one-position / ruling-6 friction gate)",
@@ -30007,15 +30095,10 @@ class MT5Runner:
         # left every other order-path refusal unclassified.
         _pre_order = self._order_snapshot(stats)
         _holding = bool(self.tick_manager.tickets())
-        if _holding:
-            self._try_layer(pb, sig, stats, verdict=verdict,
-                            entry_bar=None, score=score,
-                            funding=None, zone_d=None)
-        else:
-            self._place_live_order(
-                pb, sig, stats, verdict=verdict, entry_bar=None,
-                score=score, zone_d=None, funding=None,
-                signal_ctx=sig_ctx)
+        _branch = self._dispatch_order_or_layer(
+            pb, sig, stats, verdict=verdict, score=score,
+            signal_ctx=sig_ctx)
+        _holding = (_branch == "layer")
         if stats.get("executed", 0) > _pre_order[0]:
             _ores = "filled"
         elif len(self._pending_orders) > _pre_order[1]:
@@ -31179,18 +31262,11 @@ class MT5Runner:
             "evidence": evidence,
         }
         pre = self._order_snapshot(stats)
-        holding = bool(self.tick_manager.tickets())
-        if holding:
-            self._try_layer(pb, sig, stats, verdict=verdict,
-                            entry_bar=None, score=score,
-                            funding=None, zone_d=None)
-        else:
-            self._place_live_order(
-                pb, sig, stats, verdict=verdict, entry_bar=None,
-                score=score, zone_d=None, funding=None,
-                signal_ctx=sig_ctx)
-        _ores, _ocode = self._order_outcome(stats, pre,
-                                            holding=holding)
+        _branch = self._dispatch_order_or_layer(
+            pb, sig, stats, verdict=verdict, score=score,
+            signal_ctx=sig_ctx)
+        _ores, _ocode = self._order_outcome(
+            stats, pre, holding=(_branch == "layer"))
         # The desk's verdict (set by the shared order boundary):
         # the risk class is on every signal, and a desk refusal
         # names its exact reason on the record + the alert.

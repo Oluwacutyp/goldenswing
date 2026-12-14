@@ -193,6 +193,23 @@ _CODE_TO_CATEGORY = {
     # execution-stage refusal (category 9), like a broker
     # no-connection refusal.
     "feed.stale": CATEGORY_EXECUTION,
+    # Layer lane 2026-12-14: every layer skip carries its exact
+    # code — a bare layer_no_order sat the owner out unnamed
+    # while hot_scalp filled through a bypass.
+    "layer.max_positions": CATEGORY_HARD_RISK,
+    "layer.position_gone": CATEGORY_EXECUTION,
+    "layer.opposite_direction": CATEGORY_DIRECTION,
+    "layer.ceiling": CATEGORY_HARD_RISK,
+    "layer.broker_state": CATEGORY_EXECUTION,
+    "layer.profit_gate": CATEGORY_HARD_RISK,
+    "layer.spec_unreadable": CATEGORY_EXECUTION,
+    "layer.sizing_mode": CATEGORY_HARD_RISK,
+    "layer.no_pool": CATEGORY_HARD_RISK,
+    "layer.headroom": CATEGORY_HARD_RISK,
+    "layer.headroom_min_lots": CATEGORY_HARD_RISK,
+    "layer.sizing_decline": CATEGORY_HARD_RISK,
+    "layer.policy_gate": CATEGORY_HARD_RISK,
+    "layer.unclassified": CATEGORY_EXECUTION,
 }
 
 
