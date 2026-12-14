@@ -218,9 +218,14 @@ class ExitStepper:
                 vol = (min(max(frac, 0.0), 1.0)
                        if frac is not None else 0.0) * pos.orig_volume
                 vol = min(vol, pos.volume)
-                pos.partial_done = True
-                events.append(ExitEvent("partial", "partial", vol,
-                                        pos.partial_price, pos.wicked_inv))
+                if vol > 0:
+                    # Zero-volume partial (frac 0/junk) banks
+                    # nothing — never emit it or burn the one
+                    # partial slot on it (mgmt2 lane).
+                    pos.partial_done = True
+                    events.append(ExitEvent(
+                        "partial", "partial", vol,
+                        pos.partial_price, pos.wicked_inv))
         # 3. trailing update from THIS bar's excursion (active next bar)
         fav = h if d == 1 else l
         pos.best_r = max(pos.best_r, d * (fav - pos.entry_price) / pos.risk_price)

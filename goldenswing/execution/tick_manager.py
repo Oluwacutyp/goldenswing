@@ -867,23 +867,26 @@ class TickManager:
         risk denominator.  An SL beyond entry is a profit-locked
         trailed stop — legitimate, kept.
         """
-        if direction not in (1, -1) \
-                or not math.isfinite(float(volume)) \
-                or float(volume) <= 0 \
-                or not math.isfinite(float(entry_price)) \
-                or float(entry_price) <= 0:
+        # Strict broker-row validation (mgmt2 lane): bool/str/None
+        # geometry is absent, never coerced — float(None) used to
+        # raise TypeError past reconcile's ValueError journal-and-
+        # skip, and bool volume/direction tracked as 1.
+        vol, entry = _pos_fin(volume), _pos_fin(entry_price)
+        if isinstance(direction, bool) or direction not in (1, -1) \
+                or isinstance(volume, (bool, str)) or vol is None \
+                or isinstance(entry_price, (bool, str)) \
+                or entry is None:
             raise ValueError(
                 f"degenerate adopted position ticket {ticket}: "
                 f"direction={direction} volume={volume} "
                 f"entry={entry_price}")
-        if sl is not None and (not math.isfinite(float(sl))
-                               or float(sl) <= 0):
-            sl = None
+        volume, entry_price = vol, entry
+        # Junk SL/TP is no stop/target at all, never a crash.
+        sl = _pos_fin(sl) if not isinstance(sl, (bool, str)) else None
+        tp = _pos_fin(tp) if not isinstance(tp, (bool, str)) else None
         targets: tuple[float, ...] = ()
-        if tp is not None and math.isfinite(float(tp)) \
-                and float(tp) > 0 \
-                and direction * (float(tp) - float(entry_price)) > 0:
-            targets = (float(tp),)
+        if tp is not None and direction * (tp - entry_price) > 0:
+            targets = (tp,)
         bar = int(entry_bar) if entry_bar is not None else -1
         pos = TrackedPosition(
             ticket=ticket, symbol=symbol, direction=direction,
@@ -917,9 +920,12 @@ class TickManager:
                 or float(sl) <= 0:
             return False
         pos = st.pos
-        if st.broker_sl is not None and abs(
-                float(pos.entry_price) - float(sl)) > abs(
-                float(pos.entry_price) - float(st.broker_sl)):
+        # Direction-aware never-widen (mgmt2 lane): the old
+        # abs-distance-from-entry check let a profit-locked long
+        # stop at 105 (entry 100) be "protected" down to 96.
+        if st.broker_sl is not None and (
+                (pos.direction == 1 and float(sl) < st.broker_sl)
+                or (pos.direction == -1 and float(sl) > st.broker_sl)):
             return False
         pos.invalidation = float(sl)
         pos.stop0 = float(sl)
@@ -1043,6 +1049,10 @@ class TickManager:
         if st is None:
             return False
         lvl = _pos_fin(level)
+        if level is not None and lvl is None:
+            # Junk level (NaN/inf/negative) is not a removal —
+            # booking it as one erased the broker-stop record.
+            return False
         st.broker_sl = lvl
         st.last_sl_reason = "external"
         if lvl is not None:
@@ -1109,7 +1119,6 @@ class TickManager:
         price = _pos_fin(price)
         if price is None or pos.closed or st.sl_gone \
                 or pos.direction not in (1, -1) \
-                or _pos_fin(pos.risk_price) is None \
                 or _pos_fin(pos.entry_price) is None \
                 or _pos_fin(pos.volume) is None \
                 or _pos_fin(pos.orig_volume) is None \
@@ -1119,6 +1128,20 @@ class TickManager:
             # read: no stop, partial, or SL move is fabricated
             # from it (inf price trailed the SL to inf; NaN volume
             # still emitted profit-lock modifies).
+            return []
+        if _pos_fin(pos.risk_price) is None:
+            # Zero/unknown risk basis (adopted naked, or adopted
+            # with SL exactly at entry): R-rules cannot run, but
+            # a REAL broker stop still safety-nets.  A naked
+            # position (broker_sl None) never fabricates a
+            # stop_hit at the entry placeholder — the protection
+            # lane owns placing its geometry (mgmt2 lane).
+            bsl = _pos_fin(st.broker_sl)
+            if bsl is not None and (
+                    (pos.direction == 1 and price <= bsl)
+                    or (pos.direction == -1 and price >= bsl)):
+                return [TickAction("stop_hit", level=bsl,
+                                    volume=pos.volume, reason="stop")]
             return []
         d = pos.direction
         ex = self.exits
