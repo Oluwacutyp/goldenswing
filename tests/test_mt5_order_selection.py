@@ -466,23 +466,23 @@ def test_runner_zone_failed_places_nothing(tmp_path):
 
 
 def test_friday_close_boundary_just_before_places(tmp_path):
-    # Friday-close gate boundary (is_friday_close: Friday AND
-    # hour >= 20 UTC): 19:59 UTC on a Friday is still open.
+    # Friday-close gate boundary (is_friday_close: Friday at/after
+    # 15:00 America/New_York): 18:59 UTC = 14:59 EDT still open.
     runner = _runner(tmp_path)
     stats: dict = {}
     _place(runner, _sig(), _verdict(), stats, price=2005.0,
-           tick_time="2026-10-16 19:59")
+           tick_time="2026-10-16 18:59")
     assert runner.executor.sent_kinds == ["market"]
     assert stats.get("gate_friday", 0) == 0
 
 
 def test_friday_close_boundary_at_hour_refuses(tmp_path):
-    # At the boundary itself — Friday 20:00:00 UTC sharp — the
+    # At the boundary itself — Friday 19:00 UTC = 15:00 EDT — the
     # gate refuses: no order, gate_friday counted, journal says so.
     runner = _runner(tmp_path)
     stats: dict = {}
     _place(runner, _sig(), _verdict(), stats, price=2005.0,
-           tick_time="2026-10-16 20:00")
+           tick_time="2026-10-16 19:00")
     assert runner.executor.sent_kinds == []
     assert stats.get("gate_friday", 0) == 1
     assert "friday close" in _journal(tmp_path)

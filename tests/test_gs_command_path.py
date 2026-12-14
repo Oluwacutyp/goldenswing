@@ -207,7 +207,7 @@ def test_pump_survives_raising_tick_handler():
     seen = []
 
     def _on_tick(tick):
-        if tick["time"] == 1:
+        if tick["time"] == 1767225601:
             raise RuntimeError("boom in tick handling")
         seen.append(tick)
 
@@ -217,13 +217,13 @@ def test_pump_survives_raising_tick_handler():
 
         def tick(self):
             self._n += 1
-            return {"time": self._n, "bid": 2000.0, "ask": 2000.30,
+            return {"time": 1767225600 + self._n, "bid": 2000.0, "ask": 2000.30,
                     "mid": 2000.15}
 
     pump = TickPump(_Feed(), interval=0.001)
     pump.run(_on_tick, max_ticks=2, on_error=errors.append)
     assert [str(e) for e in errors] == ["boom in tick handling"]
-    assert [t["time"] for t in seen] == [2, 3]
+    assert [t["time"] for t in seen] == [1767225602, 1767225603]
 
 
 def test_pump_survives_raising_feed_tick():
@@ -242,13 +242,13 @@ def test_pump_survives_raising_feed_tick():
             self._n += 1
             if self._n <= 2:
                 raise RuntimeError("terminal read failed")
-            return {"time": self._n, "bid": 2000.0, "ask": 2000.30,
+            return {"time": 1767225600 + self._n, "bid": 2000.0, "ask": 2000.30,
                     "mid": 2000.15}
 
     pump = TickPump(_FlakyFeed(), interval=0.001)
     pump.run(seen.append, max_ticks=1, on_error=errors.append)
     assert len(errors) == 2
-    assert [t["time"] for t in seen] == [3]
+    assert [t["time"] for t in seen] == [1767225603]
 
 
 def test_tick_error_alerts_owner_after_threshold(tmp_path):

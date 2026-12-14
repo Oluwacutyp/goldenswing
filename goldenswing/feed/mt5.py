@@ -2170,6 +2170,7 @@ class TickPump:
         # tick cannot spin a capped run forever (union).
         self.delivered = 0
         consec_failures = 0
+        idle_spins = 0
         last: dict | None = None
         last_stamp: float | None = None
         last_new_at = self._now()
@@ -2254,7 +2255,13 @@ class TickPump:
         while not self._stopped:
             if max_ticks is not None and (
                     self.delivered >= max_ticks
-                    or consec_failures >= max_ticks):
+                    or consec_failures >= max_ticks
+                    or idle_spins > 10000):
+                # Capped run bound: junk/None/duplicate spins
+                # never deliver, so without this a capped pump
+                # on a dead feed spins forever (battery9: small-
+                # int tick stamps rejected as junk, cap unreached).
+                # Uncapped live pump idles forever by design.
                 break
             try:
                 tick = self.feed.tick()
@@ -2265,11 +2272,13 @@ class TickPump:
                 # starve the idle hook: command polling lives in
                 # on_idle, so a raising feed used to silence the
                 # poller while the pump looked alive.
+                idle_spins += 1
                 self._idle(on_idle)
                 _maybe_reconnect()
                 self._sleep_safe()
                 continue
             if tick is None:
+                idle_spins += 1
                 self._idle(on_idle)
                 _maybe_reconnect()
                 self._sleep_safe()
@@ -2280,6 +2289,7 @@ class TickPump:
                 # fatal (see _sound_tick).
                 _report(ValueError(
                     f"unsound tick ignored: {tick!r:.120}"))
+                idle_spins += 1
                 self._idle(on_idle)
                 _maybe_reconnect()
                 self._sleep_safe()
@@ -2291,6 +2301,7 @@ class TickPump:
                 # ping-pong management on stale prices.  The
                 # watchdog must still run: one future print
                 # blinded the pump ~5min with no recovery.
+                idle_spins += 1
                 self._idle(on_idle)
                 _maybe_reconnect()
                 self._sleep_safe()
@@ -2298,6 +2309,7 @@ class TickPump:
             if last is not None and stamp == last_stamp \
                     and float(tick["bid"]) == float(last["bid"]) \
                     and float(tick["ask"]) == float(last["ask"]):
+                idle_spins += 1
                 self._idle(on_idle)
                 _maybe_reconnect()
                 self._sleep_safe()
@@ -2322,6 +2334,7 @@ class TickPump:
                 self._sleep_safe()
                 continue
             consec_failures = 0
+            idle_spins = 0
             self.delivered += 1
             self._sleep_safe()
         return self.delivered

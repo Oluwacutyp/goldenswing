@@ -101,7 +101,9 @@ def test_text_status_in_group_chat_is_answered(tmp_path):
     runner = _runner(tmp_path)
     upd = _update_from("📊 Status", GROUP, OWNER_INT, update_id=5)
     api = FakeApi([upd])
-    _poll_group(runner, api)
+    # Owner gate (telegram lane): group text commands require the
+    # configured owner user id, same as callback taps.
+    _poll_group(runner, api, owner_id=OWNER_INT)
     assert runner.senders[0].texts
     assert "MT5 ENGINE STATUS" in runner.senders[0].texts[0]
 

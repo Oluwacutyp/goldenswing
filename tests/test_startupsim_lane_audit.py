@@ -78,12 +78,27 @@ def _feed(fake, cache_dir=None):
         mt5_module=fake)
 
 
-def test_weekend_restart_uses_persisted_offset(tmp_path):
+def _prove_offset(feed, monkeypatch):
+    """Live-stream advancement proof: two fresh ticks >=2s apart
+    (offset proof design — a single snap is never persisted,
+    a stale tick aged a multiple of 30min snaps cleanly wrong).
+    Clock patched so fake tick stamps advance with wall time."""
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    feed.tick()
+    clock[0] += 3.0
+    tick = feed.tick()
+    assert feed._offset_proven
+    return tick
+
+
+def test_weekend_restart_uses_persisted_offset(tmp_path, monkeypatch):
     # Friday live run: fresh tick proves +3h, warm persists it.
     feed = _feed(ServerMT5(), tmp_path)
     ok, _ = feed.connect()
     assert ok and feed._utc_offset_seconds == OFFSET
     assert feed._offset_source == "tick"
+    _prove_offset(feed, monkeypatch)
     feed.warm_one("H1")
     assert (tmp_path / "mt5_utc_offset.json").exists()
 
@@ -103,28 +118,29 @@ def test_weekend_restart_uses_persisted_offset(tmp_path):
     # Monday's fresh tick is accepted, not future-rejected,
     # and confirms the provisional offset.
     fake.tick_age_s = 0
-    tick = feed2.tick()
+    tick = _prove_offset(feed2, monkeypatch)
     assert tick is not None and tick["bid"] == 4300.0
     assert feed2._offset_source == "tick"
     assert feed2._utc_offset_seconds == OFFSET
 
 
-def test_uncalibrated_start_recalibrates_on_fresh_tick(tmp_path):
+def test_uncalibrated_start_recalibrates_on_fresh_tick(tmp_path, monkeypatch):
     # First-ever weekend start: no persisted state.
     fake = ServerMT5(tick_age_s=40 * 3600)
     feed = _feed(fake, tmp_path)
     ok, _ = feed.connect()
     assert ok and not feed._offset_calibrated
     fake.tick_age_s = 0
-    tick = feed.tick()
+    tick = _prove_offset(feed, monkeypatch)
     assert tick is not None, "fresh tick future-rejected"
     assert feed._utc_offset_seconds == OFFSET
     assert feed._offset_source == "tick"
 
 
-def test_persisted_offset_provenance_refused(tmp_path):
+def test_persisted_offset_provenance_refused(tmp_path, monkeypatch):
     feed = _feed(ServerMT5(), tmp_path)
     feed.connect()
+    _prove_offset(feed, monkeypatch)
     feed.warm_one("H1")
     # A different symbol's persisted offset is not ours.
     import json
