@@ -157,7 +157,12 @@ def fmt_pnl(pnl: float | None, unknown: int = 0) -> str:
 
 
 def fmt_code(value) -> str:
-    """A value in monospace backticks (`` `4,176.4` ``)."""
+    """A value in monospace backticks (`` `4,176.4` ``).
+
+    None / NaN / inf are unknown, never rendered as values."""
+    if value is None or (isinstance(value, float)
+                         and not math.isfinite(value)):
+        return "`unknown`"
     return f"`{value}`"
 
 
@@ -217,8 +222,12 @@ def next_button_rows(*commands: str, back: bool = True) -> list:
             continue
         nxt = _next_command(cmd)
         # Telegram caps callback_data at 64 bytes; an over-long
-        # button makes the API refuse the WHOLE message.
-        if len(f"mt5:cmd:{nxt}".encode("utf-8")) > 64:
+        # button makes the API refuse the WHOLE message.  A lone
+        # surrogate cannot encode at all — same refusal.
+        try:
+            if len(f"mt5:cmd:{nxt}".encode()) > 64:
+                continue
+        except UnicodeEncodeError:
             continue
         if nxt not in mapped:
             mapped.append(nxt)
@@ -528,8 +537,12 @@ class CommandRouter:
         entry = self.registry.get(name) \
             if isinstance(self.registry, dict) else None
         if entry is None:
+            # Echo bounded + sendable: a 5k-char / surrogate
+            # command name must not ride back whole.
+            from .markup import _clean_text
+            shown = _clean_text(name)[:64]
             return CommandResult(
-                text=f"unknown command {name} — /help lists the commands."), \
+                text=f"unknown command {shown} — /help lists the commands."), \
                 chat_id
         try:
             _desc, handler = entry
@@ -540,8 +553,15 @@ class CommandRouter:
         try:
             result = handler(ctx, args)
         except Exception as exc:         # a command never breaks the loop
+            # Bounded + sendable + token-free: a transport
+            # exception string can carry the bot-token URL.
+            import re as _re
+            from .markup import _clean_text
+            detail = _re.sub(r"/bot[^/\s]+/", "/bot<redacted>/",
+                             _clean_text(str(exc)))[:300]
             return CommandResult(
-                text=f"{name} failed: {type(exc).__name__}: {exc}"), chat_id
+                text=f"{name} failed: {type(exc).__name__}: {detail}"), \
+                chat_id
         if not isinstance(result, CommandResult):
             # A handler returning junk once crashed the reply path
             # (result.text on a str) — name it, never silence.

@@ -252,13 +252,19 @@ def narrate(signal_ctx) -> str:
     ``direction`` / ``targets`` / ``score`` keys.  Never raises on
     missing fields — it narrates what it can and skips the rest.
     """
+    score = None
     try:
         factors = _get(signal_ctx, "factors", default=[]) or []
-        direction = _get(signal_ctx, "direction", default=1)
+        direction = _get(signal_ctx, "direction", default=None)
         targets = _get(signal_ctx, "targets", default=[]) or []
         score = _get(signal_ctx, "score", default=None)
         f = _parse(list(factors))
-        long = direction >= 0
+        # Exactly +/-1 (bool is not a direction): anything else
+        # has no side to claim — the floor narrates, never a
+        # fabricated buyers/sellers-in-control story.
+        if direction not in (1, -1) or isinstance(direction, bool):
+            raise ValueError("direction unknown")
+        long = direction == 1
         in_control = "buyers" if long else "sellers"
         sentences: list[str] = []
 
@@ -359,7 +365,11 @@ def narrate(signal_ctx) -> str:
     # graceful floor: never crash the caption, never invent a story
     if score is not None:
         try:
-            return f"Signal fired with score {float(score):.0f} — see the backing below."
+            import math
+            value = float(score)
+            if math.isfinite(value):
+                return (f"Signal fired with score {value:.0f} — "
+                        f"see the backing below.")
         except (TypeError, ValueError):
             pass
     return "Signal fired — see the backing below."

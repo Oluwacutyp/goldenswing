@@ -50,7 +50,13 @@ def make_callback_data(action: AlertAction, alert_id: str) -> str:
     if not isinstance(alert_id, str) or not alert_id.strip():
         raise ValueError(f"callback needs a real alert_id: {alert_id!r}")
     data = f"{CALLBACK_PREFIX}:{AlertAction(action).value}:{alert_id}"
-    if len(data.encode("utf-8")) > 64:
+    try:
+        size = len(data.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError(
+            f"callback alert_id is not sendable text: {alert_id!r}"
+        ) from None
+    if size > 64:
         raise ValueError(f"callback_data too long for Telegram: {data!r}")
     return data
 
@@ -69,6 +75,11 @@ def parse_callback_data(data: str) -> tuple[AlertAction, str]:
         raise ValueError(f"unknown callback action: {parts[1]!r}") from None
     if not parts[2]:
         raise ValueError("callback carries no alert_id")
+    try:
+        data.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(
+            "callback carries unsendable text") from None
     return action, parts[2]
 
 

@@ -205,10 +205,15 @@ def _markup_json(reply_markup) -> str | None:
                         or not btn["text"].strip():
                     return None
                 data = btn.get("callback_data")
-                if data is not None and (
-                        not isinstance(data, str) or not data
-                        or len(data.encode("utf-8")) > 64):
-                    return None
+                if data is not None:
+                    try:
+                        _size = len(data.encode("utf-8")) \
+                            if isinstance(data, str) else 65
+                    except UnicodeEncodeError:
+                        return None
+                    if not isinstance(data, str) or not data \
+                            or _size > 64:
+                        return None
     try:
         return json.dumps(reply_markup)
     except (TypeError, ValueError):
@@ -329,7 +334,15 @@ class TelegramSender:
             return False, (f"Telegram API {resp.status_code}: "
                            f"{body.get('description', '')}"[:200])
         except Exception as exc:  # network down, timeout, DNS — retryable
-            return False, f"{type(exc).__name__}: {exc}"
+            # The exception string carries the request URL — with
+            # the bot token in it.  Detail lands in journals and
+            # owner messages; the token never rides along.
+            import re as _re
+            detail = _re.sub(r"/bot[^/\s]+/", "/bot<redacted>/",
+                             str(exc))
+            if self.bot_token:
+                detail = detail.replace(self.bot_token, "<redacted>")
+            return False, f"{type(exc).__name__}: {detail}"
 
     def _skill_attempt(self, url: str, data: dict,
                        files: dict | None = None
@@ -557,10 +570,13 @@ class TelegramSender:
         under the complete message.  ``delivered`` only when every
         part was accepted.
         """
-        from .markup import render_messages
-        if not isinstance(text, str) or not text.strip():
+        from .markup import _clean_text, render_messages
+        if not isinstance(text, str) or not _clean_text(text).strip():
             # Empty text once rode to the API and came back a fatal
             # 400 (or, in fakes, "delivered"); refuse honestly here.
+            # Text of only unsendable characters (lone surrogates,
+            # C0 controls) cleans to empty — same refusal, never a
+            # fabricated delivery of an empty part.
             return SendResult("telegram", False, self.mode,
                               "empty text — nothing to send")
         silent = silent is True

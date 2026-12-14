@@ -122,8 +122,13 @@ def mt5_confirm_keyboard(token: str) -> dict:
     cap) — it yields the Back keyboard instead of a confirm
     button Telegram refuses whole (or a ``confirm:None`` tap
     that stages nothing)."""
+    try:
+        _size = len(f"mt5:confirm:{token}".encode()) \
+            if isinstance(token, str) else 65
+    except UnicodeEncodeError:
+        _size = 65
     if not isinstance(token, str) or not token.strip() \
-            or len(f"mt5:confirm:{token}".encode()) > 64:
+            or _size > 64:
         return mt5_back_keyboard()
     return {"inline_keyboard": [[
         {"text": "✅ Confirm", "style": "success",
@@ -245,8 +250,11 @@ def parse_mt5_callback(data: str) -> tuple[str, str | None] | None:
     """Parse ``mt5:<action>[:<arg>]``; None when not an MT5 callback."""
     if not isinstance(data, str) or not data.startswith("mt5:"):
         return None
-    if len(data.encode("utf-8")) > 64:
-        return None          # Telegram never sends this; not ours
+    try:
+        if len(data.encode("utf-8")) > 64:
+            return None      # Telegram never sends this; not ours
+    except UnicodeEncodeError:
+        return None          # unsendable text; not ours
     parts = data.split(":", 2)
     if len(parts) < 2 or not parts[1]:
         return None
