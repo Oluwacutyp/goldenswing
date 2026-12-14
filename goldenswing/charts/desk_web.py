@@ -166,7 +166,49 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         stats = {}
     closed = _count_or_none(stats.get("closed"))
     exp = _num(stats.get("expectancy"), None)
-    if closed is None and stats:
+    # Contradiction check: readable numbers that cannot all be
+    # true (closed=0 beside a playbook split closing 3 and a
+    # +1.5R expectancy; proposed > evaluated; participation
+    # disagreeing with its own counts) must be NAMED, never
+    # dressed as a verdict/KPI fact.
+    contradictions = []
+    evaluated = _count_or_none(stats.get("evaluated"))
+    proposed = _count_or_none(stats.get("proposed"))
+    missed = _count_or_none(stats.get("missed"))
+    justified = _count_or_none(stats.get("justified"))
+    part = _rate(stats.get("participation_rate"))
+    if evaluated is not None and proposed is not None \
+            and proposed > evaluated:
+        contradictions.append("proposed exceeds evaluated")
+    if evaluated is not None and missed is not None \
+            and justified is not None \
+            and missed + justified > evaluated:
+        contradictions.append("missed + justified exceeds evaluated")
+    if evaluated and proposed is not None and part is not None \
+            and abs(part - proposed / evaluated) > 0.01:
+        contradictions.append(
+            "participation disagrees with proposed/evaluated")
+    if closed == 0 and exp not in (None, 0.0):
+        contradictions.append(
+            "expectancy with no closed trades")
+    for split_key in ("by_risk_class", "by_playbook"):
+        split = stats.get(split_key)
+        if closed is None or not isinstance(split, dict) or not split:
+            continue
+        counts = [_count_or_none(v.get("closed"))
+                  for v in split.values() if isinstance(v, dict)]
+        # A split may be partial (sum < closed is a shown
+        # subset); sum > closed cannot be true at all.
+        if counts and all(c is not None for c in counts) \
+                and sum(counts) > closed:
+            contradictions.append(
+                f"{split_key} closed sum disagrees with closed")
+    if contradictions:
+        verdict = ("Desk stats contradict themselves ("
+                   + "; ".join(contradictions)
+                   + ") — numbers below are not trusted")
+        vcls = ""
+    elif closed is None and stats:
         # Partial stats with no readable closed count: unknown,
         # never 0.  (No stats at all is the empty-desk state;
         # its Closed KPI still dashes below.)
@@ -189,7 +231,6 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         v = _count_or_none(stats.get(key))
         return "—" if v is None else f"{v}"
 
-    part = _rate(stats.get("participation_rate"))
     kpis = [
         ("Evaluated", _kpi_count("evaluated")),
         ("Proposed", _kpi_count("proposed")),

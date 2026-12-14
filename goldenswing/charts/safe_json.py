@@ -19,8 +19,16 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
+import re
+from datetime import datetime
 
 from ..finite import sanitize_finite as sanitize
+
+#: Plausible bar epoch window (1970..2100): a huge/negative time
+#: is corrupt data, and LWC throws on it, blanking the chart.
+_EPOCH_MIN, _EPOCH_MAX = 0, 4_102_444_800
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def dumps_strict(obj, **kw) -> str:
@@ -37,13 +45,65 @@ def dumps_for_html(obj, **kw) -> str:
 
 
 def _finite(value) -> float | None:
-    if isinstance(value, bool):
+    """Exact finite number or None: bool/str/bytes, 10**400
+    (float() OverflowError) and absurd magnitudes are absent."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _ohlc(bar_get) -> list | None:
+    """Possible OHLC or None: finite positive, high covers both
+    open and close, low under both — an impossible bar (high
+    below its own close) is corrupt, never drawn."""
+    ohlc = [_finite(bar_get(k))
+            for k in ("open", "high", "low", "close")]
+    if any(v is None or v <= 0 for v in ohlc):
+        return None
+    o, h, lo, c = ohlc
+    if h < max(o, c) or lo > min(o, c):
+        return None
+    return ohlc
+
+
+def _epoch_time(t) -> int | None:
+    """LWC dict-bar time: int epoch in range, or a real
+    YYYY-MM-DD business day. Float/string/bool/huge times are
+    corrupt — LWC setData throws on them."""
+    if isinstance(t, bool):
+        return None
+    if isinstance(t, numbers.Integral):
+        t = int(t)
+        return t if _EPOCH_MIN <= t <= _EPOCH_MAX else None
+    if isinstance(t, str) and _DAY_RE.match(t):
+        try:
+            datetime.strptime(t, "%Y-%m-%d")
+        except ValueError:
+            return None
+        return t
+    return None
+
+
+def _row_time(t):
+    """Row-bar time: ISO date/datetime string (the terminal's
+    shape) or int epoch in range; anything else is corrupt."""
+    if isinstance(t, bool):
+        return None
+    if isinstance(t, numbers.Integral):
+        t = int(t)
+        return t if _EPOCH_MIN <= t <= _EPOCH_MAX else None
+    if isinstance(t, str) and t:
+        try:
+            datetime.fromisoformat(t.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return t
+    return None
 
 
 def clean_bar_dicts(bars) -> list:
@@ -51,60 +111,57 @@ def clean_bar_dicts(bars) -> list:
 
     A corrupt bar is dropped (never invented, never drawn);
     a duplicate timestamp keeps the LAST bar (the freshest
-    read of that bar); out-of-order input is sorted.
+    read of that bar); out-of-order input is sorted. Only the
+    bar's own fields ride along — extra keys are stripped, so
+    a payload string/object smuggled on a bar never reaches
+    the page.
     """
     by_time = {}
-    for bar in bars or []:
+    if not isinstance(bars, (list, tuple)):
+        return []
+    for bar in bars:
         if not isinstance(bar, dict):
             continue
-        t = bar.get("time")
-        if t is None or isinstance(t, bool):
+        t = _epoch_time(bar.get("time"))
+        if t is None:
             continue
-        if isinstance(t, float) and not math.isfinite(t):
+        ohlc = _ohlc(bar.get)
+        if ohlc is None:
             continue
-        ohlc = [_finite(bar.get(k))
-                for k in ("open", "high", "low", "close")]
-        if any(v is None or v <= 0 for v in ohlc) \
-                or ohlc[1] < ohlc[2]:
-            continue
-        clean = dict(bar)
+        clean = {"time": t}
         clean.update(zip(("open", "high", "low", "close"), ohlc))
-        vol = _finite(bar.get("volume"))
-        if "volume" in clean:
+        if "volume" in bar:
+            vol = _finite(bar.get("volume"))
             clean["volume"] = vol if vol is not None and vol > 0 else 0.0
-        try:
-            by_time[t] = clean
-        except TypeError:  # unhashable time — absent bar
-            continue
+        by_time[t] = clean
     try:
         ordered = sorted(by_time)
-    except TypeError:  # mixed time types — string order, never crash
+    except TypeError:  # mixed day/epoch times — string order
         ordered = sorted(by_time, key=str)
     return [by_time[t] for t in ordered]
 
 
 def clean_bar_rows(rows) -> list:
-    """Row-form bars ``[time, o, h, l, c, ...]``, same contract."""
+    """Row-form bars ``[time, o, h, l, c, volume?]``, same
+    contract; anything past the volume slot is stripped."""
     by_time = {}
-    for row in rows or []:
+    if not isinstance(rows, (list, tuple)):
+        return []
+    for row in rows:
         if not isinstance(row, (list, tuple)) or len(row) < 5:
             continue
-        if row[0] is None or isinstance(row[0], bool):
+        t = _row_time(row[0])
+        if t is None:
             continue
-        if isinstance(row[0], float) and not math.isfinite(row[0]):
+        vals = dict(zip(("open", "high", "low", "close"), row[1:5]))
+        ohlc = _ohlc(vals.get)
+        if ohlc is None:
             continue
-        ohlc = [_finite(v) for v in row[1:5]]
-        if any(v is None or v <= 0 for v in ohlc) \
-                or ohlc[1] < ohlc[2]:
-            continue
-        clean = [row[0], *ohlc, *row[5:]]
-        if len(clean) > 5:
-            vol = _finite(clean[5])
-            clean[5] = vol if vol is not None and vol > 0 else None
-        try:
-            by_time[row[0]] = clean
-        except TypeError:  # unhashable time — absent bar
-            continue
+        clean = [t, *ohlc]
+        if len(row) > 5:
+            vol = _finite(row[5])
+            clean.append(vol if vol is not None and vol > 0 else None)
+        by_time[t] = clean
     try:
         ordered = sorted(by_time)
     except TypeError:  # mixed time types — ISO strings sort true

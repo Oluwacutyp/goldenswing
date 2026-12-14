@@ -36,6 +36,7 @@ import logging
 import math
 import numbers
 import operator
+import re
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -57,6 +58,22 @@ BAR_COLUMNS = ["open", "high", "low", "close", "volume",
 #: tick_volume 1e308) is corrupt, not a measurement — mid went
 #: inf and int(volume) minted a 309-digit integer.
 MAX_PRICE = 1e7
+#: Below this a print is corrupt/underflow, not a price.
+MIN_PRICE = 1e-8
+#: Clock-skew allowance for a stamp ahead of receipt.  The old
+#: 300s served future quotes/bars as live for minutes.
+MAX_FUTURE_SKEW_SECONDS = 120.0
+#: A single-print jump beyond the divergent-duplicate band
+#: inside this window is not this series (flash/fabricated
+#: print); a sustained new level is accepted after it.
+MAX_JUMP_WINDOW_SECONDS = 10.0
+_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}$")
+_TF_SECONDS = {
+    "M1": 60, "M2": 120, "M3": 180, "M4": 240, "M5": 300,
+    "M6": 360, "M10": 600, "M12": 720, "M15": 900, "M20": 1200,
+    "M30": 1800, "H1": 3600, "H2": 7200, "H3": 10800,
+    "H4": 14400, "H6": 21600, "H8": 28800, "H12": 43200,
+    "D1": 86400, "W1": 604800, "MN1": 2592000}
 MAX_VOLUME = 1e12
 MAX_SPREAD_POINTS = 1e7
 #: 2000-01-01 UTC: stamps before this are corrupt, never history.
@@ -130,7 +147,7 @@ def _offset(value) -> int:
     silently 0: a guessed UTC shift mis-stamps every bar/tick
     by the broker offset while looking calibrated."""
     v = _exact_int(value)
-    if v is None or not -12 * 3600 <= v <= 14 * 3600:
+    if v is None or not -12 * 3600 <= v <= 14 * 3600 or v % 60:
         raise ValueError(
             f"utc_offset_seconds must be an exact int in "
             f"[-43200, 50400], got {value!r}")
@@ -146,6 +163,47 @@ def _fin(value):
     except (OverflowError, ValueError):
         return None  # 10**400 is absent, not a crash
     return v if math.isfinite(v) else None
+
+
+_MISSING = object()
+
+
+def _valid_symbol(value) -> bool:
+    return isinstance(value, str) and bool(_SYMBOL_RE.fullmatch(value))
+
+
+def _wire_count(value, cap: float):
+    """A wire count field (tick_volume/spread points): exact
+    non-negative int within cap, else None (corrupt record).
+    Magnitude overflow alone reads absent-as-0, the established
+    convention; a negative/string/bool/fractional/missing count
+    is a corrupt record — never a fabricated real zero."""
+    if value is _MISSING or isinstance(value, bool):
+        return None
+    exact = _exact_int(value)
+    if exact is not None:
+        if exact < 0:
+            return None
+        return exact if exact <= cap else 0
+    f = _fin(value)
+    if f is None or f < 0 or f != int(f):
+        return None
+    return int(f) if f <= cap else 0
+
+
+def _check_gap(frame, tf: str, symbol: str) -> None:
+    """A splice gap (ancient bars welded to recent ones) is not
+    history: beyond a week / four bar durations with no bars,
+    the reply is two series, not one.  Weekend/holiday gaps
+    stay well inside the bound."""
+    if len(frame) < 2:
+        return
+    diffs = frame.index.to_series().diff().dt.total_seconds()
+    max_gap = max(7 * 86400, 4 * _TF_SECONDS[tf])
+    if bool((diffs > max_gap).any()):
+        raise MT5Unavailable(
+            f"web-terminal {symbol} {tf}: gap over "
+            f"{max_gap}s in bar reply (spliced series)")
 
 
 def _candle_list(value) -> list | None:
@@ -165,18 +223,26 @@ def _candle_list(value) -> list | None:
 
 
 def candles_to_frame(candles: Sequence[CandleLike],
-                     utc_offset_seconds: int = 0) -> pd.DataFrame:
+                     utc_offset_seconds: int = 0,
+                     timeframe: str | None = None) -> pd.DataFrame:
     """Candle records -> GS OHLC frame (UTC index, forming bar last).
 
     ``volume`` is ``tick_volume`` (the old bots' convention, same as
     ``MT5Feed._frame``); ``real_volume`` is 0 — the wire record has
     no such field. ``spread`` is in points, as reported per bar.
-    Rows are sorted by time; duplicate timestamps keep the LAST
-    record (a re-sent forming bar supersedes its earlier copy).
+    Rows are sorted by time; a duplicate timestamp keeps the LAST
+    non-divergent record (a re-sent forming bar supersedes its
+    earlier copy) — a divergent duplicate print is corrupt and
+    dropped, never welded over the real bar.  With ``timeframe``
+    given, bars off the series' own grid (misaligned stamps) are
+    dropped.  Corrupt volume/spread is a corrupt record, absent —
+    never a fabricated zero (magnitude overflow alone reads 0).
     """
     empty = pd.DataFrame(columns=BAR_COLUMNS)
     empty.index = pd.DatetimeIndex([], tz="UTC")
     offset = _offset(utc_offset_seconds)
+    if timeframe is not None and timeframe not in VALID_TIMEFRAMES:
+        raise ValueError(f"invalid timeframe {timeframe!r}")
     records = _candle_list(candles)
     if not records:
         return empty
@@ -192,33 +258,58 @@ def candles_to_frame(candles: Sequence[CandleLike],
                 getattr(c, "high", None))
             lo, cl = _fin(getattr(c, "low", None)), _fin(
                 getattr(c, "close", None))
-            vol = _fin(getattr(c, "tick_volume", 0))
-            spread = _fin(getattr(c, "spread", 0))
+            vol = _wire_count(
+                getattr(c, "tick_volume", _MISSING), MAX_VOLUME)
+            spread = _wire_count(
+                getattr(c, "spread", _MISSING), MAX_SPREAD_POINTS)
         except Exception:  # noqa: BLE001,S112 — corrupt record absent
             continue
         if t is None or not EPOCH_FLOOR <= t < EPOCH_CEILING \
-                or t - offset > now_s + 300 \
+                or t - offset > now_s + MAX_FUTURE_SKEW_SECONDS \
                 or None in (o, h, lo, cl) \
-                or min(o, h, lo, cl) <= 0 \
+                or min(o, h, lo, cl) < MIN_PRICE \
                 or max(o, h, lo, cl) > MAX_PRICE or h < lo \
-                or not lo <= o <= h or not lo <= cl <= h:
+                or h > lo * 100 \
+                or not lo <= o <= h or not lo <= cl <= h \
+                or vol is None or spread is None:
             continue
         rows.append({
             "time": t, "open": o, "high": h, "low": lo,
-            "close": cl,
-            "volume": int(vol) if vol is not None
-            and 0 <= vol <= MAX_VOLUME else 0,
-            "real_volume": 0,
-            "spread": int(spread) if spread is not None
-            and 0 <= spread <= MAX_SPREAD_POINTS else 0})
+            "close": cl, "volume": vol,
+            "real_volume": 0, "spread": spread})
     if not rows:
         return empty
-    df = pd.DataFrame(rows)
+    rows.sort(key=lambda r: r["time"])  # stable: arrival order kept
+    if timeframe is not None and _TF_SECONDS[timeframe] <= 86400:
+        # Misaligned stamps: the series grid is its modal residue
+        # (a server offset shifts the whole grid); off-grid bars
+        # are not bars of this timeframe.
+        step = _TF_SECONDS[timeframe]
+        residues: dict = {}
+        for r in rows:
+            residues[r["time"] % step] = \
+                residues.get(r["time"] % step, 0) + 1
+        grid = max(residues, key=lambda k: residues[k])
+        rows = [r for r in rows if r["time"] % step == grid]
+    # Duplicate stamps: divergent re-print dropped against the
+    # first print at that stamp; non-divergent keeps the last.
+    deduped = []
+    anchor_ts, anchor_close = None, None
+    for r in rows:
+        if r["time"] != anchor_ts:
+            anchor_ts, anchor_close = r["time"], r["close"]
+            deduped.append(r)
+            continue
+        if abs(r["close"] - anchor_close) > max(
+                DIVERGENT_DUPLICATE_FLOOR,
+                DIVERGENT_DUPLICATE_FRACTION * abs(anchor_close)):
+            continue
+        deduped[-1] = r
+    df = pd.DataFrame(deduped)
     stamps = pd.to_datetime(df["time"], unit="s", utc=True)
     if offset:
         stamps = stamps - pd.Timedelta(seconds=offset)
     df = df.assign(_ts=stamps).drop(columns=["time"])
-    df = df[~df["_ts"].duplicated(keep="last")]
     return df.set_index("_ts").sort_index()[BAR_COLUMNS]
 
 
@@ -235,11 +326,27 @@ def tick_to_dict(tick: TickLike,
         bid = _fin(getattr(tick, "bid", None))
         ask = _fin(getattr(tick, "ask", None))
         stamp = _exact_int(getattr(tick, "timestamp", None))
+        symbol = getattr(tick, "symbol", _MISSING)
+        spread_pts = getattr(tick, "spread", _MISSING)
+        tick_vol = getattr(tick, "tick_volume", _MISSING)
+        real_vol = getattr(tick, "real_volume", _MISSING)
     except Exception as exc:  # raising property = corrupt print
         raise ValueError(
             f"corrupt web-terminal tick: {type(tick).__name__}"
         ) from exc
-    if bid is None or ask is None or bid <= 0 or ask < bid \
+    # Present-but-corrupt wire fields are a corrupt print, never
+    # silently ignored beside a served quote.
+    if symbol is not _MISSING and not _valid_symbol(symbol):
+        raise ValueError(
+            f"corrupt web-terminal tick symbol: {symbol!r}")
+    for value, cap in ((spread_pts, MAX_SPREAD_POINTS),
+                       (tick_vol, MAX_VOLUME),
+                       (real_vol, MAX_VOLUME)):
+        if value is not _MISSING \
+                and _wire_count(value, cap) is None:
+            raise ValueError(
+                f"corrupt web-terminal tick: {type(tick).__name__}")
+    if bid is None or ask is None or bid < MIN_PRICE or ask < bid \
             or ask > MAX_PRICE or ask - bid > bid \
             or stamp is None \
             or not EPOCH_FLOOR <= stamp < EPOCH_CEILING:
@@ -248,7 +355,8 @@ def tick_to_dict(tick: TickLike,
     ts = datetime.fromtimestamp(stamp, tz=timezone.utc)
     if offset:
         ts = ts - timedelta(seconds=offset)
-    if ts > datetime.now(timezone.utc) + timedelta(seconds=300):
+    if ts > datetime.now(timezone.utc) + timedelta(
+            seconds=MAX_FUTURE_SKEW_SECONDS):
         raise ValueError("future web-terminal tick")
     return {"bid": bid, "ask": ask,
             "mid": bid + (ask - bid) / 2.0,
@@ -273,13 +381,12 @@ class WebTerminalFeed:
                 or not callable(getattr(client, "on_tick", None)):
             raise ValueError(
                 "web-terminal client must provide get_candles/on_tick")
-        if not isinstance(symbol, str) or not symbol.strip() \
-                or any(c.isspace() or ord(c) < 32 for c in symbol):
+        if not _valid_symbol(symbol):
             raise ValueError(f"invalid symbol {symbol!r}")
         self._client = client
         self.symbol = symbol
         self._utc_offset_seconds = _offset(utc_offset_seconds)
-        self._last_tick: TickLike | None = None
+        self._last_tick: dict | None = None
         self._last_tick_ts: datetime | None = None
         self._last_tick_bid: float | None = None
         self._anchor_bid: float | None = None
@@ -307,6 +414,15 @@ class WebTerminalFeed:
         if self._last_tick_ts is not None:
             if parsed["time"] < self._last_tick_ts:
                 return
+            dt = (parsed["time"]
+                  - self._last_tick_ts).total_seconds()
+            if 0 < dt <= MAX_JUMP_WINDOW_SECONDS \
+                    and self._last_tick_bid is not None \
+                    and abs(parsed["bid"] - self._last_tick_bid) \
+                    > max(DIVERGENT_DUPLICATE_FLOOR,
+                          DIVERGENT_DUPLICATE_FRACTION
+                          * abs(self._last_tick_bid)):
+                return  # instant jump: not this series
             if parsed["time"] == self._last_tick_ts:
                 # Same-timestamp divergent print is not this
                 # series (4000 -> 4600 inside one stamp).
@@ -320,7 +436,10 @@ class WebTerminalFeed:
                 self._anchor_bid = parsed["bid"]
         else:
             self._anchor_bid = parsed["bid"]
-        self._last_tick = tick
+        # Cache the parsed copy, never the caller's record:
+        # mutating the pushed object afterwards (aliasing) must
+        # not rewrite the served quote under its old stamp.
+        self._last_tick = dict(parsed)
         self._last_tick_ts = parsed["time"]
         self._last_tick_bid = parsed["bid"]
         self._last_tick_received = time.monotonic()
@@ -349,7 +468,8 @@ class WebTerminalFeed:
             raise MT5Unavailable(
                 f"web-terminal get_candles({self.symbol} {tf}) "
                 "returned nothing usable")
-        frame = candles_to_frame(candles, self._utc_offset_seconds)
+        frame = candles_to_frame(candles, self._utc_offset_seconds,
+                                 timeframe=tf)
         if not len(frame):
             # All-corrupt reply: never silently used as history,
             # exactly like an empty raw reply.
@@ -358,6 +478,7 @@ class WebTerminalFeed:
                 f"returned {len(candles)} corrupt record(s)")
         if len(frame) > count:
             frame = frame.tail(count)
+        _check_gap(frame, tf, self.symbol)
         if len(frame) < count and warn_short:
             _log.warning(
                 "web-terminal %s %s: %d bars, requested %d — short "
@@ -392,6 +513,11 @@ class WebTerminalFeed:
                 or end_utc <= start_utc \
                 or end_utc.year < 2000 or start_utc.year > 2100:
             return candles_to_frame([], self._utc_offset_seconds)
+        if (end_utc - start_utc).total_seconds() \
+                > _MAX_CANDLES * _TF_SECONDS[tf]:
+            raise MT5Unavailable(
+                f"web-terminal bars_range({self.symbol} {tf}) "
+                "window exceeds the candle cap")
         offset = self._utc_offset_seconds
         floor = datetime(2000, 1, 1, tzinfo=timezone.utc)
         ceil = datetime(2100, 1, 1, tzinfo=timezone.utc)
@@ -411,13 +537,15 @@ class WebTerminalFeed:
                 "returned an unusable reply shape")
         if not candles:
             return candles_to_frame([], offset)
-        frame = candles_to_frame(candles, offset)
+        frame = candles_to_frame(candles, offset, timeframe=tf)
         if not len(frame):
             raise MT5Unavailable(
                 f"web-terminal get_candles({self.symbol} {tf}) "
                 f"returned {len(candles)} corrupt record(s)")
         lo, hi = pd.Timestamp(start_utc), pd.Timestamp(end_utc)
-        return frame[(frame.index >= lo) & (frame.index < hi)]
+        frame = frame[(frame.index >= lo) & (frame.index < hi)]
+        _check_gap(frame, tf, self.symbol)
+        return frame
 
     def tick(self) -> dict | None:
         """Latest pushed tick as a GS tick dict, or None when
@@ -435,8 +563,4 @@ class WebTerminalFeed:
             self._last_tick_bid = None
             self._anchor_bid = None
             return None
-        try:
-            return tick_to_dict(self._last_tick,
-                                self._utc_offset_seconds)
-        except ValueError:
-            return None
+        return dict(self._last_tick)

@@ -16,7 +16,13 @@ per-TF read.
 from __future__ import annotations
 
 import math
+import numbers
+import operator
+import re
 from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
 
 from ..finite import sanitize_finite
 from .displacement import measure_reaction
@@ -47,8 +53,12 @@ _TF_MINUTES = {"D1": 1440, "H4": 240, "H2": 120, "H1": 60,
 
 
 def poc_window_bars(tf: str) -> int:
-    """Bars spanning ~10 trading days on ``tf`` (bounded)."""
-    minutes = _TF_MINUTES.get(str(tf).upper(), 60)
+    """Bars spanning ~10 trading days on ``tf`` (bounded).
+    A junk timeframe is a named refusal, never a guessed H1
+    window profiling the wrong span as if it were measured."""
+    if tf not in _TF_MINUTES:
+        raise ValueError(f"unknown reader timeframe {tf!r}")
+    minutes = _TF_MINUTES[tf]
     return max(20, min(3000, int(10 * 1440 / minutes)))
 
 #: Minimum closed bars for a chart read: swings need two confirmed
@@ -60,41 +70,236 @@ MIN_BARS = 20
 FLIP_FRACTION = 0.5
 
 
+#: Magnitude bounds: a finite-but-absurd print is corrupt, not
+#: a measurement (fib/POC arithmetic on 1e308 / 1e-300 prices
+#: fabricates levels from overflow/underflow).
+MAX_PRICE = 1e7
+MIN_PRICE = 1e-9
+MAX_VOLUME = 1e15
+_MAX_BARS = 1_000_000
+
+
 def _price(value) -> float | None:
-    """A finite positive price, or None (absent, never invented)."""
-    if isinstance(value, bool):
+    """A finite in-magnitude price, or None (absent, never
+    invented).  Exact real types only: bool/str/complex/Decimal
+    are not measurements, however float()-able they look."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if math.isfinite(v) and v > 0 else None
+    return v if math.isfinite(v) and MIN_PRICE <= v <= MAX_PRICE \
+        else None
 
 
 def _direction(value) -> int:
-    return value if value in (1, -1) and not isinstance(value, bool) else 0
+    if isinstance(value, bool):
+        return 0
+    try:
+        v = operator.index(value)
+    except TypeError:
+        return 0
+    return v if v in (1, -1) else 0
+
+
+def _exact_count(value, lo: int, hi: int) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        v = operator.index(value)
+    except TypeError:
+        return None
+    return v if lo <= v <= hi else None
 
 
 def _frame_ok(frame) -> bool:
-    """Closed bars the reader may measure: OHLC present, finite,
-    positive, and geometrically possible on EVERY bar.  One
-    corrupt bar (NaN close, inf high, negative/inverted prices)
-    poisons swings/fib/POC alike — the read is absent, never a
-    bias measured through corruption (feed bars are cleaned
-    upstream; this is the reader's own floor)."""
+    """Closed bars the reader may measure: a real DataFrame,
+    OHLC present once each as real numeric dtypes (string/bool/
+    complex/object columns are corrupt, not prices float()
+    coerces into existence), finite in-magnitude, geometrically
+    possible on EVERY bar, volume (when present) finite
+    non-negative.  A datetime clock must be ordered, unique,
+    NaT-free and in [2000, 2100] — reversed/duplicated/ancient
+    clocks measure structure backwards or twice.  A naive or
+    range index still reads (structure is order-based) but
+    carries NO clock: ``last_bar_time`` stays absent rather
+    than fabricating UTC/1970.  One corrupt bar poisons
+    swings/fib/POC alike — the read is absent, never a bias
+    measured through corruption."""
+    if not isinstance(frame, pd.DataFrame) or not len(frame) \
+            or len(frame) > _MAX_BARS:
+        return False
+    if frame.columns.has_duplicates:
+        return False
+    cols = ("open", "high", "low", "close")
+    if any(c not in frame.columns for c in cols):
+        return False
+    for c in cols + (("volume",) if "volume" in frame.columns
+                     else ()):
+        if frame[c].dtype.kind not in "fiu":
+            return False
+    idx = frame.index
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.isna().any() or not idx.is_monotonic_increasing \
+                or idx.has_duplicates \
+                or idx.year.min() < 2000 or idx.year.max() > 2100:
+            return False
+    elif idx.dtype.kind not in "fiu":
+        return False  # string/object/bool clock is fabricated order
+    elif not idx.is_monotonic_increasing or idx.has_duplicates:
+        return False
     try:
-        cols = {c: frame[c].to_numpy(dtype=float)
-                for c in ("open", "high", "low", "close")}
+        arr = {c: frame[c].to_numpy(dtype=float)
+               for c in cols + (("volume",)
+                                if "volume" in frame.columns
+                                else ())}
     except Exception:  # noqa: BLE001 — unmeasurable frame
         return False
-    o, h, lo, c = cols["open"], cols["high"], cols["low"], cols["close"]
-    import numpy as np
-    if not all(bool(np.isfinite(arr).all()) and bool((arr > 0).all())
-               for arr in cols.values()):
+    o, h, lo, c = arr["open"], arr["high"], arr["low"], arr["close"]
+    if not all(bool(np.isfinite(a).all())
+               and bool((a >= MIN_PRICE).all())
+               and bool((a <= MAX_PRICE).all())
+               for a in (o, h, lo, c)):
         return False
+    if "volume" in arr:
+        v = arr["volume"]
+        if not bool(np.isfinite(v).all()) \
+                or bool((v < 0).any()) \
+                or bool((v > MAX_VOLUME).any()):
+            return False
     return bool((h >= lo).all()
                 and (h >= o).all() and (h >= c).all()
-                and (lo <= o).all() and (lo <= c).all())
+                and (lo <= o).all() and (lo <= c).all()
+                and (h <= lo * 100).all())
+
+
+def _clean_pairs(value, cap: int = 200) -> list:
+    """[(bar_index, price)] sanitized: exact indices, real
+    prices, sorted by index, duplicates collapsed, capped."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    by_index = {}
+    for item in value[-10000:]:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        i = _exact_count(item[0], 0, 10**7)
+        price = _price(item[1])
+        if i is None or price is None:
+            continue
+        by_index[i] = price
+    return [(i, by_index[i]) for i in sorted(by_index)][-cap:]
+
+
+def _clean_trendline(value):
+    # Order is semantic (earlier swing -> later swing): a
+    # reversed trendline is junk, never sorted into validity.
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    pairs = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return None
+        i = _exact_count(item[0], 0, 10**7)
+        price = _price(item[1])
+        if i is None or price is None:
+            return None
+        pairs.append((i, price))
+    if pairs[0][0] >= pairs[1][0]:
+        return None
+    return (pairs[0], pairs[1])
+
+
+def _clean_fib(value) -> list:
+    if not isinstance(value, (list, tuple)):
+        return []
+    by_frac = {}
+    for item in value[:256]:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        frac_raw = item[0]
+        if isinstance(frac_raw, bool) \
+                or not isinstance(frac_raw, numbers.Real):
+            continue
+        frac = float(frac_raw)
+        price = _price(item[1])
+        if not math.isfinite(frac) or not 0.0 <= frac <= 1.2 \
+                or price is None or frac in by_frac:
+            continue
+        by_frac[frac] = price
+    return [(f, by_frac[f]) for f in sorted(by_frac)][:32]
+
+
+def _clean_price_pair(value):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    a, b = _price(value[0]), _price(value[1])
+    return (a, b) if a is not None and b is not None else None
+
+
+def _clean_zones(value) -> list:
+    if not isinstance(value, (list, tuple)):
+        return []
+    out = []
+    for z in value[:64]:
+        if not isinstance(z, dict) \
+                or z.get("kind") not in ("support", "resistance"):
+            continue
+        level = _price(z.get("level"))
+        top, bottom = _price(z.get("top")), _price(z.get("bottom"))
+        index = _exact_count(z.get("index"), 0, 10**7)
+        if level is None or top is None or bottom is None \
+                or index is None or not bottom <= level <= top:
+            continue
+        out.append({"kind": z["kind"], "level": level, "top": top,
+                    "bottom": bottom, "index": index})
+        if len(out) >= 10:
+            break
+    return out
+
+
+def _clean_text(value, cap: int, default: str = "") -> str:
+    if not isinstance(value, str):
+        return default
+    cleaned = "".join(c for c in value[:cap]
+                      if ord(c) >= 32 and ord(c) != 127)
+    return cleaned or default
+
+
+def _clean_enum(value, allowed, default: str) -> str:
+    return value if value in allowed else default
+
+
+_ISO_CLOCK_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
+    r"(:\d{2}(\.\d{1,9})?)?\s*(Z|[+-]\d{2}:?\d{2}(:?\d{2})?)?$")
+
+
+def _clean_clock(value) -> str | None:
+    """An ISO clock normalized, or None.  An aware stamp
+    converts to UTC; a naive stamp stays naive (no offset) —
+    localizing it by guess would fabricate UTC freshness the
+    data never claimed."""
+    if isinstance(value, str):
+        if not _ISO_CLOCK_RE.match(value.strip()):
+            return None
+        try:
+            ts = pd.Timestamp(value.strip())
+        except Exception:  # noqa: BLE001 - junk clock absent
+            return None
+    elif isinstance(value, pd.Timestamp) or hasattr(value, "tzinfo"):
+        try:
+            ts = pd.Timestamp(value)
+        except Exception:  # noqa: BLE001 - junk clock absent
+            return None
+    else:
+        return None
+    if pd.isna(ts) or not 2000 <= ts.year <= 2100:
+        return None
+    if ts.tzinfo is None:
+        return ts.isoformat()
+    return ts.tz_convert("UTC").isoformat()
 
 
 @dataclass
@@ -144,65 +349,144 @@ class ChartRead:
     # from a days-old frame and voted stale pieces as fresh.
     last_bar_time: str | None = None
 
+    def __post_init__(self):
+        """Validate/sanitize every field: a hand-built or mutated
+        read carrying junk (bias=True, NaN POC, reversed
+        trendline, inverted zone, naive clock) is cleaned to
+        absent/defaults, never journaled or voted as measured.
+        Only the timeframe is a hard refusal — a read on an
+        unknown clock is not a read."""
+        if self.tf not in READER_TFS:
+            raise ValueError(f"unknown reader timeframe {self.tf!r}")
+        self.bias = _direction(self.bias)
+        self.bias_detail = _clean_text(self.bias_detail, 500)
+        self.phase = _clean_enum(
+            self.phase, ("trend", "range", "unknown"), "unknown")
+        self.swings_high = _clean_pairs(self.swings_high)
+        self.swings_low = _clean_pairs(self.swings_low)
+        self.trendline_high = _clean_trendline(self.trendline_high)
+        self.trendline_low = _clean_trendline(self.trendline_low)
+        self.fib_levels = _clean_fib(self.fib_levels)
+        fib_range = _clean_price_pair(self.fib_range)
+        self.fib_range = fib_range if fib_range and \
+            fib_range[0] > fib_range[1] else None
+        self.ote_band = _clean_price_pair(self.ote_band)
+        self.poc, self.vah, self.val = (
+            _price(self.poc), _price(self.vah), _price(self.val))
+        if self.vah is not None and self.val is not None \
+                and self.vah < self.val:
+            self.vah = self.val = None
+        self.zones = _clean_zones(self.zones)
+        self.displacement = _clean_enum(
+            self.displacement, ("absent", "none", "weak", "strong"),
+            "absent")
+        self.displacement_direction = _direction(
+            self.displacement_direction)
+        atr = self.displacement_atr
+        self.displacement_atr = (
+            float(atr) if isinstance(atr, numbers.Real)
+            and not isinstance(atr, bool)
+            and math.isfinite(float(atr))
+            and 0 <= float(atr) <= 1e6 else None)
+        self.acceptance = _clean_enum(
+            self.acceptance,
+            ("absent", "accepted", "forming", "rejected"), "absent")
+        self.acceptance_direction = _direction(
+            self.acceptance_direction)
+        self.acceptance_closes = _exact_count(
+            self.acceptance_closes, 0, 10000) or 0
+        self.follow_through = _clean_enum(
+            self.follow_through,
+            ("absent", "held", "failed", "returned"), "absent")
+        self.follow_through_direction = _direction(
+            self.follow_through_direction)
+        frac = self.retracement_frac
+        self.retracement_frac = (
+            float(frac) if isinstance(frac, numbers.Real)
+            and not isinstance(frac, bool)
+            and math.isfinite(float(frac))
+            and 0 <= float(frac) <= 100 else None)
+        self.bars_count = _exact_count(
+            self.bars_count, 0, _MAX_BARS) or 0
+        self.last_bar_time = _clean_clock(self.last_bar_time)
+
     def to_dict(self) -> dict:
-        """Plain data for the journal — the read, verbatim."""
+        """Plain data for the journal — re-validated first, so
+        mutation past construction cannot journal junk."""
+        read = ChartRead(
+            tf=self.tf, bias=self.bias, bias_detail=self.bias_detail,
+            phase=self.phase, swings_high=self.swings_high,
+            swings_low=self.swings_low,
+            trendline_high=self.trendline_high,
+            trendline_low=self.trendline_low,
+            fib_levels=self.fib_levels, fib_range=self.fib_range,
+            ote_band=self.ote_band, poc=self.poc, vah=self.vah,
+            val=self.val, zones=self.zones,
+            displacement=self.displacement,
+            displacement_direction=self.displacement_direction,
+            displacement_atr=self.displacement_atr,
+            acceptance=self.acceptance,
+            acceptance_direction=self.acceptance_direction,
+            acceptance_closes=self.acceptance_closes,
+            follow_through=self.follow_through,
+            follow_through_direction=self.follow_through_direction,
+            retracement_frac=self.retracement_frac,
+            bars_count=self.bars_count,
+            last_bar_time=self.last_bar_time)
         return sanitize_finite({
-            "tf": self.tf,
-            "bias": self.bias,
-            "bias_detail": self.bias_detail,
-            "phase": self.phase,
-            "swings_high": [[int(i), float(p)]
-                            for i, p in self.swings_high],
-            "swings_low": [[int(i), float(p)]
-                           for i, p in self.swings_low],
-            "trendline_high": ([[int(i), float(p)] for i, p in
-                                self.trendline_high]
-                               if self.trendline_high else None),
-            "trendline_low": ([[int(i), float(p)] for i, p in
-                               self.trendline_low]
-                              if self.trendline_low else None),
-            "fib_levels": [[float(f), float(p)]
-                           for f, p in self.fib_levels],
-            "fib_range": ([float(self.fib_range[0]),
-                           float(self.fib_range[1])]
-                          if self.fib_range else None),
-            "ote_band": ([float(self.ote_band[0]),
-                          float(self.ote_band[1])]
-                         if self.ote_band else None),
-            "poc": self.poc,
-            "vah": self.vah,
-            "val": self.val,
-            "zones": self.zones,
-            "displacement": self.displacement,
-            "displacement_direction": self.displacement_direction,
-            "displacement_atr": self.displacement_atr,
-            "acceptance": self.acceptance,
-            "acceptance_direction": self.acceptance_direction,
-            "acceptance_closes": self.acceptance_closes,
-            "follow_through": self.follow_through,
-            "follow_through_direction": self.follow_through_direction,
-            "retracement_frac": self.retracement_frac,
-            "bars_count": self.bars_count,
-            "last_bar_time": self.last_bar_time,
+            "tf": read.tf,
+            "bias": read.bias,
+            "bias_detail": read.bias_detail,
+            "phase": read.phase,
+            "swings_high": [[i, p] for i, p in read.swings_high],
+            "swings_low": [[i, p] for i, p in read.swings_low],
+            "trendline_high": ([[i, p] for i, p in
+                                read.trendline_high]
+                               if read.trendline_high else None),
+            "trendline_low": ([[i, p] for i, p in
+                               read.trendline_low]
+                              if read.trendline_low else None),
+            "fib_levels": [[f, p] for f, p in read.fib_levels],
+            "fib_range": (list(read.fib_range)
+                          if read.fib_range else None),
+            "ote_band": (list(read.ote_band)
+                         if read.ote_band else None),
+            "poc": read.poc,
+            "vah": read.vah,
+            "val": read.val,
+            "zones": [dict(z) for z in read.zones],
+            "displacement": read.displacement,
+            "displacement_direction": read.displacement_direction,
+            "displacement_atr": read.displacement_atr,
+            "acceptance": read.acceptance,
+            "acceptance_direction": read.acceptance_direction,
+            "acceptance_closes": read.acceptance_closes,
+            "follow_through": read.follow_through,
+            "follow_through_direction": read.follow_through_direction,
+            "retracement_frac": read.retracement_frac,
+            "bars_count": read.bars_count,
+            "last_bar_time": read.last_bar_time,
         })
 
 
 def _last_bar_time(frame) -> str | None:
+    """The read's clock: only a datetime index is one.  Aware
+    converts to UTC; naive stays naive (honestly offset-free,
+    never localized by guess); range/string indices carry no
+    clock at all — epoch-guessing them fabricates freshness."""
     try:
         idx = frame.index
-        if not len(idx):
-            return None
-        ts = idx[-1]
-        # Only a real datetime index is a clock.
-        import pandas as _pd
-        ts = _pd.Timestamp(ts)
-        if _pd.isna(ts):
-            return None
-        if ts.tzinfo is None:
-            ts = ts.tz_localize("UTC")
-        return ts.tz_convert("UTC").isoformat()
     except Exception:  # noqa: BLE001 — no clock, named absent
         return None
+    if not isinstance(idx, pd.DatetimeIndex) or not len(idx) \
+            or idx.isna().any():
+        return None
+    ts = idx[-1]
+    if not 2000 <= ts.year <= 2100:
+        return None
+    if ts.tzinfo is None:
+        return ts.isoformat()
+    return ts.tz_convert("UTC").isoformat()
 
 
 def read_chart(frame, *, tf: str, direction: int = 0,
@@ -218,6 +502,8 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     Returns None when the frame is missing or too short to
     read — absent, never invented.
     """
+    if tf not in READER_TFS:
+        return None  # junk clock: absent, never a guessed read
     try:
         n_bars = len(frame)
     except TypeError:
@@ -226,12 +512,28 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         return None
     direction = _direction(direction)
     level, stop = _price(level), _price(stop)
+    # Junk geometry (stop on the wrong side of the level, or an
+    # absurd level/stop ratio) measures no reaction.
+    if level is not None and stop is not None \
+            and direction in (1, -1) and (
+                (direction == 1 and stop >= level)
+                or (direction == -1 and stop <= level)
+                or not 0.1 <= level / stop <= 10):
+        level = stop = None
     try:
         highs, lows = find_swings(frame["high"], frame["low"], 3)
     except Exception:  # noqa: BLE001 — no confirmed swings
         # means no read, never an invented one
         return None
-    detail = evaluate_bias_detail(frame, swing_n=3)
+    if not isinstance(highs, (list, tuple)) \
+            or not isinstance(lows, (list, tuple)):
+        return None
+    try:
+        detail = evaluate_bias_detail(frame, swing_n=3)
+    except Exception:  # noqa: BLE001 — no bias measured
+        return None
+    if not isinstance(detail, dict):
+        detail = {}
     bias = _direction(detail.get("bias"))
     phase = ("trend" if bias != 0 else
              "range" if (highs and lows) else "unknown")
@@ -247,9 +549,14 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     fib_levels: list = []
     fib_range = None
     ote_band = None
-    rng = swing_range(frame)
-    if rng is not None:
-        hi, lo = rng
+    try:
+        rng = swing_range(frame)
+    except Exception:  # noqa: BLE001 — no swing range measured
+        rng = None
+    if isinstance(rng, (list, tuple)) and len(rng) == 2 \
+            and _price(rng[0]) is not None \
+            and _price(rng[1]) is not None:
+        hi, lo = _price(rng[0]), _price(rng[1])
         fib_levels = [(float(f), float(p)) for f, p in
                       fib_levels_from_range(hi, lo)
                       if _price(p) is not None]
@@ -265,6 +572,8 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     except Exception:  # noqa: BLE001 — no volume profile
         # means no POC, never an invented one
         prof = {"poc": None, "vah": None, "val": None}
+    if not isinstance(prof, dict):
+        prof = {"poc": None, "vah": None, "val": None}
     # Zones on this TF (zones_by_side returns a dict of
     # support / resistance / nearest zone dicts).
     try:
@@ -277,15 +586,14 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     read = ChartRead(
         tf=tf, bias=bias, bias_detail=str(detail.get("detail") or ""),
         phase=phase,
-        swings_high=[(int(i), float(p)) for i, p in highs],
-        swings_low=[(int(i), float(p)) for i, p in lows],
+        swings_high=list(highs),
+        swings_low=list(lows),
         trendline_high=tl_high, trendline_low=tl_low,
         fib_levels=fib_levels, fib_range=fib_range,
         ote_band=ote_band,
         poc=_price(prof.get("poc")), vah=_price(prof.get("vah")),
         val=_price(prof.get("val")),
-        zones=[sanitize_finite(z) for z in zones
-               if isinstance(z, dict)],
+        zones=zones,
         bars_count=len(frame),
         last_bar_time=_last_bar_time(frame))
     # Reaction at the level, on this TF's bars — only when the
@@ -298,22 +606,25 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         except Exception:  # noqa: BLE001 — no reaction measured
             # means the read carries none, never a faked one
             reaction = None
-        if reaction:
-            read.displacement = reaction["displacement"]
-            read.displacement_direction = _direction(reaction["displacement_direction"])
-            _atr = reaction["displacement_atr"]
-            read.displacement_atr = (
-                float(_atr) if _atr is not None
-                and math.isfinite(float(_atr)) else None)
-            read.acceptance = reaction["acceptance"]
-            read.acceptance_direction = _direction(reaction["acceptance_direction"])
-            read.acceptance_closes = reaction["acceptance_closes"]
-            read.follow_through = reaction["follow_through"]
-            read.follow_through_direction = _direction(reaction["follow_through_direction"])
-            _frac = reaction["retracement_frac"]
-            read.retracement_frac = (
-                float(_frac) if _frac is not None
-                and math.isfinite(float(_frac)) else None)
+        if isinstance(reaction, dict) and reaction:
+            # .get throughout: a partial reaction dict is absent
+            # fields, never a KeyError crash; __post_init__
+            # re-sanitizes every assigned value.
+            read.displacement = reaction.get("displacement", "absent")
+            read.displacement_direction = reaction.get(
+                "displacement_direction", 0)
+            read.displacement_atr = reaction.get("displacement_atr")
+            read.acceptance = reaction.get("acceptance", "absent")
+            read.acceptance_direction = reaction.get(
+                "acceptance_direction", 0)
+            read.acceptance_closes = reaction.get(
+                "acceptance_closes", 0)
+            read.follow_through = reaction.get(
+                "follow_through", "absent")
+            read.follow_through_direction = reaction.get(
+                "follow_through_direction", 0)
+            read.retracement_frac = reaction.get("retracement_frac")
+            read.__post_init__()
     return read
 
 
@@ -323,7 +634,8 @@ def atr_of(frame) -> float | None:
         if frame is None or len(frame) < 2 or not _frame_ok(frame):
             return None
         value = float(atr14(frame))
-        return value if math.isfinite(value) and value > 0 else None
+        return value if math.isfinite(value) \
+            and 0 < value <= MAX_PRICE else None
     except Exception:  # noqa: BLE001 — no ATR means no buffer,
         # never an invented one
         return None

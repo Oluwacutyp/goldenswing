@@ -64,6 +64,147 @@ interface ReaderModel {
 const FONT =
   "-apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif";
 
+// --- model validation ---
+// The model is data, never trusted: non-finite/unsorted/
+// duplicate/oversized entries are dropped or capped before
+// anything reaches Lightweight Charts (which throws or draws
+// garbage on NaN/unsorted series), labels/colors are bounded
+// clean values, and a trendline must run forward in time.
+const MAX_MODEL_BARS = 5000;
+const MAX_MODEL_RSI = 5000;
+const MAX_MODEL_FIB = 64;
+const MAX_MODEL_LEVELS = 64;
+const MAX_MODEL_TRENDLINES = 32;
+const MAX_MODEL_MARKERS = 256;
+const MAX_MODEL_PRICE = 1e7;
+const MIN_MODEL_TIME = 946684800; // 2000-01-01 UTC
+const MAX_MODEL_TIME = 4102444800; // 2100-01-01 UTC
+
+function _finiteNum(v: any): boolean {
+  return typeof v === "number" && Number.isFinite(v);
+}
+function _modelPrice(v: any): boolean {
+  return _finiteNum(v) && v > 0 && v <= MAX_MODEL_PRICE;
+}
+function _modelTime(v: any): boolean {
+  return Number.isInteger(v) && v >= MIN_MODEL_TIME && v <= MAX_MODEL_TIME;
+}
+function _modelText(v: any, cap: number): string {
+  if (typeof v !== "string") return "";
+  return v.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, cap);
+}
+function _modelColor(v: any, fallback: string): string {
+  return typeof v === "string" &&
+    /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(v)
+    ? v
+    : fallback;
+}
+
+function sanitizeReaderModel(model: any): ReaderModel {
+  const empty: ReaderModel = {
+    symbol: "", tf: "", title: "", note: "", bars: [], fib: [],
+    trendlines: [], levels: [], rsi: [], markers: [],
+  };
+  if (!model || typeof model !== "object") return empty;
+  const barByTime = new Map<number, any>();
+  const rawBars = Array.isArray(model.bars) ? model.bars.slice(-20000) : [];
+  for (const b of rawBars) {
+    if (!b || typeof b !== "object" || !_modelTime(b.time)) continue;
+    if (!_modelPrice(b.open) || !_modelPrice(b.high) ||
+        !_modelPrice(b.low) || !_modelPrice(b.close)) continue;
+    if (b.high < Math.max(b.open, b.close) ||
+        b.low > Math.min(b.open, b.close) || b.high > b.low * 100) {
+      continue;
+    }
+    const volume = _finiteNum(b.volume) && b.volume >= 0 &&
+      b.volume <= 1e15 ? b.volume : 0;
+    barByTime.set(b.time, {
+      time: b.time, open: b.open, high: b.high, low: b.low,
+      close: b.close, volume,
+    });
+  }
+  const bars = Array.from(barByTime.values())
+    .sort((a, b) => a.time - b.time).slice(-MAX_MODEL_BARS);
+  const fibByFrac = new Map<number, any>();
+  const rawFib = Array.isArray(model.fib) ? model.fib.slice(0, 256) : [];
+  for (const f of rawFib) {
+    if (!f || typeof f !== "object" || !_finiteNum(f.frac) ||
+        f.frac < 0 || f.frac > 1.2 || !_modelPrice(f.price) ||
+        fibByFrac.has(f.frac)) {
+      continue;
+    }
+    fibByFrac.set(f.frac, { frac: f.frac, price: f.price });
+  }
+  const fib = Array.from(fibByFrac.values())
+    .sort((a, b) => a.frac - b.frac).slice(0, MAX_MODEL_FIB);
+  const levels: any[] = [];
+  const rawLevels = Array.isArray(model.levels)
+    ? model.levels.slice(0, 256) : [];
+  for (const lv of rawLevels) {
+    if (!lv || typeof lv !== "object" || !_modelPrice(lv.price)) {
+      continue;
+    }
+    levels.push({
+      price: lv.price, label: _modelText(lv.label, 80),
+      color: _modelColor(lv.color, "#787b86"),
+    });
+    if (levels.length >= MAX_MODEL_LEVELS) break;
+  }
+  const trendlines: any[] = [];
+  const rawTrend = Array.isArray(model.trendlines)
+    ? model.trendlines.slice(0, 128) : [];
+  for (const tl of rawTrend) {
+    if (!tl || typeof tl !== "object" || !tl.p1 || !tl.p2) continue;
+    if (!_modelTime(tl.p1.time) || !_modelTime(tl.p2.time) ||
+        !_modelPrice(tl.p1.price) || !_modelPrice(tl.p2.price) ||
+        tl.p2.time <= tl.p1.time) {
+      continue;
+    }
+    trendlines.push({
+      p1: { time: tl.p1.time, price: tl.p1.price },
+      p2: { time: tl.p2.time, price: tl.p2.price },
+      color: _modelColor(tl.color, "#787b86"),
+      label: _modelText(tl.label, 80),
+    });
+    if (trendlines.length >= MAX_MODEL_TRENDLINES) break;
+  }
+  const rsiByTime = new Map<number, any>();
+  const rawRsi = Array.isArray(model.rsi) ? model.rsi.slice(-20000) : [];
+  for (const p of rawRsi) {
+    if (!p || typeof p !== "object" || !_modelTime(p.time) ||
+        !_finiteNum(p.value) || p.value < 0 || p.value > 100) {
+      continue;
+    }
+    rsiByTime.set(p.time, { time: p.time, value: p.value });
+  }
+  const rsi = Array.from(rsiByTime.values())
+    .sort((a, b) => a.time - b.time).slice(-MAX_MODEL_RSI);
+  const markers: any[] = [];
+  const rawMarkers = Array.isArray(model.markers)
+    ? model.markers.slice(0, 1024) : [];
+  for (const m of rawMarkers) {
+    if (!m || typeof m !== "object" || !_modelTime(m.time)) continue;
+    if (["aboveBar", "belowBar", "inBar"].indexOf(m.position) < 0 ||
+        ["arrowUp", "arrowDown", "circle", "square"].indexOf(m.shape) < 0) {
+      continue;
+    }
+    markers.push({
+      time: m.time, position: m.position,
+      color: _modelColor(m.color, "#787b86"), shape: m.shape,
+      text: _modelText(m.text, 80),
+    });
+    if (markers.length >= MAX_MODEL_MARKERS) break;
+  }
+  markers.sort((a, b) => a.time - b.time);
+  return {
+    symbol: _modelText(model.symbol, 32),
+    tf: _modelText(model.tf, 16),
+    title: _modelText(model.title, 200),
+    note: _modelText(model.note, 500),
+    bars, fib, trendlines, levels, rsi, markers,
+  };
+}
+
 // Fib colours, Paul's chart: the 0.5 flip + OTE band in gold, the
 // 0 / 1.0 bounds in grey, the 1.2 extension dashed red.
 function fibColor(frac: number): string {
@@ -100,10 +241,16 @@ class TrendlineRenderer {
         if (x1 === null || x2 === null || y1 === null || y2 === null) {
           continue;
         }
-        // Extend the line to the right edge (a trendline runs on).
+        if (x2 === x1) continue;
+        // Extend the line to the right edge (a trendline runs
+        // on), clamped to the pane so a steep slope cannot
+        // paint coordinates at infinity.
         const w = scope.mediaSize.width;
-        const slope = (y2 - y1) / (x2 - x1 || 1);
-        const yEnd = y2 + slope * (w - x2);
+        const h = scope.mediaSize.height;
+        const slope = (y2 - y1) / (x2 - x1);
+        if (!Number.isFinite(slope)) continue;
+        const yEnd = Math.max(-h, Math.min(2 * h,
+          y2 + slope * (w - x2)));
         ctx.strokeStyle = tl.color;
         ctx.beginPath();
         ctx.moveTo(x1, y1);
@@ -157,8 +304,11 @@ class TrendlinePrimitive {
 }
 
 // --- the chart ---
-function buildReaderChart(el: any, model: ReaderModel): any {
+function buildReaderChart(el: any, rawModel: ReaderModel): any {
+  if (!el) throw new Error("reader chart element missing");
+  const model = sanitizeReaderModel(rawModel);
   const LWC = (window as any).LightweightCharts || LightweightCharts;
+  if (!LWC) throw new Error("LightweightCharts library missing");
   const dark = true; // Paul's chart is the dark TradingView theme.
   const chart = LWC.createChart(el, {
     autoSize: true,

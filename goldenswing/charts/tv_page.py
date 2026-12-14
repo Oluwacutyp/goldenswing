@@ -31,12 +31,15 @@ stop path.
 """
 from __future__ import annotations
 
+import math
+import numbers
 from datetime import timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from .safe_json import clean_bar_dicts, dumps_for_html
 from .signal_model import (
     ROLE_CONTEXT,
     ROLE_ENTRY,
@@ -46,7 +49,6 @@ from .signal_model import (
     admit_level_bounds,
     chart_targets,
 )
-from .safe_json import clean_bar_dicts, dumps_for_html
 from .studies import asof_align, study_levels, study_series
 
 LWC_VERSION = "5.0.8"
@@ -81,20 +83,50 @@ def _json_for_html(obj) -> str:
     return dumps_for_html(obj)
 
 
-def _fmt(x: float) -> str:
-    return f"{x:,.1f}"
+def _exact(x):
+    """Exact finite float or None: bool/str, 10**400 and absurd
+    magnitudes are unavailable, never rendered/drawn."""
+    if isinstance(x, bool) or not isinstance(x, numbers.Real):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
 
 
-def _hhmm(ts_epoch: float) -> str:
+def _fmt(x) -> str:
+    v = _exact(x)
+    return f"{v:,.1f}" if v is not None else "—"
+
+
+def _hhmm(ts_epoch) -> str:
     from datetime import datetime
+    v = _exact(ts_epoch)
+    if v is None or not 0 <= v <= 4_102_444_800:
+        return "--:--"
     return datetime.fromtimestamp(
-        float(ts_epoch), tz=timezone.utc).strftime("%H:%M")
+        v, tz=timezone.utc).strftime("%H:%M")
 
 
-def _epoch(ts) -> int:
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return int(ts.timestamp())
+def _epoch(ts):
+    """Epoch seconds or None for bool/string/huge junk."""
+    if isinstance(ts, bool):
+        return None
+    try:
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        out = int(ts.timestamp())
+    except Exception:  # noqa: BLE001 — junk timestamp
+        if not isinstance(ts, numbers.Integral):
+            return None
+        out = int(ts)
+    return out if 0 <= out <= 4_102_444_800 else None
+
+
+def _dir(value) -> int:
+    return int(value) if isinstance(value, numbers.Integral) \
+        and not isinstance(value, bool) and value in (1, -1) else 0
 
 
 def _ts_to_pos(index, ts_epoch) -> int | None:
@@ -102,13 +134,14 @@ def _ts_to_pos(index, ts_epoch) -> int | None:
 
     None when the timestamp predates the frame — a marker is
     omitted, never placed by guessing (the matplotlib rule)."""
-    if ts_epoch is None:
+    v = _exact(ts_epoch)
+    if v is None or not 0 <= v <= 4_102_444_800:
         return None
     try:
         ns = index.asi8
         pos = int(np.searchsorted(
-            ns, int(float(ts_epoch) * 1e9), side="right")) - 1
-    except Exception:
+            ns, int(v * 1e9), side="right")) - 1
+    except Exception:  # noqa: BLE001
         return None
     return pos if 0 <= pos < len(index) else None
 
@@ -415,34 +448,54 @@ _DOWN_RGBA = "rgba(239,83,80,{})"
 def _bars_json(view) -> list:
     # Cleaned at construction: a corrupt bar is dropped, never
     # drawn; duplicate times keep the last read; ascending —
-    # LWC setData requires all three.
-    return clean_bar_dicts(
-        [{"time": _epoch(ts),
-          "open": float(r["open"]), "high": float(r["high"]),
-          "low": float(r["low"]), "close": float(r["close"])}
-         for ts, r in view.iterrows()])
+    # LWC setData requires all three. Junk rows/columns degrade
+    # to no bars instead of crashing the page build.
+    try:
+        if not {"open", "high", "low", "close"} <= set(view.columns):
+            return []
+        rows = list(view.iterrows())
+    except Exception:  # noqa: BLE001
+        return []
+    bars = []
+    for ts, r in rows:
+        t = _epoch(ts)
+        vals = [_exact(r[k]) if hasattr(r, "__getitem__") else None
+                for k in ("open", "high", "low", "close")]
+        if t is None or any(v is None for v in vals):
+            continue
+        bars.append({"time": t, "open": vals[0], "high": vals[1],
+                     "low": vals[2], "close": vals[3]})
+    return clean_bar_dicts(bars)
 
 
 def _volume_json(view):
     """TV-style volume values, or None — volume is never invented."""
-    if "volume" not in view.columns:
-        return None
-    vol = view["volume"].to_numpy(dtype=float)
-    if not np.isfinite(vol).any() or float(np.nanmax(vol)) <= 0:
+    try:
+        if "volume" not in view.columns:
+            return None
+        rows = list(view.iterrows())
+    except Exception:  # noqa: BLE001
         return None
     by_time = {}
-    for (ts, r), v in zip(view.iterrows(), vol):
-        if not np.isfinite(v) or v < 0:
+    for ts, r in rows:
+        t = _epoch(ts)
+        v = _exact(r.get("volume")) if hasattr(r, "get") else None
+        close, open_ = _exact(r.get("close")), _exact(r.get("open"))
+        if t is None or v is None or v <= 0 \
+                or close is None or open_ is None:
             continue
-        up = float(r["close"]) >= float(r["open"])
-        by_time[_epoch(ts)] = {
-            "time": _epoch(ts), "value": float(v),
-            "color": (_UP_RGBA if up else _DOWN_RGBA).format(0.55)}
+        by_time[t] = {
+            "time": t, "value": v,
+            "color": (_UP_RGBA if close >= open_
+                      else _DOWN_RGBA).format(0.55)}
     return [by_time[t] for t in sorted(by_time)] or None
 
 
 def _view_times(view) -> list:
-    return [_epoch(ts) for ts in view.index]
+    try:
+        return [_epoch(ts) for ts in view.index]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _price_range(view, candidates, *, mult: float = 1.6):
@@ -452,14 +505,23 @@ def _price_range(view, candidates, *, mult: float = 1.6):
     admit_level_bounds against the ORIGINAL candle bounds — the
     anti-ratchet rule). Levels outside the result are the
     caller's edge tags, never an axis stretch."""
-    lows = view["low"].to_numpy(dtype=float)
-    highs = view["high"].to_numpy(dtype=float)
+    try:
+        lows = view["low"].to_numpy(dtype=float)
+        highs = view["high"].to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001
+        return None
     lows = lows[np.isfinite(lows)]
     highs = highs[np.isfinite(highs)]
     if not len(lows) or not len(highs):
         return None
     lo, hi = float(lows.min()), float(highs.max())
-    lo, hi = admit_level_bounds(lo, hi, candidates, mult=mult)
+    cand = [v for v in (_exact(c) for c in candidates)
+            if v is not None] \
+        if isinstance(candidates, (list, tuple)) else []
+    try:
+        lo, hi = admit_level_bounds(lo, hi, cand, mult=mult)
+    except Exception:  # noqa: BLE001
+        return None
     pad = 0.05 * max(hi - lo, 1e-9)
     return lo - pad, hi + pad
 
@@ -476,12 +538,21 @@ def _split_lines(lines: list, price_range) -> tuple:
     case is real: TP1/TP2 0.1 apart on ticket 540274935)."""
     inside, tags = [], []
     lines = [ln for ln in lines
-             if isinstance(ln.get("price"), (int, float))
-             and ln["price"] == ln["price"]
-             and abs(ln["price"]) != float("inf")]
+             if isinstance(ln, dict)
+             and _exact(ln.get("price")) is not None
+             and isinstance(ln.get("color"), str)
+             and isinstance(ln.get("title"), str)] \
+        if isinstance(lines, (list, tuple)) else []
+    for ln in lines:
+        ln["price"] = _exact(ln["price"])
     if not price_range:
         return lines, tags
-    lo, hi = price_range
+    try:
+        lo, hi = _exact(price_range[0]), _exact(price_range[1])
+    except Exception:  # noqa: BLE001
+        return lines, tags
+    if lo is None or hi is None or hi < lo:
+        return lines, tags
     for ln in lines:
         if ln["price"] < lo:
             tags.append({"price": ln["price"], "edge": "bottom",
@@ -513,8 +584,9 @@ def _split_lines(lines: list, price_range) -> tuple:
 
 
 def _line(price, color, title, *, width=2, style=_SOLID):
-    return {"price": float(price), "color": color,
-            "width": width, "style": style, "title": title}
+    return {"price": _exact(price), "color": color,
+            "width": width, "style": style,
+            "title": str(title)[:200]}
 
 
 # ------------------------------------------------------------------ role A
@@ -569,8 +641,8 @@ def _trade_cfg(frame, lc, *, tf_label: str) -> dict:
         fx = anchor - offset
         markers.append({
             "time": times[fx],
-            "position": "belowBar" if lc.direction >= 0 else "aboveBar",
-            "shape": "arrowUp" if lc.direction >= 0 else "arrowDown",
+            "position": "belowBar" if _dir(lc.direction) == 1 else "aboveBar",
+            "shape": "arrowUp" if _dir(lc.direction) == 1 else "arrowDown",
             "color": "#7e57c2", "text": "FILL", "size": 1.6})
     if lc.initial_broker_stop is not None and lc.stop_events:
         pts = [{"time": times[anchor - offset],
@@ -633,7 +705,9 @@ def _trade_cfg(frame, lc, *, tf_label: str) -> dict:
     rng = _price_range(view, cand)
     inside, tags = _split_lines(lines, rng)
 
-    arrow = "▲ LONG" if lc.direction >= 0 else "▼ SHORT"
+    arrow = ("▲ LONG" if _dir(lc.direction) == 1
+             else "▼ SHORT" if _dir(lc.direction) == -1
+             else "FLAT")
     ledger = []
     if lc.state == "planned":
         ledger.append("plan — no fill yet · broker SL pending "
@@ -811,7 +885,7 @@ def _context_cfg(h1, ctx, lc, *, window: int = 120,
         try:
             from .structure import measure_workspace
             workspace = measure_workspace(h1)
-        except Exception:
+        except Exception:  # noqa: BLE001
             workspace = None
     if workspace is not None:
         for lvl in workspace.get("session_levels") or []:
@@ -1050,7 +1124,7 @@ def _entry_cfg(frame, es, lc, *, tf_label: str,
     trig_x = anchor - offset
     markers.append({
         "time": times[trig_x], "position": "inBar",
-        "shape": "arrowUp" if lc.direction >= 0 else "arrowDown",
+        "shape": "arrowUp" if _dir(lc.direction) == 1 else "arrowDown",
         "color": "#7e57c2",
         "text": (f"TRIGGER {es.trigger_label}"
                  if es.trigger_label else "TRIGGER"),
@@ -1160,39 +1234,56 @@ body{width:1242px;height:1500px;overflow:hidden;display:flex;
 """
 
 
+def _clean_ledger(lines) -> list:
+    return [str(x)[:500] for x in lines[:50]
+            if isinstance(x, str)] \
+        if isinstance(lines, (list, tuple)) else []
+
+
 def _ledger_height(lines) -> int:
+    lines = _clean_ledger(lines)
     if not lines:
         return 0
-    wrapped = 0
-    for line in lines:
-        wrapped += max(1, -(-len(line) // 96))
+    wrapped = sum(max(1, -(-len(line) // 96)) for line in lines)
     return 14 + 30 * wrapped
 
 
 def role_page(cfg, *, instrument: str, playbook: str,
               score_line: str, tf_label: str) -> str:
     """One static alert page (screenshot-ready, portrait)."""
-    ledger = cfg.get("ledger") or []
-    chart_h = (PAGE_H - _HEADER_H - _ledger_height(ledger)
-               - _FOOTER_H)
+    if not isinstance(cfg, dict):
+        cfg = {}
+    ledger = _clean_ledger(cfg.get("ledger"))
+    chart_h = max(120, PAGE_H - _HEADER_H - _ledger_height(ledger)
+                  - _FOOTER_H)
     cfg = dict(cfg)
     cfg["width"] = PAGE_W - 8
     cfg["height"] = chart_h
-    last = cfg["bars"][-1] if cfg.get("bars") else None
+    cfg["ledger"] = ledger
+    bars = [b for b in cfg["bars"]
+            if isinstance(b, dict)
+            and all(_exact(b.get(k)) is not None
+                    for k in ("open", "close"))] \
+        if isinstance(cfg.get("bars"), (list, tuple)) else []
+    cfg["bars"] = bars
+    last = bars[-1] if bars else None
     ohlc = ""
     if last:
         chg = last["close"] - last["open"]
         col = "#26a69a" if chg >= 0 else "#ef5350"
         ohlc = (f"O <b>{_fmt(last['open'])}</b> · "
-                f"H <b>{_fmt(last['high'])}</b> · "
-                f"L <b>{_fmt(last['low'])}</b> · "
+                f"H <b>{_fmt(last.get('high'))}</b> · "
+                f"L <b>{_fmt(last.get('low'))}</b> · "
                 f"C <b style='color:{col}'>{_fmt(last['close'])}</b>")
-    header = cfg.get("header") or {}
+    header = cfg.get("header") if isinstance(
+        cfg.get("header"), dict) else {}
+    cfg["header"] = header
     fresh = header.get("fresh")
-    if fresh:
+    if isinstance(fresh, str) and fresh:
         ohlc = (ohlc + " · " if ohlc else "") + _html_escape(fresh)
     title_bits = " · ".join(
-        x for x in (playbook, tf_label, score_line) if x)
+        x for x in (playbook, tf_label, score_line)
+        if isinstance(x, str) and x)
     ledger_html = "".join(
         f"<div>{_html_escape(line)}</div>" for line in ledger)
     return f"""<!DOCTYPE html>
@@ -1266,8 +1357,14 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
     from .signal_model import EntryStudy
     if not isinstance(frames, dict):
         frames = {}
+    def _usable(f):
+        try:
+            return hasattr(f, "iloc") and {"open", "high", "low",
+                                           "close"} <= set(f.columns)
+        except Exception:  # noqa: BLE001
+            return False
     frames = {tf: f for tf, f in frames.items()
-              if hasattr(f, "iloc") and hasattr(f, "columns")}
+              if isinstance(tf, str) and _usable(f)}
     if context is not None and not hasattr(context, "zones"):
         context = None
     if not isinstance(freshness, dict):
@@ -1276,58 +1373,57 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
         and instrument else "XAUUSD"
     playbook = playbook if isinstance(playbook, str) else ""
     score_line = score_line if isinstance(score_line, str) else ""
+    def _frame_empty(frame):
+        try:
+            return len(frame) == 0
+        except Exception:  # noqa: BLE001
+            return True
+
     eff = clocks or ChartClocks(
         management_tf=entry_clock, context_tf="H1",
         entry_tf=entry_clock, source="legacy_entry_clock")
+    if not isinstance(roles, (list, tuple)):
+        roles = ROLE_ORDER
     out: list = []
     for role in roles:
         if role == ROLE_TRADE:
-            tf = eff.management_tf
-            frame = frames.get(tf)
-            if frame is None or len(frame) == 0:
-                out.append(unavailable_page(
-                    instrument=instrument, playbook=playbook,
-                    score_line=score_line,
-                    role_title=f"A · Trade — fill overview · "
-                               f"{tf}", tf_label=tf))
-            else:
-                cfg = _trade_cfg(frame, lifecycle, tf_label=tf)
-                cfg["header"]["fresh"] = _fresh_line(tf, freshness)
-                out.append(role_page(
-                    cfg, instrument=instrument, playbook=playbook,
-                    score_line=score_line, tf_label=tf))
+            tf, title = eff.management_tf, \
+                f"A · Trade — fill overview · {eff.management_tf}"
+            build = lambda frame, tf=tf: _trade_cfg(
+                frame, lifecycle, tf_label=tf)
         elif role == ROLE_CONTEXT:
-            tf = eff.context_tf
-            frame = frames.get(tf)
-            if frame is None or len(frame) == 0:
-                out.append(unavailable_page(
-                    instrument=instrument, playbook=playbook,
-                    score_line=score_line,
-                    role_title=f"B · {tf} — context", tf_label=tf))
-            else:
-                cfg = _context_cfg(frame, context, lifecycle,
-                                   tf_label=tf, frames=frames,
-                                   workspace=workspace)
-                cfg["header"]["fresh"] = _fresh_line(tf, freshness)
-                out.append(role_page(
-                    cfg, instrument=instrument, playbook=playbook,
-                    score_line=score_line, tf_label=tf))
+            tf, title = eff.context_tf, f"B · {eff.context_tf} — context"
+            build = lambda frame, tf=tf: _context_cfg(
+                frame, context, lifecycle, tf_label=tf,
+                frames=frames, workspace=workspace)
         elif role == ROLE_ENTRY:
-            tf = eff.entry_tf
-            frame = frames.get(tf)
-            if frame is None or len(frame) == 0:
-                out.append(unavailable_page(
-                    instrument=instrument, playbook=playbook,
-                    score_line=score_line,
-                    role_title=f"C · {tf} — entry precision",
-                    tf_label=tf))
-            else:
-                cfg = _entry_cfg(frame,
-                                 entry_study or EntryStudy(),
-                                 lifecycle, tf_label=tf,
-                                 frames=frames)
-                cfg["header"]["fresh"] = _fresh_line(tf, freshness)
-                out.append(role_page(
-                    cfg, instrument=instrument, playbook=playbook,
-                    score_line=score_line, tf_label=tf))
+            tf, title = eff.entry_tf, \
+                f"C · {eff.entry_tf} — entry precision"
+            build = lambda frame, tf=tf: _entry_cfg(
+                frame, entry_study or EntryStudy(), lifecycle,
+                tf_label=tf, frames=frames)
+        else:
+            continue
+        frame = frames.get(tf) if isinstance(tf, str) else None
+        cfg = None
+        if frame is not None and not _frame_empty(frame):
+            try:
+                cfg = build(frame)
+                if not isinstance(cfg, dict) \
+                        or not isinstance(cfg.get("header"), dict):
+                    cfg = None
+            except Exception:  # noqa: BLE001 — junk lifecycle /
+                # context / workspace degrades to the labeled
+                # unavailable panel, never a crashed alert.
+                cfg = None
+        if cfg is None:
+            out.append(unavailable_page(
+                instrument=instrument, playbook=playbook,
+                score_line=score_line, role_title=title,
+                tf_label=tf if isinstance(tf, str) else ""))
+        else:
+            cfg["header"]["fresh"] = _fresh_line(tf, freshness)
+            out.append(role_page(
+                cfg, instrument=instrument, playbook=playbook,
+                score_line=score_line, tf_label=tf))
     return out

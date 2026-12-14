@@ -58,50 +58,86 @@ _PLAYWRIGHT_PATTERNS = (
 
 
 # ---------------------------------------------------------------- PNG text
+_MAX_TEXT_VALUE = 4096
+_MAX_TEXT_FIELDS = 32
+
+
+def _valid_png_head(png) -> int | None:
+    """Insert offset after a CRC-valid IHDR, else None."""
+    if not isinstance(png, (bytes, bytearray)) \
+            or not bytes(png).startswith(PNG_SIGNATURE) \
+            or len(png) < 33:
+        return None
+    ihdr_len = struct.unpack(">I", png[8:12])[0]
+    if ihdr_len != 13 or png[12:16] != b"IHDR":
+        return None
+    ihdr = bytes(png[16:29])
+    crc = struct.unpack(">I", png[29:33])[0]
+    if zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF != crc:
+        return None
+    return 33
+
+
 def stamp_png_text(png: bytes, fields: dict) -> bytes:
     """Insert tEXt chunks right after IHDR (provenance record).
 
     Pure-python chunk surgery — works on any PNG (browser
-    screenshots and matplotlib output alike). A non-PNG input is
-    returned untouched.
-    """
-    if not png.startswith(PNG_SIGNATURE) or len(png) < 33:
+    screenshots and matplotlib output alike). A non-PNG input, a
+    corrupt IHDR (length/CRC), or a junk fields dict is returned
+    untouched. Keys/values are NUL-stripped and size-capped: a
+    NUL in a key would forge the key/value split, and an
+    unbounded value bloats every alert PNG."""
+    insert_at = _valid_png_head(png)
+    if insert_at is None or not isinstance(fields, dict):
         return png
-    try:
-        ihdr_len = struct.unpack(">I", png[8:12])[0]
-        insert_at = 8 + 12 + ihdr_len
-        chunks = b""
-        for key, value in fields.items():
-            # tEXt is latin-1; a non-latin-1 value (emoji in a
-            # rung label) must degrade, not drop provenance.
-            data = (str(key).encode("latin-1", "replace")
-                    + b"\x00"
-                    + str(value).encode("latin-1", "replace"))
-            chunks += (struct.pack(">I", len(data)) + b"tEXt" + data
-                       + struct.pack(
-                           ">I",
-                           zlib.crc32(b"tEXt" + data) & 0xFFFFFFFF))
-        return png[:insert_at] + chunks + png[insert_at:]
-    except Exception:
-        return png
+    chunks = b""
+    for key, value in list(fields.items())[:_MAX_TEXT_FIELDS]:
+        if not isinstance(key, str):
+            continue
+        clean_key = "".join(
+            ch for ch in key if 32 <= ord(ch) < 127).strip()[:64]
+        if not clean_key:
+            continue
+        text = value if isinstance(value, str) else str(value)
+        text = text.replace("\x00", "")[:_MAX_TEXT_VALUE]
+        # tEXt is latin-1; a non-latin-1 value (emoji in a
+        # rung label) must degrade, not drop provenance.
+        data = (clean_key.encode("latin-1", "replace")
+                + b"\x00"
+                + text.encode("latin-1", "replace"))
+        chunks += (struct.pack(">I", len(data)) + b"tEXt" + data
+                   + struct.pack(
+                       ">I",
+                       zlib.crc32(b"tEXt" + data) & 0xFFFFFFFF))
+    if not chunks:
+        return bytes(png)
+    return bytes(png[:insert_at]) + chunks + bytes(png[insert_at:])
 
 
 def read_png_text(png: bytes) -> dict:
-    """The tEXt chunks of a PNG, as a dict (last value wins)."""
+    """The CRC-valid tEXt chunks of a PNG, as a dict.
+
+    A chunk with a bad CRC or a length running past the file is
+    not provenance — it is skipped/rejected, never read back as
+    a stamp the chart supposedly carries."""
     out: dict = {}
-    if not png.startswith(PNG_SIGNATURE):
+    if _valid_png_head(png) is None:
         return out
     pos = 8
-    while pos + 12 <= len(png):
-        try:
-            length = struct.unpack(">I", png[pos:pos + 4])[0]
-            ctype = png[pos + 4:pos + 8]
-        except Exception:
+    while pos + 12 <= len(png) and len(out) < 256:
+        length = struct.unpack(">I", png[pos:pos + 4])[0]
+        ctype = bytes(png[pos + 4:pos + 8])
+        if length > len(png) - pos - 12:
             break
-        data = png[pos + 8:pos + 8 + length]
-        if ctype == b"tEXt" and b"\x00" in data:
+        data = bytes(png[pos + 8:pos + 8 + length])
+        crc = struct.unpack(
+            ">I", png[pos + 8 + length:pos + 12 + length])[0]
+        if zlib.crc32(ctype + data) & 0xFFFFFFFF == crc \
+                and ctype == b"tEXt" and b"\x00" in data:
             key, _, value = data.partition(b"\x00")
-            out[key.decode("latin-1")] = value.decode("latin-1")
+            if key and len(key) <= 256 \
+                    and len(value) <= 65536:
+                out[key.decode("latin-1")] = value.decode("latin-1")
         pos += 12 + length
         if ctype == b"IEND":
             break
@@ -171,7 +207,19 @@ def screenshot_html(html: str, *, width: int, height: int,
 
     Returns (png_bytes, rung_label) or None when no browser rung
     is available or the shot failed — the caller then falls back.
+    Junk geometry is rejected BEFORE any browser work: a string
+    or 10**9 width is not a screenshot request.
     """
+    def _dim(v):
+        return isinstance(v, int) and not isinstance(v, bool) \
+            and 16 <= v <= 8192
+    if not _dim(width) or not _dim(height) \
+            or not isinstance(html, str) or len(html) > 20_000_000:
+        return None
+    if isinstance(timeout, bool) \
+            or not isinstance(timeout, (int, float)) \
+            or not 0 < timeout <= 600:
+        return None
     found = ensure_browser()
     if found is None:
         return None
@@ -193,7 +241,7 @@ def screenshot_html(html: str, *, width: int, height: int,
         args += ["--disable-gpu", "--no-sandbox",
                  "--disable-dev-shm-usage", "--hide-scrollbars",
                  "--force-device-scale-factor=1",
-                 f"--window-size={int(width)},{int(height)}",
+                 f"--window-size={width},{height}",
                  "--virtual-time-budget=20000",
                  f"--screenshot={out}", page.as_uri()]
         try:

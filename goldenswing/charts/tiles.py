@@ -32,8 +32,26 @@ BAR_IDLE = "#9aa3b2"
 MONO = "DejaVu Sans Mono"
 
 
+def _num(x):
+    """Exact finite measurement or None: bool/str/huge absent."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    try:
+        v = float(x)
+    except OverflowError:
+        return None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _coord(x, default=0.0):
+    v = _num(x)
+    return v if v is not None and -10.0 <= v <= 10.0 else default
+
+
 def tile(ax, x: float, y: float, w: float, h: float) -> None:
     """One rounded bento tile at axes fraction (x, y, w, h)."""
+    x, y = _coord(x), _coord(y)
+    w, h = _coord(w, 0.1), _coord(h, 0.1)
     ax.add_patch(FancyBboxPatch(
         (x, y), w, h,
         boxstyle="round,pad=0,rounding_size=0.012",
@@ -42,7 +60,9 @@ def tile(ax, x: float, y: float, w: float, h: float) -> None:
 
 def tile_label(ax, x: float, y: float, text: str) -> None:
     """A tile's small caps label, top-left inside the tile."""
-    ax.text(x, y, text, fontsize=11, fontweight="bold",
+    ax.text(_coord(x), _coord(y),
+            text[:256] if isinstance(text, str) else "",
+            fontsize=11, fontweight="bold",
             color=MUTED, ha="left", va="top")
 
 
@@ -53,9 +73,14 @@ def unavailable(ax, cx: float, cy: float, reason: str, *,
     Never a number: a value the caller could not read is not 0,
     and the tile says why instead of dressing the gap up.
     """
-    ax.text(cx, cy + 0.045, "—", fontsize=value_size, fontweight="bold",
+    cx, cy = _coord(cx, 0.5), _coord(cy, 0.5)
+    size = _num(value_size)
+    size = size if size is not None and 1 <= size <= 200 else 26
+    ax.text(cx, cy + 0.045, "—", fontsize=size, fontweight="bold",
             family=MONO, color=MUTED, ha="center", va="center")
-    ax.text(cx, cy - 0.075, reason, fontsize=10.5,
+    ax.text(cx, cy - 0.075,
+            reason[:256] if isinstance(reason, str) else "",
+            fontsize=10.5,
             color=MUTED, ha="center", va="center")
 
 
@@ -70,14 +95,12 @@ def drawdown_bar(ax, *, x0: float, x1: float, y: float, h: float,
     is spent on the P&L sign).  ``drawdown`` / ``limit`` are
     fractions (0.212 vs a 0.15 limit).
     """
-    try:
-        dd, lim = float(drawdown), float(limit)
-    except (TypeError, ValueError):
-        dd, lim = float("nan"), 0.0
-    if not math.isfinite(dd) or dd < 0:
-        dd = 0.0
-    if not math.isfinite(lim) or lim <= 0:
-        lim = 0.0
+    x0, x1, y, h = (_coord(x0), _coord(x1, 1.0),
+                    _coord(y), _coord(h, 0.05))
+    dd, lim = _num(drawdown), _num(limit)
+    dd = dd if dd is not None and dd >= 0 else 0.0
+    lim = lim if lim is not None and lim > 0 else 0.0
+    halted = halted is True
     frac = max(0.0, min(1.0, dd / lim)) if lim > 0 else 0.0
     breached = lim > 0 and dd >= lim
     bar_color = DOWN if (breached or halted) else BAR_IDLE
@@ -105,12 +128,12 @@ def target_bar(ax, *, x0: float, x1: float, y: float, h: float,
     own length, and a negative month fills nothing) — the number
     beside the bar carries the truth, overshoot included.
     """
-    try:
-        pct_v = float(pct)
-    except (TypeError, ValueError):
-        pct_v = float("nan")
-    if not math.isfinite(pct_v):
-        pct_v = 0.0
+    x0, x1, y, h = (_coord(x0), _coord(x1, 1.0),
+                    _coord(y), _coord(h, 0.05))
+    pct_v = _num(pct)
+    pct_v = pct_v if pct_v is not None else 0.0
+    tick_label = tick_label[:64] if isinstance(tick_label, str) \
+        else ""
     frac = max(0.0, min(1.0, pct_v / 100.0))
     ax.add_patch(Rectangle((x0, y), x1 - x0, h,
                            facecolor=EDGE, edgecolor="none"))

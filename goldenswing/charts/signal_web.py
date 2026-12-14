@@ -100,6 +100,7 @@ from __future__ import annotations
 
 import html
 import math
+import numbers
 import re
 from pathlib import Path
 
@@ -151,15 +152,41 @@ OUTCOMES = {
 VERDICT_MIN_EXP = 0.5
 VERDICT_MIN_WIN_RATE = 0.5
 VERDICT_MIN_PF = 1.5
+#: A finished trade beyond +/-100R is corrupt data, not a result
+#: (1e9R earned TAKE). String/bool R is likewise absent.
+MAX_ABS_R = 100.0
+#: Intake/display bounds: an unbounded candidate list froze the
+#: page build and the rendered table.
+MAX_CANDIDATES = 100_000
+MAX_GROUP_ROWS = 2_000
+MAX_COUNT = 10_000_000
+_FINISHED = ("target", "stop", "timeout", "invalidation")
 
 
-def _ts_of(index_value) -> int:
-    """Unix seconds for a bar timestamp (LWC time)."""
+def _exact(value):
+    """Exact finite float or None: bool/str/bytes, 10**400 and
+    absurd magnitudes are absent, never a measurement."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
     try:
-        return int(index_value.timestamp())
-    except Exception:  # noqa: BLE001 — a non-timestamp index is
-        # already an int; the fallback keeps the chart rendering
-        return int(index_value)
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _ts_of(index_value):
+    """Unix seconds for a bar timestamp (LWC time), or None for
+    bool/string/huge junk — int(True)=1 drew a 1970 bar."""
+    if isinstance(index_value, bool):
+        return None
+    try:
+        ts = int(index_value.timestamp())
+    except Exception:  # noqa: BLE001 — maybe already epoch seconds
+        if not isinstance(index_value, numbers.Integral):
+            return None
+        ts = int(index_value)
+    return ts if 0 <= ts <= 4_102_444_800 else None
 
 
 def _wilder_atr(frame) -> float:
@@ -192,31 +219,72 @@ def _fib_from_swings(h1_frame):
 
 
 def _chart_tf_model(frame, *, tf: str) -> dict:
-    """Bars + volume + RSI(14) for one timeframe's chart."""
-    bars, times, rsi = [], [], []
-    if frame is not None and len(frame):
-        tail = frame.iloc[-MAX_BARS:]
-        for ts, row in tail.iterrows():
+    """Bars + volume + RSI(14) for one timeframe's chart.
+
+    RSI is computed on the CLEANED bars' closes and timestamped
+    with their times: computing it on raw closes while bars were
+    deduped/corrupt-dropped misaligned every RSI point and could
+    emit duplicate times LWC throws on."""
+    bars = []
+    try:
+        tail = frame.iloc[-MAX_BARS:] if frame is not None \
+            and len(frame) else None
+    except Exception:  # noqa: BLE001 — junk frame, no bars
+        tail = None
+    if tail is not None:
+        try:
+            rows = list(tail.iterrows())
+        except Exception:  # noqa: BLE001
+            rows = []
+        for ts, row in rows:
             t = _ts_of(ts)
-            times.append(t)
+            if t is None:
+                continue
+            try:
+                vals = [_exact(row[k]) for k in
+                        ("open", "high", "low", "close")]
+                vol = _exact(row.get("volume", 0.0))
+            except Exception:  # noqa: BLE001, S112 — corrupt bar
+                continue
+            if any(v is None for v in vals):
+                continue
             bars.append({
-                "time": t,
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
-                "volume": float(row.get("volume", 0.0) or 0.0),
+                "time": t, "open": vals[0], "high": vals[1],
+                "low": vals[2], "close": vals[3],
+                "volume": vol if vol is not None and vol > 0 else 0.0,
             })
-    if frame is not None and len(frame) > RSI_PERIOD:
-        closes = frame["close"].to_numpy(dtype=float)[-MAX_BARS:]
-        values = rsi_wilder(closes, RSI_PERIOD)
-        rsi = [{"time": int(t), "value": round(float(v), 1)}
-               for t, v in zip(times[-len(values):], values)
-               if math.isfinite(v)]
     bars = clean_bar_dicts(bars)
+    rsi = []
+    if len(bars) > RSI_PERIOD:
+        try:
+            closes = [b["close"] for b in bars]
+            values = rsi_wilder(closes, RSI_PERIOD)
+            rsi = [{"time": b["time"], "value": round(float(v), 1)}
+                   for b, v in zip(bars[-len(values):], values)
+                   if _exact(v) is not None]
+        except Exception:  # noqa: BLE001 — no RSI measured
+            rsi = []
     return {"tf": tf, "bars": bars, "rsi": rsi,
             "last_close": bars[-1]["close"] if bars else None,
             "last_time": bars[-1]["time"] if bars else None}
+
+
+def _frame_of(frames, tf):
+    """A usable frame or None: junk frames dict / junk frame
+    values degrade to the named absence, never crash the model."""
+    if not isinstance(frames, dict):
+        return None
+    frame = frames.get(tf)
+    if frame is None or not hasattr(frame, "iloc") \
+            or not hasattr(frame, "columns"):
+        return None
+    try:
+        if not {"open", "high", "low", "close"} <= set(frame.columns):
+            return None
+        len(frame)
+    except Exception:  # noqa: BLE001
+        return None
+    return frame
 
 
 def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
@@ -232,30 +300,29 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     ``build_signal_web_from_export``). No row is invented, no
     number re-rounded.
     """
-    rows = [dict(c) for c in (candidates or [])
-            if isinstance(c, dict)]
+    rows = [dict(c) for c in candidates[:MAX_CANDIDATES]
+            if isinstance(c, dict)] \
+        if isinstance(candidates, (list, tuple)) else []
     # Corrupt numerics are absent, never a verdict: a NaN r rendered
     # "+nanR" and an inf r earned TAKE (web2 lane). Non-finite
     # fields sanitize to None; rows whose r is corrupt are excluded
     # from the finished-trade math and counted, never judged.
     for c in rows:
         for key in ("entry", "stop", "target", "atr", "r"):
-            v = c.get(key)
-            if isinstance(v, bool):
-                c[key] = None
-                continue
-            try:
-                fv = float(v)
-            except (TypeError, ValueError):
-                c[key] = None
-                continue
-            c[key] = fv if math.isfinite(fv) else None
+            c[key] = _exact(c.get(key))
+        if c["r"] is not None and abs(c["r"]) > MAX_ABS_R:
+            c["r"] = None  # absurd R is corrupt, never a verdict
     rows.sort(key=lambda c: str(c.get("time", "")))
-    closed = [c for c in rows if c.get("reason") != "open"
+    # Only a KNOWN finished reason closes a trade: an unknown /
+    # missing reason with a fat r earned TAKE while appearing in
+    # no outcome group — judged nowhere, counted everywhere.
+    closed = [c for c in rows if c.get("reason") in _FINISHED
               and c.get("r") is not None]
-    corrupt_closed = sum(1 for c in rows
-                         if c.get("reason") != "open"
-                         and c.get("r") is None)
+    corrupt_closed = sum(
+        1 for c in rows
+        if c.get("reason") != "open"
+        and (c.get("reason") not in _FINISHED
+             or c.get("r") is None))
     n = len(closed)
     wins = [c for c in closed if c["r"] > 0]
     gross_win = sum(c["r"] for c in wins)
@@ -263,18 +330,19 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     total_r = sum(c["r"] for c in closed)
     exp = total_r / n if n else 0.0
     win_rate = len(wins) / n if n else 0.0
-    pf = gross_win / gross_loss if gross_loss > 0 else (
-        float("inf") if gross_win > 0 else 0.0)
+    # No losing trade: PF is undefined (None), never inf — inf
+    # rode the model and rendered as a measured infinity.
+    pf = gross_win / gross_loss if gross_loss > 0 else None
     verdict = ("TAKE" if (n >= 10 and exp >= VERDICT_MIN_EXP
                           and win_rate >= VERDICT_MIN_WIN_RATE
-                          and pf >= VERDICT_MIN_PF)
+                          and (pf is None or pf >= VERDICT_MIN_PF))
                else "HOLD")
     if verdict == "TAKE":
         verdict_line = (
             f"This route earns on the replay: {n} finished trades, "
             f"{len(wins)} winners, +{total_r:.2f}R in total — "
             f"+{exp:.2f}R per trade on average, {win_rate:.0%} winners, "
-            + ("no losing trade." if math.isinf(pf)
+            + ("no losing trade." if pf is None
                else f"{pf:.2f}R banked for every 1R lost."))
     elif n == 0:
         verdict_line = ("No finished trade to judge the route on — "
@@ -308,24 +376,33 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             "count": len(members),
             "total_r": sum(c["r"] for c in members
                            if c.get("r") is not None),
-            "candidates": members,
+            "candidates": members[-MAX_GROUP_ROWS:],
         })
     # Status hub: each timeframe's own measured state, from its own
     # bars — trend from its own swings, regime from its own ATR.
     hub = []
     for tf in ("H1", "M15", "M30", "H4", "D1"):
-        frame = (frames or {}).get(tf)
+        frame = _frame_of(frames, tf)
         if frame is None or not len(frame):
             hub.append({"tf": tf, "available": False,
                         "reason": "no bars in this export"})
             continue
-        st = mtf_state(frame, tf=tf)
+        try:
+            st = mtf_state(frame, tf=tf)
+            last_close = _exact(frame["close"].iloc[-1])
+            atr = _exact(_wilder_atr(frame))
+            if not isinstance(st, dict) or last_close is None:
+                raise ValueError("unmeasurable frame")
+        except Exception:  # noqa: BLE001 — named absence
+            hub.append({"tf": tf, "available": False,
+                        "reason": "bars not measurable"})
+            continue
         hub.append({
             "tf": tf, "available": True,
             "trend": st.get("trend", "unknown"),
             "regime": st.get("regime", "unknown"),
-            "last_close": float(frame["close"].iloc[-1]),
-            "atr": _wilder_atr(frame),
+            "last_close": last_close,
+            "atr": atr,
             "last_ts": st.get("last_ts"),
             "bars": len(frame),
         })
@@ -338,31 +415,57 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     # never conflated.
     try:
         from ..live.tf_reader import TFReader
-        reader_state = TFReader(frames or {}).summary()
+        reader_state = TFReader(
+            frames if isinstance(frames, dict) else {}).summary()
     except Exception as exc:  # noqa: BLE001 — honest failure line
         reader_state = {"available": False, "per_tf": {},
                         "majority": 0, "votes": {1: 0, -1: 0},
                         "line": f"reader: read failed "
                                 f"({type(exc).__name__}: {exc})"}
-    h1 = (frames or {}).get("H1")
-    fib, fib_note = ([], "no H1 bars to anchor a fib on") \
-        if h1 is None or not len(h1) else _fib_from_swings(h1)
+    h1 = _frame_of(frames, "H1")
+    try:
+        fib, fib_note = ([], "no H1 bars to anchor a fib on") \
+            if h1 is None or not len(h1) else _fib_from_swings(h1)
+    except Exception:  # noqa: BLE001
+        fib, fib_note = [], "fib not measurable on these bars"
+    fib = [(f, p) for f, p in fib
+           if _exact(f) is not None and _exact(p) is not None] \
+        if isinstance(fib, (list, tuple)) else []
     rsi_last = None
-    if h1 is not None and len(h1) > RSI_PERIOD:
-        rsi_last = round(float(rsi_wilder(
-            h1["close"].to_numpy(dtype=float), RSI_PERIOD)[-1]), 1)
+    h1_chart = _chart_tf_model(h1, tf="H1") if h1 is not None else None
+    if h1_chart and h1_chart["rsi"]:
+        rsi_last = h1_chart["rsi"][-1]["value"]
     # Named session levels on the H1 chart, measured on H1's own
     # bars (the terminal's reference set: candles, named levels,
     # the expected path — nothing else rides by default).
     workspace = None
     if h1 is not None and len(h1):
-        workspace = measure_workspace(h1)
-    charts = {tf: _chart_tf_model((frames or {}).get(tf), tf=tf)
-              for tf in CHART_TFS
-              if (frames or {}).get(tf) is not None}
-    as_of = as_of or (str((frames or {}).get("M5", h1).index[-1])
-                      if (frames or {}).get("M5") is not None
-                      or h1 is not None else "")
+        try:
+            workspace = measure_workspace(h1)
+        except Exception:  # noqa: BLE001
+            workspace = None
+    if not isinstance(workspace, dict):
+        workspace = None
+    charts = {}
+    for tf in CHART_TFS:
+        frame = _frame_of(frames, tf)
+        if frame is not None:
+            charts[tf] = h1_chart if tf == "H1" and h1_chart \
+                else _chart_tf_model(frame, tf=tf)
+    if not as_of:
+        m5 = _frame_of(frames, "M5")
+        src = m5 if m5 is not None and len(m5) else h1
+        try:
+            as_of = str(src.index[-1]) if src is not None \
+                and len(src) else ""
+        except Exception:  # noqa: BLE001
+            as_of = ""
+    h1_atr = None
+    if h1 is not None and len(h1):
+        try:
+            h1_atr = _exact(_wilder_atr(h1))
+        except Exception:  # noqa: BLE001
+            h1_atr = None
     return {
         "symbol": symbol, "playbook": playbook, "as_of": as_of,
         "verdict": verdict, "verdict_line": verdict_line,
@@ -371,21 +474,23 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
                     "profit_factor": pf},
         "groups": groups,
         "r_sequence": [c["r"] for c in rows
-                       if c.get("r") is not None],
+                       if c.get("r") is not None][-5000:],
         "hub": hub,
         "reader_line": (reader_state or {}).get("line")
         or "reader: not measured in this export",
-        "h1": {"atr": _wilder_atr(h1) if h1 is not None and len(h1)
-               else None,
+        "h1": {"atr": h1_atr,
                "rsi": rsi_last,
-               "last_close": float(h1["close"].iloc[-1])
-               if h1 is not None and len(h1) else None},
+               "last_close": h1_chart["last_close"]
+               if h1_chart else None},
         "fib": [{"frac": f, "price": p} for f, p in fib],
         "fib_note": fib_note,
-        "session_levels": (workspace or {}).get("session_levels", [])
+        "session_levels": [lv for lv in
+                           (workspace or {}).get("session_levels")
+                           or [] if isinstance(lv, dict)]
         if workspace else [],
         "expected_path": (workspace or {}).get("expected_path")
-        if workspace else None,
+        if workspace and isinstance(
+            workspace.get("expected_path"), dict) else None,
         "charts": charts,
         "candidate_count": len(rows),
         # The Paul reader's evidence (live/reader_surface.py model),
@@ -744,15 +849,20 @@ function drawChart(tf){
   }
   fibLines=[];
   if(tf==='H1'){
-    (MODEL.fib||[]).forEach(f=>{
+    (MODEL.fib||[]).forEach(f=>{ if(!f||!isFinite(f.price)) return;
       const lbl=f.frac===1.2?'1.2 ext':String(f.frac);
       fibLines.push(candle.createPriceLine({price:f.price,color:'#f0b90b',lineWidth:1,
         lineStyle:2,title:'fib '+lbl}));
     });
     (MODEL.session_levels||[]).forEach(l=>{
-      const col=l.label&&/high/i.test(l.label)?'#ef5350':'#34c487';
-      fibLines.push(candle.createPriceLine({price:l.price,color:col,lineWidth:1,
-        lineStyle:0,title:(l.label||'level')+' '+Number(l.price).toFixed(2)}));
+      if(!l) return;
+      [[l.high,l.label_high,'#ef5350'],[l.low,l.label_low,'#34c487']]
+      .forEach(([price,label,col])=>{
+        if(typeof price!=='number'||!isFinite(price)) return;
+        fibLines.push(candle.createPriceLine({price:price,color:col,
+          lineWidth:1,lineStyle:0,
+          title:(label||'level')+' '+price.toFixed(2)}));
+      });
     });
   }
   chart.timeScale().fitContent();
@@ -815,21 +925,21 @@ def _evidence_section(model: dict) -> str:
 
 
 def _num(value, default=0.0) -> float:
-    if isinstance(value, bool):
-        return default
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        return default
-    return v if math.isfinite(v) else default
+    v = _exact(value)
+    return default if v is None else v
 
 
 def _count(value) -> int:
-    return max(0, int(_num(value)))
+    """A display count, capped: 1e18 / 10**400 rendered as a
+    measured count (and overflowed float())."""
+    v = _exact(value)
+    if v is None:
+        return 0
+    return max(0, min(MAX_COUNT, int(v)))
 
 
 def _rows(value) -> list:
-    return [r for r in value if isinstance(r, dict)] \
+    return [r for r in value[:5000] if isinstance(r, dict)] \
         if isinstance(value, (list, tuple)) else []
 
 
@@ -871,7 +981,7 @@ def _outcome_bars(model: dict) -> str:
         rows.append(
             f"<div class=\"row\"><span>{_esc(g.get('title'))}</span>"
             f"<span class=\"bar\"><i style=\"width:{pct:.0f}%;"
-            f"background:{colors.get(g.get('code'), '#9aa3b2')}\"></i></span>"
+            f"background:{colors.get(g.get('code') if isinstance(g.get('code'), str) else '', '#9aa3b2')}\"></i></span>"
             f"<span class=\"n\">{_count(g.get('count'))}</span></div>")
     return ("<div class=\"mut\" style=\"margin-top:14px\">Outcomes — "
             "share of all trades</div>" + "\n".join(rows))
@@ -897,6 +1007,7 @@ def _group_cards(model: dict) -> str:
 
 def _cand_rows(model: dict) -> str:
     out = []
+    emitted = 0
     for g in _rows(model.get("groups")):
         code = _esc(g.get("code"))
         out.append(
@@ -905,6 +1016,9 @@ def _cand_rows(model: dict) -> str:
             f"{_count(g.get('count'))} trade(s) · "
             f"{_esc(g.get('meaning'))}</td></tr>")
         for c in _rows(g.get("candidates")):
+            if emitted >= MAX_GROUP_ROWS:
+                break
+            emitted += 1
             r = _num(c.get("r"))
             cls = "up" if r >= 0 else "dn"
             out.append(
@@ -943,7 +1057,8 @@ def _reader_section(model: dict) -> str:
                if isinstance(band, (list, tuple)) and band else "—")
         bias_cls = ("up" if r.get("bias_word") == "long"
                     else "dn" if r.get("bias_word") == "short" else "")
-        state = r.get("state")
+        state = r.get("state") if isinstance(
+            r.get("state"), str) else None
         rows.append(
             f"<tr><td>{_esc(r.get('tf'))}</td>"
             f"<td class=\"{bias_cls}\">{_esc(r.get('bias_word'))}</td>"
@@ -1007,7 +1122,8 @@ def _coverage_section(model: dict) -> str:
     total = sum(_count(s.get("candidates")) for s in sessions)
     finished = sum(_count(s.get("finished")) for s in sessions)
     canonical = [s for s in sessions
-                 if s.get("session") in _SESSION_COLORS
+                 if isinstance(s.get("session"), str)
+                 and s.get("session") in _SESSION_COLORS
                  and s.get("session") != "unknown"]
     present_canonical = sum(1 for s in canonical
                             if s.get("present"))
@@ -1074,7 +1190,9 @@ def _coverage_section(model: dict) -> str:
     segs, legend = [], []
     for s in present:
         share = 100.0 * s["candidates"] / total if total else 0.0
-        color = _SESSION_COLORS.get(s["session"], "#9aa3b2")
+        color = _SESSION_COLORS.get(
+            s["session"] if isinstance(s.get("session"), str)
+            else "", "#9aa3b2")
         segs.append(
             f'<i style="width:{share:.1f}%;background:{color}" '
             f'title="{html.escape(s["plain"])}: '
@@ -1156,8 +1274,8 @@ def build_signal_web_page(model) -> str:
     as_of = _esc(model.get("as_of"))
     exp = _num(s.get("expectancy"))
     total_r = _num(s.get("total_r"))
-    pf = s.get("profit_factor")
-    pf_text = "∞" if pf == float("inf") else f"{_num(pf):.2f}"
+    pf = _exact(s.get("profit_factor"))
+    pf_text = "—" if pf is None else f"{pf:.2f}"
     levels = model.get("session_levels")
     fib_note = ("Fib 0–1.2 " + _esc(model.get("fib_note"))
                 if model.get("fib") else "No fib: " +
@@ -1313,4 +1431,5 @@ if __name__ == "__main__":
     print(f"wrote {path}")
     print(f"verdict {model['verdict']}: n={s['n']} wins={s['wins']} "
           f"totalR={s['total_r']:+.2f} exp={s['expectancy']:+.3f} "
-          f"PF={s['profit_factor']:.2f}")
+          f"PF={s['profit_factor']:.2f}"
+          if s['profit_factor'] is not None else "PF=—")

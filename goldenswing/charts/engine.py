@@ -55,10 +55,10 @@ import matplotlib
 
 matplotlib.use("Agg")
 
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
-from matplotlib.patches import Rectangle  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.patches import Rectangle
 
 from ..heikin_ashi import heikin_ashi_frame
 from ..reader import session_timeframes as sessions  # Step 3: DST-aware authority (was fixed-UTC sessions)
@@ -91,13 +91,116 @@ _DPI = 100
 _SIGNAL_FIGSIZE = (12, 15)   # phone-first alert chart -> 1200x1500 px
 
 def _fin(x):
-    if isinstance(x, bool) or x is None:
+    """Finite non-bool, non-string float, else None (a string
+    price and a 10**400 int are corrupt, not levels)."""
+    if isinstance(x, bool) or x is None \
+            or isinstance(x, (str, bytes)):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if math.isfinite(v) else None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _price(x):
+    v = _fin(x)
+    return v if v is not None and v > 0 else None
+
+
+def _direction(x):
+    """Exactly +/-1, else 0 (FLAT — never a fabricated side)."""
+    if isinstance(x, (bool, str, bytes)):
+        return 0
+    try:
+        v = int(x)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return v if v == x and v in (1, -1) else 0
+
+
+def _text(x, cap=256):
+    return x[:cap] if isinstance(x, str) else ""
+
+
+def _window(x, default, *, lo=1, hi=10000):
+    """Exact bounded window/margin; window=0 is junk, never
+    "the whole frame" (iloc[-0:] silently was)."""
+    if isinstance(x, (bool, str, bytes)):
+        return default
+    try:
+        v = int(x)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if v == x and lo <= v <= hi else default
+
+
+def _col_array(view, col):
+    """One price column as floats, corrupt reads as NaN:
+    duplicate columns, string/bool dtypes, non-finite and
+    absurd magnitudes never compute."""
+    cols = list(getattr(view, "columns", []))
+    if cols.count(col) != 1:
+        return None
+    series = view[col]
+    if series.dtype == object or str(series.dtype) == "bool":
+        return np.full(len(view), np.nan)
+    v = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+    return np.where(np.isfinite(v) & (v > 0) & (v < 1e15), v, np.nan)
+
+
+def _ohlc(view):
+    """(o, h, l, c) arrays with impossible bars masked NaN, or
+    None when the frame has no usable OHLC columns."""
+    arrs = [_col_array(view, c)
+            for c in ("open", "high", "low", "close")]
+    if any(a is None for a in arrs):
+        return None
+    o, h, l, c = arrs
+    sound = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
+             & np.isfinite(c) & (h >= np.maximum(o, c))
+             & (l <= np.minimum(o, c)))
+    return tuple(np.where(sound, a, np.nan) for a in arrs)
+
+
+def _frame_usable(frame) -> bool:
+    """At least one bar that could have traded."""
+    if frame is None or not hasattr(frame, "columns") \
+            or len(frame) == 0:
+        return False
+    arrs = _ohlc(frame)
+    return arrs is not None and bool(np.isfinite(arrs[3]).any())
+
+
+def _sound_bounds(view):
+    """(lo, hi) from sound bars only, else None."""
+    arrs = _ohlc(view)
+    if arrs is None:
+        return None
+    lows = arrs[2][np.isfinite(arrs[2])]
+    highs = arrs[1][np.isfinite(arrs[1])]
+    if len(lows) == 0 or len(highs) == 0:
+        return None
+    return float(lows.min()), float(highs.max())
+
+
+def _volume_array(view):
+    cols = list(getattr(view, "columns", []))
+    for col in ("volume", "tick_volume", "real_volume"):
+        if cols.count(col) != 1:
+            continue
+        series = view[col]
+        if series.dtype == object \
+                or str(series.dtype) == "bool":
+            return None
+        v = pd.to_numeric(series, errors="coerce") \
+            .to_numpy(dtype=float)
+        v = np.where(np.isfinite(v) & (v >= 0) & (v < 1e15),
+                     v, np.nan)
+        if np.isfinite(v).any() and float(np.nanmax(v)) > 0:
+            return v
+        return None
+    return None
 
 
 _THEMES = {
@@ -127,7 +230,7 @@ class ForecastNote:
     def line(self) -> str | None:
         parts = []
         if isinstance(self.text, str) and self.text:
-            parts.append(self.text)
+            parts.append(self.text[:512])
         prob = _fin(self.prob_direction)
         if prob is not None and 0.0 <= prob <= 1.0:
             parts.append(f"P(move) {prob:.2f}")
@@ -156,17 +259,17 @@ def _swing_labels(points, kind: str) -> list[tuple[int, float, str]]:
         points, (list, tuple)) else ())
         if isinstance(getattr(p, "index", None), int)
         and not isinstance(p.index, bool) and p.index >= 0
-        and _fin(getattr(p, "price", None)) is not None
-        and p.price > 0]
+        and _price(getattr(p, "price", None)) is not None]
     for p in sorted(clean, key=lambda q: q.index):
+        price = _price(p.price)
         if prev is None:
             lab = "H" if kind == "high" else "L"
         elif kind == "high":
-            lab = "HH" if p.price > prev else "LH"
+            lab = "HH" if price > prev else "LH"
         else:
-            lab = "HL" if p.price > prev else "LL"
-        out.append((p.index, p.price, lab))
-        prev = p.price
+            lab = "HL" if price > prev else "LL"
+        out.append((p.index, price, lab))
+        prev = price
     return out
 
 
@@ -196,7 +299,16 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                              margin=margin, instrument=instrument,
                              timeframe=timeframe, mode=mode)
     theme = _THEMES[style]
-    sig_i = state.index
+    window = _window(window, 120)
+    margin = _window(margin, 12, lo=0, hi=100)
+    instrument = _text(instrument, 32) or "XAUUSD"
+    timeframe = _text(timeframe, 32) or "H1"
+    if not _frame_usable(df):
+        raise ValueError("chart frame has no usable bars")
+    sig_i = getattr(state, "index", None)
+    if isinstance(sig_i, bool) or not isinstance(sig_i, int) \
+            or not 0 <= sig_i < len(df):
+        raise ValueError("state index is outside the frame")
     start = max(0, sig_i - window + 1)
     end = sig_i + 1                       # bars drawn: [start, sig_i]
     x_lo, x_hi = start - 0.6, sig_i + margin + 0.4
@@ -218,7 +330,10 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     # ---------- session shading (killzones) -------------------------------
     run_start = None
     for i in range(start, end):
-        _name, kz = sessions.session_of(ts[i])
+        try:
+            _name, kz = sessions.session_of(ts[i])
+        except Exception:
+            kz = None
         if kz and run_start is None:
             run_start = i
         if (not kz or i == end - 1) and run_start is not None:
@@ -230,8 +345,9 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
             run_start = None
 
     # ---------- premium / discount --------------------------------------
-    rh, rl = state.range_high, state.range_low
-    if np.isfinite(rh) and np.isfinite(rl) and rh > rl:
+    rh = _price(getattr(state, "range_high", None))
+    rl = _price(getattr(state, "range_low", None))
+    if rh is not None and rl is not None and rh > rl:
         eq = 0.5 * (rh + rl)
         ax.axhspan(eq, rh, color="#ef5350", alpha=0.045, zorder=0)
         ax.axhspan(rl, eq, color="#26a69a", alpha=0.045, zorder=0)
@@ -244,17 +360,18 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
         ax.text(x_lo + 0.4, rl, " DISCOUNT", va="bottom", fontsize=7.5,
                 color="#26a69a", alpha=0.8)
 
-    o = view["open"].to_numpy(dtype=float)
-    h = view["high"].to_numpy(dtype=float)
-    l = view["low"].to_numpy(dtype=float)  # noqa: E741
-    c = view["close"].to_numpy(dtype=float)
+    o, h, l, c = _ohlc(view)
     xs = np.arange(start, end, dtype=float)
 
     # ---------- Ichimoku cloud + Bollinger (feature history) -------------
-    if features is not None:
+    if isinstance(features, (list, tuple)):
         fwin = features[start:end]
-        ct = np.array([f.ichimoku.cloud_top for f in fwin], dtype=float)
-        cb = np.array([f.ichimoku.cloud_bottom for f in fwin], dtype=float)
+        ct = np.array([_fin(getattr(getattr(f, "ichimoku", None),
+                                     "cloud_top", None))
+                       or np.nan for f in fwin], dtype=float)
+        cb = np.array([_fin(getattr(getattr(f, "ichimoku", None),
+                                     "cloud_bottom", None))
+                       or np.nan for f in fwin], dtype=float)
         ok = np.isfinite(ct) & np.isfinite(cb)
         if ok.sum() > 1:
             ax.fill_between(xs[ok], cb[ok], ct[ok],
@@ -265,9 +382,15 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                             where=ct[ok] < cb[ok],
                             color="#ef5350", alpha=0.10, zorder=1,
                             interpolate=True)
-        bu = np.array([f.bollinger.upper for f in fwin], dtype=float)
-        bm = np.array([f.bollinger.mid for f in fwin], dtype=float)
-        bl = np.array([f.bollinger.lower for f in fwin], dtype=float)
+        bu = np.array([_fin(getattr(getattr(f, "bollinger", None),
+                                     "upper", None))
+                       or np.nan for f in fwin], dtype=float)
+        bm = np.array([_fin(getattr(getattr(f, "bollinger", None),
+                                     "mid", None))
+                       or np.nan for f in fwin], dtype=float)
+        bl = np.array([_fin(getattr(getattr(f, "bollinger", None),
+                                     "lower", None))
+                       or np.nan for f in fwin], dtype=float)
         for arr, ls in ((bu, "-"), (bm, ":"), (bl, "-")):
             okb = np.isfinite(arr)
             if okb.sum() > 1:
@@ -281,44 +404,70 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     # A study shows the zones NEAR the decision price: at most
     # _ZONE_CAP_FVG / _ZONE_CAP_OB, nearest first. The state
     # itself is untouched — this is a drawing rule, not a read.
-    for g in sorted(state.active_fvgs,
-                    key=lambda z: abs(z.midpoint - state.close))[
-                        :_ZONE_CAP_FVG]:
+    def _zones(attr):
+        items = getattr(state, attr, None)
+        if not isinstance(items, (list, tuple)):
+            return []
+        out = []
+        close_v = _price(getattr(state, "close", None))
+        for z in items[:2000]:
+            top = _price(getattr(z, "top", None))
+            bottom = _price(getattr(z, "bottom", None))
+            created = getattr(z, "created_at", None)
+            if top is None or bottom is None or top < bottom \
+                    or not _direction(getattr(z, "direction", None)) \
+                    or isinstance(created, bool) \
+                    or not isinstance(created, int) \
+                    or not 0 <= created < 10 ** 9:
+                continue
+            mid = _price(getattr(z, "midpoint", None)) \
+                or 0.5 * (top + bottom)
+            out.append((abs(mid - close_v)
+                        if close_v is not None else 0.0,
+                        z, top, bottom, mid, created))
+        out.sort(key=lambda x: x[0])
+        return out
+
+    for _dist, g, top, bottom, mid, created in \
+            _zones("active_fvgs")[:_ZONE_CAP_FVG]:
         col = theme["up"] if g.direction == 1 else theme["down"]
         ax.add_patch(Rectangle(
-            (max(g.created_at, start) - 0.5, g.bottom),
-            x_hi - max(g.created_at, start), g.top - g.bottom,
+            (max(created, start) - 0.5, bottom),
+            x_hi - max(created, start), top - bottom,
             facecolor=col, alpha=0.16, edgecolor=col, linewidth=0.6,
             zorder=1))
-        ax.text(x_hi - 0.3, g.midpoint, "FVG ", ha="right", va="center",
+        ax.text(x_hi - 0.3, mid, "FVG ", ha="right", va="center",
                 fontsize=7.5, color=col)
-    for ob in sorted(state.active_obs,
-                     key=lambda z: abs(0.5 * (z.top + z.bottom)
-                                       - state.close))[
-                        :_ZONE_CAP_OB]:
+    for _dist, ob, top, bottom, mid, created in \
+            _zones("active_obs")[:_ZONE_CAP_OB]:
         col = theme["up"] if ob.direction == 1 else theme["down"]
         ax.add_patch(Rectangle(
-            (max(ob.created_at, start) - 0.5, ob.bottom),
-            x_hi - max(ob.created_at, start), ob.top - ob.bottom,
+            (max(created, start) - 0.5, bottom),
+            x_hi - max(created, start), top - bottom,
             facecolor=col, alpha=0.07, edgecolor=col, linewidth=1.1,
             zorder=1))
-        ax.text(x_hi - 0.3, 0.5 * (ob.top + ob.bottom), "OB ", ha="right",
+        ax.text(x_hi - 0.3, mid, "OB ", ha="right",
                 va="center", fontsize=7.5, color=col)
 
     # ---------- candles / line -------------------------------------------
     if style == "line":
-        ax.fill_between(xs, c, l.min(), color="#2962ff", alpha=0.07,
-                        zorder=2)
+        finite_l = l[np.isfinite(l)]
+        ax.fill_between(xs, c,
+                        float(finite_l.min()) if len(finite_l) else 0.0,
+                        color="#2962ff", alpha=0.07, zorder=2)
         ax.plot(xs, c, color="#2962ff", linewidth=1.6, zorder=4)
     else:
         if style == "heikin_ashi":
             ha = heikin_ashi(view)
-            bo, bh, bl, bc = (ha[k].to_numpy(dtype=float)
-                              for k in ("open", "high", "low", "close"))
+            ha_arrs = _ohlc(ha) if hasattr(ha, "columns") else None
+            bo, bh, bl, bc = ha_arrs if ha_arrs is not None \
+                else (o, h, l, c)
         else:
             bo, bh, bl, bc = o, h, l, c
         alpha = theme["candle_alpha"]
         for i in range(len(xs)):
+            if not np.isfinite(bc[i]):
+                continue  # impossible/corrupt bar: absent
             up = bc[i] >= bo[i]
             col = theme["up"] if up else theme["down"]
             ax.plot([xs[i], xs[i]], [bl[i], bh[i]], color=col,
@@ -330,18 +479,20 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                 facecolor=col, edgecolor=col, alpha=alpha, zorder=3))
 
     # ---------- volume -----------------------------------------------------
-    if "volume" in view.columns:
-        vol = view["volume"].to_numpy(dtype=float)
+    vol = _volume_array(view)
+    if vol is not None:
         vcol = [theme["up"] if cc >= oo else theme["down"]
                 for oo, cc in zip(o, c)]
-        axv.bar(xs, vol, width=0.64, color=vcol,
+        axv.bar(xs, np.nan_to_num(vol), width=0.64, color=vcol,
                 alpha=0.75 if style != "blueprint" else 0.45)
         axv.set_ylabel("Vol", fontsize=8, color=theme["text"])
-        axv.set_ylim(0, (np.nanmax(vol) * 1.15) if len(vol) else 1.0)
+        axv.set_ylim(0, float(np.nanmax(vol)) * 1.15)
 
     # ---------- swings --------------------------------------------------
-    for pts, kind in ((state.recent_swing_highs, "high"),
-                      (state.recent_swing_lows, "low")):
+    for pts, kind in ((getattr(state, "recent_swing_highs", None),
+                       "high"),
+                      (getattr(state, "recent_swing_lows", None),
+                       "low")):
         for idx, price, lab in _swing_labels(pts, kind):
             if not (start <= idx <= sig_i):
                 continue
@@ -355,82 +506,134 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                         zorder=5)
 
     # ---------- liquidity pools -----------------------------------------
-    for p in state.pools_above:
-        ax.axhline(p.price, color="#e08a00", linewidth=1.0,
-                   linestyle=(0, (6, 3)), alpha=0.85, zorder=2)
-        ax.text(x_lo + 0.4, p.price,
-                f" BSL {_fmt(p.price)} x{p.strength}", va="bottom",
-                fontsize=7.5, color="#e08a00")
-    for p in state.pools_below:
-        ax.axhline(p.price, color="#00838f", linewidth=1.0,
-                   linestyle=(0, (6, 3)), alpha=0.85, zorder=2)
-        ax.text(x_lo + 0.4, p.price,
-                f" SSL {_fmt(p.price)} x{p.strength}", va="top",
-                fontsize=7.5, color="#00838f")
+    for attr, col, tag, va in (
+            ("pools_above", "#e08a00", "BSL", "bottom"),
+            ("pools_below", "#00838f", "SSL", "top")):
+        items = getattr(state, attr, None)
+        if not isinstance(items, (list, tuple)):
+            continue
+        for pool in items[:64]:
+            price = _price(getattr(pool, "price", None))
+            strength = getattr(pool, "strength", None)
+            if price is None or isinstance(strength, bool) \
+                    or not isinstance(strength, int) \
+                    or not 0 <= strength < 10 ** 6:
+                continue
+            ax.axhline(price, color=col, linewidth=1.0,
+                       linestyle=(0, (6, 3)), alpha=0.85, zorder=2)
+            ax.text(x_lo + 0.4, price,
+                    f" {tag} {_fmt(price)} x{strength}", va=va,
+                    fontsize=7.5, color=col)
 
     # ---------- trendlines ------------------------------------------------
     fs = getattr(state, "features", None)
     if fs is not None:
-        for line in fs.trendlines.active:
-            xa = max(start, line.anchor1_index)
-            xb = sig_i + margin
-            col = "#7e57c2" if line.direction == 1 else "#5c6bc0"
-            ax.plot([xa, xb], [line.price_at(xa), line.price_at(xb)],
-                    color=col, linewidth=1.2,
-                    linestyle="-" if line.state == "ACTIVE" else (0, (5, 3)),
-                    alpha=0.9, zorder=2)
+        trendlines = getattr(getattr(fs, "trendlines", None),
+                             "active", None)
+        if isinstance(trendlines, (list, tuple)):
+            for line in trendlines[:64]:
+                anchor = getattr(line, "anchor1_index", None)
+                if isinstance(anchor, bool) \
+                        or not isinstance(anchor, int):
+                    continue
+                xa = max(start, anchor)
+                xb = sig_i + margin
+                try:
+                    ya = _price(line.price_at(xa))
+                    yb = _price(line.price_at(xb))
+                except Exception:
+                    continue
+                if ya is None or yb is None:
+                    continue
+                col = "#7e57c2" if _direction(
+                    getattr(line, "direction", None)) == 1 \
+                    else "#5c6bc0"
+                ax.plot([xa, xb], [ya, yb], color=col, linewidth=1.2,
+                        linestyle="-" if getattr(
+                            line, "state", "") == "ACTIVE"
+                        else (0, (5, 3)), alpha=0.9, zorder=2)
         # ---------- Fib (when relevant; always on blueprint) -------------
-        fib = fs.fib
-        relevant = fib.at_fib or fib.in_ote_long or fib.in_ote_short
-        if fib.levels and (relevant or style == "blueprint"):
-            for frac, price in fib.levels:
-                ax.axhline(price, color="#8d6e00", linewidth=0.6,
+        fib = getattr(fs, "fib", None)
+        levels = getattr(fib, "levels", None)
+        relevant = any(getattr(fib, k, None) is True for k in
+                       ("at_fib", "in_ote_long", "in_ote_short"))
+        if isinstance(levels, (list, tuple)) \
+                and (relevant or style == "blueprint"):
+            for item in levels[:64]:
+                try:
+                    frac, price = item
+                except (TypeError, ValueError):
+                    continue
+                frac_v, price_v = _fin(frac), _price(price)
+                if frac_v is None or price_v is None \
+                        or not 0 <= frac_v <= 2:
+                    continue
+                ax.axhline(price_v, color="#8d6e00", linewidth=0.6,
                            linestyle=(0, (2, 3)), alpha=0.55, zorder=1)
-                ax.text(x_hi - 0.3, price, f"{frac:.3f} ", ha="right",
-                        va="bottom", fontsize=7, color="#8d6e00")
+                ax.text(x_hi - 0.3, price_v, f"{frac_v:.3f} ",
+                        ha="right", va="bottom", fontsize=7,
+                        color="#8d6e00")
 
     # ---------- trade levels ----------------------------------------------
+    sig_entry = _price(getattr(signal, "entry_ref", None)) \
+        if signal is not None else None
+    sig_stop = _price(getattr(signal, "invalidation", None)) \
+        if signal is not None else None
+    sig_targets = []
     if signal is not None:
-        d = signal.direction
-        dir_col = theme["up"] if d == 1 else theme["down"]
-        zlo, zhi = signal.entry_zone
-        ax.add_patch(Rectangle(
-            (sig_i - 1.5, zlo), margin + 2.0, zhi - zlo,
-            facecolor="#f7b924", alpha=0.30, edgecolor="#f7b924",
-            linewidth=0.8, zorder=2))
-        ax.axhline(signal.entry_ref, color="#f7b924", linewidth=1.4,
-                   zorder=4)
-        ax.text(x_hi - 0.3, signal.entry_ref,
-                f" ENTRY {_fmt(signal.entry_ref)}", ha="right",
-                va="bottom" if d == 1 else "top", fontsize=8.5,
-                color="#b8860b", fontweight="bold")
-        ax.axhline(signal.invalidation, color="#d32f2f", linewidth=1.4,
-                   zorder=4)
-        ax.text(x_hi - 0.3, signal.invalidation, " STOP ", ha="right",
-                va="top" if d == 1 else "bottom", fontsize=8.5,
-                color="#d32f2f", fontweight="bold")
-        risk = abs(signal.entry_ref - signal.invalidation)
-        for j, t in enumerate(signal.targets):
+        d = _direction(getattr(signal, "direction", None))
+        zone = getattr(signal, "entry_zone", None)
+        if isinstance(zone, (list, tuple)) and len(zone) >= 2:
+            zlo, zhi = _price(zone[0]), _price(zone[1])
+            if zlo is not None and zhi is not None and zlo != zhi:
+                zlo, zhi = min(zlo, zhi), max(zlo, zhi)
+                ax.add_patch(Rectangle(
+                    (sig_i - 1.5, zlo), margin + 2.0, zhi - zlo,
+                    facecolor="#f7b924", alpha=0.30,
+                    edgecolor="#f7b924", linewidth=0.8, zorder=2))
+        if sig_entry is not None:
+            ax.axhline(sig_entry, color="#f7b924", linewidth=1.4,
+                       zorder=4)
+            ax.text(x_hi - 0.3, sig_entry,
+                    f" ENTRY {_fmt(sig_entry)}", ha="right",
+                    va="bottom" if d == 1 else "top", fontsize=8.5,
+                    color="#b8860b", fontweight="bold")
+            ax.plot([sig_i], [sig_entry], marker="o", markersize=7,
+                    color="#f7b924", markeredgecolor=theme["text"],
+                    zorder=6)
+        if sig_stop is not None:
+            ax.axhline(sig_stop, color="#d32f2f", linewidth=1.4,
+                       zorder=4)
+            ax.text(x_hi - 0.3, sig_stop, " STOP ", ha="right",
+                    va="top" if d == 1 else "bottom", fontsize=8.5,
+                    color="#d32f2f", fontweight="bold")
+        shown, _total = chart_targets(
+            getattr(signal, "targets", None), entry=sig_entry,
+            direction=d)
+        sig_targets = [t for _r, t in shown]
+        for rank, t in shown:
             ax.axhline(t, color="#2e7d32", linewidth=1.1,
                        linestyle=(0, (6, 3)), zorder=3)
-            ax.text(x_hi - 0.3, t, f" T{j + 1} {_fmt(t)}", ha="right",
+            ax.text(x_hi - 0.3, t, f" T{rank} {_fmt(t)}", ha="right",
                     va="bottom" if d == 1 else "top", fontsize=8.5,
                     color="#2e7d32")
-        if risk > 0:
-            t2r = signal.entry_ref + d * 2.0 * risk
-            ax.axhline(t2r, color="#2e7d32", linewidth=0.8,
-                       linestyle=(0, (2, 2)), alpha=0.7, zorder=3)
-            ax.text(x_hi - 0.3, t2r, " 2R ", ha="right",
-                    va="bottom" if d == 1 else "top", fontsize=8,
-                    color="#2e7d32")
-        ax.plot([sig_i], [signal.entry_ref], marker="o", markersize=7,
-                color="#f7b924", markeredgecolor=theme["text"], zorder=6)
+        if d != 0 and sig_entry is not None and sig_stop is not None:
+            risk = abs(sig_entry - sig_stop)
+            if risk > 0:
+                t2r = sig_entry + d * 2.0 * risk
+                ax.axhline(t2r, color="#2e7d32", linewidth=0.8,
+                           linestyle=(0, (2, 2)), alpha=0.7, zorder=3)
+                ax.text(x_hi - 0.3, t2r, " 2R ", ha="right",
+                        va="bottom" if d == 1 else "top", fontsize=8,
+                        color="#2e7d32")
 
     # ---------- y limits (include visible levels, clamped) ---------------
-    lo_v, hi_v = float(np.nanmin(l)), float(np.nanmax(h))
-    cand = []
-    if signal is not None:
-        cand += [signal.invalidation, signal.entry_ref] + list(signal.targets)
+    bounds = _sound_bounds(view)
+    if bounds is None:
+        raise ValueError("chart frame has no usable bars")
+    lo_v, hi_v = bounds
+    cand = [v for v in (sig_stop, sig_entry) if v is not None] \
+        + sig_targets
     # Admission tested against the ORIGINAL candle bounds — the
     # old loop re-tested against the growing bounds, so a
     # staircase of levels ratcheted the axis (see signal_model.
@@ -458,9 +661,9 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                    "line": "Line + structure",
                    "blueprint": "Blueprint (study)",
                    "signal": "Signal (alert)"}[style]
-    ts_txt = state.timestamp
+    ts_txt = getattr(state, "timestamp", "")
     ts_txt = ts_txt.strftime("%Y-%m-%d %H:%M UTC") \
-        if hasattr(ts_txt, "strftime") else str(ts_txt)
+        if hasattr(ts_txt, "strftime") else _text(ts_txt, 64)
     ax.set_title(f"{instrument} · {timeframe} · {style_label} · {ts_txt}",
                  fontsize=11, color=theme["text"], loc="left")
 
@@ -483,7 +686,16 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
                    margin: int = 12, instrument: str = "XAUUSD",
                    timeframe: str = "H1", mode: str | None = None) -> bytes:
     theme = _THEMES["signal"]
-    sig_i = state.index
+    window = _window(window, 64)
+    margin = _window(margin, 12, lo=0, hi=100)
+    instrument = _text(instrument, 32) or "XAUUSD"
+    timeframe = _text(timeframe, 32) or "H1"
+    if not _frame_usable(df):
+        raise ValueError("chart frame has no usable bars")
+    sig_i = getattr(state, "index", None)
+    if isinstance(sig_i, bool) or not isinstance(sig_i, int) \
+            or not 0 <= sig_i < len(df):
+        raise ValueError("state index is outside the frame")
     start = max(0, sig_i - window + 1)
     x_lo, x_hi = start - 0.6, sig_i + margin + 0.4
     view = df.iloc[start:sig_i + 1]
@@ -498,48 +710,69 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
         a.set_facecolor(theme["bg"])
     axh.axis("off")
 
-    d = signal.direction if signal is not None else 0
+    d = _direction(getattr(signal, "direction", None)) \
+        if signal is not None else 0
     dir_col = theme["up"] if d == 1 else theme["down"] if d == -1 \
         else theme["text"]
-    # tinted header: direction readable before a single word is parsed
     axh.set_facecolor("#e9f6f3" if d == 1 else "#fdecea" if d == -1
                       else theme["bg"])
+    entry_v = _price(getattr(signal, "entry_ref", None)) \
+        if signal is not None else None
+    stop_v = _price(getattr(signal, "invalidation", None)) \
+        if signal is not None else None
+    shown_t, _total_t = chart_targets(
+        getattr(signal, "targets", None), entry=entry_v, direction=d) \
+        if signal is not None else ([], 0)
+    zone_pair = None
+    zone = getattr(signal, "entry_zone", None) \
+        if signal is not None else None
+    if isinstance(zone, (list, tuple)) and len(zone) >= 2:
+        zlo, zhi = _price(zone[0]), _price(zone[1])
+        if zlo is not None and zhi is not None and zlo != zhi:
+            zone_pair = (min(zlo, zhi), max(zlo, zhi))
 
-    ts = state.timestamp
-    ts_txt = ts.strftime("%Y-%m-%d %H:%M UTC") if hasattr(ts, "strftime") \
-        else str(ts)
+    ts = getattr(state, "timestamp", "")
+    ts_txt = ts.strftime("%Y-%m-%d %H:%M UTC") \
+        if hasattr(ts, "strftime") else _text(ts, 64)
     if signal is not None:
-        arrow = "▲ LONG" if d == 1 else "▼ SHORT"
-        golden = "  ★ GOLDEN" if signal.is_golden else ""
+        arrow = "▲ LONG" if d == 1 else "▼ SHORT" if d == -1 \
+            else "FLAT"
+        golden = "  ★ GOLDEN" \
+            if getattr(signal, "is_golden", None) is True else ""
         axh.text(0.015, 0.88, f"{arrow} {instrument}{golden}",
                  transform=axh.transAxes, va="top", ha="left",
                  fontsize=24, fontweight="bold", color=dir_col)
-        axh.text(0.985, 0.88, f"score {signal.score:.0f}",
+        score = _fin(getattr(signal, "score", None))
+        axh.text(0.985, 0.88,
+                 f"score {score:.0f}" if score is not None
+                 else "score unavailable",
                  transform=axh.transAxes, va="top", ha="right",
                  fontsize=20, fontweight="bold", color=theme["text"])
-        zlo, zhi = signal.entry_zone
-        risk = abs(signal.entry_ref - signal.invalidation)
-        axh.text(0.015, 0.60,
-                 f"ENTRY  {_fmt(signal.entry_ref)}",
+        risk = abs(entry_v - stop_v) \
+            if entry_v is not None and stop_v is not None else 0.0
+        axh.text(0.015, 0.60, f"ENTRY  {_fmt(entry_v)}",
                  transform=axh.transAxes, va="top", ha="left",
                  fontsize=19, fontweight="bold", color="#8a6d00")
-        axh.text(0.52, 0.60, f"zone {_fmt(zlo)}–{_fmt(zhi)}",
-                 transform=axh.transAxes, va="top", ha="left",
-                 fontsize=14, color=theme["text"])
-        risk_txt = f"STOP  {_fmt(signal.invalidation)}"
-        if signal.atr > 0 and risk > 0:
-            risk_txt += f"    risk {risk:.1f} ({risk / signal.atr:.2f}× ATR)"
+        if zone_pair is not None:
+            axh.text(0.52, 0.60,
+                     f"zone {_fmt(zone_pair[0])}–{_fmt(zone_pair[1])}",
+                     transform=axh.transAxes, va="top", ha="left",
+                     fontsize=14, color=theme["text"])
+        risk_txt = f"STOP  {_fmt(stop_v)}"
+        atr = _fin(getattr(signal, "atr", None))
+        if atr is not None and atr > 0 and risk > 0:
+            risk_txt += f"    risk {risk:.1f} ({risk / atr:.2f}× ATR)"
         axh.text(0.015, 0.36, risk_txt,
                  transform=axh.transAxes, va="top", ha="left",
                  fontsize=17, fontweight="bold", color=theme["down"])
-        if signal.targets:
-            tg = "    ".join(
-                f"T{j + 1} {_fmt(t)}"
-                for j, t in enumerate(signal.targets))
+        if shown_t:
+            tg = "    ".join(f"T{rank} {_fmt(t)}"
+                             for rank, t in shown_t)
             axh.text(0.015, 0.13, tg,
                      transform=axh.transAxes, va="top", ha="left",
                      fontsize=15, fontweight="bold", color=theme["up"])
-        axh.text(0.985, 0.06, f"{signal.kind} · {ts_txt}",
+        kind = _text(getattr(signal, "kind", ""), 128)
+        axh.text(0.985, 0.06, f"{kind} · {ts_txt}",
                  transform=axh.transAxes, va="bottom", ha="right",
                  fontsize=11, color=theme["text"], alpha=0.75)
     else:
@@ -550,19 +783,17 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
                  transform=axh.transAxes, va="top", ha="left",
                  fontsize=14, color=theme["text"], alpha=0.8)
 
-    # ---------- price: candles + the trade's own levels, nothing else ---
     ax.tick_params(colors=theme["text"], labelsize=11)
     for spine in ax.spines.values():
         spine.set_color(theme["grid"])
     ax.grid(True, color=theme["grid"], linewidth=0.6, alpha=0.7)
     ax.set_xlim(x_lo, x_hi)
 
-    o = view["open"].to_numpy(dtype=float)
-    h = view["high"].to_numpy(dtype=float)
-    l = view["low"].to_numpy(dtype=float)  # noqa: E741
-    c = view["close"].to_numpy(dtype=float)
+    o, h, l, c = _ohlc(view)
     xs = np.arange(start, sig_i + 1, dtype=float)
     for i in range(len(xs)):
+        if not np.isfinite(c[i]):
+            continue
         up = c[i] >= o[i]
         col = theme["up"] if up else theme["down"]
         ax.plot([xs[i], xs[i]], [l[i], h[i]], color=col, linewidth=1.7,
@@ -572,70 +803,74 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
             (xs[i] - 0.36, lo_b), 0.72, max(hi_b - lo_b, 1e-9),
             facecolor=col, edgecolor=col, zorder=3))
 
+    bounds = _sound_bounds(view)
+    if bounds is None:
+        plt.close(fig)
+        raise ValueError("chart frame has no usable bars")
+    lo_v, hi_v = bounds
     if signal is not None:
-        zlo, zhi = signal.entry_zone
-        ax.add_patch(Rectangle(
-            (sig_i - 1.5, zlo), margin + 2.0, zhi - zlo,
-            facecolor="#f7b924", alpha=0.28, edgecolor="#f7b924",
-            linewidth=1.0, zorder=2))
-        ax.axhline(signal.entry_ref, color="#c99700", linewidth=2.6,
-                   zorder=4)
-        ax.text(x_hi - 0.3, signal.entry_ref,
-                f" ENTRY {_fmt(signal.entry_ref)}", ha="right",
-                va="bottom" if d == 1 else "top", fontsize=13,
-                fontweight="bold", color="#8a6d00",
-                bbox=dict(boxstyle="round,pad=0.25", facecolor="#fff8e1",
-                          edgecolor="#c99700", alpha=0.95), zorder=6)
-        ax.axhline(signal.invalidation, color=theme["down"], linewidth=2.6,
-                   zorder=4)
-        ax.text(x_hi - 0.3, signal.invalidation, " STOP ", ha="right",
-                va="top" if d == 1 else "bottom", fontsize=13,
-                fontweight="bold", color="#ffffff",
-                bbox=dict(boxstyle="round,pad=0.25",
-                          facecolor=theme["down"], edgecolor="none",
-                          alpha=0.95), zorder=6)
-        risk = abs(signal.entry_ref - signal.invalidation)
-        # target labels: merge ones that would collide into a single line
-        tg_sorted = sorted(signal.targets)
+        if zone_pair is not None:
+            ax.add_patch(Rectangle(
+                (sig_i - 1.5, zone_pair[0]), margin + 2.0,
+                zone_pair[1] - zone_pair[0],
+                facecolor="#f7b924", alpha=0.28, edgecolor="#f7b924",
+                linewidth=1.0, zorder=2))
+        if entry_v is not None:
+            ax.axhline(entry_v, color="#c99700", linewidth=2.6,
+                       zorder=4)
+            ax.text(x_hi - 0.3, entry_v,
+                    f" ENTRY {_fmt(entry_v)}", ha="right",
+                    va="bottom" if d == 1 else "top", fontsize=13,
+                    fontweight="bold", color="#8a6d00",
+                    bbox=dict(boxstyle="round,pad=0.25",
+                              facecolor="#fff8e1",
+                              edgecolor="#c99700", alpha=0.95),
+                    zorder=6)
+            ax.plot([sig_i], [entry_v], marker="o", markersize=10,
+                    color="#f7b924", markeredgecolor=theme["text"],
+                    markeredgewidth=1.2, zorder=7)
+        if stop_v is not None:
+            ax.axhline(stop_v, color=theme["down"], linewidth=2.6,
+                       zorder=4)
+            ax.text(x_hi - 0.3, stop_v, " STOP ", ha="right",
+                    va="top" if d == 1 else "bottom", fontsize=13,
+                    fontweight="bold", color="#ffffff",
+                    bbox=dict(boxstyle="round,pad=0.25",
+                              facecolor=theme["down"],
+                              edgecolor="none", alpha=0.95), zorder=6)
+        risk = abs(entry_v - stop_v) \
+            if entry_v is not None and stop_v is not None else 0.0
+        # target labels: merge ones that would collide
         groups: list[list[tuple[int, float]]] = []
         min_sep = 0.30 * risk if risk > 0 else 0.0
-        for j, t in enumerate(tg_sorted):
-            if groups and min_sep > 0 and t - groups[-1][-1][1] < min_sep:
-                groups[-1].append((j, t))
+        for rank, t in sorted(shown_t, key=lambda x: x[1]):
+            if groups and min_sep > 0 \
+                    and t - groups[-1][-1][1] < min_sep:
+                groups[-1].append((rank, t))
             else:
-                groups.append([(j, t)])
-        # recover original T-numbers: targets were enumerated in signal order
-        order = {t: j for j, t in enumerate(signal.targets)}
+                groups.append([(rank, t)])
         for grp in groups:
             mid = sum(t for _, t in grp) / len(grp)
-            txt = " · ".join(
-                f"T{order[t] + 1} {_fmt(t)}"
-                for _, t in sorted(grp, key=lambda p: order[p[1]]))
+            txt = " · ".join(f"T{rank} {_fmt(t)}"
+                             for rank, t in sorted(grp))
             for _, t in grp:
                 ax.axhline(t, color=theme["up"], linewidth=1.8,
                            linestyle=(0, (7, 3)), zorder=3)
             ax.text(x_hi - 0.3, mid, f" {txt}", ha="right",
                     va="center", fontsize=12.5,
                     fontweight="bold", color=theme["up"], zorder=6)
-        if risk > 0:
-            t2r = signal.entry_ref + d * 2.0 * risk
+        if d != 0 and risk > 0 and entry_v is not None:
+            t2r = entry_v + d * 2.0 * risk
             ax.axhline(t2r, color=theme["up"], linewidth=1.0,
                        linestyle=(0, (2, 2)), alpha=0.75, zorder=3)
-            # skip the 2R tag when a target line sits on top of it
-            if not any(abs(t2r - t) < 0.25 * risk for t in signal.targets):
+            if not any(abs(t2r - t) < 0.25 * risk
+                       for _r, t in shown_t):
                 ax.text(x_hi - 0.3, t2r, " 2R ", ha="right",
-                        va="bottom" if d == 1 else "top", fontsize=11,
-                        color=theme["up"], zorder=6)
-        ax.plot([sig_i], [signal.entry_ref], marker="o", markersize=10,
-                color="#f7b924", markeredgecolor=theme["text"],
-                markeredgewidth=1.2, zorder=7)
-        lo_v, hi_v = float(np.nanmin(l)), float(np.nanmax(h))
-        lo_v, hi_v = admit_level_bounds(
-            lo_v, hi_v,
-            [signal.invalidation, signal.entry_ref, *signal.targets],
-            mult=1.2)
-    else:
-        lo_v, hi_v = float(np.nanmin(l)), float(np.nanmax(h))
+                        va="bottom" if d == 1 else "top",
+                        fontsize=11, color=theme["up"], zorder=6)
+        cand = [v for v in (stop_v, entry_v) if v is not None] \
+            + [t for _r, t in shown_t]
+        lo_v, hi_v = admit_level_bounds(lo_v, hi_v, cand, mult=1.2)
     pad = 0.06 * max(hi_v - lo_v, 1e-9)
     ax.set_ylim(lo_v - pad, hi_v + pad)
 
@@ -643,8 +878,9 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
     ts_idx = df.index
     ax.set_xticks(ticks)
     ax.set_xticklabels(
-        [ts_idx[i].strftime("%m-%d %H:%M") if hasattr(ts_idx[i], "strftime")
-         else str(ts_idx[i]) for i in ticks], fontsize=10.5)
+        [ts_idx[i].strftime("%m-%d %H:%M")
+         if hasattr(ts_idx[i], "strftime") else _text(str(ts_idx[i]), 32)
+         for i in ticks], fontsize=10.5)
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=_DPI, facecolor=theme["bg"],
@@ -652,16 +888,17 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
     plt.close(fig)
     return buf.getvalue()
 
-
 def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
-    ts = state.timestamp
-    ts_txt = ts.strftime("%Y-%m-%d %H:%M UTC") if hasattr(ts, "strftime") \
-        else str(ts)
+    ts = getattr(state, "timestamp", "")
+    ts_txt = ts.strftime("%Y-%m-%d %H:%M UTC") \
+        if hasattr(ts, "strftime") else _text(ts, 64)
+    instrument = _text(instrument, 32) or "XAUUSD"
     if signal is None:
         return [f"{instrument} — market read @ {ts_txt}",
-                f"trend {state.trend} · {state.vol_regime} vol · "
-                f"{state.session}"]
-    d = signal.direction
+                f"trend {_text(getattr(state, 'trend', ''), 64)} · "
+                f"{_text(getattr(state, 'vol_regime', ''), 64)} vol · "
+                f"{_text(getattr(state, 'session', ''), 64)}"]
+    d = _direction(getattr(signal, "direction", None))
     arrow = "LONG ▲" if d == 1 else "SHORT ▼" if d == -1 \
         else "DIRECTION UNKNOWN"
     golden = " · ★ GOLDEN" if signal.is_golden is True else ""
@@ -670,40 +907,49 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
     zone = getattr(signal, "entry_zone", None)
     zone_vals = []
     if isinstance(zone, (list, tuple)):
-        zone_vals = [v for v in (_fin(x) for x in zone[:2])
-                     if v is not None and v > 0]
+        zone_vals = [v for v in (_price(x) for x in zone[:2])
+                     if v is not None]
     zone_txt = (f" (zone {_fmt(min(zone_vals))}–"
                 f"{_fmt(max(zone_vals))})"
                 if len(zone_vals) == 2 else "")
+    mode_txt = _text(mode, 64)
     lines = [
         f"{arrow} {instrument} — score {score_txt}{golden}",
-        f"{signal.kind}" + (f" · mode: {mode}" if mode else "")
+        f"{_text(getattr(signal, 'kind', ''), 128)}"
+        + (f" · mode: {mode_txt}" if mode_txt else "")
         + f" · {ts_txt}",
-        f"Entry {_fmt(signal.entry_ref)}{zone_txt}",
-        f"Stop  {_fmt(signal.invalidation)}",
+        f"Entry {_fmt(getattr(signal, 'entry_ref', None))}{zone_txt}",
+        f"Stop  {_fmt(getattr(signal, 'invalidation', None))}",
     ]
-    targets = signal.targets if isinstance(
-        signal.targets, (list, tuple)) else ()
-    shown = [t for t in targets if _fin(t) is not None and t > 0]
-    if shown:
+    shown_t, _total = chart_targets(
+        getattr(signal, "targets", None),
+        entry=_price(getattr(signal, "entry_ref", None)),
+        direction=d)
+    if shown_t:
         lines.append("Targets " + " · ".join(
-            f"T{j + 1} {_fmt(t)}" for j, t in enumerate(shown)))
-    entry_v, stop_v = _fin(signal.entry_ref), _fin(signal.invalidation)
+            f"T{rank} {_fmt(t)}" for rank, t in shown_t))
+    entry_v = _price(getattr(signal, "entry_ref", None))
+    stop_v = _price(getattr(signal, "invalidation", None))
     atr_v = _fin(getattr(signal, "atr", None))
     if entry_v is not None and stop_v is not None \
             and atr_v is not None and atr_v > 0:
         risk = abs(entry_v - stop_v)
         lines.append(f"Risk dist {risk:.1f} ({risk / atr_v:.2f}x ATR)")
     lines.append("Backing:")
-    factors = signal.factors if isinstance(
-        signal.factors, (list, tuple)) else ()
-    factors = [f for f in factors if isinstance(f, str)]
+    raw_factors = getattr(signal, "factors", None)
+    factors = raw_factors if isinstance(
+        raw_factors, (list, tuple)) else ()
+    factors = [f[:256] for f in factors[:100]
+               if isinstance(f, str)]
     for f in factors[:8]:
         lines.append(f" • {f}")
     if len(factors) > 8:
         lines.append(f" • … +{len(factors) - 8} more")
-    if forecast is not None:
-        fl = forecast.line()
+    if forecast is not None and hasattr(forecast, "line"):
+        try:
+            fl = forecast.line()
+        except Exception:
+            fl = None
         if fl:
             lines.append(fl)
     return lines
@@ -754,7 +1000,7 @@ def render(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
         png, rung = shot
         _LAST_RENDER_RUNG = f"lightweight-charts-{rung}"
         return study_page.stamp(png, rung)
-    except Exception:  # noqa: BLE001 — fallback rung is the contract
+    except Exception:
         _LAST_RENDER_RUNG = "matplotlib-fallback"
         return study_page.stamp(
             _render_mpl(df, state, signal, style=style, window=window,
@@ -785,12 +1031,17 @@ _MT5_STYLES = ("classic", "blueprint")
 
 
 def _mt5_candles(ax, view, xs, theme) -> None:
-    """Candlesticks for one panel's window view."""
-    o = view["open"].to_numpy(dtype=float)
-    h = view["high"].to_numpy(dtype=float)
-    l = view["low"].to_numpy(dtype=float)  # noqa: E741
-    c = view["close"].to_numpy(dtype=float)
-    for i in range(len(xs)):
+    """Candlesticks for one panel's window view.
+
+    Impossible/corrupt bars are absent — no candle is drawn for
+    a bar that never traded."""
+    arrs = _ohlc(view)
+    if arrs is None:
+        return
+    o, h, l, c = arrs
+    for i in range(min(len(xs), len(c))):
+        if not np.isfinite(c[i]):
+            continue
         up = c[i] >= o[i]
         col = theme["up"] if up else theme["down"]
         ax.plot([xs[i], xs[i]], [l[i], h[i]], color=col, linewidth=0.9,
@@ -815,8 +1066,15 @@ def _mt5_trade_levels(ax, x_hi, *, entry: float, stop: float,
     ``broker_stop`` is the broker stop when one is known, else None.
     """
     specs: list[dict] = []
+    entry, stop = _price(entry), _price(stop)
+    broker_stop, fill_price = _price(broker_stop), _price(fill_price)
+    direction = _direction(direction)
+    risk_v = _fin(risk)
+    risk = risk_v if risk_v is not None and risk_v > 0 else 0.0
 
     def _line(value, color, width, style, label, bold=False, size=9):
+        if value is None:
+            return
         ax.axhline(value, color=color, linewidth=width,
                    linestyle=style, zorder=4 if bold else 3)
         specs.append({"value": float(value), "text": label,
@@ -841,7 +1099,7 @@ def _mt5_trade_levels(ax, x_hi, *, entry: float, stop: float,
               f" T{rank} {_fmt(t)}"
               + (" (ladder top)" if rank == _total and _total > 3
                  else ""))
-    if risk > 0:
+    if direction != 0 and risk > 0 and entry is not None:
         _line(entry + direction * 2.0 * risk, "#2e7d32", 0.8,
               (0, (2, 2)), " 2R ", size=8)
     if fill_price is not None:
@@ -863,20 +1121,31 @@ def _mt5_edge_labels(ax, x_hi, specs: list[dict]) -> None:
     and value; a shifted label gets a short vertical leader back
     to its line.
     """
+    specs = [sp for sp in (specs or [])
+             if isinstance(sp, dict)
+             and _fin(sp.get("value")) is not None]
     if not specs:
         return
-    orig = [ax.transData.transform((0, s["value"]))[1] for s in specs]
+    orig = [ax.transData.transform((0, _fin(s["value"])))[1]
+            for s in specs]
     bbox = ax.bbox
     adj = decollide_label_ys(orig, min_gap=18.0,
                              top=bbox.y1 - 4, bottom=bbox.y0 + 4)
     for s, o_px, a_px in zip(specs, orig, adj):
         a_val = ax.transData.inverted().transform((0, a_px))[1]
+        color = s.get("color") if isinstance(
+            s.get("color"), str) else "#131722"
+        size = _fin(s.get("size"))
+        size = size if size is not None and 1 <= size <= 72 else 9.0
         if abs(a_px - o_px) > 1.0:
-            ax.plot([x_hi - 0.3, x_hi - 0.3], [s["value"], a_val],
-                    color=s["color"], linewidth=0.7, zorder=5)
-        ax.text(x_hi - 0.3, a_val, s["text"], ha="right", va="center",
-                fontsize=s["size"], color=s["color"],
-                fontweight="bold" if s["bold"] else "normal", zorder=6)
+            ax.plot([x_hi - 0.3, x_hi - 0.3],
+                    [_fin(s["value"]), a_val],
+                    color=color, linewidth=0.7, zorder=5)
+        ax.text(x_hi - 0.3, a_val, _text(s.get("text"), 256),
+                ha="right", va="center",
+                fontsize=size, color=color,
+                fontweight="bold" if s.get("bold") is True
+                else "normal", zorder=6)
 
 
 def _mt5_panel_ylim(view, *, entry: float, stop: float,
@@ -885,38 +1154,27 @@ def _mt5_panel_ylim(view, *, entry: float, stop: float,
                     zone: dict | None,
                     extra: list[float] | None = None,
                     ) -> tuple[float, float]:
-    """Y limits from the panel's own candles + the shared levels."""
-    try:
-        l = pd.to_numeric(view["low"], errors="coerce") \
-            .to_numpy(dtype=float)
-        h = pd.to_numeric(view["high"], errors="coerce") \
-            .to_numpy(dtype=float)
-    except Exception:
-        l = h = np.array([], dtype=float)
-    lows = l[np.isfinite(l) & (l > 0)]
-    highs = h[np.isfinite(h) & (h > 0)]
-    if len(lows) == 0 or len(highs) == 0:
+    """Y limits from the panel's own sound candles + levels.
+
+    (0.0, 1.0) is the no-usable-bars sentinel — callers render
+    the panel unavailable instead of charting that axis."""
+    bounds = _sound_bounds(view) if hasattr(view, "columns") else None
+    if bounds is None:
         return (0.0, 1.0)
-    lo_v, hi_v = float(lows.min()), float(highs.max())
-    cand = [v for v in (_fin(stop), _fin(entry)) if v is not None]
-    cand += [v for v in (_fin(t) for t in
-                         (targets if isinstance(
-                             targets, (list, tuple)) else ()))
-             if v is not None]
-    cand += [v for v in (_fin(v) for v in
-                         (extra if isinstance(
-                             extra, (list, tuple)) else ()))
-             if v is not None]
-    for v in (_fin(broker_stop), _fin(fill_price)):
+    lo_v, hi_v = bounds
+    cand = [v for v in (_price(stop), _price(entry))
+            if v is not None]
+    for seq in (targets, extra):
+        if isinstance(seq, (list, tuple)):
+            cand += [v for v in (_price(t) for t in seq[:1000])
+                     if v is not None]
+    for v in (_price(broker_stop), _price(fill_price)):
         if v is not None:
             cand.append(v)
     if isinstance(zone, dict):
-        cand += [v for v in (_fin(zone.get("top")),
-                             _fin(zone.get("bottom")))
-                 if v is not None and v > 0]
-    # Admission against the ORIGINAL bounds (admit_level_bounds):
-    # the old growing-bounds loop let a target ladder ratchet the
-    # axis hundreds of points above the candles.
+        cand += [v for v in (_price(zone.get("top")),
+                             _price(zone.get("bottom")))
+                 if v is not None]
     lo_v, hi_v = admit_level_bounds(lo_v, hi_v, cand, mult=1.6)
     pad = 0.07 * max(hi_v - lo_v, 1e-9)
     return lo_v - pad, hi_v + pad
@@ -929,42 +1187,36 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
     (the band already shows that ground). Only dicts come out, so the
     renderer never imports the cache's types.
     """
-    if isinstance(cap, bool):
-        cap = 8
-    try:
-        cap = int(cap)
-    except (TypeError, ValueError, OverflowError):
-        cap = 8
-    if cap < 0:
-        cap = 0
-    entry_v = _fin(entry)
+    cap = _window(cap, 8, lo=0, hi=1000)
+    entry_v = _price(entry)
     sig_lo = sig_hi = 0.0
     if isinstance(signal_zone, dict):
-        lo_v, hi_v = _fin(signal_zone.get("bottom")), \
-            _fin(signal_zone.get("top"))
-        if lo_v is not None and hi_v is not None \
-                and 0 < lo_v <= hi_v:
-            sig_lo, sig_hi = lo_v, hi_v
+        lo_v, hi_v = _price(signal_zone.get("bottom")), \
+            _price(signal_zone.get("top"))
+        if lo_v is not None and hi_v is not None and lo_v != hi_v:
+            sig_lo, sig_hi = min(lo_v, hi_v), max(lo_v, hi_v)
     out = []
-    for z in zones if isinstance(zones, (list, tuple)) else ():
-        lvl = _fin(getattr(z, "level", None))
-        if lvl is None or lvl <= 0:
+    raw_z = zones if isinstance(zones, (list, tuple)) else ()
+    for z in raw_z[:2000]:
+        lvl = _price(getattr(z, "level", None))
+        if lvl is None:
             continue
         if sig_lo and sig_hi and sig_lo <= lvl <= sig_hi:
             continue
         _swing_ts = getattr(z, "swing_ts", None)
         out.append({"level": lvl,
-                    "tier": str(getattr(z, "tier", "") or ""),
-                    "side": str(getattr(z, "side", "") or ""),
+                    "tier": _text(getattr(z, "tier", ""), 32),
+                    "side": (getattr(z, "side", "")
+                             if getattr(z, "side", "") in
+                             ("support", "resistance") else ""),
                     # Source timeframe + formation time ride along
                     # (2026-11-05): the context role labels every
                     # HTF level with where it came from, and age
                     # is computed against the frame, never guessed.
-                    "tf": str(getattr(z, "tf", "") or ""),
+                    "tf": _text(getattr(z, "tf", ""), 32),
                     "swing_ts": (_swing_ts.isoformat()
                                  if hasattr(_swing_ts, "isoformat")
-                                 else (str(_swing_ts)
-                                       if _swing_ts else ""))})
+                                 else _text(_swing_ts, 64))})
     if entry_v is not None:
         out.sort(key=lambda d: abs(d["level"] - entry_v))
     return out[:cap]
@@ -991,6 +1243,12 @@ def _mt5_sessions(ax, view, theme) -> None:
 
 def _mt5_premium_discount(ax, x_lo, x_hi, range_low, range_high, theme) -> None:
     """Dealing-range premium/discount shading + equilibrium line."""
+    range_low, range_high = _price(range_low), _price(range_high)
+    if range_low is None or range_high is None \
+            or range_low == range_high:
+        return
+    range_low, range_high = min(range_low, range_high), \
+        max(range_low, range_high)
     eq = 0.5 * (range_low + range_high)
     ax.axhspan(eq, range_high, color="#ef5350", alpha=0.045, zorder=0)
     ax.axhspan(range_low, eq, color="#26a69a", alpha=0.045, zorder=0)
@@ -1013,15 +1271,16 @@ def _mt5_nearby_lines(ax, x_hi, nearby_zones, theme) -> list[dict]:
     whenever the zone sits near the entry, which is the common case.
     """
     specs: list[dict] = []
-    for z in nearby_zones if isinstance(
-            nearby_zones, (list, tuple)) else ():
+    raw_n = nearby_zones if isinstance(
+        nearby_zones, (list, tuple)) else ()
+    for z in raw_n[:200]:
         if not isinstance(z, dict):
             continue
-        lvl = _fin(z.get("level"))
-        if lvl is None or lvl <= 0:
+        lvl = _price(z.get("level"))
+        if lvl is None:
             continue
         side = z.get("side", "")
-        tier = z.get("tier", "")
+        tier = _text(z.get("tier", ""), 32)
         col = (theme["up"] if side == "support"
                else theme["down"] if side == "resistance"
                else theme["text"])
@@ -1029,7 +1288,7 @@ def _mt5_nearby_lines(ax, x_hi, nearby_zones, theme) -> list[dict]:
         ax.axhline(lvl, color=col, linewidth=1.0 if major else 0.6,
                    linestyle="-" if major else (0, (6, 3)),
                    alpha=0.8, zorder=2)
-        _tf = str(z.get("tf", "") or "")
+        _tf = _text(z.get("tf", ""), 32)
         specs.append({"value": lvl,
                       "text": f" {_tf + ' ' if _tf else ''}{tier} "
                               f"{lvl:.1f} ",
@@ -1046,22 +1305,27 @@ def _mt5_fib(ax, x_hi, fib_levels, ote_band, theme) -> list[dict]:
     collide with the trade labels they sit next to.
     """
     specs: list[dict] = []
-    for item in fib_levels if isinstance(
-            fib_levels, (list, tuple)) else ():
+    raw_f = fib_levels if isinstance(
+        fib_levels, (list, tuple)) else ()
+    seen_frac = set()
+    for item in raw_f[:200]:
         try:
             frac, price = item
         except (TypeError, ValueError):
             continue
-        frac_v, price_v = _fin(frac), _fin(price)
-        if frac_v is None or price_v is None or price_v <= 0:
+        frac_v, price_v = _fin(frac), _price(price)
+        if frac_v is None or price_v is None \
+                or not 0 <= frac_v <= 2 or frac_v in seen_frac:
             continue
+        seen_frac.add(frac_v)
         ax.axhline(price_v, color="#8d6e00", linewidth=0.6,
                    linestyle=(0, (4, 3)), zorder=2)
         specs.append({"value": price_v, "text": f" {frac_v:.3f} ",
                       "color": "#8d6e00", "bold": False, "size": 7.5})
     if isinstance(ote_band, (list, tuple)) and len(ote_band) >= 2:
-        lo, hi = _fin(ote_band[0]), _fin(ote_band[1])
-        if lo is not None and hi is not None and hi > lo > 0:
+        lo, hi = _price(ote_band[0]), _price(ote_band[1])
+        if lo is not None and hi is not None and lo != hi:
+            lo, hi = min(lo, hi), max(lo, hi)
             ax.axhspan(lo, hi, color="#8d6e00", alpha=0.10, zorder=1)
             specs.append({"value": float(hi), "text": " OTE ",
                           "color": "#8d6e00", "bold": True, "size": 7.5})
@@ -1088,27 +1352,20 @@ def _mt5_qm_pattern(ax, x_hi, pattern: dict, view_index,
     _qm_pattern_for_chart); the renderer draws what it is
     given, like every other study."""
     specs: list[dict] = []
-    head = pattern.get("head")
-    neckline = pattern.get("neckline")
-    level = pattern.get("level")
-    if head is not None:
-        ax.axhline(float(head), color=_QM_COLOR, linewidth=0.9,
-                   linestyle=(0, (1, 2)), zorder=2)
-        specs.append({"value": float(head),
-                      "text": f" QM HEAD {_fmt(float(head))} ",
-                      "color": _QM_COLOR, "bold": True, "size": 7.5})
-    if neckline is not None:
-        ax.axhline(float(neckline), color=_QM_COLOR, linewidth=0.9,
-                   linestyle=(0, (5, 3)), zorder=2)
-        specs.append({"value": float(neckline),
-                      "text": f" QM NECKLINE {_fmt(float(neckline))} ",
-                      "color": _QM_COLOR, "bold": True, "size": 7.5})
-    if level is not None:
-        ax.axhline(float(level), color=_QM_COLOR, linewidth=0.8,
-                   linestyle=(0, (6, 2, 1, 2)), zorder=2)
-        specs.append({"value": float(level),
-                      "text": f" QM LEVEL {_fmt(float(level))} ",
-                      "color": _QM_COLOR, "bold": False, "size": 7.5})
+    if not isinstance(pattern, dict):
+        return specs
+    for key, style, bold in (("head", (0, (1, 2)), True),
+                             ("neckline", (0, (5, 3)), True),
+                             ("level", (0, (6, 2, 1, 2)), False)):
+        price = _price(pattern.get(key))
+        if price is None:
+            continue
+        ax.axhline(price, color=_QM_COLOR, linewidth=0.9,
+                   linestyle=style, zorder=2)
+        specs.append({"value": price,
+                      "text": f" QM {key.upper()} {_fmt(price)} ",
+                      "color": _QM_COLOR, "bold": bold,
+                      "size": 7.5})
     touch_ts = pattern.get("touch_ts")
     if touch_ts is not None and view_index is not None:
         try:
@@ -1124,7 +1381,7 @@ def _mt5_qm_pattern(ax, x_hi, pattern: dict, view_index,
                                   facecolor=_QM_COLOR,
                                   edgecolor="none", alpha=0.9),
                         zorder=6)
-        except (KeyError, TypeError, ValueError):
+        except Exception:
             pass  # touch outside the visible window: lines only
     return specs
 
@@ -1142,19 +1399,25 @@ def _mt5_session_levels(ax, x_hi, levels, theme) -> list[dict]:
     low grey dashed).  Labels come back as specs for the shared
     post-draw de-collision pass, like every other level set."""
     specs: list[dict] = []
-    for lvl in levels or []:
-        hi = float(lvl["high"])
-        lo = float(lvl["low"])
+    raw = levels if isinstance(levels, (list, tuple)) else ()
+    for lvl in raw[:64]:
+        if not isinstance(lvl, dict):
+            continue
+        hi, lo = _price(lvl.get("high")), _price(lvl.get("low"))
+        if hi is None or lo is None or hi < lo:
+            continue
         ax.axhline(hi, color=_SESSION_HIGH_COLOR, linewidth=0.9,
                    linestyle=(0, (6, 3)), alpha=0.85, zorder=2)
         specs.append({"value": hi,
-                      "text": f" {lvl['label_high']} {_fmt(hi)} ",
+                      "text": f" {_text(lvl.get('label_high'), 64)} "
+                              f"{_fmt(hi)} ",
                       "color": _SESSION_HIGH_COLOR, "bold": True,
                       "size": 7.5})
         ax.axhline(lo, color=_SESSION_LOW_COLOR, linewidth=0.9,
                    linestyle=(0, (6, 3)), alpha=0.85, zorder=2)
         specs.append({"value": lo,
-                      "text": f" {lvl['label_low']} {_fmt(lo)} ",
+                      "text": f" {_text(lvl.get('label_low'), 64)} "
+                              f"{_fmt(lo)} ",
                       "color": _SESSION_LOW_COLOR, "bold": False,
                       "size": 7.5})
     return specs
@@ -1165,22 +1428,31 @@ def _mt5_session_range(ax, view_len, offset, band, theme
     """The prior session's range as a blue band over its bars.
 
     Bars outside the visible window are clamped, not invented:
-    a session wholly outside the window draws nothing.
-    """
+    a session wholly outside the window draws nothing."""
     specs: list[dict] = []
-    if not band:
+    if not isinstance(band, dict):
         return specs
-    x0 = max(band["start_bar"] - offset, 0) - 0.5
-    x1 = min(band["end_bar"] - offset, view_len - 1) + 0.5
+    top, bottom = _price(band.get("top")), _price(band.get("bottom"))
+    start_bar, end_bar = band.get("start_bar"), band.get("end_bar")
+    if top is None or bottom is None or top <= bottom \
+            or isinstance(start_bar, bool) \
+            or not isinstance(start_bar, int) \
+            or isinstance(end_bar, bool) \
+            or not isinstance(end_bar, int) \
+            or isinstance(offset, bool) \
+            or not isinstance(offset, int):
+        return specs
+    x0 = max(start_bar - offset, 0) - 0.5
+    x1 = min(end_bar - offset, view_len - 1) + 0.5
     if x1 <= x0:
         return specs
     ax.add_patch(Rectangle(
-        (x0, band["bottom"]), x1 - x0,
-        band["top"] - band["bottom"],
+        (x0, bottom), x1 - x0, top - bottom,
         facecolor=_SESSION_BAND, alpha=0.18, edgecolor="none",
         zorder=1))
-    specs.append({"value": float(band["top"]),
-                  "text": f" {band['label']} {_fmt(band['top'])} ",
+    specs.append({"value": top,
+                  "text": f" {_text(band.get('label'), 64)} "
+                          f"{_fmt(top)} ",
                   "color": _SESSION_HIGH_COLOR, "bold": True,
                   "size": 7.5})
     return specs
@@ -1195,16 +1467,30 @@ def _mt5_expected_path(ax, view_len, offset, path, theme
     so by naming the target level, never a price that will be.
     """
     specs: list[dict] = []
-    if not path:
+    if not isinstance(path, dict):
+        return specs
+    target_price = _price(path.get("target_price"))
+    points = path.get("points")
+    if target_price is None \
+            or not isinstance(points, (list, tuple)):
         return specs
     xs: list[float] = []
     ys: list[float] = []
-    for p in path["points"]:
-        if p["bar"] is not None:
-            xs.append(float(p["bar"] - offset))
-        else:
+    for pt in points[:200]:
+        if not isinstance(pt, dict):
+            continue
+        price = _price(pt.get("price"))
+        bar = pt.get("bar")
+        if price is None:
+            continue
+        if bar is None:
             xs.append(float(view_len - 1 + 3))
-        ys.append(float(p["price"]))
+        elif isinstance(bar, int) and not isinstance(bar, bool) \
+                and isinstance(offset, int):
+            xs.append(float(bar - offset))
+        else:
+            continue
+        ys.append(price)
     if len(xs) < 2:
         return specs
     ax.plot(xs, ys, color="#111111", linewidth=1.6, zorder=4)
@@ -1214,9 +1500,9 @@ def _mt5_expected_path(ax, view_len, offset, path, theme
     ax.text(xs[-1] + 0.3, ys[-1], "$", fontsize=11,
             color="#2e7d32", fontweight="bold", ha="left",
             va="center", zorder=6)
-    specs.append({"value": float(path["target_price"]),
-                  "text": f" {path['target_label']} "
-                          f"{_fmt(path['target_price'])} $ ",
+    specs.append({"value": target_price,
+                  "text": f" {_text(path.get('target_label'), 64)} "
+                          f"{_fmt(target_price)} $ ",
                   "color": "#111111", "bold": True, "size": 8.0})
     return specs
 
@@ -1284,18 +1570,38 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
             f"unknown MT5 chart style {style!r}; expected one of "
             f"{_MT5_STYLES}")
     theme = _THEMES[style]
-    if clocks is None and (h1 is None or len(h1) == 0):
+    if clocks is None and not _frame_usable(h1):
         raise ValueError("render_mt5_signal needs a non-empty H1 frame")
-    targets = list(targets or [])
-    risk = (abs(entry - broker_stop) if broker_stop is not None
-            else abs(entry - stop))
+    window = _window(window, 120)
+    h4_window = _window(h4_window, 60)
+    entry_window = _window(entry_window, 60)
+    entry, stop = _price(entry), _price(stop)
+    broker_stop, fill_price = _price(broker_stop), _price(fill_price)
+    direction = _direction(direction)
+    playbook = _text(playbook, 128)
+    instrument = _text(instrument, 32) or "XAUUSD"
+    verdict = verdict if isinstance(verdict, dict) else {}
+    targets = [t for t in (_price(x) for x in
+                           (targets[:1000]
+                            if isinstance(targets, (list, tuple))
+                            else ()))
+               if t is not None]
+    risk = (abs(entry - broker_stop)
+            if entry is not None and broker_stop is not None
+            else abs(entry - stop)
+            if entry is not None and stop is not None else 0.0)
     shown_score = score_text(decision_score, fallback=score)
-    clock = entry_clock or (verdict or {}).get("entry_clock") or "M15"
+    _clock = entry_clock if isinstance(entry_clock, str) \
+        and entry_clock else verdict.get("entry_clock")
+    clock = _clock[:32] if isinstance(_clock, str) and _clock \
+        else "M15"
     if clocks is not None:
-        clock = clocks.entry_tf
-    bias_d1 = (verdict or {}).get("bias_d1", 0)
-    bias_h4 = (verdict or {}).get("bias_h4", 0)
-    trigger = (verdict or {}).get("trigger") or "?"
+        clock = _text(getattr(clocks, "entry_tf", ""), 32) or clock
+    bias_d1 = _direction(verdict.get("bias_d1", 0))
+    bias_h4 = _direction(verdict.get("bias_h4", 0))
+    _trigger = verdict.get("trigger")
+    trigger = _trigger[:128] if isinstance(_trigger, str) \
+        and _trigger else "?"
 
     if clocks is not None:
         # SPEC §8.1: the panels are the resolved role clocks —
@@ -1305,13 +1611,17 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         # computed on), and is skipped when no panel is H1 —
         # never drawn on a wrong frame.
         global _LAST_CHART_PROVENANCE
-        all_frames = dict(frames or {})
+        all_frames = dict(frames) if isinstance(frames, dict) else {}
         if all_frames.get("H1") is None and h1 is not None:
             all_frames["H1"] = h1
-        role_frames = [all_frames.get(clocks.management_tf),
-                       all_frames.get(clocks.context_tf),
-                       all_frames.get(clocks.entry_tf)]
-        if not any(f is not None and len(f) for f in role_frames):
+        mgmt_tf = _text(getattr(clocks, "management_tf", ""), 32) \
+            or "H1"
+        ctx_tf = _text(getattr(clocks, "context_tf", ""), 32) or "H4"
+        entry_tf = _text(getattr(clocks, "entry_tf", ""), 32) or clock
+        role_frames = [all_frames.get(mgmt_tf),
+                       all_frames.get(ctx_tf),
+                       all_frames.get(entry_tf)]
+        if not any(_frame_usable(f) for f in role_frames):
             raise ValueError(
                 "render_mt5_signal needs at least one non-empty "
                 "role frame")
@@ -1319,25 +1629,21 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
             clocks, None, None, style=f"signal-{style}")
         panels = [
             [role_frames[0], window,
-             f"{clocks.management_tf} — trade", False, None,
-             clocks.management_tf == "H1"],
+             f"{mgmt_tf} — trade", False, None, mgmt_tf == "H1"],
             [role_frames[1], h4_window,
-             f"{clocks.context_tf} — context · D1 bias {bias_d1:+d}"
+             f"{ctx_tf} — context · D1 bias {bias_d1:+d}"
              f" · H4 bias {bias_h4:+d}", True, None,
-             clocks.context_tf == "H1"],
+             ctx_tf == "H1"],
             [role_frames[2], entry_window,
-             f"{clocks.entry_tf} — entry", False, "ENTRY",
-             clocks.entry_tf == "H1"],
+             f"{entry_tf} — entry", False, "ENTRY",
+             entry_tf == "H1"],
         ]
         if trigger != "?":
-            for _p, _tf in zip(panels, (clocks.management_tf,
-                                        clocks.context_tf,
-                                        clocks.entry_tf)):
+            for _p, _tf in zip(panels, (mgmt_tf, ctx_tf, entry_tf)):
                 if _tf == "H1":
                     _p[4] = f"TRIGGER {trigger}"
                     break
-        panel_tfs = [clocks.management_tf, clocks.context_tf,
-                     clocks.entry_tf]
+        panel_tfs = [mgmt_tf, ctx_tf, entry_tf]
     else:
         h1_role = panel_role("H1", playbook=playbook,
                              entry_clock=clock)
@@ -1380,8 +1686,9 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
             spine.set_color(theme["grid"])
         ax.grid(True, color=theme["grid"], linewidth=0.5, alpha=0.7)
         ax.set_title(title, fontsize=11, color=theme["text"], loc="left")
-        if frame is None or len(frame) == 0:
-            # Missing frame: label the gap, never invent bars.
+        if not _frame_usable(frame):
+            # Missing/all-corrupt frame: label the gap, never
+            # invent bars or a fabricated axis.
             ax.set_xlim(0, 10)
             ax.set_ylim(0, 1)
             ax.text(5, 0.5, f"{title.split(' —')[0]} frame unavailable — "
@@ -1403,10 +1710,10 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         ax.set_xlim(x_lo, x_hi)
         _mt5_candles(ax, view, xs, theme)
         _mt5_sessions(ax, view, theme)
-        if show_zone and zone is not None:
-            ztop = float(zone.get("top", 0) or 0)
-            zbot = float(zone.get("bottom", 0) or 0)
-            if ztop > zbot > 0:
+        if show_zone and isinstance(zone, dict):
+            ztop, zbot = _price(zone.get("top")), _price(zone.get("bottom"))
+            if ztop is not None and zbot is not None and ztop != zbot:
+                ztop, zbot = max(ztop, zbot), min(ztop, zbot)
                 ax.axhspan(zbot, ztop, color="#f7b924", alpha=0.25,
                            zorder=1)
                 ax.axhline(ztop, color="#b8860b", linewidth=0.9,
@@ -1415,24 +1722,26 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
                            linestyle=(0, (4, 3)), zorder=2)
                 ax.text(x_lo + 0.4, ztop,
                         f" {panel_tfs[_pi]} ZONE "
-                        f"{zone.get('kind', '')} "
+                        f"{_text(zone.get('kind', ''), 64)} "
                         f"{_fmt(zbot)}–{_fmt(ztop)}",
                         va="bottom", fontsize=8.5, color="#8a6d00",
                         fontweight="bold")
         study_specs = _mt5_nearby_lines(ax, x_hi, nearby_zones, theme)
         if is_h1:
-            if fib_range is not None:
+            if isinstance(fib_range, (list, tuple)) \
+                    and len(fib_range) >= 2:
                 _mt5_premium_discount(ax, x_lo, x_hi, fib_range[0],
                                       fib_range[1], theme)
             study_specs += _mt5_fib(ax, x_hi, fib_levels, ote_band,
                                     theme)
         qm_extra: list[float] = []
-        if is_entry_panel and qm_pattern:
+        if is_entry_panel and isinstance(qm_pattern, dict):
             study_specs += _mt5_qm_pattern(
                 ax, x_hi, qm_pattern, view.index, theme)
-            qm_extra = [float(qm_pattern[k]) for k in
-                        ("head", "neckline", "level")
-                        if qm_pattern.get(k) is not None]
+            qm_extra = [v for v in (_price(qm_pattern.get(k))
+                                    for k in ("head", "neckline",
+                                              "level"))
+                        if v is not None]
         lo_v, hi_v = _mt5_panel_ylim(
             view, entry=entry, stop=stop, broker_stop=broker_stop,
             targets=targets, fill_price=fill_price,
@@ -1479,11 +1788,12 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
                               edgecolor=theme["text"], alpha=0.88))
             verdict_box_done = True
         ticks = np.linspace(0, len(view) - 1, 5).astype(int)
-        ts = frame.index[-len(view):]
+        ts = view.index
         ax.set_xticks(ticks)
         ax.set_xticklabels(
             [ts[i].strftime("%m-%d %H:%M")
-             if hasattr(ts[i], "strftime") else str(ts[i])
+             if hasattr(ts[i], "strftime")
+             else _text(str(ts[i]), 32)
              for i in ticks], fontsize=8)
         ax.set_ylabel("Price", fontsize=9, color=theme["text"])
 
@@ -1520,7 +1830,7 @@ def render_mt5_signal(h1: pd.DataFrame, **kwargs) -> list[bytes]:
             f"unknown MT5 chart style {style!r}; expected one of "
             f"{_MT5_STYLES}")
     clocks = kwargs.get("clocks")
-    if clocks is None and (h1 is None or len(h1) == 0):
+    if clocks is None and not _frame_usable(h1):
         raise ValueError("render_mt5_signal needs a non-empty H1 frame")
     from . import study_page
     try:
@@ -1546,7 +1856,7 @@ def render_mt5_signal(h1: pd.DataFrame, **kwargs) -> list[bytes]:
         return pngs
     except ValueError:
         raise
-    except Exception:  # noqa: BLE001 — fallback rung is the contract
+    except Exception:
         _LAST_RENDER_RUNG = "matplotlib-fallback"
         return [study_page.stamp(png, None)
                 for png in _render_mt5_signal_mpl(h1, **kwargs)]
@@ -1587,8 +1897,11 @@ _ROLE_MARGIN = 12
 
 
 def _hhmm(ts_epoch: float) -> str:
+    v = _fin(ts_epoch)
+    if v is None or not 0 <= v <= 4102444800:
+        return "--:--"
     return datetime.fromtimestamp(
-        float(ts_epoch), tz=timezone.utc).strftime("%H:%M")
+        v, tz=timezone.utc).strftime("%H:%M")
 
 
 def _ts_to_pos(index, ts_epoch) -> int | None:
@@ -1596,12 +1909,15 @@ def _ts_to_pos(index, ts_epoch) -> int | None:
 
     None when the timestamp predates the frame — a marker is
     omitted, never placed by guessing."""
-    if ts_epoch is None:
+    v = _fin(ts_epoch)
+    if v is None or not 0 <= v <= 4102444800:
         return None
     try:
         ns = index.asi8
+        if len(ns) == 0 or np.any(np.diff(ns) < 0):
+            return None  # unsorted clock: position would be a guess
         pos = int(np.searchsorted(
-            ns, int(float(ts_epoch) * 1e9), side="right")) - 1
+            ns, int(v * 1e9), side="right")) - 1
     except Exception:
         return None
     return pos if 0 <= pos < len(index) else None
@@ -1687,26 +2003,29 @@ def _draw_studies_mpl(ax, *, panel_frame, view, studies,
     xs = np.arange(len(view), dtype=float)
     colors = {"bollinger": "#2962ff", "atr_band": "#00838f",
               "vwap": "#8e24aa"}
-    for spec in studies or ():
-        if spec.kind in ("ema_pair", "qm"):
+    raw_specs = studies if isinstance(studies, (list, tuple)) else ()
+    for spec in raw_specs[:64]:
+        if getattr(spec, "kind", None) in ("ema_pair", "qm"):
             continue  # dedicated paths in the role renderers
-        src_tf = spec.clock_tf or ""
+        src_tf = _text(getattr(spec, "clock_tf", ""), 32)
+        label = _text(getattr(spec, "label", ""), 128) \
+            or _text(getattr(spec, "kind", ""), 64)
         src = None
-        if study_frames is not None and src_tf:
+        if isinstance(study_frames, dict) and src_tf:
             src = study_frames.get(src_tf)
         if src is None and not src_tf:
             src = panel_frame
-        if src is None or len(src) == 0:
-            legend.append(f"{spec.label} · {src_tf} — frame "
+        if not _frame_usable(src):
+            legend.append(f"{label} · {src_tf} — frame "
                           f"unavailable, study not drawn")
             continue
-        if spec.pane == "sub":
+        if getattr(spec, "pane", "") == "sub":
             sub_specs.append((spec, src))
             continue
         if spec.kind == "volume_profile":
             levels = study_levels(src, "volume_profile")
             if not levels:
-                legend.append(f"{spec.label} · {src_tf} — no "
+                legend.append(f"{label} · {src_tf} — no "
                               f"value area yet")
                 continue
             for name, price in levels.items():
@@ -1714,17 +2033,19 @@ def _draw_studies_mpl(ax, *, panel_frame, view, studies,
                            linewidth=1.6 if name == "POC" else 1.0,
                            linestyle="-" if name == "POC"
                            else (0, (4, 3)), alpha=0.85, zorder=3)
-                specs.append((price, f"{name} {_fmt(price)}",
-                              "#7e57c2"))
+                specs.append(label_spec(
+                    price, f" {name} {_fmt(price)} ", "#7e57c2",
+                    size=8.0))
             if "POC" in levels:
-                legend.append(f"{spec.label} · {src_tf} · POC "
+                legend.append(f"{label} · {src_tf} · POC "
                               f"{_fmt(levels['POC'])}")
             else:
-                legend.append(f"{spec.label} · {src_tf}")
+                legend.append(f"{label} · {src_tf}")
             continue
-        comps = study_series(src, spec.kind, spec.params)
+        comps = study_series(src, spec.kind,
+                             getattr(spec, "params", None))
         if not comps:
-            legend.append(f"{spec.label} · {src_tf} — not "
+            legend.append(f"{label} · {src_tf} — not "
                           f"computable on this frame")
             continue
         color = colors.get(spec.kind, "#5a6472")
@@ -1738,7 +2059,7 @@ def _draw_studies_mpl(ax, *, panel_frame, view, studies,
             if len(finite):
                 last_seen = float(finite[-1])
         if last_seen is not None:
-            legend.append(f"{spec.label} · {src_tf} · "
+            legend.append(f"{label} · {src_tf} · "
                           f"{_fmt(last_seen)}")
     return sub_specs
 
@@ -1749,9 +2070,10 @@ def _draw_sub_studies_mpl(axsub, *, view, sub_specs, theme) -> None:
     renders (§8.4 parity)."""
     from .studies import asof_align, study_series
     xs = np.arange(len(view), dtype=float)
-    for spec, src in sub_specs:
-        comps = study_series(src, spec.kind, spec.params)
-        if not comps:
+    for spec, src in (sub_specs or [])[:16]:
+        comps = study_series(src, getattr(spec, "kind", ""),
+                             getattr(spec, "params", None))
+        if not comps or spec.kind not in comps:
             continue
         values = asof_align(src.index, comps[spec.kind],
                             view.index)
@@ -1768,7 +2090,7 @@ def _draw_sub_studies_mpl(axsub, *, view, sub_specs, theme) -> None:
                   color=colors, alpha=0.8)
         axsub.axhline(0.0, color=theme["text"], linewidth=0.7,
                       alpha=0.6)
-        axsub.set_ylabel(spec.kind.upper(), fontsize=8.5,
+        axsub.set_ylabel(_text(spec.kind, 32).upper(), fontsize=8.5,
                          color=theme["text"])
 
 
@@ -1776,17 +2098,18 @@ def _role_volume(axv, view, xs, theme) -> bool:
     """Volume pane from the frame's own volume column.
 
     False (and an empty pane) when the frame carries no usable
-    volume — volume is never synthesized."""
-    if "volume" not in view.columns:
+    volume — inf/string/duplicate volume is not volume."""
+    vol = _volume_array(view)
+    if vol is None:
         return False
-    vol = view["volume"].to_numpy(dtype=float)
-    if not np.isfinite(vol).any() or float(np.nanmax(vol)) <= 0:
+    arrs = _ohlc(view)
+    if arrs is None:
         return False
-    o = view["open"].to_numpy(dtype=float)
-    c = view["close"].to_numpy(dtype=float)
+    o, _h, _l, c = arrs
     vcol = [theme["up"] if cc >= oo else theme["down"]
             for oo, cc in zip(o, c)]
-    axv.bar(xs, vol, width=0.64, color=vcol, alpha=0.75)
+    axv.bar(xs, np.nan_to_num(vol), width=0.64, color=vcol,
+            alpha=0.75)
     axv.set_ylabel("Vol", fontsize=8.5, color=theme["text"])
     axv.set_ylim(0, float(np.nanmax(vol)) * 1.15)
     return True
@@ -1799,7 +2122,7 @@ def _role_time_axis(axv, view) -> None:
     axv.set_xticks(ticks)
     axv.set_xticklabels(
         [ts[i].strftime("%m-%d %H:%M") if hasattr(ts[i], "strftime")
-         else str(ts[i]) for i in ticks], fontsize=9)
+         else _text(str(ts[i]), 32) for i in ticks], fontsize=9)
 
 
 def _role_finish(fig, ax, x_hi, specs) -> bytes:
@@ -1851,14 +2174,24 @@ def build_context_study(h1, *, entry: float, verdict,
         st = states[-1]
     except Exception:
         return None
-    v = verdict or {}
-    htf = [(float(z["level"]), str(z.get("tf", "") or ""),
-            str(z.get("tier", "") or ""))
-           for z in (nearby_zones or [])][:4]
+    v = verdict if isinstance(verdict, dict) else {}
+    htf = []
+    raw_n = nearby_zones if isinstance(
+        nearby_zones, (list, tuple)) else ()
+    for z in raw_n[:200]:
+        if not isinstance(z, dict):
+            continue
+        lvl = _price(z.get("level"))
+        if lvl is None:
+            continue
+        htf.append((lvl, _text(z.get("tf", ""), 32),
+                    _text(z.get("tier", ""), 32)))
+        if len(htf) >= 4:
+            break
     return context_study_from_state(
-        st, entry=float(entry), trigger=str(v.get("trigger") or ""),
-        bias_d1=int(v.get("bias_d1", 0) or 0),
-        bias_h4=int(v.get("bias_h4", 0) or 0), htf_levels=htf)
+        st, entry=_price(entry), trigger=_text(v.get("trigger"), 256),
+        bias_d1=_direction(v.get("bias_d1", 0)),
+        bias_h4=_direction(v.get("bias_h4", 0)), htf_levels=htf)
 
 
 def _trend_geometry_levels(ctx: dict) -> dict:
@@ -1874,23 +2207,22 @@ def _trend_geometry_levels(ctx: dict) -> dict:
     levels: dict[str, float] = {}
 
     def _put(name, value):
-        try:
-            price = float(value)
-        except (TypeError, ValueError):
-            return
-        if np.isfinite(price):  # NaN / inf is not a level
+        price = _price(value)
+        if price is not None:
             levels[name] = price
 
+    def _sub(key):
+        v = ctx.get(key)
+        return v if isinstance(v, dict) else {}
+
     if ctx.get("hypothesis") == "impulse_pullback":
-        imp = ctx.get("impulse") or {}
-        pb = ctx.get("pullback") or {}
-        turn = ctx.get("turn") or {}
+        imp, pb, turn = _sub("impulse"), _sub("pullback"), _sub("turn")
         _put("Impulse origin", imp.get("origin_price"))
         _put("Impulse extreme", imp.get("extreme_price"))
         _put("Defended swing", pb.get("extreme_price"))
         _put("Turn swing", turn.get("swing_price"))
     elif ctx.get("hypothesis") == "momentum_acceleration":
-        acc = ctx.get("acceleration") or {}
+        acc = _sub("acceleration")
         _put("Impulse origin", acc.get("origin_price"))
         _put("Broken swing", acc.get("broken_swing"))
     return levels
@@ -1917,25 +2249,34 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
     as before."""
     from .signal_model import (EntryStudy, resolve_study_specs,
                                study_spec)
-    v = verdict or {}
-    zone = v.get("zone") or {}
-    zlo, zhi = (float(x) for x in (getattr(sig, "entry_zone", None)
-                                   or (0.0, 0.0)))
+    v = verdict if isinstance(verdict, dict) else {}
+    zone = v.get("zone") if isinstance(v.get("zone"), dict) else {}
+    raw_zone = getattr(sig, "entry_zone", None)
+    zlo = zhi = None
+    if isinstance(raw_zone, (list, tuple)) and len(raw_zone) >= 2:
+        a, b = _price(raw_zone[0]), _price(raw_zone[1])
+        if a is not None and b is not None and a != b:
+            zlo, zhi = min(a, b), max(a, b)
     overlays: list[str] = []
-    if qm_pattern:
+    if isinstance(qm_pattern, dict) and qm_pattern:
         overlays.append("qm")
-    factors = [str(f) for f in (getattr(sig, "factors", None) or [])]
-    evidence = " ".join(factors + [str(v.get("trigger") or "")])
+    raw_factors = getattr(sig, "factors", None)
+    factors = [f[:256] for f in
+               (raw_factors[:100]
+                if isinstance(raw_factors, (list, tuple)) else ())
+               if isinstance(f, str)]
+    evidence = " ".join(factors + [_text(v.get("trigger"), 256)])
     if "EMA" in evidence and "ema_pair" not in overlays:
         overlays.append("ema_pair")
     studies: list = []
-    if declared_studies:
+    if isinstance(declared_studies, (list, tuple)) \
+            and declared_studies:
         if clocks is not None:
             studies.extend(resolve_study_specs(
                 declared_studies, clocks))
         else:
-            studies.extend(study_spec(str(n))
-                           for n in declared_studies)
+            studies.extend(study_spec(n)
+                           for n in declared_studies[:64])
     seen = {s.kind for s in studies}
     for kind in overlays:
         if kind in seen:
@@ -1958,7 +2299,7 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
     # level from the wrong signal.
     if any(s.kind == "trend_geometry" for s in studies):
         levels = _trend_geometry_levels(
-            getattr(sig, "live_context", None) or {})
+            getattr(sig, "live_context", None))
         if levels:
             from dataclasses import replace as _replace_spec
             studies = [
@@ -1968,24 +2309,23 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
                 if s.kind == "trend_geometry" else s
                 for s in studies]
     reasons: list[str] = []
-    if v.get("trigger"):
-        reasons.append(f"trigger: {v['trigger']}")
+    if isinstance(v.get("trigger"), str) and v["trigger"]:
+        reasons.append(f"trigger: {v['trigger'][:256]}")
     reasons.extend(factors[:3])
 
     def _num(x):
-        try:
-            return float(x) if x is not None else None
-        except (TypeError, ValueError):
-            return None
+        v_ = _fin(x)
+        return v_ if v_ is not None \
+            and 0 <= v_ <= 4102444800 else None
 
     return EntryStudy(
-        entry_zone=(zlo, zhi) if zhi > zlo > 0 else None,
-        zone_kind=str(zone.get("kind", "") or ""),
+        entry_zone=(zlo, zhi) if zlo is not None else None,
+        zone_kind=_text(zone.get("kind", ""), 64),
         formation_ts=_num(v.get("formation_ts",
                                 zone.get("formation_ts"))),
         first_touch_ts=_num(v.get("first_touch_ts",
                                   zone.get("first_touch_ts"))),
-        trigger_label=str(v.get("trigger") or ""),
+        trigger_label=_text(v.get("trigger"), 256),
         overlays=tuple(overlays),
         qm_pattern=qm_pattern,
         reason_lines=tuple(reasons),
@@ -1993,7 +2333,9 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
 
 
 def _hdr(instrument: str, playbook: str, score_line: str) -> str:
-    return " · ".join(x for x in (instrument, playbook, score_line) if x)
+    return " · ".join(
+        x for x in (_text(instrument, 32), _text(playbook, 128),
+                    _text(score_line, 128)) if x)
 
 
 def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
@@ -2001,7 +2343,7 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
                        fresh: str = "") -> bytes:
     """Role A — the position's truth on its management timeframe."""
     header = _hdr(instrument, playbook, score_line)
-    title = f"A · Trade — fill overview · {tf_label}"
+    title = f"A · Trade — fill overview · {_text(tf_label, 32)}"
     if fresh:
         title += f" · {fresh}"
     fig, ax, axv, theme = _role_scaffold(title, header)
@@ -2091,7 +2433,7 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
         if px_ is None:
             continue
         ax.plot([px_ - offset], [p.price],
-                marker="v" if lc.direction >= 0 else "^",
+                marker="v" if lc.direction == 1 else "^",
                 markersize=9, color="#7e57c2",
                 markeredgecolor=theme["text"], zorder=7)
     if lc.exit_price is not None:
@@ -2103,7 +2445,8 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
 
     # Ledger box: state, ticket, and every lifecycle event with
     # its time — the chart's audit trail, in the chart.
-    arrow = "▲ LONG" if lc.direction >= 0 else "▼ SHORT"
+    arrow = "▲ LONG" if lc.direction == 1 else \
+        "▼ SHORT" if lc.direction == -1 else "FLAT"
     lines = [f"{arrow} {instrument} · {playbook} · {score_line}"]
     if lc.state == "planned":
         lines.append("plan — no fill yet · broker SL pending "
@@ -2138,10 +2481,10 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
             bbox=dict(boxstyle="round,pad=0.45", facecolor=theme["bg"],
                       edgecolor=theme["text"], alpha=0.9))
 
-    l = view["low"].to_numpy(dtype=float)
-    h = view["high"].to_numpy(dtype=float)
-    lo_v, hi_v = float(np.nanmin(l)), float(np.nanmax(h))
-    cand = [lc.entry_ref, lc.structural_stop]
+    bounds = _sound_bounds(view)
+    lo_v, hi_v = bounds if bounds is not None else (0.0, 1.0)
+    cand = [v for v in (lc.entry_ref, lc.structural_stop)
+            if v is not None]
     cand += [t for _r, t in _shown]
     for v in (lc.fill_price, lc.initial_broker_stop,
               lc.current_broker_stop, lc.exit_price):
@@ -2164,7 +2507,7 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
     """Role B — context: the structure behind the trade, on the
     resolved context clock (SPEC §8.1/§8.2)."""
     header = _hdr(instrument, playbook, score_line)
-    title = f"B · {tf_label} — context"
+    title = f"B · {_text(tf_label, 32)} — context"
     if ctx is not None:
         title += (f" · D1 {ctx.bias_d1:+d} / H4 {ctx.bias_h4:+d}"
                   + (f" / {ctx.trigger}" if ctx.trigger else ""))
@@ -2172,6 +2515,7 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
         title += " · structure read unavailable"
     if fresh:
         title += f" · {fresh}"
+    window = _window(window, 120)
     studies = tuple(getattr(ctx, "studies", ()) or ()) \
         if ctx is not None else ()
     if any(s.pane == "sub" for s in studies):
@@ -2271,29 +2615,32 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
     # named session levels, the prior session's range band, and
     # the expected path to the session target.  Nothing here is
     # drawn from a signal's study layer; the frame is the source.
-    if workspace is not None:
+    if isinstance(workspace, dict):
         specs += _mt5_session_levels(
             ax, x_hi, workspace.get("session_levels"), theme)
+        sr = workspace.get("session_range")
         specs += _mt5_session_range(
             ax, len(view), offset,
-            (workspace.get("session_range") or {}).get("prior"),
+            sr.get("prior") if isinstance(sr, dict) else None,
             theme)
         specs += _mt5_expected_path(
             ax, len(view), offset, workspace.get("expected_path"),
             theme)
 
     # Trade references — thin, muted, named as references.
-    specs.append(label_spec(lc.entry_ref,
-                            f" ENTRY {_fmt(lc.entry_ref)} (ref)",
-                            "#b8860b", size=8.5))
-    ax.axhline(lc.entry_ref, color="#f7b924", linewidth=1.0,
-               alpha=0.8, zorder=3)
-    specs.append(label_spec(
-        lc.structural_stop,
-        f" STOP {_fmt(lc.structural_stop)} (ref)", "#d32f2f",
-        size=8.5))
-    ax.axhline(lc.structural_stop, color="#d32f2f", linewidth=1.0,
-               alpha=0.8, zorder=3)
+    if lc.entry_ref is not None:
+        specs.append(label_spec(lc.entry_ref,
+                                f" ENTRY {_fmt(lc.entry_ref)} (ref)",
+                                "#b8860b", size=8.5))
+        ax.axhline(lc.entry_ref, color="#f7b924", linewidth=1.0,
+                   alpha=0.8, zorder=3)
+    if lc.structural_stop is not None:
+        specs.append(label_spec(
+            lc.structural_stop,
+            f" STOP {_fmt(lc.structural_stop)} (ref)", "#d32f2f",
+            size=8.5))
+        ax.axhline(lc.structural_stop, color="#d32f2f", linewidth=1.0,
+                   alpha=0.8, zorder=3)
     shown, _total = chart_targets(lc.targets, entry=lc.entry_ref,
                                   direction=lc.direction)
     for rank, t in shown:
@@ -2320,24 +2667,34 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
                               facecolor=theme["bg"],
                               edgecolor=theme["text"], alpha=0.88))
 
-    l = view["low"].to_numpy(dtype=float)
-    h = view["high"].to_numpy(dtype=float)
-    lo_v, hi_v = float(np.nanmin(l)), float(np.nanmax(h))
-    cand = [lc.entry_ref, lc.structural_stop] + [t for _r, t in shown]
+    bounds = _sound_bounds(view)
+    lo_v, hi_v = bounds if bounds is not None else (0.0, 1.0)
+    cand = [v for v in (lc.entry_ref, lc.structural_stop)
+            if v is not None] + [t for _r, t in shown]
     if ctx is not None:
         cand += [p for p, _s, _n in ctx.pools]
         cand += [p for p, _tf, _tier in ctx.htf_levels]
         for z in ctx.zones:
             cand += [z.top, z.bottom]
-    if workspace is not None:
-        for lvl in workspace.get("session_levels") or []:
-            cand += [lvl["high"], lvl["low"]]
-        band = (workspace.get("session_range") or {}).get("prior")
-        if band is not None:
-            cand += [band["top"], band["bottom"]]
+    if isinstance(workspace, dict):
+        raw_lvls = workspace.get("session_levels")
+        for lvl in raw_lvls[:64] if isinstance(
+                raw_lvls, (list, tuple)) else ():
+            if isinstance(lvl, dict):
+                cand += [v for v in (_price(lvl.get("high")),
+                                     _price(lvl.get("low")))
+                         if v is not None]
+        sr = workspace.get("session_range")
+        band = sr.get("prior") if isinstance(sr, dict) else None
+        if isinstance(band, dict):
+            cand += [v for v in (_price(band.get("top")),
+                                 _price(band.get("bottom")))
+                     if v is not None]
         path = workspace.get("expected_path")
-        if path is not None:
-            cand.append(path["target_price"])
+        if isinstance(path, dict):
+            tp = _price(path.get("target_price"))
+            if tp is not None:
+                cand.append(tp)
     lo_v, hi_v = admit_level_bounds(lo_v, hi_v, cand, mult=1.6)
     pad = 0.07 * max(hi_v - lo_v, 1e-9)
     ax.set_ylim(lo_v - pad, hi_v + pad)
@@ -2355,8 +2712,9 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
                        score_line: str, window: int = 44,
                        study_frames=None, fresh: str = "") -> bytes:
     """Role C — the entry, up close, with only the used studies."""
+    window = _window(window, 44)
     header = _hdr(instrument, playbook, score_line)
-    title = f"C · {tf_label} — entry precision"
+    title = f"C · {_text(tf_label, 32)} — entry precision"
     if fresh:
         title += f" · {fresh}"
     studies = tuple(getattr(es, "studies", ()) or ())
@@ -2429,7 +2787,8 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
 
     legend: list[str] = []
     if "ema_pair" in es.overlays:
-        closes = frame["close"].to_numpy(dtype=float)
+        arrs = _ohlc(frame)
+        closes = arrs[3] if arrs is not None else np.array([])
         e9 = _ema(closes, 9)
         e21 = _ema(closes, 21)
         sl = slice(offset, offset + len(view))
@@ -2451,16 +2810,19 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
             _draw_sub_studies_mpl(axsub, view=view,
                                   sub_specs=sub_specs, theme=theme)
 
-    ax.axhline(lc.entry_ref, color="#c99700", linewidth=1.8, zorder=4)
-    specs.append(label_spec(lc.entry_ref,
-                            f" ENTRY {_fmt(lc.entry_ref)}",
-                            "#8a6d00", bold=True))
-    ax.axhline(lc.structural_stop, color="#d32f2f", linewidth=1.8,
-               zorder=4)
-    specs.append(label_spec(
-        lc.structural_stop,
-        f" STOP {_fmt(lc.structural_stop)} (structural)", "#d32f2f",
-        bold=True))
+    if lc.entry_ref is not None:
+        ax.axhline(lc.entry_ref, color="#c99700", linewidth=1.8,
+                   zorder=4)
+        specs.append(label_spec(lc.entry_ref,
+                                f" ENTRY {_fmt(lc.entry_ref)}",
+                                "#8a6d00", bold=True))
+    if lc.structural_stop is not None:
+        ax.axhline(lc.structural_stop, color="#d32f2f", linewidth=1.8,
+                   zorder=4)
+        specs.append(label_spec(
+            lc.structural_stop,
+            f" STOP {_fmt(lc.structural_stop)} (structural)",
+            "#d32f2f", bold=True))
     shown, _total = chart_targets(lc.targets, entry=lc.entry_ref,
                                   direction=lc.direction)
     for rank, t in shown:
@@ -2488,10 +2850,10 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
                           facecolor=theme["bg"],
                           edgecolor=theme["text"], alpha=0.88))
 
-    l = view["low"].to_numpy(dtype=float)
-    h = view["high"].to_numpy(dtype=float)
-    lo_v, hi_v = float(np.nanmin(l)), float(np.nanmax(h))
-    cand = [lc.entry_ref, lc.structural_stop] + [t for _r, t in shown]
+    bounds = _sound_bounds(view)
+    lo_v, hi_v = bounds if bounds is not None else (0.0, 1.0)
+    cand = [v for v in (lc.entry_ref, lc.structural_stop)
+            if v is not None] + [t for _r, t in shown]
     if lc.fill_price is not None:
         cand.append(lc.fill_price)
     if es.entry_zone:
@@ -2504,14 +2866,16 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
 
 def _fresh_str(tf: str, freshness) -> str:
     """The §8.4 freshness stamp for one role (mpl titles)."""
-    if not freshness:
+    if not isinstance(freshness, dict):
         return ""
-    row = freshness.get(tf) or {}
+    row = freshness.get(tf)
+    if not isinstance(row, dict):
+        return ""
     bits = []
-    if row.get("last_bar"):
-        bits.append(f"last bar {row['last_bar']}")
-    if row.get("quality"):
-        bits.append(f"data {row['quality']}")
+    if isinstance(row.get("last_bar"), str) and row["last_bar"]:
+        bits.append(f"last bar {row['last_bar'][:64]}")
+    if isinstance(row.get("quality"), str) and row["quality"]:
+        bits.append(f"data {row['quality'][:64]}")
     return " · ".join(bits)
 
 
@@ -2541,13 +2905,17 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
     eff = clocks or ChartClocks(
         management_tf=entry_clock, context_tf="H1",
         entry_tf=entry_clock, source="legacy_entry_clock")
+    if not isinstance(frames, dict):
+        frames = {}
+    if not isinstance(roles, (list, tuple)):
+        roles = ROLE_ORDER
     header = _hdr(instrument, playbook, score_line)
     out: list[bytes] = []
-    for role in roles:
+    for role in roles[:16]:
         if role == ROLE_TRADE:
             tf = eff.management_tf
             frame = frames.get(tf)
-            if frame is None or len(frame) == 0:
+            if not _frame_usable(frame):
                 out.append(_role_unavailable(
                     f"A · Trade — fill overview · {tf}",
                     header, tf))
@@ -2560,7 +2928,7 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
         elif role == ROLE_CONTEXT:
             tf = eff.context_tf
             frame = frames.get(tf)
-            if frame is None or len(frame) == 0:
+            if not _frame_usable(frame):
                 out.append(_role_unavailable(
                     f"B · {tf} — context", header, tf))
             else:
@@ -2574,7 +2942,7 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
         elif role == ROLE_ENTRY:
             tf = eff.entry_tf
             frame = frames.get(tf)
-            if frame is None or len(frame) == 0:
+            if not _frame_usable(frame):
                 out.append(_role_unavailable(
                     f"C · {tf} — entry precision", header, tf))
             else:
@@ -2622,10 +2990,13 @@ def _chart_provenance(clocks, context, entry_study, *,
                       style: str) -> dict:
     studies = []
     for src in (context, entry_study):
-        for s in (getattr(src, "studies", ()) or ()):
-            studies.append({"kind": s.kind, "pane": s.pane,
-                            "clock_tf": s.clock_tf,
-                            "label": s.label})
+        raw = getattr(src, "studies", None)
+        for s in raw[:64] if isinstance(raw, (list, tuple)) else ():
+            studies.append({
+                "kind": _text(getattr(s, "kind", ""), 64),
+                "pane": _text(getattr(s, "pane", ""), 32),
+                "clock_tf": _text(getattr(s, "clock_tf", ""), 32),
+                "label": _text(getattr(s, "label", ""), 128)})
     return {"style": style, "clocks": clocks.as_dict(),
             "studies": studies}
 

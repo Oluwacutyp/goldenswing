@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import html
 import math
+import numbers
 from pathlib import Path
 
 from ..features.divergence import rsi_wilder
@@ -50,14 +51,21 @@ _LEVEL_COLORS = {
 _TRENDLINE_COLORS = {"support": "#26a69a", "resistance": "#ef5350"}
 
 
+#: Plausible price ceiling: 1e308 "prices" stretched the axis
+#: to nothing; string/bool/huge-int prices are absent.
+_PRICE_CAP = 1e7
+_MAX_TARGETS = 20
+
+
 def _price(value) -> float | None:
-    if isinstance(value, bool):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if math.isfinite(v) and v > 0 else None
+    return v if math.isfinite(v) and 0 < v <= _PRICE_CAP else None
 
 
 def _field(read, name, default=None):
@@ -68,13 +76,18 @@ def _field(read, name, default=None):
     return getattr(read, name, default)
 
 
-def _ts_of(index_value) -> int:
-    """Unix seconds for a bar timestamp (LWC time)."""
+def _ts_of(index_value):
+    """Unix seconds for a bar timestamp (LWC time), or None for
+    bool/string/huge junk — int(True)=1 drew a 1970 bar."""
+    if isinstance(index_value, bool):
+        return None
     try:
-        return int(index_value.timestamp())
-    except Exception:  # noqa: BLE001 — a non-timestamp index
-        # is already an int; the fallback keeps the chart rendering
-        return int(index_value)
+        ts = int(index_value.timestamp())
+    except Exception:  # noqa: BLE001 — maybe already epoch seconds
+        if not isinstance(index_value, numbers.Integral):
+            return None
+        ts = int(index_value)
+    return ts if 0 <= ts <= 4_102_444_800 else None
 
 
 def build_reader_chart_model(*, frames, reads, entry_clock,
@@ -96,8 +109,10 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     """
     frames = frames if isinstance(frames, dict) else {}
     reads = reads if isinstance(reads, dict) else {}
-    direction = direction if direction in (1, -1) \
-        and not isinstance(direction, bool) else 0
+    direction = int(direction) if isinstance(
+        direction, numbers.Integral) \
+        and not isinstance(direction, bool) \
+        and direction in (1, -1) else 0
     entry, stop = _price(entry), _price(stop)
     try:
         frame = frames.get(entry_clock)
@@ -114,33 +129,38 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         for ts, row in tail.iterrows():
             try:
                 t = _ts_of(ts)
-                bar = {
-                    "time": t,
-                    "open": float(row["open"]),
-                    "high": float(row["high"]),
-                    "low": float(row["low"]),
-                    "close": float(row["close"]),
-                    "volume": float(row.get("volume", 0.0) or 0.0),
-                }
+                vals = [_price(row[k]) for k in
+                        ("open", "high", "low", "close")]
+                vol = row.get("volume", 0.0)
+                vol = float(vol) if isinstance(vol, numbers.Real) \
+                    and not isinstance(vol, bool) else 0.0
+                if t is None or any(v is None for v in vals):
+                    continue
+                bar = {"time": t, "open": vals[0], "high": vals[1],
+                       "low": vals[2], "close": vals[3],
+                       "volume": vol if math.isfinite(vol)
+                       and vol > 0 else 0.0}
             except Exception:  # noqa: BLE001, S112 — a corrupt bar is
                 # dropped by clean_bar_dicts / skipped, never drawn
                 continue
             times.append(t)
             bars.append(bar)
-    raw_times = times
     bars = clean_bar_dicts(bars)
     times = [b["time"] for b in bars]
-    # RSI(14) on the entry clock's closes (data, not rendering).
+    # RSI(14) on the CLEANED bars' closes, timestamped with
+    # their times: raw closes misaligned RSI after dedupe /
+    # corrupt-bar drops and could emit duplicate times.
     rsi = []
-    try:
-        if frame is not None and len(frame) > RSI_PERIOD:
-            closes = frame["close"].to_numpy(dtype=float)[-MAX_BARS:]
-            values = rsi_wilder(closes, RSI_PERIOD)
-            rsi = [{"time": int(t), "value": round(float(v), 1)}
-                   for t, v in zip(raw_times[-len(values):], values)
-                   if math.isfinite(v)]
-    except Exception:  # noqa: BLE001 — no RSI measured, none drawn
-        rsi = []
+    if len(bars) > RSI_PERIOD:
+        try:
+            values = rsi_wilder([b["close"] for b in bars],
+                                RSI_PERIOD)
+            rsi = [{"time": b["time"], "value": round(float(v), 1)}
+                   for b, v in zip(bars[-len(values):], values)
+                   if isinstance(v, numbers.Real)
+                   and math.isfinite(float(v))]
+        except Exception:  # noqa: BLE001 — no RSI measured
+            rsi = []
     # Fib from the entry clock's read.
     fib = []
     try:
@@ -149,12 +169,18 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         entry_read = None
     raw_fib = _field(entry_read, "fib_levels") or []
     if isinstance(raw_fib, (list, tuple)):
-        for item in raw_fib:
+        for item in raw_fib[:20]:
             try:
-                frac, price = float(item[0]), _price(item[1])
-            except (TypeError, ValueError, IndexError, KeyError):
+                raw_frac = item[0]
+                frac = float(raw_frac) if isinstance(
+                    raw_frac, numbers.Real) and not isinstance(
+                    raw_frac, bool) else None
+                price = _price(item[1])
+            except (TypeError, ValueError, IndexError, KeyError,
+                    OverflowError):
                 continue
-            if price is not None and math.isfinite(frac):
+            if price is not None and frac is not None \
+                    and math.isfinite(frac) and abs(frac) <= 10:
                 fib.append({"frac": frac, "price": price})
     # Trendlines from the H4/H1 reads: (bar index, price) -> time
     # via that TF's own frame index.
@@ -175,6 +201,10 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                     or len(points) != 2:
                 continue
             try:
+                if not all(isinstance(points[j][0], numbers.Integral)
+                           and not isinstance(points[j][0], bool)
+                           for j in (0, 1)):
+                    continue
                 i1, i2 = int(points[0][0]), int(points[1][0])
                 price1, price2 = _price(points[0][1]), \
                     _price(points[1][1])
@@ -183,10 +213,12 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                 if not (0 <= i1 < n_tf and 0 <= i2 < n_tf) \
                         or price1 is None or price2 is None:
                     continue
-                p1 = {"time": _ts_of(tf_frame.index[i1]),
-                      "price": price1}
-                p2 = {"time": _ts_of(tf_frame.index[i2]),
-                      "price": price2}
+                t1 = _ts_of(tf_frame.index[i1])
+                t2 = _ts_of(tf_frame.index[i2])
+                if t1 is None or t2 is None:
+                    continue
+                p1 = {"time": t1, "price": price1}
+                p2 = {"time": t2, "price": price2}
             except (IndexError, ValueError, TypeError, KeyError):
                 continue
             trendlines.append({
@@ -210,7 +242,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         levels.append({"price": stop, "label": "stop",
                        "color": _LEVEL_COLORS["stop"]})
     if isinstance(targets, (list, tuple)):
-        for i, target in enumerate(targets):
+        for i, target in enumerate(targets[:_MAX_TARGETS]):
             price = _price(target)
             if price is not None:
                 levels.append({"price": price,
@@ -255,7 +287,8 @@ def _reader_html(reader) -> str:
                   "neutral": "no direction", "missing": "no data"}
     rows = []
     raw_rows = reader.get("rows")
-    for r in raw_rows if isinstance(raw_rows, (list, tuple)) else []:
+    for r in (raw_rows[:50] if isinstance(raw_rows, (list, tuple))
+              else []):
         if not isinstance(r, dict):
             continue
         poc_v = _price(r.get("poc"))
@@ -264,7 +297,7 @@ def _reader_html(reader) -> str:
             f"<tr><td>{html.escape(str(r.get('tf') or ''))}</td>"
             f"<td>{html.escape(str(r.get('bias_word') or '—'))}</td>"
             f"<td>{html.escape(str(r.get('phase') or '—'))}</td>"
-            f"<td>{html.escape(state_word.get(r.get('state'), str(r.get('state') or '—')))}</td>"
+            f"<td>{html.escape(state_word.get(r.get('state') if isinstance(r.get('state'), str) else '', '—'))}</td>"
             f"<td>{poc}</td>"
             f"<td>{html.escape(str(r.get('reaction') or '—'))}</td></tr>")
     lines = "".join(

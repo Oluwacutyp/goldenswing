@@ -69,6 +69,8 @@ not a breach.
 from __future__ import annotations
 
 import json
+import math
+import numbers
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -94,6 +96,73 @@ ALL_OVERLAYS = ("session_levels", "session_range", "expected_path",
                 "swings", "breaks", "liquidity", "fvgs", "volatility")
 
 
+def _finite_num(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _clean_studies(raw):
+    """Provider studies -> drawable shape or None.
+
+    Junk studies (nearby a string, fib levels a string, zone a
+    string) crashed the page's draw loop and blanked the whole
+    terminal; each piece degrades to its named absence instead.
+    """
+    if not isinstance(raw, dict):
+        return None
+    out = {"signal": raw.get("signal")[:128]
+           if isinstance(raw.get("signal"), str) else None,
+           "signal_time": raw.get("signal_time")[:64]
+           if isinstance(raw.get("signal_time"), str) else None,
+           "zone": None, "nearby": [], "fib": None}
+    zone = raw.get("zone")
+    if isinstance(zone, dict):
+        top, bottom = _finite_num(zone.get("top")), \
+            _finite_num(zone.get("bottom"))
+        if top is not None and bottom is not None and top >= bottom:
+            out["zone"] = {"top": top, "bottom": bottom}
+    nearby = raw.get("nearby")
+    if isinstance(nearby, (list, tuple)):
+        for z in nearby[:50]:
+            if not isinstance(z, dict):
+                continue
+            level = _finite_num(z.get("level"))
+            if level is None:
+                continue
+            out["nearby"].append({
+                "level": level,
+                "side": z.get("side")[:32]
+                if isinstance(z.get("side"), str) else "",
+                "tier": z.get("tier")[:32]
+                if isinstance(z.get("tier"), str) else ""})
+    fib = raw.get("fib")
+    if isinstance(fib, dict):
+        levels = []
+        raw_levels = fib.get("levels")
+        if isinstance(raw_levels, (list, tuple)):
+            for item in raw_levels[:20]:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    frac, price = _finite_num(item[0]), \
+                        _finite_num(item[1])
+                    if frac is not None and price is not None:
+                        levels.append([frac, price])
+        def _pair(v):
+            if isinstance(v, (list, tuple)) and len(v) >= 2:
+                lo, hi = _finite_num(v[0]), _finite_num(v[1])
+                if lo is not None and hi is not None and hi >= lo:
+                    return [lo, hi]
+            return None
+        out["fib"] = {"levels": levels,
+                      "range": _pair(fib.get("range")),
+                      "ote": _pair(fib.get("ote"))}
+    return out
+
+
 def filter_structure(structure, overlays) -> dict:
     """Return the structure payload carrying only `overlays` groups.
 
@@ -102,21 +171,78 @@ def filter_structure(structure, overlays) -> dict:
     block reads ``{"regime": "unknown"}``, the expected path reads
     None. ``as_of``, ``bars`` and ``missing`` are measurement
     facts, never filtered — a group that could not be measured
-    still says so.
+    still says so. Junk group shapes degrade to empty/None: the
+    page iterates these, and one string group blanked it.
     """
-    wanted = set(overlays or ())
+    wanted = set(overlays or ()) if isinstance(
+        overlays, (list, tuple, set, frozenset)) else set()
     out = dict(structure) if isinstance(structure, dict) else {}
     for key in ("swings", "breaks", "liquidity", "fvgs",
                 "session_levels"):
-        if key not in wanted:
-            out[key] = []
-    if "session_range" not in wanted:
+        group = out.get(key)
+        out[key] = [g for g in group[:1000] if isinstance(g, dict)] \
+            if isinstance(group, (list, tuple)) and key in wanted \
+            else []
+    rng = out.get("session_range")
+    if "session_range" in wanted and isinstance(rng, dict):
+        out["session_range"] = {
+            k: rng.get(k) if isinstance(rng.get(k), dict) else None
+            for k in ("prior", "current")}
+    else:
         out["session_range"] = {"prior": None, "current": None}
-    if "volatility" not in wanted:
-        out["volatility"] = {"regime": "unknown"}
-    if "expected_path" not in wanted:
-        out["expected_path"] = None
+    vol = out.get("volatility")
+    out["volatility"] = vol if "volatility" in wanted \
+        and isinstance(vol, dict) else {"regime": "unknown"}
+    path = out.get("expected_path")
+    out["expected_path"] = path if "expected_path" in wanted \
+        and isinstance(path, dict) else None
+    missing = out.get("missing")
+    out["missing"] = [m for m in missing[:50]
+                      if isinstance(m, dict)] \
+        if isinstance(missing, (list, tuple)) else []
     return out
+
+
+def _clean_positions(view) -> list:
+    """Positions of the bars that survive cleaning, in drawn
+    order: possible finite OHLC, deduped by timestamp (last
+    read wins), ascending. Bars, session spans and structure
+    indices must share THESE coordinates — measuring spans /
+    structure on the raw frame while the page draws cleaned
+    bars shifted every overlay off its bar."""
+    try:
+        if not {"open", "high", "low", "close"} <= set(view.columns):
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+    by_key = {}
+    for pos, (ts, row) in enumerate(view.iterrows()):
+        try:
+            iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+            ohlc = [_finite_num(row[k]) for k in
+                    ("open", "high", "low", "close")]
+        except Exception:  # noqa: BLE001, S112
+            continue
+        if _parse_iso(iso) is None or any(
+                v is None or v <= 0 for v in ohlc) \
+                or ohlc[1] < max(ohlc[0], ohlc[3]) \
+                or ohlc[2] > min(ohlc[0], ohlc[3]):
+            continue
+        by_key[iso] = pos
+    return [by_key[k] for k in sorted(by_key)]
+
+
+def _cleaned_view(frame):
+    """The capped frame reduced to its drawn bars, or None."""
+    if frame is None or not hasattr(frame, "iloc") \
+            or not hasattr(frame, "columns"):
+        return None
+    try:
+        view = frame.iloc[-_BARS_CAP:]
+        positions = _clean_positions(view)
+        return view.iloc[positions] if positions else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def bars_to_rows(frame) -> list:
@@ -125,39 +251,39 @@ def bars_to_rows(frame) -> list:
     A sixth element (volume) rides along when the frame carries
     a volume column; rows stay five elements otherwise.
     """
-    if frame is None or not hasattr(frame, "iloc") \
-            or not hasattr(frame, "columns"):
-        return []
-    if not {"open", "high", "low", "close"} <= set(frame.columns):
+    view = _cleaned_view(frame)
+    if view is None:
         return []
     vol_col = next((c for c in ("tick_volume", "volume",
-                                "real_volume") if c in frame), None)
+                                "real_volume") if c in view), None)
     rows = []
-    for ts, row in frame.iloc[-_BARS_CAP:].iterrows():
+    for ts, row in view.iterrows():
         try:
             iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
             out = [iso, float(row["open"]), float(row["high"]),
                    float(row["low"]), float(row["close"])]
             if vol_col is not None:
-                out.append(float(row[vol_col]))
+                vol = _finite_num(row[vol_col])
+                out.append(vol if vol is not None and vol > 0 else None)
             rows.append(out)
-        except Exception:
+        except Exception:  # noqa: BLE001, S112
             continue
     return clean_bar_rows(rows)
 
 
 def session_spans(frame) -> list:
-    """Killzone runs over the capped window, as [start_i, end_i]."""
-    if frame is None or not hasattr(frame, "iloc"):
+    """Killzone runs over the cleaned capped window, as
+    [start_i, end_i] in drawn-bar coordinates."""
+    view = _cleaned_view(frame)
+    if view is None:
         return []
-    view = frame.iloc[-_BARS_CAP:]
     spans = []
     run_start = None
     n = len(view)
     for i, ts in enumerate(view.index):
         try:
             _name, kz = sessions.session_of(ts)
-        except Exception:
+        except Exception:  # noqa: BLE001
             kz = None
         if kz and run_start is None:
             run_start = i
@@ -172,7 +298,8 @@ def _parse_iso(value):
     if not isinstance(value, str) or not value:
         return None
     try:
-        dt = datetime.fromisoformat(value)
+        dt = datetime.fromisoformat(
+            value.replace("Z", "+00:00"))
     except ValueError:
         return None
     if dt.tzinfo is None:
@@ -199,9 +326,15 @@ def compute_status(*, server_time: str, market_open: bool,
         last_dt = _parse_iso(last)
         age = (now - last_dt).total_seconds() if last_dt else None
         if age is not None and age < 0:
-            age = None  # future-stamped bar: age unknown, never negative
-        stale = bool(market_open and age is not None
-                     and age > 2 * TF_INTERVALS[tf])
+            # Future-stamped bar: corrupt timing, not a live feed.
+            age, last = None, None
+        if last_dt is None:
+            last = None  # garbage/missing stamp is named unknown
+        # Unknown age while open IS stale: it rendered LIVE 0s
+        # (Math.round(null)) — a feed with no readable last bar
+        # must never read live. Closed stays not-stale.
+        stale = bool(market_open and (age is None
+                                      or age > 2 * TF_INTERVALS[tf]))
         tfs[tf] = {"last_bar": last, "age_s": age, "stale": stale}
     return {"server_time": server_time, "market_open": market_open,
             "tfs": tfs}
@@ -231,16 +364,36 @@ def _host_allowed(host_header, bound_host: str) -> bool:
     the owner's explicit LAN exposure; Host cannot protect it.
     A missing Host (HTTP/1.0 local tools) is allowed: browsers
     always send one, so its absence is not the attack shape.
+    The parse is strict: userinfo shapes ("[::1]@evil.com",
+    "127.0.0.1:8899@evil.com" — the bracket/colon split used to
+    read those as loopback), junk ports and path/space smuggles
+    are refused outright.
     """
+    if not isinstance(bound_host, str):
+        return False
     if bound_host in _WILDCARD_HOSTS:
         return True
     if host_header is None or not str(host_header).strip():
         return True
     host = str(host_header).strip().lower()
-    if host.startswith("["):  # [::1]:8899
-        host = host[1:].split("]", 1)[0]
+    if any(c in host for c in "@ /\\\t\r\n") or not host:
+        return False
+    if host.startswith("["):  # [::1] or [::1]:8899, nothing else
+        close = host.find("]")
+        if close < 0:
+            return False
+        rest = host[close + 1:]
+        if rest and not (rest.startswith(":")
+                         and rest[1:].isdigit()
+                         and int(rest[1:]) <= 65535):
+            return False
+        host = host[1:close]
     elif host.count(":") == 1:
-        host = host.split(":", 1)[0]
+        host, _, port = host.partition(":")
+        if not port.isdigit() or int(port) > 65535:
+            return False
+    elif host.count(":") > 1 and host != "::1":
+        return False
     return host in _LOOPBACK_HOSTS or host == bound_host.lower()
 
 
@@ -376,20 +529,24 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         return
                 try:
                     frame = provider.frames(tf)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     self._send_json(500, {"error": "provider error"})
                     return
                 if frame is None or not hasattr(frame, "iloc") \
                         or not hasattr(frame, "index"):
                     self._send_json(404, {"error": f"no bars for {tf}"})
                     return
-                if len(frame) == 0:
+                try:
+                    empty = len(frame) == 0
+                except Exception:  # noqa: BLE001
+                    empty = True
+                if empty:
                     self._send_json(404, {"error": f"no bars for {tf}"})
                     return
                 if before is not None:
                     try:
                         frame = frame.loc[frame.index <= before]
-                    except Exception:
+                    except Exception:  # noqa: BLE001
                         self._send_json(
                             400, {"error": "before does not slice "
                                            "this frame"})
@@ -409,13 +566,22 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 # ever rendered — the levels (price-based) were the
                 # only overlays that showed.
                 frame = frame.iloc[-_BARS_CAP:]
+                # Align every consumer to the DRAWN bars: corrupt
+                # and duplicate bars dropped here shift session
+                # spans and structure indices onto the candles
+                # the page actually renders.
+                cleaned = _cleaned_view(frame)
+                if cleaned is None:
+                    self._send_json(404, {"error": f"no bars for {tf}"})
+                    return
+                frame = cleaned
                 try:
-                    studies = provider.studies()
-                except Exception:
+                    studies = _clean_studies(provider.studies())
+                except Exception:  # noqa: BLE001
                     studies = None
                 try:
                     structure = measure_workspace(frame)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     structure = {"as_of": None, "bars": len(frame),
                                  "swings": [], "breaks": [],
                                  "liquidity": [], "fvgs": [],
@@ -439,18 +605,23 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 for tf in TF_ORDER:
                     try:
                         frame = provider.frames(tf)
-                    except Exception:
+                    except Exception:  # noqa: BLE001
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "provider error"}
                         continue
-                    if frame is None or not hasattr(frame, "iloc") \
-                            or len(frame) == 0:
+                    try:
+                        no_bars = frame is None \
+                            or not hasattr(frame, "iloc") \
+                            or len(frame) == 0
+                    except Exception:  # noqa: BLE001
+                        no_bars = True
+                    if no_bars:
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "no bars"}
                         continue
                     try:
                         states[tf] = mtf_state(frame, tf=tf)
-                    except Exception:
+                    except Exception:  # noqa: BLE001
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "measure failed"}
                 self._send_json(200, {"tfs": states})
@@ -458,7 +629,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             if path == "/api/status":
                 try:
                     raw = provider.status()
-                except Exception:
+                except Exception:  # noqa: BLE001
                     self._send_json(500, {"error": "provider error"})
                     return
                 if not isinstance(raw, dict):

@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import html as _html
 import math
+import numbers
 import os
 
 import numpy as np
@@ -90,12 +91,33 @@ def forced_matplotlib() -> bool:
         == "matplotlib"
 
 
-def _fmt(x: float) -> str:
+def _exact(x):
+    """Exact finite float or None: bool/str, 10**400 and absurd
+    magnitudes are unavailable, never rendered."""
+    if isinstance(x, bool) or not isinstance(x, numbers.Real):
+        return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
-        return "—"
-    return f"{v:,.1f}" if math.isfinite(v) else "—"
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _fmt(x) -> str:
+    v = _exact(x)
+    return f"{v:,.1f}" if v is not None else "—"
+
+
+def _direction(value) -> int:
+    return int(value) if isinstance(value, numbers.Integral) \
+        and not isinstance(value, bool) and value in (1, -1) else 0
+
+
+def _dim(value, default, lo, hi) -> int:
+    v = _exact(value)
+    if v is None:
+        return default
+    return max(lo, min(hi, int(v)))
 
 
 def _epoch(ts) -> int:
@@ -103,15 +125,18 @@ def _epoch(ts) -> int:
 
 
 def _line(price, color, title, *, width=2, style=_SOLID):
-    return {"price": float(price), "color": color, "width": width,
-            "style": style, "title": title}
+    return {"price": _exact(price), "color": color, "width": width,
+            "style": style, "title": str(title)[:200]}
 
 
 def _finish_cfg(cfg: dict, candidates) -> dict:
     """Crop + edge tags, the shared truth contract: admitted
     levels set the price range; lines outside it become edge
     tags carrying their value, never an axis stretch."""
-    bars = cfg.get("bars") or []
+    bars = [b for b in (cfg.get("bars") or [])
+            if isinstance(b, dict) and _exact(b.get("low")) is not None
+            and _exact(b.get("high")) is not None] \
+        if isinstance(cfg.get("bars"), (list, tuple)) else []
     if bars:
         lo = min(b["low"] for b in bars)
         hi = max(b["high"] for b in bars)
@@ -345,14 +370,18 @@ def build_render_model(df, state, signal=None, *, style="classic",
         candidates += [signal.invalidation, signal.entry_ref] \
             + list(signal.targets)
         cfg["header"].update({
-            "direction": d, "score_value": float(signal.score),
+            "direction": _direction(d),
+            "score_value": _exact(signal.score),
             "kind": str(signal.kind),
             "is_golden": bool(getattr(signal, "is_golden", False)),
-            "entry": float(signal.entry_ref),
-            "zone": [float(zlo), float(zhi)],
-            "stop": float(signal.invalidation),
-            "targets": [float(t) for t in signal.targets],
-            "atr": float(getattr(signal, "atr", 0.0) or 0.0)})
+            "entry": _exact(signal.entry_ref),
+            "zone": [_exact(zlo), _exact(zhi)],
+            "stop": _exact(signal.invalidation),
+            "targets": [t for t in
+                        (_exact(t) for t in signal.targets)
+                        if t is not None][:20]
+            if isinstance(signal.targets, (list, tuple)) else [],
+            "atr": _exact(getattr(signal, "atr", None))})
     ts = state.timestamp
     cfg["header"]["timestamp"] = ts.strftime("%Y-%m-%d %H:%M UTC") \
         if hasattr(ts, "strftime") else str(ts)
@@ -366,25 +395,37 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
                       targets) -> list:
     """The verdict box lines — ONE builder for both rungs, so the
     JS page and the matplotlib fallback can never disagree."""
+    direction = _direction(direction)
     arrow = "▲ LONG" if direction == 1 else \
         "▼ SHORT" if direction == -1 else "FLAT"
-    lines = [f"{arrow} {instrument} — {playbook} · {shown_score}"]
-    if verdict is not None:
-        lines.append(f"D1 {bias_d1:+d} / H4 {bias_h4:+d}"
-                     + (f" / {trigger}" if trigger != "?" else "")
+    score = str(shown_score)[:64] if shown_score is not None else ""
+    if not score or any(w in score.lower()
+                        for w in ("nan", "inf", "none")):
+        score = "Score unavailable"
+    lines = [f"{arrow} {instrument} — {playbook} · {score}"]
+    if isinstance(verdict, dict):
+        def _bias(v):
+            return int(v) if isinstance(v, numbers.Integral) \
+                and not isinstance(v, bool) else 0
+        lines.append(f"D1 {_bias(bias_d1):+d} / H4 {_bias(bias_h4):+d}"
+                     + (f" / {trigger}" if trigger not in (None, "?")
+                        else "")
                      + f" / {clock}")
         parts = []
         amd = verdict.get("amd_phase")
         if amd not in (None, "?"):
             parts.append(f"AMD: {amd}")
-        qm_status = (verdict.get("qm") or {}).get("status")
+        qm = verdict.get("qm")
+        qm_status = qm.get("status") if isinstance(qm, dict) else None
         if qm_status not in (None, "?"):
             parts.append(f"QM: {qm_status}")
-        vol = (verdict.get("volume") or {}).get("volume_ratio")
+        vol_d = verdict.get("volume")
+        vol = vol_d.get("volume_ratio") \
+            if isinstance(vol_d, dict) else None
         if vol not in (None, "?"):
             parts.append(f"vol: {vol}")
         if parts:
-            lines.append(" · ".join(parts))
+            lines.append(" · ".join(str(x)[:200] for x in parts))
     stop_line = f"Entry {_fmt(entry)} · Stop {_fmt(stop)} (structural)"
     stop_line += (f" · Broker SL {_fmt(broker_stop)}"
                   if broker_stop is not None
@@ -392,8 +433,11 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
     if fill_price is not None:
         stop_line += f" · Fill {_fmt(fill_price)}"
     lines.append(stop_line)
-    shown, total = chart_targets(targets, entry=entry,
-                                 direction=direction)
+    try:
+        shown, total = chart_targets(targets, entry=entry,
+                                     direction=direction)
+    except Exception:  # noqa: BLE001 — junk targets, no ladder line
+        shown, total = [], 0
     if total > len(shown):
         lines.append(f"Targets charted: first {len(shown) - 1} "
                      f"+ ladder top, of {total} planned legs")
@@ -413,15 +457,30 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                            clocks=None, frames=None) -> list:
     """The three study-panel models, mirroring
     ``engine.render_mt5_signal``'s panel resolution and studies."""
-    targets = list(targets or [])
-    risk = (abs(entry - broker_stop) if broker_stop is not None
-            else abs(entry - stop))
+    targets = [t for t in (_exact(t) for t in targets)
+               if t is not None][:20] \
+        if isinstance(targets, (list, tuple)) else []
+    entry, stop = _exact(entry), _exact(stop)
+    broker_stop, fill_price = _exact(broker_stop), _exact(fill_price)
+    direction = _direction(direction)
+    if not isinstance(verdict, dict):
+        verdict = None
+    window = _dim(window, 120, 1, 2000)
+    h4_window = _dim(h4_window, 60, 1, 2000)
+    entry_window = _dim(entry_window, 60, 1, 2000)
+    risk = (abs(entry - broker_stop)
+            if entry is not None and broker_stop is not None
+            else abs(entry - stop)
+            if entry is not None and stop is not None else 0.0)
     shown_score = score_text(decision_score, fallback=score)
     clock = entry_clock or (verdict or {}).get("entry_clock") or "M15"
     if clocks is not None:
         clock = clocks.entry_tf
-    bias_d1 = (verdict or {}).get("bias_d1", 0)
-    bias_h4 = (verdict or {}).get("bias_h4", 0)
+    def _bias(v):
+        return int(v) if isinstance(v, numbers.Integral) \
+            and not isinstance(v, bool) else 0
+    bias_d1 = _bias((verdict or {}).get("bias_d1", 0))
+    bias_h4 = _bias((verdict or {}).get("bias_h4", 0))
     trigger = (verdict or {}).get("trigger") or "?"
     if clocks is not None:
         all_frames = dict(frames or {})
@@ -486,7 +545,12 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
             cfg["candleColors"] = {
                 "up": "rgba(38,166,154,0.55)",
                 "down": "rgba(239,83,80,0.55)"}
-        if frame is None or len(frame) == 0:
+        try:
+            frame_empty = frame is None or len(frame) == 0 \
+                or not hasattr(frame, "iloc")
+        except Exception:  # noqa: BLE001
+            frame_empty = True
+        if frame_empty:
             cfg["unavailable"] = (
                 f"{title.split(' —')[0]} frame unavailable — "
                 "panel not charted (no bars invented)")
@@ -497,14 +561,15 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
         cfg["bars"] = tv_page._bars_json(view)
         cfg["volume"] = tv_page._volume_json(view)
         cfg["timeBands"] = _killzone_bands(view)
-        candidates = [stop, entry] + list(targets)
+        candidates = [v for v in (stop, entry) if v is not None] \
+            + list(targets)
         if broker_stop is not None:
             candidates.append(broker_stop)
         if fill_price is not None:
             candidates.append(fill_price)
-        if show_zone and zone is not None:
-            ztop = float(zone.get("top", 0) or 0)
-            zbot = float(zone.get("bottom", 0) or 0)
+        if show_zone and isinstance(zone, dict):
+            ztop = _exact(zone.get("top")) or 0
+            zbot = _exact(zone.get("bottom")) or 0
             if ztop > zbot > 0:
                 cfg["bands"].append({
                     "top": ztop, "bottom": zbot,
@@ -516,8 +581,13 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                     f"{_fmt(zbot)}–{_fmt(ztop)}",
                     width=1, style=_DASHED))
                 candidates += [ztop, zbot]
-        for z in nearby_zones or []:
-            lvl = float(z["level"])
+        for z in (nearby_zones[:50]
+                  if isinstance(nearby_zones, (list, tuple)) else []):
+            if not isinstance(z, dict):
+                continue
+            lvl = _exact(z.get("level"))
+            if lvl is None:
+                continue
             side, tier = z.get("side", ""), z.get("tier", "")
             col = (_UP if side == "support"
                    else _DOWN if side == "resistance" else "#6e7686")
@@ -528,8 +598,11 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                 width=2 if tier == "MAJOR" else 1,
                 style=_SOLID if tier == "MAJOR" else _DASHED))
         if is_h1:
-            if fib_range is not None:
-                lo_r, hi_r = float(fib_range[0]), float(fib_range[1])
+            if isinstance(fib_range, (list, tuple)) \
+                    and len(fib_range) >= 2 \
+                    and _exact(fib_range[0]) is not None \
+                    and _exact(fib_range[1]) is not None:
+                lo_r, hi_r = _exact(fib_range[0]), _exact(fib_range[1])
                 if hi_r > lo_r:
                     eq = 0.5 * (lo_r + hi_r)
                     cfg["bands"] += [
@@ -539,25 +612,37 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                          "fill": "rgba(38,166,154,0.045)"}]
                     cfg["lines"].append(_line(
                         eq, "#6e7686", "EQ", width=1, style=_DASHED))
-            for frac, price in fib_levels or []:
+            for item in (fib_levels[:20]
+                         if isinstance(fib_levels, (list, tuple))
+                         else []):
+                if not isinstance(item, (list, tuple)) \
+                        or len(item) < 2:
+                    continue
+                frac, price = _exact(item[0]), _exact(item[1])
+                if frac is None or price is None:
+                    continue
                 cfg["lines"].append(_line(
                     price, "#8d6e00", f"Fib {frac:.3f}",
                     width=1, style=_DASHED))
-            if ote_band is not None and ote_band[1] > ote_band[0]:
+            if isinstance(ote_band, (list, tuple)) \
+                    and len(ote_band) >= 2 \
+                    and _exact(ote_band[0]) is not None \
+                    and _exact(ote_band[1]) is not None \
+                    and _exact(ote_band[1]) > _exact(ote_band[0]):
                 cfg["bands"].append({
-                    "top": float(ote_band[1]),
-                    "bottom": float(ote_band[0]),
+                    "top": _exact(ote_band[1]),
+                    "bottom": _exact(ote_band[0]),
                     "fill": "rgba(141,110,0,0.10)"})
                 cfg["lines"].append(_line(
                     ote_band[1], "#8d6e00", "OTE",
                     width=1, style=_DASHED))
-        if pi == 2 and qm_pattern:
+        if pi == 2 and isinstance(qm_pattern, dict):
             for key, label, style_ in (
                     ("head", "QM HEAD", _DOTTED),
                     ("neckline", "QM NECKLINE", _DASHED),
                     ("level", "QM LEVEL", _LARGE_DASHED)):
-                if qm_pattern.get(key) is not None:
-                    v = float(qm_pattern[key])
+                if _exact(qm_pattern.get(key)) is not None:
+                    v = _exact(qm_pattern[key])
                     cfg["lines"].append(_line(
                         v, "#8e24aa", f"{label} {_fmt(v)}",
                         width=2, style=style_))
@@ -593,7 +678,7 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                 f"T{rank} {_fmt(t)}"
                 + (" (ladder top)" if rank == total and total > 3
                    else ""), width=2, style=_DASHED))
-        if risk > 0 and direction:
+        if risk > 0 and direction and entry is not None:
             cfg["lines"].append(_line(
                 entry + direction * 2.0 * risk, "#2e7d32", "2R",
                 width=1, style=_DOTTED))
@@ -655,38 +740,65 @@ def _esc(text) -> str:
 
 def build_chart_page(cfg: dict) -> str:
     """One self-contained LWC page from a model cfg (screenshot
-    geometry = cfg width/height)."""
-    width, height = int(cfg["width"]), int(cfg["height"])
-    dark = bool(cfg.get("dark"))
+    geometry = cfg width/height). Junk dims/model degrade to
+    defaults/dashes: a missing width crashed, a huge height
+    made a 10**9px page, direction 0 drew SHORT, NaN score
+    printed "score nan"."""
+    if not isinstance(cfg, dict):
+        cfg = {}
+    width = _dim(cfg.get("width"), 1200, 320, 4000)
+    height = _dim(cfg.get("height"), 1000, 240, 4000)
+    dark = cfg.get("dark") is True
     theme = _THEMES[dark]
-    header = cfg.get("header") or {}
-    ledger = cfg.get("ledger") or []
-    style = cfg.get("style")
+    header = cfg.get("header") if isinstance(
+        cfg.get("header"), dict) else {}
+    ledger = [str(x)[:500] for x in cfg["ledger"][:50]
+              if isinstance(x, str)] \
+        if isinstance(cfg.get("ledger"), (list, tuple)) else []
+    style = cfg.get("style") if isinstance(cfg.get("style"), str) \
+        else ""
     if style == "signal" and header.get("direction") is not None:
-        d = header["direction"]
+        d = _direction(header.get("direction"))
         tint = "#e9f6f3" if d == 1 else "#fdecea" if d == -1 \
             else theme["bg"]
-        dir_col = "#1b7f75" if d == 1 else "#d43d3a"
-        arrow = "▲ LONG" if d == 1 else "▼ SHORT"
-        golden = "  ★ GOLDEN" if header.get("is_golden") else ""
-        risk = abs(header["entry"] - header["stop"])
-        risk_txt = f"STOP&nbsp;&nbsp;{_fmt(header['stop'])}"
-        if header.get("atr", 0) > 0 and risk > 0:
+        dir_col = "#1b7f75" if d == 1 else "#d43d3a" if d == -1 \
+            else theme["muted"]
+        arrow = "▲ LONG" if d == 1 else "▼ SHORT" if d == -1 \
+            else "FLAT"
+        golden = "  ★ GOLDEN" if header.get("is_golden") is True else ""
+        entry, stop = _exact(header.get("entry")), \
+            _exact(header.get("stop"))
+        risk = abs(entry - stop) if entry is not None \
+            and stop is not None else 0.0
+        risk_txt = f"STOP&nbsp;&nbsp;{_fmt(stop)}"
+        atr = _exact(header.get("atr"))
+        if atr is not None and atr > 0 and risk > 0:
             risk_txt += (f"&nbsp;&nbsp;&nbsp;risk {risk:.1f} "
-                         f"({risk / header['atr']:.2f}× ATR)")
+                         f"({risk / atr:.2f}× ATR)")
+        raw_targets = header.get("targets")
         targets = "&nbsp;&nbsp;&nbsp;&nbsp;".join(
             f"T{j + 1} {_fmt(t)}"
-            for j, t in enumerate(header.get("targets") or []))
+            for j, t in enumerate(raw_targets[:10])
+            if _exact(t) is not None) \
+            if isinstance(raw_targets, (list, tuple)) else ""
+        zone = header.get("zone")
+        zone_txt = ""
+        if isinstance(zone, (list, tuple)) and len(zone) >= 2 \
+                and _exact(zone[0]) is not None \
+                and _exact(zone[1]) is not None:
+            zone_txt = (f'<span style="color:{theme["fg"]};'
+                        f'font-size:22px">&nbsp;&nbsp;zone '
+                        f'{_fmt(zone[0])}–{_fmt(zone[1])}</span>')
+        score = _exact(header.get("score_value"))
+        score_txt = f"score {score:.0f}" if score is not None \
+            else "score —"
         header_html = (
             f'<div class="signal-hdr" style="background:{tint}">'
-            f'<span class="score">score {header["score_value"]:.0f}</span>'
+            f'<span class="score">{score_txt}</span>'
             f'<div class="dir" style="color:{dir_col}">{arrow} '
-            f'{_esc(header["instrument"])}{golden}</div>'
+            f'{_esc(header.get("instrument", ""))}{golden}</div>'
             f'<div class="lv" style="color:#8a6d00">ENTRY&nbsp;&nbsp;'
-            f'{_fmt(header["entry"])}'
-            f'<span style="color:{theme["fg"]};font-size:22px">'
-            f'&nbsp;&nbsp;zone {_fmt(header["zone"][0])}–'
-            f'{_fmt(header["zone"][1])}</span></div>'
+            f'{_fmt(entry)}{zone_txt}</div>'
             f'<div class="lv" style="color:#d43d3a">{risk_txt}</div>'
             + (f'<div class="lv" style="color:#1b7f75">{targets}</div>'
                if targets else "")
@@ -705,10 +817,16 @@ def build_chart_page(cfg: dict) -> str:
         title = header.get("title") or " · ".join(
             x for x in (header.get("timeframe"),
                         str(header.get("style", "")).replace("_", "-"),
-                        header.get("timestamp")) if x)
+                        header.get("timestamp"))
+            if isinstance(x, str) and x)
         bits = " · ".join(x for x in (header.get("playbook"),
-                                      header.get("score")) if x)
-        bars = cfg.get("bars") or []
+                                      header.get("score"))
+                          if isinstance(x, str) and x)
+        bars = [b for b in cfg["bars"]
+                if isinstance(b, dict)
+                and all(_exact(b.get(k)) is not None
+                        for k in ("open", "high", "low", "close"))] \
+            if isinstance(cfg.get("bars"), (list, tuple)) else []
         ohlc = ""
         if bars:
             last = bars[-1]
@@ -734,10 +852,11 @@ def build_chart_page(cfg: dict) -> str:
         ledger_html = '<div class="ledger">' + "".join(
             f"<div>{_esc(line)}</div>" for line in ledger) + "</div>"
     foot_h = 30
-    chart_h = height - header_h - ledger_h - foot_h
+    chart_h = max(120, height - header_h - ledger_h - foot_h)
     chart_cfg = dict(cfg)
     chart_cfg["width"] = width - 8
     chart_cfg["height"] = chart_h
+    chart_cfg["ledger"] = ledger
     if cfg.get("unavailable"):
         body_chart = (f'<div class="msg" style="height:{chart_h}px">'
                       f'{_esc(cfg["unavailable"])}</div>')
@@ -758,7 +877,7 @@ def build_chart_page(cfg: dict) -> str:
     return (
         '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
         f"<title>{_esc(header.get('instrument', 'GoldenSwing'))} "
-        f"{_esc(style or '')}</title>"
+        f"{_esc(style)}</title>"
         f"<style>{_PAGE_CSS % theme}</style></head><body>"
         f"{header_html}{body_chart}{ledger_html}"
         '<div class="foot">TradingView Lightweight Charts™ · '
@@ -768,9 +887,11 @@ def build_chart_page(cfg: dict) -> str:
 
 def screenshot_page(page: str, *, width: int, height: int):
     """(png, rung) or None — the shared screenshot ladder."""
-    if forced_matplotlib():
+    if forced_matplotlib() or not isinstance(page, str):
         return None
-    return screenshot.screenshot_html(page, width=width, height=height)
+    return screenshot.screenshot_html(
+        page, width=_dim(width, 1200, 320, 4000),
+        height=_dim(height, 1000, 240, 4000))
 
 
 def stamp(png: bytes, rung: str | None) -> bytes:

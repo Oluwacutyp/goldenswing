@@ -153,7 +153,7 @@ def test_status_endpoint_carries_freshness(server):
                                    "H4", "D1"}
     assert payload["tfs"]["H1"]["last_bar"] is not None
     assert payload["tfs"]["H4"]["last_bar"] is None
-    assert payload["tfs"]["H4"]["stale"] is False
+    assert payload["tfs"]["H4"]["stale"] is True  # unknown last bar, market open (web3)
 
 
 def test_compute_status_stale_matrix():
@@ -175,7 +175,7 @@ def test_compute_status_stale_matrix():
     missing = compute_status(server_time=now.isoformat(),
                              market_open=True, last_bars={}, now=now)
     assert missing["tfs"]["H1"]["last_bar"] is None
-    assert missing["tfs"]["H1"]["stale"] is False
+    assert missing["tfs"]["H1"]["stale"] is True  # unknown != live (web3)
 
 
 def test_session_spans_shape():

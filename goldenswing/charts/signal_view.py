@@ -65,68 +65,110 @@ def _json_for_html(obj) -> str:
 
 
 def _fmt(x: float) -> str:
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return "—"
-    return f"{v:,.1f}" if math.isfinite(v) else "—"
+    v = _num(x)
+    return f"{v:,.1f}" if v is not None else "—"
 
 
 
 def _num(x):
-    """Finite sane-magnitude float, else None (absent)."""
-    if isinstance(x, bool) or x is None:
+    """Finite sane-magnitude non-string float, else None."""
+    if isinstance(x, bool) or x is None \
+            or isinstance(x, (str, bytes)):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _price(x):
+    v = _num(x)
+    return v if v is not None and v > 0 else None
+
+
+def _direction(x):
+    """Exactly +/-1, else 0 — 1.9 / "1" / True are not a side."""
+    if isinstance(x, (bool, str, bytes)):
+        return 0
+    try:
+        v = int(x)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return v if v == x and v in (1, -1) else 0
 
 
 def _price_list(values) -> list:
     if isinstance(values, (str, bytes, dict)) or values is None:
         return []
+    out = []
     try:
-        items = list(values)
+        for i, item in enumerate(values):
+            if i >= 10000:
+                break
+            v = _price(item)
+            if v is not None:
+                out.append(v)
     except TypeError:
-        v = _num(values)
-        return [v] if v is not None and v > 0 else []
-    return [v for v in (_num(i) for i in items)
-            if v is not None and v > 0]
+        v = _price(values)
+        return [v] if v is not None else []
+    return out
 
 
 def _pair(values):
+    """Ordered (low, high) price pair, else None: a reversed
+    dealing range / OTE band is normalized, never drawn inside
+    out; an equal pair is no range at all."""
     items = _price_list(values)
-    return items[:2] if len(items) >= 2 else None
+    if len(items) < 2 or items[0] == items[1]:
+        return None
+    return [min(items[:2]), max(items[:2])]
 
 
 def _bars_for_json(frame) -> list:
+    """Cleaned bars for one frame: duplicate columns, string/
+    bool prices, impossible bars (high below the close) and
+    inf volume are absent; duplicates keep the last read."""
+    cols = list(getattr(frame, "columns", []))
+    if any(cols.count(c) != 1
+           for c in ("open", "high", "low", "close")):
+        return []
+    has_vol = cols.count("volume") == 1
     rows = []
-    for ts, row in frame.iloc[-_BARS_CAP:].iterrows():
+    view = frame.iloc[-_BARS_CAP:]
+    for ts, row in view.iterrows():
         try:
-            iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
-            vol = None
-            if "volume" in frame.columns:
-                v = float(row["volume"])
-                vol = v if v == v and v > 0 else None
-            rows.append([iso, float(row["open"]), float(row["high"]),
-                         float(row["low"]), float(row["close"]), vol])
+            iso = ts.isoformat() if hasattr(ts, "isoformat") \
+                else str(ts)
         except Exception:
             continue
-    # Corrupt bars dropped, duplicates keep the last read,
-    # ascending — LWC setData requires all three.
+        ohlc = [_price(row[c])
+                for c in ("open", "high", "low", "close")]
+        if any(v is None for v in ohlc):
+            continue
+        o, h, l, c = ohlc
+        if h < max(o, c) or l > min(o, c):
+            continue  # impossible bar: never traded
+        vol = _num(row["volume"]) if has_vol else None
+        vol = vol if vol is not None and 0 < vol < 1e15 else None
+        rows.append([iso, o, h, l, c, vol])
     return clean_bar_rows(rows)
 
 
-def _session_spans(frame) -> list:
-    """Killzone runs over the capped window, as [start_i, end_i]."""
-    view = frame.iloc[-_BARS_CAP:]
+def _session_spans(bars) -> list:
+    """Killzone runs over the CLEANED bars, as [start_i, end_i].
+
+    Spans index the bars the page actually draws — computing
+    them over the raw frame misaligned every span after the
+    first dropped/deduped bar."""
+    from datetime import datetime
     spans = []
     run_start = None
-    n = len(view)
-    for i, ts in enumerate(view.index):
+    n = len(bars)
+    for i, row in enumerate(bars):
         try:
+            ts = datetime.fromisoformat(
+                str(row[0]).replace("Z", "+00:00"))
             _name, kz = sessions.session_of(ts)
         except Exception:
             kz = None
@@ -141,34 +183,100 @@ def _session_spans(frame) -> list:
 
 def _hhmm(ts_epoch) -> str:
     from datetime import datetime, timezone
+    v = _num(ts_epoch)
+    if v is None or not 0 <= v <= 4102444800:
+        return "--:--"
     return datetime.fromtimestamp(
-        float(ts_epoch), tz=timezone.utc).strftime("%H:%M")
+        v, tz=timezone.utc).strftime("%H:%M")
+
+
+def _lc_events(lifecycle, name):
+    raw = getattr(lifecycle, name, None)
+    return raw[:1000] if isinstance(raw, (list, tuple)) else ()
 
 
 def _lifecycle_lines(lifecycle) -> list[str]:
     """Lifecycle facts for the entry-timeframe analysis: the same
     LifecycleStudy the PNG role A renders — fill, every confirmed
-    stop move, partial legs, the exit. Nothing reconstructed."""
+    stop move, partial legs, the exit. Nothing reconstructed,
+    and junk fields are absent rather than a crash."""
     if lifecycle is None:
         return []
     lines: list[str] = []
-    if lifecycle.fill_price is not None:
-        lines.append(f"Filled {_fmt(lifecycle.fill_price)}"
-                     + (f" at {_hhmm(lifecycle.fill_ts)} UTC"
-                        if lifecycle.fill_ts else "")
-                     + (f" · ticket {lifecycle.ticket}"
-                        if lifecycle.ticket is not None else ""))
-    for ev in lifecycle.stop_events:
-        lines.append(f"{_hhmm(ev.ts)} SL → {_fmt(ev.level)}"
-                     + (f" ({ev.reason})" if ev.reason else ""))
-    for p in lifecycle.partials:
-        lines.append(f"Partial {p.volume:g} @ {_fmt(p.price)}"
-                     + (f" at {_hhmm(p.ts)} UTC" if p.ts else ""))
-    if lifecycle.exit_price is not None:
-        lines.append(f"Exit {_fmt(lifecycle.exit_price)}"
-                     + (f" — {lifecycle.exit_reason}"
-                        if lifecycle.exit_reason else ""))
+    fill = _price(getattr(lifecycle, "fill_price", None))
+    if fill is not None:
+        fill_ts = _num(getattr(lifecycle, "fill_ts", None))
+        ticket = getattr(lifecycle, "ticket", None)
+        lines.append(f"Filled {_fmt(fill)}"
+                     + (f" at {_hhmm(fill_ts)} UTC"
+                        if fill_ts else "")
+                     + (f" · ticket {ticket}"
+                        if isinstance(ticket, int)
+                        and not isinstance(ticket, bool)
+                        and ticket > 0 else ""))
+    for ev in _lc_events(lifecycle, "stop_events"):
+        level = _price(getattr(ev, "level", None))
+        ts = _num(getattr(ev, "ts", None))
+        if level is None or ts is None:
+            continue
+        reason = getattr(ev, "reason", "")
+        lines.append(f"{_hhmm(ts)} SL → {_fmt(level)}"
+                     + (f" ({reason[:128]})"
+                        if isinstance(reason, str) and reason
+                        else ""))
+    for leg in _lc_events(lifecycle, "partials"):
+        price = _price(getattr(leg, "price", None))
+        vol = _num(getattr(leg, "volume", None))
+        ts = _num(getattr(leg, "ts", None))
+        if price is None or vol is None or vol <= 0:
+            continue
+        lines.append(f"Partial {vol:g} @ {_fmt(price)}"
+                     + (f" at {_hhmm(ts)} UTC" if ts else ""))
+    exit_price = _price(getattr(lifecycle, "exit_price", None))
+    if exit_price is not None:
+        reason = getattr(lifecycle, "exit_reason", "")
+        lines.append(f"Exit {_fmt(exit_price)}"
+                     + (f" — {reason[:256]}"
+                        if isinstance(reason, str) and reason
+                        else ""))
     return lines
+
+
+def _lifecycle_payload(lifecycle):
+    if lifecycle is None:
+        return None
+    state = getattr(lifecycle, "state", None)
+    ticket = getattr(lifecycle, "ticket", None)
+    reason = getattr(lifecycle, "exit_reason", "")
+    return {
+        "state": state if state in ("planned", "open", "closed")
+        else "planned",
+        "ticket": ticket if isinstance(ticket, int)
+        and not isinstance(ticket, bool) and ticket > 0 else None,
+        "fill": _price(getattr(lifecycle, "fill_price", None)),
+        "fill_ts": _num(getattr(lifecycle, "fill_ts", None)),
+        "initial_broker_stop": _price(
+            getattr(lifecycle, "initial_broker_stop", None)),
+        "current_broker_stop": _price(
+            getattr(lifecycle, "current_broker_stop", None)),
+        "stop_events": [
+            {"ts": _num(getattr(e, "ts", None)),
+             "level": _price(getattr(e, "level", None)),
+             "reason": (getattr(e, "reason", "")[:128]
+                        if isinstance(getattr(e, "reason", ""),
+                                      str) else "")}
+            for e in _lc_events(lifecycle, "stop_events")
+            if _price(getattr(e, "level", None)) is not None],
+        "partials": [
+            {"ts": _num(getattr(x, "ts", None)),
+             "price": _price(getattr(x, "price", None)),
+             "volume": _num(getattr(x, "volume", None))}
+            for x in _lc_events(lifecycle, "partials")
+            if _price(getattr(x, "price", None)) is not None],
+        "exit": _price(getattr(lifecycle, "exit_price", None)),
+        "exit_reason": reason[:256]
+        if isinstance(reason, str) else "",
+    }
 
 
 def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
@@ -183,29 +291,30 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
     lines: list[str] = []
     if tf == "D1":
         bias = v.get("bias_d1")
-        if bias is None:
+        b = _direction(bias)
+        if bias is None or (b == 0 and bias != 0):
             lines.append("No D1 read recorded.")
         else:
-            b = _num(bias)
-            lines.append("No D1 read recorded." if b is None else
-                         f"D1 bias {int(b):+d} — context only, "
+            lines.append(f"D1 bias {b:+d} — context only, "
                          "never a veto on the trade.")
     elif tf == "H4":
         bias = v.get("bias_h4")
-        if bias is None:
+        b = _direction(bias)
+        if bias is None or (b == 0 and bias != 0):
             lines.append("No H4 read recorded.")
         else:
-            b = _num(bias)
-            lines.append("No H4 read recorded." if b is None else
-                         f"H4 bias {int(b):+d} — structure timeframe.")
-        if zone and _num(zone.get("top")) and _num(zone.get("bottom")):
-            lines.append(f"Zone {zone.get('kind', '')} "
-                         f"{_fmt(zone['bottom'])}–"
-                         f"{_fmt(zone['top'])}.")
+            lines.append(f"H4 bias {b:+d} — structure timeframe.")
+        if zone:
+            zt, zb = _price(zone.get("top")), _price(zone.get("bottom"))
+            kind = zone.get("kind", "")
+            if zt is not None and zb is not None and zt != zb:
+                lines.append(
+                    f"Zone {kind[:64] if isinstance(kind, str) else ''} "
+                    f"{_fmt(min(zt, zb))}–{_fmt(max(zt, zb))}.")
     elif tf == "H1":
         trigger = v.get("trigger")
-        if trigger:
-            lines.append(f"Trigger: {trigger}.")
+        if isinstance(trigger, str) and trigger:
+            lines.append(f"Trigger: {trigger[:256]}.")
         if fib_range is not None and _num(entry) is not None:
             lo, hi = fib_range
             eq = 0.5 * (lo + hi)
@@ -215,13 +324,13 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
                          f"(EQ {_fmt(eq)}) — entry sits in {pos}.")
         if fib_info:
             nf = _num(fib_info.get("nearest_frac"))
-            if nf is not None:
+            if nf is not None and 0 <= nf <= 2:
                 lines.append(f"Nearest Fib retracement: {nf:.3f}.")
-            if fib_info.get("at_fib"):
+            if fib_info.get("at_fib") is True:
                 lines.append("Price is at a Fib level (within tolerance).")
-            if fib_info.get("in_ote_long"):
+            if fib_info.get("in_ote_long") is True:
                 lines.append("Price is in the OTE band (long entry zone).")
-            if fib_info.get("in_ote_short"):
+            if fib_info.get("in_ote_short") is True:
                 lines.append("Price is in the OTE band (short entry zone).")
         if not lines:
             lines.append("No H1 read recorded.")
@@ -276,50 +385,78 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     if not isinstance(frames, dict):
         frames = {}
     frames = {tf: f for tf, f in frames.items()
-              if hasattr(f, "iloc") and hasattr(f, "columns")}
-    entry, stop = _num(entry), _num(stop)
-    broker_stop, fill_price = _num(broker_stop), _num(fill_price)
+              if tf in TF_ORDER and hasattr(f, "iloc")
+              and hasattr(f, "columns")}
+    entry, stop = _price(entry), _price(stop)
+    broker_stop = _price(broker_stop)
+    fill_price = _price(fill_price)
     score, decision_score = _num(score), _num(decision_score)
     targets = _price_list(targets)
-    try:
-        direction = int(direction)
-    except (TypeError, ValueError, OverflowError):
-        direction = 0
-    if direction not in (1, -1):
-        direction = 0
+    direction = _direction(direction)
     verdict = verdict if isinstance(verdict, dict) else {}
     zone = zone if isinstance(zone, dict) else None
     fib_info = fib_info if isinstance(fib_info, dict) else None
-    fib_levels = [[f, pr] for f, pr in
-                  ((_num(a), _num(b)) for a, b in
-                   (fib_levels if isinstance(fib_levels, (list, tuple))
-                    else [])
-                   if isinstance((a, b), tuple))
-                  if f is not None and pr is not None] \
-        if isinstance(fib_levels, (list, tuple)) else []
+    # Fib levels: real fractions in order, one price per
+    # fraction, positive prices — a reversed/duplicated/junk
+    # ladder is normalized or absent, never drawn as recorded.
+    fib_clean = {}
+    if isinstance(fib_levels, (list, tuple)):
+        for item in fib_levels[:200]:
+            try:
+                a, b = item
+            except (TypeError, ValueError):
+                continue
+            frac, price = _num(a), _price(b)
+            if frac is None or price is None \
+                    or not 0 <= frac <= 2 or frac in fib_clean:
+                continue
+            fib_clean[frac] = price
+    fib_levels = [[f, fib_clean[f]] for f in sorted(fib_clean)]
     fib_range, ote_band = _pair(fib_range), _pair(ote_band)
-    nearby_zones = [z for z in nearby_zones
-                    if isinstance(z, dict)
-                    and _num(z.get("level")) is not None] \
-        if isinstance(nearby_zones, (list, tuple)) else []
+    nearby_clean = []
+    seen_levels = set()
+    if isinstance(nearby_zones, (list, tuple)):
+        for z in nearby_zones[:200]:
+            if not isinstance(z, dict):
+                continue
+            lvl = _price(z.get("level"))
+            if lvl is None or lvl in seen_levels:
+                continue
+            seen_levels.add(lvl)
+            nearby_clean.append(z)
+    nearby_zones = nearby_clean
     if not isinstance(qm_pattern, dict) or \
-            _num(qm_pattern.get("head")) is None or \
-            _num(qm_pattern.get("neckline")) is None:
+            _price(qm_pattern.get("head")) is None or \
+            _price(qm_pattern.get("neckline")) is None:
         qm_pattern = None
-    playbook = playbook if isinstance(playbook, str) else ""
-    alert_id = alert_id if isinstance(alert_id, str) else ""
-    instrument = instrument if isinstance(instrument, str) \
+    playbook = playbook[:128] if isinstance(playbook, str) else ""
+    alert_id = alert_id[:256] if isinstance(alert_id, str) else ""
+    instrument = instrument[:32] if isinstance(instrument, str) \
         and instrument else "XAUUSD"
-    tfs = [tf for tf in TF_ORDER if frames.get(tf) is not None
-           and len(frames[tf]) > 0]
+    signal_time = signal_time[:64] \
+        if isinstance(signal_time, str) else ""
+    # A timeframe whose bars are all corrupt/impossible is
+    # unavailable, not a fabricated empty axis.
+    bars_by_tf = {}
+    for tf in TF_ORDER:
+        if frames.get(tf) is None:
+            continue
+        try:
+            bars = _bars_for_json(frames[tf])
+        except Exception:
+            bars = []
+        if bars:
+            bars_by_tf[tf] = bars
+    tfs = [tf for tf in TF_ORDER if tf in bars_by_tf]
     if not tfs:
         raise ValueError("signal view needs at least one frame")
     v = verdict or {}
-    entry_clock = v.get("entry_clock") or "M15"
+    _ec = v.get("entry_clock")
+    entry_clock = _ec if _ec in TF_ORDER else "M15"
     shown_score = (decision_score if decision_score is not None
                    else score)
     eff_r = effective_r(entry=entry, broker_stop=broker_stop,
-                        targets=targets)
+                        targets=targets, direction=direction)
     # Ladder-aware (2026-11-05): the page draws the same chart
     # targets as the PNGs (signal_model.chart_targets) — a
     # 20+-leg hot_scalp ladder must not tile the canvas either.
@@ -327,19 +464,24 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
                                        direction=direction)
     drawn_targets = [t for _rank, t in _shown_t]
     zone_d = None
-    if zone and _num(zone.get("top")) and _num(zone.get("bottom")):
-        zone_d = {"top": _num(zone["top"]),
-                  "bottom": _num(zone["bottom"]),
-                  "kind": str(zone.get("kind", ""))}
+    if zone:
+        zt, zb = _price(zone.get("top")), _price(zone.get("bottom"))
+        kind = zone.get("kind", "")
+        if zt is not None and zb is not None and zt != zb:
+            zone_d = {"top": max(zt, zb), "bottom": min(zt, zb),
+                      "kind": kind[:64]
+                      if isinstance(kind, str) else ""}
     header_lines = []
-    if v.get("amd_phase") not in (None, "?"):
-        header_lines.append(f"AMD phase: {v.get('amd_phase')}")
-    qm = v.get("qm") or {}
-    if isinstance(qm, dict) and qm.get("status"):
-        header_lines.append(f"QM: {qm.get('status')}")
-    vol = v.get("volume") or {}
-    if isinstance(vol, dict) and vol.get("volume_ratio") is not None:
-        header_lines.append(f"Volume ratio: {vol.get('volume_ratio')}")
+    amd = v.get("amd_phase")
+    if isinstance(amd, str) and amd not in ("", "?"):
+        header_lines.append(f"AMD phase: {amd[:128]}")
+    qm = v.get("qm") if isinstance(v.get("qm"), dict) else {}
+    if isinstance(qm.get("status"), str) and qm["status"]:
+        header_lines.append(f"QM: {qm['status'][:128]}")
+    vol = v.get("volume") if isinstance(v.get("volume"), dict) else {}
+    vr = _num(vol.get("volume_ratio"))
+    if vr is not None and vr >= 0:
+        header_lines.append(f"Volume ratio: {vr:g}")
     if _total_t > len(drawn_targets):
         header_lines.append(
             f"Targets: {_total_t} planned legs — chart draws the "
@@ -358,33 +500,25 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             "target_ranks": [int(r) for r, _t in _shown_t],
             "targets_total": _total_t,
             "fill": fill_price,
-            "alert_id": alert_id, "signal_time": signal_time or "",
+            "alert_id": alert_id, "signal_time": signal_time,
             "verdict_lines": header_lines,
             "entry_clock": entry_clock,
         },
-        "lifecycle": (
-            {"state": lifecycle.state, "ticket": lifecycle.ticket,
-             "fill": lifecycle.fill_price, "fill_ts": lifecycle.fill_ts,
-             "initial_broker_stop": lifecycle.initial_broker_stop,
-             "current_broker_stop": lifecycle.current_broker_stop,
-             "stop_events": [
-                 {"ts": e.ts, "level": e.level, "reason": e.reason}
-                 for e in lifecycle.stop_events],
-             "partials": [
-                 {"ts": p.ts, "price": p.price, "volume": p.volume}
-                 for p in lifecycle.partials],
-             "exit": lifecycle.exit_price,
-             "exit_reason": lifecycle.exit_reason}
-            if lifecycle is not None else None),
+        "lifecycle": _lifecycle_payload(lifecycle),
         "zone": zone_d,
-        "qm": ({"head": _num(qm_pattern["head"]),
-                "neckline": _num(qm_pattern["neckline"]),
-                "level": _num(qm_pattern.get("level"))}
+        "qm": ({"head": _price(qm_pattern["head"]),
+                "neckline": _price(qm_pattern["neckline"]),
+                "level": _price(qm_pattern.get("level"))}
                if qm_pattern else None),
-        "nearby": [{"level": _num(z["level"]),
-                    "tier": str(z.get("tier", "")),
-                    "side": str(z.get("side", ""))}
-                   for z in (nearby_zones or [])],
+        "nearby": [{"level": _price(z["level"]),
+                    "tier": (z.get("tier", "")[:32]
+                             if isinstance(z.get("tier", ""), str)
+                             else ""),
+                    "side": (z.get("side", "")
+                             if z.get("side") in ("support",
+                                                  "resistance")
+                             else "")}
+                   for z in nearby_zones],
         "fib": {
             "levels": fib_levels,
             "ote": ote_band,
@@ -392,14 +526,15 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         },
         "tfs": {
             tf: {
-                "bars": _bars_for_json(frames[tf]),
-                "sessions": _session_spans(frames[tf]),
+                "bars": bars_by_tf[tf],
+                "sessions": _session_spans(bars_by_tf[tf]),
                 "role": panel_role(tf, playbook=playbook,
                                    entry_clock=entry_clock),
                 "analysis": _analysis_for_tf(
                     tf, verdict=v, entry_clock=entry_clock, zone=zone,
                     fib_info=fib_info, fib_range=fib_range, entry=entry,
-                    stop=stop, targets=targets, direction=direction,
+                    stop=stop, targets=drawn_targets,
+                    direction=direction,
                     broker_stop=broker_stop, eff_r=eff_r,
                     lifecycle=lifecycle),
             }
@@ -514,8 +649,10 @@ let tf = (D.meta.entry_clock && D.tfs[D.meta.entry_clock])
   : (D.tfs.H1 ? 'H1' : Object.keys(D.tfs)[0]);
 let built = null;
 function ov(id){ return document.getElementById(id).checked; }
-function fmt(x){ return x.toLocaleString('en-US',
-  {minimumFractionDigits: 1, maximumFractionDigits: 1}); }
+function fmt(x){
+  if (x === null || x === undefined || !isFinite(x)) return '—';
+  return x.toLocaleString('en-US',
+    {minimumFractionDigits: 1, maximumFractionDigits: 1}); }
 function epoch(iso){ return Math.floor(Date.parse(iso) / 1000); }
 
 function tfData(t){
@@ -550,7 +687,8 @@ function yRange(bars){
     .concat(D.qm ? [D.qm.head, D.qm.neckline]
       .concat(D.qm.level === null ? [] : [D.qm.level]) : []);
   cand.forEach(function(v){
-    if (v >= mn - 1.6 * span && v <= mx + 1.6 * span){
+    if (v !== null && v !== undefined && isFinite(v) &&
+        v >= mn - 1.6 * span && v <= mx + 1.6 * span){
       mn = Math.min(mn, v); mx = Math.max(mx, v); } });
   const pad = 0.07 * Math.max(mx - mn, 1e-9);
   return [mn - pad, mx + pad];
@@ -615,9 +753,11 @@ function tfCfg(t){
         LARGE_DASHED); }
   }
   if (ov('ov-levels')){
-    L(D.meta.entry, GOLD(), 'ENTRY ' + fmt(D.meta.entry), 2, SOLID);
-    L(D.meta.stop, '#d32f2f',
-      'STOP ' + fmt(D.meta.stop) + ' (structural)', 2, SOLID);
+    if (D.meta.entry !== null){
+      L(D.meta.entry, GOLD(), 'ENTRY ' + fmt(D.meta.entry), 2, SOLID); }
+    if (D.meta.stop !== null){
+      L(D.meta.stop, '#d32f2f',
+        'STOP ' + fmt(D.meta.stop) + ' (structural)', 2, SOLID); }
     if (D.meta.broker_stop !== null){
       L(D.meta.broker_stop, '#ff7043',
         'BROKER SL ' + fmt(D.meta.broker_stop), 2, SOLID); }
@@ -728,7 +868,8 @@ document.getElementById('chart').addEventListener('dblclick',
   document.getElementById('k-score').textContent =
     m.score === null ? 'unavailable' : m.score;
   document.getElementById('k-risk').textContent =
-    fmt(Math.abs(m.entry - m.structural_stop));
+    (m.entry === null || m.structural_stop === null)
+      ? '—' : fmt(Math.abs(m.entry - m.structural_stop));
   document.getElementById('meta').textContent =
     m.score_text + ' · Entry ' + fmt(m.entry) +
     ' · Structural stop ' + fmt(m.structural_stop) +

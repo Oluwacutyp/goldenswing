@@ -169,7 +169,9 @@ def ticker_line(ticker: dict) -> str:
         if status.startswith("fetch failed"):
             status = "feed fetch failed"
         parts.append("DXY — " + status)
-    label = _SESSION_WORDS.get(ticker.get("session"))
+    _sess = ticker.get("session")
+    label = _SESSION_WORDS.get(_sess) \
+        if isinstance(_sess, str) else None
     if label:
         parts.append(label)
     return " · ".join(parts)
@@ -231,7 +233,7 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
     drawdown = _model["drawdown"]
     limit = _model["drawdown_limit"]
     halted = _model["halted"]
-    halt_reason = stats.get("halt_reason") \
+    halt_reason = stats.get("halt_reason")[:256] \
         if isinstance(stats.get("halt_reason"), str) else ""
     has_target = _model["target"] is not None
     month_pct = (_model["target"] or {}).get("pct")
@@ -444,6 +446,74 @@ def render_desk_card(stats: dict) -> bytes:
 _DESK_CARD_CACHE: dict = {"fingerprint": None, "png": None}
 
 
+def _fingerprint(stats) -> str | None:
+    """Type-tagged canonical fingerprint of the stats dict.
+
+    Every value carries its type, so 1 / True / "1" / 1.0, a
+    list vs a tuple, an int key vs a string key, NaN vs None
+    and two objects that merely stringify alike can never
+    collide into one cache entry serving the wrong card.
+    None when the input is too large or unrepresentable — the
+    caller then renders without caching."""
+    budget = [2_000_000]
+
+    def enc(v, depth=0):
+        if depth > 32:
+            raise ValueError("too deep")
+        budget[0] -= 64
+        if budget[0] < 0:
+            raise ValueError("too large")
+        if v is None:
+            return ["none"]
+        if isinstance(v, bool):
+            return ["bool", v]
+        if isinstance(v, int):
+            return ["int", str(v)]
+        if isinstance(v, float):
+            if math.isnan(v):
+                return ["float", "nan"]
+            if math.isinf(v):
+                return ["float", "inf" if v > 0 else "-inf"]
+            return ["float", repr(v)]
+        if isinstance(v, str):
+            budget[0] -= len(v)
+            return ["str", v]
+        if isinstance(v, (bytes, bytearray)):
+            budget[0] -= len(v)
+            return ["bytes", bytes(v).hex()]
+        if isinstance(v, dict):
+            items = sorted(
+                ((enc(k, depth + 1), enc(val, depth + 1))
+                 for k, val in v.items()),
+                key=lambda kv: json.dumps(kv[0], sort_keys=True))
+            return ["dict", items]
+        if isinstance(v, (list, tuple)):
+            return ["list" if isinstance(v, list) else "tuple",
+                    [enc(x, depth + 1) for x in v]]
+        if isinstance(v, (set, frozenset)):
+            return ["set", sorted(
+                (enc(x, depth + 1) for x in v),
+                key=lambda x: json.dumps(x, sort_keys=True))]
+        # Any other object: full type identity + full repr +
+        # its __dict__ when it has one — never a truncated str()
+        # two different objects can share.
+        state = enc(vars(v), depth + 1) \
+            if hasattr(v, "__dict__") else None
+        text = repr(v)
+        budget[0] -= len(text)
+        if budget[0] < 0:
+            raise ValueError("too large")
+        return ["obj", type(v).__module__,
+                type(v).__qualname__, text, state]
+
+    try:
+        raw = json.dumps(enc(stats), sort_keys=True,
+                         separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
 def render_desk_card_cached(stats: dict) -> bytes:
     """Render the desk card, reusing the last render while its
     inputs are unchanged (command-latency lane).
@@ -459,17 +529,8 @@ def render_desk_card_cached(stats: dict) -> bytes:
     different fingerprint."""
     if not isinstance(stats, dict):
         stats = {}
-    from .safe_json import sanitize as sanitize_finite
-    try:
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                sanitize_finite(stats), sort_keys=True,
-                # Type-tagged: str() alone lets distinct objects
-                # collide into one fingerprint.
-                default=lambda o: {"__type__": type(o).__name__,
-                                   "__str__": str(o)[:256]}).encode(
-                "utf-8")).hexdigest()
-    except (TypeError, ValueError, OverflowError):
+    fingerprint = _fingerprint(stats)
+    if fingerprint is None:
         return render_desk_card(stats)  # unfingerprintable: no cache
     if _DESK_CARD_CACHE["fingerprint"] == fingerprint \
             and _DESK_CARD_CACHE["png"] is not None:

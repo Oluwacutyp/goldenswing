@@ -96,7 +96,10 @@ _FAMILY_WORDS = {
 
 
 def _state_of(row: dict) -> str:
-    notes = row.get("notes") or ""
+    if not isinstance(row, dict):
+        return "plain"
+    notes = row.get("notes")
+    notes = notes if isinstance(notes, str) else ""
     if "DOES NOT REPRODUCE" in notes:
         return "does_not_reproduce"
     if notes.upper().startswith(("MEASURED", "REGISTERED")):
@@ -159,12 +162,14 @@ def evidence_surface_model() -> dict:
 
 
 def _rows(value) -> list:
-    return [r for r in value if isinstance(r, dict)] \
+    return [r for r in value[:1000] if isinstance(r, dict)] \
         if isinstance(value, (list, tuple)) else []
 
 
 def _text(value) -> str:
-    return html.escape(str(value)) if value is not None else ""
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return ""
+    return html.escape(str(value)[:4096])
 
 
 def render_evidence_section(model) -> str:
@@ -176,7 +181,8 @@ def render_evidence_section(model) -> str:
     """
     if not isinstance(model, dict):
         model = {}
-    verdict = model.get("verdict_line") or \
+    _v = model.get("verdict_line")
+    verdict = _v if isinstance(_v, str) and _v else \
         "Evidence map: no measurement on this page."
     out = [(f'<p class="reader-verdict">{_text(verdict)}</p>')]
     # Census first: what votes, what is recorded only and why.
@@ -216,9 +222,7 @@ def render_evidence_section(model) -> str:
                 f'<p><b>Who may order:</b> '
                 f'{_text(p.get("authority"))}</p>{note}'
                 f"</div></details>")
-        count = g.get("count")
-        count = count if isinstance(count, int) \
-            and not isinstance(count, bool) else len(items)
+        count = len(items)  # the rows shown are the count
         out.append(
             f'<div class="mut" style="margin-top:14px">'
             f'<b>{_text(g.get("title"))}</b> · {count} — '
@@ -227,7 +231,9 @@ def render_evidence_section(model) -> str:
     def _items(value) -> str:
         if not isinstance(value, (list, tuple)):
             return ""
-        return "".join(f"<li>{_text(v)}</li>" for v in value)
+        return "".join(f"<li>{_text(v)}</li>"
+                       for v in value[:1000]
+                       if isinstance(v, str))
 
     shared = _items(model.get("shared_decision_inputs"))
     mgmt = _items(model.get("shared_management_only"))

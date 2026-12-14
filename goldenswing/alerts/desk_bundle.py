@@ -28,7 +28,7 @@ import os
 import re
 import tempfile
 import zipfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .bundle import BUNDLE_MANIFEST_NAME, bundle_manifest_bytes, bytes_member
@@ -47,6 +47,15 @@ DESK_FAMILY_MEMBER = "manifest.json"
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+#: PNG signature start.  Anything else packed as desk.png is a
+#: corrupt draft image on Devon's side (GIF/HTML/junk bytes
+#: sailed through as a "card" before).
+_PNG_MAGIC = b"\x89PNG"
+#: Desk card bounds: a real card PNG is well under this; an
+#: unbounded blob is a memory/zip bomb, not a card.
+MAX_PNG_BYTES = 20 * 1024 * 1024
+MAX_CAPTION_CHARS = 8192
+
 
 def _valid_day(day) -> str:
     """A real YYYY-MM-DD day or a named refusal: None/traversal/
@@ -55,10 +64,13 @@ def _valid_day(day) -> str:
     if not isinstance(day, str) or not _DAY_RE.match(day):
         raise ValueError(f"desk bundle day {day!r} is not YYYY-MM-DD")
     try:
-        date.fromisoformat(day)
+        parsed = date.fromisoformat(day)
     except ValueError:
         raise ValueError(
             f"desk bundle day {day!r} is not a real date") from None
+    if not 2000 <= parsed.year <= 2100:
+        raise ValueError(
+            f"desk bundle day {day!r} is outside sane years")
     return day
 
 
@@ -103,15 +115,34 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     (halted="false" read as halted), day a real date inside
     out_dir."""
     day = _valid_day(day)
+    # A desk card is for a day that has happened (allow the
+    # owner's local date running ahead of UTC by a day or two):
+    # a far-future day is a fabricated identity.
+    if date.fromisoformat(day) > \
+            datetime.now(timezone.utc).date() + timedelta(days=2):
+        raise ValueError(
+            f"desk bundle day {day!r} is in the future")
     if not isinstance(png, (bytes, bytearray, memoryview)) \
-            or not bytes(png):
+            or not len(png):
         raise ValueError("desk bundle png is not non-empty bytes")
+    if len(png) > MAX_PNG_BYTES:
+        raise ValueError(
+            f"desk bundle png is {len(png)} bytes, over the "
+            f"{MAX_PNG_BYTES}-byte card cap")
     png = bytes(png)
+    if not png.startswith(_PNG_MAGIC):
+        raise ValueError(
+            "desk bundle png does not carry the PNG signature")
     if not isinstance(caption, str):
         raise TypeError("desk bundle caption is not a string")
+    if len(caption) > MAX_CAPTION_CHARS:
+        raise ValueError(
+            f"desk bundle caption exceeds {MAX_CAPTION_CHARS} chars")
     # Surrogates/controls dropped so caption.txt, the family
     # manifest and the returned dict all carry the same clean text.
     caption = clean_multiline_text(caption)
+    if not caption.strip():
+        raise ValueError("desk bundle caption is empty")
     if stats is not None and not isinstance(stats, dict):
         raise TypeError("desk bundle stats is not a dict")
     if not isinstance(out_dir, (str, Path)) or not str(out_dir).strip():
@@ -134,6 +165,10 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             f"desk bundle target {zip_path.name} is not a "
             "regular file")
     stats = dict(stats or {})
+    if "day" in stats and stats.get("day") != day:
+        raise ValueError(
+            f"desk bundle stats day {stats.get('day')!r} != "
+            f"bundle day {day!r}")
     win_rate = _stat_num(stats.get("win_rate"))
     if win_rate is not None and not 0.0 <= win_rate <= 100.0:
         win_rate = None

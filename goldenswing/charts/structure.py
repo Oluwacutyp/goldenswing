@@ -61,25 +61,29 @@ class SwingPoint:
 
 
 def _fin(x):
-    """Finite non-bool float, else None (corrupt = absent)."""
-    if isinstance(x, bool) or x is None:
+    """Finite non-bool, non-string float, else None."""
+    if isinstance(x, bool) or x is None \
+            or isinstance(x, (str, bytes)):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if np.isfinite(v) else None
+    return v if np.isfinite(v) and abs(v) < 1e15 else None
 
 
-def _count(x, default, *, lo=0):
-    """Exact non-negative int config, else the default."""
-    if isinstance(x, bool):
+_FRAME_CAP = 50000  # bars; bounds every scan, keeps real M5 history whole
+
+
+def _count(x, default, *, lo=0, hi=100000):
+    """Exact bounded int config, else the default."""
+    if isinstance(x, (bool, str, bytes)):
         return default
     try:
         v = int(x)
     except (TypeError, ValueError, OverflowError):
         return default
-    if v != x or v < lo:
+    if v != x or v < lo or v > hi:
         return default
     return v
 
@@ -108,16 +112,30 @@ def _frame(frame) -> pd.DataFrame:
     out = out[~out.index.duplicated(keep="last")]
     cols = {}
     for col in ("open", "high", "low", "close"):
-        cols[col] = pd.to_numeric(out[col], errors="coerce") \
-            .to_numpy(dtype=float)
+        series = out[col]
+        if series.dtype == object or str(series.dtype) == "bool":
+            # String/bool prices are corrupt reads, not numbers
+            # to coerce into bars that never traded.
+            cols[col] = np.full(len(out), np.nan)
+        else:
+            cols[col] = pd.to_numeric(series, errors="coerce") \
+                .to_numpy(dtype=float)
     sound = np.ones(len(out), dtype=bool)
     for v in cols.values():
-        sound &= np.isfinite(v) & (v > 0)
-    sound &= cols["high"] >= cols["low"]
+        sound &= np.isfinite(v) & (v > 0) & (v < 1e15)
+    # Impossible bars are absent: a high below the close (or a
+    # low above it) never traded and must not mint swings,
+    # session levels or FVGs.
+    sound &= cols["high"] >= np.maximum(cols["open"], cols["close"])
+    sound &= cols["low"] <= np.minimum(cols["open"], cols["close"])
     if not sound.all():
         out = out[sound]
     if len(out) == 0:
         raise ValueError("workspace structure needs a non-empty frame")
+    if len(out) > _FRAME_CAP:
+        # Bounded work: every measurement here is recent-structure
+        # reading; an unbounded frame made liquidity quadratic.
+        out = out.iloc[-_FRAME_CAP:]
     return out
 
 
@@ -127,7 +145,8 @@ def _clean_swings(swings, n):
     negative index wrapped to the last bars and minted breaks
     from before the swing existed."""
     out = []
-    for s in swings or ():
+    raw = swings if isinstance(swings, (list, tuple)) else ()
+    for s in raw[:20000]:
         if not isinstance(s, SwingPoint):
             continue
         if s.kind not in ("high", "low"):
@@ -140,7 +159,7 @@ def _clean_swings(swings, n):
         if price is None or price <= 0:
             continue
         out.append(s)
-    return out
+    return out[-2000:]
 
 
 def _iso(ts) -> str:
@@ -162,8 +181,8 @@ def swing_points(frame, *, left: int = 2, right: int = 2
     that is the causality guarantee, not a bug.  Consecutive
     swings of the same kind collapse to the more extreme one.
     """
-    left = _count(left, 2, lo=1)
-    right = _count(right, 2, lo=1)
+    left = _count(left, 2, lo=1, hi=50)
+    right = _count(right, 2, lo=1, hi=50)
     df = _frame(frame)
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
@@ -188,7 +207,7 @@ def swing_points(frame, *, left: int = 2, right: int = 2
             out[-1] = keep
         else:
             out.append(p)
-    return out
+    return out[-2000:]
 
 
 def label_swings(points) -> list[dict]:
@@ -196,7 +215,8 @@ def label_swings(points) -> list[dict]:
     the same kind — the same rule as ``engine._swing_labels``."""
     out = []
     prev: dict[str, float] = {}
-    clean = [p for p in (points or ())
+    raw = points if isinstance(points, (list, tuple)) else ()
+    clean = [p for p in raw[:20000]
              if isinstance(p, SwingPoint)
              and p.kind in ("high", "low")
              and isinstance(p.index, int)
@@ -207,14 +227,14 @@ def label_swings(points) -> list[dict]:
         if kind not in prev:
             lab = "H" if kind == "high" else "L"
         elif kind == "high":
-            lab = "HH" if p.price > prev[kind] else "LH"
+            lab = "HH" if _fin(p.price) > prev[kind] else "LH"
         else:
-            lab = "HL" if p.price > prev[kind] else "LL"
+            lab = "HL" if _fin(p.price) > prev[kind] else "LL"
         out.append({"bar": int(p.index), "ts": _iso(p.ts),
-                    "price": float(p.price), "kind": kind,
+                    "price": _fin(p.price), "kind": kind,
                     "label": lab})
-        prev[kind] = p.price
-    return out
+        prev[kind] = _fin(p.price)
+    return out[-2000:]
 
 
 # ------------------------------------------------------- breaks / liquidity
@@ -230,7 +250,7 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
     second, linked event.  Returns the most recent
     ``_BREAK_CAP`` events, oldest first.
     """
-    fail_bars = _count(fail_bars, 5)
+    fail_bars = _count(fail_bars, 5, hi=1000)
     df = _frame(frame)
     close = df["close"].to_numpy(dtype=float)
     n = len(df)
@@ -240,41 +260,41 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
         if len(tail) == 0:
             continue
         if s.kind == "high":
-            above = tail > s.price
+            above = tail > _fin(s.price)
             if not above.any():
                 continue
             j = s.index + 1 + int(np.argmax(above))
             events.append({"kind": "break", "direction": 1,
-                           "level": float(s.price), "bar": int(j),
+                           "level": _fin(s.price), "bar": int(j),
                            "ts": _iso(df.index[j]),
                            "swing_bar": int(s.index)})
             window = close[j + 1: j + 1 + fail_bars]
-            back = window < s.price
+            back = window < _fin(s.price)
             if back.any():
                 k = j + 1 + int(np.argmax(back))
                 events.append({"kind": "failed_break",
                                "direction": 1,
-                               "level": float(s.price),
+                               "level": _fin(s.price),
                                "bar": int(k),
                                "ts": _iso(df.index[k]),
                                "swing_bar": int(s.index),
                                "break_bar": int(j)})
         else:
-            below = tail < s.price
+            below = tail < _fin(s.price)
             if not below.any():
                 continue
             j = s.index + 1 + int(np.argmax(below))
             events.append({"kind": "break", "direction": -1,
-                           "level": float(s.price), "bar": int(j),
+                           "level": _fin(s.price), "bar": int(j),
                            "ts": _iso(df.index[j]),
                            "swing_bar": int(s.index)})
             window = close[j + 1: j + 1 + fail_bars]
-            back = window > s.price
+            back = window > _fin(s.price)
             if back.any():
                 k = j + 1 + int(np.argmax(back))
                 events.append({"kind": "failed_break",
                                "direction": -1,
-                               "level": float(s.price),
+                               "level": _fin(s.price),
                                "bar": int(k),
                                "ts": _iso(df.index[k]),
                                "swing_bar": int(s.index),
@@ -300,27 +320,30 @@ def detect_liquidity(frame, swings) -> list[dict]:
     for s in _clean_swings(swings, len(df)):
         if s.kind == "high":
             hits = np.where(
-                (high[s.index + 1:] > s.price)
-                & (close[s.index + 1:] < s.price))[0]
-            for h in hits:
+                (high[s.index + 1:] > _fin(s.price))
+                & (close[s.index + 1:] < _fin(s.price)))[0]
+            # Only a swing's most recent sweeps can survive the
+            # final cap; collecting every hit of every swing is
+            # the quadratic blowup on a long frame.
+            for h in hits[-_SWEEP_CAP:]:
                 j = s.index + 1 + int(h)
                 events.append({"kind": "sweep", "side": "above",
-                               "level": float(s.price),
+                               "level": _fin(s.price),
                                "bar": int(j),
                                "ts": _iso(df.index[j]),
-                               "wick": float(high[j] - s.price),
+                               "wick": float(high[j] - _fin(s.price)),
                                "swing_bar": int(s.index)})
         else:
             hits = np.where(
-                (low[s.index + 1:] < s.price)
-                & (close[s.index + 1:] > s.price))[0]
-            for h in hits:
+                (low[s.index + 1:] < _fin(s.price))
+                & (close[s.index + 1:] > _fin(s.price)))[0]
+            for h in hits[-_SWEEP_CAP:]:
                 j = s.index + 1 + int(h)
                 events.append({"kind": "sweep", "side": "below",
-                               "level": float(s.price),
+                               "level": _fin(s.price),
                                "bar": int(j),
                                "ts": _iso(df.index[j]),
-                               "wick": float(s.price - low[j]),
+                               "wick": float(_fin(s.price) - low[j]),
                                "swing_bar": int(s.index)})
     events.sort(key=lambda e: e["bar"])
     return events[-_SWEEP_CAP:]
@@ -342,6 +365,8 @@ def detect_fvgs(frame) -> list[dict]:
     n = len(df)
     gaps: list[dict] = []
     for i in range(2, n):
+        if len(gaps) > 60:
+            gaps = gaps[-30:]  # only recent gaps are ever read
         if low[i] > high[i - 2]:
             gaps.append({"direction": 1,
                          "top": float(low[i]),
@@ -409,7 +434,7 @@ def session_levels(frame, *, count: int = 2) -> list[dict]:
     presented as finished.  Each level carries the weekday name
     the owner reads on the chart ("Friday H", "Thursday L").
     """
-    count = _count(count, 2)
+    count = _count(count, 2, hi=30)
     df = _frame(frame)
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
@@ -475,11 +500,11 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
     median runs over the trailing ``window`` ATR values.  The run
     walks back from the last bar while the regime label holds.
     """
-    period = _count(period, 14, lo=1)
-    window = _count(window, 50, lo=1)
+    period = _count(period, 14, lo=1, hi=1000)
+    window = _count(window, 50, lo=1, hi=5000)
     expand = _fin(expand)
     contract = _fin(contract)
-    if expand is None or expand <= 1.0:
+    if expand is None or not 1.0 < expand <= 100.0:
         expand = 1.5
     if contract is None or not 0.0 < contract < 1.0:
         contract = 0.7
@@ -539,9 +564,11 @@ def expected_path(frame, levels, *, target: str = "prior_low",
     """
     if target not in ("prior_high", "prior_low"):
         return None
+    if isinstance(levels, (list, tuple)) and len(levels) > 1000:
+        levels = levels[-1000:]
     if not isinstance(levels, (list, tuple)) or not levels:
         return None
-    swing_cap = _count(swing_cap, 3)
+    swing_cap = _count(swing_cap, 3, hi=20)
     df = _frame(frame)
     prior = levels[-1]
     if not isinstance(prior, dict):
@@ -554,7 +581,8 @@ def expected_path(frame, levels, *, target: str = "prior_low",
             or not isinstance(end_bar, int) \
             or not 0 <= end_bar < len(df):
         return None
-    target_label = str(prior.get(f"label_{key}") or "")
+    _lab = prior.get(f"label_{key}")
+    target_label = _lab[:128] if isinstance(_lab, str) else ""
     swings = swing_points(df)
     current_start = end_bar + 1
     recent = [s for s in swings if s.index >= current_start]
@@ -615,10 +643,20 @@ def measure_workspace(frame, *, session_count: int = 2) -> dict:
         missing.append({"what": "expected_path",
                         "reason": "no session level to target"})
     vol_col = next((c for c in ("tick_volume", "volume",
-                                "real_volume") if c in df), None)
-    if vol_col is None:
+                                "real_volume")
+                    if list(df.columns).count(c) == 1), None)
+    vol_ok = False
+    if vol_col is not None:
+        _v = pd.to_numeric(df[vol_col], errors="coerce") \
+            .to_numpy(dtype=float) \
+            if str(df[vol_col].dtype) != "bool" \
+            and df[vol_col].dtype != object else np.array([])
+        vol_ok = bool(len(_v) and np.isfinite(_v).any()
+                      and (np.nanmax(np.where(
+                          np.isfinite(_v), _v, -np.inf)) > 0))
+    if not vol_ok:
         missing.append({"what": "volume",
-                        "reason": "frame carries no volume column"})
+                        "reason": "frame carries no usable volume"})
     return {"as_of": _iso(df.index[-1]), "bars": int(len(df)),
             "swings": labeled[-_SWING_CAP:],
             "breaks": detect_breaks(df, swings),
@@ -639,7 +677,7 @@ def mtf_state(frame, *, tf: str) -> dict:
     from its own prior session range.  Nothing is borrowed from
     another timeframe.
     """
-    tf = tf if isinstance(tf, str) and tf else "unknown"
+    tf = tf[:32] if isinstance(tf, str) and tf else "unknown"
     try:
         df = _frame(frame)
     except ValueError as exc:

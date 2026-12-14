@@ -161,7 +161,7 @@ def test_compute_status_degenerate():
     out = compute_status(server_time="", market_open=True,
                          last_bars={"H1": 123})
     assert out["tfs"]["H1"] == {"last_bar": None, "age_s": None,
-                                "stale": False}
+                                "stale": True}  # unknown != live (web3)
     out = compute_status(
         server_time="", market_open=True,
         last_bars={"H1": "2999-01-01T00:00:00+00:00"})

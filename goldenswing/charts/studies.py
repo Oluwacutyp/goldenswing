@@ -17,37 +17,57 @@ import pandas as pd
 
 
 def _fin(x):
-    if isinstance(x, bool) or x is None:
+    if isinstance(x, bool) or x is None \
+            or isinstance(x, (str, bytes)):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if np.isfinite(v) else None
+    return v if np.isfinite(v) and abs(v) < 1e15 else None
 
 
 def _period(x, default):
-    if isinstance(x, bool):
+    if isinstance(x, (bool, str, bytes)):
         return default
     try:
         v = int(x)
     except (TypeError, ValueError, OverflowError):
         return default
-    return v if v == x and v >= 1 else default
+    return v if v == x and 1 <= v <= 5000 else default
 
 
 def _mult(x, default):
     v = _fin(x)
-    return v if v is not None and v > 0 else default
+    return v if v is not None and 0 < v <= 100.0 else default
 
 
 def _clean_series(frame, col):
     """Numeric series with corrupt bars absent (NaN): non-finite,
-    non-positive prices and duplicate columns never compute."""
+    non-positive, string/bool prices and duplicate columns never
+    compute."""
     if list(frame.columns).count(col) != 1:
         return None
-    v = pd.to_numeric(frame[col], errors="coerce").astype(float)
-    return v.where(np.isfinite(v) & (v > 0))
+    series = frame[col]
+    if series.dtype == object or str(series.dtype) == "bool":
+        return pd.Series(np.nan, index=frame.index, dtype=float)
+    v = pd.to_numeric(series, errors="coerce").astype(float)
+    return v.where(np.isfinite(v) & (v > 0) & (v < 1e15))
+
+
+def _sound_mask(frame):
+    """Bars that could have traded, when OHLC is present.
+
+    An impossible bar (high below the close, low above it) is
+    absent from EVERY study component, not just the column it
+    corrupts. None when the frame carries no OHLC to judge."""
+    if any(list(frame.columns).count(c) != 1
+           for c in ("open", "high", "low", "close")):
+        return None
+    o, h, l, c = (_clean_series(frame, k)
+                  for k in ("open", "high", "low", "close"))
+    return (o.notna() & h.notna() & l.notna() & c.notna()
+            & (h >= np.maximum(o, c)) & (l <= np.minimum(o, c)))
 
 
 def asof_align(src_index, values, panel_index) -> np.ndarray:
@@ -64,8 +84,16 @@ def asof_align(src_index, values, panel_index) -> np.ndarray:
     except TypeError:
         return np.full(0, np.nan)
     out = np.full(n_panel, np.nan)
+    if isinstance(values, (str, bytes, dict)):
+        return out
     try:
-        vals = np.asarray(values, dtype=float)
+        raw = np.asarray(values)
+        if raw.dtype == object or raw.dtype == bool \
+                or np.issubdtype(raw.dtype, np.str_):
+            return out
+        vals = raw.astype(float)
+        vals = np.where(np.isfinite(vals) & (np.abs(vals) < 1e15),
+                        vals, np.nan)
         src_ns = np.asarray(src_index.asi8, dtype=np.int64)
         panel_ns = np.asarray(panel_index.asi8, dtype=np.int64)
     except Exception:
@@ -91,7 +119,7 @@ def _sma(values: pd.Series, window: int) -> pd.Series:
     return values.rolling(window, min_periods=1).mean()
 
 
-def study_series(frame, kind: str, params: dict | None = None
+def _study_series_impl(frame, kind: str, params: dict | None = None
                  ) -> dict | None:
     """Full-frame component series for one price/sub study kind.
 
@@ -106,7 +134,12 @@ def study_series(frame, kind: str, params: dict | None = None
     if not isinstance(params, dict):
         params = {}
     close = _clean_series(frame, "close")
-    if close is None or close.notna().sum() == 0:
+    if close is None:
+        return None
+    sound = _sound_mask(frame)
+    if sound is not None:
+        close = close.where(sound)
+    if close.notna().sum() == 0:
         return None
     if kind == "bollinger":
         period = _period(params.get("period", 20), 20)
@@ -130,6 +163,8 @@ def study_series(frame, kind: str, params: dict | None = None
         low = _clean_series(frame, "low")
         if high is None or low is None:
             return None
+        if sound is not None:
+            high, low = high.where(sound), low.where(sound)
         prev = close.shift(1)
         tr = pd.concat([(high - low), (high - prev).abs(),
                         (low - prev).abs()], axis=1).max(axis=1)
@@ -149,11 +184,18 @@ def study_series(frame, kind: str, params: dict | None = None
         if high is None or low is None \
                 or list(frame.columns).count(vol_col) != 1:
             return None
-        vol = pd.to_numeric(frame[vol_col], errors="coerce") \
-            .astype(float)
+        if sound is not None:
+            high, low = high.where(sound), low.where(sound)
+        if frame[vol_col].dtype == object \
+                or str(frame[vol_col].dtype) == "bool":
+            vol = pd.Series(np.nan, index=frame.index, dtype=float)
+        else:
+            vol = pd.to_numeric(frame[vol_col], errors="coerce") \
+                .astype(float)
         # Corrupt volume (negative / non-finite) is absent, never
         # a negative weight minting a fabricated VWAP.
-        vol = vol.where(np.isfinite(vol) & (vol >= 0))
+        vol = vol.where(np.isfinite(vol) & (vol >= 0)
+                        & (vol < 1e15))
         typical = (high + low + close) / 3.0
         weighted = (typical * vol).where(
             typical.notna() & vol.notna())
@@ -169,6 +211,8 @@ def study_series(frame, kind: str, params: dict | None = None
         low = _clean_series(frame, "low")
         if high is None or low is None:
             return None
+        if sound is not None:
+            high, low = high.where(sound), low.where(sound)
         median = (high + low) / 2.0
         ao = _sma(median, 5) - _sma(median, 34)
         return {"ao": ao.to_numpy(dtype=float)}
@@ -188,11 +232,11 @@ def study_series(frame, kind: str, params: dict | None = None
         if not isinstance(levels, dict) or not levels:
             return None
         out = {}
-        for name, price in levels.items():
+        for name, price in list(levels.items())[:64]:
             p = _fin(price)
-            if p is None or p <= 0:
+            if p is None or p <= 0 or not isinstance(name, str):
                 continue
-            out[str(name)] = np.full(len(frame), p)
+            out[name[:128]] = np.full(len(frame), p)
         return out or None
     if kind == "ema_pair":
         fast = close.ewm(span=_period(params.get("fast", 9), 9),
@@ -214,6 +258,10 @@ def study_levels(frame, kind: str) -> dict | None:
     if frame is None or not isinstance(frame, pd.DataFrame) \
             or len(frame) == 0:
         return None
+    if any(list(frame.columns).count(c) > 1
+           for c in ("open", "high", "low", "close",
+                     "tick_volume", "volume", "real_volume")):
+        return None
     if kind == "volume_profile":
         try:
             from ..live.developing_value import current_developing
@@ -230,3 +278,21 @@ def study_levels(frame, kind: str) -> dict | None:
                 out[name] = value
         return out or None
     return None
+
+
+def study_series(frame, kind: str, params: dict | None = None
+                 ) -> dict | None:
+    """study_series with impossible bars absent from the OUTPUT:
+    an EMA that carries its last value across a corrupt bar still
+    draws a point on that bar, so components are masked there."""
+    out = _study_series_impl(frame, kind, params)
+    if not out or not isinstance(frame, pd.DataFrame):
+        return out
+    sound = _sound_mask(frame)
+    if sound is None:
+        return out
+    mask = sound.to_numpy(dtype=bool)
+    if mask.all():
+        return out
+    return {k: np.where(mask, np.asarray(v, dtype=float), np.nan)
+            for k, v in out.items()}
