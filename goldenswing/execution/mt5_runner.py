@@ -3887,6 +3887,46 @@ class MT5Runner:
             "valid_at_execution": valid_at_execution,
             "validity_reason": validity_reason}
 
+    def _refusal_block(self, code: str | None,
+                       playbook: str | None = None) -> dict | None:
+        """Structured refusal evidence for the journal record.
+
+        Journal2 lane: the exact guard / broker retcode lived
+        only in process memory and reason text — the journal
+        record itself carried no machine-readable refusal.
+        This returns that block for _emit_eval to attach, and
+        CONSUMES the detail: a later unrelated evaluation can
+        never re-attach a stale refusal.  Broker detail wins
+        when its code matches; guard detail when the code is a
+        solvency-class code and the playbook matches."""
+        det = getattr(self, "_last_broker_refusal", None) or {}
+        if code and det.get("code") == code:
+            self._last_broker_refusal = None
+            return {"code": code, "kind": "broker",
+                    "retcode": det.get("retcode"),
+                    "message": det.get("message"),
+                    "bid": det.get("bid"), "ask": det.get("ask"),
+                    "order_type": det.get("order_type"),
+                    "candidate_age_s":
+                        det.get("candidate_age_s"),
+                    "valid_at_execution":
+                        det.get("valid_at_execution"),
+                    "validity_reason":
+                        det.get("validity_reason")}
+        blocked = getattr(self, "_blocked_last_detail", None) or {}
+        if code in ("gate.solvency", "path.cooldown",
+                    "path.trade_cap", "order.duplicate_trigger",
+                    "risk.r_floor", "gate.data") and blocked.get(
+                        "reason") and (
+                playbook is None
+                or blocked.get("playbook") in (None, playbook)):
+            self._blocked_last_detail = None
+            return {"code": code, "kind": "guard",
+                    "guard_leg": blocked.get("leg"),
+                    "guard_reason": blocked.get("reason"),
+                    "playbook": blocked.get("playbook")}
+        return None
+
     def _refusal_suffix(self, code: str | None,
                         playbook: str | None = None) -> str:
         """' — <exact guard + numbers>' for the reason text.
@@ -5756,6 +5796,14 @@ class MT5Runner:
             "evaluation_source": source,
             **({"floor_verdict": _fv} if _fv else {}),
         }
+        # Structured refusal evidence (journal2 lane): exact
+        # guard + numbers / broker retcode + request facts on
+        # the record itself, consumed once — never stale.
+        _refusal = self._refusal_block(
+            reason_code or (decision or {}).get("reason_code"),
+            playbook)
+        if _refusal is not None:
+            record["refusal"] = _refusal
         # Step 3: session provenance — the session of the candidate
         # bar AND of the evaluation instant, from the one DST-aware
         # authority (reader.session_timeframes).  Session detection

@@ -225,9 +225,12 @@ def _stats(rows: list[dict]) -> dict:
     total_pnl, pnl_unknown = known_pnl(rows)
     return {
         "trades": n,
-        "win_rate": 100.0 * len(wins) / len(rs) if rs else 0.0,
+        # Unknown R for every trade: win rate / avg R are
+        # undefined (None -> n/a), never fabricated 0% / 0R —
+        # the daily recap already treats it so.
+        "win_rate": 100.0 * len(wins) / len(rs) if rs else None,
         "total_r": sum(rs),
-        "avg_r": sum(rs) / len(rs) if rs else 0.0,
+        "avg_r": sum(rs) / len(rs) if rs else None,
         "pf": _pf(gross_win, gross_loss),
         "total_pnl": total_pnl,
         "pnl_unknown": pnl_unknown,
@@ -267,9 +270,10 @@ class _Agg:
         return {
             "trades": self.n,
             "win_rate": (100.0 * self.wins / self.r_n
-                         if self.r_n else 0.0),
+                         if self.r_n else None),
             "total_r": self.total_r,
-            "avg_r": self.total_r / self.r_n if self.r_n else 0.0,
+            "avg_r": (self.total_r / self.r_n
+                      if self.r_n else None),
             "pf": _pf(self.gross_win, self.gross_loss),
             "total_pnl": self.total_pnl,
             "pnl_unknown": self.pnl_unknown,
@@ -552,9 +556,12 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     losses = sum(1 for t in trades if (_r_of(t) or 0) < 0)
     lines += [
         f"Trades: {stats['trades']} · Wins: {wins} · "
-        f"Losses: {losses} · Win%: {stats['win_rate']:.0f} · "
+        f"Losses: {losses} · Win%: "
+        f"{_fmt(stats['win_rate'], '{:.0f}')} · "
         f"Total: {stats['total_r']:+.2f}R · PF: "
         f"{_pf_fmt(stats['pf'])} · PnL: {stats['total_pnl']:+.2f}"
+        + (f" (+{stats['r_unknown']} trade(s) R unknown, "
+           "excluded)" if stats.get("r_unknown") else "")
         + (f" (+{stats['pnl_unknown']} trade(s) PnL unknown, "
            "excluded)" if stats.get("pnl_unknown") else ""),
         "",
@@ -569,8 +576,9 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     for pb, rows in sorted(by_pb.items()):
         s = _stats(rows)
         lines.append(
-            f"| {_md(pb)} | {s['trades']} | {s['win_rate']:.0f} | "
-            f"{s['total_r']:+.2f} | {s['avg_r']:+.2f} | "
+            f"| {_md(pb)} | {s['trades']} | "
+            f"{_fmt(s['win_rate'], '{:.0f}')} | "
+            f"{s['total_r']:+.2f} | {_fmt(s['avg_r'])} | "
             f"{_pf_fmt(s['pf'])} |")
     lines += [
         "",

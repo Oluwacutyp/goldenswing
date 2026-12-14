@@ -20,6 +20,7 @@ is JSONL: one object per line, append-only, human-readable.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import threading
@@ -196,6 +197,43 @@ def _join_open_close(o: dict, r: dict) -> dict:
 INDEX_CLOSED_CAP = 5000
 
 
+#: Per-path append lock + chain tail cache (journal2 lane):
+#: every TradeJournal record carries "ch" —
+#: sha256(prev_ch || canonical record)[:16] — so a tampered, deleted
+#: or reordered middle record is detectable by verify_chain.
+#: Legacy (pre-chain) records anchor the chain: the first
+#: chained record's prev is the hash of the last legacy line.
+_CHAIN_LOCKS: dict[str, threading.Lock] = {}
+_CHAIN_TAILS: dict[str, tuple[int, str]] = {}
+_CHAIN_GUARD = threading.Lock()
+
+
+def _chain_lock_for(path: Path) -> threading.Lock:
+    key = str(path)
+    with _CHAIN_GUARD:
+        lock = _CHAIN_LOCKS.get(key)
+        if lock is None:
+            lock = _CHAIN_LOCKS[key] = threading.Lock()
+        return lock
+
+
+def _canonical_record(record: dict) -> bytes:
+    return json.dumps(
+        sanitize_finite(record), sort_keys=True,
+        separators=(",", ":"), allow_nan=False,
+        default=str).encode("utf-8")
+
+
+def _chain_hash(prev: str, record: dict) -> str:
+    body = {k: v for k, v in record.items() if k != "ch"}
+    # 64-bit truncation: tamper-evident for journal integrity
+    # without 128 incompressible hex chars per record bloating
+    # the multi-GB journal and defeating its gzip export.
+    return hashlib.sha256(
+        prev.encode("ascii") + _canonical_record(body)
+    ).hexdigest()[:16]
+
+
 class TradeJournal:
     def __init__(self, path: str | Path, provenance: dict | None = None):
         self.path = Path(path)
@@ -292,6 +330,47 @@ class TradeJournal:
             # manifest) keeps its own values.
             for key in ("commit", "dirty_tree", "run_id"):
                 record.setdefault(key, self.provenance.get(key))
+        # Hash chain (journal2 lane): computed and appended
+        # under the per-path lock so concurrent instances in
+        # this process cannot fork the chain.  The tail cache
+        # is size-checked — an external append (another
+        # process) invalidates it and the tail is re-read.
+        with _chain_lock_for(self.path):
+            return self._append_chained(record)
+
+    def _chain_prev(self) -> str:
+        key = str(self.path)
+        try:
+            size = self.path.stat().st_size
+        except FileNotFoundError:
+            size = 0
+        cached = _CHAIN_TAILS.get(key)
+        if cached is not None and cached[0] == size:
+            return cached[1]
+        prev = "0" * 16
+        if size:
+            # Read only the tail: the last non-empty line.
+            with self.path.open("rb") as fh:
+                fh.seek(max(0, size - 262144))
+                tail = fh.read()
+            lines = [ln for ln in tail.splitlines() if ln.strip()]
+            if lines:
+                last = lines[-1].strip()
+                try:
+                    rec = json.loads(last.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    rec = None
+                if isinstance(rec, dict) and isinstance(
+                        rec.get("ch"), str):
+                    prev = rec["ch"]
+                else:
+                    prev = hashlib.sha256(last).hexdigest()[:16]
+        _CHAIN_TAILS[key] = (size, prev)
+        return prev
+
+    def _append_chained(self, record: dict) -> dict:
+        prev = self._chain_prev()
+        record = {**record, "ch": _chain_hash(prev, record)}
         try:
             # One seam for durability (state_io.append_jsonl):
             # per-path lock (concurrent appends cannot
@@ -309,8 +388,63 @@ class TradeJournal:
             self.write_failures += 1
             self.last_write_error = (
                 f"{type(exc).__name__}: {exc}")
+            _CHAIN_TAILS.pop(str(self.path), None)
             raise
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            size = -1
+        _CHAIN_TAILS[str(self.path)] = (size, record["ch"])
         return record
+
+    def verify_chain(self) -> tuple[bool, int]:
+        """(ok, bad_count): recompute the hash chain.
+
+        Legacy records before the first chained record are the
+        anchor segment (counted neither ok nor bad — their
+        integrity predates the chain).  From the first chained
+        record on, every record must carry a "ch" that
+        recomputes exactly from the previous record's "ch"
+        (or the legacy anchor hash); a tampered,
+        deleted, reordered or unchained record after that
+        point is bad.  Unreadable lines are bad once chaining
+        has begun."""
+        if not self.path.exists():
+            return True, 0
+        bad = 0
+        prev: str | None = None
+        legacy_anchor = "0" * 16
+        with self.path.open("rb") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    rec = None
+                if prev is None:
+                    if isinstance(rec, dict) and isinstance(
+                            rec.get("ch"), str):
+                        if _chain_hash(
+                                legacy_anchor, rec) != rec["ch"]:
+                            bad += 1
+                        prev = rec["ch"]
+                    else:
+                        legacy_anchor = hashlib.sha256(
+                            line).hexdigest()[:16]
+                    continue
+                if not isinstance(rec, dict) or _chain_hash(
+                        prev, rec) != rec.get("ch"):
+                    bad += 1
+                    # Resync on the stated hash so one tamper
+                    # does not cascade-count every later record.
+                    if isinstance(rec, dict) and isinstance(
+                            rec.get("ch"), str):
+                        prev = rec["ch"]
+                    continue
+                prev = rec["ch"]
+        return bad == 0, bad
 
     def log_open(self, *, alert_id: str, instrument: str, mode: str,
                  playbook: str, phase: str, direction: int, score: float,

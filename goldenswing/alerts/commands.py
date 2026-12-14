@@ -1244,12 +1244,23 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
         _today = _today_utc()
         stats = report_bundle(ctx.journal, _today)
         book = stats.get("book", {}) or {}
+        def _num(v, fmt):
+            # Unknown-R stats are None: n/a, never fabricated 0
+            # and never a crash formatting None (journal2 lane).
+            return (fmt.format(v) if isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(v) else "n/a")
         lines += ["## Results (from journal)", "",
                   f"trades: {book.get('trades', 0)}",
-                  f"win_rate: {book.get('win_rate', 0):.1f}%",
+                  f"win_rate: {_num(book.get('win_rate'), '{:.1f}')}"
+                  + ("%" if book.get('win_rate') is not None
+                     else ""),
                   f"total_R: {book.get('total_r', 0):+.2f}R",
-                  f"avg_R: {book.get('avg_r', 0):+.2f}R",
-                  f"profit_factor: {book.get('pf', 0)}",
+                  f"avg_R: {_num(book.get('avg_r'), '{:+.2f}')}"
+                  + ("R" if book.get('avg_r') is not None else ""),
+                  ('profit_factor: \u221e'
+                   if book.get('pf') == float('inf') else
+                   f"profit_factor: {_num(book.get('pf'), '{:.2f')}"),
                   f"total_pnl: {book.get('total_pnl', 0):+.2f}"
                   + (f" (+{book['pnl_unknown']} PnL unknown, excluded)"
                      if book.get('pnl_unknown') else ""),
@@ -1257,7 +1268,8 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
                   "### Per playbook", ""]
         for pb, s in (stats.get("per_playbook") or {}).items():
             lines.append(f"- {pb}: {s.get('trades', 0)} trades, "
-                         f"{s.get('win_rate', 0):.1f}% win, "
+                         f"{_num(s.get('win_rate'), '{:.1f}')}"
+                         f"{'% win' if s.get('win_rate') is not None else ' win n/a'}, "
                          f"{s.get('total_r', 0):+.2f}R, "
                          f"PnL {s.get('total_pnl', 0):+.2f}"
                          + (f" (+{s['pnl_unknown']} unknown)"
@@ -1267,7 +1279,9 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
         todays = stats["todays"]
         lines += ["", f"### Today (UTC {today})", "",
                   f"closed: {len(todays)}, "
-                  f"total_R: {sum(t['r_net'] for t in todays):+.2f}R, "
+                  f"total_R: {sum(t['r_net'] for t in todays if isinstance(t.get('r_net'), (int, float))):+.2f}R"
+                  + (f" (+{sum(1 for t in todays if not isinstance(t.get('r_net'), (int, float)))} R unknown, excluded)"
+                     if any(not isinstance(t.get('r_net'), (int, float)) for t in todays) else "") + ", "
                   f"PnL: {sum(t['pnl_money'] for t in todays if t.get('pnl_money') is not None):+.2f}"
                   + (f" (+{sum(1 for t in todays if t.get('pnl_money') is None)} PnL unknown, excluded)"
                      if any(t.get('pnl_money') is None for t in todays) else ""), "",
