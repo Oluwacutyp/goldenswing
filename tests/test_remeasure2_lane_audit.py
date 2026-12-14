@@ -18,8 +18,8 @@ AFFECTED = {
 
 def test_registry_125_and_affected_subset():
     names = [s.name for s in PLAYBOOK_REGISTRY]
-    assert len(names) == 125
-    assert len(set(names)) == 125
+    assert len(names) == 129
+    assert len(set(names)) == 129
     assert AFFECTED <= set(names)
 
 

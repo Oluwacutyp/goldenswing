@@ -1468,6 +1468,30 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                  "halves +0.012/+0.495; causal daily base "
                  "+0.072R n=88.",
     },
+    "rbs_ha_hier": {
+        "route": "rbs_ha_hier_native",
+        "detector": "M15 RBS/SBR flip retest in H4 HA bias + M5 HA trigger",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.232R PF 1.48 n=51 halves +0.392/+0.078; solo -0.039R.",
+    },
+    "left_shoulder_h4_m1": {
+        "route": "left_shoulder_h4_m1_native",
+        "detector": "M15 left-shoulder level return, H4 EMA200 bias + M1 BOS",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.377R PF 1.83 n=67 halves +0.387/+0.366; solo -0.009R.",
+    },
+    "fresh_level_h4": {
+        "route": "fresh_level_h4_native",
+        "detector": "Fresh H4/D1 level first-touch M15 rejection, H4 EMA200 bias",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.155R PF 1.29 n=32 halves +0.078/+0.231; solo -0.088R. Fresh+POC confluence dead in our data (n=1 proximity, magnet negative).",
+    },
+    "left_shoulder_retest_counter_m1": {
+        "route": "left_shoulder_retest_counter_m1_native",
+        "detector": "M15 left-shoulder retest counter-bias + M1 BOS",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.248R PF 1.49 n=39 halves +0.281/+0.216; solo -0.094R.",
+    },
 }
 
 

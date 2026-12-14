@@ -34,7 +34,7 @@ CLASSES = [SupertrendHierM1Playbook, EmaCrossHierM1Playbook,
 
 
 def test_registry_125_new_earners_present():
-    assert len(PLAYBOOK_NAMES) == 125  # indicator-depth +13
+    assert len(PLAYBOOK_NAMES) == 129  # indicator-depth +13  # Paul setups lane +4 additive = 129
     assert NEW <= set(PLAYBOOK_NAMES)
     assert NEW <= set(PLAYBOOK_EVIDENCE)
 

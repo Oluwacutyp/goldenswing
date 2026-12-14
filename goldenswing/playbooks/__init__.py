@@ -28,6 +28,10 @@ from .macd_momentum import MacdMomentumPlaybook
 from .narrative import NarrativePlaybook
 from .order_block import OrderBlockPlaybook
 from .owner_shape import OwnerEmaDirPlaybook, OwnerShapePlaybook
+from .paul_setups import (FreshLevelH4Playbook,
+                          LeftShoulderH4M1Playbook,
+                          LeftShoulderRetestCounterM1Playbook,
+                          RbsHaHierPlaybook)
 from .registered_earners import (AbcdLooseBiasPlaybook,
                                  AbcdStrictM15Playbook,
                                  BreakerMidpointH1Playbook, FvgMidlineHierPlaybook,
@@ -105,6 +109,9 @@ from .vol_expansion import (
 )
 
 __all__ = [
+    "RbsHaHierPlaybook", "LeftShoulderH4M1Playbook",
+    "FreshLevelH4Playbook",
+    "LeftShoulderRetestCounterM1Playbook",
     "Candidate",
     "EngineContext",
     "Playbook",

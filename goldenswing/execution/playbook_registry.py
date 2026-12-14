@@ -104,6 +104,10 @@ from ..playbooks import (
     OwnerEmaDirPlaybook,
     OwnerShapeHaHierPlaybook,
     OwnerShapePlaybook,
+    FreshLevelH4Playbook,
+    LeftShoulderH4M1Playbook,
+    LeftShoulderRetestCounterM1Playbook,
+    RbsHaHierPlaybook,
     PennantM5Playbook,
     PivotHierM1Playbook,
     PocHierM1Playbook,
@@ -1009,6 +1013,19 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
     PlaybookSpec("ha_three_white_soldiers_m15_ha_hier", HaThreeWhiteSoldiersM15HaHierPlaybook, "M5", ROUTE_NATIVE,
                  management_horizon="intraday"),
     PlaybookSpec("ha_tweezer_top_m15_hier_m1", HaTweezerTopM15HierM1Playbook, "M5", ROUTE_NATIVE,
+                 management_horizon="intraday", reversal=True),
+    # Paul setups lane 2026-12-14: +4 additive earners from the
+    # Paul-bot setup taxonomy measured in hierarchy (RBS HA
+    # +0.232R n=51, left-shoulder H4+M1 +0.377R n=67, fresh
+    # HTF level H4 +0.155R n=32, left-shoulder retest counter
+    # +0.248R n=39); 125 -> 129.  Nothing removed/replaced.
+    PlaybookSpec("rbs_ha_hier", RbsHaHierPlaybook, "M5", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    PlaybookSpec("left_shoulder_h4_m1", LeftShoulderH4M1Playbook, "M5", ROUTE_NATIVE,
+                 management_horizon="intraday", reversal=True),
+    PlaybookSpec("fresh_level_h4", FreshLevelH4Playbook, "M5", ROUTE_NATIVE,
+                 management_horizon="intraday", reversal=True),
+    PlaybookSpec("left_shoulder_retest_counter_m1", LeftShoulderRetestCounterM1Playbook, "M5", ROUTE_NATIVE,
                  management_horizon="intraday", reversal=True),
 )
 

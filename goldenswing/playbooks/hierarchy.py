@@ -834,7 +834,11 @@ class _HierarchyBase(Playbook):
             return (ha_c[i] - ha_o[i]) * d > 0 and \
                 (ha_c[i] - f.ema200[i]) * d > 0
         want = -d if self.bias_kind == "ema_counter" else d
-        for tf in ("D1", "H4"):
+        # h4_ema: H4-only EMA200 bias (Paul setups lane: the
+        # "+H4" context shapes declare H4, not D1+H4)
+        tfs = ("H4",) if self.bias_kind == "h4_ema" \
+            else ("D1", "H4")
+        for tf in tfs:
             f = fr[tf]
             i = f.closed_idx(t)
             if i < 200 or (f.c[i] - f.ema200[i]) * want <= 0:
@@ -886,6 +890,13 @@ class _HierarchyBase(Playbook):
 
         def trigger(t, d, stop):
             deadline = t + np.timedelta64(4, "h")
+            if self.trigger_kind == "setup_close":
+                # Paul setups lane: measured solo entry — first
+                # M5 close at/after the setup close (fresh HTF
+                # level rejection is its own trigger).
+                i = int(np.searchsorted(m5.end, t, side="left"))
+                return (i, float(m5.c[i])) \
+                    if i < len(m5.c) else None
             if self.trigger_kind == "ha_m5":
                 a = int(np.searchsorted(m5.end, t, side="right"))
                 for k in range(a, len(m5.c)):

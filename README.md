@@ -2,7 +2,7 @@
 
 One consolidated trading desk for XAUUSD. **MT5 is the source of
 truth** — prices, bars, ticks, volumes, account, and positions all
-come from the MT5 terminal. The registered playbooks (125,
+come from the MT5 terminal. The registered playbooks (129,
 below) keep their own identities and methodologies; one desk
 evaluates every opportunity,
 one judgment (fixed code — no LLM in the live decision path) decides,
@@ -27,7 +27,7 @@ it runs there.
   stops are trade-existence facts only (location, friction,
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
-- **Registry: 125 playbooks, all live on demo, no shadow tier.**
+- **Registry: 129 playbooks, all live on demo, no shadow tier.**
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
   killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
@@ -66,7 +66,9 @@ it runs there.
   tweezer_top_m15_hier_m1, ha_three_black_crows_h1_ha_hier,
   ha_bearish_harami_m15_hier_m1, ha_hanging_man_m15_hier_m1,
   ha_inverted_hammer_m15_ha_hier, ha_three_black_crows_m15_hier_m1,
-  ha_three_white_soldiers_m15_ha_hier, ha_tweezer_top_m15_hier_m1.
+  ha_three_white_soldiers_m15_ha_hier, ha_tweezer_top_m15_hier_m1,
+  rbs_ha_hier, left_shoulder_h4_m1, fresh_level_h4,
+  left_shoulder_retest_counter_m1.
   The per-playbook kill switch (`/set playbook.<name> off`) is the
   opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
 - **Consolidated desk** (`execution/consolidated_desk.py`): one
@@ -220,6 +222,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (7,043 test
-functions in 631 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (7,047 test
+functions in 632 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

@@ -22,7 +22,7 @@ NAMES = ("trend_breakout_hold", "trend_combined_choch",
 
 
 def test_trend_earners_registered_native():
-    assert len(PLAYBOOK_NAMES) == 125  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 87
+    assert len(PLAYBOOK_NAMES) == 129  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 87  # Paul setups lane +4 additive = 129
     for name in NAMES:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE

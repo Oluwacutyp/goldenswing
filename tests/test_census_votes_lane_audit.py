@@ -48,10 +48,10 @@ SCHEDULED = (
     | SESSION_JUDGMENT_ROUTE_NAMES)
 
 
-def test_registry_is_125_unique():
+def test_registry_is_129_unique():
     names = [s.name for s in PLAYBOOK_REGISTRY]
-    assert len(names) == 125
-    assert len(set(names)) == 125
+    assert len(names) == 129
+    assert len(set(names)) == 129
 
 
 def test_zero_vote_names_all_registered_and_routed():
