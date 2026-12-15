@@ -926,7 +926,7 @@ class MT5Feed:
             return False
         try:
             import json
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 meta = json.load(f)
             if meta.get("symbol") != self.cfg.symbol:
                 return False
@@ -1590,7 +1590,7 @@ class MT5Feed:
         if csv_path is None or not os.path.exists(csv_path):
             return None
         try:
-            with open(sidecar, "r", encoding="utf-8") as f:
+            with open(sidecar, "r", encoding="utf-8-sig") as f:
                 meta = json.load(f)
             if not isinstance(meta, dict):
                 return None

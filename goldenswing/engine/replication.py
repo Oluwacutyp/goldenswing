@@ -212,7 +212,7 @@ class Follower:
                          payload: dict) -> bool:
         """Install a fully verified snapshot, then tail resumes N+1."""
         try:
-            snap = json.loads(bytes(self.snapshot_buffer).decode())
+            snap = json.loads(bytes(self.snapshot_buffer).decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return False
         if int(snap.get("watermark", -1)) != int(watermark):

@@ -49,6 +49,7 @@ for _stream in (_sys.stdout, _sys.stderr):
 
 import getpass
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -82,27 +83,108 @@ def venv_python(repo: Path) -> Path:
         return Path(sys.executable)
     for cand in (repo / ".venv" / "Scripts" / "python.exe",
                  repo / ".venv" / "bin" / "python"):
-        if cand.is_file():
-            return cand
+        try:
+            # Zero-byte python.exe (torn venv) registered as the
+            # task action would never run and never repair.
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except (OSError, ValueError):
+            continue  # null-byte repo etc: absent, not a crash
     return Path(sys.executable)
 
 
+_USER_BAD = set('"/[]:;|=,+*?<>@')
+
+
+def _valid_task_user(value) -> str | None:
+    """Normalized principal or None: bare user or DOMAIN\\user,
+    no whitespace/control, no empty side, no UPN/extra slash.
+    A junk principal registered S4U fails (or worse, resolves
+    to someone else) at every boot, silently."""
+    if not isinstance(value, str):
+        return None
+    user = value.strip()
+    if not user or user in (".", ".."):
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace()
+           or c in _USER_BAD for c in user):
+        return None
+    parts = user.split("\\")
+    if len(parts) > 2 or any(not part for part in parts):
+        return None
+    return user
+
+
 def _task_user(user: str | None) -> str:
-    if isinstance(user, str) and user.strip():
-        return user.strip()
+    valid = _valid_task_user(user)
+    if valid:
+        return valid
+    # USERNAME is the Windows authority; getpass.getuser()
+    # checks LOGNAME/USER first, so a stale exported LOGNAME
+    # registered the task for the wrong principal.
+    valid = _valid_task_user(os.environ.get("USERNAME"))
+    if valid:
+        return valid
+    saved = {k: os.environ.pop(k, None)
+             for k in ("LOGNAME", "USER", "LNAME")}
     try:
-        return getpass.getuser()
-    except Exception:  # noqa: BLE001 - no USERNAME/LOGNAME set
-        return os.environ.get("USERNAME") or "SYSTEM"
+        valid = _valid_task_user(getpass.getuser())
+    except Exception:  # noqa: BLE001 - no passwd entry either
+        valid = None
+    finally:
+        for key, val in saved.items():
+            if val is not None:
+                os.environ[key] = val
+    return valid or "SYSTEM"
+
+
+def _expand_env(text: str) -> str:
+    # %VAR% (Windows spelling) expands on any platform, case-
+    # insensitively; $VAR/~ via expandvars/expanduser.  Unknown
+    # vars stay literal (ghost checks then refuse, fail-closed).
+    def sub(m):
+        name = m.group(1)
+        for key, val in os.environ.items():
+            if key.upper() == name.upper():
+                return val
+        return m.group(0)
+    return os.path.expanduser(
+        os.path.expandvars(re.sub(r"%([^%]+)%", sub, text)))
+
+
+def _clean_path_text(value) -> str:
+    """Path spelling normalized: padding and pairs of
+    surrounding quotes stripped, env vars and ~ expanded.
+    Junk (non-str/Path, blank) reads as '' = absent."""
+    if not isinstance(value, (str, Path)):
+        return ""
+    text = str(value).strip()
+    while len(text) >= 2 and text[0] == text[-1] \
+            and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return _expand_env(text).strip() if text else ""
+
+
+def _is_windows_abs(text: str) -> bool:
+    return bool(re.match(r"^[A-Za-z]:[\\/]", text)
+                or text.startswith("\\\\"))
+
+
+def _is_abs_text(text: str) -> bool:
+    return Path(text).is_absolute() or _is_windows_abs(text)
+
+
+_DOT_PATHS = {".", "..", "./", "../", ".\\", "..\\"}
 
 
 def gs_spec(user: str | None = None,
             repo: Path | None = None) -> TaskSpec:
-    # Junk repo (int/object/blank) is absent, never a crash in
-    # the supervisor's self-install path.
-    if isinstance(repo, (str, Path)) and str(repo).strip() \
-            and str(repo).strip() != ".":
-        repo = Path(repo)
+    # Junk/relative/dot repo is absent, never a crash and never
+    # a task whose working dir depends on the supervisor's cwd
+    # at register time: fall back to this checkout.
+    text = _clean_path_text(repo)
+    if text and text not in _DOT_PATHS and _is_abs_text(text):
+        repo = Path(text)
     else:
         repo = repo_root()
     return TaskSpec(
@@ -118,13 +200,17 @@ def gs_spec(user: str | None = None,
 
 
 def devon_dir() -> Path:
-    # An empty/blank override is absent, not "." — Path("")
+    # An empty/blank/dot override is absent, not "." — Path("")
     # exists (the cwd), so self_install would register a Devon
     # task whose working directory is wherever the supervisor
-    # happened to start.
-    override = os.environ.get("GS_DEVON_DIR", "").strip()
-    return Path(override) if override else Path(
-        r"C:\devon\nomorals-2.0")
+    # happened to start.  A relative override resolves absolute
+    # NOW, for the same reason.
+    text = _clean_path_text(os.environ.get("GS_DEVON_DIR", ""))
+    if not text or text in _DOT_PATHS:
+        return Path(r"C:\devon\nomorals-2.0")
+    if _is_abs_text(text):
+        return Path(text)
+    return Path(os.path.abspath(text))
 
 
 def devon_spec(user: str | None = None) -> TaskSpec:
@@ -174,7 +260,7 @@ def register_ps(spec: TaskSpec) -> str:
         "(New-TimeSpan -Minutes 4)")
     register = (
         "Register-ScheduledTask -TaskName "
-        f"{_ps_quote(spec.name)} -Action $action -Trigger "
+        f"{_ps_quote(spec.name)} -TaskPath '\\' -Action $action -Trigger "
         "$triggers -Principal $principal -Settings $settings "
         f"-Description {_ps_quote(spec.description)} -Force "
         "| Out-Null")
@@ -186,36 +272,75 @@ def register_ps(spec: TaskSpec) -> str:
 def query_ps(spec: TaskSpec) -> str:
     """PowerShell printing the installed task shape, or MISSING.
 
-    Drift detection compares action execute+arguments AND the
-    trigger count, principal logon/run level, and multiple-
-    instance policy against the spec — a task that kept the
-    watchdog action but lost its 5-minute repetition trigger
-    (or S4U principal) reads as drifted and gets re-registered,
-    instead of passing as present while never firing again.
+    Drift detection compares the FULL registered shape against
+    the spec: action execute+arguments+working dir AND action
+    count, trigger count/types/enabled + repetition, task
+    State/Enabled, principal UserId/logon/run level, and the
+    settings that decide whether it fires (instances, restart
+    count, start-when-available, execution limit, battery).
+    A task that kept the watchdog action but was Disabled,
+    re-principaled, given a second action, or battery-blocked
+    read as conforming before and never fired again.  TaskPath
+    is pinned to root: Get-ScheduledTask otherwise matches a
+    same-name task in a subfolder too and the array-joined
+    shape never verifies (re-register churn every start).
+    State is normalized: Running/Queued/Ready are all a live
+    enabled task; only Disabled/Unknown drift on state.
     """
     return (
         "$t = Get-ScheduledTask -TaskName "
-        f"{_ps_quote(spec.name)} -ErrorAction SilentlyContinue; "
+        f"{_ps_quote(spec.name)} -TaskPath '\\' "
+        "-ErrorAction SilentlyContinue; "
         "if ($null -eq $t) { 'MISSING' } else { "
-        '$a = $t.Actions[0]; '
+        "$a = @($t.Actions)[0]; "
         "$rep = ($t.Triggers | Where-Object "
         "{ $_.Repetition.Interval } | Select-Object -First 1)"
         ".Repetition.Interval; "
+        "$tt = (@($t.Triggers) | ForEach-Object "
+        "{ \"$($_.CimClass.CimClassName):$($_.Enabled)\" }) "
+        "-join ','; "
+        "$state = if ([string]$t.State -eq 'Disabled') "
+        "{ 'Disabled' } elseif ([string]$t.State -eq 'Unknown') "
+        "{ 'Unknown' } else { 'Ready' }; "
         '"$($a.Execute)|$($a.Arguments)'
         '|wd=$($a.WorkingDirectory)'
+        '|actions=$(@($t.Actions).Count)'
         '|triggers=$(@($t.Triggers).Count)'
+        '|triggertypes=$tt'
         '|rep=$rep'
+        '|state=$state'
+        '|enabled=$($t.Settings.Enabled)'
+        '|user=$($t.Principal.UserId)'
         '|logon=$($t.Principal.LogonType)'
         '|runlevel=$($t.Principal.RunLevel)'
-        '|instances=$($t.Settings.MultipleInstances)" }')
+        '|instances=$($t.Settings.MultipleInstances)'
+        '|restartcount=$($t.Settings.RestartCount)'
+        '|startwhenavailable=$($t.Settings.StartWhenAvailable)'
+        '|executiontimelimit=$($t.Settings.ExecutionTimeLimit)'
+        '|disallowstartifonbatteries='
+        '$($t.Settings.DisallowStartIfOnBatteries)'
+        '|stopifgoingonbatteries='
+        '$($t.Settings.StopIfGoingOnBatteries)'
+        '|taskpath=$($t.TaskPath)|" }')
 
 
 def expected_action_line(spec: TaskSpec) -> str:
     return (f"{spec.python}|{spec.arguments}"
             f"|wd={spec.working_dir}"
-            f"|triggers=3|rep=PT{WATCHDOG_MINUTES}M"
+            "|actions=1|triggers=3"
+            "|triggertypes=MSFT_TaskBootTrigger:True,"
+            "MSFT_TaskLogonTrigger:True,"
+            "MSFT_TaskTimeTrigger:True"
+            f"|rep=PT{WATCHDOG_MINUTES}M"
+            "|state=Ready|enabled=True"
+            f"|user={spec.user}"
             "|logon=S4U|runlevel=Highest"
-            "|instances=IgnoreNew")
+            "|instances=IgnoreNew|restartcount=3"
+            "|startwhenavailable=True"
+            "|executiontimelimit=PT4M"
+            "|disallowstartifonbatteries=False"
+            "|stopifgoingonbatteries=False"
+            "|taskpath=\\|")
 
 
 PS_TIMEOUT_S = 60
@@ -244,10 +369,13 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
             timeout=PS_TIMEOUT_S)
         return subprocess.CompletedProcess(
             res.args, res.returncode,
+            # utf-8-sig: PS 5.1 with a UTF-8 console can prefix
+            # a BOM; left in, every drift comparison mismatched
+            # and a conforming task re-registered every start.
             stdout=(res.stdout or b"").decode(
-                "utf-8", errors="replace"),
+                "utf-8-sig", errors="replace"),
             stderr=(res.stderr or b"").decode(
-                "utf-8", errors="replace"))
+                "utf-8-sig", errors="replace"))
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
             ["powershell"], 124, stdout="",
@@ -279,8 +407,65 @@ def journal(journal_dir: Path, text: str) -> None:
 def _result_text(res, attr: str) -> str:
     value = getattr(res, attr, "")
     if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value if isinstance(value, str) else ""
+        value = value.decode("utf-8-sig", errors="replace")
+    if not isinstance(value, str):
+        return ""
+    # str.strip() does not remove a BOM.
+    return value.lstrip("\ufeff")
+
+
+def _clean_line(text: str) -> str:
+    return text.strip().lstrip("\ufeff").strip()
+
+
+def _spec_name(spec) -> str:
+    name = getattr(spec, "name", None)
+    return name if isinstance(name, str) and name.strip() \
+        else "autostart"
+
+
+def _ghost_reason(spec) -> str | None:
+    """Why this spec must not register, or None.  A task whose
+    python / working dir / watchdog script does not exist (or
+    is a zero-byte torn venv) verifies string-perfect after
+    register and then never runs and never repairs — the
+    verify-after-install was string-only.  Refuse up front,
+    before any PowerShell, present task or not."""
+    if not isinstance(spec, TaskSpec):
+        return f"unreadable spec {spec!r:.80}"
+    if not (isinstance(spec.name, str) and spec.name.strip()):
+        return "blank task name"
+    if not _valid_task_user(spec.user):
+        return f"unreadable principal {spec.user!r:.80}"
+    if not isinstance(spec.arguments, str) \
+            or not isinstance(spec.description, str):
+        return "unreadable arguments/description"
+    try:
+        python = Path(spec.python)
+        working_dir = Path(spec.working_dir)
+    except (TypeError, ValueError):
+        return "unreadable python/working_dir"
+    args = spec.arguments.strip()
+    if args.startswith('"'):
+        end = args.find('"', 1)
+        script = args[1:end] if end > 0 else ""
+    else:
+        script = args.split()[0].strip('"\'') if args else ""
+    for label, path, want_dir in (
+            ("python", python, False),
+            ("working_dir", working_dir, True),
+            ("watchdog script", Path(script) if script else None,
+             False)):
+        if path is None:
+            return f"{label} missing from arguments"
+        try:
+            ok = path.is_dir() if want_dir else \
+                path.is_file() and path.stat().st_size > 0
+        except (OSError, ValueError):
+            ok = False
+        if not ok:
+            return f"{label} {path} missing/empty"
+    return None
 
 
 def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
@@ -293,6 +478,13 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
     """
     if (platform or sys.platform) != "win32":
         return "skipped-nonwindows"
+    ghost = _ghost_reason(spec)
+    if ghost is not None:
+        journal(journal_dir,
+                f"{_spec_name(spec)}: refused ghost spec "
+                f"({ghost}) — not registering a task that "
+                f"can never run")
+        return "failed"
     try:
         res = runner(query_ps(spec))
         if getattr(res, "returncode", 1) != 0:
@@ -305,7 +497,7 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
                     f"{_result_text(res, 'stderr').strip()[:300]} "
                     f"— task state unknown, not registering")
             return "failed"
-        current = _result_text(res, "stdout").strip()
+        current = _clean_line(_result_text(res, "stdout"))
         if current == expected_action_line(spec):
             return "present"
         if not current:
@@ -324,7 +516,7 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         # task that is still missing/drifted on re-query was
         # NOT installed, whatever Register-ScheduledTask said.
         verify = runner(query_ps(spec))
-        verified = _result_text(verify, "stdout").strip()
+        verified = _clean_line(_result_text(verify, "stdout"))
         if getattr(verify, "returncode", 1) != 0 \
                 or verified != expected_action_line(spec):
             journal(journal_dir,
@@ -340,22 +532,33 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         return state
     except Exception as exc:  # noqa: BLE001 - never block start
         journal(journal_dir,
-                f"{spec.name}: ensure raised {exc!r}")
+                f"{_spec_name(spec)}: ensure raised {exc!r}")
         return "failed"
+
+
+OPT_OUT_VALUES = ("0", "false", "no", "off", "disabled",
+                  "disable")
+
+
+def opted_out(env: dict | None = None) -> bool:
+    env = os.environ if env is None else env
+    return str(env.get("GS_AUTOSTART_SELF_INSTALL", "")
+               ).strip().lower() in OPT_OUT_VALUES
 
 
 def self_install(journal_dir: Path, *, runner=run_ps,
                  platform: str | None = None,
-                 env: dict | None = None) -> dict[str, str]:
+                 env: dict | None = None,
+                 force: bool = False) -> dict[str, str]:
     """Provision both tasks from inside a running system.
 
-    Opt out with GS_AUTOSTART_SELF_INSTALL=0.  Devon is skipped
-    (journaled) when its directory does not exist on this box.
+    Opt out with GS_AUTOSTART_SELF_INSTALL=0 (or false/no/off/
+    disabled/disable).  ``force`` is the explicit manual
+    install: the owner's direct order overrides the env opt-
+    out that only governs unattended self-install.  Devon is
+    skipped (journaled) when its directory is not on this box.
     """
-    env = os.environ if env is None else env
-    opt_out = str(env.get("GS_AUTOSTART_SELF_INSTALL", "")
-                  ).strip().lower()
-    if opt_out in ("0", "false", "no", "off"):
+    if not force and opted_out(env):
         return {"GoldenSwing": "opted-out", "Devon": "opted-out"}
     results = {"GoldenSwing": ensure_installed(
         gs_spec(), journal_dir, runner=runner, platform=platform)}

@@ -197,7 +197,7 @@ class ThesisStateStore:
 
     def load(self) -> dict:
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_text(encoding="utf-8-sig")
         except OSError as exc:
             raise ThesisStateError(
                 f"thesis state unreadable: {exc}") from exc

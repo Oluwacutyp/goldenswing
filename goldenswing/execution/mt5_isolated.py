@@ -291,7 +291,8 @@ class _WorkerClient:
         if self.marker_path is not None:
             try:
                 Path(self.marker_path).write_text(
-                    f"{stamp} {text}\n", encoding="utf-8")
+                    f"{stamp} {text}\n", encoding="utf-8",
+                    errors="replace")
             except Exception:  # noqa: BLE001, S110 - marker best-effort
                 pass
         if self.on_native_kill is not None:

@@ -406,7 +406,7 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
     try:
         if not p.is_file():
             return []
-        rows = json.loads(p.read_text(encoding="utf-8")).get("rows", [])
+        rows = json.loads(p.read_text(encoding="utf-8-sig")).get("rows", [])
     except (ValueError, AttributeError, OSError):
         # ValueError covers JSONDecodeError and UnicodeDecodeError:
         # a corrupt records file is absent records, never a crash.

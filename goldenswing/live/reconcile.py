@@ -113,7 +113,7 @@ def _open_trade_ids(journal_path: str) -> dict:
     closed: set = set()
     if not os.path.exists(journal_path):
         return opens
-    with open(journal_path, encoding="utf-8") as f:
+    with open(journal_path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -280,7 +280,7 @@ def _has_reconciliation_event(journal_path: str, trade_id: str,
     from goldenswing.live.monitor import upcast_trade_record
     if not os.path.exists(journal_path):
         return False
-    with open(journal_path, encoding="utf-8") as f:
+    with open(journal_path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -304,7 +304,7 @@ def _has_reconnection_marker(journal_path: str, gap_start: str) -> bool:
     from goldenswing.live.monitor import upcast_trade_record
     if not os.path.exists(journal_path):
         return False
-    with open(journal_path, encoding="utf-8") as f:
+    with open(journal_path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -380,7 +380,7 @@ def _unresolved_divergences(journal_path: str) -> dict:
     pending: dict[str, dict] = {}
     if not os.path.exists(journal_path):
         return {}
-    with open(journal_path, encoding="utf-8") as f:
+    with open(journal_path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -403,7 +403,7 @@ def _closed_trade_ids(journal_path: str) -> set:
     closed = set()
     if not os.path.exists(journal_path):
         return closed
-    with open(journal_path, encoding="utf-8") as f:
+    with open(journal_path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -561,7 +561,7 @@ def recover_if_needed(journal_path: str, tracker, monitor, gap_state_dir: str,
     gaps_path = os.path.join(gap_state_dir, "data_gaps.jsonl")
     ended = []
     if os.path.exists(gaps_path):
-        with open(gaps_path, encoding="utf-8") as f:
+        with open(gaps_path, encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if not line:

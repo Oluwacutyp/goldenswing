@@ -101,6 +101,8 @@ def test_ensure_empty_query_is_unknown_not_drift(tmp_path):
 
 
 def test_ensure_verifies_after_register(tmp_path):
+    (tmp_path / "scripts").mkdir(exist_ok=True)
+    (tmp_path / "scripts" / "autostart_watchdog.py").write_text("# watchdog\n", encoding="utf-8")
     spec = lib.gs_spec(user="owner", repo=tmp_path)
     # Register claims success but task still missing on re-query.
     def lying(script):

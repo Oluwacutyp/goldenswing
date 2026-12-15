@@ -38,7 +38,7 @@ import threading
 import zlib
 
 from ..finite import sanitize_finite
-from ..state_io import fsync_dir
+from ..state_io import fsync_dir, validate_state_path
 
 MAGIC = b"GSJ1"
 _HEADER = struct.Struct(">4sIQ Q Q I I")
@@ -106,7 +106,7 @@ def payload_hash(payload: dict) -> str:
     """Canonical payload hash — same payload, same hash."""
     blob = json.dumps(sanitize_finite(payload), sort_keys=True,
                       separators=(",", ":"),
-                      allow_nan=False).encode()
+                      allow_nan=False).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
 
@@ -223,7 +223,10 @@ class DeterministicJournal:
     """Append-only journal file with fencing + idempotency + chain."""
 
     def __init__(self, path: str, authority: FencedAuthority):
-        self.path = str(path)
+        # Same device/ADS refusal as the legacy journal: a
+        # deterministic journal on NUL is silent record loss.
+        self.path = str(validate_state_path(
+            path, what="deterministic journal path"))
         self.authority = authority
         self._lock = threading.Lock()
         self._frames: list[dict] = []
@@ -298,7 +301,7 @@ class DeterministicJournal:
         self._idempotency = {}
         for frame in self._frames:
             try:
-                payload = json.loads(frame["payload"].decode())
+                payload = json.loads(frame["payload"].decode("utf-8-sig"))
             except (ValueError, UnicodeDecodeError):
                 continue
             if not isinstance(payload, dict):
@@ -441,7 +444,7 @@ class DeterministicJournal:
                 payload = json.dumps(
                     sanitize_finite(payload_obj), sort_keys=True,
                     separators=(",", ":"),
-                    allow_nan=False).encode()
+                    allow_nan=False).encode("utf-8")
                 blob = encode_frame(seq, int(item["epoch"]),
                                     int(item["term"]),
                                     int(item["token_version"]),

@@ -339,7 +339,7 @@ def load_regime_state(path: str | Path
     if not path.exists():
         return None, "missing", f"no regime state file at {path}"
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
         data = json.loads(raw)
     except Exception as exc:  # unreadable / unparseable JSON
         return None, "corrupt", f"regime state unreadable: {exc}"

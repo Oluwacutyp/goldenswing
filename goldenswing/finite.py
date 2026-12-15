@@ -51,6 +51,22 @@ def finite_or(x, default: float) -> float:
     return d if d is not None else 0.0
 
 
+def _clean_str(text: str) -> str:
+    """A str with no lone surrogates: valid surrogate PAIRS
+    combine into their code point, lone surrogates become
+    U+FFFD.  A surrogate-carrying journal value otherwise
+    round-trips through ensure_ascii JSON and crashes the
+    first strict utf-8 encode downstream (console, Telegram,
+    report file) — the record must degrade at the seam."""
+    if not any(0xD800 <= ord(c) <= 0xDFFF for c in text):
+        return text
+    combined = text.encode(
+        "utf-16", "surrogatepass").decode("utf-16", "replace")
+    return "".join(
+        "\ufffd" if 0xD800 <= ord(c) <= 0xDFFF else c
+        for c in combined)
+
+
 def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
     """Deep-copy ``obj`` into strict-JSON-safe data. Total: never raises.
 
@@ -64,8 +80,10 @@ def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
     only moved the crash into ``json.dumps`` at the surface,
     where one exotic value blanked the whole page/response.
     """
-    if obj is None or isinstance(obj, (str, bool)):
+    if obj is None or isinstance(obj, bool):
         return obj
+    if isinstance(obj, str):
+        return _clean_str(obj)
     if isinstance(obj, int):
         return obj
     if isinstance(obj, float):
@@ -76,7 +94,8 @@ def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
         if id(obj) in _seen:
             return None
         seen = _seen | {id(obj)}
-        return {str(k): sanitize_finite(v, _depth + 1, seen)
+        return {_clean_str(str(k)):
+                sanitize_finite(v, _depth + 1, seen)
                 for k, v in obj.items()}
     if isinstance(obj, (list, tuple, set, frozenset)):
         if id(obj) in _seen:

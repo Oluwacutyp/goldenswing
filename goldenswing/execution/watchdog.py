@@ -23,9 +23,26 @@ from __future__ import annotations
 
 import math
 import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from ..state_io import safe_tmp_prefix, validate_state_path
+
+
+def _creatable(path):
+    """``path`` if the package may create a file there, else
+    None: a reserved-device / ADS / trailing-dot heartbeat or
+    marker path must never be written (CON is the console,
+    NUL discards silently) — the guard refuses and stays
+    silent rather than killing the loop it watches."""
+    if path is None:
+        return None
+    try:
+        return validate_state_path(path)
+    except ValueError:
+        return None
 
 
 def _positive_finite(value, default):
@@ -195,17 +212,30 @@ class FeedWatchdog:
         under a file must not kill the loop it watches.  Atomic
         tmp+replace so the external watcher never reads a torn
         stamp and reads the loop as unknown."""
-        p = _path_or_none(self.cfg.heartbeat_path)
+        p = _creatable(_path_or_none(self.cfg.heartbeat_path))
         if p is None:
             return
+        tmp = None
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-            tmp.write_text(datetime.now(timezone.utc).isoformat(),
-                           encoding="utf-8")
+            # Unique tmp (a pid-only name collides across
+            # threads and a reserved stem makes the tmp itself
+            # a device); cleaned on any failure.
+            fd, tmp = tempfile.mkstemp(
+                prefix=safe_tmp_prefix(p.name), suffix=".tmp",
+                dir=str(p.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(datetime.now(timezone.utc).isoformat())
             os.replace(tmp, p)
+            tmp = None
         except OSError:
             pass
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     @staticmethod
     def heartbeat_age_s(path: Path) -> float | None:
@@ -215,7 +245,7 @@ class FeedWatchdog:
             return None
         try:
             ts = _coerce_dt(datetime.fromisoformat(
-                p.read_text(encoding="utf-8").strip()))
+                p.read_text(encoding="utf-8-sig").strip()))
         except Exception:
             return None
         if ts is None:
@@ -237,7 +267,9 @@ class FeedWatchdog:
         outbox = _path_or_none(self.cfg.deadman_outbox)
         if outbox is None:
             return
-        marker = Path(str(outbox) + ".armed")
+        marker = _creatable(Path(str(outbox) + ".armed"))
+        if marker is None:
+            return
         try:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(datetime.now(timezone.utc).isoformat(),
@@ -249,9 +281,10 @@ class FeedWatchdog:
         outbox = _path_or_none(self.cfg.deadman_outbox)
         if outbox is None:
             return
-        marker = Path(str(outbox) + ".armed")
+        marker = _creatable(Path(str(outbox) + ".armed"))
         try:
-            marker.unlink(missing_ok=True)
+            if marker is not None:
+                marker.unlink(missing_ok=True)
         except OSError:
             pass  # a stuck marker reads as unclean death, loud
         # the "dying" alert: silence must always mean something
@@ -264,11 +297,13 @@ class FeedWatchdog:
         outbox = _path_or_none(self.cfg.deadman_outbox)
         if outbox is None:
             return False
-        marker = Path(str(outbox) + ".armed")
+        marker = _creatable(Path(str(outbox) + ".armed"))
+        if marker is None:
+            return False
         if marker.exists():
             try:
                 ts = marker.read_text(
-                    encoding="utf-8").strip()[:120] or "unknown"
+                    encoding="utf-8-sig").strip()[:120] or "unknown"
             except Exception:
                 ts = "unknown"
             self._alert(f"DEAD-MAN: previous loop died uncleanly "
@@ -285,7 +320,7 @@ class FeedWatchdog:
             except Exception:
                 pass
         # outbox fallback: the alert must survive sender failure
-        outbox = _path_or_none(self.cfg.deadman_outbox)
+        outbox = _creatable(_path_or_none(self.cfg.deadman_outbox))
         if outbox is not None:
             try:
                 p = outbox

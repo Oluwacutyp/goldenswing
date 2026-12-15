@@ -32,7 +32,7 @@ import pandas as pd
 
 
 def _update(h, label: str, data: bytes) -> None:
-    h.update(label.encode())
+    h.update(label.encode("utf-8"))
     h.update(len(data).to_bytes(8, "little"))
     h.update(data)
 
@@ -58,14 +58,14 @@ def frame_content_key(frame, columns=None) -> str | None:
             return None
         wanted = None if columns is None else set(columns)
         h = hashlib.blake2b(digest_size=16)
-        _update(h, "shape", repr(frame.shape).encode())
+        _update(h, "shape", repr(frame.shape).encode("utf-8"))
         index = frame.index
-        _update(h, "index-type", type(index).__name__.encode())
+        _update(h, "index-type", type(index).__name__.encode("utf-8"))
         _update(h, "index-tz",
-                str(getattr(index, "tz", None)).encode())
+                str(getattr(index, "tz", None)).encode("utf-8"))
         # Resolution: asi8 is in resolution units — a 2023
         # second-resolution frame collided with a 1970 ns one.
-        _update(h, "index-dtype", str(index.dtype).encode())
+        _update(h, "index-dtype", str(index.dtype).encode("utf-8"))
         if isinstance(index, pd.DatetimeIndex):
             _update(h, "index",
                     index.as_unit("ns").asi8.tobytes())
@@ -78,7 +78,7 @@ def frame_content_key(frame, columns=None) -> str | None:
                 continue
             seen.add(col)
             series = frame.iloc[:, pos]
-            _update(h, f"col:{col!r}", str(series.dtype).encode())
+            _update(h, f"col:{col!r}", str(series.dtype).encode("utf-8"))
             _update(h, f"val:{col!r}", _series_bytes(series))
         if wanted is not None and not wanted <= seen:
             return None  # a named input column is absent
@@ -103,7 +103,7 @@ def frames_content_key(frames: dict) -> str | None:
             key = frame_content_key(frame)
             if key is None:
                 return None
-            _update(h, f"tf:{tf!r}", key.encode())
+            _update(h, f"tf:{tf!r}", key.encode("utf-8"))
         return h.hexdigest()
     except Exception:  # noqa: BLE001 — unhashable: no cache
         return None

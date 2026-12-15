@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..finite import sanitize_finite
-from ..state_io import append_jsonl, atomic_write_text
+from ..state_io import append_jsonl, atomic_write_text, validate_state_path
 
 
 def _now_iso() -> str:
@@ -257,7 +257,10 @@ def _chain_hash(prev: str, record: dict) -> str:
 
 class TradeJournal:
     def __init__(self, path: str | Path, provenance: dict | None = None):
-        self.path = Path(path)
+        # Fail closed at open: a CON/NUL/ADS/trailing-dot
+        # journal path would write every record to a device
+        # or a different file than the supervisor watches.
+        self.path = validate_state_path(path, what="journal path")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         #: Run provenance stamped on every record (audit P0):
         #: {"commit", "dirty_tree", "run_id"} — set by the runner
@@ -381,7 +384,7 @@ class TradeJournal:
             if lines:
                 last = lines[-1].strip()
                 try:
-                    rec = json.loads(last.decode("utf-8"))
+                    rec = json.loads(last.decode("utf-8-sig"))
                 except (UnicodeDecodeError, ValueError):
                     rec = None
                 if isinstance(rec, dict) and isinstance(
@@ -444,7 +447,7 @@ class TradeJournal:
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line.decode("utf-8"))
+                    rec = json.loads(line.decode("utf-8-sig"))
                 except (UnicodeDecodeError, ValueError):
                     rec = None
                 if prev is None:
@@ -574,7 +577,7 @@ class TradeJournal:
                     if not line:
                         continue
                     try:
-                        rec = json.loads(line.decode("utf-8"))
+                        rec = json.loads(line.decode("utf-8-sig"))
                     except (UnicodeDecodeError, ValueError):
                         bad += 1
                         continue
@@ -666,7 +669,10 @@ class TradeJournal:
             lines = lines[1:]
         # A torn final line (an append in progress, no trailing
         # newline) is not a record — drop it like iter_records.
-        if lines and not data.endswith(b"\n"):
+        # A trailing newline's empty split element is not a
+        # record either: keeping it made lines[-n:] return
+        # n-1 records, always.
+        if lines:
             lines = lines[:-1]
         out: list[dict] = []
         bad = 0
@@ -675,7 +681,7 @@ class TradeJournal:
             if not line:
                 continue
             try:
-                rec = json.loads(line.decode("utf-8"))
+                rec = json.loads(line.decode("utf-8-sig"))
             except (UnicodeDecodeError, ValueError):
                 bad += 1
                 continue
@@ -807,7 +813,7 @@ class TradeJournal:
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line.decode("utf-8"))
+                    rec = json.loads(line.decode("utf-8-sig"))
                 except (UnicodeDecodeError, ValueError):
                     bad += 1
                     continue

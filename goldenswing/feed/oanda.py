@@ -313,7 +313,7 @@ def _token() -> str:
     if not _TOKEN_CACHE:
         p = _token_path()
         try:
-            token = p.read_text(encoding="utf-8").strip()
+            token = p.read_text(encoding="utf-8-sig").strip()
         except (OSError, UnicodeDecodeError) as exc:
             raise RuntimeError(
                 f"OANDA token file unreadable: {p}: {exc}") from exc

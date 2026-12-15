@@ -186,7 +186,7 @@ class Reconciler:
                  "key": key, "resolution": resolution,
                  "reason": reason, "detail": detail or {}}
         frame["frame_hash"] = hashlib.sha256(
-            json.dumps(frame, sort_keys=True).encode()).hexdigest()
+            json.dumps(frame, sort_keys=True).encode("utf-8")).hexdigest()
         return {"action": "override_resolved", "frame": frame}
 
     # ---------------------------------------------------------- fence + drain

@@ -2393,7 +2393,7 @@ def build_harvest_bundle(ctx: CommandContext, scope: str = "all") -> tuple[Path,
             and not _member_is_symlinked(paper_path, data_dir):
         try:
             parsed = _strict_json_loads(
-                paper_path.read_text(encoding="utf-8"))
+                paper_path.read_text(encoding="utf-8-sig"))
             paper_state = parsed if isinstance(parsed, dict) else None
         except (ValueError, OSError, UnicodeDecodeError):
             paper_state = None
@@ -2726,7 +2726,7 @@ def build_state_bundle(ctx: CommandContext, *,
                     f"unreadable line(s) in {p.name} — export refused")
         elif p.suffix == ".json":
             try:
-                _strict_json_loads(p.read_text(encoding="utf-8"))
+                _strict_json_loads(p.read_text(encoding="utf-8-sig"))
             except (ValueError, OSError, UnicodeDecodeError) as exc:
                 raise StateBundleError(
                     f"state file {p.name} is not readable strict "
@@ -3338,7 +3338,7 @@ def _run_backtest_subprocess(job: BacktestJob) -> dict:
     if not results_path.exists():
         raise RuntimeError("backtest subprocess finished but no "
                            "results.json was written")
-    return json.loads(results_path.read_text(encoding="utf-8"))
+    return json.loads(results_path.read_text(encoding="utf-8-sig"))
 
 
 def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
@@ -3519,7 +3519,7 @@ def _snapshot(ctx: CommandContext, args: list[str]) -> CommandResult:
             return CommandResult(
                 text="snapshot manifest unreadable: over the "
                      "5MB manifest cap")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
         return CommandResult(
             text=f"snapshot manifest unreadable: {_safe_exc(exc)}")

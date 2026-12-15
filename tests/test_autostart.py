@@ -39,18 +39,40 @@ class FakePS:
                 m = re.search(pat + r" '((?:[^']|'')*)'", script)
                 return m.group(1).replace("''", "'") if m else ""
             name = q(r"-TaskName")
+            # win4a: full drift shape (state/enabled/user/
+            # actions/trigger types/settings/taskpath).
             self.installed[name] = (
                 f"{q(r'-Execute')}|{q(r'-Argument')}"
                 f"|wd={q(r'-WorkingDirectory')}"
-                f"|triggers=3|rep=PT{lib.WATCHDOG_MINUTES}M"
+                "|actions=1|triggers=3"
+                "|triggertypes=MSFT_TaskBootTrigger:True,"
+                "MSFT_TaskLogonTrigger:True,"
+                "MSFT_TaskTimeTrigger:True"
+                f"|rep=PT{lib.WATCHDOG_MINUTES}M"
+                "|state=Ready|enabled=True"
+                f"|user={q(r'-UserId')}"
                 "|logon=S4U|runlevel=Highest"
-                "|instances=IgnoreNew")
+                "|instances=IgnoreNew|restartcount=3"
+                "|startwhenavailable=True"
+                "|executiontimelimit=PT4M"
+                "|disallowstartifonbatteries=False"
+                "|stopifgoingonbatteries=False"
+                "|taskpath=\\|")
             return _res()
         return _res()
 
 
+def _repo(tmp_path):
+    # win4a ghost refusal: the watchdog script must really
+    # exist in the spec's repo, as on the box.
+    (tmp_path / "scripts").mkdir(exist_ok=True)
+    (tmp_path / "scripts" / "autostart_watchdog.py").write_text(
+        "# watchdog\n", encoding="utf-8")
+    return tmp_path
+
+
 def test_ensure_installs_when_missing_and_journals(tmp_path):
-    spec = lib.gs_spec(user="owner", repo=tmp_path)
+    spec = lib.gs_spec(user="owner", repo=_repo(tmp_path))
     fake = FakePS()
     state = lib.ensure_installed(spec, tmp_path, runner=fake,
                                  platform="win32")
@@ -61,7 +83,7 @@ def test_ensure_installs_when_missing_and_journals(tmp_path):
 
 
 def test_ensure_idempotent_when_conforming(tmp_path):
-    spec = lib.gs_spec(user="owner", repo=tmp_path)
+    spec = lib.gs_spec(user="owner", repo=_repo(tmp_path))
     fake = FakePS({"GoldenSwing": lib.expected_action_line(spec)})
     for _ in range(3):
         assert lib.ensure_installed(
@@ -71,7 +93,7 @@ def test_ensure_idempotent_when_conforming(tmp_path):
 
 
 def test_ensure_repairs_drifted_old_installer(tmp_path):
-    spec = lib.gs_spec(user="owner", repo=tmp_path)
+    spec = lib.gs_spec(user="owner", repo=_repo(tmp_path))
     old = r"C:\goldenswing\.venv\Scripts\python.exe|" \
           r'"C:\goldenswing\scripts\run_mt5.py" --detach'
     fake = FakePS({"GoldenSwing": old})
@@ -81,7 +103,7 @@ def test_ensure_repairs_drifted_old_installer(tmp_path):
 
 
 def test_ensure_failure_never_raises(tmp_path):
-    spec = lib.gs_spec(user="owner", repo=tmp_path)
+    spec = lib.gs_spec(user="owner", repo=_repo(tmp_path))
 
     def boom(script):
         raise OSError("powershell gone")

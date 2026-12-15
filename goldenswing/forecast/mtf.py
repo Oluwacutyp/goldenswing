@@ -806,16 +806,16 @@ def _frames_fingerprint(frames: dict) -> str:
             frame = frames[tf]
             if frame is None or len(frame) == 0:
                 continue
-            h.update(str(tf).encode())
-            h.update(str(tuple(frame.columns)).encode())
+            h.update(str(tf).encode("utf-8"))
+            h.update(str(tuple(frame.columns)).encode("utf-8"))
             # Dtypes are content: string OHLC ("4000.0") hashed
             # identical to float OHLC under to_numpy(dtype=float)
             # and the cache served the float row for a corrupt
             # string frame that build_mtf_frame refuses.
             h.update(str(tuple(
                 str(frame[c].dtype) for c in frame.columns)
-            ).encode())
-            h.update(str(frame.index.dtype).encode())
+            ).encode("utf-8"))
+            h.update(str(frame.index.dtype).encode("utf-8"))
             h.update(np.asarray(frame.index.values).tobytes())
             h.update(np.asarray(
                 frame.to_numpy(dtype=float)).tobytes())

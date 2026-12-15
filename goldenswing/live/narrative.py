@@ -778,7 +778,7 @@ def _state_poisoned(state) -> bool:
 
 
 def _checksum(payload: dict) -> str:
-    raw = json.dumps(payload, sort_keys=True, default=str).encode()
+    raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -819,7 +819,7 @@ def load_narrative_state(path: str | Path
     if not p.exists():
         return None, "missing", "no narrative state file yet"
     try:
-        with open(p, encoding="utf-8") as fh:
+        with open(p, encoding="utf-8-sig") as fh:
             payload = json.load(fh)
         if not isinstance(payload, dict):
             return None, "corrupt", "payload is not an object"

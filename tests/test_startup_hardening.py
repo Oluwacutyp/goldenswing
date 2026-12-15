@@ -279,6 +279,8 @@ def test_run_ps_times_out_instead_of_hanging(monkeypatch):
 
 
 def test_task_drift_covers_triggers_and_principal(tmp_path):
+    (tmp_path / "scripts").mkdir(exist_ok=True)
+    (tmp_path / "scripts" / "autostart_watchdog.py").write_text("# watchdog\n", encoding="utf-8")
     spec = lib.gs_spec(user="owner", repo=tmp_path)
     # Action matches, but the installed task lost its watchdog
     # repetition trigger and S4U principal: must repair.

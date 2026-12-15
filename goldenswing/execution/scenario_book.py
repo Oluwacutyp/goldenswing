@@ -193,7 +193,7 @@ class ScenarioBookStore:
 
     def load(self) -> dict:
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_text(encoding="utf-8-sig")
         except OSError as exc:
             raise ScenarioBookStateError(
                 f"book state unreadable: {exc}") from exc

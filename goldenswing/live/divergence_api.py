@@ -180,7 +180,7 @@ def _read_journal_records(journal_path: str) -> list[dict]:
     if not os.path.exists(journal_path):
         return []
     out = []
-    with open(journal_path, encoding="utf-8") as f:
+    with open(journal_path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -300,7 +300,7 @@ class _Claim:
     def _is_mine(self) -> bool:
         """Verify the claim file still belongs to us before deleting it."""
         try:
-            with open(self.claim_path, encoding="utf-8") as f:
+            with open(self.claim_path, encoding="utf-8-sig") as f:
                 return json.load(f).get("owner_token") == self.owner_token
         except (OSError, ValueError):
             return False
@@ -577,7 +577,7 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
         for configured, actor in actor_from_token.items():
             if isinstance(configured, str) and configured and \
                     hmac.compare_digest(
-                        configured.encode(), token.encode()):
+                        configured.encode("utf-8"), token.encode("utf-8")):
                 return actor if isinstance(actor, str) \
                     and actor.strip() else None
         return None
@@ -585,7 +585,7 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
         if not actor_from_token:
             return None
         return "dashboard" if hmac.compare_digest(
-            actor_from_token.encode(), token.encode()) else None
+            actor_from_token.encode("utf-8"), token.encode("utf-8")) else None
     return None
 
 

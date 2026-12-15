@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 from ..state_io import fsync_dir as _fsync_dir
-from ..state_io import replace_with_retry
+from ..state_io import replace_with_retry, safe_tmp_prefix, validate_state_path
 
 PAGE_SIZE = 4096
 
@@ -68,9 +68,9 @@ def atomic_write(path: str | Path, data: bytes) -> None:
     and a held-open tmp refuses truncation on Windows), and
     the replace retries a transiently-open destination.
     """
-    path = Path(path)
+    path = validate_state_path(path, what="snapshot path")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".",
+    fd, tmp = tempfile.mkstemp(prefix=safe_tmp_prefix(path.name),
                                suffix=".tmp",
                                dir=str(path.parent))
     try:
@@ -135,11 +135,11 @@ class SnapshotStore:
     def read_manifest(self) -> dict:
         if not self.manifest_path.exists():
             return {"snapshots": [], "cold_ranges": []}
-        return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        return json.loads(self.manifest_path.read_text(encoding="utf-8-sig"))
 
     def write_manifest(self, manifest: dict) -> None:
         atomic_write(self.manifest_path,
-                     json.dumps(manifest, sort_keys=True).encode())
+                     json.dumps(manifest, sort_keys=True).encode("utf-8"))
 
     # ---------------------------------------------------------- snapshots
     def write_snapshot(self, watermark: int, chain_n: bytes,
@@ -152,7 +152,7 @@ class SnapshotStore:
         if not verify_snapshot(meta, pages):
             raise ValueError("snapshot self-verification failed")
         snap_path = self.dir / f"snapshot-{watermark}.json"
-        atomic_write(snap_path, json.dumps(meta, sort_keys=True).encode())
+        atomic_write(snap_path, json.dumps(meta, sort_keys=True).encode("utf-8"))
         manifest = self.read_manifest()
         snaps = [s for s in manifest.get("snapshots", [])
                  if s["watermark"] != watermark]
@@ -170,7 +170,7 @@ class SnapshotStore:
         manifest = self.read_manifest()
         for snap in manifest.get("snapshots", []):
             if snap["watermark"] == watermark:
-                return json.loads(Path(snap["path"]).read_text(encoding="utf-8"))
+                return json.loads(Path(snap["path"]).read_text(encoding="utf-8-sig"))
         return None
 
     # ---------------------------------------------------------- pruning / orphans

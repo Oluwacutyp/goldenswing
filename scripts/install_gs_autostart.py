@@ -22,7 +22,9 @@ app in the session); the engine restarts at next logon.  RDP
 DISCONNECT — the common case — keeps session + terminal alive
 and the detached supervisor trades through it.
 
-On non-Windows, prints the PowerShell it would run, exits 0.
+On non-Windows, install prints the PowerShell it would run
+and exits 0; --status/--uninstall exit nonzero there (they
+cannot verify or remove anything).
 """
 from __future__ import annotations  # noqa: I001 console guard imports precede this block
 
@@ -60,42 +62,66 @@ def install() -> int:
         for spec in _specs():
             print(f"\n# {spec.name}\n{lib.register_ps(spec)}")
         return 0
-    results = lib.self_install(journal_dir)
+    if lib.opted_out():
+        # The env opt-out governs unattended self-install; an
+        # explicit manual install is the owner's direct order.
+        print("GS_AUTOSTART_SELF_INSTALL opt-out overridden "
+              "by explicit install")
+    results = lib.self_install(journal_dir, force=True)
     for name, state in results.items():
         print(f"{name}: {state}")
     return 1 if "failed" in results.values() else 0
 
 
 def uninstall() -> int:
+    if sys.platform != "win32":
+        print("Not Windows — nothing uninstalled, task state "
+              "unverified", file=sys.stderr)
+        return 1
     failed = False
     for spec in _specs():
         script = ("Unregister-ScheduledTask -TaskName "
-                  f"{lib._ps_quote(spec.name)} -Confirm:$false")
-        if sys.platform != "win32":
-            print(f"Not Windows — would run: {script}")
-            continue
+                  f"{lib._ps_quote(spec.name)} -TaskPath '\\' "
+                  "-Confirm:$false")
         res = lib.run_ps(script)
-        print(f"{spec.name}: exit {res.returncode}")
-        if res.returncode != 0:
+        # Verify by re-query, never trust the unregister exit
+        # code: an already-missing task errors in PowerShell
+        # but IS the desired end state (idempotent rc0), and a
+        # rc0 unregister that left the task behind is failure.
+        verify = lib.run_ps(lib.query_ps(spec))
+        current = lib._clean_line(verify.stdout or "")
+        if verify.returncode != 0:
+            print(f"{spec.name}: verify FAILED "
+                  f"(exit {verify.returncode}): "
+                  f"{(verify.stderr or '').strip()[:200]}")
             failed = True
-        if res.stderr:
-            print(res.stderr, end="", file=sys.stderr)
-    # A failed unregister is a failed uninstall: exit 0 there
-    # told the owner the tasks were gone while the watchdog
-    # kept resurrecting the engine.
+        elif current == "MISSING":
+            state = ("already absent" if res.returncode != 0
+                     else "uninstalled")
+            print(f"{spec.name}: {state} (verified missing)")
+        else:
+            print(f"{spec.name}: still present after "
+                  f"uninstall: {current[:160]}")
+            failed = True
+    if not failed:
+        print("Note: the supervisor self-installs on its next "
+              "start and will re-register these tasks; set "
+              "GS_AUTOSTART_SELF_INSTALL=0 to keep them off.")
     return 1 if failed else 0
 
 
 def status() -> int:
-    # Nonzero when any task is missing, drifted, or its query
+    # Nonzero when GoldenSwing is missing/drifted or any query
     # failed: exit 0 there told scripts/owner autostart was
-    # healthy while no task existed.
+    # healthy while no task existed.  Devon absent is healthy
+    # (not every box runs Devon) when GoldenSwing conforms;
+    # Devon present-but-drifted is not.
+    if sys.platform != "win32":
+        print("Not Windows — autostart state unverified",
+              file=sys.stderr)
+        return 1
     bad = False
     for spec in _specs():
-        if sys.platform != "win32":
-            print(f"{spec.name}: not Windows — would query "
-                  f"Get-ScheduledTask -TaskName '{spec.name}'")
-            continue
         res = lib.run_ps(lib.query_ps(spec))
         if res.returncode != 0:
             print(f"{spec.name}: query FAILED "
@@ -103,12 +129,15 @@ def status() -> int:
                   f"{(res.stderr or '').strip()[:200]}")
             bad = True
             continue
-        current = (res.stdout or "").strip()
-        conforming = current == lib.expected_action_line(spec)
-        state = ("present, conforming" if conforming
-                 else f"drifted/missing: {current[:160]}")
-        print(f"{spec.name}: {state}")
-        bad = bad or not conforming
+        current = lib._clean_line(res.stdout or "")
+        if current == lib.expected_action_line(spec):
+            print(f"{spec.name}: present, conforming")
+        elif spec.name == "Devon" and current == "MISSING":
+            print("Devon: absent (not on this box) — ok")
+        else:
+            print(f"{spec.name}: drifted/missing: "
+                  f"{current[:160]}")
+            bad = True
     return 1 if bad else 0
 
 

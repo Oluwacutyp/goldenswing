@@ -69,7 +69,7 @@ class StateStore:
             # Sanitization must not merge two playbooks into
             # one state file ("a/b" vs "a_b"): names that
             # needed rewriting carry a hash of the original.
-            digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
             safe = f"{safe or 'playbook'}-{digest}"
         return self.path / "playbooks" / f"{safe}.json"
 
@@ -139,7 +139,7 @@ class StateStore:
         if not self._meta_path.exists():
             return {}
         try:
-            data = json.loads(self._meta_path.read_text(encoding="utf-8"))
+            data = json.loads(self._meta_path.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict):
                 raise TypeError("meta is not an object")
             return data
@@ -160,7 +160,7 @@ class StateStore:
         if not p.exists():
             return {}
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict):
                 raise TypeError("playbook state is not an object")
             return data
@@ -189,7 +189,7 @@ class StateStore:
         if not p.exists():
             return {}
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict):
                 raise TypeError("paper state is not an object")
             return data

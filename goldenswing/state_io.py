@@ -30,12 +30,150 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
 from pathlib import Path
 
 from .finite import sanitize_finite
+
+#: Windows reserved device names: a file (or directory) whose
+#: stem is one of these — with ANY extension — is the device,
+#: not a file.  ``CON.jsonl`` writes to the console, ``NUL``
+#: discards the journal silently, ``COM1``/``LPT9`` block on a
+#: serial/parallel port.  Superscript COM/LPT digits are
+#: reserved by the same Win32 rule.
+_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{d}" for d in "123456789\u00b9\u00b2\u00b3"}
+    | {f"LPT{d}" for d in "123456789\u00b9\u00b2\u00b3"})
+_ILLEGAL_CHARS = frozenset('<>:"|?*')
+_ENV_VAR_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")
+
+
+def validate_state_path(path: str | Path, *,
+                        what: str = "state path",
+                        allow_dir: bool = False) -> Path:
+    """A path the package may CREATE a file at, or ValueError.
+
+    Windows-degenerate shapes fail closed with a clear error
+    instead of a silent write to a device / a different file
+    than the one named: reserved device stems (CON/NUL/COM1/
+    LPT9 + any extension, any component), trailing dot/space
+    (Win32 strips them — the file created is not the file
+    named, and two spellings collide), ADS colons
+    (``j.jsonl:hidden``), drive-relative paths (``C:j.jsonl``
+    resolves against a per-drive cwd nobody here controls),
+    NUL/control/illegal characters, unexpanded ``~``/``%VAR%``
+    (a literal ``~`` directory is never what was meant), and
+    components past the 255-byte filesystem limit.  Legitimate
+    Windows shapes — ``C:\\data\\j.jsonl``, UNC shares, spaces
+    and unicode inside a name — pass untouched.  Applied on
+    every platform: a journal created on Linux under a device
+    name is unreadable-by-name on the MT5 box it moves to.
+    """
+    raw = os.fspath(path) if isinstance(
+        path, (str, os.PathLike)) else None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{what} is empty: {path!r}")
+    if "\x00" in raw:
+        raise ValueError(f"{what} contains a NUL byte: {raw!r}")
+    text = raw
+    # Drive prefix: C:\ or C:/ is absolute and fine; C:foo is
+    # drive-relative and refused.  UNC \\srv\share is fine.
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
+        if len(text) == 2 or text[2] not in "\\/":
+            raise ValueError(
+                f"{what} is drive-relative (resolves against "
+                f"a per-drive cwd): {raw!r}")
+        text = text[2:]
+    if text.startswith("~") and (
+            len(text) == 1 or text[1] in "\\/"):
+        raise ValueError(
+            f"{what} starts with an unexpanded '~': {raw!r}")
+    if _ENV_VAR_RE.search(text):
+        raise ValueError(
+            f"{what} contains an unexpanded %VAR%: {raw!r}")
+    parts = re.split(r"[\\/]+", text)
+    # Leading/trailing separators produce empty edge parts;
+    # a trailing separator means the path names a directory,
+    # not a file this seam may create (unless the caller is
+    # validating a directory path itself).
+    if parts and parts[-1] == "" and len(parts) > 1 \
+            and not allow_dir:
+        raise ValueError(
+            f"{what} ends in a separator (names a directory, "
+            f"not a file): {raw!r}")
+    components = [p for p in parts if p != ""]
+    if not components:
+        raise ValueError(f"{what} names no file: {raw!r}")
+    for i, comp in enumerate(components):
+        last = i == len(components) - 1
+        if comp in (".", ".."):
+            if last and not allow_dir:
+                raise ValueError(
+                    f"{what} names no file: {raw!r}")
+            continue
+        if comp != comp.rstrip(". "):
+            raise ValueError(
+                f"{what} component {comp!r} ends in a dot or "
+                f"space (Win32 strips it — a different file "
+                f"would be created): {raw!r}")
+        stem = comp.split(".", 1)[0].rstrip(". ").upper()
+        if stem in _RESERVED_STEMS:
+            raise ValueError(
+                f"{what} component {comp!r} is a Windows "
+                f"reserved device name — writing it would go "
+                f"to the device, not a file: {raw!r}")
+        bad = [c for c in comp
+               if c in _ILLEGAL_CHARS or ord(c) < 32
+               or ord(c) == 127]
+        if bad:
+            kind = ("an ADS colon" if bad == [":"]
+                    else f"illegal character {bad[0]!r}")
+            raise ValueError(
+                f"{what} component {comp!r} contains {kind}: "
+                f"{raw!r}")
+        if len(comp.encode("utf-8", "surrogatepass")) > 255:
+            raise ValueError(
+                f"{what} component exceeds the 255-byte "
+                f"filesystem limit: {comp[:40]!r}...")
+    return Path(path)
+
+
+def sanitize_name_component(value, *, fallback: str = "run",
+                            max_len: int = 64) -> str:
+    """One safe filename component from an untrusted token
+    (run_id and friends): separators, ADS colons, illegal and
+    control characters, surrogates and trailing dots/spaces
+    become ``-``; a reserved-device stem is prefixed; length
+    is bounded.  Never empty, never a device, never a path."""
+    text = str(value) if value is not None else ""
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    text = "".join(
+        "-" if (c in _ILLEGAL_CHARS or c in "\\/"
+                or ord(c) < 32 or ord(c) == 127) else c
+        for c in text)
+    text = text.strip(". ")[:max_len].rstrip(". ")
+    if not text:
+        return fallback
+    if text.split(".", 1)[0].upper() in _RESERVED_STEMS:
+        text = f"{fallback}-{text}"
+    return text
+
+
+def safe_tmp_prefix(name: str) -> str:
+    """mkstemp prefix for a sibling temp of ``name``.
+
+    The naive ``name + "."`` prefix makes the TEMP file a
+    device when the target stem is reserved (``CON.<rand>.tmp``
+    is still CON) and overflows the component limit for a
+    near-255-char target.  The prefix is sanitized + bounded;
+    uniqueness is mkstemp's random infix, not the prefix."""
+    return sanitize_name_component(
+        Path(str(name)).name, fallback="state",
+        max_len=48) + "."
 
 _append_locks: dict[str, threading.Lock] = {}
 _append_locks_guard = threading.Lock()
@@ -81,6 +219,9 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     retry with backoff (~2.5s total) rides out the transient;
     a genuinely locked destination still raises, loudly.
     """
+    # A reserved/ADS/trailing-dot destination is a device or
+    # a different file than named: refuse before any replace.
+    validate_state_path(dst, what="replace destination")
     delay = 0.02
     for attempt in range(max(1, attempts)):
         try:
@@ -94,15 +235,18 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
 
 
 def atomic_write_text(path: str | Path, text: str) -> None:
-    path = Path(path)
+    path = validate_state_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".",
+    fd, tmp = tempfile.mkstemp(prefix=safe_tmp_prefix(path.name),
                                suffix=".tmp",
                                dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8",
-                       newline="") as fh:
-            fh.write(text)
+        # Bytes, surrogate-safe: a lone surrogate in state text
+        # (a mangled broker string) degrades to U+FFFD instead
+        # of crashing the write and losing the whole record.
+        data = str(text).encode("utf-8", "replace")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         replace_with_retry(tmp, path)
@@ -125,7 +269,12 @@ def atomic_write_json(path: str | Path, obj, **kw) -> None:
 def quarantine(path: str | Path) -> Path | None:
     """Rename ``path`` aside as evidence; never overwrite an
     earlier quarantine.  Returns the quarantine path or None."""
-    path = Path(path)
+    try:
+        path = validate_state_path(path, what="quarantine path")
+    except ValueError:
+        # A device/ADS path has no file to preserve; linking
+        # CON.corrupt would write the console.  Refuse.
+        return None
     if not path.exists():
         return None
     # Established naming: state.json -> state.corrupt, then
@@ -185,8 +334,12 @@ def append_jsonl(path: str | Path, record: dict, *,
         raise TypeError(
             f"append_jsonl record must be a dict, "
             f"got {type(record).__name__}")
-    path = Path(path)
+    path = validate_state_path(path, what="journal path")
+    # ensure_ascii: a surrogate that survived sanitization
+    # (via ``default=str`` on an exotic value) is \uXXXX-escaped
+    # on disk, never raw bytes a strict reader chokes on.
     line = json.dumps(sanitize_finite(record), allow_nan=False,
+                      ensure_ascii=True,
                       default=default) + "\n"
     with _lock_for(path):
         path.parent.mkdir(parents=True, exist_ok=True)

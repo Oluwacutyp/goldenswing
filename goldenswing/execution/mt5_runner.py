@@ -87,7 +87,10 @@ from ..charts.signal_model import (ROLE_TRADE, chart_clocks_for,
                                    lifecycle_from_events, score_text)
 from ..charts.signal_view import build_signal_view_html
 from ..charts.terminal_server import TerminalServer
-from ..state_io import replace_with_retry
+from ..state_io import (atomic_write_text,
+                        replace_with_retry,
+                        safe_tmp_prefix,
+                        validate_state_path)
 from ..confluence import ConfluenceConfig, ConfluenceEngine, cost_gate_ok
 from ..features.engine import read_and_featurize
 from ..feed.tick_log import TickLogger
@@ -1464,7 +1467,7 @@ class MT5RunnerConfig:
                 n.strip() for n in items
                 if isinstance(n, str) and n.strip()))
 
-        def _path(attr, default):
+        def _path(attr, default, *, allow_dir=False):
             val = getattr(self, attr)
             if val is None:
                 if default is not None:
@@ -1472,7 +1475,15 @@ class MT5RunnerConfig:
                 return
             if isinstance(val, (str, os.PathLike)) \
                     and str(val).strip():
-                setattr(self, attr, Path(val))
+                # A reserved-device / ADS / trailing-dot /
+                # drive-relative journal or state path would
+                # silently write records to a device or a
+                # different file than the supervisor watches:
+                # fail closed at config time, named, instead
+                # of trading with a journal that goes nowhere.
+                setattr(self, attr, validate_state_path(
+                    val, what=f"config {attr}",
+                    allow_dir=allow_dir))
                 return
             _log.warning("config %s=%r invalid — default %s "
                          "stands", attr, val, default)
@@ -1629,8 +1640,8 @@ class MT5RunnerConfig:
         _path("risk_state_path", DATA_DIR / "mt5_risk_state.json")
         _path("kill_switch_path", DATA_DIR / "mt5_KILL")
         _path("judgment_thesis_state_path", None)
-        _path("deterministic_dir", None)
-        _path("charts_dir", None)
+        _path("deterministic_dir", None, allow_dir=True)
+        _path("charts_dir", None, allow_dir=True)
         _path("hot_scalp_db_path", None)
         if self.terminal_path is not None and not (
                 isinstance(self.terminal_path, str)
@@ -2811,7 +2822,7 @@ class MT5Runner:
             if self._validity_weights_path.exists():
                 self._validity_weights = (
                     _validity.EvidenceWeights.from_dict(json.loads(
-                        self._validity_weights_path.read_text(encoding="utf-8"))))
+                        self._validity_weights_path.read_text(encoding="utf-8-sig"))))
         except Exception as _vw_exc:  # noqa: BLE001 — validity guard: a failed read abstains, never cancels
             # Quarantine the torn file: the next save must not
             # silently overwrite the evidence of what was lost.
@@ -3530,7 +3541,7 @@ class MT5Runner:
             # unkillable range playbooks).  Journal what was lost.
             try:
                 _raw_cfg = json.loads(
-                    self._config_store.path.read_text(encoding="utf-8"))
+                    self._config_store.path.read_text(encoding="utf-8-sig"))
                 _dropped = unknown_disabled_names(_raw_cfg)
                 if _dropped:
                     self.journal.log_note(
@@ -4580,7 +4591,7 @@ class MT5Runner:
         }
         raw = json.dumps(payload, sort_keys=True, default=str)
         self._config_fingerprint_cache = hashlib.sha256(
-            raw.encode()).hexdigest()[:16]
+            raw.encode("utf-8")).hexdigest()[:16]
         return self._config_fingerprint_cache
 
     def _evaluation_now(self):
@@ -7064,7 +7075,7 @@ class MT5Runner:
         path = self._audit_state_path()
         try:
             if path.exists():
-                loaded = json.loads(path.read_text(encoding="utf-8"))
+                loaded = json.loads(path.read_text(encoding="utf-8-sig"))
                 if isinstance(loaded, dict):
                     for key, value in loaded.items():
                         st[key] = value
@@ -7089,10 +7100,9 @@ class MT5Runner:
     def _audit_save(self) -> None:
         try:
             path = self._audit_state_path()
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(
-                self._audit_state(), separators=(",", ":")), encoding="utf-8")
-            replace_with_retry(tmp, path)
+            atomic_write_text(path, json.dumps(
+                self._audit_state(), separators=(",", ":"),
+                ensure_ascii=True))
         except Exception as exc:  # noqa: BLE001 - audit must not die
             _log.error("judgment audit state save failed: %s", exc)
 
@@ -12175,7 +12185,7 @@ class MT5Runner:
             return None
         try:
             import json as _json
-            data = _json.loads(path.read_text(encoding="utf-8"))
+            data = _json.loads(path.read_text(encoding="utf-8-sig"))
             return data if isinstance(data, dict) else None
         except Exception as exc:  # noqa: BLE001 — corrupt marker is absent,
             # never a crash and never a guessed "already sent"
@@ -15975,7 +15985,7 @@ class MT5Runner:
         if path is None:
             return
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:  # noqa: BLE001 — absent memory stands
             return
         if isinstance(raw, dict):
@@ -33129,7 +33139,7 @@ class MT5Runner:
                 "%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
             self._death_marker_path().write_text(
                 f"{stamp} {type(exc).__name__}: {exc}\n",
-                encoding="utf-8")
+                encoding="utf-8", errors="replace")
         except Exception:  # noqa: BLE001 - marker is best-effort
             _log.debug("death-marker write failed", exc_info=True)
 
@@ -33153,7 +33163,7 @@ class MT5Runner:
         try:
             if marker.exists():
                 text = marker.read_text(
-                    encoding="utf-8", errors="replace").strip()
+                    encoding="utf-8-sig", errors="replace").strip()
                 marker.unlink(missing_ok=True)
             else:
                 text = ""
@@ -33269,10 +33279,24 @@ class MT5Runner:
                         now, tz=timezone.utc).isoformat(),
                     "phase": phase}
             path = self._heartbeat_path()
-            tmp = str(path) + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(data))
-            replace_with_retry(tmp, path)
+            # Unique tmp: the fixed name collided between the
+            # watchdog thread and any second writer, and a
+            # failed replace leaked it forever.  ensure_ascii:
+            # a surrogate run_id/phase escapes, never crashes.
+            import tempfile as _tempfile
+            fd, tmp = _tempfile.mkstemp(
+                prefix=safe_tmp_prefix(path.name),
+                suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(data, ensure_ascii=True))
+                replace_with_retry(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except Exception:  # noqa: BLE001 - heartbeat never breaks run
             _log.debug("process heartbeat write failed", exc_info=True)
 
@@ -33281,7 +33305,7 @@ class MT5Runner:
         or None when missing / torn / unparseable."""
         try:
             with open(self._heartbeat_path(),
-                      encoding="utf-8") as fh:
+                      encoding="utf-8-sig") as fh:
                 data = json.load(fh)
         except Exception:  # noqa: BLE001 - no heartbeat = no evidence
             return None
@@ -33351,7 +33375,7 @@ class MT5Runner:
                 try:
                     lines = auto_log.read_text(
                         errors="ignore",
-                        encoding="utf-8").strip().splitlines()
+                        encoding="utf-8-sig").strip().splitlines()
                 except OSError:
                     lines = []  # unreadable journal: FAIL empty,
                     # never a preflight that broke before checking

@@ -189,7 +189,7 @@ class LiveStats:
         start_seq = 0
         if snapshot_path and os.path.exists(snapshot_path):
             try:
-                with open(snapshot_path, encoding="utf-8") as f:
+                with open(snapshot_path, encoding="utf-8-sig") as f:
                     snap = json.load(f)
                 if _snapshot_usable(snap, total):
                     stats.trades = int(snap["trades"])
@@ -209,7 +209,7 @@ class LiveStats:
 
         if total == 0:
             return stats
-        with open(journal_path, encoding="utf-8") as f:
+        with open(journal_path, encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -635,7 +635,7 @@ class DivergenceMonitor:
         if not os.path.exists(p):
             return {}
         try:
-            with open(p, encoding="utf-8") as f:
+            with open(p, encoding="utf-8-sig") as f:
                 return json.load(f)
         except (json.JSONDecodeError, ValueError):
             return {}
@@ -728,7 +728,7 @@ class DivergenceMonitor:
         """HALT only if the last 3 checks were all DEGRADED-or-worse."""
         if not os.path.exists(self.history_path):
             return False
-        with open(self.history_path, encoding="utf-8") as f:
+        with open(self.history_path, encoding="utf-8-sig") as f:
             lines = f.readlines()[-3:]
         if len(lines) < 3:
             return False
@@ -844,7 +844,7 @@ class RecoveryController:
 
     def _load(self) -> RecoveryState:
         if os.path.exists(self.state_path):
-            with open(self.state_path, encoding="utf-8") as f:
+            with open(self.state_path, encoding="utf-8-sig") as f:
                 return RecoveryState.from_dict(json.load(f))
         return RecoveryState()
 

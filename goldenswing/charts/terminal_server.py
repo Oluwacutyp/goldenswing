@@ -434,11 +434,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self.wfile.write(data)
 
         def _send_json(self, code: int, payload: dict) -> None:
-            self._send(code, dumps_strict(payload).encode(),
+            self._send(code, dumps_strict(payload).encode("utf-8"),
                        "application/json")
 
         def _send_html(self, code: int, body: str) -> None:
-            self._send(code, body.encode(),
+            self._send(code, body.encode("utf-8"),
                        "text/html; charset=utf-8")
 
         def do_GET(self):  # noqa: N802 - stdlib handler name

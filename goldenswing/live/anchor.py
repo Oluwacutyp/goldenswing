@@ -292,7 +292,7 @@ class AnchorStore:
         if not os.path.exists(self.log_path):
             return []
         records = []
-        with open(self.log_path, encoding="utf-8") as f:
+        with open(self.log_path, encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if not line:

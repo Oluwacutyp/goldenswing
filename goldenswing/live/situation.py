@@ -1002,7 +1002,7 @@ class SituationKeeper:
             return []
         records = []
         try:
-            with self.jsonl_path.open("r", encoding="utf-8") as fh:
+            with self.jsonl_path.open("r", encoding="utf-8-sig") as fh:
                 for line in fh:
                     line = line.strip()
                     if not line:

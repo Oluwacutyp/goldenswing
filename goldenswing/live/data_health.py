@@ -376,7 +376,7 @@ class GapTracker:
     def _load(self) -> dict:
         if os.path.exists(self.state_path):
             try:
-                with open(self.state_path, encoding="utf-8") as f:
+                with open(self.state_path, encoding="utf-8-sig") as f:
                     raw = json.load(f)
             except (json.JSONDecodeError, ValueError, OSError):
                 raw = None

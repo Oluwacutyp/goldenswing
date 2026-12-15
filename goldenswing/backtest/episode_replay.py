@@ -168,7 +168,7 @@ def load_episode(name: str) -> dict:
     if not isinstance(name, str) or name not in _FILES:
         raise ValueError(f"unknown episode {name!r}")
     path = EPISODES_DIR / _FILES[name]
-    ep = json.loads(path.read_text(encoding="utf-8"))
+    ep = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(ep, dict):
         raise ValueError(  # noqa: TRY004 - named refusal contract
             f"episode {name!r} fixture is not an object")

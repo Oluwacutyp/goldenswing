@@ -61,7 +61,7 @@ def load_or_create_secret(path: str | Path) -> bytes:
     # whitespace is stripped so the env and file spellings of the
     # same secret fence identically.
     if env and env.strip():
-        return env.strip().encode()
+        return env.strip().encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     for _attempt in range(50):
         try:
@@ -77,7 +77,7 @@ def load_or_create_secret(path: str | Path) -> bytes:
             except OSError:
                 pass
             return existing.strip()
-        secret = secrets.token_hex(32).encode()
+        secret = secrets.token_hex(32).encode("utf-8")
         if existing is None:
             # O_EXCL create at 0600: two starters racing must not
             # each generate a secret and overwrite the other's —
@@ -517,7 +517,7 @@ class DeterministicRuntime:
         payload = _json.dumps(
             {"head": self.journal.head,
              "head_chain": self.journal.head_chain_hex,
-             "phase": self.phase}, sort_keys=True).encode()
+             "phase": self.phase}, sort_keys=True).encode("utf-8")
         page = payload + b"\x00" * (4096 - len(payload) % 4096) \
             if len(payload) % 4096 else payload
         pages = [page[i:i + 4096] for i in range(0, len(page), 4096)]

@@ -661,7 +661,7 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     if not path.exists():
         return state, False
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(loaded, dict):
             raise TypeError("state is not an object")
     except Exception:

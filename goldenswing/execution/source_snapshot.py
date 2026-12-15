@@ -28,6 +28,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from ..state_io import sanitize_name_component
+
 
 def _git_out(argv: list[str], repo_root: Path,
              timeout: float = 3.0) -> str | None:
@@ -120,20 +122,28 @@ def save_source_snapshot(snapshot: dict, directory: str | Path,
     exception into the startup path.
     """
     directory = Path(directory)
-    json_path = directory / f"source_snapshot_{run_id}.json"
-    diff_path = directory / f"source_snapshot_{run_id}.diff"
+    # run_id is a filename component, never a path: a
+    # traversal/ADS/surrogate run_id must not write outside
+    # ``directory`` or onto a device.  The payload keeps the
+    # caller's run_id verbatim; only the name is sanitized.
+    safe_id = sanitize_name_component(run_id, fallback="run")
+    json_path = directory / f"source_snapshot_{safe_id}.json"
+    diff_path = directory / f"source_snapshot_{safe_id}.diff"
     try:
         directory.mkdir(parents=True, exist_ok=True)
         payload = {k: snapshot.get(k) for k in
                    ("commit", "dirty_tree", "diff_hash")}
         payload["run_id"] = run_id
-        json_path.write_text(json.dumps(payload, indent=2),
-                             encoding="utf-8")
+        json_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=True),
+            encoding="utf-8")
         if snapshot.get("diff"):
-            diff_path.write_text(snapshot["diff"], encoding="utf-8")
+            diff_path.write_text(snapshot["diff"],
+                                 encoding="utf-8",
+                                 errors="replace")
             return {"json": json_path, "diff": diff_path}
         return {"json": json_path, "diff": None}
-    except OSError:
+    except (OSError, ValueError):
         return {"json": json_path, "diff": None}
 
 

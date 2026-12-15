@@ -572,7 +572,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
     try:
         if path.is_dir():
             manifest = json.loads(
-                (path / "manifest.json").read_text(encoding="utf-8"))
+                (path / "manifest.json").read_text(encoding="utf-8-sig"))
             names = [q.name for q in path.iterdir()]
         else:
             zf = zipfile.ZipFile(path)

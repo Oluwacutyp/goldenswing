@@ -284,7 +284,7 @@ def scan_processes(runner=lib.run_ps,
         if res.returncode != 0 or not (res.stdout or "").strip():
             return None
         try:
-            rows = json.loads(res.stdout)
+            rows = json.loads((res.stdout or "").lstrip("\ufeff"))
         except ValueError:
             return None
         if isinstance(rows, dict):
@@ -841,12 +841,30 @@ def main(argv: list[str] | None = None) -> int:
         start = []
         if cmd:
             import shlex
-            try:
-                start = shlex.split(cmd, posix=os.name != "nt")
-            except ValueError:
-                start = []
-            if os.name == "nt":
-                start = [a.strip('"') for a in start if a.strip('"')]
+            # Unbalanced double quote: shlex raises on POSIX but
+            # silently mangles on Windows (posix=False).  Either
+            # way the parsed argv is not what the owner wrote —
+            # journal it and fall back to the default start.
+            if cmd.count('"') % 2:
+                lib.journal(
+                    journal_dir,
+                    "Devon: GS_DEVON_START_CMD has unbalanced "
+                    f"quotes ({cmd[:120]!r}) — falling back to "
+                    "default start command")
+                cmd = ""
+            else:
+                try:
+                    start = shlex.split(cmd, posix=os.name != "nt")
+                except ValueError:
+                    lib.journal(
+                        journal_dir,
+                        "Devon: GS_DEVON_START_CMD unparseable "
+                        f"({cmd[:120]!r}) — falling back to "
+                        "default start command")
+                    start = []
+                if os.name == "nt":
+                    start = [a.strip('"') for a in start
+                             if a.strip('"')]
         if not start:
             start = [str(lib.venv_python(d)), "-m", "nomorals"]
         result = check_and_start(
